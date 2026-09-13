@@ -1,0 +1,20 @@
+[Unit]
+Description=UEnv server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=uenv
+Group=uenv
+StateDirectory=uenv/server
+WorkingDirectory=/var/lib/uenv/server
+ExecStart=/opt/uenv/current/bin/uenv-server --config /etc/uenv/server.json
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=90
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

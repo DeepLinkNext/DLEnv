@@ -1,0 +1,7 @@
+id: agents/openhands
+version: 1.0.0
+entrypoints:
+  agent: uenv_openhands_agent.agent:OpenHandsAgent
+models:
+  agent_config: uenv://schemas/vnext/OpenHandsAgentConfig
+required_tool_names: []

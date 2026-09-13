@@ -1,0 +1,92 @@
+//! Authentication/decoding only; application modules own state transitions.
+pub use crate::application::control_plane::ControlPlane;
+use std::sync::Arc;
+use tonic::Request;
+use tonic::Response;
+use tonic::Status;
+use uenv_common::ports::Clock;
+use uenv_common::ports::SystemClock;
+use uenv_contracts::protocol as pb;
+use uenv_contracts::wire;
+fn status(error: uenv_contracts::ControlError) -> Status {
+    Status::failed_precondition(error.code)
+}
+fn ack() -> Response<pb::Ack> {
+    Response::new(pb::Ack {
+        accepted: Some(true),
+        code: Some("OK".into()),
+        message: Some(String::new()),
+    })
+}
+
+#[derive(Clone)]
+pub struct ControlGrpc(pub Arc<ControlPlane>);
+#[tonic::async_trait]
+impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
+    async fn register_worker(
+        &self,
+        request: Request<pb::WorkerRegistration>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let id = self.0.identify(request.metadata())?;
+        let registration = wire::to_json(
+            "WorkerRegistration",
+            request.get_ref(),
+            &self.0.application.schema,
+        )
+        .map_err(status)?;
+        if registration["worker_id"] != id {
+            return Err(Status::permission_denied("WORKER_IDENTITY_MISMATCH"));
+        }
+        self.0.registry.register(&registration).map_err(status)?;
+        Ok(ack())
+    }
+    async fn worker_heartbeat(
+        &self,
+        request: Request<pb::Heartbeat>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let id = self.0.identify(request.metadata())?;
+        let value = wire::to_json("Heartbeat", request.get_ref(), &self.0.application.schema)
+            .map_err(status)?;
+        if value["worker_id"] != id {
+            return Err(Status::permission_denied("WORKER_IDENTITY_MISMATCH"));
+        }
+        self.0
+            .registry
+            .heartbeat(&value, SystemClock.unix_time_ms())
+            .map_err(status)?;
+        Ok(ack())
+    }
+    async fn confirm_cleanup(
+        &self,
+        request: Request<pb::CleanupConfirmation>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let id = self.0.identify(request.metadata())?;
+        let value = wire::to_json(
+            "CleanupConfirmation",
+            request.get_ref(),
+            &self.0.application.schema,
+        )
+        .map_err(status)?;
+        self.0
+            .application
+            .confirm_cleanup(&id, &value, SystemClock.unix_time_ms())
+            .map_err(status)?;
+        Ok(ack())
+    }
+    async fn report_result(
+        &self,
+        request: Request<pb::ResultReport>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let id = self.0.identify(request.metadata())?;
+        let app = self.0.application.clone();
+        let message = request.into_inner();
+        tokio::task::spawn_blocking(move || {
+            let report = wire::to_json("ResultReport", &message, &app.schema).map_err(status)?;
+            app.accept_worker_result(&id, &report, SystemClock.unix_time_ms())
+                .map_err(status)?;
+            Ok(ack())
+        })
+        .await
+        .map_err(|_| Status::internal("RESULT_COMMIT_TASK_FAILED"))?
+    }
+}

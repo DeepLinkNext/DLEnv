@@ -1,0 +1,60 @@
+{
+  "request_id": "request-swe_lite",
+  "episode_id": "episode-swe_lite",
+  "task": {
+    "schema_version": "vnext.3",
+    "task_id": "swe-lite/demo-swe_lite",
+    "dataset": {
+      "id": "swe-lite",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "sample_id": "demo-swe_lite",
+    "input": {
+      "schema_ref": "uenv://packages/datasets/swe-lite/1.0.0/SweLiteInput",
+      "data": {
+        "instruction": "Synthetic repository repair task.",
+        "repo": "example/repo",
+        "base_commit": "1111111111111111111111111111111111111111",
+        "workspace_path": "/workspace",
+        "runtime_assets": [
+          {
+            "uri": "reference/fixtures/tests.json",
+            "digest": "sha256:708e62980f6134fdfc5feb7754006c2a9639083fc33458d94cc8c6c4b88bdf6c",
+            "size_bytes": 73,
+            "media_type": "application/json"
+          }
+        ]
+      }
+    },
+    "input_digest": "sha256:ff3e6ec528647788a11124e0b1f422a929b362e6b2c5080c26f844f2d1c8c0c4"
+  },
+  "seed": 0,
+  "sample_index": 0,
+  "batch_id": "batch-swe_lite",
+  "private_data": {
+    "schema_ref": "uenv://packages/datasets/swe-lite/1.0.0/SweLitePrivateData",
+    "data": {
+      "test_patch": {
+        "uri": "reference/fixtures/tests.json",
+        "digest": "sha256:708e62980f6134fdfc5feb7754006c2a9639083fc33458d94cc8c6c4b88bdf6c",
+        "size_bytes": 73,
+        "media_type": "application/json"
+      },
+      "reference_patch": null,
+      "fail_to_pass": [
+        "test_example"
+      ],
+      "pass_to_pass": [],
+      "evaluation_plan": {
+        "setup_argv": [],
+        "test_argv": [
+          "fixture-tests"
+        ],
+        "cwd": "/workspace",
+        "timeout_ms": 120000
+      }
+    }
+  }
+}

@@ -1,0 +1,129 @@
+{
+  "run_id": "demo-swe_verified",
+  "purpose": "evaluation",
+  "dataset_package": {
+    "id": "datasets/swe-verified",
+    "version": "1.0.0"
+  },
+  "scoring": {
+    "enabled": true,
+    "config": {
+      "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+      "data": {}
+    }
+  },
+  "agent": {
+    "implementation": {
+      "id": "agents/openhands",
+      "version": "1.0.0"
+    },
+    "config": {
+      "schema_ref": "uenv://schemas/vnext/OpenHandsAgentConfig",
+      "data": {
+        "system_prompt": ""
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "terminal",
+      "implementation": {
+        "id": "agents/openhands/tools/terminal",
+        "version": "1.0.0"
+      },
+      "config": {
+        "schema_ref": "uenv://schemas/vnext/ToolConfig",
+        "data": {
+          "timeout_ms": 30000,
+          "max_preview_bytes": 8192
+        }
+      }
+    },
+    {
+      "name": "file_editor",
+      "implementation": {
+        "id": "agents/openhands/tools/file-editor",
+        "version": "1.0.0"
+      },
+      "config": {
+        "schema_ref": "uenv://schemas/vnext/ToolConfig",
+        "data": {
+          "timeout_ms": 30000,
+          "max_preview_bytes": 8192
+        }
+      }
+    },
+    {
+      "name": "task_tracker",
+      "implementation": {
+        "id": "agents/openhands/tools/task-tracker",
+        "version": "1.0.0"
+      },
+      "config": {
+        "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+        "data": {}
+      }
+    },
+    {
+      "name": "finish",
+      "implementation": {
+        "id": "agents/openhands/tools/finish",
+        "version": "1.0.0"
+      },
+      "config": {
+        "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+        "data": {}
+      }
+    }
+  ],
+  "backend": {
+    "implementation": {
+      "id": "backends/docker",
+      "version": "1.0.0"
+    },
+    "resources": {
+      "cpu_cores": 1,
+      "memory_bytes": 1073741824,
+      "process_limit": 64,
+      "disk_bytes": 1073741824
+    },
+    "config": {
+      "schema_ref": "uenv://schemas/vnext/ContainerBackendConfig",
+      "data": {}
+    }
+  },
+  "model": {
+    "endpoint": "http://localhost:9000/v1",
+    "model_id": "example",
+    "source": "simulated",
+    "credential_ref": "",
+    "generation": {
+      "temperature": 0,
+      "top_p": 1,
+      "max_output_tokens": 1024,
+      "stop": []
+    },
+    "max_transport_retries": 0
+  },
+  "limits": {
+    "total_timeout_ms": 300000,
+    "finalize_reserve_ms": 120000,
+    "max_generations": 30,
+    "max_tool_calls": 60,
+    "max_total_output_tokens": 32768
+  },
+  "runtime": {
+    "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "retry": {
+    "max_attempts": 1,
+    "initial_backoff_ms": 500,
+    "max_backoff_ms": 5000
+  },
+  "trajectory_retention_days": 7,
+  "schema_version": "vnext.3",
+  "environment": {
+    "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+    "data": {}
+  }
+}

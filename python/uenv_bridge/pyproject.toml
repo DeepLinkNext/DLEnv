@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uenv-bridge"
+version = "0.2.0"
+description = "Unified UEnv submission client"
+requires-python = ">=3.11"
+dependencies = ["uenv-sdk[grpc]==0.1.0", "grpcio>=1.80,<2", "PyYAML>=6,<7"]
+
+[project.optional-dependencies]
+web = ["aiohttp>=3.12,<4"]
+training = ["aiohttp>=3.12,<4"]
+
+[project.scripts]
+uenv = "uenv.bridge.commands:main"
+uenv-bridge = "uenv.bridge.cli:main"
+uenv-web = "uenv.bridge.web:main"
+uenv-evaluate = "uenv.bridge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"uenv.bridge" = ["web_assets/*"]

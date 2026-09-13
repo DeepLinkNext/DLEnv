@@ -1,0 +1,1 @@
+{"id": "demo-scitab", "claim": "A exceeds B.", "paper": "Synthetic paper", "paper_id": "paper-1", "table_id": "table-1", "table_caption": "Values", "table_column_names": ["A", "B"], "table_content_values": [["2", "1"]], "label": "supports"}

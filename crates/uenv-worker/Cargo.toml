@@ -1,0 +1,30 @@
+[package]
+autobins = false
+name = "uenv-worker"
+version = "0.1.0"
+edition = "2024"
+description = "UEnv Worker - Execute environment episodes"
+
+[[bin]]
+name = "uenv-worker"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+uenv-common = { path = "../uenv-common" }
+uenv-contracts = { path = "../uenv-contracts" }
+uenv-runtime = { path = "../uenv-runtime" }
+tokio = { version = "1", features = ["full"] }
+tonic = { version = "0.14", features = ["tls-ring", "tls-native-roots"] }
+tonic-health = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+futures = "0.3"
+tokio-stream = { version = "0.1", features = ["net"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+uenv-server = { path = "../uenv-server" }
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"

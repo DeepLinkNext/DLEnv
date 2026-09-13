@@ -1,0 +1,15 @@
+/tmp/
+/core/target/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+/temp/
+/output/
+/scripts/**/logs/
+/scripts/**/output/
+/AGENTS.md
+/logs/*
+/data/
+!/logs/README.md
+!/logs/curated/
+!/logs/curated/**

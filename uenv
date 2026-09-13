@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+"""Source checkout entry point; identical to the installed SDK command."""
+from uenv.bridge.commands import main
+
+if __name__ == "__main__":
+    main()

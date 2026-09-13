@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "uenv://schemas/vnext/ProcessBackendConfig",
+  "type": "object",
+  "description": "进程任务后端；无容器镜像",
+  "additionalProperties": false,
+  "properties": {
+    "runtime_profile": {
+      "type": "string",
+      "description": "管理员预注册的本机依赖配置名；不得改变平台安全底线或计划中的 internet_access"
+    }
+  },
+  "required": [
+    "runtime_profile"
+  ]
+}

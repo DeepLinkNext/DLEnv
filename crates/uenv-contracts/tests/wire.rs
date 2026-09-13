@@ -1,0 +1,131 @@
+use serde_json::Value;
+use serde_json::json;
+use uenv_contracts::ContractSchema;
+use uenv_contracts::protocol;
+use uenv_contracts::wire;
+
+#[test]
+fn preserves_optional_presence_and_64_bit_values() {
+    let schema = ContractSchema::bundled();
+    let value = json!({"worker_id":"worker","timestamp_ms":9007199254740993i64,"active_leases":[],"available_slots":0,"draining":false});
+    let encoded: protocol::Heartbeat = wire::from_json("Heartbeat", &value, &schema).unwrap();
+    assert_eq!(
+        wire::to_json("Heartbeat", &encoded, &schema).unwrap(),
+        value
+    );
+    assert!(wire::to_json("Heartbeat", &protocol::Heartbeat::default(), &schema).is_err());
+    let cursor = json!({"run_id":"run","limit":1});
+    let encoded: protocol::CursorRequest =
+        wire::from_json("CursorRequest", &cursor, &schema).unwrap();
+    let decoded = wire::to_json("CursorRequest", &encoded, &schema).unwrap();
+    assert_eq!(decoded, cursor);
+    assert_eq!(decoded.get("after_sequence"), None::<&Value>);
+}
+
+#[test]
+fn rejects_unknown_fields_before_serialization() {
+    let schema = ContractSchema::bundled();
+    let value = json!({"run_id":"run","limit":1,"env_type":"qa"});
+    assert!(wire::from_json::<protocol::CursorRequest>("CursorRequest", &value, &schema).is_err());
+}
+
+#[test]
+fn json_business_integers_are_lossless_above_ieee_double_precision() {
+    let mut schema = uenv_contracts::ContractSchema::bundled();
+    schema.register_extension(serde_json::json!({"$id":"urn:test:integer","type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false})).unwrap();
+    let value =
+        serde_json::json!({"schema_ref":"urn:test:integer","data":{"value":9007199254740993u64}});
+    let encoded: uenv_contracts::protocol::TypedConfig =
+        uenv_contracts::wire::from_json("TypedConfig", &value, &schema).unwrap();
+    assert_eq!(
+        uenv_contracts::wire::to_json("TypedConfig", &encoded, &schema).unwrap(),
+        value
+    );
+}
+
+#[test]
+fn execution_plan_digest_survives_protobuf_roundtrip() {
+    use std::path::Path;
+    use uenv_contracts::ContractSchema;
+    use uenv_contracts::digest;
+    use uenv_contracts::protocol;
+    use uenv_contracts::wire;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/contracts");
+    let mut schema = ContractSchema::bundled();
+    for entry in std::fs::read_dir(root.join("packages/gsm8k/schemas")).unwrap() {
+        schema
+            .register_extension(
+                serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap(),
+            )
+            .unwrap();
+    }
+    let mut plan: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(root.join("episodes/gsm8k/execution_plan.json")).unwrap(),
+    )
+    .unwrap();
+    plan.as_object_mut().unwrap().remove("plan_digest");
+    let expected = digest(&plan).unwrap();
+    plan["plan_digest"] = serde_json::json!(expected);
+    let encoded: protocol::ExecutionPlan =
+        wire::from_json("ExecutionPlan", &plan, &schema).unwrap();
+    let mut decoded = wire::to_json("ExecutionPlan", &encoded, &schema).unwrap();
+    decoded.as_object_mut().unwrap().remove("plan_digest");
+    assert_eq!(digest(&decoded).unwrap(), expected);
+}
+
+#[test]
+fn result_contract_compiles() {
+    let result = json!({"run_id":"run","episode_id":"episode","attempt_id":1,"task_id":"task","execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":1,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+    ContractSchema::bundled()
+        .validate("EpisodeResult", &result)
+        .unwrap();
+}
+
+#[test]
+fn every_core_schema_compiles() {
+    let root: Value =
+        serde_json::from_str(include_str!("../../../contracts/uenv.schema.json")).unwrap();
+    let schema = ContractSchema::bundled();
+    for name in root["$defs"].as_object().unwrap().keys() {
+        if let Err(error) = schema.validate(name, &json!({})) {
+            assert_ne!(error.code, "INVALID_REGISTERED_SCHEMA", "{name}");
+        }
+    }
+}
+
+#[test]
+fn optional_lists_preserve_absence_empty_and_values() {
+    let schema = ContractSchema::bundled();
+    let mut result = json!({"run_id":"run","episode_id":"episode","attempt_id":1,"task_id":"task","execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":1,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+    for answer in [
+        None,
+        Some(json!([])),
+        Some(json!([{"kind":"text","text":"answer"}])),
+    ] {
+        if let Some(answer) = answer {
+            result["final_answer"] = answer;
+        }
+        let encoded: protocol::EpisodeResult =
+            wire::from_json("EpisodeResult", &result, &schema).unwrap();
+        assert_eq!(
+            wire::to_json("EpisodeResult", &encoded, &schema).unwrap(),
+            result
+        );
+    }
+    let mut score = json!({"status":"ok","success":true,"metrics":[],"reward":1,"evidence":[],"scorer":{"id":"datasets/test","version":"1.0.0","digest":format!("sha256:{}","0".repeat(64))}});
+    for rewards in [
+        None,
+        Some(json!([])),
+        Some(json!([{"generation_id":"g1","reward":1}])),
+    ] {
+        if let Some(rewards) = rewards {
+            score["generation_rewards"] = rewards;
+        }
+        let encoded: protocol::ScoreResult =
+            wire::from_json("ScoreResult", &score, &schema).unwrap();
+        assert_eq!(
+            wire::to_json("ScoreResult", &encoded, &schema).unwrap(),
+            score
+        );
+    }
+}

@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UEnv 运行与轨迹</title><link rel="stylesheet" href="/assets/style.css">
+<main><header><h1>UEnv 运行与轨迹</h1><p>提交任务、查看进度和读取结果，均使用 Bridge 的统一接口。</p></header>
+<label>访问令牌 <input id="token" type="password" autocomplete="off" placeholder="当前用户的 Server 令牌"></label>
+<p class="note">令牌只保留在当前页面内存中。刷新页面后需要重新填写。</p>
+<section><h2>提交运行</h2><label>RunSpec（YAML 或 JSON，与 CLI / Python SDK 相同）<textarea id="run" rows="9" spellcheck="false"></textarea></label>
+<label>标准化样本（JSONL，每行一个样本）<textarea id="samples" rows="6" spellcheck="false"></textarea></label>
+<p class="note">原始样本先通过数据集包的 DatasetAdapter 准备；页面直接提交标准化样本，不执行上传的代码。</p>
+<button id="submit">提交运行</button></section>
+<section><h2>我的运行</h2><button id="refresh">刷新列表</button> <button id="more" hidden>下一页</button><div id="runs"></div></section>
+<section id="detail" hidden><h2>运行详情</h2><pre id="status"></pre><button id="refresh-detail">刷新状态与结果</button> <button id="cancel">取消运行</button>
+<div id="results"></div><button id="more-results" hidden>更多结果</button></section>
+<section id="trace-section" hidden><h2>轨迹</h2><button id="download">下载轨迹 JSON</button><pre id="trace"></pre></section>
+<p id="message" role="status" aria-live="polite"></p></main><script src="/assets/app.js" defer></script></html>

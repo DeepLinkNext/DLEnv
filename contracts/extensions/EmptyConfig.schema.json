@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "uenv://schemas/vnext/EmptyConfig",
+  "type": "object",
+  "description": "无额外参数",
+  "additionalProperties": false,
+  "properties": {},
+  "required": []
+}

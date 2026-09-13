@@ -1,0 +1,2036 @@
+"""Opt-in tests of the actual default binaries; only the LLM is simulated.
+
+Provision UENV_SERVICE_TEST_ROOT/rootfs-python with Python, the SDK and the
+GSM8K package first. The test starts no system service and uses ephemeral ports.
+"""
+
+from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import json
+import hashlib
+from contextlib import ExitStack, nullcontext
+import os
+import re
+import secrets
+import signal
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+import urllib.error
+import yaml
+import grpc
+
+from uenv.bridge import UEnvClient
+from uenv.sdk import SchemaRegistry
+
+ROOT = Path(__file__).resolve().parents[2]
+BINARIES = Path(os.environ.get("UENV_SERVICE_BIN_DIR", ROOT / "target/debug")).resolve()
+TOOLS = Path(os.environ.get("UENV_TEST_TOOLS_ROOT", ROOT / ".tools")).resolve()
+
+
+def reserve_ports(stack, count):
+    listeners = [stack.enter_context(socket.socket()) for _ in range(count)]
+    for listener in listeners:
+        listener.bind(("127.0.0.1", 0))
+    return listeners
+
+
+def stop_managed_test_workers(directory, machine):
+    """Stop only instances whose unit, executable and config belong to this fixture."""
+    root = Path(machine["work_directory"]).resolve()
+    expected_program = (directory / "programs/uenv-worker").resolve()
+    if not root.is_dir():
+        return
+    for instance in root.iterdir():
+        if not re.fullmatch(r"managed-[0-9a-f]{32}", instance.name):
+            continue
+        unit = "uenv-" + instance.name + ".service"
+        state = subprocess.run(
+            ["systemctl", "show", "--property=MainPID", "--value", unit],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        pid = int(state.stdout.strip() or "0")
+        if not pid:
+            continue
+        process = Path("/proc") / str(pid)
+        try:
+            executable = (process / "exe").resolve(strict=True)
+            argv = (process / "cmdline").read_bytes().split(b"\0")
+            cgroup = (process / "cgroup").read_text()
+        except FileNotFoundError:
+            continue
+        if (
+            executable != expected_program
+            or len(argv) < 3
+            or argv[1] != b"--config"
+            or not Path(os.fsdecode(argv[2]))
+            .resolve()
+            .is_relative_to(instance.resolve())
+            or ("/" + unit + "/") not in cgroup
+        ):
+            raise RuntimeError("Refuse to stop a unit outside this managed test")
+        subprocess.run(["systemctl", "stop", unit], check=True, timeout=90)
+
+
+@unittest.skipUnless(
+    os.environ.get("UENV_SERVICE_TEST_ROOT"), "Requires prepared isolated role rootfs"
+)
+class UnifiedServices(unittest.TestCase):
+    @unittest.skipUnless(
+        os.environ.get("UENV_DOCKER_TEST_IMAGE"),
+        "Requires dedicated Docker and digest-pinned Python image",
+    )
+    def test_same_dataset_uses_docker_with_the_unified_scoring_path(self):
+        self.run_case(cancel=False, docker=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_DOCKER_TEST_IMAGE"),
+        "Requires dedicated Docker and digest-pinned Python image",
+    )
+    def test_docker_restart_recovers_owned_container_and_does_not_regenerate(self):
+        self.run_case(cancel=False, docker=True, restart=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_DOCKER_TEST_IMAGE")
+        and os.environ.get("UENV_MANAGED_TEST"),
+        "Requires dedicated Docker and systemd test resources",
+    )
+    def test_managed_docker_worker_shares_capacity_and_cleanup_accounting(self):
+        self.run_case(cancel=False, docker=True, managed=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_PODMAN_TEST_IMAGE"), "Requires dedicated Podman"
+    )
+    def test_podman_environment_and_private_harness_use_same_backend(self):
+        self.run_case(cancel=False, podman=True, harness=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_PODMAN_TEST_IMAGE"), "Requires dedicated Podman"
+    )
+    def test_podman_worker_restart_recovers_without_regeneration(self):
+        self.run_case(cancel=False, podman=True, restart=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_PODMAN_TEST_IMAGE")
+        and os.environ.get("UENV_MANAGED_TEST"),
+        "Requires dedicated Podman and managed-worker test resources",
+    )
+    def test_managed_podman_worker_uses_same_capacity_and_cleanup(self):
+        self.run_case(cancel=False, podman=True, managed=True)
+
+    def test_external_service_tool_uses_real_isolation_and_network(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"network-ok")
+
+        service = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=service.serve_forever, daemon=True)
+        thread.start()
+        try:
+            self.run_case(cancel=False, packaged=True,
+                external_service_url=f"http://127.0.0.1:{service.server_port}/")
+        finally:
+            service.shutdown()
+            service.server_close()
+            thread.join(timeout=3)
+
+    def test_bridge_server_worker_scoring_and_legacy_rejection(self):
+        self.run_case(cancel=False)
+
+    def test_run_status_and_whole_run_cancellation_use_same_public_service(self):
+        self.run_case(cancel=True, whole_run=True)
+
+    def test_cancel_during_model_generation_cleans_and_returns(self):
+        self.run_case(cancel=True)
+
+    def test_raw_dataset_adapter_uses_the_same_cli_and_worker_path(self):
+        self.run_case(cancel=False, cli=True, raw=True)
+
+    def test_cli_uses_the_public_run_template(self):
+        self.run_case(cancel=False, cli=True)
+
+    def test_worker_restart_recovers_without_model_reexecution(self):
+        self.run_case(cancel=False, restart=True)
+
+    def test_worker_sigterm_drains_with_a_live_health_watch(self):
+        self.run_case(cancel=False, shutdown=True, terminate=True)
+
+    def test_worker_shutdown_drains_and_reports_before_exit(self):
+        self.run_case(cancel=False, shutdown=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_OPENHANDS_TEST"),
+        "Requires pinned OpenHands/MCP dependencies in the role rootfs",
+    )
+    def test_real_openhands_mcp_and_native_tools_share_worker_step(self):
+        self.run_case(cancel=False, openhands=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_OPENHANDS_TEST") and os.environ.get("UENV_DOCKER_TEST"),
+        "Requires prepared OpenHands/MCP and a dedicated Docker daemon",
+    )
+    def test_real_openhands_with_docker_environment_uses_the_same_tools_and_scoring(
+        self,
+    ):
+        self.run_case(cancel=False, openhands=True, docker=True, process_scoring=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_DOCKER_TEST") and os.environ.get("UENV_DOCKER_TEST_TAG"),
+        "Requires a dedicated registry image tag",
+    )
+    def test_image_tag_is_pinned_outside_transaction_and_replay_keeps_digest(self):
+        self.run_case(cancel=False, docker=True, portable=True, image_tag=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_OPENHANDS_TEST"),
+        "Requires pinned OpenHands/MCP dependencies in the role rootfs",
+    )
+    def test_generation_scoring_through_real_scorer_process(self):
+        self.run_case(cancel=False, openhands=True, process_scoring=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_MANAGED_TEST"),
+        "Requires permission for dedicated systemd test units",
+    )
+    def test_managed_worker_scales_from_zero_and_stops_after_result_ack(self):
+        self.run_case(cancel=False, managed=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_MANAGED_TEST"),
+        "Requires permission for dedicated systemd test units",
+    )
+    def test_server_restart_reuses_managed_worker_and_reservation(self):
+        self.run_case(cancel=False, managed=True, server_restart=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_DOCKER_TEST_IMAGE"), "Requires dedicated Docker"
+    )
+    def test_docker_harness_uses_private_workspace_and_same_image(self):
+        self.run_case(cancel=False, harness=True, docker=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_DOCKER_TEST_IMAGE"), "Requires dedicated Docker"
+    )
+    def test_docker_swe_repository_and_private_grading(self):
+        self.run_case(cancel=False, repository=True, docker=True)
+
+    def test_harness_uses_private_workspace_after_candidate_freeze(self):
+        self.run_case(cancel=False, harness=True)
+
+    def test_swe_repository_prepare_patch_hidden_test_and_python_score(self):
+        self.run_case(cancel=False, repository=True)
+
+    def test_dscodebench_reference_and_tests_execute_in_private_harness(self):
+        self.run_case(cancel=False, dscodebench=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_PORTABLE_TEST"), "Requires portable runtime"
+    )
+    def test_process_task_root_does_not_need_platform_python_or_packages(self):
+        self.run_case(cancel=False, portable=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_PORTABLE_TEST")
+        and os.environ.get("UENV_PYTHON310_TEST_IMAGE"),
+        "Requires dedicated Python 3.10 Docker image",
+    )
+    def test_python310_task_image_runs_python312_roles_and_original_test_python(self):
+        self.run_case(cancel=False, portable=True, docker=True, harness=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_SSH_DEPLOYMENT_TEST")
+        and os.environ.get("UENV_MANAGED_TEST"),
+        "Requires dedicated SSH deployment test permission",
+    )
+    def test_managed_worker_lifecycle_over_verified_ssh(self):
+        from tests.fixtures.hosts.ssh_endpoint import SSHDeploymentEndpoint
+
+        with SSHDeploymentEndpoint(Path(os.environ["UENV_SERVICE_TEST_ROOT"])) as ssh:
+            self.run_case(cancel=False, managed=True, ssh=ssh)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_PORTABLE_TEST")
+        and os.environ.get("UENV_PYTHON310_TEST_IMAGE"),
+        "Requires dedicated Python 3.10 Docker image",
+    )
+    def test_dscodebench_uses_task_python_instead_of_platform_interpreter(self):
+        self.run_case(cancel=False, portable=True, docker=True, dscodebench=True)
+
+    def test_trajectory_expiry_keeps_score_evidence_readable(self):
+        self.run_case(cancel=False, harness=True, expire_trajectory=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_COLD_PODMAN_TEST_IMAGE")
+        and os.environ.get("UENV_PORTABLE_TEST"),
+        "Requires a deliberately absent Podman image and portable runtime",
+    )
+    def test_worker_downloads_missing_pinned_image_before_execution(self):
+        from unittest.mock import patch
+
+        engine = Path(os.environ["UENV_SERVICE_TEST_ROOT"]) / "pdm/podman"
+        image = os.environ["UENV_COLD_PODMAN_TEST_IMAGE"]
+        self.assertIn("@sha256:", image)
+        before = subprocess.run(
+            [str(engine), "image", "inspect", image], capture_output=True, timeout=10
+        )
+        self.assertNotEqual(before.returncode, 0, "Requires a cold image cache")
+        with patch.dict(os.environ, {"UENV_PODMAN_TEST_IMAGE": image}):
+            self.run_case(
+                cancel=False, portable=True, podman=True, harness=True, cold_image=True
+            )
+        after = subprocess.run(
+            [str(engine), "image", "inspect", image], capture_output=True, timeout=10
+        )
+        self.assertEqual(after.returncode, 0)
+
+    def run_case(
+        self,
+        cancel,
+        cli=False,
+        restart=False,
+        shutdown=False,
+        openhands=False,
+        process_scoring=False,
+        managed=False,
+        server_restart=False,
+        raw=False,
+        terminate=False,
+        docker=False,
+        podman=False,
+        image_tag=False,
+        cold_image=False,
+        whole_run=False,
+        hub=None,
+        hub_dataset=None,
+        packaged=False,
+        auto_sync=False,
+        harness=False,
+        repository=False,
+        dscodebench=False,
+        workspace_tools=False,
+        portable=False,
+        ssh=None,
+        expire_trajectory=False,
+        external_service_url=None,
+    ):
+        test_root = Path(os.environ["UENV_SERVICE_TEST_ROOT"]).resolve()
+        from uenv.sdk.package_release import install_release
+
+        repository_case = None
+        code_assets = []
+        if dscodebench:
+            harness = True
+            for filename in ("ds_001_test.py", "ds_001_ground_truth.py"):
+                content = (
+                    ROOT / "tests/fixtures/code/benchmark/stdlib" / filename
+                ).read_bytes()
+                if portable and filename.endswith("_test.py"):
+                    content = content.replace(
+                        b"def test_case_input_generator(n=200):",
+                        b"def test_case_input_generator(n=200):\n    import sys\n    assert sys.version_info[:2] == (3, 10)",
+                    )
+                digest = "sha256:" + hashlib.sha256(content).hexdigest()
+                code_assets.append(
+                    (
+                        {
+                            "uri": "uenv-file://" + digest,
+                            "digest": digest,
+                            "size_bytes": len(content),
+                            "media_type": "text/x-python",
+                        },
+                        content,
+                    )
+                )
+        if repository:
+            from tests.fixtures.hosts.repository_case import build_case
+
+            repository_case = build_case()
+            harness = True
+        library = test_root / "rootfs-python/opt/uenv/python"
+        # Refresh only the SDK source, never the platform's mounted system dirs.
+        shutil.copytree(
+            ROOT / "python/uenv_sdk/src/uenv/sdk",
+            library / "uenv/sdk",
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        shutil.copytree(
+            ROOT / "python/uenv_worker/src/uenv/worker",
+            library / "uenv/worker",
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        with tempfile.TemporaryDirectory(dir=test_root) as publication:
+            source = ROOT / (
+                "packages/datasets/swe_verified"
+                if repository
+                else "packages/datasets/dscodebench"
+                if dscodebench
+                else "packages/datasets/gsm8k"
+            )
+            if process_scoring or (harness and not repository and not dscodebench):
+                source = Path(publication) / "source"
+                shutil.copytree(
+                    ROOT / "packages/datasets/gsm8k",
+                    source,
+                    ignore=shutil.ignore_patterns("__pycache__", "build", "*.egg-info"),
+                )
+                shutil.copyfile(
+                    ROOT
+                    / (
+                        "tests/fixtures/hosts/harness_scorer.py"
+                        if harness
+                        else "tests/fixtures/hosts/generation_scorer.py"
+                    ),
+                    source / "src/gsm8k/scorer.py",
+                )
+                if harness:
+                    shutil.copyfile(ROOT / "tests/fixtures/hosts/service_harness.py", source / "src/gsm8k/evaluation.py")
+                    declaration = source / "dataset.yaml"
+                    declaration.write_text(declaration.read_text().replace(
+                        "  scorer:", "  evaluation: gsm8k.evaluation:evaluate\n  scorer:"))
+                    model_file = source / "src/gsm8k/models.py"
+                    model_file.write_text(
+                        model_file.read_text().replace(
+                            "from uenv.sdk import Field, UEnvModel",
+                            "from uenv.sdk import Field, UEnvModel, EvaluationPlan",
+                        )
+                        + "\n    evaluation_plan: EvaluationPlan\n"
+                    )
+            # Publication imports author code in a separate trusted process;
+            # runtime roles later import exclusively the verified installed wheel.
+            code = "from uenv.sdk.package_release import build_release; import json,sys; print(json.dumps(build_release(sys.argv[1],sys.argv[2])))"
+            built = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    code,
+                    str(source),
+                    str(Path(publication) / "release"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=150,
+                check=True,
+            )
+            component = json.loads(built.stdout.splitlines()[-1])
+            if hub is None:
+                installed = install_release(
+                    Path(publication) / "release",
+                    test_root / "rootfs-python/packages/releases",
+                    component,
+                )
+            else:
+                hub.publish_package(Path(publication) / "release", component)
+                installed, component = hub.install_package(
+                    component, test_root / "rootfs-python/packages/hub-releases"
+                )
+        package_directory = (
+            "/" + installed.relative_to(test_root / "rootfs-python").as_posix()
+        )
+        plan = json.loads(
+            (
+                ROOT / "tests/fixtures/contracts/episodes/gsm8k/execution_plan.json"
+            ).read_text()
+        )
+        batch = json.loads(
+            (
+                ROOT / "tests/fixtures/contracts/episodes/gsm8k/batch_request.json"
+            ).read_text()
+        )
+        plan["dataset_package"] = deepcopy(component)
+        batch["run_spec"]["dataset_package"] = deepcopy(component)
+        manifest = json.loads((installed / "manifest.json").read_text())
+        plan["internet_access"] = manifest["internet_access"]
+        schemas = [
+            json.loads((installed / ref["uri"]).read_text())
+            for ref in manifest["schemas"]
+        ]
+        if docker or podman:
+            if docker and podman:
+                raise ValueError("Choose one test backend")
+            plan["backend"]["implementation"] = {
+                "id": "backends/podman" if podman else "backends/docker",
+                "version": "1.0.0",
+                "digest": "sha256:" + "d" * 64,
+            }
+            plan["backend"]["config"] = {
+                "schema_ref": "uenv://schemas/vnext/ContainerBackendConfig",
+                "data": {},
+            }
+            batch["run_spec"]["backend"] = deepcopy(plan["backend"])
+            batch["run_spec"]["runtime"] = {
+                "image": os.environ[
+                    "UENV_PODMAN_TEST_IMAGE"
+                    if podman
+                    else "UENV_PYTHON310_TEST_IMAGE"
+                    if portable
+                    else "UENV_DOCKER_TEST_IMAGE"
+                ]
+            }
+        if image_tag:
+            batch["run_spec"]["runtime"]["image"] = os.environ["UENV_DOCKER_TEST_TAG"]
+        if harness:
+            evaluation_plan = {
+                "setup_argv": [],
+                "test_argv": ["python3", "-c", "print(2+3)"],
+                "cwd": "/workspace",
+                "timeout_ms": 12000,
+            }
+            if portable and docker:
+                evaluation_plan["test_argv"] = [
+                    "python3",
+                    "-c",
+                    "import sys; assert sys.version_info[:2] == (3, 10); print(2+3)",
+                ]
+            if repository:
+                from uenv.sdk.data_preparation import normalize_rows
+                from uenv.sdk.package_loader import load_package
+
+                package = load_package(ROOT / "packages/datasets/swe_verified")
+                evaluation_plan["setup_argv"] = [["python3", "-c",
+                    "from pathlib import Path; assert Path('provisioned').exists(); "
+                    "assert 'left + right' in Path('calc.py').read_text(); "
+                    "assert not Path('hidden_test.py').exists(); Path('installed').touch()"]]
+                evaluation_plan["pre_test_argv"] = [["python3", "-c",
+                    "from pathlib import Path; assert Path('installed').exists(); "
+                    "assert Path('hidden_test.py').exists()"]]
+                evaluation_plan["test_argv"] = ["python3", "hidden_test.py"]
+                row = {
+                    "benchmark_variant": "verified",
+                    "instance_id": "synthetic-repo",
+                    "problem_statement": "Fix add to return the sum.",
+                    "setup_argv": [["python3", "-c", "from pathlib import Path; Path('provisioned').touch()"]],
+                    "repo": "test/repo",
+                    "base_commit": repository_case["base_commit"],
+                    "workspace_path": "/workspace",
+                    "runtime_assets": [repository_case["public_ref"]],
+                    "test_patch": repository_case["private_ref"],
+                    "FAIL_TO_PASS": ["hidden_test.py::test_add"],
+                    "PASS_TO_PASS": [],
+                    "evaluation_plan": evaluation_plan,
+                }
+                sample = list(
+                    normalize_rows(
+                        package,
+                        {
+                            "id": "synthetic-repository",
+                            "revision": "fixture-v1",
+                            "split": "test",
+                            "subset": "",
+                        },
+                        [row],
+                    )
+                )[0]
+                batch["episodes"][0]["task"] = sample["task"]
+                batch["episodes"][0]["private_data"] = sample["private_data"]
+                plan["task"] = deepcopy(sample["task"])
+                plan["private_data"] = deepcopy(sample["private_data"])
+            if dscodebench:
+                from uenv.sdk.data_preparation import normalize_rows
+                from uenv.sdk.package_loader import load_package
+
+                evaluation_plan["test_argv"] = []
+                row = {
+                    "problem_id": "ds_001",
+                    "code_problem": "Implement add(a, b).",
+                    "library": "stdlib",
+                    "entry_point": "add",
+                    "tests": code_assets[0][0],
+                    "reference_solution": code_assets[1][0],
+                    "num_tests": 20,
+                    "test_seed": 42,
+                    "evaluation_plan": evaluation_plan,
+                }
+                sample = list(
+                    normalize_rows(
+                        load_package(ROOT / "packages/datasets/dscodebench"),
+                        {
+                            "id": "dscodebench-fixture",
+                            "revision": "fixture-v1",
+                            "split": "test",
+                            "subset": "",
+                        },
+                        [row],
+                    )
+                )[0]
+                batch["episodes"][0]["task"] = sample["task"]
+                batch["episodes"][0]["private_data"] = sample["private_data"]
+                plan["task"] = deepcopy(sample["task"])
+                plan["private_data"] = deepcopy(sample["private_data"])
+            batch["episodes"][0]["private_data"]["data"]["evaluation_plan"] = (
+                evaluation_plan
+            )
+            plan["private_data"]["data"]["evaluation_plan"] = evaluation_plan
+        if repository and hub is not None and hub_dataset is None:
+            # Publish the exact prepared sample and its attachments, then let the
+            # ordinary Bridge Hub preparation download/upload only those files.
+            from uenv.sdk.schema_registry import canonical_bytes
+
+            hub_dataset = deepcopy(batch["episodes"][0]["task"]["dataset"])
+            with tempfile.TemporaryDirectory(dir=test_root) as staging:
+                staging = Path(staging)
+                refs = []
+                for index, (reference, data) in enumerate(
+                    (
+                        (repository_case["public_ref"], repository_case["public"]),
+                        (repository_case["private_ref"], repository_case["hidden"]),
+                    )
+                ):
+                    path = staging / str(index)
+                    path.write_bytes(data)
+                    uploaded = hub.upload(path, media_type=reference["media_type"])
+                    self.assertEqual(uploaded["digest"], reference["digest"])
+                    refs.append(reference)
+                sample = {
+                    k: deepcopy(batch["episodes"][0][k])
+                    for k in ("task", "private_data")
+                }
+                path = staging / "samples.jsonl"
+                path.write_bytes(canonical_bytes(sample) + b"\n")
+                schema_paths = [installed / ref["uri"] for ref in manifest["schemas"]]
+                with self.assertRaisesRegex(ValueError, "HUB_HTTP_422"):
+                    hub.publish_data(hub_dataset, [path], schemas=schema_paths)
+                hub.publish_data(
+                    hub_dataset, [path], schemas=schema_paths, artifacts=refs
+                )
+        if openhands:
+            plan["backend"]["resources"]["memory_bytes"] = 2 * 1024**3
+            plan["backend"]["resources"]["process_limit"] = 256
+            batch["run_spec"]["backend"]["resources"] = deepcopy(plan["backend"]["resources"])
+        component_packages = []
+        extra_catalogs = []
+        from uenv.sdk.hub import package_catalog, package_installation
+
+        for role, source_name in (
+            (
+                "agent",
+                "packages/agents/openhands"
+                if openhands
+                else "packages/agents/plain_agent",
+            ),
+            (
+                "tools",
+                "packages/tools/workspace"
+                if workspace_tools
+                else "packages/tools/arithmetic",
+            ),
+        ):
+            if role == "tools" and not (packaged or openhands):
+                continue
+            with tempfile.TemporaryDirectory(dir=test_root) as publication:
+                release = Path(publication) / "release"
+                source_path = ROOT / source_name
+                if role == "tools" and external_service_url:
+                    source_path = Path(publication) / "source"
+                    shutil.copytree(ROOT / source_name, source_path,
+                        ignore=shutil.ignore_patterns("__pycache__", "build", "*.egg-info"))
+                    tool_file = source_path / "src/uenv_arithmetic/tools.py"
+                    contents = tool_file.read_text().replace('execution_scope="sandbox"', 'execution_scope="external_service"')
+                    contents = contents.replace("def add(left: int, right: int) -> int:",
+                        "def add(left: int, right: int, *, context) -> int:")
+                    contents = contents.replace("    return left + right",
+                        "    import urllib.request\n"
+                        "    assert not hasattr(context, 'session')\n"
+                        "    assert context.environment is None\n"
+                        "    with urllib.request.urlopen(" + repr(external_service_url) +
+                        ", timeout=context.remaining_timeout_ms()/1000) as reply:\n"
+                        "        assert reply.read() == b'network-ok'\n"
+                        "    return left + right")
+                    tool_file.write_text(contents)
+                built = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        code,
+                        str(source_path),
+                        str(release),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=150,
+                    check=True,
+                    env={
+                        **os.environ,
+                        "PYTHONPATH": str(library),
+                        "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+                        "DO_NOT_TRACK": "1",
+                        "OPENHANDS_SUPPRESS_BANNER": "1",
+                    },
+                )
+                identity = json.loads(built.stdout.splitlines()[-1])
+                if hub is None:
+                    path = install_release(release, test_root / "rootfs-python/packages/releases", identity)
+                else:
+                    hub.publish_package(release, identity)
+                    path, identity = hub.install_package(
+                        identity, test_root / "rootfs-python/packages/hub-releases"
+                    )
+            relative = (
+                "/" + path.relative_to(test_root / "rootfs-python").as_posix()
+            )
+            component_packages.append(
+                package_installation(path, identity, runtime_directory=relative)
+            )
+            generated = package_catalog(path, identity)
+            extra_catalogs.append(generated)
+            schemas.extend(generated["schemas"])
+            if role == "agent":
+                config = (
+                    {
+                        "schema_ref": "uenv://schemas/vnext/OpenHandsAgentConfig",
+                        "data": {"system_prompt": "Use calculate, then finish."},
+                    }
+                    if openhands
+                    else {
+                        "schema_ref": "uenv://schemas/vnext/PlainAgentConfig",
+                        "data": {"history_policy": "full", "system_prompt": ""},
+                    }
+                )
+                plan["agent"] = {"implementation": identity, "config": config}
+                batch["run_spec"]["agent"] = deepcopy(plan["agent"])
+                native_exports = [
+                    c for c in generated["components"] if "tool" in c["roles"]
+                ]
+            else:
+                tool = next(
+                    c
+                    for c in generated["components"]
+                    if c["component"]["id"].endswith(
+                        "/terminal" if workspace_tools else "/add"
+                    )
+                )
+                plan["tools"] = [
+                    {
+                        "name": "calculate",
+                        "implementation": tool["component"],
+                        "config": {
+                            "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+                            "data": {},
+                        },
+                        "execution_scope": tool["tool"]["execution_scope"],
+                        "required_capabilities": tool["required_capabilities"],
+                    }
+                ]
+                batch["run_spec"]["tools"] = [
+                    {
+                        k: deepcopy(plan["tools"][0][k])
+                        for k in ("name", "implementation", "config")
+                    }
+                ]
+        if openhands:
+            exported = native_exports[0]
+            plan["tools"].append(
+                {
+                    "name": "finish",
+                    "implementation": exported["component"],
+                    "config": {
+                        "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+                        "data": {},
+                    },
+                    "execution_scope": "agent_state",
+                    "required_capabilities": [],
+                    "native_agent": plan["agent"]["implementation"],
+                }
+            )
+            batch["run_spec"]["tools"] = [
+                {k: deepcopy(b[k]) for k in ("name", "implementation", "config")}
+                for b in plan["tools"]
+            ]
+        if packaged or openhands:
+            batch["run_spec"]["limits"]["max_generations"] = 2
+            batch["run_spec"]["limits"]["max_tool_calls"] = 2 if openhands else 1
+        component_packages.insert(
+            0, package_installation(installed, component, runtime_directory=package_directory)
+        )
+        if auto_sync:
+            cache_name = "startup-" + secrets.token_hex(8)
+            for location in component_packages:
+                location["directory"] = (
+                    "/packages/"
+                    + cache_name
+                    + "/"
+                    + location["component"]["digest"].removeprefix("sha256:")
+                )
+                self.assertFalse(
+                    (
+                        test_root / "rootfs-python" / location["directory"].lstrip("/")
+                    ).exists()
+                )
+        tool_arguments = (
+            {
+                "argv": ["/bin/sh", "-c", "printf 5 > answer.txt; cat answer.txt"],
+                "cwd": ".",
+            }
+            if workspace_tools
+            else {"left": 2, "right": 3}
+        )
+        calls = []
+        model_entered = threading.Event()
+        release_model = threading.Event()
+
+        class Model(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                request = json.loads(
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                )
+                calls.append(request)
+                model_entered.set()
+                if cancel or restart or shutdown or server_restart:
+                    release_model.wait(30)
+                message = {
+                    "role": "assistant",
+                    "content": repository_case["candidate"]
+                    if repository
+                    else "def add(a, b):\n    return a + b"
+                    if dscodebench
+                    else "5",
+                }
+                finish_reason = "stop"
+                if openhands:
+                    name, arguments = (
+                        ("calculate", tool_arguments)
+                        if len(calls) == 1
+                        else ("finish", {"message": "5"})
+                    )
+                    message = {
+                        "role": "assistant",
+                        "content": "Use the selected tool.",
+                        "tool_calls": [
+                            {
+                                "id": f"call-{len(calls)}",
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": json.dumps(arguments),
+                                },
+                            }
+                        ],
+                    }
+                    finish_reason = "tool_calls"
+                if packaged and not openhands and len(calls) == 1:
+                    message = {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call-add",
+                                "type": "function",
+                                "function": {
+                                    "name": "calculate",
+                                    "arguments": json.dumps(tool_arguments),
+                                },
+                            }
+                        ],
+                    }
+                    finish_reason = "tool_calls"
+                message["reasoning_content"] = "retained reasoning"
+                body = json.dumps(
+                    {
+                        "id": f"model-{len(calls)}",
+                        "model": request["model"],
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": message,
+                                "finish_reason": finish_reason,
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 1,
+                            "completion_tokens": 1,
+                            "total_tokens": 2,
+                        },
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+        thread = threading.Thread(target=model.serve_forever, daemon=True)
+        thread.start()
+        processes, handles = [], []
+        with (
+            (
+                nullcontext(tempfile.mkdtemp(prefix="managed-services-", dir=test_root))
+                if managed
+                else tempfile.TemporaryDirectory(prefix="services-", dir=test_root)
+            ) as directory,
+            ExitStack() as port_reservations,
+        ):
+            directory = Path(directory)
+
+            def write(name, value, raw=False):
+                path = directory / name
+                path.write_text(value if raw else json.dumps(value))
+                path.chmod(0o600)
+                return str(path)
+
+            server_socket, worker_socket, metrics_socket = reserve_ports(
+                port_reservations, 3
+            )
+            server_port, worker_port, metrics_port = [
+                listener.getsockname()[1]
+                for listener in (server_socket, worker_socket, metrics_socket)
+            ]
+            metrics_token = secrets.token_hex(32)
+            metrics_key = write("metrics.key", metrics_token, raw=True)
+            server_endpoint, worker_endpoint = (
+                f"http://127.0.0.1:{server_port}",
+                f"http://127.0.0.1:{worker_port}",
+            )
+            client_token, worker_token = secrets.token_hex(32), secrets.token_hex(32)
+            key = write("dispatch.key", secrets.token_hex(32), raw=True)
+            token = write("worker.token", worker_token, raw=True)
+            components = []
+            for reference, roles, kind in [
+                (plan["dataset_package"], ["environment", "scorer"], None),
+                (plan["agent"]["implementation"], ["agent"], None),
+                (
+                    plan["backend"]["implementation"],
+                    ["backend"],
+                    "container" if docker or podman else "process",
+                ),
+            ]:
+                configurations = {
+                    role: (
+                        plan["environment"]
+                        if role == "environment"
+                        else plan["scoring"]["config"]
+                        if role == "scorer"
+                        else plan[role]["config"]
+                    )["schema_ref"]
+                    for role in roles
+                }
+                components.append(
+                    {
+                        "component": reference,
+                        "roles": roles,
+                        "role_config_schemas": configurations,
+                        "required_capabilities": [],
+                        "task_schemas": [plan["task"]["input"]["schema_ref"]],
+                        "private_schemas": [plan["private_data"]["schema_ref"]],
+                        "native_profiles": ["example-only"],
+                        "tool": None,
+                        "default_runtime": None,
+                        "requires_internet_access": False,
+                        "runtime_kind": kind,
+                        "supports_internet_access": kind is not None,
+                    }
+                )
+            from uenv.sdk.hub import package_catalog
+
+            generated = package_catalog(
+                installed, component, native_profiles=["example-only"]
+            )
+            components = generated["components"] + [
+                c for c in components if "environment" not in c["roles"]
+            ]
+            components = [c for c in components if "agent" not in c["roles"]]
+            for extra in extra_catalogs:
+                components.extend(extra["components"])
+            catalog = write(
+                "catalog.json",
+                {
+                    "components": components,
+                    "agent_profiles": [
+                        {"agent": plan["agent"]["implementation"], "required_names": []}
+                    ],
+                    "schemas": schemas,
+                },
+            )
+            config = write(
+                "server.json",
+                {
+                    "listen": f"127.0.0.1:{server_port}",
+                    "metrics": {
+                        "listen": f"127.0.0.1:{metrics_port}",
+                        "token_file": metrics_key,
+                    },
+                    "database": str(directory / "server.db"),
+                    "files": str(directory / "files"),
+                    "catalog": catalog,
+                    "clients": {
+                        "test-client": client_token,
+                        "other-client": "other-" + client_token,
+                    },
+                    "workers": {"test-worker": worker_token},
+                    "dispatch_key_file": key,
+                    "epoch": 1,
+                    "queue_capacity": 100,
+                    "tls": None,
+                },
+            )
+            if image_tag:
+                # The real engine wrapper verifies that image I/O holds no
+                # Server write transaction. It otherwise invokes real Docker.
+                engine = TOOLS / "docker/docker"
+                engine_probe = directory / "image-engine.py"
+                image_calls = directory / "image-pulls"
+                database = directory / "server.db"
+                engine_probe.write_text(
+                    "import sqlite3,sys,subprocess\n"
+                    "from pathlib import Path\n"
+                    "if sys.argv[1:3] == ['image','pull']:\n"
+                    f"    with sqlite3.connect({str(database)!r}, timeout=0.2) as db:\n"
+                    "        db.execute('BEGIN IMMEDIATE'); db.commit()\n"
+                    f"    with Path({str(image_calls)!r}).open('a') as log: log.write('pull\\n')\n"
+                    f"raise SystemExit(subprocess.call({[str(engine), '--host', 'unix://' + str(test_root / 'dkr/docker.sock')]!r} + sys.argv[1:]))\n"
+                )
+                server_config = json.loads(Path(config).read_text())
+                server_config["image_resolver"] = {
+                    "executable": str(Path(sys.executable).resolve()),
+                    "args": [str(engine_probe)],
+                    "allowed_registries": [
+                        os.environ["UENV_DOCKER_TEST_TAG"].split("/")[0]
+                    ],
+                }
+                Path(config).write_text(json.dumps(server_config))
+            sessions = (
+                test_root / "docker-sessions" / directory.name
+                if docker
+                else directory / "sessions"
+            )
+            sessions.mkdir()
+            worker_config = write(
+                "worker.json",
+                {
+                    "worker_id": "test-worker",
+                    "listen": f"127.0.0.1:{worker_port}",
+                    "endpoint": worker_endpoint,
+                    "server_endpoint": server_endpoint,
+                    "database": str(directory / "worker.db"),
+                    "files": str(directory / "files"),
+                    "catalog": catalog,
+                    "token_file": token,
+                    "dispatch_key_file": key,
+                    "epoch": 1,
+                    "capacity": 1,
+                    "capabilities": ["exec.v1", "filesystem.v1", "internet_access.v1"],
+                    "resource_capacity": plan["backend"]["resources"],
+                    "tls": None,
+                    "runtime": {
+                        "python": sys.executable,
+                        "role_python": "/usr/bin/python3",
+                        "platform_rootfs": str(test_root / "rootfs-python"),
+                        "session_directory": str(sessions),
+                        "process_profiles": {
+                            "example-only": {
+                                "rootfs": str(test_root / "rootfs-python"),
+                                "bubblewrap": str(TOOLS / "usr/bin/bwrap"),
+                                "cgroup_parent": "/sys/fs/cgroup",
+                            }
+                        },
+                        "component_packages": component_packages,
+                        "model_credentials_file": None,
+                    },
+                },
+            )
+            if auto_sync:
+                settings = json.loads(Path(worker_config).read_text())
+                hub_token = write("hub.token", hub.token, raw=True)
+                settings["runtime"]["hub"] = {
+                    "endpoint": hub.origin.geturl(),
+                    "token_file": hub_token,
+                }
+                Path(worker_config).write_text(json.dumps(settings))
+            if docker:
+                settings = json.loads(Path(worker_config).read_text())
+                settings["runtime"]["role_python"] = "python3"
+                settings["runtime"]["docker"] = {
+                    "executable": str(TOOLS / "docker/docker"),
+                    "socket": str(test_root / "dkr/docker.sock"),
+                    "bubblewrap": str(TOOLS / "usr/bin/bwrap"),
+                    "cgroup_parent": "/sys/fs/cgroup",
+                }
+                Path(worker_config).write_text(json.dumps(settings))
+            if podman:
+                settings = json.loads(Path(worker_config).read_text())
+                settings["runtime"]["role_python"] = "python3"
+                settings["runtime"]["podman"] = {
+                    "executable": str(test_root / "pdm/podman"),
+                    "bubblewrap": str(TOOLS / "usr/bin/bwrap"),
+                    "cgroup_parent": "/sys/fs/cgroup",
+                }
+                Path(worker_config).write_text(json.dumps(settings))
+            if portable:
+                settings = json.loads(Path(worker_config).read_text())
+                settings["runtime"]["role_python"] = "/opt/uenv/runtime/bin/python3"
+                settings["runtime"]["process_profiles"]["example-only"]["rootfs"] = str(
+                    test_root / "rootfs"
+                )
+                Path(worker_config).write_text(json.dumps(settings))
+            if managed:
+                # Deployment pins immutable binaries, as production versioned
+                # installations do. Concurrent cargo checks may replace target/.
+                program_directory = directory / "programs"
+                program_directory.mkdir()
+                for name in ("uenv-worker", "uenv-deploy-agent"):
+                    target = program_directory / name
+                    shutil.copyfile(BINARIES / name, target)
+                    target.chmod(0o500)
+                worker_program = program_directory / "uenv-worker"
+                template = json.loads(Path(worker_config).read_text())
+                for field in (
+                    "worker_id",
+                    "listen",
+                    "endpoint",
+                    "database",
+                    "token_file",
+                ):
+                    template.pop(field)
+                template["runtime"].pop("session_directory")
+                for profile in template["runtime"]["process_profiles"].values():
+                    profile.pop("cgroup_parent")
+                for engine in ("docker", "podman"):
+                    if engine in template["runtime"]:
+                        template["runtime"][engine].pop("cgroup_parent")
+                daemon_resources = {
+                    "cpu_cores": 0.5,
+                    "memory_bytes": 512 * 1024**2,
+                    "disk_bytes": 64 * 1024**2,
+                    "process_limit": 256,
+                }
+                machine_capacity = {
+                    "cpu_cores": 2,
+                    "memory_bytes": 2 * 1024**3,
+                    "disk_bytes": 2 * 1024**3,
+                    "process_limit": 512,
+                }
+                machine = {
+                    "id": "isolated-test",
+                    "ssh_target": None,
+                    "ssh_identity_file": None,
+                    "helper": str(program_directory / "uenv-deploy-agent"),
+                    "work_directory": str(
+                        test_root / "docker-sessions" / directory.name / "managed"
+                        if docker
+                        else directory / "managed"
+                    ),
+                    "worker_host": "127.0.0.1",
+                    "port_start": worker_port,
+                    "port_end": worker_port,
+                    "resource_capacity": machine_capacity,
+                }
+                if ssh is not None:
+                    machine["ssh_target"] = ssh.target
+                    machine["ssh_identity_file"] = str(ssh.identity)
+                server_settings = json.loads(Path(config).read_text())
+                server_settings["workers"] = {}
+                server_settings["scheduler"] = {
+                    "strategy": "least_loaded",
+                    "schedule_retry_interval_ms": 30000,
+                }
+                server_settings["autoscaling"] = {
+                    "enabled": True,
+                    "min_workers": 0,
+                    "max_workers": 1,
+                    "scale_up_delay_ms": 0,
+                    "scale_down_idle_ms": 1000,
+                    "max_starting_workers": 1,
+                }
+                server_settings["deployment"] = {
+                    "machines": [machine],
+                    "worker": {
+                        "program": str(worker_program),
+                        "program_digest": "sha256:"
+                        + hashlib.sha256(worker_program.read_bytes()).hexdigest(),
+                        "config": template,
+                        "control_resources": daemon_resources,
+                    },
+                }
+                Path(config).write_text(json.dumps(server_settings))
+            try:
+                binaries = (
+                    [("uenv-server", config)]
+                    if managed
+                    else [("uenv-server", config), ("uenv-worker", worker_config)]
+                )
+                for executable, config_path in binaries:
+                    if executable == "uenv-server":
+                        server_socket.close()
+                        metrics_socket.close()
+                        if managed:
+                            worker_socket.close()
+                    else:
+                        worker_socket.close()
+                    log = (directory / (executable + ".log")).open("w+")
+                    handles.append(log)
+                    process = subprocess.Popen(
+                        [
+                            str(BINARIES / executable),
+                            "--config",
+                            config_path,
+                        ],
+                        stdout=log,
+                        stderr=log,
+                        env={
+                            **os.environ,
+                            **(ssh.environment if ssh is not None else {}),
+                        },
+                    )
+                    processes.append(process)
+                    # Do not accidentally accept a health response from another
+                    # process if our own listener failed to bind.
+                    target_port = (
+                        server_port if executable == "uenv-server" else worker_port
+                    )
+                    with grpc.insecure_channel(f"127.0.0.1:{target_port}") as startup:
+                        grpc.channel_ready_future(startup).result(timeout=20)
+                    self.assertIsNone(process.poll(), log.name)
+                with grpc.insecure_channel(f"127.0.0.1:{server_port}") as channel:
+                    grpc.channel_ready_future(channel).result(timeout=20)
+                    self.assertEqual(
+                        channel.unary_unary("/grpc.health.v1.Health/Check")(
+                            b"", timeout=2
+                        ),
+                        b"\x08\x01",
+                    )
+                    with self.assertRaises(grpc.RpcError) as legacy:
+                        channel.unary_unary(
+                            "/uenv.bridge.v1.AdapterCoreService/ExecuteBatch"
+                        )(b"", timeout=2)
+                    self.assertEqual(
+                        legacy.exception.code(), grpc.StatusCode.UNIMPLEMENTED
+                    )
+                if not managed:
+                    with grpc.insecure_channel(f"127.0.0.1:{worker_port}") as channel:
+                        grpc.channel_ready_future(channel).result(timeout=20)
+                        self.assertEqual(
+                            channel.unary_unary("/grpc.health.v1.Health/Check")(
+                                b"", timeout=2
+                            ),
+                            b"\x08\x01",
+                        )
+                        with self.assertRaises(grpc.RpcError) as legacy:
+                            list(
+                                channel.unary_stream(
+                                    "/uenv.worker.v1.WorkerGrpcService/DispatchEpisode"
+                                )(b"", timeout=2)
+                            )
+                        self.assertEqual(
+                            legacy.exception.code(), grpc.StatusCode.UNIMPLEMENTED
+                        )
+
+                registry = SchemaRegistry.bundled()
+                for schema in schemas:
+                    registry.register(schema)
+                run = deepcopy(batch["run_spec"])
+                run["model"]["endpoint"] = f"http://127.0.0.1:{model.server_port}/v1"
+                run["limits"]["total_timeout_ms"] = (
+                    120000 if cold_image else 60000 if openhands or managed else 20000
+                )
+                if openhands:
+                    run["model"]["model_id"] = "openai/gpt-4o-mini"
+                    run["limits"]["max_generations"] = 4
+                    run["limits"]["max_tool_calls"] = 4
+                run["retry"]["max_attempts"] = 1
+                run["limits"]["finalize_reserve_ms"] = 5000
+                samples = [
+                    {
+                        "task": batch["episodes"][0]["task"],
+                        "private_data": batch["episodes"][0]["private_data"],
+                    }
+                ]
+                if cli:
+                    public = deepcopy(run)
+                    public.pop("schema_version")
+                    public["environment"] = public["environment"]["data"]
+                    public["scoring"]["config"] = public["scoring"]["config"]["data"]
+                    for role in ("agent", "backend"):
+                        public[role]["config"] = public[role]["config"]["data"]
+                    run_path = directory / "run.yaml"
+                    run_path.write_text(yaml.safe_dump(public))
+                    samples_path = directory / "tasks.jsonl"
+                    samples_path.write_text(
+                        "".join(json.dumps(s) + "\n" for s in samples)
+                    )
+                    raw_arguments = []
+                    if raw:
+                        samples_path.write_text(
+                            json.dumps(
+                                {
+                                    "id": "raw-1",
+                                    "question": "There are 2 apples and 3 more arrive. How many apples?",
+                                    "answer": "Reasoning. #### 5",
+                                }
+                            )
+                            + "\n"
+                        )
+                        dataset_path = directory / "dataset.yaml"
+                        dataset_path.write_text(
+                            yaml.safe_dump(batch["episodes"][0]["task"]["dataset"])
+                        )
+                        raw_arguments = [
+                            "--raw-package",
+                            str(ROOT / "packages/datasets/gsm8k"),
+                            "--dataset",
+                            str(dataset_path),
+                        ]
+                    source_arguments = ["--samples", str(samples_path)]
+                    if hub is not None:
+                        selection_path = directory / "hub-selection.yaml"
+                        selection_path.write_text(
+                            yaml.safe_dump({"dataset": hub_dataset, "limit": 1})
+                        )
+                        source_arguments = [
+                            "--hub-selection",
+                            str(selection_path),
+                            "--hub-endpoint",
+                            hub.origin.geturl(),
+                        ]
+                    response = subprocess.run(
+                        [
+                            str(ROOT / ".venv/bin/uenv-bridge"),
+                            "--endpoint",
+                            server_endpoint,
+                            "--run",
+                            str(run_path),
+                            *source_arguments,
+                            "--index",
+                            catalog,
+                            "--wait",
+                            *raw_arguments,
+                        ],
+                        env={
+                            **os.environ,
+                            "UENV_TOKEN": client_token,
+                            **(
+                                {"UENV_HUB_TOKEN": hub.token} if hub is not None else {}
+                            ),
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(response.returncode, 0, response.stderr)
+                    result = json.loads(response.stdout.splitlines()[-1])
+                else:
+                    with UEnvClient(
+                        server_endpoint, token=client_token, registry=registry
+                    ) as bridge:
+                        upload_assets = list(code_assets)
+                        if repository and hub is None:
+                            upload_assets += [
+                                (
+                                    repository_case["public_ref"],
+                                    repository_case["public"],
+                                ),
+                                (
+                                    repository_case["private_ref"],
+                                    repository_case["hidden"],
+                                ),
+                            ]
+                        for index, (reference, data) in enumerate(upload_assets):
+                            path = directory / f"input-{index}"
+                            path.write_bytes(data)
+                            if index == 0:
+                                uploaded = subprocess.run(
+                                    [
+                                        sys.executable,
+                                        "-m",
+                                        "uenv.bridge.cli",
+                                        "--endpoint",
+                                        server_endpoint,
+                                        "--upload-file",
+                                        str(path),
+                                        "--media-type",
+                                        reference["media_type"],
+                                    ],
+                                    env={**os.environ, "UENV_TOKEN": client_token},
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=30,
+                                    check=True,
+                                )
+                                self.assertEqual(json.loads(uploaded.stdout), reference)
+                            self.assertEqual(
+                                bridge.upload_file(path, reference=reference), reference
+                            )
+                        prepared = (
+                            bridge.prepare_hub(
+                                run, hub=hub, dataset=hub_dataset, limit=1
+                            )
+                            if hub is not None
+                            else bridge.prepare(run, samples)
+                        )
+                        if upload_assets or repository:
+                            with UEnvClient(
+                                server_endpoint,
+                                token="other-" + client_token,
+                                registry=registry,
+                            ) as other:
+                                with self.assertRaises(grpc.RpcError) as forbidden:
+                                    other.submit_prepared(prepared)
+                                self.assertEqual(
+                                    forbidden.exception.code(),
+                                    grpc.StatusCode.PERMISSION_DENIED,
+                                )
+                            with sqlite3.connect(directory / "server.db") as db:
+                                self.assertEqual(
+                                    db.execute(
+                                        "SELECT count(*) FROM episodes"
+                                    ).fetchone()[0],
+                                    0,
+                                )
+                        receipt = bridge.submit_prepared(prepared)
+                        self.assertEqual(receipt, bridge.submit_prepared(prepared))
+                        listed = bridge.list_runs(limit=1)
+                        self.assertEqual(
+                            [item["run_id"] for item in listed["runs"]],
+                            [prepared["run_spec"]["run_id"]],
+                        )
+                        self.assertEqual(bridge.list_runs(limit=1, offset=1)["runs"], [])
+
+                        if image_tag:
+                            self.assertEqual(
+                                image_calls.read_text().splitlines(), ["pull"]
+                            )
+                            with sqlite3.connect(directory / "server.db") as database:
+                                stored_plan = json.loads(
+                                    database.execute(
+                                        "SELECT plan FROM episodes"
+                                    ).fetchone()[0]
+                                )
+                            self.assertIn("@sha256:", stored_plan["runtime"]["image"])
+                            self.assertEqual(
+                                prepared["run_spec"]["runtime"]["image"],
+                                os.environ["UENV_DOCKER_TEST_TAG"],
+                            )
+
+                        if server_restart:
+                            self.assertTrue(
+                                model_entered.wait(30),
+                                "Managed Agent did not reach model",
+                            )
+                            with sqlite3.connect(directory / "server.db") as db:
+                                previous_identity = json.loads(
+                                    db.execute(
+                                        "SELECT payload FROM managed_workers"
+                                    ).fetchone()[0]
+                                )["worker_id"]
+                                self.assertEqual(
+                                    db.execute(
+                                        "SELECT count(*) FROM dispatches WHERE released_at_ms IS NULL"
+                                    ).fetchone()[0],
+                                    1,
+                                )
+                            processes[0].kill()
+                            processes[0].wait(timeout=10)
+                            log = (directory / "server-restarted.log").open("w+")
+                            handles.append(log)
+                            processes.append(
+                                subprocess.Popen(
+                                    [
+                                        str(BINARIES / "uenv-server"),
+                                        "--config",
+                                        config,
+                                    ],
+                                    stdout=log,
+                                    stderr=log,
+                                )
+                            )
+                            with grpc.insecure_channel(
+                                f"127.0.0.1:{server_port}"
+                            ) as channel:
+                                grpc.channel_ready_future(channel).result(timeout=20)
+                            release_model.set()
+                        if cancel:
+                            self.assertTrue(
+                                model_entered.wait(10), "Agent did not reach model"
+                            )
+                            if whole_run:
+                                run_id = prepared["run_spec"]["run_id"]
+                                status = bridge.run_status(run_id)
+                                self.assertFalse(status["cancellation_requested"])
+                                self.assertEqual(
+                                    sum(
+                                        row["episode_count"] for row in status["counts"]
+                                    ),
+                                    1,
+                                )
+                                with UEnvClient(
+                                    server_endpoint, token="other-" + client_token
+                                ) as other:
+                                    with self.assertRaises(grpc.RpcError) as forbidden:
+                                        other.run_status(run_id)
+                                    self.assertEqual(
+                                        forbidden.exception.code(),
+                                        grpc.StatusCode.PERMISSION_DENIED,
+                                    )
+                                    with self.assertRaises(grpc.RpcError):
+                                        other.cancel_run(run_id)
+                                command = subprocess.run(
+                                    [
+                                        sys.executable,
+                                        "-m",
+                                        "uenv.bridge.cli",
+                                        "--endpoint",
+                                        server_endpoint,
+                                        "--status",
+                                        run_id,
+                                    ],
+                                    env={**os.environ, "UENV_TOKEN": client_token},
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=10,
+                                )
+                                self.assertEqual(command.returncode, 0, command.stderr)
+                                self.assertEqual(
+                                    json.loads(command.stdout)["run_id"], run_id
+                                )
+                                command = subprocess.run(
+                                    [
+                                        sys.executable,
+                                        "-m",
+                                        "uenv.bridge.cli",
+                                        "--endpoint",
+                                        server_endpoint,
+                                        "--cancel-run",
+                                        run_id,
+                                    ],
+                                    env={**os.environ, "UENV_TOKEN": client_token},
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=10,
+                                )
+                                self.assertEqual(command.returncode, 0, command.stderr)
+                                self.assertTrue(json.loads(command.stdout)["accepted"])
+                                bridge.cancel_run(run_id)
+                                self.assertTrue(
+                                    bridge.run_status(run_id)["cancellation_requested"]
+                                )
+                                self.assertEqual(
+                                    receipt, bridge.submit_prepared(prepared)
+                                )
+                            else:
+                                bridge.cancel(prepared["episodes"][0]["episode_id"])
+                        if restart or shutdown:
+                            self.assertTrue(
+                                model_entered.wait(10), "Agent did not reach model"
+                            )
+                            if restart:
+                                processes[1].kill()
+                                processes[1].wait(timeout=10)
+                                log = (directory / "worker-restarted.log").open("w+")
+                                handles.append(log)
+                                processes.append(
+                                    subprocess.Popen(
+                                        [
+                                            str(BINARIES / "uenv-worker"),
+                                            "--config",
+                                            worker_config,
+                                        ],
+                                        stdout=log,
+                                        stderr=log,
+                                    )
+                                )
+                            else:
+                                if terminate:
+                                    with grpc.insecure_channel(
+                                        f"127.0.0.1:{worker_port}"
+                                    ) as health_channel:
+                                        watch = health_channel.unary_stream(
+                                            "/grpc.health.v1.Health/Watch"
+                                        )(b"", timeout=30)
+                                        self.assertEqual(next(watch), b"\x08\x01")
+                                        processes[1].send_signal(signal.SIGTERM)
+                                        self.assertEqual(next(watch), b"\x08\x02")
+                                        # Leave Watch open: Worker must still exit and flush the result.
+                                        self.assertEqual(
+                                            processes[1].wait(timeout=20), 0
+                                        )
+                                else:
+                                    processes[1].send_signal(signal.SIGINT)
+                                    self.assertEqual(processes[1].wait(timeout=20), 0)
+                        result = bridge.wait(
+                            prepared,
+                            timeout=150
+                            if cold_image
+                            else 75
+                            if openhands or managed
+                            else 30,
+                        )[0]
+
+                self.assertEqual(
+                    result["execution_status"],
+                    "failed"
+                    if restart
+                    else "cancelled"
+                    if cancel or shutdown
+                    else "completed",
+                    result,
+                )
+                metrics_url = f"http://127.0.0.1:{metrics_port}/metrics"
+                for token in (client_token, worker_token):
+                    with self.assertRaises(urllib.error.HTTPError) as denied:
+                        urllib.request.urlopen(
+                            urllib.request.Request(
+                                metrics_url,
+                                headers={"Authorization": "Bearer " + token},
+                            ),
+                            timeout=5,
+                        )
+                    self.assertEqual(denied.exception.code, 401)
+                with urllib.request.urlopen(
+                    urllib.request.Request(
+                        metrics_url,
+                        headers={"Authorization": "Bearer " + metrics_token},
+                    ),
+                    timeout=5,
+                ) as response:
+                    metrics = response.read().decode()
+                self.assertIn(
+                    'uenv_episodes{state="' + result["execution_status"] + '"} 1',
+                    metrics,
+                )
+                self.assertIn("uenv_reserved_attempts 0", metrics)
+                self.assertIn("uenv_pending_cleanup 0", metrics)
+                self.assertNotIn(client_token, metrics)
+                self.assertNotIn(result["episode_id"], metrics)
+                self.assertEqual(result["cleanup_status"], "completed", result)
+                if cancel or restart or shutdown:
+                    self.assertNotIn("score", result)
+                else:
+                    self.assertEqual(result["score"]["reward"], 1.0)
+                self.assertEqual(
+                    result["usage"]["generation_count"],
+                    2 if openhands or packaged else 1,
+                )
+                self.assertEqual(len(calls), 2 if openhands or packaged else 1)
+                self.assertNotIn("private_data", json.dumps(calls))
+                if openhands or packaged:
+                    assistant_messages = [m for m in calls[1]["messages"] if m["role"] == "assistant"]
+                    self.assertTrue(any(m.get("reasoning_content") == "retained reasoning"
+                                        for m in assistant_messages), calls[1]["messages"])
+                self.assertIn("trajectory_ref", result)
+                if harness:
+                    self.assertEqual(len(result["score"]["evidence"]), 1)
+                    evidence = result["score"]["evidence"][0]
+                    identifier = evidence["digest"].removeprefix("sha256:")
+                    report = json.loads(
+                        (
+                            directory / "files/objects" / identifier[:2] / identifier
+                        ).read_bytes()
+                    )
+                    if repository:
+                        self.assertEqual(
+                            report["per_test"], {"hidden_test.py::test_add": True}
+                        )
+                        self.assertNotIn("hidden_test.py", json.dumps(calls))
+                    elif dscodebench:
+                        self.assertTrue(report["passed"])
+                        self.assertEqual(report["tests_run"], 20)
+                        self.assertEqual(report["tests_passed"], 20)
+                    else:
+                        self.assertTrue(report["candidate_read_only"])
+                        self.assertTrue(report["private_workspace"])
+                    self.assertNotIn("scorer-only", json.dumps(calls))
+                    self.assertEqual(result["score"]["status"], "ok")
+                if managed:
+                    deadline = time.monotonic() + 60
+                    while True:
+                        with sqlite3.connect(directory / "server.db") as db:
+                            instances = [
+                                json.loads(row[0])
+                                for row in db.execute(
+                                    "SELECT payload FROM managed_workers"
+                                )
+                            ]
+                        if instances and all(
+                            i["state"] == "stopped" for i in instances
+                        ):
+                            break
+                        if time.monotonic() > deadline:
+                            self.fail(
+                                "Managed Worker did not drain/stop: "
+                                + json.dumps(
+                                    [
+                                        {
+                                            k: i[k]
+                                            for k in (
+                                                "worker_id",
+                                                "state",
+                                                "last_error",
+                                            )
+                                        }
+                                        for i in instances
+                                    ]
+                                )
+                            )
+                        time.sleep(0.1)
+                    self.assertEqual(
+                        len(instances), 1, "Repeated checks created duplicate capacity"
+                    )
+                    identity = instances[0]["worker_id"]
+                    if server_restart:
+                        self.assertEqual(
+                            identity,
+                            previous_identity,
+                            "Server restart replaced its existing Worker",
+                        )
+                    unit = "uenv-" + identity + ".service"
+                    unit_state = subprocess.run(
+                        ["systemctl", "is-active", unit], capture_output=True, text=True
+                    )
+                    self.assertNotEqual(unit_state.stdout.strip(), "active")
+                    self.assertEqual(
+                        list(
+                            (
+                                Path(machine["work_directory"]) / identity / "sessions"
+                            ).iterdir()
+                        ),
+                        [],
+                    )
+                    with sqlite3.connect(directory / "server.db") as db:
+                        self.assertEqual(
+                            db.execute(
+                                "SELECT count(*) FROM dispatches WHERE released_at_ms IS NULL"
+                            ).fetchone()[0],
+                            0,
+                        )
+                # Reads go through authenticated Server even after Worker exits.
+                for process in [] if managed else processes[1:]:
+                    if process.poll() is None:
+                        process.send_signal(signal.SIGINT)
+                        process.wait(timeout=20)
+                with UEnvClient(
+                    server_endpoint, token=client_token, registry=registry
+                ) as reader:
+                    if harness:
+                        self.assertEqual(
+                            json.loads(
+                                reader.read_result_file(
+                                    result, result["score"]["evidence"][0]
+                                )
+                            ),
+                            report,
+                        )
+                    unrelated_path = directory / "unrelated-result-file.bin"
+                    unrelated_path.write_bytes(
+                        b"Existing bytes do not grant result access."
+                    )
+                    unrelated = reader.upload_file(unrelated_path)
+                    with self.assertRaises(grpc.RpcError) as unrelated_error:
+                        reader.read_result_file(result, unrelated)
+                    self.assertEqual(
+                        unrelated_error.exception.code(),
+                        grpc.StatusCode.PERMISSION_DENIED,
+                    )
+                    manifest, events = reader.load_trajectory(result)
+                    self.assertEqual(manifest["event_count"], len(events))
+                    self.assertEqual(manifest["episode_id"], result["episode_id"])
+                    if workspace_tools:
+                        records = [
+                            e["payload"] for e in events if e["kind"] == "tool_result"
+                        ]
+                        output = json.loads(
+                            records[0]["observation"]["content"][0]["text"]
+                        )
+                        self.assertEqual(
+                            output, {"exit_code": 0, "stdout": "5", "stderr": ""}
+                        )
+                    if process_scoring:
+                        generations = [
+                            e["payload"]["generation_id"]
+                            for e in events
+                            if e["kind"] == "generation"
+                        ]
+                        expected = [
+                            {"generation_id": g, "reward": v}
+                            for g, v in zip(generations, [0.25, 0.5])
+                        ]
+                        self.assertEqual(
+                            result["score"]["generation_rewards"], expected
+                        )
+                        self.assertEqual(result["score"]["reward"], 1.0)
+                        scores = [e["payload"] for e in events if e["kind"] == "score"]
+                        self.assertEqual(scores, [result["score"]])
+
+                    self.assertEqual(
+                        sum(e["kind"] == "generation" for e in events),
+                        0
+                        if cancel or restart or shutdown
+                        else 2
+                        if openhands or packaged
+                        else 1,
+                    )
+                    forged = dict(
+                        result["trajectory_ref"],
+                        digest="sha256:" + "f" * 64,
+                        uri="uenv-file://sha256:" + "f" * 64,
+                    )
+                    with self.assertRaises(grpc.RpcError) as forbidden:
+                        reader.read_result_file(result, forged)
+                    self.assertEqual(
+                        forbidden.exception.code(), grpc.StatusCode.PERMISSION_DENIED
+                    )
+                    if expire_trajectory:
+                        # A second declared use protects this exact shared object.
+                        protected_segment = manifest["event_segments"][0]
+                        protected_path = directory / "retained-segment.jsonl"
+                        protected_path.write_bytes(
+                            reader.read_result_file(result, protected_segment)
+                        )
+                        reader.upload_file(
+                            protected_path, media_type=protected_segment["media_type"]
+                        )
+                        # A controlled Server acceptance clock; no real multi-day sleep.
+                        with sqlite3.connect(directory / "server.db") as database:
+                            database.execute(
+                                "UPDATE attempts SET accepted_at_ms=0 WHERE episode_id=?",
+                                (result["episode_id"],),
+                            )
+                        with self.assertRaises(grpc.RpcError) as expired:
+                            reader.load_trajectory(result)
+                        self.assertEqual(
+                            expired.exception.code(), grpc.StatusCode.NOT_FOUND
+                        )
+                        self.assertIn("TRAJECTORY_EXPIRED", expired.exception.details())
+                        self.assertEqual(
+                            json.loads(
+                                reader.read_result_file(
+                                    result, result["score"]["evidence"][0]
+                                )
+                            ),
+                            report,
+                        )
+                with UEnvClient(
+                    server_endpoint, token="other-" + client_token, registry=registry
+                ) as reader:
+                    if harness:
+                        with self.assertRaises(grpc.RpcError) as denied_evidence:
+                            reader.read_result_file(
+                                result, result["score"]["evidence"][0]
+                            )
+                        self.assertEqual(
+                            denied_evidence.exception.code(),
+                            grpc.StatusCode.PERMISSION_DENIED,
+                        )
+                    with self.assertRaises(grpc.RpcError) as forbidden:
+                        reader.load_trajectory(result)
+                    self.assertEqual(
+                        forbidden.exception.code(), grpc.StatusCode.PERMISSION_DENIED
+                    )
+
+                if expire_trajectory:
+                    command = [
+                        str(BINARIES / "uenv-server"),
+                        "--config",
+                        config,
+                        "--prune-expired-trajectories",
+                    ]
+                    blocked = subprocess.run(
+                        command, capture_output=True, text=True, timeout=15
+                    )
+                    self.assertNotEqual(blocked.returncode, 0)
+                    self.assertIn("FILE_STORE_IN_USE", blocked.stderr)
+                    processes[0].send_signal(signal.SIGINT)
+                    processes[0].wait(timeout=20)
+                    dry = subprocess.run(
+                        command, capture_output=True, text=True, check=True, timeout=15
+                    )
+                    dry = json.loads(dry.stdout)
+                    self.assertGreaterEqual(dry["candidate_files"], 1)
+                    self.assertEqual(dry["removed_files"], 0)
+                    applied = subprocess.run(
+                        command + ["--apply"],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        timeout=15,
+                    )
+                    applied = json.loads(applied.stdout)
+                    self.assertEqual(applied["removed_files"], dry["candidate_files"])
+                    again = subprocess.run(
+                        command + ["--apply"],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(json.loads(again.stdout)["removed_files"], 0)
+                    protected_digest = protected_segment["digest"].split(":")[1]
+                    self.assertTrue(
+                        (
+                            directory
+                            / "files/objects"
+                            / protected_digest[:2]
+                            / protected_digest
+                        ).is_file()
+                    )
+                    restarted = subprocess.Popen(
+                        [str(BINARIES / "uenv-server"), "--config", config],
+                        stdout=handles[0],
+                        stderr=handles[0],
+                    )
+                    processes.append(restarted)
+                    with grpc.insecure_channel(f"127.0.0.1:{server_port}") as channel:
+                        grpc.channel_ready_future(channel).result(timeout=20)
+                        from uenv.v1 import execution_pb2, services_pb2_grpc
+                        from uenv.bridge.wire import encode
+
+                        with sqlite3.connect(directory / "worker.db") as database:
+                            saved_dispatch, saved_result = database.execute(
+                                "SELECT dispatch,result FROM executions WHERE episode_id=? AND attempt_id=?",
+                                (result["episode_id"], result["attempt_id"]),
+                            ).fetchone()
+                        repeated = {
+                            "lease": json.loads(saved_dispatch)["lease"],
+                            "result": json.loads(saved_result),
+                        }
+                        encoded = encode(repeated, execution_pb2.ResultReport, registry)
+                        ack = services_pb2_grpc.ControlPlaneServiceStub(
+                            channel
+                        ).ReportResult(
+                            encoded,
+                            metadata=(("authorization", "Bearer " + worker_token),),
+                            timeout=5,
+                        )
+                        self.assertTrue(ack.accepted)
+                    with UEnvClient(
+                        server_endpoint, token=client_token, registry=registry
+                    ) as reader:
+                        with self.assertRaises(grpc.RpcError) as expired:
+                            reader.load_trajectory(result)
+                        self.assertIn("TRAJECTORY_EXPIRED", expired.exception.details())
+                        self.assertEqual(
+                            json.loads(
+                                reader.read_result_file(
+                                    result, result["score"]["evidence"][0]
+                                )
+                            ),
+                            report,
+                        )
+
+                self.assertEqual(
+                    list((directory / "files/spool").glob("*/identity.json")), []
+                )
+                # Every claimed role and workspace is closed before success.
+                actual_sessions = (
+                    Path(machine["work_directory"]) / identity / "sessions"
+                    if managed
+                    else sessions
+                )
+                self.assertEqual(list(actual_sessions.iterdir()), [])
+                if packaged and not openhands:
+                    self.assertEqual(result["usage"]["tool_call_count"], 1)
+                    self.assertEqual(
+                        [
+                            e["payload"]["name"]
+                            for e in events
+                            if e["kind"] == "tool_call"
+                        ],
+                        ["calculate"],
+                    )
+                    self.assertEqual(sum(e["kind"] == "tool_result" for e in events), 1)
+                    self.assertEqual(calls[1]["messages"][-1]["role"], "tool")
+                if openhands:
+                    self.assertEqual(result["usage"]["tool_call_count"], 2)
+                    self.assertEqual(
+                        {t["function"]["name"] for t in calls[0]["tools"]},
+                        {"calculate", "finish"},
+                    )
+                    # Assertions use the retained standard trajectory; ACK removes local spool.
+                    tool_calls = [
+                        e["payload"]["name"]
+                        for e in events
+                        if e.get("kind") == "tool_call"
+                    ]
+                    self.assertEqual(sorted(tool_calls), ["calculate", "finish"])
+                    self.assertEqual(
+                        sum(e.get("kind") == "tool_result" for e in events), 2
+                    )
+
+            except Exception:
+                print("model calls:", len(calls))
+                if managed:
+                    print("managed test directory:", directory)
+                    for log_path in Path(machine["work_directory"]).glob(
+                        "*/worker.log"
+                    ):
+                        print(log_path, log_path.read_text()[-8000:])
+                for path in (directory / "files").rglob("*"):
+                    if path.is_file() and path.stat().st_size < 200000:
+                        try:
+                            events = [
+                                json.loads(line)
+                                for line in path.read_text().splitlines()
+                            ]
+                            phases = [
+                                (
+                                    e.get("event_type", e.get("kind", e.get("type"))),
+                                    e.get("data", {}).get("phase"),
+                                    e.get("payload", {}).get("phase"),
+                                )
+                                for e in events
+                                if isinstance(e, dict)
+                            ]
+                            if any(v[0] or v[1] or v[2] for v in phases):
+                                print(path.relative_to(directory), phases)
+                        except (ValueError, UnicodeError, AttributeError):
+                            pass
+                for name, query in [
+                    (
+                        "server.db",
+                        "SELECT state, json_extract(result,'$.error.code') FROM episodes",
+                    ),
+                    (
+                        "worker.db",
+                        "SELECT json_extract(result,'$.execution_status'),json_extract(result,'$.error.code') FROM executions",
+                    ),
+                ]:
+                    try:
+                        with sqlite3.connect(directory / name) as db:
+                            print(name, db.execute(query).fetchall())
+                    except sqlite3.Error as error:
+                        print(name, type(error).__name__)
+                for log in handles:
+                    log.flush()
+                    log.seek(0)
+                    print(log.name, log.read()[-6000:])
+                raise
+            finally:
+                release_model.set()
+                for process in reversed(processes):
+                    if process.poll() is None:
+                        process.send_signal(signal.SIGINT)
+                        try:
+                            process.wait(timeout=15)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                for log in handles:
+                    log.close()
+                model.shutdown()
+                model.server_close()
+                thread.join(timeout=3)
+                if managed and "machine" in locals():
+                    stop_managed_test_workers(directory, machine)
+
+
+if __name__ == "__main__":
+    unittest.main()

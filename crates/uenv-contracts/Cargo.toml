@@ -1,0 +1,21 @@
+[package]
+name = "uenv-contracts"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+base64 = "0.22"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = "0.10"
+thiserror = "2"
+prost = "0.14"
+prost-types = "0.14"
+jsonschema = { version = "0.33", default-features = false }
+tonic = "0.14"
+tonic-prost = "0.14"
+prost-reflect = { version = "0.16", features = ["serde"] }
+[build-dependencies]
+prost = "0.14"
+prost-types = "0.14"
+prost-build = "0.14"
+tonic-prost-build = "0.14"

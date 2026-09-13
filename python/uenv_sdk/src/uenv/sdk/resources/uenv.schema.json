@@ -1,0 +1,3742 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:uenv:vnext:contracts",
+  "$defs": {
+    "ComponentRef": {
+      "type": "object",
+      "description": "作者指定的组件坐标；提交时解析为 ResolvedComponent",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "version": {
+          "type": "string",
+          "description": "精确版本或提交时解析的版本约束"
+        },
+        "digest": {
+          "type": "string",
+          "description": "内容 SHA-256；必须对应实际字节",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "id",
+        "version"
+      ]
+    },
+    "ResolvedComponent": {
+      "type": "object",
+      "description": "不可变组件引用；执行期间不得重新解析 latest",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "version": {
+          "type": "string",
+          "description": "已解析精确版本"
+        },
+        "digest": {
+          "type": "string",
+          "description": "内容 SHA-256；必须对应实际字节",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "digest"
+      ]
+    },
+    "ArtifactRef": {
+      "type": "object",
+      "description": "不可变产物引用；URI 不得含凭据",
+      "additionalProperties": false,
+      "properties": {
+        "uri": {
+          "type": "string",
+          "description": "支持的存储 URI；访问凭据由身份系统提供"
+        },
+        "digest": {
+          "type": "string",
+          "description": "内容 SHA-256；必须对应实际字节",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "字节数"
+        },
+        "media_type": {
+          "type": "string",
+          "description": "MIME 类型"
+        }
+      },
+      "required": [
+        "uri",
+        "digest",
+        "size_bytes",
+        "media_type"
+      ]
+    },
+    "ErrorRecord": {
+      "type": "object",
+      "description": "统一结构化错误；任务答错不属于基础设施错误",
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "稳定大写错误码，如 SCORER_FAILED"
+        },
+        "phase": {
+          "type": "string",
+          "description": "发生阶段",
+          "enum": [
+            "validation",
+            "queue",
+            "prepare",
+            "agent",
+            "model",
+            "tool",
+            "environment",
+            "score",
+            "persist",
+            "cleanup"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "description": "可读说明，不放密钥或完整私有评分输入"
+        },
+        "retryable": {
+          "type": "boolean",
+          "description": "由错误分类决定的重试资格；不是立即重试命令"
+        },
+        "operation_id": {
+          "type": "string",
+          "description": "已经接纳的外部操作身份；按 phase 引用同一次操作已有的 generation_id、tool_call_id，不另造第二套身份",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "diagnostic_ref": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
+          "description": "完整诊断材料引用"
+        }
+      },
+      "required": [
+        "code",
+        "phase",
+        "message",
+        "retryable"
+      ]
+    },
+    "TypedConfig": {
+      "type": "object",
+      "description": "扩展信封；必须由 SchemaRegistry 绑定 schema_ref 对应的已注册 schema 后校验 data，禁止仅做信封校验",
+      "additionalProperties": false,
+      "properties": {
+        "schema_ref": {
+          "type": "string",
+          "description": "精确 schema URI，未知 URI 必须拒绝",
+          "minLength": 1
+        },
+        "data": {
+          "not": {},
+          "description": "未绑定前禁止执行验证通过；SchemaRegistry 按已注册版本化 schema 替换为 oneOf/$ref"
+        }
+      },
+      "required": [
+        "schema_ref",
+        "data"
+      ]
+    },
+    "Lease": {
+      "type": "object",
+      "description": "Server 颁发，Worker 核验；不能由用户任务参数携带",
+      "additionalProperties": false,
+      "properties": {
+        "lease_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "服务实例任期"
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟"
+        },
+        "token": {
+          "type": "string",
+          "description": "租约授权值；不得写入用户轨迹"
+        }
+      },
+      "required": [
+        "lease_id",
+        "epoch",
+        "expires_at_ms",
+        "token"
+      ]
+    },
+    "SessionRef": {
+      "type": "object",
+      "description": "资源 session 身份；不等于 task_id 或 sample_id",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "backend": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent"
+        }
+      },
+      "required": [
+        "session_id",
+        "backend"
+      ]
+    },
+    "Usage": {
+      "type": "object",
+      "description": "本 episode 截至当前 attempt 的累计用量；不同操作独立计数，基础设施重试不清零",
+      "additionalProperties": false,
+      "properties": {
+        "generation_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "模型生成调用次数"
+        },
+        "tool_call_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "工具执行次数"
+        },
+        "output_token_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "已确认的实际生成 token 数；轨迹不完整时只表示已确认部分，不能推断缺失调用未消耗 token"
+        }
+      },
+      "required": [
+        "generation_count",
+        "tool_call_count",
+        "output_token_count"
+      ]
+    },
+    "Ack": {
+      "type": "object",
+      "description": "提交/上报/取消的确认",
+      "additionalProperties": false,
+      "properties": {
+        "accepted": {
+          "type": "boolean",
+          "description": "是否接受"
+        },
+        "code": {
+          "type": "string",
+          "description": "OK/STALE_ATTEMPT/CONFLICT 等稳定码"
+        },
+        "message": {
+          "type": "string",
+          "description": "说明"
+        }
+      },
+      "required": [
+        "accepted",
+        "code",
+        "message"
+      ]
+    },
+    "DatasetRef": {
+      "type": "object",
+      "description": "数据来源身份",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "revision": {
+          "type": "string",
+          "description": "不可变数据版本或内容 digest"
+        },
+        "split": {
+          "type": "string",
+          "description": "数据划分名"
+        },
+        "subset": {
+          "type": "string",
+          "description": "数据子集名；无子集为空"
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "split",
+        "subset"
+      ]
+    },
+    "RuntimeSpec": {
+      "type": "object",
+      "description": "镜像候选；按 run、task、package 优先级选择，字段始终叫 image",
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "type": "string",
+          "description": "非空 OCI 镜像引用；执行计划必须锁定内容 digest",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "image"
+      ]
+    },
+    "TaskSpec": {
+      "type": "object",
+      "description": "唯一公开任务定义；可传给 Environment/Agent；不含评分材料及引用；runtime 仅声明样本运行资源候选，不选择后端",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "vnext.3",
+          "description": "契约版本"
+        },
+        "task_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "dataset": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetRef"
+        },
+        "sample_id": {
+          "type": "string",
+          "description": "数据集内稳定样本 ID"
+        },
+        "input": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
+          "description": "公开业务字段，必须由 dataset package 声明其 schema"
+        },
+        "input_digest": {
+          "type": "string",
+          "description": "内容 SHA-256；必须对应实际字节",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "runtime": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/RuntimeSpec",
+          "description": "可选样本镜像候选，不是最终执行镜像"
+        }
+      },
+      "required": [
+        "schema_version",
+        "task_id",
+        "dataset",
+        "sample_id",
+        "input",
+        "input_digest"
+      ]
+    },
+    "ComponentSpec": {
+      "type": "object",
+      "description": "选择一个实现及其 schema 验证后的参数",
+      "additionalProperties": false,
+      "properties": {
+        "implementation": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ComponentRef"
+        },
+        "config": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig"
+        }
+      },
+      "required": [
+        "implementation",
+        "config"
+      ]
+    },
+    "ToolBinding": {
+      "type": "object",
+      "description": "用户明确授权的一项模型可见工具；包含 SDK 原生工具，不自动合并默认工具",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "本次会话唯一工具名；绑定 SDK 工具时使用适配器声明的名字",
+          "minLength": 1
+        },
+        "implementation": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ComponentRef",
+          "description": "实际工具引用；原生工具是 Agent 包内导出项，版本随 Agent，不单独发布"
+        },
+        "config": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig"
+        }
+      },
+      "required": [
+        "name",
+        "implementation",
+        "config"
+      ]
+    },
+    "ResolvedToolBinding": {
+      "type": "object",
+      "description": "唯一生效工具绑定；原生工具随所属 Agent 锁定，不独立发布适配器",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "本次会话唯一模型可见工具名",
+          "minLength": 1
+        },
+        "implementation": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent"
+        },
+        "config": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig"
+        },
+        "execution_scope": {
+          "type": "string",
+          "description": "工具的受管执行位置",
+          "enum": [
+            "agent_state",
+            "sandbox",
+            "external_service"
+          ]
+        },
+        "required_capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "版本化运行能力标识"
+          },
+          "description": "用于兼容性检查，不授予权限"
+        },
+        "native_agent": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent",
+          "description": "仅框架自带工具具有；必须等于本次所选 Agent，绑定代码及依赖版本"
+        }
+      },
+      "required": [
+        "name",
+        "implementation",
+        "config",
+        "execution_scope",
+        "required_capabilities"
+      ]
+    },
+    "Resources": {
+      "type": "object",
+      "description": "每个 episode 的资源上限；Worker 还需套管理员上限",
+      "additionalProperties": false,
+      "properties": {
+        "cpu_cores": {
+          "type": "number",
+          "description": "CPU 核数",
+          "exclusiveMinimum": 0,
+          "default": 1
+        },
+        "memory_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "内存字节数",
+          "default": 1073741824
+        },
+        "process_limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "最大进程数",
+          "default": 64
+        },
+        "disk_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "工作区字节预算",
+          "default": 1073741824
+        }
+      },
+      "required": [
+        "cpu_cores",
+        "memory_bytes",
+        "process_limit",
+        "disk_bytes"
+      ]
+    },
+    "BackendSpec": {
+      "type": "object",
+      "description": "由用户明确选择的任务后端；不读取数据集名称做选择",
+      "additionalProperties": false,
+      "properties": {
+        "implementation": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ComponentRef"
+        },
+        "config": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig"
+        },
+        "resources": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
+          "default": {}
+        }
+      },
+      "required": [
+        "implementation",
+        "config",
+        "resources"
+      ]
+    },
+    "GenerationConfig": {
+      "type": "object",
+      "description": "规范模型生成参数；额外 provider 参数须另注册 schema",
+      "additionalProperties": false,
+      "properties": {
+        "temperature": {
+          "type": "number",
+          "description": "采样温度",
+          "minimum": 0,
+          "default": 0
+        },
+        "top_p": {
+          "type": "number",
+          "description": "核采样概率",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "default": 1
+        },
+        "max_output_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "单次生成最大 token 数",
+          "default": 1024
+        },
+        "stop": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "停止串"
+          },
+          "description": "停止字符串列表",
+          "default": []
+        }
+      },
+      "required": [
+        "temperature",
+        "top_p",
+        "max_output_tokens",
+        "stop"
+      ]
+    },
+    "ModelSpec": {
+      "type": "object",
+      "description": "统一模型端点；训练时可指向 Bridge ModelGateway",
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "description": "端点地址，不包含密钥"
+        },
+        "credential_ref": {
+          "type": "string",
+          "description": "凭据引用；允许空表示不需要凭据",
+          "default": ""
+        },
+        "model_id": {
+          "type": "string",
+          "description": "模型身份"
+        },
+        "generation": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/GenerationConfig",
+          "default": {}
+        },
+        "source": {
+          "type": "string",
+          "description": "模型来源，模拟必须显式声明",
+          "enum": [
+            "real",
+            "simulated"
+          ]
+        },
+        "max_transport_retries": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "仅确认请求未被服务接纳，或服务支持同一请求幂等时的传输重试上限；是否接纳不明时禁止盲目重试",
+          "default": 0
+        }
+      },
+      "required": [
+        "endpoint",
+        "credential_ref",
+        "model_id",
+        "generation",
+        "source",
+        "max_transport_retries"
+      ]
+    },
+    "Limits": {
+      "type": "object",
+      "description": "预算命名不可混用；完整 RunSpec 必须包含所有预算值",
+      "additionalProperties": false,
+      "properties": {
+        "total_timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "从 Server 接收起的总预算，包含排队及评分"
+        },
+        "finalize_reserve_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "为提交校验、冻结及可选评分预留时间；无评分也保留，全部共享总截止时间"
+        },
+        "max_generations": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "获准发起的模型生成调用预算；调用失败仍消耗一次"
+        },
+        "max_tool_calls": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "接受执行的工具调用预算"
+        },
+        "max_total_output_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "episode 累计生成 token 上限"
+        }
+      },
+      "required": [
+        "total_timeout_ms",
+        "finalize_reserve_ms",
+        "max_generations",
+        "max_tool_calls",
+        "max_total_output_tokens"
+      ]
+    },
+    "TrainingSpec": {
+      "type": "object",
+      "description": "训练接入规则，不是数据集参数",
+      "additionalProperties": false,
+      "properties": {
+        "parallel_mode": {
+          "type": "string",
+          "description": "提交/消费策略",
+          "enum": [
+            "sync",
+            "one_step_off_policy",
+            "fully_async"
+          ]
+        },
+        "require_token_trace": {
+          "type": "boolean",
+          "description": "为 true 时缺少真实 token/logprob 必须拒绝进入训练"
+        },
+        "version_policy": {
+          "type": "string",
+          "description": "模型版本规则",
+          "enum": [
+            "fixed_episode",
+            "per_generation"
+          ]
+        },
+        "requested_policy_version": {
+          "type": "string",
+          "description": "期望版本，fixed_episode 必填；per_generation 可空"
+        },
+        "max_policy_lag": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "允许的版本落后量；需模型注册表提供可比较序号"
+        }
+      },
+      "required": [
+        "parallel_mode",
+        "require_token_trace",
+        "version_policy",
+        "requested_policy_version",
+        "max_policy_lag"
+      ]
+    },
+    "RetryPolicy": {
+      "type": "object",
+      "description": "episode 失败重试仅 Server 决定",
+      "additionalProperties": false,
+      "properties": {
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "含首次在内的最大 attempt 数",
+          "default": 1
+        },
+        "initial_backoff_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "初始退避毫秒",
+          "default": 500
+        },
+        "max_backoff_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "退避上限毫秒",
+          "default": 5000
+        }
+      },
+      "required": [
+        "max_attempts",
+        "initial_backoff_ms",
+        "max_backoff_ms"
+      ]
+    },
+    "ScoringSpec": {
+      "type": "object",
+      "description": "用户决定是否调用数据集包内 Scorer；不能另选评分包",
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "config"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "config"
+              ]
+            }
+          }
+        }
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "用户必填；Server 校验包内评分入口，Worker 据此决定是否创建 ScorerHost"
+        },
+        "config": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
+          "description": "启用时由包内 scorer_config 模型补值并校验；关闭时禁止填写"
+        }
+      },
+      "required": [
+        "enabled"
+      ]
+    },
+    "RunSpec": {
+      "type": "object",
+      "description": "用户随批次提交的完整运行配置；同一 run_id 的内容不可修改",
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "purpose": {
+                "const": "training"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "training"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "training"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "purpose": {
+                "enum": [
+                  "evaluation",
+                  "training"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "scoring": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "vnext.3",
+          "description": "契约版本"
+        },
+        "run_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "purpose": {
+          "type": "string",
+          "description": "结果用途；不决定评分算法",
+          "enum": [
+            "evaluation",
+            "training",
+            "trajectory_collection"
+          ]
+        },
+        "dataset_package": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ComponentRef",
+          "description": "用户唯一的数据集代码包选择；Adapter、Environment 和 Scorer 来自同一包版本"
+        },
+        "environment": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
+          "description": "包内 Environment 的参数；不含实现选择"
+        },
+        "agent": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ComponentSpec",
+          "description": "智能体实现与参数；不提供 Agent 池或 placement；按 agent 角色校验接口和配置"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ToolBinding"
+          },
+          "description": "完整显式工具绑定；空数组要求实际无模型可见工具，不兼容的 Agent 必须拒绝"
+        },
+        "scoring": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ScoringSpec"
+        },
+        "backend": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/BackendSpec"
+        },
+        "model": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ModelSpec"
+        },
+        "limits": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Limits"
+        },
+        "retry": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/RetryPolicy",
+          "default": {}
+        },
+        "trajectory_retention_days": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Server 从本次结果首次接纳起保存权威轨迹的天数；不改变记录内容或续期重传",
+          "default": 7
+        },
+        "training": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TrainingSpec",
+          "description": "仅 purpose=training 时必填；评测和轨迹采集时禁止出现"
+        },
+        "runtime": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/RuntimeSpec",
+          "description": "用户显式镜像选择，优先于 task 和 package"
+        }
+      },
+      "required": [
+        "schema_version",
+        "run_id",
+        "purpose",
+        "dataset_package",
+        "environment",
+        "agent",
+        "tools",
+        "scoring",
+        "backend",
+        "model",
+        "limits",
+        "retry",
+        "trajectory_retention_days"
+      ]
+    },
+    "ContentPart": {
+      "type": "object",
+      "description": "有序内容项；文本、文件引用、已登记模型的结构化内容三选一",
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "text"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "artifact"
+                ]
+              },
+              {
+                "required": [
+                  "structured"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "artifact"
+            }
+          },
+          "required": [
+            "artifact"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "text"
+                ]
+              },
+              {
+                "required": [
+                  "structured"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "structured"
+            }
+          },
+          "required": [
+            "structured"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "text"
+                ]
+              },
+              {
+                "required": [
+                  "artifact"
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "内容种类",
+          "enum": [
+            "text",
+            "artifact",
+            "structured"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "description": "原始文本，不截断"
+        },
+        "artifact": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+        },
+        "structured": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
+          "description": "公开结构化内容；作者传入 UEnvModel，SDK 生成信封，按已登记 schema 校验内部字段"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    "Message": {
+      "type": "object",
+      "description": "规范模型消息；assistant 可包含已归一化的工具请求，实际执行另记事件",
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "tool_calls"
+            ]
+          },
+          "then": {
+            "properties": {
+              "role": {
+                "const": "assistant"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "role": {
+                "const": "tool"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "tool_call_id"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "tool_call_id"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "reasoning_content"
+            ]
+          },
+          "then": {
+            "properties": {
+              "role": {
+                "const": "assistant"
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "role": {
+          "type": "string",
+          "description": "消息来源",
+          "enum": [
+            "system",
+            "user",
+            "assistant",
+            "tool"
+          ]
+        },
+        "content": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ContentPart"
+          },
+          "description": "有序内容段"
+        },
+        "tool_call_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "tool_calls": {
+          "description": "assistant 请求工具；复用统一结构，模型 API 只映射调用身份、名字和参数",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ToolCall"
+          }
+        },
+        "reasoning_content": {
+          "type": "string",
+          "description": "模型返回的独立推理文本；保留用于轨迹、评分及后续 assistant 消息，不作为最终答案，不改变 token 事实"
+        }
+      },
+      "required": [
+        "role",
+        "content"
+      ]
+    },
+    "Observation": {
+      "type": "object",
+      "description": "公开观测；content 统一承载文本、文件引用和结构化内容，不另设 data",
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ContentPart"
+          },
+          "description": "有序原始可见内容"
+        },
+        "terminated": {
+          "type": "boolean",
+          "description": "环境到达自然终态；reset 通常为 false"
+        },
+        "episode_truncated": {
+          "type": "boolean",
+          "description": "因外部预算等限制截断"
+        }
+      },
+      "required": [
+        "content",
+        "terminated",
+        "episode_truncated"
+      ]
+    },
+    "GenerationEvent": {
+      "type": "object",
+      "description": "一次模型调用的原始记录；逐调用保留版本和 token 对齐",
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "finish_reason": {
+                "const": "tool_calls"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "tool_calls"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "tool_calls"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "raw_response"
+            ]
+          },
+          "then": {
+            "properties": {
+              "finish_reason": {
+                "const": "length"
+              }
+            }
+          }
+        }
+      ],
+      "dependentRequired": {
+        "output_logprobs": [
+          "output_token_ids"
+        ],
+        "loss_mask": [
+          "output_token_ids"
+        ]
+      },
+      "properties": {
+        "generation_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "model_id": {
+          "type": "string",
+          "description": "实际模型"
+        },
+        "policy_version": {
+          "type": "string",
+          "description": "实际策略版本"
+        },
+        "parameter_version": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "实际参数版本序号"
+        },
+        "tokenizer": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent"
+        },
+        "source": {
+          "type": "string",
+          "description": "真实或模拟",
+          "enum": [
+            "real",
+            "simulated"
+          ]
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/Message"
+          },
+          "description": "该次真实输入消息"
+        },
+        "response": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ContentPart"
+          },
+          "description": "该次原始内容输出；结构化工具请求在 tool_calls 中保留"
+        },
+        "tool_calls": {
+          "description": "本次模型请求的工具列表；身份和参数源自模型，implementation、generation_id、timeout_ms 由受控模型适配绑定；实际获准执行另写 tool_call 事件",
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ToolCall"
+          }
+        },
+        "output_token_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "本次实际生成 token 数；预算统计的唯一来源"
+        },
+        "input_token_ids": {
+          "description": "真实输入 token 序列",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "token ID"
+          },
+          "type": "array"
+        },
+        "output_token_ids": {
+          "description": "真实生成 token 序列；存在时长度必须等于 output_token_count",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "token ID"
+          },
+          "type": "array"
+        },
+        "output_logprobs": {
+          "description": "长度必须等于 output_token_ids",
+          "items": {
+            "type": "number",
+            "description": "token 对数概率"
+          },
+          "type": "array"
+        },
+        "loss_mask": {
+          "description": "与生成 token 一一对应",
+          "items": {
+            "type": "integer",
+            "enum": [
+              0,
+              1
+            ],
+            "description": "是否参与训练损失"
+          },
+          "type": "array"
+        },
+        "finish_reason": {
+          "type": "string",
+          "description": "模型停止原因",
+          "enum": [
+            "stop",
+            "tool_calls",
+            "length",
+            "cancelled",
+            "error"
+          ]
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "模型调用耗时"
+        },
+        "raw_response": {
+          "type": "object",
+          "description": "模型适配器填写原始截断响应；轨迹与评分读取生成证据，禁止据此执行工具或替代配置"
+        },
+        "reasoning_content": {
+          "type": "string",
+          "description": "模型返回的独立推理文本；保留用于轨迹、评分及后续 assistant 消息，不作为最终答案，不改变 token 事实"
+        }
+      },
+      "required": [
+        "generation_id",
+        "model_id",
+        "source",
+        "messages",
+        "response",
+        "output_token_count",
+        "finish_reason",
+        "duration_ms"
+      ]
+    },
+    "ToolCall": {
+      "type": "object",
+      "description": "规范工具调用；模型请求与实际执行复用字段，阶段由所属消息或事件确定；动态 arguments 按工具 schema 验证",
+      "additionalProperties": false,
+      "properties": {
+        "tool_call_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "generation_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "implementation": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent"
+        },
+        "name": {
+          "type": "string",
+          "description": "ExecutionPlan.tools 中的唯一工具名；implementation 必须与该项一致"
+        },
+        "arguments": {
+          "description": "模型填写的工具参数；执行前由 ToolHost 按已加载工具的 input_schema 严格校验",
+          "type": "object"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "允许执行时间"
+        }
+      },
+      "required": [
+        "tool_call_id",
+        "generation_id",
+        "implementation",
+        "name",
+        "arguments",
+        "timeout_ms"
+      ]
+    },
+    "ToolResult": {
+      "type": "object",
+      "description": "统一工具结果信封，公开反馈仅在 observation 中保存",
+      "additionalProperties": false,
+      "properties": {
+        "tool_call_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "status": {
+          "type": "string",
+          "description": "调用执行状态",
+          "enum": [
+            "ok",
+            "error",
+            "timeout",
+            "cancelled"
+          ]
+        },
+        "observation": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Observation"
+        },
+        "output_truncated": {
+          "type": "boolean",
+          "description": "输出预览是否裁剪"
+        },
+        "raw_output_ref": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+        },
+        "error": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ErrorRecord"
+        }
+      },
+      "required": [
+        "tool_call_id",
+        "status",
+        "observation",
+        "output_truncated"
+      ]
+    },
+    "ScoreInput": {
+      "type": "object",
+      "description": "Worker -> Python Scorer；只在交互结束并固定材料后创建，不能发送到 Agent",
+      "additionalProperties": false,
+      "properties": {
+        "task": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TaskSpec"
+        },
+        "final_answer": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ContentPart"
+          },
+          "description": "Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空表示仅按环境状态评分，不自动提取最后一次模型响应或工作区修改"
+        },
+        "trajectory_ref": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+        },
+        "state": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
+          "description": "Environment.state_snapshot 提供的评分状态；只交给 Scorer，不进入公开结果"
+        },
+        "private_data": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig"
+        }
+      },
+      "required": [
+        "task",
+        "final_answer",
+        "trajectory_ref"
+      ]
+    },
+    "Metric": {
+      "type": "object",
+      "description": "一条 episode 的单个具名指标",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "如 accuracy/resolved/tests_passed"
+        },
+        "value": {
+          "type": "number",
+          "description": "有限数，拒绝 NaN/Infinity"
+        },
+        "unit": {
+          "type": "string",
+          "description": "如 ratio/count"
+        },
+        "direction": {
+          "type": "string",
+          "description": "优化方向",
+          "enum": [
+            "higher",
+            "lower",
+            "none"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "value",
+        "unit",
+        "direction"
+      ]
+    },
+    "ScoreResult": {
+      "type": "object",
+      "description": "统一评分结果；Python Scorer 返回同名 SDK 类的业务字段，Rust Worker 补全系统字段后才满足本传输 schema",
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "error"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "success": {
+                "type": "null"
+              },
+              "reward": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "error"
+            ],
+            "not": {
+              "required": [
+                "generation_rewards"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "ok"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "reward": {
+                "type": "number"
+              }
+            },
+            "not": {
+              "required": [
+                "error"
+              ]
+            }
+          }
+        }
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "评分是否成功完成；系统维护，评分器不得填写；SDK 构造时为 None，最终传输按必填/可选规则校验",
+          "enum": [
+            "ok",
+            "error"
+          ]
+        },
+        "success": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "任务是否成功；无法确定时为 null"
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/Metric"
+          },
+          "description": "命名指标列表，名称唯一"
+        },
+        "reward": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "本条 episode 的唯一奖励；评分成功时必须为有限数，评测展示与后训练复用该值"
+        },
+        "generation_rewards": {
+          "description": "可选逐次生成评分；Scorer 填写，Worker 验证归属，训练端按原 ID 消费",
+          "items": {
+            "type": "object",
+            "properties": {
+              "generation_id": {
+                "type": "string",
+                "description": "评分前轨迹中本 attempt 已记录的模型生成 ID"
+              },
+              "reward": {
+                "type": "number",
+                "description": "该次生成的有限分数；缺项不补零，不与整体 reward 自动合并"
+              }
+            },
+            "required": [
+              "generation_id",
+              "reward"
+            ],
+            "additionalProperties": false
+          },
+          "type": "array"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+          },
+          "description": "评分证据"
+        },
+        "scorer": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent",
+          "description": "；系统维护，评分器不得填写；SDK 构造时为 None，最终传输按必填/可选规则校验"
+        },
+        "error": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ErrorRecord",
+          "description": "；系统维护，评分器不得填写；SDK 构造时为 None，最终传输按必填/可选规则校验"
+        }
+      },
+      "required": [
+        "status",
+        "success",
+        "metrics",
+        "reward",
+        "evidence",
+        "scorer"
+      ]
+    },
+    "HarnessRequest": {
+      "type": "object",
+      "description": "Scorer -> Worker 提供的 harness 执行能力",
+      "additionalProperties": false,
+      "properties": {
+        "final_answer": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ContentPart"
+          },
+          "description": "Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空表示仅按环境状态评分，不自动提取最后一次模型响应或工作区修改"
+        },
+        "state": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
+          "description": "Environment.state_snapshot 提供的评分状态；只交给 Scorer，不进入公开结果"
+        },
+        "private_data": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
+          "description": "原样传入；唯一评测配置在 data.evaluation_plan，不新增顶层副本"
+        },
+        "remaining_timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "剩余预算"
+        }
+      },
+      "required": [
+        "final_answer",
+        "private_data",
+        "remaining_timeout_ms"
+      ]
+    },
+    "HarnessResult": {
+      "type": "object",
+      "description": "harness 结果，候选失败和 harness 错误不同",
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "ok"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "success": {
+                "type": "boolean"
+              }
+            },
+            "not": {
+              "required": [
+                "error"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "error"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "success": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "error"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "评测程序是否正常完成",
+          "enum": [
+            "ok",
+            "error"
+          ]
+        },
+        "success": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "正常完成时必须为布尔值"
+        },
+        "tests_run": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "实际测试数"
+        },
+        "tests_passed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "通过数量"
+        },
+        "report_ref": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+        },
+        "metrics": {
+          "description": "可选的详细指标",
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/Metric"
+          }
+        },
+        "error": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ErrorRecord"
+        }
+      },
+      "required": [
+        "status",
+        "success",
+        "tests_run",
+        "tests_passed",
+        "report_ref"
+      ]
+    },
+    "EpisodeRequest": {
+      "type": "object",
+      "description": "Bridge -> Server；不接受客户端指定 attempt 或 lease",
+      "additionalProperties": false,
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "episode_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "task": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TaskSpec"
+        },
+        "private_data": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
+          "description": "可选评分依据，随受控请求配对提交；大型测试使用内部 ArtifactRef；不得交给 Agent/Environment 或公开轨迹"
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "本次 episode 种子"
+        },
+        "sample_index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "批次内位置，从 0 开始"
+        },
+        "batch_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "request_id",
+        "episode_id",
+        "task",
+        "seed",
+        "sample_index",
+        "batch_id"
+      ]
+    },
+    "BatchRequest": {
+      "type": "object",
+      "description": "一次提交共享运行配置和非空任务列表；无前置配置注册请求",
+      "additionalProperties": false,
+      "properties": {
+        "run_spec": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/RunSpec",
+          "description": "本批唯一配置；同一 run_id 的内容必须与已保存配置一致"
+        },
+        "batch_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "episodes": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/EpisodeRequest"
+          },
+          "description": "任务按 sample_index 排列；各项 batch_id 与批次一致，不携带配置覆盖",
+          "minItems": 1
+        }
+      },
+      "required": [
+        "run_spec",
+        "batch_id",
+        "episodes"
+      ]
+    },
+    "BatchReceipt": {
+      "type": "object",
+      "description": "提交确认不是执行成功",
+      "additionalProperties": false,
+      "properties": {
+        "batch_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "episode_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "不透明身份标识；不得用其他实体的 ID 代填",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "description": "已接纳的 episode ID"
+        }
+      },
+      "required": [
+        "batch_id",
+        "episode_ids"
+      ]
+    },
+    "ExecutionPlan": {
+      "type": "object",
+      "description": "由请求与配置转换而来，不嵌套 EpisodeRequest/RunSpec；每项执行配置仅一处生效",
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "purpose": {
+                "const": "training"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "training"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "training"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "purpose": {
+                "enum": [
+                  "evaluation",
+                  "training"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "scoring": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "scoring": {
+                "properties": {
+                  "enabled": {
+                    "const": false
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "private_data"
+              ]
+            }
+          }
+        }
+      ],
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "task": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TaskSpec"
+        },
+        "private_data": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
+          "description": "可选评分依据，随受控请求配对提交；大型测试使用内部 ArtifactRef；不得交给 Agent/Environment 或公开轨迹"
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "本次 episode 种子"
+        },
+        "run_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "purpose": {
+          "type": "string",
+          "description": "结果用途；不决定评分算法",
+          "enum": [
+            "evaluation",
+            "training",
+            "trajectory_collection"
+          ]
+        },
+        "model": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ModelSpec"
+        },
+        "limits": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Limits"
+        },
+        "training": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TrainingSpec",
+          "description": "仅 purpose=training 时必填；评测和轨迹采集时禁止出现"
+        },
+        "environment": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
+          "description": "包内 Environment 的参数；不含实现选择"
+        },
+        "scoring": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ScoringSpec"
+        },
+        "dataset_package": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent",
+          "description": "唯一锁定的数据集包；各角色按本包 manifest 加载，禁止跨包覆盖"
+        },
+        "agent": {
+          "description": "选择一个实现及其 schema 验证后的参数",
+          "properties": {
+            "implementation": {
+              "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent"
+            },
+            "config": {
+              "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig"
+            }
+          },
+          "required": [
+            "implementation",
+            "config"
+          ],
+          "additionalProperties": false,
+          "type": "object"
+        },
+        "backend": {
+          "description": "由用户明确选择的任务后端；不读取数据集名称做选择",
+          "properties": {
+            "implementation": {
+              "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent"
+            },
+            "config": {
+              "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig"
+            },
+            "resources": {
+              "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
+              "default": {}
+            }
+          },
+          "required": [
+            "implementation",
+            "config",
+            "resources"
+          ],
+          "additionalProperties": false,
+          "type": "object"
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Server 生成；正常首次执行为 1，只有基础设施重试才递增，且不重选配置"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedToolBinding"
+          },
+          "description": "唯一生效工具表；保留 RunSpec.tools 的字段名，锁定版本和执行路由"
+        },
+        "required_capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "版本化运行能力标识"
+          },
+          "description": "完整运行能力需求，仅供 Worker 调度与兼容性核验；不是访问授权"
+        },
+        "internet_access": {
+          "type": "boolean",
+          "description": "是否开启任务联网；Server 从数据集包锁定，Backend 落实；true 不设 UEnv 地址、端口或协议白名单"
+        },
+        "runtime": {
+          "description": "本条计划唯一生效的容器资源，不是待选择的候选",
+          "properties": {
+            "image": {
+              "type": "string",
+              "description": "唯一生效镜像；task.runtime 只是原始任务候选，Worker 不再消费它",
+              "pattern": "^[^@\\s]+@sha256:[0-9a-f]{64}$"
+            },
+            "image_source": {
+              "type": "string",
+              "description": "最终镜像的来源，用于审计",
+              "enum": [
+                "run",
+                "task",
+                "package"
+              ]
+            }
+          },
+          "required": [
+            "image",
+            "image_source"
+          ],
+          "additionalProperties": false,
+          "type": "object"
+        },
+        "plan_digest": {
+          "type": "string",
+          "description": "内容 SHA-256；必须对应实际字节",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "deadline_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "首次接纳时间加 limits.total_timeout_ms，重试不续期；Worker 唯一总截止时间"
+        }
+      },
+      "required": [
+        "episode_id",
+        "task",
+        "seed",
+        "run_id",
+        "purpose",
+        "model",
+        "limits",
+        "environment",
+        "scoring",
+        "dataset_package",
+        "agent",
+        "backend",
+        "attempt_id",
+        "tools",
+        "required_capabilities",
+        "internet_access",
+        "plan_digest",
+        "deadline_at_ms"
+      ]
+    },
+    "DispatchRequest": {
+      "type": "object",
+      "description": "Server -> Worker；派生预算字段只能收紧 ExecutionPlan 中的限制",
+      "additionalProperties": false,
+      "properties": {
+        "plan": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ExecutionPlan"
+        },
+        "lease": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Lease"
+        },
+        "remaining_timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "派发时距离 plan.deadline_at_ms 的剩余上限；Worker 转为本机单调时钟"
+        },
+        "consumed_usage": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Usage",
+          "description": "此前 attempt 已确认消耗的 episode 累计用量；首次派发全为 0"
+        }
+      },
+      "required": [
+        "plan",
+        "lease",
+        "remaining_timeout_ms",
+        "consumed_usage"
+      ]
+    },
+    "EpisodeResult": {
+      "type": "object",
+      "description": "Worker 产生候选结果，Server 校验租约后形成唯一权威终态",
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "execution_status": {
+                "const": "completed"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "started_at_ms",
+              "trajectory_ref",
+              "final_answer",
+              "termination_reason"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "episode_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "有效 attempt"
+        },
+        "task_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "execution_status": {
+          "type": "string",
+          "description": "执行是否完成",
+          "enum": [
+            "completed",
+            "failed",
+            "timeout",
+            "cancelled"
+          ]
+        },
+        "score": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ScoreResult",
+          "description": "仅实际评分时产生；无评分省略，Server 结合 ExecutionPlan 校验应有评分，不能伪造零分"
+        },
+        "final_answer": {
+          "description": "Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空表示仅按环境状态评分，不自动提取最后一次模型响应或工作区修改",
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ContentPart"
+          }
+        },
+        "termination_reason": {
+          "type": "string",
+          "description": "Worker 根据实际停止事实填写；失败和取消使用 execution_status 与 error",
+          "enum": [
+            "final_answer",
+            "environment_terminal",
+            "environment_truncated",
+            "budget_exhausted"
+          ]
+        },
+        "trajectory_ref": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+        },
+        "usage": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Usage"
+        },
+        "started_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟"
+        },
+        "finished_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟"
+        },
+        "error": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ErrorRecord"
+        },
+        "cleanup_status": {
+          "type": "string",
+          "description": "清理可独立重试，不改变任务评分",
+          "enum": [
+            "completed",
+            "pending",
+            "failed"
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "episode_id",
+        "attempt_id",
+        "task_id",
+        "execution_status",
+        "usage",
+        "finished_at_ms",
+        "cleanup_status"
+      ]
+    },
+    "WorkerRegistration": {
+      "type": "object",
+      "description": "Worker 声明能力，供 Server 匹配",
+      "additionalProperties": false,
+      "properties": {
+        "worker_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "endpoint": {
+          "type": "string",
+          "description": "Worker 地址"
+        },
+        "capacity": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "可同时承载的 episode 槽位总数；不同于 CPU/内存/存储 resource_capacity"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "能力名"
+          },
+          "description": "运行能力"
+        },
+        "components": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent"
+          },
+          "description": "已安装可执行组件；包括后端，不另设后端清单"
+        },
+        "resource_capacity": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
+          "description": "Worker 可管理的 CPU/内存/存储总量；BackendSpec.resources 是单个 episode 的资源申请"
+        }
+      },
+      "required": [
+        "worker_id",
+        "endpoint",
+        "capacity",
+        "capabilities",
+        "components",
+        "resource_capacity"
+      ]
+    },
+    "Heartbeat": {
+      "type": "object",
+      "description": "控制面健康与容量快照",
+      "additionalProperties": false,
+      "properties": {
+        "worker_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "timestamp_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟"
+        },
+        "active_leases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "不透明身份标识；不得用其他实体的 ID 代填",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "description": "活跃 lease ID"
+        },
+        "available_slots": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "当前可用 episode 槽位；由 WorkerRegistration.capacity 减去已占用槽位得到，不是第二份总容量"
+        },
+        "draining": {
+          "type": "boolean",
+          "description": "不再接受新任务"
+        },
+        "ready_images": {
+          "description": "Worker 填写当前引擎已就绪的固定镜像；Server 仅用于选机偏好，缺失表示未知，执行前仍须检查。",
+          "type": "array",
+          "maxItems": 512,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "backend_id": {
+                "type": "string",
+                "enum": [
+                  "backends/docker",
+                  "backends/podman"
+                ]
+              },
+              "image": {
+                "type": "string",
+                "pattern": "^[^@\\s]+@sha256:[0-9a-f]{64}$"
+              }
+            },
+            "required": [
+              "backend_id",
+              "image"
+            ]
+          }
+        }
+      },
+      "required": [
+        "worker_id",
+        "timestamp_ms",
+        "active_leases",
+        "available_slots",
+        "draining"
+      ]
+    },
+    "CancelRequest": {
+      "type": "object",
+      "description": "Server 或客户端取消请求；取消意图具有幂等性",
+      "additionalProperties": false,
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "episode_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "reason": {
+          "type": "string",
+          "description": "取消原因"
+        }
+      },
+      "required": [
+        "request_id",
+        "episode_id",
+        "reason"
+      ]
+    },
+    "ResultReport": {
+      "type": "object",
+      "description": "Worker 重传结果；Server 按 attempt+lease 去重和排除旧结果",
+      "additionalProperties": false,
+      "properties": {
+        "lease": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Lease"
+        },
+        "result": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/EpisodeResult"
+        }
+      },
+      "required": [
+        "lease",
+        "result"
+      ]
+    },
+    "CursorRequest": {
+      "type": "object",
+      "description": "查询或订阅结果/事件",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "episode_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "after_sequence": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "已接收的最后序号"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "返回上限"
+        }
+      },
+      "required": [
+        "run_id",
+        "limit"
+      ]
+    },
+    "ExecRequest": {
+      "type": "object",
+      "description": "任务后端执行命令，不包含数据集字段",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "单个参数，不经过隐式 shell 拼接"
+          },
+          "description": "参数列表"
+        },
+        "cwd": {
+          "type": "string",
+          "description": "沙箱内路径"
+        },
+        "environment_variables": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "命令环境变量映射；密钥由受控注入，不入轨迹",
+          "type": "object"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "命令预算"
+        }
+      },
+      "required": [
+        "session_id",
+        "argv",
+        "cwd",
+        "environment_variables",
+        "timeout_ms"
+      ]
+    },
+    "ExecResult": {
+      "type": "object",
+      "description": "底层命令结果",
+      "additionalProperties": false,
+      "properties": {
+        "exit_code": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "进程退出码；信号退出另记 error"
+        },
+        "stdout_ref": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+        },
+        "stderr_ref": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "耗时"
+        },
+        "error": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ErrorRecord"
+        }
+      },
+      "required": [
+        "exit_code",
+        "stdout_ref",
+        "stderr_ref",
+        "duration_ms"
+      ]
+    },
+    "FrameworkSample": {
+      "type": "object",
+      "description": "Bridge 将统一轨迹映射为训练框架输入的规范中间结构",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "attempt"
+        },
+        "generation_event_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "不透明身份标识；不得用其他实体的 ID 代填",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "description": "使用的模型生成事件，保持顺序"
+        },
+        "reward": {
+          "type": "number",
+          "description": "从唯一 ScoreResult.reward 复制的训练标量，不重新计算"
+        },
+        "policy_versions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "策略版本"
+          },
+          "description": "与 generation_event_ids 一一对应"
+        },
+        "generation_rewards": {
+          "description": "可选逐次生成评分；Scorer 填写，Worker 验证归属，训练端按原 ID 消费",
+          "items": {
+            "type": "object",
+            "properties": {
+              "generation_id": {
+                "type": "string",
+                "description": "评分前轨迹中本 attempt 已记录的模型生成 ID"
+              },
+              "reward": {
+                "type": "number",
+                "description": "该次生成的有限分数；缺项不补零，不与整体 reward 自动合并"
+              }
+            },
+            "required": [
+              "generation_id",
+              "reward"
+            ],
+            "additionalProperties": false
+          },
+          "type": "array"
+        },
+        "trajectory_ref": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+        }
+      },
+      "required": [
+        "episode_id",
+        "attempt_id",
+        "generation_event_ids",
+        "reward",
+        "policy_versions",
+        "trajectory_ref"
+      ]
+    },
+    "ResultEvent": {
+      "type": "object",
+      "description": "Durably accepted final result; sequence is the Server notification cursor",
+      "additionalProperties": false,
+      "properties": {
+        "sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "result": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/EpisodeResult"
+        }
+      },
+      "required": [
+        "sequence",
+        "result"
+      ]
+    },
+    "WorkerStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "管理员读取现有 Worker 及预约状态的投影，不建立第二份状态源",
+      "properties": {
+        "registration": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/WorkerRegistration"
+        },
+        "heartbeat": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Heartbeat"
+        },
+        "seen_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Server 最后收到心跳的 UTC 毫秒"
+        },
+        "draining": {
+          "type": "boolean",
+          "description": "Server 或 Worker 已进入排空状态"
+        },
+        "reservations": {
+          "description": "Server 尚未释放的任务预约，仅展示身份和截止时间；不暴露任务输入、评分材料或租约密钥",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "episode_id": {
+                "type": "string"
+              },
+              "attempt_id": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "deadline_at_ms": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "episode_id",
+              "attempt_id",
+              "run_id",
+              "deadline_at_ms"
+            ]
+          }
+        }
+      },
+      "required": [
+        "registration",
+        "seen_at_ms",
+        "draining",
+        "reservations"
+      ]
+    },
+    "HubPackageQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "implementation": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ComponentRef"
+        }
+      },
+      "required": [
+        "implementation"
+      ]
+    },
+    "HubDataManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "固定数据版本；行内仍使用 TaskSpec 和 private_data，不复制业务字段",
+      "properties": {
+        "dataset": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetRef"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+          },
+          "minItems": 1,
+          "description": "有序标准 JSONL 文件；整个文件按数据权限保护"
+        },
+        "schemas": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+          },
+          "description": "本数据使用的业务 schema；与代码发布使用同一模型生成结果"
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+          },
+          "description": "作者上传并声明的样本附件；Hub 校验每条样本中的文件引用都属于该数据版本，按数据权限读取"
+        }
+      },
+      "required": [
+        "dataset",
+        "files",
+        "schemas"
+      ]
+    },
+    "HubSampleQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "sample_ids",
+          "offset"
+        ]
+      },
+      "properties": {
+        "dataset": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetRef"
+        },
+        "sample_ids": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "按此顺序读取明确样本；不能与 offset 同时设置"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "未指定 sample_ids 时的文件顺序起点；省略表示 0"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "单次返回行数上限"
+        }
+      },
+      "required": [
+        "dataset",
+        "limit"
+      ]
+    },
+    "HubFileQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "package"
+          ],
+          "not": {
+            "required": [
+              "dataset"
+            ]
+          }
+        },
+        {
+          "required": [
+            "dataset"
+          ],
+          "not": {
+            "required": [
+              "package"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "package": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent"
+        },
+        "dataset": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetRef"
+        },
+        "artifact": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+        }
+      },
+      "required": [
+        "artifact"
+      ]
+    },
+    "ToolSpec": {
+      "type": "object",
+      "description": "用户工具发布声明",
+      "additionalProperties": false,
+      "properties": {
+        "implementation": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ComponentRef"
+        },
+        "entrypoint": {
+          "type": "string",
+          "description": "Python 函数或 ToolExecutor 的 module:symbol 入口"
+        },
+        "config_schema": {
+          "type": "string",
+          "description": "ToolExecutor 构造配置的精确 schema 标识"
+        },
+        "description": {
+          "type": "string",
+          "description": "给 Agent 的说明"
+        },
+        "execution_scope": {
+          "type": "string",
+          "description": "工具的受管执行位置",
+          "enum": [
+            "agent_state",
+            "sandbox",
+            "external_service"
+          ]
+        },
+        "required_capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "版本化运行能力标识"
+          },
+          "description": "用于兼容性检查，不授予权限"
+        },
+        "input_schema": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
+          "description": "作者发布参数 schema，ToolHost 在执行前校验 arguments"
+        },
+        "output_schema": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
+          "description": "作者按需发布结构化返回 schema，ToolHost 校验工具返回值；纯文本工具省略"
+        },
+        "side_effect": {
+          "type": "string",
+          "description": "副作用与重试依据",
+          "enum": [
+            "read_only",
+            "idempotent",
+            "non_idempotent"
+          ]
+        },
+        "native": {
+          "type": "boolean",
+          "description": "由 Agent 接入代码导出原生工具时生成；普通 Python 工具省略"
+        }
+      },
+      "required": [
+        "implementation",
+        "entrypoint",
+        "config_schema",
+        "description",
+        "execution_scope",
+        "required_capabilities",
+        "input_schema",
+        "side_effect"
+      ]
+    },
+    "EntryPoints": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dataset_adapter": {
+          "type": "string"
+        },
+        "environment": {
+          "type": "string"
+        },
+        "scorer": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "evaluation": {
+          "type": "string",
+          "description": "数据集包的可选隔离评分函数 module:function；由 Scorer 请求执行，不单独注册"
+        },
+        "tools": {
+          "type": "string",
+          "description": "独立工具包的 Python 模块；工具声明从该模块的 @tool 定义生成"
+        }
+      },
+      "required": []
+    },
+    "PackageManifest": {
+      "type": "object",
+      "description": "数据集、Agent、独立工具使用同一代码包发布与安装协议；角色由入口确定",
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "entrypoints": {
+              "type": "object",
+              "properties": {
+                "dataset_adapter": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "environment": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "scorer": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "evaluation": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "dataset_adapter",
+                "environment"
+              ],
+              "additionalProperties": false
+            },
+            "config_schemas": {
+              "type": "object",
+              "properties": {
+                "environment": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "scorer": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "environment"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "task_schema",
+            "internet_access"
+          ],
+          "not": {
+            "required": [
+              "required_tool_names"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "entrypoints": {
+              "type": "object",
+              "properties": {
+                "agent": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "agent"
+              ],
+              "additionalProperties": false
+            },
+            "config_schemas": {
+              "type": "object",
+              "properties": {
+                "agent": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "agent"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "required_tool_names"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "task_schema"
+                ]
+              },
+              {
+                "required": [
+                  "private_schema"
+                ]
+              },
+              {
+                "required": [
+                  "internet_access"
+                ]
+              },
+              {
+                "required": [
+                  "runtime"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "entrypoints": {
+              "type": "object",
+              "properties": {
+                "tools": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "tools"
+              ],
+              "additionalProperties": false
+            },
+            "config_schemas": {
+              "type": "object",
+              "properties": {},
+              "required": [],
+              "additionalProperties": false
+            },
+            "provided_tools": {
+              "minItems": 1
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "task_schema"
+                ]
+              },
+              {
+                "required": [
+                  "private_schema"
+                ]
+              },
+              {
+                "required": [
+                  "internet_access"
+                ]
+              },
+              {
+                "required": [
+                  "runtime"
+                ]
+              },
+              {
+                "required": [
+                  "required_tool_names"
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "entrypoints": {
+                "required": [
+                  "scorer"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "config_schemas": {
+                "required": [
+                  "scorer"
+                ]
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "config_schemas": {
+                "not": {
+                  "required": [
+                    "scorer"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "entrypoints": {
+                "required": [
+                  "evaluation"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "entrypoints": {
+                "required": [
+                  "scorer"
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "runtime": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/RuntimeSpec",
+          "description": "数据集包默认镜像候选"
+        },
+        "id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "version": {
+          "type": "string",
+          "description": "精确版本"
+        },
+        "entrypoints": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/EntryPoints"
+        },
+        "task_schema": {
+          "type": "string",
+          "description": "任务业务字段 schema 标识"
+        },
+        "private_schema": {
+          "type": "string",
+          "description": "私有评分字段 schema 标识"
+        },
+        "config_schemas": {
+          "description": "各角色接受的配置 schema；只声明实际存在的角色",
+          "type": "object",
+          "properties": {
+            "environment": {
+              "type": "string"
+            },
+            "scorer": {
+              "type": "string"
+            },
+            "agent": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "internet_access": {
+          "type": "boolean",
+          "description": "是否开启任务联网；true 时不限制目标地址、端口或协议，false 时断网；数据行、RunSpec、Agent 和 Tool 不得覆盖"
+        },
+        "required_capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "运行能力名"
+          },
+          "description": "部署所需的 Worker 功能；不写 Docker/OpenHands 名称，也不授予访问权限"
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+          },
+          "description": "代码 wheel 和显式声明的运行文件；镜像只由 runtime.image 引用"
+        },
+        "provided_tools": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ToolSpec"
+          },
+          "description": "包可提供的工具声明；本次启用项只由 RunSpec.tools 决定"
+        },
+        "schemas": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+          },
+          "description": "包发布的带 $id 的 JSON Schema，注册前校验 digest"
+        },
+        "required_tool_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true,
+          "description": "仅 Agent 包声明必须由 RunSpec.tools 选中的工具名；无要求时为空"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "entrypoints",
+        "config_schemas",
+        "required_capabilities",
+        "artifacts",
+        "provided_tools",
+        "schemas"
+      ]
+    },
+    "ResultFileRequest": {
+      "type": "object",
+      "description": "调用方读取已保存 attempt 的最终回答附件、评分证据、轨迹清单或分片；不授予任意文件访问",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "调用方从 EpisodeResult 取得；Server 定位任务并校验所有者"
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "调用方从 EpisodeResult 取得；Server 选择该次执行已保存的结果"
+        },
+        "artifact_ref": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
+          "description": "调用方填写已保存结果 final_answer、score.evidence、trajectory_ref 或 event_segments 中的引用；Server 检查归属并读取相同字节"
+        }
+      },
+      "required": [
+        "episode_id",
+        "attempt_id",
+        "artifact_ref"
+      ]
+    },
+    "FileChunk": {
+      "type": "object",
+      "description": "文件 RPC 的传输分块，不是新的轨迹格式或轨迹分片",
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "description": "Server 从已授权文件读取的原始字节；Bridge 拼接后按 ArtifactRef 验证长度与摘要"
+        }
+      },
+      "required": [
+        "data"
+      ]
+    },
+    "CleanupConfirmation": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Worker 在已接受结果之后确认该次资源清理完成；Server 只释放对应预占，不改写结果",
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "description": "Worker 从本地执行记录取得；Server 定位派发",
+          "minLength": 1
+        },
+        "attempt_id": {
+          "type": "integer",
+          "description": "Worker 填写原执行次数；Server 防止释放另一次执行",
+          "minimum": 1
+        },
+        "lease": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Lease",
+          "description": "Worker 填写原租约；Server 验证原派发身份"
+        }
+      },
+      "required": [
+        "episode_id",
+        "attempt_id",
+        "lease"
+      ]
+    },
+    "WorkerDrainRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Server 请求已有 Worker 停止接受新任务；不取消已运行任务",
+      "properties": {
+        "worker_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Server 指定目标 Worker；Worker 校验后排空，ACK 表示无活动任务、未确认结果或待确认清理"
+        }
+      },
+      "required": [
+        "worker_id"
+      ]
+    },
+    "InputFileChunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "artifact_ref"
+          ],
+          "not": {
+            "required": [
+              "data"
+            ]
+          }
+        },
+        {
+          "required": [
+            "data"
+          ],
+          "not": {
+            "required": [
+              "artifact_ref"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "artifact_ref": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
+          "description": "Bridge 填写原文件引用；Server 校验完整内容后登记调用方读取与提交权限"
+        },
+        "data": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "description": "后续消息中的原始字节，每块最多 256 KiB；不属于任务字段"
+        }
+      },
+      "required": []
+    },
+    "RunQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "调用方指定已有 run；Server 校验所属用户，用于状态查询和整批取消",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "调用方填写已有运行标识；Server 定位配置、任务和取消记录"
+        }
+      },
+      "required": [
+        "run_id"
+      ]
+    },
+    "RunStateCount": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Server 从同一任务表按调度状态统计，不另存一套计数账",
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "dispatched",
+            "cancel_requested",
+            "completed",
+            "failed",
+            "cancelled"
+          ],
+          "description": "Server 读取任务表 state；表示排队、已派发、取消中或终态，不表示 Environment 的业务状态"
+        },
+        "episode_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Server 按 state 计算任务数；客户端用于显示当前运行进度"
+        }
+      },
+      "required": [
+        "state",
+        "episode_count"
+      ]
+    },
+    "RunStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "同一数据库读取事务中的运行状态快照；不是轨迹，也不是模型可见内容",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Server 返回被查询的运行标识，供客户端关联"
+        },
+        "cancellation_requested": {
+          "type": "boolean",
+          "description": "Server 读取持久化的整批取消标志；true 时拒绝该 run 的新批次，已接受批次仍可重传回执"
+        },
+        "counts": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/RunStateCount"
+          },
+          "maxItems": 6,
+          "description": "Server 返回各已存在状态的任务数量；缺少某状态表示其任务数为零"
+        }
+      },
+      "required": [
+        "run_id",
+        "cancellation_requested",
+        "counts"
+      ]
+    },
+    "RunListRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "客户端请求自己的运行列表；仅查询现行运行表，不建立独立观测账本",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "客户端填写每页数量；Server 限制查询规模"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "客户端填写分页位置；Server 按 run_id 稳定排序读取"
+        }
+      },
+      "required": [
+        "limit",
+        "offset"
+      ]
+    },
+    "RunListResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Server 返回当前用户可访问的运行状态；单个状态与 GetRunStatus 使用同一查询",
+      "properties": {
+        "runs": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/RunStatus"
+          },
+          "description": "Server 从当前用户的运行记录生成；页面直接展示同名字段"
+        },
+        "next_offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Server 在还有下一页时返回；客户端原样用于下次请求，缺省表示结束"
+        }
+      },
+      "required": [
+        "runs"
+      ]
+    },
+    "StateEvent": {
+      "type": "object",
+      "description": "基础生命周期事件",
+      "additionalProperties": false,
+      "properties": {
+        "phase": {
+          "type": "string",
+          "description": "执行阶段",
+          "enum": [
+            "preparing",
+            "running",
+            "scoring",
+            "finalizing",
+            "cleaning"
+          ]
+        },
+        "session": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/SessionRef"
+        }
+      },
+      "required": [
+        "phase"
+      ]
+    },
+    "TrajectoryEvent": {
+      "type": "object",
+      "description": "所有数据集共享事件信封，事件 payload 按 kind 绑定",
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "state"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "urn:uenv:vnext:contracts#/$defs/StateEvent"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "observation"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "urn:uenv:vnext:contracts#/$defs/Observation"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "generation"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "urn:uenv:vnext:contracts#/$defs/GenerationEvent"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "tool_call"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "urn:uenv:vnext:contracts#/$defs/ToolCall"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "tool_result"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "urn:uenv:vnext:contracts#/$defs/ToolResult"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "score"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "urn:uenv:vnext:contracts#/$defs/ScoreResult"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "error"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "urn:uenv:vnext:contracts#/$defs/ErrorRecord"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "terminal"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "payload": {
+                "$ref": "urn:uenv:vnext:contracts#/$defs/TerminalEvent"
+              }
+            }
+          }
+        }
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "vnext.3",
+          "description": "契约版本"
+        },
+        "event_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "run_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "episode_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "attempt 身份"
+        },
+        "task_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "由 Worker 事件收集器分配的连续序号，从 0 开始"
+        },
+        "occurred_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟"
+        },
+        "parent_event_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "kind": {
+          "type": "string",
+          "description": "事件类型",
+          "enum": [
+            "state",
+            "observation",
+            "generation",
+            "tool_call",
+            "tool_result",
+            "score",
+            "error",
+            "terminal"
+          ]
+        },
+        "payload": {
+          "description": "由 kind 决定的确定类型"
+        }
+      },
+      "required": [
+        "schema_version",
+        "event_id",
+        "run_id",
+        "episode_id",
+        "attempt_id",
+        "task_id",
+        "sequence",
+        "occurred_at_ms",
+        "kind",
+        "payload"
+      ]
+    },
+    "TrajectoryManifest": {
+      "type": "object",
+      "description": "attempt 的轨迹索引；评分前快照与最终封存使用同一结构，终态事件不反向包含此索引",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "vnext.3",
+          "description": "契约版本"
+        },
+        "run_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "episode_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "attempt 身份"
+        },
+        "task_id": {
+          "type": "string",
+          "description": "不透明身份标识；不得用其他实体的 ID 代填",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "event_segments": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+          },
+          "description": "按 sequence 有序的 JSONL 事件分片"
+        },
+        "event_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "事件总数"
+        },
+        "trajectory_status": {
+          "type": "string",
+          "description": "清单所处阶段及最终记录完整性；不表示任务执行成功或失败",
+          "enum": [
+            "scoring_checkpoint",
+            "final_complete",
+            "final_partial"
+          ]
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟"
+        }
+      },
+      "required": [
+        "schema_version",
+        "run_id",
+        "episode_id",
+        "attempt_id",
+        "task_id",
+        "event_segments",
+        "event_count",
+        "trajectory_status",
+        "created_at_ms"
+      ]
+    },
+    "TerminalEvent": {
+      "type": "object",
+      "description": "轨迹内终态摘要，避免与 EpisodeResult.trajectory_ref 形成 digest 环",
+      "additionalProperties": false,
+      "properties": {
+        "execution_status": {
+          "type": "string",
+          "description": "终态",
+          "enum": [
+            "completed",
+            "failed",
+            "timeout",
+            "cancelled"
+          ]
+        },
+        "usage": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Usage"
+        },
+        "error": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ErrorRecord"
+        }
+      },
+      "required": [
+        "execution_status",
+        "usage"
+      ]
+    }
+  }
+}

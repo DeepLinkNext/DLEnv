@@ -1,0 +1,14 @@
+# Trainer instantiates this partial with its actual version-reader callback.
+# RunSpec is the only source for model, agent, backend, tools and sampling limits.
+_target_: uenv.bridge.verl_agent_loop.UEnvAgentLoop
+_partial_: true
+endpoint: ???
+run_spec_path: ???
+# Server credential and the same package index used by UEnvClient.
+token: ${oc.env:UENV_TOKEN}
+index: ???
+tokenizer_identity:
+  id: ???
+  version: ???
+  digest: ???
+timeout: 600

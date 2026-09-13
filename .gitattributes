@@ -1,0 +1,5 @@
+# 源码和配置统一使用 LF，避免跨平台提交产生整文件行尾差异。
+* text=auto eol=lf
+
+# Shell 脚本必须保持 LF，Windows 检出不得转为 CRLF（插件 run.sh 在 CRLF 下无法执行）。
+*.sh text eol=lf

@@ -1,0 +1,15 @@
+syntax = "proto3";
+package uenv.v1;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.FieldOptions {
+  string field_rule = 51001;
+  bool required = 51002;
+}
+extend google.protobuf.MessageOptions {
+  string message_rule = 51003;
+  bool extension_schema = 51004;
+}
+
+// JSON-valued SDK fields use lossless UTF-8 JSON bytes on the protobuf wire.
+// This avoids google.protobuf.Value converting every number to an IEEE double.
+extend google.protobuf.FieldOptions { optional bool json_value = 51010; }

@@ -1,0 +1,81 @@
+//! One verified reader for final and scoring-checkpoint trajectory files.
+use crate::ports::FileStore;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use uenv_contracts::ContractSchema;
+use uenv_contracts::ControlError;
+use uenv_contracts::Result;
+use uenv_contracts::u64_field;
+
+pub fn read_manifest(
+    reference: &Value,
+    identity: &Value,
+    files: &dyn FileStore,
+    schema: &ContractSchema,
+) -> Result<Value> {
+    schema.validate("ArtifactRef", reference)?;
+    let manifest: Value = serde_json::from_slice(&files.read(reference)?)
+        .map_err(|_| ControlError::new("INVALID_TRAJECTORY_JSON"))?;
+    schema.validate("TrajectoryManifest", &manifest)?;
+    for key in ["run_id", "episode_id", "attempt_id", "task_id"] {
+        if identity.get(key).is_some_and(|v| v != &manifest[key]) {
+            return Err(ControlError::new("TRAJECTORY_IDENTITY_MISMATCH"));
+        }
+    }
+    Ok(manifest)
+}
+
+pub fn load(
+    reference: &Value,
+    identity: &Value,
+    files: &dyn FileStore,
+    schema: &ContractSchema,
+) -> Result<(Value, Vec<Value>)> {
+    let manifest = read_manifest(reference, identity, files, schema)?;
+    let mut events = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut previous = None;
+    let complete = manifest["trajectory_status"] != "final_partial";
+    for segment in manifest["event_segments"].as_array().unwrap() {
+        let bytes = files.read(segment)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| ControlError::new("INVALID_TRAJECTORY_JSON"))?;
+        for line in text.lines() {
+            let event: Value = serde_json::from_str(line)
+                .map_err(|_| ControlError::new("INVALID_TRAJECTORY_JSON"))?;
+            schema.validate("TrajectoryEvent", &event)?;
+            for key in ["run_id", "episode_id", "attempt_id", "task_id"] {
+                if event[key] != manifest[key] {
+                    return Err(ControlError::new("TRAJECTORY_IDENTITY_MISMATCH"));
+                }
+            }
+            let sequence = u64_field(&event, "sequence")?;
+            if previous.is_some_and(|v| sequence <= v)
+                || (complete && sequence != events.len() as u64)
+                || !ids.insert(event["event_id"].as_str().unwrap().to_owned())
+            {
+                return Err(ControlError::new("TRAJECTORY_SEQUENCE_INVALID"));
+            }
+            previous = Some(sequence);
+            events.push(event);
+        }
+    }
+    if events.len() as u64 != u64_field(&manifest, "event_count")? {
+        return Err(ControlError::new("TRAJECTORY_EVENT_COUNT_MISMATCH"));
+    }
+    let terminal: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e["kind"] == "terminal")
+        .collect();
+    if terminal.len() > 1
+        || terminal
+            .first()
+            .is_some_and(|(i, _)| *i + 1 != events.len())
+        || (manifest["trajectory_status"] == "final_complete" && terminal.len() != 1)
+        || (manifest["trajectory_status"] == "scoring_checkpoint" && !terminal.is_empty())
+    {
+        return Err(ControlError::new("TRAJECTORY_TERMINAL_INVALID"));
+    }
+    Ok((manifest, events))
+}

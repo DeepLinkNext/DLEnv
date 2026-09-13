@@ -1,0 +1,1362 @@
+//! Server SQL transactions: tasks, workers, reservations and results.
+use crate::application::plan::validate_batch_submission;
+use rusqlite::Connection;
+use rusqlite::OptionalExtension;
+use rusqlite::TransactionBehavior;
+use rusqlite::params;
+use serde_json::Value;
+use serde_json::json;
+use std::path::Path;
+use uenv_common::validation::validate_execution_plan;
+use uenv_common::validation::validate_result_for_plan;
+use uenv_contracts::ContractSchema;
+use uenv_contracts::ControlError;
+use uenv_contracts::Result;
+use uenv_contracts::canonical_bytes;
+use uenv_contracts::digest;
+use uenv_contracts::string;
+use uenv_contracts::u64_field;
+
+fn db_error(_: rusqlite::Error) -> ControlError {
+    ControlError::new("DATABASE_FAILED")
+}
+fn decode(text: String) -> Result<Value> {
+    serde_json::from_str(&text).map_err(|_| ControlError::new("CORRUPT_DATABASE_RECORD"))
+}
+fn encode(v: &Value) -> Result<String> {
+    String::from_utf8(canonical_bytes(v)?).map_err(|_| ControlError::new("INVALID_JSON"))
+}
+fn open(path: &Path) -> Result<Connection> {
+    let db = Connection::open(path).map_err(db_error)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(db_error)?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+        .map_err(db_error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| ControlError::new("DATABASE_PERMISSION_FAILED"))?;
+    }
+    Ok(db)
+}
+
+fn accepted_report(db: &Connection, report: &Value) -> Result<bool> {
+    let result = &report["result"];
+    let accepted: Option<(String, String)> = db.query_row(
+        "SELECT a.result,l.lease FROM attempts a JOIN attempt_leases l ON a.episode_id=l.episode_id AND a.attempt_id=l.attempt_id WHERE a.episode_id=? AND a.attempt_id=?",
+        params![string(result,"episode_id")?, u64_field(result,"attempt_id")?],
+        |row| Ok((row.get(0)?,row.get(1)?))
+    ).optional().map_err(db_error)?;
+    match accepted {
+        None => Ok(false),
+        Some((saved, lease))
+            if uenv_contracts::same_json(&decode(saved.clone())?, result)?
+                && decode(lease.clone())? == report["lease"] =>
+        {
+            Ok(true)
+        }
+        Some(_) => Err(ControlError::new("RESULT_ALREADY_ACCEPTED")),
+    }
+}
+
+pub struct SqliteEpisodeRepository {
+    db: Connection,
+    capacity: usize,
+}
+impl SqliteEpisodeRepository {
+    pub fn open(path: &Path, capacity: usize) -> Result<Self> {
+        let db = open(path)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS input_files(owner TEXT NOT NULL,reference TEXT NOT NULL,PRIMARY KEY(owner,reference));
+          CREATE TABLE IF NOT EXISTS runs(run_id TEXT PRIMARY KEY,owner TEXT NOT NULL,spec TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS batches(batch_id TEXT PRIMARY KEY,owner TEXT NOT NULL,digest TEXT NOT NULL,receipt TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS episodes(episode_id TEXT PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,run_id TEXT NOT NULL REFERENCES runs(run_id),request TEXT NOT NULL,plan TEXT NOT NULL,state TEXT NOT NULL,lease TEXT,worker_id TEXT,result TEXT);
+          CREATE TABLE IF NOT EXISTS attempts(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,result TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));
+          CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY AUTOINCREMENT,episode_id TEXT NOT NULL,payload TEXT NOT NULL,acked INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE IF NOT EXISTS retry_delays(episode_id TEXT PRIMARY KEY,not_before_ms INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS dispatches(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,worker_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));
+          CREATE TABLE IF NOT EXISTS attempt_leases(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,lease TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));").map_err(db_error)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS workers(worker_id TEXT PRIMARY KEY,registration TEXT NOT NULL,heartbeat TEXT,seen_at_ms INTEGER NOT NULL DEFAULT 0,draining INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS placement_cursor(id INTEGER PRIMARY KEY,last_worker TEXT);").map_err(db_error)?;
+        let run_columns: Vec<String> = db
+            .prepare("PRAGMA table_info(runs)")
+            .map_err(db_error)?
+            .query_map([], |r| r.get(1))
+            .map_err(db_error)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(db_error)?;
+        if !run_columns
+            .iter()
+            .any(|column| column == "cancellation_requested")
+        {
+            db.execute_batch(
+                "ALTER TABLE runs ADD COLUMN cancellation_requested INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(db_error)?;
+        }
+        db.execute_batch("CREATE INDEX IF NOT EXISTS run_episode_state ON episodes(run_id,state);")
+            .map_err(db_error)?;
+        let columns: Vec<String> = db
+            .prepare("PRAGMA table_info(dispatches)")
+            .map_err(db_error)?
+            .query_map([], |r| r.get(1))
+            .map_err(db_error)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(db_error)?;
+        if !columns.iter().any(|c| c == "released_at_ms") {
+            db.execute_batch("ALTER TABLE dispatches ADD COLUMN released_at_ms INTEGER;
+              UPDATE dispatches SET released_at_ms=(SELECT json_extract(a.result,'$.finished_at_ms') FROM attempts a WHERE a.episode_id=dispatches.episode_id AND a.attempt_id=dispatches.attempt_id AND json_extract(a.result,'$.cleanup_status')='completed');").map_err(db_error)?;
+        }
+        db.execute_batch("CREATE INDEX IF NOT EXISTS dispatch_worker_active ON dispatches(worker_id,released_at_ms); CREATE INDEX IF NOT EXISTS episode_queue ON episodes(state); CREATE INDEX IF NOT EXISTS dispatch_worker_lease ON dispatches(worker_id,json_extract(payload,'$.lease.lease_id'));").map_err(db_error)?;
+        let attempt_columns: Vec<String> = db
+            .prepare("PRAGMA table_info(attempts)")
+            .map_err(db_error)?
+            .query_map([], |row| row.get(1))
+            .map_err(db_error)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(db_error)?;
+        if !attempt_columns.iter().any(|name| name == "accepted_at_ms") {
+            db.execute_batch(
+                "ALTER TABLE attempts ADD COLUMN accepted_at_ms INTEGER NOT NULL DEFAULT 0;
+                UPDATE attempts SET accepted_at_ms=CAST(strftime('%s','now') AS INTEGER)*1000;",
+            )
+            .map_err(db_error)?;
+        }
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS server_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);",
+        )
+        .map_err(db_error)?;
+        db.execute("INSERT INTO server_metadata(key,value) VALUES('storage_identity',?) ON CONFLICT DO NOTHING",
+            [uuid::Uuid::new_v4().to_string()]).map_err(db_error)?;
+        Ok(Self { db, capacity })
+    }
+}
+impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
+    fn storage_identity(&self) -> Result<String> {
+        self.db
+            .query_row(
+                "SELECT value FROM server_metadata WHERE key='storage_identity'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_error)
+    }
+    fn retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot> {
+        use std::collections::BTreeSet;
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let active: u64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM dispatches WHERE released_at_ms IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if active > 0 {
+            return Err(ControlError::new("UNRELEASED_ATTEMPTS_BLOCK_MAINTENANCE"));
+        }
+        let mut protected = BTreeSet::new();
+        let mut collect = |value: &Value| -> Result<()> {
+            let mut refs = BTreeSet::new();
+            uenv_common::references::collect_references(value, &mut refs);
+            for reference in refs {
+                let reference: Value = serde_json::from_slice(&reference)
+                    .map_err(|_| ControlError::new("CORRUPT_DATABASE_RECORD"))?;
+                protected.insert(string(&reference, "digest")?.to_owned());
+            }
+            if protected.len() > 1_000_000 {
+                return Err(ControlError::new("MAINTENANCE_REFERENCE_LIMIT"));
+            }
+            Ok(())
+        };
+        for sql in [
+            "SELECT reference FROM input_files",
+            "SELECT request FROM episodes",
+            "SELECT plan FROM episodes",
+        ] {
+            let mut query = tx.prepare(sql).map_err(db_error)?;
+            let rows = query
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(db_error)?;
+            for raw in rows {
+                collect(&decode(raw.map_err(db_error)?)?)?;
+            }
+        }
+        let mut trajectories = Vec::new();
+        {
+            let mut query = tx.prepare("SELECT a.result,a.accepted_at_ms,r.spec FROM attempts a JOIN episodes e ON e.episode_id=a.episode_id JOIN runs r ON r.run_id=e.run_id").map_err(db_error)?;
+            let rows = query
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, u64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(db_error)?;
+            for raw in rows {
+                let (result, accepted, run) = raw.map_err(db_error)?;
+                let mut result = decode(result)?;
+                let expiry = accepted.saturating_add(
+                    u64_field(&decode(run)?, "trajectory_retention_days")?
+                        .saturating_mul(86_400_000),
+                );
+                if let Some(reference) = result.as_object_mut().unwrap().remove("trajectory_ref") {
+                    let mut identity = json!({"trajectory_ref":reference});
+                    for key in ["run_id", "episode_id", "attempt_id", "task_id"] {
+                        identity[key] = result[key].clone();
+                    }
+                    trajectories.push((identity, now >= expiry));
+                    if trajectories.len() > 100_000 {
+                        return Err(ControlError::new("MAINTENANCE_TRAJECTORY_LIMIT"));
+                    }
+                }
+                // Final answers, evidence and every non-trajectory reference remain live.
+                collect(&result)?;
+            }
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(crate::domain::retention::RetentionSnapshot {
+            protected_digests: protected,
+            trajectories,
+        })
+    }
+
+    fn scheduling_metrics(&self) -> Result<crate::domain::monitoring::SchedulingMetrics> {
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let episodes = {
+            let mut query = tx
+                .prepare("SELECT state,COUNT(*) FROM episodes GROUP BY state")
+                .map_err(db_error)?;
+            query
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                })
+                .map_err(db_error)?
+                .collect::<std::result::Result<_, _>>()
+                .map_err(db_error)?
+        };
+        let registered_workers = tx
+            .query_row("SELECT COUNT(*) FROM workers", [], |r| r.get(0))
+            .map_err(db_error)?;
+        let reserved_attempts = tx
+            .query_row(
+                "SELECT COUNT(*) FROM dispatches WHERE released_at_ms IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        let pending_cleanup = tx.query_row("SELECT COUNT(*) FROM dispatches d JOIN attempts a ON a.episode_id=d.episode_id AND a.attempt_id=d.attempt_id WHERE d.released_at_ms IS NULL", [], |r| r.get(0)).map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(crate::domain::monitoring::SchedulingMetrics {
+            episodes,
+            registered_workers,
+            reserved_attempts,
+            pending_cleanup,
+        })
+    }
+
+    fn grant_input_file(&mut self, owner: &str, reference: &Value) -> Result<()> {
+        self.db
+            .execute(
+                "INSERT INTO input_files VALUES(?,?) ON CONFLICT DO NOTHING",
+                params![owner, encode(reference)?],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+    fn owns_input_file(&self, owner: &str, reference: &Value) -> Result<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM input_files WHERE owner=? AND reference=?)",
+                params![owner, encode(reference)?],
+                |r| r.get(0),
+            )
+            .map_err(db_error)
+    }
+    fn submission_snapshot(
+        &self,
+        owner: &str,
+        batch: &Value,
+        schema: &ContractSchema,
+    ) -> Result<(Option<Value>, std::collections::BTreeMap<String, Value>)> {
+        schema.validate("BatchRequest", batch)?;
+        let previous: Option<(String, String, String)> = self
+            .db
+            .query_row(
+                "SELECT owner,digest,receipt FROM batches WHERE batch_id=?",
+                [string(batch, "batch_id")?],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some((who, stored, receipt)) = previous {
+            if who != owner || stored != digest(batch)? {
+                return Err(ControlError::new("BATCH_IDEMPOTENCY_CONFLICT"));
+            }
+            return Ok((Some(decode(receipt)?), Default::default()));
+        }
+        let run_id = string(&batch["run_spec"], "run_id")?;
+        let old: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT owner,spec FROM runs WHERE run_id=?",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if old.as_ref().is_some_and(|(who, _)| who != owner) {
+            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        }
+        if old.is_some()
+            && self
+                .db
+                .query_row(
+                    "SELECT cancellation_requested FROM runs WHERE run_id=?",
+                    [run_id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(db_error)?
+        {
+            return Err(ControlError::new("RUN_CANCELLED"));
+        }
+        let old_spec = old.map(|(_, spec)| decode(spec)).transpose()?;
+        validate_batch_submission(batch, old_spec.as_ref(), schema)?;
+        let mut plans = std::collections::BTreeMap::new();
+        for episode in uenv_contracts::array(batch, "episodes")? {
+            let id = string(episode, "episode_id")?;
+            let existing: Option<(String, String, String)> = self
+                .db
+                .query_row(
+                    "SELECT run_id,request,plan FROM episodes WHERE request_id=? OR episode_id=?",
+                    params![string(episode, "request_id")?, id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some((old_run, request, plan)) = existing {
+                if old_run != run_id || decode(request)? != *episode {
+                    return Err(ControlError::new("EPISODE_IDEMPOTENCY_CONFLICT"));
+                }
+                plans.insert(id.to_owned(), decode(plan)?);
+            }
+        }
+        let queued: usize = self.db.query_row(
+            "SELECT count(*) FROM episodes WHERE state IN ('queued','dispatched','cancel_requested')",
+            [], |r| r.get(0),
+        ).map_err(db_error)?;
+        let added = uenv_contracts::array(batch, "episodes")?
+            .len()
+            .saturating_sub(plans.len());
+        if queued.saturating_add(added) > self.capacity {
+            return Err(ControlError::retryable("QUEUE_CAPACITY_EXCEEDED"));
+        }
+        Ok((None, plans))
+    }
+    fn submit(
+        &mut self,
+        owner: &str,
+        batch: &Value,
+        schema: &ContractSchema,
+        resolve: &dyn Fn(&Value, &Value) -> Result<Value>,
+    ) -> Result<Value> {
+        schema.validate("BatchRequest", batch)?;
+        let run = &batch["run_spec"];
+        let run_id = string(run, "run_id")?;
+        let batch_id = string(batch, "batch_id")?;
+        let hash = digest(batch)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let previous: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT owner,digest,receipt FROM batches WHERE batch_id=?",
+                [batch_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some((who, stored, receipt)) = previous {
+            if who != owner || stored != hash {
+                return Err(ControlError::new("BATCH_IDEMPOTENCY_CONFLICT"));
+            }
+            return decode(receipt);
+        }
+        let old: Option<(String, String)> = tx
+            .query_row(
+                "SELECT owner,spec FROM runs WHERE run_id=?",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let old_spec = old.as_ref().map(|(_, s)| decode(s.clone())).transpose()?;
+        if old.as_ref().is_some_and(|(who, _)| who != owner) {
+            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        }
+        if old.is_some()
+            && tx
+                .query_row(
+                    "SELECT cancellation_requested FROM runs WHERE run_id=?",
+                    [run_id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(db_error)?
+        {
+            return Err(ControlError::new("RUN_CANCELLED"));
+        }
+        validate_batch_submission(batch, old_spec.as_ref(), schema)?;
+        let queued:usize=tx.query_row("SELECT count(*) FROM episodes WHERE state IN ('queued','dispatched','cancel_requested')",[],|r|r.get(0)).map_err(db_error)?;
+        let episodes = uenv_contracts::array(batch, "episodes")?;
+        let mut added = 0;
+        if old.is_none() {
+            tx.execute(
+                "INSERT INTO runs(run_id,owner,spec) VALUES(?,?,?)",
+                params![run_id, owner, encode(run)?],
+            )
+            .map_err(db_error)?;
+        }
+        let mut ids = Vec::new();
+        for episode in episodes {
+            let id = string(episode, "episode_id")?;
+            let request_id = string(episode, "request_id")?;
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT run_id,request FROM episodes WHERE request_id=? OR episode_id=?",
+                    params![request_id, id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some((old_run, request)) = existing {
+                if old_run != run_id || decode(request)? != *episode {
+                    return Err(ControlError::new("EPISODE_IDEMPOTENCY_CONFLICT"));
+                }
+            } else {
+                added += 1;
+                if queued.saturating_add(added) > self.capacity {
+                    return Err(ControlError::retryable("QUEUE_CAPACITY_EXCEEDED"));
+                }
+                let plan = resolve(episode, run)?;
+                schema.validate("ExecutionPlan", &plan)?;
+                validate_execution_plan(&plan, schema)?;
+                tx.execute("INSERT INTO episodes(episode_id,request_id,run_id,request,plan,state) VALUES(?,?,?,?,?,'queued')",
+                    params![id,request_id,run_id,encode(episode)?,encode(&plan)?]).map_err(db_error)?;
+            }
+            ids.push(id);
+        }
+        let receipt = json!({"batch_id":batch_id,"episode_ids":ids});
+        tx.execute(
+            "INSERT INTO batches VALUES(?,?,?,?)",
+            params![batch_id, owner, hash, encode(&receipt)?],
+        )
+        .map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(receipt)
+    }
+
+    /// Reservation and lease become durable before any Worker side effect.
+    fn dispatch(
+        &mut self,
+        episode_id: &str,
+        worker: &Value,
+        key: &[u8],
+        epoch: u64,
+        now: u64,
+        lease_ms: u64,
+    ) -> Result<Value> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let dispatch = dispatch_in(&tx, episode_id, worker, key, epoch, now, lease_ms)?;
+        tx.commit().map_err(db_error)?;
+        Ok(dispatch)
+    }
+
+    fn reserve(
+        &mut self,
+        episode_id: &str,
+        strategy: crate::domain::placement_policy::PlacementStrategy,
+        key: &[u8],
+        epoch: u64,
+        now: u64,
+        lease_ms: u64,
+    ) -> Result<Option<Value>> {
+        use crate::domain::placement_policy::Candidate;
+        use crate::domain::placement_policy::rank_candidates;
+        use crate::domain::resource_fit;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT plan FROM episodes WHERE episode_id=? AND state='queued'",
+                [episode_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some(raw) = raw else { return Ok(None) };
+        let plan = decode(raw)?;
+        if u64_field(&plan, "deadline_at_ms")? <= now {
+            return Ok(None);
+        }
+        let snapshots = worker_snapshots_in(&tx)?;
+        let mut candidates = Vec::new();
+        for snapshot in &snapshots {
+            let worker = &snapshot["registration"];
+            let hb = &snapshot["heartbeat"];
+            if snapshot["draining"] == true
+                || hb.is_null()
+                || hb["draining"] == true
+                || now.saturating_sub(u64_field(snapshot, "seen_at_ms")?) > 15000
+                || !resource_fit::compatible(worker, &plan)
+            {
+                continue;
+            }
+            let capacity = u64_field(worker, "capacity")?;
+            let reservations = snapshot["reservations"].as_array().unwrap();
+            let reported = capacity.saturating_sub(u64_field(hb, "available_slots")?);
+            let effective = (reservations.len() as u64).max(reported);
+            if capacity == 0 || effective >= capacity {
+                continue;
+            }
+            let allocations = reservations
+                .iter()
+                .map(|d| d["plan"]["backend"]["resources"].clone())
+                .chain([plan["backend"]["resources"].clone()])
+                .collect::<Vec<_>>();
+            if !resource_fit::fits(&worker["resource_capacity"], &allocations)? {
+                continue;
+            }
+            // Unknown active leases cannot be assigned zero resource usage.
+            let known = snapshot["known_leases"].as_array().unwrap();
+            if hb["active_leases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| !known.contains(l))
+            {
+                continue;
+            }
+            candidates.push(Candidate {
+                registration: worker.clone(),
+                effective_load: effective,
+                image_ready: hb["ready_images"].as_array().is_some_and(|images| {
+                    images.iter().any(|image| {
+                        image["backend_id"] == plan["backend"]["implementation"]["id"]
+                            && image["image"] == plan["runtime"]["image"]
+                    })
+                }),
+            });
+        }
+        let after: Option<String> = tx
+            .query_row(
+                "SELECT last_worker FROM placement_cursor WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let ranked = rank_candidates(&candidates, strategy, after.as_deref());
+        let Some(id) = ranked.first() else {
+            return Ok(None);
+        };
+        let worker = &candidates
+            .iter()
+            .find(|c| c.registration["worker_id"] == *id)
+            .unwrap()
+            .registration;
+        let dispatch = dispatch_in(&tx, episode_id, worker, key, epoch, now, lease_ms)?;
+        tx.execute("INSERT INTO placement_cursor VALUES(1,?) ON CONFLICT(id) DO UPDATE SET last_worker=excluded.last_worker",[id]).map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(Some(dispatch))
+    }
+
+    fn register_worker(&mut self, worker: &Value) -> Result<bool> {
+        let id = string(worker, "worker_id")?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let old: Option<String> = tx
+            .query_row(
+                "SELECT registration FROM workers WHERE worker_id=?",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(raw) = old.as_ref()
+            && uenv_contracts::same_json(&decode(raw.clone())?, worker)?
+        {
+            return Ok(false);
+        }
+        if old.is_some() {
+            let active: u64 = tx
+                .query_row(
+                    "SELECT count(*) FROM dispatches WHERE worker_id=? AND released_at_ms IS NULL",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
+            if active > 0 {
+                return Err(ControlError::new(
+                    "WORKER_REGISTRATION_CHANGED_WITH_RESERVATIONS",
+                ));
+            }
+        }
+        tx.execute("INSERT INTO workers(worker_id,registration) VALUES(?,?) ON CONFLICT(worker_id) DO UPDATE SET registration=excluded.registration,heartbeat=NULL,seen_at_ms=0",params![id,encode(worker)?]).map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(true)
+    }
+
+    fn heartbeat_worker(&mut self, hb: &Value, now: u64) -> Result<bool> {
+        let id = string(hb, "worker_id")?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let (registration, old, seen): (String, Option<String>, u64) = tx
+            .query_row(
+                "SELECT registration,heartbeat,seen_at_ms FROM workers WHERE worker_id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(db_error)?;
+        let worker = decode(registration)?;
+        if u64_field(hb, "available_slots")? > u64_field(&worker, "capacity")? {
+            return Err(ControlError::new("INVALID_REPORTED_CAPACITY"));
+        }
+        let leases = hb["active_leases"]
+            .as_array()
+            .ok_or_else(|| ControlError::new("INVALID_REPORTED_LEASES"))?;
+        let mut normalized = leases
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| ControlError::new("INVALID_REPORTED_LEASES"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        normalized.sort();
+        normalized.dedup();
+        if normalized.len() != leases.len() {
+            return Err(ControlError::new("DUPLICATE_REPORTED_LEASE"));
+        }
+        let mut current = hb.clone();
+        current["active_leases"] = json!(normalized);
+        let old = old.map(decode).transpose()?;
+        let changed = old.is_none()
+            || now.saturating_sub(seen) > 15000
+            || [
+                "active_leases",
+                "available_slots",
+                "draining",
+                "ready_images",
+            ]
+            .iter()
+            .any(|k| old.as_ref().unwrap()[*k] != current[*k]);
+        tx.execute(
+            "UPDATE workers SET heartbeat=?,seen_at_ms=? WHERE worker_id=?",
+            params![encode(&current)?, now, id],
+        )
+        .map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(changed)
+    }
+    fn workers(&self) -> Result<Vec<Value>> {
+        worker_snapshots_in(&self.db)
+    }
+    fn set_worker_draining(&mut self, id: &str, draining: bool) -> Result<bool> {
+        let changed = self
+            .db
+            .execute(
+                "UPDATE workers SET draining=? WHERE worker_id=? AND draining!=?",
+                params![draining, id, draining],
+            )
+            .map_err(db_error)?;
+        Ok(changed > 0)
+    }
+    fn next_scheduling_wakeup(&self, now: u64) -> Result<Option<u64>> {
+        self.db.query_row("SELECT MIN(CASE WHEN r.not_before_ms>? THEN MIN(r.not_before_ms,json_extract(e.plan,'$.deadline_at_ms')) ELSE json_extract(e.plan,'$.deadline_at_ms') END) FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE e.state IN ('queued','dispatched','cancel_requested')",[now],|r|r.get(0)).map_err(db_error)
+    }
+    fn queued_plans(&self, now: u64) -> Result<Vec<Value>> {
+        let mut q=self.db.prepare("SELECT plan FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE state='queued' AND COALESCE(r.not_before_ms,0)<=? AND json_extract(plan,'$.deadline_at_ms')>? ORDER BY e.rowid").map_err(db_error)?;
+        q.query_map(params![now, now], |r| r.get::<_, String>(0))
+            .map_err(db_error)?
+            .map(|v| decode(v.map_err(db_error)?))
+            .collect()
+    }
+
+    fn confirm_cleanup(&mut self, worker_id: &str, c: &Value, now: u64) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let id = string(c, "episode_id")?;
+        let attempt = u64_field(c, "attempt_id")?;
+        let (owner,payload,result):(String,String,Option<String>)=tx.query_row(
+            "SELECT d.worker_id,d.payload,a.result FROM dispatches d LEFT JOIN attempts a ON a.episode_id=d.episode_id AND a.attempt_id=d.attempt_id WHERE d.episode_id=? AND d.attempt_id=?",
+            params![id,attempt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(db_error)?;
+        if owner != worker_id || decode(payload)?["lease"] != c["lease"] {
+            return Err(ControlError::new("CLEANUP_OWNERSHIP_MISMATCH"));
+        }
+        if result.is_none() {
+            return Err(ControlError::new("RESULT_NOT_ACCEPTED"));
+        }
+        let changed=tx.execute("UPDATE dispatches SET released_at_ms=? WHERE episode_id=? AND attempt_id=? AND released_at_ms IS NULL",params![now,id,attempt]).map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(changed > 0)
+    }
+    fn accept_result(&mut self, report: &Value, schema: &ContractSchema, now: u64) -> Result<()> {
+        schema.validate("ResultReport", report)?;
+        let result = &report["result"];
+        let episode_id = string(result, "episode_id")?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        if accepted_report(&tx, report)? {
+            return Ok(());
+        }
+        let (plan, state, lease, previous): (String, String, Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT plan,state,lease,result FROM episodes WHERE episode_id=?",
+                [episode_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(db_error)?;
+        let plan = decode(plan)?;
+        if lease.map(decode).transpose()?.as_ref() != Some(&report["lease"]) {
+            return Err(ControlError::new("STALE_RESULT_LEASE"));
+        }
+        let server_closed = matches!(state.as_str(), "timeout" | "cancelled")
+            && previous
+                .as_ref()
+                .map(|raw| decode(raw.clone()))
+                .transpose()?
+                .is_some_and(|v| v["error"]["code"] == "WORKER_RESULT_TIMEOUT");
+        if let Some(previous) = previous.filter(|_| !server_closed) {
+            return if uenv_contracts::same_json(&decode(previous)?, result)? {
+                Ok(())
+            } else {
+                Err(ControlError::new("RESULT_ALREADY_ACCEPTED"))
+            };
+        }
+        // Exact saved lease fences result ownership. Expiry prevents new
+        // admission; it must not discard an already running attempt's cleanup
+        // report merely because the network or cleanup finished after expiry.
+        if state != "dispatched" && state != "cancel_requested" && !server_closed {
+            return Err(ControlError::new("INVALID_EPISODE_STATE"));
+        }
+        validate_result_for_plan(result, &plan, schema)?;
+        let encoded = encode(result)?;
+        tx.execute(
+            "INSERT INTO attempts(episode_id,attempt_id,result,accepted_at_ms) VALUES(?,?,?,?)",
+            params![episode_id, u64_field(result, "attempt_id")?, encoded, now],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO attempt_leases VALUES(?,?,?)",
+            params![
+                episode_id,
+                u64_field(result, "attempt_id")?,
+                encode(&report["lease"])?
+            ],
+        )
+        .map_err(db_error)?;
+        if result["cleanup_status"] == "completed" {
+            tx.execute("UPDATE dispatches SET released_at_ms=? WHERE episode_id=? AND attempt_id=? AND released_at_ms IS NULL",
+                params![now,episode_id,u64_field(result,"attempt_id")?]).map_err(db_error)?;
+        }
+        // Late reports supply real usage, evidence and cleanup, but cannot reopen
+        // a terminal episode or publish a second terminal notification.
+        if server_closed {
+            return tx.commit().map_err(db_error);
+        }
+        let run: String = tx
+            .query_row(
+                "SELECT spec FROM runs WHERE run_id=?",
+                [string(&plan, "run_id")?],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        let run = decode(run)?;
+        let retry = &run["retry"];
+        let attempt = u64_field(&plan, "attempt_id")?;
+        let delay = u64_field(retry, "initial_backoff_ms")?
+            .saturating_mul(2_u64.saturating_pow(attempt.saturating_sub(1).min(63) as u32))
+            .min(u64_field(retry, "max_backoff_ms")?);
+        if state == "dispatched"
+            && result["execution_status"] == "failed"
+            && result["error"]["retryable"] == true
+            && result["cleanup_status"] == "completed"
+            && attempt < u64_field(retry, "max_attempts")?
+            && now.saturating_add(delay) < u64_field(&plan, "deadline_at_ms")?
+        {
+            let next = crate::application::plan::retry_execution_plan(
+                &plan,
+                schema,
+                u64_field(retry, "max_attempts")?,
+            )?;
+            tx.execute("UPDATE episodes SET plan=?,state='queued',lease=NULL,worker_id=NULL,result=NULL WHERE episode_id=?",params![encode(&next)?,episode_id]).map_err(db_error)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO retry_delays VALUES(?,?)",
+                params![episode_id, now.saturating_add(delay)],
+            )
+            .map_err(db_error)?;
+            return tx.commit().map_err(db_error);
+        }
+        let mut terminal = result.clone();
+        if state == "cancel_requested" {
+            terminal["execution_status"] = json!("cancelled");
+            terminal.as_object_mut().unwrap().remove("score");
+            terminal
+                .as_object_mut()
+                .unwrap()
+                .remove("termination_reason");
+        }
+        let encoded = encode(&terminal)?;
+        tx.execute(
+            "UPDATE episodes SET state=?,result=? WHERE episode_id=?",
+            params![string(&terminal, "execution_status")?, encoded, episode_id],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO notifications(episode_id,payload) VALUES(?,?)",
+            params![episode_id, encoded],
+        )
+        .map_err(db_error)?;
+        tx.commit().map_err(db_error)
+    }
+
+    /// Scheduling reads use durable rows, so a restart cannot lose dispatches.
+    fn expire_deadlines(&mut self, now: u64) -> Result<usize> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let plans: Vec<String> = {
+            let mut q=tx.prepare("SELECT plan FROM episodes WHERE state IN ('queued','dispatched','cancel_requested') AND json_extract(plan,'$.deadline_at_ms')<=?").map_err(db_error)?;
+            q.query_map([now], |r| r.get(0))
+                .map_err(db_error)?
+                .collect::<std::result::Result<_, _>>()
+                .map_err(db_error)?
+        };
+        for raw in &plans {
+            let plan = decode(raw.clone())?;
+            let id = string(&plan, "episode_id")?;
+            let previous:Option<String>=tx.query_row("SELECT result FROM attempts WHERE episode_id=? ORDER BY attempt_id DESC LIMIT 1",[id],|r|r.get(0)).optional().map_err(db_error)?;
+            let usage = match previous {
+                Some(raw) => decode(raw)?["usage"].clone(),
+                None => json!({"generation_count":0,"tool_call_count":0,"output_token_count":0}),
+            };
+            let state: String = tx
+                .query_row("SELECT state FROM episodes WHERE episode_id=?", [id], |r| {
+                    r.get(0)
+                })
+                .map_err(db_error)?;
+            let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"task_id":plan["task"]["task_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now,"usage":usage,"error":{"code":"QUEUE_TIMEOUT","phase":"queue","message":"Deadline reached before dispatch","retryable":false}});
+            if state != "queued" {
+                let payload: String = tx
+                    .query_row(
+                        "SELECT payload FROM dispatches WHERE episode_id=? AND attempt_id=?",
+                        params![id, u64_field(&plan, "attempt_id")?],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_error)?;
+                result["usage"] = decode(payload)?["consumed_usage"].clone();
+                result["cleanup_status"] = json!("pending");
+                result["execution_status"] = json!(if state == "cancel_requested" {
+                    "cancelled"
+                } else {
+                    "timeout"
+                });
+                result["error"] = json!({"code":"WORKER_RESULT_TIMEOUT","phase":"agent",
+                    "message":"Deadline reached before Worker result; usage is the last confirmed usage and resources remain reserved","retryable":false});
+            }
+            let encoded = encode(&result)?;
+            tx.execute(
+                "UPDATE episodes SET state=?,result=? WHERE episode_id=?",
+                params![string(&result, "execution_status")?, encoded, id],
+            )
+            .map_err(db_error)?;
+            tx.execute(
+                "INSERT INTO notifications(episode_id,payload) VALUES(?,?)",
+                params![id, encoded],
+            )
+            .map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(plans.len())
+    }
+    fn queued(&self, now: u64, limit: usize) -> Result<Vec<String>> {
+        let mut q=self.db.prepare("SELECT e.episode_id FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE e.state='queued' AND COALESCE(r.not_before_ms,0)<=? ORDER BY e.rowid LIMIT ?").map_err(db_error)?;
+        q.query_map(params![now, limit as u64], |r| r.get(0))
+            .map_err(db_error)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(db_error)
+    }
+    fn assigned(&self, worker_id: &str) -> Result<Vec<(Value, bool)>> {
+        let mut q=self.db.prepare("SELECT d.payload,e.state FROM dispatches d JOIN episodes e ON e.episode_id=d.episode_id WHERE d.worker_id=? AND d.released_at_ms IS NULL AND (e.state IN ('dispatched','cancel_requested') OR json_extract(e.result,'$.error.code')='WORKER_RESULT_TIMEOUT') AND d.attempt_id=json_extract(e.plan,'$.attempt_id')").map_err(db_error)?;
+        q.query_map([worker_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(db_error)?
+        .map(|row| {
+            let (raw, state) = row.map_err(db_error)?;
+            Ok((decode(raw)?, state != "dispatched"))
+        })
+        .collect()
+    }
+    fn verify_report_worker(&self, worker_id: &str, report: &Value) -> Result<()> {
+        let saved: String = self
+            .db
+            .query_row(
+                "SELECT worker_id FROM dispatches WHERE episode_id=? AND attempt_id=?",
+                params![
+                    string(&report["result"], "episode_id")?,
+                    u64_field(&report["result"], "attempt_id")?
+                ],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if saved != worker_id {
+            return Err(ControlError::new("WORKER_IDENTITY_MISMATCH"));
+        }
+        Ok(())
+    }
+
+    fn attempt_result(&self, owner: &str, episode_id: &str, attempt_id: u64) -> Result<Value> {
+        let who:Option<String>=self.db.query_row(
+            "SELECT r.owner FROM episodes e JOIN runs r ON r.run_id=e.run_id WHERE e.episode_id=?",
+            [episode_id],|r|r.get(0)).optional().map_err(db_error)?;
+        if who.as_deref() != Some(owner) {
+            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        }
+        let raw: Option<String> = self
+            .db
+            .query_row(
+                "SELECT result FROM attempts WHERE episode_id=? AND attempt_id=?",
+                params![episode_id, attempt_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        decode(raw.ok_or_else(|| ControlError::new("ATTEMPT_RESULT_UNAVAILABLE"))?)
+    }
+
+    fn trajectory_expires_at(&self, owner: &str, episode_id: &str, attempt_id: u64) -> Result<u64> {
+        // Ownership is checked even when called without a preceding result read.
+        let _ = self.attempt_result(owner, episode_id, attempt_id)?;
+        let (accepted, raw): (u64, String) = self.db.query_row(
+            "SELECT a.accepted_at_ms,r.spec FROM attempts a JOIN episodes e ON e.episode_id=a.episode_id JOIN runs r ON r.run_id=e.run_id WHERE a.episode_id=? AND a.attempt_id=?",
+            params![episode_id, attempt_id], |row| Ok((row.get(0)?,row.get(1)?))
+        ).map_err(db_error)?;
+        let days = u64_field(&decode(raw)?, "trajectory_retention_days")?;
+        Ok(accepted.saturating_add(days.saturating_mul(86_400_000)))
+    }
+
+    fn is_report_accepted(&self, report: &Value) -> Result<bool> {
+        accepted_report(&self.db, report)
+    }
+
+    fn result_events(&self, owner: &str, query: &Value) -> Result<Vec<Value>> {
+        let run_id = string(query, "run_id")?;
+        let _ = self.statuses(owner, run_id)?;
+        let after = query
+            .get("after_sequence")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let limit = u64_field(query, "limit")?;
+        if limit == 0 || limit > 1000 || after > i64::MAX as u64 {
+            return Err(ControlError::new("INVALID_RESULT_CURSOR"));
+        }
+        let episode = query.get("episode_id").and_then(Value::as_str);
+        let mut q = self.db.prepare("SELECT n.id,n.payload FROM notifications n JOIN episodes e ON e.episode_id=n.episode_id WHERE e.run_id=? AND n.id>? AND (? IS NULL OR e.episode_id=?) ORDER BY n.id LIMIT ?").map_err(db_error)?;
+        q.query_map(params![run_id, after, episode, episode, limit], |r| {
+            Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(db_error)?
+        .map(|row| {
+            let (sequence, payload) = row.map_err(db_error)?;
+            Ok(json!({"sequence":sequence,"result":decode(payload)?}))
+        })
+        .collect()
+    }
+
+    /// A queued cancellation creates no model output or invented trajectory.
+    /// Running work must terminate through the Worker cleanup/result path.
+    fn cancel_episode(&mut self, owner: &str, request: &Value, now: u64) -> Result<()> {
+        let episode_id = string(request, "episode_id")?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let (who, state, raw): (String, String, String) = tx.query_row(
+            "SELECT r.owner,e.state,e.plan FROM episodes e JOIN runs r ON r.run_id=e.run_id WHERE e.episode_id=?",
+            [episode_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).map_err(db_error)?;
+        if who != owner {
+            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        }
+        cancel_in_transaction(&tx, episode_id, &state, raw, now)?;
+        tx.commit().map_err(db_error)
+    }
+    fn cancel_run(&mut self, owner: &str, run_id: &str, now: u64) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let who: Option<String> = tx
+            .query_row("SELECT owner FROM runs WHERE run_id=?", [run_id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(db_error)?;
+        if who.as_deref() != Some(owner) {
+            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        }
+        tx.execute(
+            "UPDATE runs SET cancellation_requested=1 WHERE run_id=?",
+            [run_id],
+        )
+        .map_err(db_error)?;
+        let rows: Vec<(String, String, String)> = {
+            let mut q = tx.prepare("SELECT episode_id,state,plan FROM episodes WHERE run_id=? AND state IN ('queued','dispatched')").map_err(db_error)?;
+            q.query_map([run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(db_error)?
+                .collect::<std::result::Result<_, _>>()
+                .map_err(db_error)?
+        };
+        for (id, state, plan) in rows {
+            cancel_in_transaction(&tx, &id, &state, plan, now)?;
+        }
+        tx.commit().map_err(db_error)
+    }
+
+    fn run_ids(&self, owner: &str, limit: usize, offset: usize) -> Result<Vec<String>> {
+        if limit == 0 || limit > 101 {
+            return Err(ControlError::new("INVALID_RUN_PAGE_SIZE"));
+        }
+        let mut query = self
+            .db
+            .prepare("SELECT run_id FROM runs WHERE owner=? ORDER BY run_id LIMIT ? OFFSET ?")
+            .map_err(db_error)?;
+        query
+            .query_map(
+                params![
+                    owner,
+                    limit as i64,
+                    i64::try_from(offset).map_err(|_| ControlError::new("INVALID_RUN_OFFSET"))?
+                ],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_error)
+    }
+
+    fn run_status(&self, owner: &str, run_id: &str) -> Result<Value> {
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let record: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT owner,cancellation_requested FROM runs WHERE run_id=?",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some((who, cancellation_requested)) = record else {
+            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        };
+        if who != owner {
+            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        }
+        let mut query = tx
+            .prepare(
+                "SELECT state,count(*) FROM episodes WHERE run_id=? GROUP BY state ORDER BY state",
+            )
+            .map_err(db_error)?;
+        let counts = query
+            .query_map([run_id], |r| {
+                Ok(json!({"state":r.get::<_, String>(0)?, "episode_count":r.get::<_, u64>(1)?}))
+            })
+            .map_err(db_error)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        Ok(
+            json!({"run_id":run_id, "cancellation_requested":cancellation_requested, "counts":counts}),
+        )
+    }
+
+    fn statuses(&self, owner: &str, run_id: &str) -> Result<Vec<(String, String)>> {
+        let who: String = self
+            .db
+            .query_row("SELECT owner FROM runs WHERE run_id=?", [run_id], |r| {
+                r.get(0)
+            })
+            .map_err(db_error)?;
+        if who != owner {
+            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        }
+        let mut q = self
+            .db
+            .prepare("SELECT episode_id,state FROM episodes WHERE run_id=? ORDER BY episode_id")
+            .map_err(db_error)?;
+        q.query_map([run_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(db_error)?
+            .map(|r| r.map_err(db_error))
+            .collect()
+    }
+
+    fn results(&self, owner: &str, run_id: &str) -> Result<Vec<Value>> {
+        let who: String = self
+            .db
+            .query_row("SELECT owner FROM runs WHERE run_id=?", [run_id], |r| {
+                r.get(0)
+            })
+            .map_err(db_error)?;
+        if who != owner {
+            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        }
+        let mut query=self.db.prepare("SELECT result FROM episodes WHERE run_id=? AND result IS NOT NULL ORDER BY episode_id").map_err(db_error)?;
+        query
+            .query_map([run_id], |r| r.get::<_, String>(0))
+            .map_err(db_error)?
+            .map(|v| decode(v.map_err(db_error)?))
+            .collect()
+    }
+}
+
+fn cancel_in_transaction(
+    tx: &rusqlite::Transaction<'_>,
+    episode_id: &str,
+    state: &str,
+    raw: String,
+    now: u64,
+) -> Result<()> {
+    if state == "queued" {
+        let plan = decode(raw)?;
+        let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"task_id":plan["task"]["task_id"],"execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":now,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+        let previous: Option<String> = tx.query_row(
+            "SELECT result FROM attempts WHERE episode_id=? AND result IS NOT NULL ORDER BY attempt_id DESC LIMIT 1",
+            [episode_id], |r| r.get(0),
+        ).optional().map_err(db_error)?;
+        if let Some(previous) = previous {
+            result["usage"] = decode(previous)?["usage"].clone();
+        }
+        let encoded = encode(&result)?;
+        tx.execute(
+            "UPDATE episodes SET state='cancelled',result=? WHERE episode_id=?",
+            params![encoded, episode_id],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO notifications(episode_id,payload) VALUES(?,?)",
+            params![episode_id, encoded],
+        )
+        .map_err(db_error)?;
+    } else if state == "dispatched" {
+        tx.execute(
+            "UPDATE episodes SET state='cancel_requested' WHERE episode_id=?",
+            [episode_id],
+        )
+        .map_err(db_error)?;
+    }
+    Ok(())
+}
+
+fn dispatch_in(
+    tx: &rusqlite::Transaction<'_>,
+    episode_id: &str,
+    worker: &Value,
+    key: &[u8],
+    epoch: u64,
+    now: u64,
+    lease_ms: u64,
+) -> Result<Value> {
+    let (plan, state): (String, String) = tx
+        .query_row(
+            "SELECT plan,state FROM episodes WHERE episode_id=?",
+            [episode_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db_error)?;
+    if state != "queued" {
+        return Err(ControlError::new("EPISODE_NOT_QUEUED"));
+    }
+    let not_before: Option<u64> = tx
+        .query_row(
+            "SELECT not_before_ms FROM retry_delays WHERE episode_id=?",
+            [episode_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    if not_before.is_some_and(|value| now < value) {
+        return Err(ControlError::new("RETRY_BACKOFF_ACTIVE"));
+    }
+    let plan = decode(plan)?;
+    let required = uenv_contracts::array(&plan, "required_capabilities")?;
+    let available = uenv_contracts::array(worker, "capabilities")?;
+    if required.iter().any(|c| !available.contains(c)) {
+        return Err(ControlError::new("WORKER_CAPABILITY_MISMATCH"));
+    }
+    let components = uenv_contracts::array(worker, "components")?;
+    for selected in [
+        &plan["dataset_package"],
+        &plan["agent"]["implementation"],
+        &plan["backend"]["implementation"],
+    ]
+    .into_iter()
+    .chain(
+        uenv_contracts::array(&plan, "tools")?
+            .iter()
+            .map(|v| &v["implementation"]),
+    ) {
+        if !components.contains(selected) {
+            return Err(ControlError::new("WORKER_COMPONENT_UNAVAILABLE"));
+        }
+    }
+    let worker_id = string(worker, "worker_id")?;
+    let mut statement=tx.prepare("SELECT json_extract(payload,'$.plan') FROM dispatches WHERE worker_id=? AND released_at_ms IS NULL").map_err(db_error)?;
+    let active = statement
+        .query_map([worker_id], |r| r.get::<_, String>(0))
+        .map_err(db_error)?
+        .map(|v| decode(v.map_err(db_error)?))
+        .collect::<Result<Vec<_>>>()?;
+    if active.len() as u64 >= u64_field(worker, "capacity")? {
+        return Err(ControlError::new("WORKER_CAPACITY_EXCEEDED"));
+    }
+    let allocations = active
+        .iter()
+        .map(|p| p["backend"]["resources"].clone())
+        .chain([plan["backend"]["resources"].clone()])
+        .collect::<Vec<_>>();
+    if !crate::domain::resource_fit::fits(&worker["resource_capacity"], &allocations)? {
+        return Err(ControlError::new("WORKER_RESOURCES_EXCEEDED"));
+    }
+    drop(statement);
+    let remaining = u64_field(&plan, "deadline_at_ms")?.saturating_sub(now);
+    if remaining == 0 {
+        return Err(ControlError::new("EPISODE_TIMEOUT"));
+    }
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT result FROM attempts WHERE episode_id=? ORDER BY attempt_id DESC LIMIT 1",
+            [episode_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let usage = match previous {
+        Some(value) => decode(value)?["usage"].clone(),
+        None => json!({"generation_count":0,"tool_call_count":0,"output_token_count":0}),
+    };
+    let lease = crate::application::lease::issue(
+        key,
+        worker_id,
+        &plan,
+        epoch,
+        now.saturating_add(lease_ms)
+            .min(u64_field(&plan, "deadline_at_ms")?),
+        remaining,
+        &usage,
+    )?;
+    tx.execute(
+        "UPDATE episodes SET state='dispatched',lease=?,worker_id=? WHERE episode_id=?",
+        params![encode(&lease)?, worker_id, episode_id],
+    )
+    .map_err(db_error)?;
+    let dispatch =
+        json!({"plan":plan,"lease":lease,"remaining_timeout_ms":remaining,"consumed_usage":usage});
+    tx.execute(
+        "INSERT INTO dispatches(episode_id,attempt_id,worker_id,payload) VALUES(?,?,?,?)",
+        params![
+            episode_id,
+            u64_field(&plan, "attempt_id")?,
+            worker_id,
+            encode(&dispatch)?
+        ],
+    )
+    .map_err(db_error)?;
+    Ok(dispatch)
+}
+
+fn worker_snapshots_in(db: &Connection) -> Result<Vec<Value>> {
+    let rows: Vec<(String, Option<String>, u64, bool)> = db
+        .prepare(
+            "SELECT registration,heartbeat,seen_at_ms,draining FROM workers ORDER BY worker_id",
+        )
+        .map_err(db_error)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(db_error)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(db_error)?;
+    rows.into_iter().map(|(raw, hb, seen, draining)| {
+        let registration = decode(raw)?;
+        let heartbeat = hb.map(decode).transpose()?;
+        let worker_id = string(&registration, "worker_id")?;
+        let mut query = db.prepare(
+            "SELECT payload FROM dispatches WHERE worker_id=? AND released_at_ms IS NULL"
+        ).map_err(db_error)?;
+        let reservations = query.query_map([worker_id], |r| r.get::<_, String>(0))
+            .map_err(db_error)?
+            .map(|row| decode(row.map_err(db_error)?))
+            .collect::<Result<Vec<_>>>()?;
+        let mut known: Vec<Value> = reservations.iter().map(|d| d["lease"]["lease_id"].clone()).collect();
+        // Old heartbeats may still name a just-released lease. Validate only
+        // those IDs through the index; never deserialize all historical plans
+        // (including their private material) on every scheduling tick.
+        if let Some(active) = heartbeat.as_ref().and_then(|h| h["active_leases"].as_array()) {
+            for lease in active {
+                if known.contains(lease) { continue; }
+                let exists: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dispatches WHERE worker_id=? AND json_extract(payload,'$.lease.lease_id')=?)",
+                    params![worker_id, lease.as_str().ok_or_else(|| ControlError::new("CORRUPT_HEARTBEAT"))?],
+                    |r| r.get(0)
+                ).map_err(db_error)?;
+                if exists { known.push(lease.clone()); }
+            }
+        }
+        Ok(json!({"registration":registration,"heartbeat":heartbeat,"seen_at_ms":seen,
+            "draining":draining,"reservations":reservations,"known_leases":known}))
+    }).collect()
+}
+
+#[cfg(test)]
+mod monitoring_tests {
+    use super::*;
+    use crate::domain::ports::EpisodeRepository;
+    #[test]
+    fn accepted_result_does_not_release_cleanup_reservation_in_metrics() {
+        let temp = tempfile::tempdir().unwrap();
+        let repository =
+            SqliteEpisodeRepository::open(&temp.path().join("metrics.db"), 10).unwrap();
+        repository.db.execute("INSERT INTO dispatches(episode_id,attempt_id,worker_id,payload) VALUES('episode',1,'worker','{}')", []).unwrap();
+        let metrics = repository.scheduling_metrics().unwrap();
+        assert_eq!(metrics.reserved_attempts, 1);
+        assert_eq!(metrics.pending_cleanup, 0);
+        repository
+            .db
+            .execute(
+                "INSERT INTO attempts(episode_id,attempt_id,result) VALUES('episode',1,'{}')",
+                [],
+            )
+            .unwrap();
+        let metrics = repository.scheduling_metrics().unwrap();
+        assert_eq!(metrics.reserved_attempts, 1);
+        assert_eq!(metrics.pending_cleanup, 1);
+        repository
+            .db
+            .execute("UPDATE dispatches SET released_at_ms=100", [])
+            .unwrap();
+        let metrics = repository.scheduling_metrics().unwrap();
+        assert_eq!(metrics.reserved_attempts, 0);
+        assert_eq!(metrics.pending_cleanup, 0);
+    }
+}

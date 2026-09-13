@@ -1,0 +1,289 @@
+//! Authentication and protobuf conversion live at the service boundary.
+use crate::application::episode_service::EpisodeApplication;
+use futures::Stream;
+use std::pin::Pin;
+use std::sync::Arc;
+use tonic::Request;
+use tonic::Response;
+use tonic::Status;
+use uenv_common::ports::Clock;
+use uenv_common::ports::SystemClock;
+use uenv_contracts::ControlError;
+use uenv_contracts::protocol as pb;
+use uenv_contracts::wire;
+
+pub trait PrincipalResolver: Send + Sync + 'static {
+    fn resolve(&self, metadata: &tonic::metadata::MetadataMap) -> Result<String, Status>;
+}
+#[derive(Clone)]
+pub struct EpisodeGrpc {
+    application: Arc<EpisodeApplication>,
+    principals: Arc<dyn PrincipalResolver>,
+}
+impl EpisodeGrpc {
+    pub fn new(
+        application: Arc<EpisodeApplication>,
+        principals: Arc<dyn PrincipalResolver>,
+    ) -> Self {
+        Self {
+            application,
+            principals,
+        }
+    }
+}
+fn status(e: ControlError) -> Status {
+    if matches!(
+        e.code.as_str(),
+        "RUN_ACCESS_DENIED" | "RESULT_FILE_ACCESS_DENIED" | "INPUT_FILE_ACCESS_DENIED"
+    ) {
+        Status::permission_denied(e.code)
+    } else if e.code == "RUN_CANCELLED" {
+        Status::failed_precondition(e.code)
+    } else if e.code == "TRAJECTORY_EXPIRED" {
+        Status::not_found(e.code)
+    } else if e.code.starts_with("DATABASE_") {
+        Status::internal(e.code)
+    } else {
+        Status::invalid_argument(e.code)
+    }
+}
+#[tonic::async_trait]
+impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
+    async fn list_runs(
+        &self,
+        request: Request<pb::RunListRequest>,
+    ) -> Result<Response<pb::RunListResponse>, Status> {
+        let owner = self.principals.resolve(request.metadata())?;
+        let application = self.application.clone();
+        let message = request.into_inner();
+        tokio::task::spawn_blocking(move || {
+            let query =
+                wire::to_json("RunListRequest", &message, &application.schema).map_err(status)?;
+            let response = application.list_runs(&owner, &query).map_err(status)?;
+            wire::from_json("RunListResponse", &response, &application.schema)
+                .map(Response::new)
+                .map_err(status)
+        })
+        .await
+        .map_err(|_| Status::internal("RUN_LIST_TASK_FAILED"))?
+    }
+
+    async fn get_run_status(
+        &self,
+        request: Request<pb::RunQuery>,
+    ) -> Result<Response<pb::RunStatus>, Status> {
+        let owner = self.principals.resolve(request.metadata())?;
+        let application = self.application.clone();
+        let message = request.into_inner();
+        tokio::task::spawn_blocking(move || {
+            let request =
+                wire::to_json("RunQuery", &message, &application.schema).map_err(status)?;
+            let result = application.run_status(&owner, &request).map_err(status)?;
+            wire::from_json("RunStatus", &result, &application.schema)
+                .map(Response::new)
+                .map_err(status)
+        })
+        .await
+        .map_err(|_| Status::internal("STATUS_TASK_FAILED"))?
+    }
+    async fn cancel_run(
+        &self,
+        request: Request<pb::RunQuery>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let owner = self.principals.resolve(request.metadata())?;
+        let application = self.application.clone();
+        let message = request.into_inner();
+        tokio::task::spawn_blocking(move || {
+            let request =
+                wire::to_json("RunQuery", &message, &application.schema).map_err(status)?;
+            application
+                .cancel_run(&owner, &request, SystemClock.unix_time_ms())
+                .map_err(status)?;
+            Ok(Response::new(pb::Ack {
+                accepted: Some(true),
+                code: Some("OK".into()),
+                message: Some("Run cancellation recorded".into()),
+            }))
+        })
+        .await
+        .map_err(|_| Status::internal("CANCELLATION_TASK_FAILED"))?
+    }
+
+    async fn upload_input_file(
+        &self,
+        request: Request<tonic::Streaming<pb::InputFileChunk>>,
+    ) -> Result<Response<pb::ArtifactRef>, Status> {
+        static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let owner = self.principals.resolve(request.metadata())?;
+        let _permit = UPLOADS
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("INPUT_UPLOAD_CAPACITY"))?;
+        let app = self.application.clone();
+        let mut stream = request.into_inner();
+        tokio::time::timeout(std::time::Duration::from_secs(300), async move {
+            let first = stream
+                .message()
+                .await?
+                .ok_or_else(|| Status::invalid_argument("INPUT_FILE_HEADER_REQUIRED"))?;
+            if first.data.is_some() {
+                return Err(Status::invalid_argument("INPUT_FILE_HEADER_REQUIRED"));
+            }
+            let reference = first
+                .artifact_ref
+                .ok_or_else(|| Status::invalid_argument("INPUT_FILE_HEADER_REQUIRED"))?;
+            let reference =
+                wire::to_json("ArtifactRef", &reference, &app.schema).map_err(status)?;
+            let start = app.clone();
+            let mut upload =
+                tokio::task::spawn_blocking(move || start.begin_input_upload(&reference))
+                    .await
+                    .map_err(|_| Status::internal("INPUT_UPLOAD_FAILED"))?
+                    .map_err(status)?;
+            while let Some(chunk) = stream.message().await? {
+                if chunk.artifact_ref.is_some() {
+                    return Err(Status::invalid_argument("REPEATED_INPUT_FILE_HEADER"));
+                }
+                let bytes = chunk
+                    .data
+                    .ok_or_else(|| Status::invalid_argument("INPUT_FILE_DATA_REQUIRED"))?;
+                upload = tokio::task::spawn_blocking(move || {
+                    upload.write_chunk(&bytes)?;
+                    Ok::<_, ControlError>(upload)
+                })
+                .await
+                .map_err(|_| Status::internal("INPUT_UPLOAD_FAILED"))?
+                .map_err(status)?;
+            }
+            let schema = app.schema.clone();
+            let reference =
+                tokio::task::spawn_blocking(move || app.finish_input_upload(&owner, upload))
+                    .await
+                    .map_err(|_| Status::internal("INPUT_UPLOAD_FAILED"))?
+                    .map_err(status)?;
+            wire::from_json("ArtifactRef", &reference, &schema)
+                .map(Response::new)
+                .map_err(status)
+        })
+        .await
+        .map_err(|_| Status::deadline_exceeded("INPUT_UPLOAD_TIMEOUT"))?
+    }
+    async fn submit_batch(
+        &self,
+        request: Request<pb::BatchRequest>,
+    ) -> Result<Response<pb::BatchReceipt>, Status> {
+        let owner = self.principals.resolve(request.metadata())?;
+        static SUBMISSIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        let permit = SUBMISSIONS
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("SUBMISSION_CAPACITY"))?;
+        let application = self.application.clone();
+        let message = request.into_inner();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let batch =
+                wire::to_json("BatchRequest", &message, &application.schema).map_err(status)?;
+            let receipt = application
+                .submit(&owner, &batch, SystemClock.unix_time_ms())
+                .map_err(status)?;
+            wire::from_json("BatchReceipt", &receipt, &application.schema)
+                .map(Response::new)
+                .map_err(status)
+        })
+        .await
+        .map_err(|_| Status::internal("SUBMISSION_TASK_FAILED"))?
+    }
+    type ReadResultsStream = Pin<Box<dyn Stream<Item = Result<pb::ResultEvent, Status>> + Send>>;
+    async fn read_results(
+        &self,
+        request: Request<pb::CursorRequest>,
+    ) -> Result<Response<Self::ReadResultsStream>, Status> {
+        let owner = self.principals.resolve(request.metadata())?;
+        let application = self.application.clone();
+        let message = request.into_inner();
+        let records = tokio::task::spawn_blocking(move || {
+            let query =
+                wire::to_json("CursorRequest", &message, &application.schema).map_err(status)?;
+            application
+                .read_results(&owner, &query)
+                .map_err(status)?
+                .into_iter()
+                .map(|v| wire::from_json("ResultEvent", &v, &application.schema).map_err(status))
+                .collect::<Result<Vec<pb::ResultEvent>, Status>>()
+        })
+        .await
+        .map_err(|_| Status::internal("RESULT_QUERY_FAILED"))??;
+        Ok(Response::new(Box::pin(tokio_stream::iter(
+            records.into_iter().map(Ok),
+        ))))
+    }
+    type ReadResultFileStream = Pin<Box<dyn Stream<Item = Result<pb::FileChunk, Status>> + Send>>;
+    async fn read_result_file(
+        &self,
+        request: Request<pb::ResultFileRequest>,
+    ) -> Result<Response<Self::ReadResultFileStream>, Status> {
+        let owner = self.principals.resolve(request.metadata())?;
+        let app = self.application.clone();
+        let message = request.into_inner();
+        static DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+        let permit = DOWNLOADS
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("RESULT_DOWNLOAD_CAPACITY"))?;
+        let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let _permit = permit;
+            let output = (|| -> Result<(), Status> {
+                let query =
+                    wire::to_json("ResultFileRequest", &message, &app.schema).map_err(status)?;
+                let mut reader = app.open_result_file(&owner, &query).map_err(status)?;
+                let mut buffer = vec![0u8; 256 * 1024];
+                while !sender.is_closed() {
+                    let count = reader
+                        .read(&mut buffer)
+                        .map_err(|_| Status::internal("RESULT_FILE_READ_FAILED"))?;
+                    if count == 0 {
+                        break;
+                    }
+                    if sender
+                        .blocking_send(Ok(pb::FileChunk {
+                            data: Some(buffer[..count].to_vec()),
+                        }))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = output {
+                let _ = sender.blocking_send(Err(error));
+            }
+        });
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(receiver),
+        )))
+    }
+
+    async fn cancel_episode(
+        &self,
+        request: Request<pb::CancelRequest>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let owner = self.principals.resolve(request.metadata())?;
+        let application = self.application.clone();
+        let message = request.into_inner();
+        tokio::task::spawn_blocking(move || {
+            let request =
+                wire::to_json("CancelRequest", &message, &application.schema).map_err(status)?;
+            application
+                .cancel(&owner, &request, SystemClock.unix_time_ms())
+                .map_err(status)?;
+            Ok(Response::new(pb::Ack {
+                accepted: Some(true),
+                code: Some("OK".into()),
+                message: Some("Cancellation recorded".into()),
+            }))
+        })
+        .await
+        .map_err(|_| Status::internal("CANCELLATION_TASK_FAILED"))?
+    }
+}

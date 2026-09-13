@@ -1,0 +1,35 @@
+# Local state and private integration evidence.
+.git/
+.venv/
+.tools/
+.runtime-tests/
+.ruff_cache/
+.pytest_cache/
+.cargo/config.toml
+secrets/
+.env
+*.env
+!*.env.example
+*.log
+server-state/
+obs-data/
+trajectory-data/
+output/
+tmp/
+.tmp/
+# Regenerable build output.
+**/target/
+**/build/
+**/dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+*.rs.bk
+vendor/
+# Editor files.
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

@@ -1,0 +1,88 @@
+syntax = "proto3";
+package uenv.v1;
+import "uenv/v1/common.proto";
+import "uenv/v1/annotations.proto";
+import "uenv/v1/execution.proto";
+// An authenticated batch submission carries the only shared run configuration.
+service EpisodeService {
+  rpc ListRuns(RunListRequest) returns (RunListResponse);
+  rpc GetRunStatus(RunQuery) returns (RunStatus);
+  rpc CancelRun(RunQuery) returns (Ack);
+  rpc UploadInputFile(stream InputFileChunk) returns (ArtifactRef);
+  rpc SubmitBatch(BatchRequest) returns (BatchReceipt);
+  rpc ReadResults(CursorRequest) returns (stream ResultEvent);
+  rpc ReadResultFile(ResultFileRequest) returns (stream FileChunk);
+  rpc CancelEpisode(CancelRequest) returns (Ack);
+}
+service ControlPlaneService {
+  rpc RegisterWorker(WorkerRegistration) returns (Ack);
+  rpc ReportResult(ResultReport) returns (Ack);
+  rpc WorkerHeartbeat(Heartbeat) returns (Ack);
+  rpc ConfirmCleanup(CleanupConfirmation) returns (Ack);
+}
+service WorkerService {
+  rpc DrainWorker(WorkerDrainRequest) returns (Ack);
+  // Retract an exact dispatch; Worker durably proves whether it was never claimed.
+  rpc AbortDispatch(DispatchRequest) returns (Ack);
+  rpc Dispatch(DispatchRequest) returns (Ack);
+  rpc CancelEpisode(CancelRequest) returns (Ack);
+}
+
+// Caller supplies identity from EpisodeResult and an existing ArtifactRef.
+// Authorization is based on the stored attempt, never on possession of a URI.
+message ResultFileRequest {
+  option (message_rule) = "{\"description\":\"调用方读取已保存 attempt 的最终回答附件、评分证据、轨迹清单或分片；不授予任意文件访问\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"调用方从 EpisodeResult 取得；Server 定位任务并校验所有者\"}"];
+  optional int64 attempt_id = 2 [(required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"调用方从 EpisodeResult 取得；Server 选择该次执行已保存的结果\"}"];
+  optional ArtifactRef artifact_ref = 3 [(required) = true, (field_rule) = "{\"description\":\"调用方填写已保存结果 final_answer、score.evidence、trajectory_ref 或 event_segments 中的引用；Server 检查归属并读取相同字节\"}"];
+}
+message FileChunk {
+  option (message_rule) = "{\"description\":\"文件 RPC 的传输分块，不是新的轨迹格式或轨迹分片\",\"additionalProperties\":false}";
+  optional bytes data = 1 [(required) = true, (field_rule) = "{\"description\":\"Server 从已授权文件读取的原始字节；Bridge 拼接后按 ArtifactRef 验证长度与摘要\"}"];
+}
+
+message CleanupConfirmation {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"Worker 在已接受结果之后确认该次资源清理完成；Server 只释放对应预占，不改写结果\"}";
+  optional string episode_id = 1 [(required) = true, (field_rule) = "{\"description\":\"Worker 从本地执行记录取得；Server 定位派发\",\"minLength\":1}"];
+  optional int64 attempt_id = 2 [(required) = true, (field_rule) = "{\"description\":\"Worker 填写原执行次数；Server 防止释放另一次执行\",\"minimum\":1}"];
+  optional Lease lease = 3 [(required) = true, (field_rule) = "{\"description\":\"Worker 填写原租约；Server 验证原派发身份\"}"];
+}
+message WorkerDrainRequest {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"Server 请求已有 Worker 停止接受新任务；不取消已运行任务\"}";
+  optional string worker_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"Server 指定目标 Worker；Worker 校验后排空，ACK 表示无活动任务、未确认结果或待确认清理\"}"];
+}
+
+// First message: artifact_ref only. Remaining messages: data only.
+// The authenticated caller must transfer all bytes to gain submission access.
+message InputFileChunk {
+  option (message_rule) = "{\"additionalProperties\":false,\"oneOf\":[{\"required\":[\"artifact_ref\"],\"not\":{\"required\":[\"data\"]}},{\"required\":[\"data\"],\"not\":{\"required\":[\"artifact_ref\"]}}]}";
+  optional ArtifactRef artifact_ref = 1 [(field_rule) = "{\"description\":\"Bridge 填写原文件引用；Server 校验完整内容后登记调用方读取与提交权限\"}"];
+  optional bytes data = 2 [(field_rule) = "{\"description\":\"后续消息中的原始字节，每块最多 256 KiB；不属于任务字段\"}"];
+}
+
+message RunQuery {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"调用方指定已有 run；Server 校验所属用户，用于状态查询和整批取消\"}";
+  optional string run_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"调用方填写已有运行标识；Server 定位配置、任务和取消记录\"}"];
+}
+message RunStateCount {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"Server 从同一任务表按调度状态统计，不另存一套计数账\"}";
+  optional string state = 1 [(required) = true, (field_rule) = "{\"enum\":[\"queued\",\"dispatched\",\"cancel_requested\",\"completed\",\"failed\",\"cancelled\"],\"description\":\"Server 读取任务表 state；表示排队、已派发、取消中或终态，不表示 Environment 的业务状态\"}"];
+  optional int64 episode_count = 2 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"Server 按 state 计算任务数；客户端用于显示当前运行进度\"}"];
+}
+message RunStatus {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"同一数据库读取事务中的运行状态快照；不是轨迹，也不是模型可见内容\"}";
+  optional string run_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"Server 返回被查询的运行标识，供客户端关联\"}"];
+  optional bool cancellation_requested = 2 [(required) = true, (field_rule) = "{\"description\":\"Server 读取持久化的整批取消标志；true 时拒绝该 run 的新批次，已接受批次仍可重传回执\"}"];
+  repeated RunStateCount counts = 3 [(required) = true, (field_rule) = "{\"maxItems\":6,\"description\":\"Server 返回各已存在状态的任务数量；缺少某状态表示其任务数为零\"}"];
+}
+
+message RunListRequest {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"客户端请求自己的运行列表；仅查询现行运行表，不建立独立观测账本\"}";
+  optional int64 limit = 1 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":100,\"description\":\"客户端填写每页数量；Server 限制查询规模\"}"];
+  optional int64 offset = 2 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"客户端填写分页位置；Server 按 run_id 稳定排序读取\"}"];
+}
+message RunListResponse {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"Server 返回当前用户可访问的运行状态；单个状态与 GetRunStatus 使用同一查询\"}";
+  repeated RunStatus runs = 1 [(required) = true, (field_rule) = "{\"description\":\"Server 从当前用户的运行记录生成；页面直接展示同名字段\"}"];
+  optional int64 next_offset = 2 [(field_rule) = "{\"minimum\":0,\"description\":\"Server 在还有下一页时返回；客户端原样用于下次请求，缺省表示结束\"}"];
+}

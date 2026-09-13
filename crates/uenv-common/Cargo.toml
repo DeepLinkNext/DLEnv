@@ -1,0 +1,13 @@
+[package]
+name = "uenv-common"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+uenv-contracts = { path = "../uenv-contracts" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hmac = "0.12"
+sha2 = "0.10"
+tokio = { version = "1", features = ["signal", "macros"] }
+[dev-dependencies]
+tempfile = "3"

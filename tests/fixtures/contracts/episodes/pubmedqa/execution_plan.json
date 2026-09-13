@@ -1,0 +1,108 @@
+{
+  "run_id": "demo-pubmedqa",
+  "episode_id": "episode-pubmedqa",
+  "task": {
+    "schema_version": "vnext.3",
+    "task_id": "pubmedqa/demo-pubmedqa",
+    "dataset": {
+      "id": "pubmedqa",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "sample_id": "demo-pubmedqa",
+    "input": {
+      "schema_ref": "uenv://packages/datasets/pubmedqa/1.0.0/PubmedqaInput",
+      "data": {
+        "instruction": "Does the provided abstract support the statement?",
+        "contexts": [
+          "Synthetic abstract for interface demonstration."
+        ]
+      }
+    },
+    "input_digest": "sha256:1ade3f8f79574b65e697961b7c8ae3169e493dfe17bc573b4c353e3382d2b08c"
+  },
+  "seed": 0,
+  "private_data": {
+    "schema_ref": "uenv://packages/datasets/pubmedqa/1.0.0/PubmedqaPrivateData",
+    "data": {
+      "answer": "maybe"
+    }
+  },
+  "purpose": "evaluation",
+  "model": {
+    "endpoint": "http://localhost:9000/v1",
+    "model_id": "example",
+    "source": "simulated",
+    "credential_ref": "",
+    "generation": {
+      "temperature": 0,
+      "top_p": 1,
+      "max_output_tokens": 1024,
+      "stop": []
+    },
+    "max_transport_retries": 0
+  },
+  "limits": {
+    "total_timeout_ms": 300000,
+    "finalize_reserve_ms": 120000,
+    "max_generations": 1,
+    "max_tool_calls": 0,
+    "max_total_output_tokens": 32768
+  },
+  "environment": {
+    "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+    "data": {}
+  },
+  "scoring": {
+    "enabled": true,
+    "config": {
+      "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+      "data": {}
+    }
+  },
+  "dataset_package": {
+    "id": "datasets/pubmedqa",
+    "version": "1.0.0",
+    "digest": "sha256:b04283e9173b3a39b1aba2aaa259f32ccc0596afc006039f1002f70c0cf5aad9"
+  },
+  "agent": {
+    "implementation": {
+      "id": "agents/plain",
+      "version": "1.0.0",
+      "digest": "sha256:d2a3763c366a1567bdb13711c7b81c46f94e18ad78c3e6edca263269c0b15fc2"
+    },
+    "config": {
+      "schema_ref": "uenv://schemas/vnext/PlainAgentConfig",
+      "data": {
+        "history_policy": "full",
+        "system_prompt": ""
+      }
+    }
+  },
+  "backend": {
+    "implementation": {
+      "id": "backends/process",
+      "version": "1.0.0",
+      "digest": "sha256:daad2e104ac238cc4586f7392c3844154e8a468cae8bf9960768dea8a1becb4e"
+    },
+    "config": {
+      "schema_ref": "uenv://schemas/vnext/ProcessBackendConfig",
+      "data": {
+        "runtime_profile": "example-only"
+      }
+    },
+    "resources": {
+      "cpu_cores": 1,
+      "memory_bytes": 1073741824,
+      "process_limit": 64,
+      "disk_bytes": 1073741824
+    }
+  },
+  "tools": [],
+  "attempt_id": 1,
+  "required_capabilities": [],
+  "internet_access": false,
+  "deadline_at_ms": 1800000300000,
+  "plan_digest": "sha256:319261663f29c12d628fd029f5cc76186685db0444d0c2979d48066f3b3d63f7"
+}

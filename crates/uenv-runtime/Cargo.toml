@@ -1,0 +1,13 @@
+[package]
+name = "uenv-runtime"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+uenv-common = { path = "../uenv-common" }
+serde = { version = "1", features = ["derive"] }
+uenv-contracts = { path = "../uenv-contracts" }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["signal", "macros"] }
+[dev-dependencies]
+tempfile = "3"

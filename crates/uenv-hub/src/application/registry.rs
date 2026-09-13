@@ -1,0 +1,439 @@
+//! Publication and authorized reads. No dataset branches or Python execution.
+use crate::HubError;
+use crate::Result;
+use crate::SqliteStore;
+use crate::domain::registry::authorize;
+use crate::domain::registry::canonical;
+use crate::domain::registry::contract;
+use crate::domain::registry::digest;
+use crate::domain::registry::invalid;
+use crate::infrastructure::files::BlobStore;
+use crate::infrastructure::registry_repository as repository;
+use serde_json::Value;
+use serde_json::json;
+use sqlx::SqlitePool;
+use std::collections::BTreeSet;
+use std::io::BufRead;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::path::Path;
+use std::path::PathBuf;
+use uenv_contracts::ContractSchema;
+use uenv_contracts::hub_http::Role;
+use uenv_contracts::hub_http::TokenInfo;
+
+#[derive(Clone)]
+pub struct Registry {
+    pool: SqlitePool,
+    pub files: BlobStore,
+}
+impl Registry {
+    pub async fn open(store: &SqliteStore, root: &Path) -> Result<Self> {
+        Ok(Self {
+            pool: store.pool().clone(),
+            files: BlobStore::open(root)?,
+        })
+    }
+    pub async fn record_upload(&self, p: &TokenInfo, hash: &str, size: u64) -> Result<()> {
+        if p.role == Role::Reader {
+            return Err(HubError::Forbidden("publisher role required".into()));
+        }
+        sqlx::query("INSERT INTO unified_uploads VALUES(?,?,?) ON CONFLICT DO NOTHING")
+            .bind(p.id)
+            .bind(hash)
+            .bind(size as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+    async fn verify_uploads(&self, p: &TokenInfo, refs: &[Value]) -> Result<()> {
+        for r in refs {
+            contract("ArtifactRef", r)?;
+            let size: Option<i64> = sqlx::query_scalar(
+                "SELECT size FROM unified_uploads WHERE token_id=? AND digest=?",
+            )
+            .bind(p.id)
+            .bind(r["digest"].as_str().unwrap())
+            .fetch_optional(&self.pool)
+            .await?;
+            if size != r["size_bytes"].as_i64() {
+                return Err(HubError::Forbidden("UPLOAD_NOT_OWNED".into()));
+            }
+            self.files.verify(
+                r["digest"].as_str().unwrap(),
+                r["size_bytes"].as_u64().unwrap(),
+            )?;
+        }
+        Ok(())
+    }
+    fn schemas(&self, refs: &[Value]) -> Result<ContractSchema> {
+        let mut registry = ContractSchema::bundled();
+        for r in refs {
+            if r["size_bytes"].as_u64().unwrap() > 2 * 1024 * 1024 {
+                return Err(invalid("SCHEMA_TOO_LARGE"));
+            }
+            let path = self.files.verify(
+                r["digest"].as_str().unwrap(),
+                r["size_bytes"].as_u64().unwrap(),
+            )?;
+            registry
+                .register_extension(serde_json::from_slice(
+                    &std::fs::read(path).map_err(|e| invalid(e.to_string()))?,
+                )?)
+                .map_err(|e| invalid(e.code))?;
+        }
+        Ok(registry)
+    }
+    pub async fn publish_package(&self, p: &TokenInfo, manifest: Value) -> Result<Value> {
+        contract("PackageManifest", &manifest)?;
+        let id = manifest["id"].as_str().unwrap();
+        semver::Version::parse(manifest["version"].as_str().unwrap())
+            .map_err(|_| invalid("PACKAGE_VERSION_MUST_BE_EXACT"))?;
+        authorize(p, id, true)?;
+        let mut tool_ids = BTreeSet::new();
+        for tool in manifest["provided_tools"].as_array().unwrap() {
+            let name = tool["entrypoint"]
+                .as_str()
+                .unwrap()
+                .split(':')
+                .next_back()
+                .unwrap();
+            if tool["implementation"]["id"] != format!("{id}/tools/{name}")
+                || tool["implementation"]["version"] != manifest["version"]
+                || !tool_ids.insert(name)
+                || (tool["native"] == true && manifest["entrypoints"].get("agent").is_none())
+            {
+                return Err(invalid("INVALID_PUBLISHED_TOOL_IDENTITY"));
+            }
+        }
+        let refs = package_refs(&manifest)?;
+        self.verify_uploads(p, &refs).await?;
+        let schemas = self.schemas(manifest["schemas"].as_array().unwrap())?;
+        for id in manifest
+            .get("task_schema")
+            .into_iter()
+            .chain(manifest.get("private_schema"))
+            .chain(manifest["config_schemas"].as_object().unwrap().values())
+            .chain(
+                manifest["provided_tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| &t["config_schema"]),
+            )
+        {
+            if !schemas.has_extension(id.as_str().unwrap()) {
+                return Err(invalid("UNREGISTERED_PACKAGE_SCHEMA"));
+            }
+        }
+        let wheels = manifest["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["media_type"] == "application/vnd.python.wheel")
+            .count();
+        if wheels != 1 {
+            return Err(invalid("EXACTLY_ONE_CODE_WHEEL_REQUIRED"));
+        }
+        repository::publish(
+            &self.pool,
+            &p.name,
+            "package",
+            id,
+            manifest["version"].as_str().unwrap(),
+            &manifest,
+            &[],
+        )
+        .await?;
+        Ok(json!({"id":id,"version":manifest["version"],"digest":digest(&manifest)?}))
+    }
+    pub async fn package(&self, p: &TokenInfo, query: &Value) -> Result<Value> {
+        contract("HubPackageQuery", query)?;
+        let key = &query["implementation"];
+        authorize(p, key["id"].as_str().unwrap(), false)?;
+        repository::get(
+            &self.pool,
+            "package",
+            key["id"].as_str().unwrap(),
+            key["version"].as_str().unwrap(),
+        )
+        .await
+    }
+    pub async fn publish_data(&self, p: &TokenInfo, manifest: Value) -> Result<Value> {
+        contract("HubDataManifest", &manifest)?;
+        let dataset = &manifest["dataset"];
+        if dataset["revision"].as_str().unwrap().trim().is_empty() {
+            return Err(invalid("FIXED_DATA_REVISION_REQUIRED"));
+        }
+        authorize(p, dataset["id"].as_str().unwrap(), true)?;
+        let refs = data_refs(&manifest);
+        self.verify_uploads(p, &refs).await?;
+        let schema = self.schemas(manifest["schemas"].as_array().unwrap())?;
+        let declared: BTreeSet<String> = manifest
+            .get("artifacts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(canonical)
+            .collect::<Result<_>>()?;
+        let task_validator = schema.validator("TaskSpec").map_err(|e| invalid(e.code))?;
+        let private_validator = schema
+            .validator("TypedConfig")
+            .map_err(|e| invalid(e.code))?;
+        let mut samples = Vec::new();
+        let mut names = BTreeSet::new();
+        for file in manifest["files"].as_array().unwrap() {
+            if file["media_type"] != "application/x-ndjson" {
+                return Err(invalid("DATA_REQUIRES_JSONL"));
+            }
+            let path = self.files.path(file["digest"].as_str().unwrap())?;
+            let mut reader = std::io::BufReader::new(
+                std::fs::File::open(path).map_err(|e| invalid(e.to_string()))?,
+            );
+            let mut offset = 0i64;
+            loop {
+                let mut bytes = Vec::new();
+                let n = Read::by_ref(&mut reader)
+                    .take(8 * 1024 * 1024 + 1)
+                    .read_until(b'\n', &mut bytes)
+                    .map_err(|e| invalid(e.to_string()))?;
+                if n == 0 {
+                    break;
+                }
+                if n > 8 * 1024 * 1024 {
+                    return Err(invalid("SAMPLE_TOO_LARGE"));
+                }
+                let row: Value = serde_json::from_slice(&bytes)?;
+                validate_sample(&task_validator, &private_validator, &row, dataset)?;
+                for reference in sample_artifacts(&row) {
+                    contract("ArtifactRef", reference)?;
+                    if !declared.contains(&canonical(reference)?) {
+                        return Err(invalid("UNDECLARED_SAMPLE_ARTIFACT"));
+                    }
+                }
+                let sample_id = row["task"]["sample_id"].as_str().unwrap().to_owned();
+                if !names.insert(sample_id.clone()) {
+                    return Err(invalid("DUPLICATE_SAMPLE_ID"));
+                }
+                samples.push(repository::SampleIndex {
+                    sample_id,
+                    position: samples.len() as i64,
+                    blob: file["digest"].as_str().unwrap().into(),
+                    offset,
+                    length: n as i64,
+                });
+                offset += n as i64;
+            }
+        }
+        if samples.is_empty() {
+            return Err(invalid("EMPTY_DATA_REVISION"));
+        }
+        repository::publish(
+            &self.pool,
+            &p.name,
+            "data",
+            dataset["id"].as_str().unwrap(),
+            &digest(dataset)?,
+            &manifest,
+            &samples,
+        )
+        .await?;
+        Ok(manifest)
+    }
+    pub async fn data(&self, p: &TokenInfo, dataset: &Value) -> Result<Value> {
+        contract("DatasetRef", dataset)?;
+        if dataset["revision"].as_str().unwrap().trim().is_empty() {
+            return Err(invalid("FIXED_DATA_REVISION_REQUIRED"));
+        }
+        authorize(p, dataset["id"].as_str().unwrap(), false)?;
+        repository::get(
+            &self.pool,
+            "data",
+            dataset["id"].as_str().unwrap(),
+            &digest(dataset)?,
+        )
+        .await
+    }
+    pub async fn samples(&self, p: &TokenInfo, query: &Value) -> Result<Value> {
+        contract("HubSampleQuery", query)?;
+        let dataset = &query["dataset"];
+        let manifest = self.data(p, dataset).await?;
+        let schema = self.schemas(manifest["schemas"].as_array().unwrap())?;
+        let task_validator = schema.validator("TaskSpec").map_err(|e| invalid(e.code))?;
+        let private_validator = schema
+            .validator("TypedConfig")
+            .map_err(|e| invalid(e.code))?;
+        let rows = repository::select(
+            &self.pool,
+            dataset["id"].as_str().unwrap(),
+            &digest(dataset)?,
+            query,
+        )
+        .await?;
+        let mut output = Vec::new();
+        let mut verified = BTreeSet::new();
+        let mut total = 0;
+        for row in rows {
+            total += row.length;
+            if total > 32 * 1024 * 1024 {
+                return Err(invalid("SAMPLE_RESPONSE_TOO_LARGE"));
+            }
+            let r = manifest["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["digest"] == row.blob)
+                .ok_or_else(|| invalid("INDEX_FILE_MISSING"))?;
+            if verified.insert(row.blob.clone()) {
+                self.files
+                    .verify(&row.blob, r["size_bytes"].as_u64().unwrap())?;
+            }
+            let mut file = std::fs::File::open(self.files.path(&row.blob)?)
+                .map_err(|e| invalid(e.to_string()))?;
+            file.seek(SeekFrom::Start(row.offset as u64))
+                .map_err(|e| invalid(e.to_string()))?;
+            let mut bytes = vec![0; row.length as usize];
+            file.read_exact(&mut bytes)
+                .map_err(|e| invalid(e.to_string()))?;
+            let value: Value = serde_json::from_slice(&bytes)?;
+            validate_sample(&task_validator, &private_validator, &value, dataset)?;
+            if value["task"]["sample_id"] != row.sample_id {
+                return Err(invalid("SAMPLE_INDEX_MISMATCH"));
+            }
+            output.push(value);
+        }
+        Ok(Value::Array(output))
+    }
+    pub async fn file(&self, p: &TokenInfo, query: &Value) -> Result<PathBuf> {
+        contract("HubFileQuery", query)?;
+        let refs = if let Some(package) = query.get("package") {
+            let manifest = self
+                .package(
+                    p,
+                    &json!({"implementation":{"id":package["id"],"version":package["version"]}}),
+                )
+                .await?;
+            if digest(&manifest)? != package["digest"] {
+                return Err(invalid("PACKAGE_DIGEST_MISMATCH"));
+            }
+            package_refs(&manifest)?
+        } else {
+            data_refs(&self.data(p, &query["dataset"]).await?)
+        };
+        let requested = &query["artifact"];
+        if !refs.iter().any(|r| r == requested) {
+            return Err(HubError::Forbidden("FILE_NOT_IN_RELEASE".into()));
+        }
+        self.files.verify(
+            requested["digest"].as_str().unwrap(),
+            requested["size_bytes"].as_u64().unwrap(),
+        )
+    }
+}
+fn data_refs(m: &Value) -> Vec<Value> {
+    m["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(m["schemas"].as_array().unwrap())
+        .chain(
+            m.get("artifacts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        )
+        .cloned()
+        .collect()
+}
+fn package_refs(m: &Value) -> Result<Vec<Value>> {
+    let mut refs: Vec<Value> = m["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(m["schemas"].as_array().unwrap())
+        .cloned()
+        .collect();
+    for tool in m["provided_tools"].as_array().unwrap() {
+        refs.push(tool["input_schema"].clone());
+        if let Some(r) = tool.get("output_schema") {
+            refs.push(r.clone())
+        }
+    }
+    let mut paths = std::collections::BTreeMap::new();
+    for r in &refs {
+        let path = r["uri"].as_str().unwrap();
+        if path.is_empty()
+            || path.chars().any(char::is_control)
+            || path.contains('\\')
+            || path
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == "..")
+            || path == "manifest.json"
+        {
+            return Err(invalid("INVALID_PACKAGE_RELATIVE_PATH"));
+        }
+        if let Some(old) = paths.insert(path, r)
+            && old != r
+        {
+            return Err(invalid("CONFLICTING_PACKAGE_FILE"));
+        }
+    }
+    let names: Vec<_> = paths.keys().collect();
+    for pair in names.windows(2) {
+        if pair[1].starts_with(&format!("{}/", pair[0])) {
+            return Err(invalid("PACKAGE_FILE_DIRECTORY_CONFLICT"));
+        }
+    }
+    Ok(refs)
+}
+fn validate_sample(
+    task_validator: &jsonschema_new::Validator,
+    private_validator: &jsonschema_new::Validator,
+    row: &Value,
+    dataset: &Value,
+) -> Result<()> {
+    let object = row.as_object().ok_or_else(|| invalid("INVALID_SAMPLE"))?;
+    if !object.contains_key("task") || object.keys().any(|k| k != "task" && k != "private_data") {
+        return Err(invalid("INVALID_SAMPLE_FIELDS"));
+    }
+    task_validator
+        .validate(&row["task"])
+        .map_err(|_| invalid("INVALID_TASK"))?;
+    if canonical(&row["task"]["dataset"])? != canonical(dataset)?
+        || row["task"]["input_digest"] != digest(&row["task"]["input"])?
+    {
+        return Err(invalid("SAMPLE_IDENTITY_MISMATCH"));
+    }
+    if let Some(private) = row.get("private_data") {
+        private_validator
+            .validate(private)
+            .map_err(|_| invalid("INVALID_PRIVATE_DATA"))?;
+    }
+    Ok(())
+}
+
+fn sample_artifacts(value: &Value) -> Vec<&Value> {
+    let mut found = Vec::new();
+    match value {
+        Value::Object(map)
+            if ["uri", "digest", "size_bytes", "media_type"]
+                .iter()
+                .all(|k| map.contains_key(*k)) =>
+        {
+            found.push(value)
+        }
+        Value::Object(map) => {
+            for child in map.values() {
+                found.extend(sample_artifacts(child));
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                found.extend(sample_artifacts(child));
+            }
+        }
+        _ => (),
+    }
+    found
+}

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "uenv://schemas/vnext/ContainerBackendConfig",
+  "type": "object",
+  "description": "Docker/Podman 无额外用户参数；引擎连接属于 Worker 部署配置，镜像选择位于 runtime.image",
+  "additionalProperties": false,
+  "properties": {},
+  "required": []
+}

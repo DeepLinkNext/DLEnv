@@ -1,0 +1,1540 @@
+//! Linux session drivers. All paths/executables here are administrator-owned;
+//! only BackendSpec.resources and the resolved runtime come from the plan.
+//! Dataset harness logic is provided by installed Python packages.
+use crate::ControlError;
+use crate::Result;
+use crate::ports::Backend;
+use serde_json::Value;
+use serde_json::json;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
+use uenv_common::process::CommandOutput;
+use uenv_common::process::run;
+use uenv_contracts::u64_field;
+
+const OUTPUT_LIMIT: usize = 1024 * 1024;
+static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone)]
+pub struct HostIsolation {
+    pub bubblewrap: PathBuf,
+    pub cgroup_parent: PathBuf,
+}
+
+/// Platform deployment inputs, never extra user fields in RunSpec.
+pub enum Engine {
+    Process {
+        profile_id: String,
+        rootfs: PathBuf,
+        bubblewrap: PathBuf,
+        cgroup_parent: PathBuf,
+    },
+    Docker {
+        executable: PathBuf,
+        socket: PathBuf,
+        isolation: HostIsolation,
+    },
+    Podman {
+        executable: PathBuf,
+        isolation: HostIsolation,
+    },
+}
+
+/// One instance per attempt; shared implementation prevents three sets of
+/// workspace, freeze, quota, timeout and cleanup semantics.
+pub struct LinuxBackend {
+    engine: Engine,
+    root: PathBuf,
+    session_id: String,
+    cgroup: Option<PathBuf>,
+    mounted: Vec<PathBuf>,
+    resources: Option<Value>,
+    image: Option<String>,
+    frozen: bool,
+    internet_access: bool,
+    image_archives: Vec<crate::images::PreparedImage>,
+}
+
+pub(crate) fn validate_image_platform(bytes: &[u8], architecture: &str) -> Result<()> {
+    let expected = match architecture {
+        "x86_64" => "linux/amd64",
+        "aarch64" => "linux/arm64",
+        _ => return Err(ControlError::new("WORKER_ARCHITECTURE_UNSUPPORTED")),
+    };
+    if std::str::from_utf8(bytes).ok().map(str::trim) != Some(expected) {
+        return Err(ControlError::new("IMAGE_PLATFORM_MISMATCH"));
+    }
+    Ok(())
+}
+
+fn io_error(_: std::io::Error) -> ControlError {
+    ControlError::new("BACKEND_IO_FAILED")
+}
+
+fn command(executable: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(executable);
+    cmd.env_clear().env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+    cmd
+}
+
+fn checked(cmd: &mut Command, timeout_ms: u64) -> Result<CommandOutput> {
+    let output = run(cmd, timeout_ms, OUTPUT_LIMIT)?;
+    if output.exit_code != 0 {
+        return Err(ControlError::new("BACKEND_COMMAND_FAILED"));
+    }
+    Ok(output)
+}
+
+impl LinuxBackend {
+    // Full task networking deliberately uses the Worker's network namespace.
+    // No proxy, domain/port filter or host firewall mutation is involved.
+    fn enable_process_network(cmd: &mut Command, rootfs: &Path) -> Result<()> {
+        if !rootfs.join("etc/resolv.conf").is_file() {
+            return Err(ControlError::new("NETWORK_RESOLVER_MOUNT_POINT_MISSING"));
+        }
+        let resolver = Path::new("/etc/resolv.conf")
+            .canonicalize()
+            .map_err(io_error)?;
+        if !resolver.is_file() {
+            return Err(ControlError::new("NETWORK_RESOLVER_UNAVAILABLE"));
+        }
+        cmd.arg("--share-net")
+            .arg("--ro-bind")
+            .arg(resolver)
+            .arg("/etc/resolv.conf");
+        Ok(())
+    }
+
+    fn host_isolation(engine: &Engine) -> (&Path, &Path) {
+        match engine {
+            Engine::Process {
+                bubblewrap,
+                cgroup_parent,
+                ..
+            } => (bubblewrap, cgroup_parent),
+            Engine::Docker { isolation, .. } | Engine::Podman { isolation, .. } => {
+                (&isolation.bubblewrap, &isolation.cgroup_parent)
+            }
+        }
+    }
+    fn roles_group(&self) -> Result<PathBuf> {
+        Ok(self
+            .cgroup
+            .as_ref()
+            .ok_or_else(|| ControlError::new("BACKEND_NOT_OPEN"))?
+            .join("roles"))
+    }
+    fn create_resource_group(&mut self, resources: &Value, cpu: f64) -> Result<()> {
+        let parent = Self::host_isolation(&self.engine)
+            .1
+            .canonicalize()
+            .map_err(io_error)?;
+        let group = parent.join(&self.session_id);
+        fs::create_dir(&group).map_err(io_error)?;
+        self.cgroup = Some(group.clone());
+        for field in [
+            "cpu.max",
+            "memory.max",
+            "memory.swap.max",
+            "pids.max",
+            "cgroup.kill",
+        ] {
+            if !group.join(field).exists() {
+                return Err(ControlError::new("CGROUP_CONTROLLER_UNAVAILABLE"));
+            }
+        }
+        fs::write(
+            group.join("cpu.max"),
+            format!("{} 100000", (cpu * 100000.0).ceil().max(1000.0) as u64),
+        )
+        .map_err(io_error)?;
+        fs::write(
+            group.join("memory.max"),
+            resources["memory_bytes"].to_string(),
+        )
+        .map_err(io_error)?;
+        fs::write(group.join("memory.swap.max"), "0").map_err(io_error)?;
+        fs::write(
+            group.join("pids.max"),
+            resources["process_limit"].to_string(),
+        )
+        .map_err(io_error)?;
+        // Empty aggregate node applies one quota to roles and container descendants.
+        fs::write(group.join("cgroup.subtree_control"), "+cpu +memory +pids").map_err(io_error)?;
+        fs::create_dir(group.join("roles")).map_err(io_error)?;
+        Ok(())
+    }
+    pub fn new(engine: Engine, session_parent: &Path) -> Result<Self> {
+        let parent = session_parent.canonicalize().map_err(io_error)?;
+        let session_id = format!(
+            "uenv-{}-{}",
+            std::process::id(),
+            SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let root = parent.join(&session_id);
+        fs::create_dir(&root).map_err(io_error)?; // Never adopt an existing directory.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+        Ok(Self {
+            engine,
+            root,
+            session_id,
+            cgroup: None,
+            mounted: vec![],
+            resources: None,
+            image: None,
+            frozen: false,
+            internet_access: false,
+            image_archives: vec![],
+        })
+    }
+
+    /// Resource names derive from the admitted plan, including attempt_id.
+    /// Persist ownership before creating mounts, resource groups or processes.
+    pub fn for_attempt(engine: Engine, parent: &Path, plan: &Value) -> Result<Self> {
+        let parent = parent.canonicalize().map_err(io_error)?;
+        let session_id = Self::attempt_name(plan, &parent)?;
+        let owner = Self::owner(&engine, plan)?;
+        let root = parent.join(&session_id);
+        fs::create_dir(&root).map_err(io_error)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+        uenv_common::storage::write_immutable(
+            &root.join("owner.json"),
+            &uenv_contracts::canonical_bytes(&owner)?,
+        )?;
+        fs::File::open(&parent)
+            .and_then(|f| f.sync_all())
+            .map_err(io_error)?;
+        Ok(Self {
+            engine,
+            root,
+            session_id,
+            cgroup: None,
+            mounted: vec![],
+            resources: None,
+            image: None,
+            frozen: false,
+            internet_access: false,
+            image_archives: vec![],
+        })
+    }
+
+    fn attempt_name(plan: &Value, parent: &Path) -> Result<String> {
+        Ok(format!(
+            "uenv-{}",
+            uenv_contracts::digest(&json!([parent, plan]))?.trim_start_matches("sha256:")
+        ))
+    }
+
+    fn owner(engine: &Engine, plan: &Value) -> Result<Value> {
+        let parent = Self::host_isolation(engine).1;
+        let driver = match engine {
+            Engine::Process {
+                profile_id,
+                rootfs,
+                bubblewrap,
+                ..
+            } => {
+                json!({"kind":"process","profile_id":profile_id,"rootfs":rootfs,"bubblewrap":bubblewrap})
+            }
+            Engine::Docker {
+                executable,
+                socket,
+                isolation,
+            } => {
+                json!({"kind":"docker","executable":executable,"socket":socket,"bubblewrap":isolation.bubblewrap})
+            }
+            Engine::Podman {
+                executable,
+                isolation,
+            } => json!({"kind":"podman","executable":executable,"bubblewrap":isolation.bubblewrap}),
+        };
+        Ok(json!({"plan_digest":plan["plan_digest"], "driver":driver,
+            "cgroup_parent":parent.canonicalize().map_err(io_error)?}))
+    }
+
+    /// Only the exact, owner-verified attempt may be reclaimed at startup.
+    pub fn recover_attempt(engine: Engine, parent: &Path, plan: &Value) -> Result<()> {
+        let parent = parent.canonicalize().map_err(io_error)?;
+        let session_id = Self::attempt_name(plan, &parent)?;
+        let root = parent.join(&session_id);
+        let expected = Self::owner(&engine, plan)?;
+        let group = Path::new(expected["cgroup_parent"].as_str().unwrap()).join(&session_id);
+        if !root.exists() {
+            return if group.exists() {
+                Err(ControlError::new("RESOURCE_OWNER_MISSING"))
+            } else {
+                Ok(())
+            };
+        }
+        let metadata = fs::symlink_metadata(&root).map_err(io_error)?;
+        if !metadata.is_dir()
+            || metadata.permissions().mode() & 0o077 != 0
+            || metadata.uid() != fs::metadata(&parent).map_err(io_error)?.uid()
+        {
+            return Err(ControlError::new("RESOURCE_OWNER_INVALID"));
+        }
+        let marker = root.join("owner.json");
+        if !marker.exists() {
+            // Crash between mkdir and ownership write; no resources can have started.
+            if group.exists() || !mounts_below(&root)?.is_empty() {
+                return Err(ControlError::new("RESOURCE_OWNER_MISSING"));
+            }
+            let entries = fs::read_dir(&root)
+                .map_err(io_error)?
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(io_error)?;
+            if entries.iter().any(|e| {
+                !e.file_name().to_string_lossy().starts_with(".pending-")
+                    || !e.file_type().is_ok_and(|t| t.is_file())
+            }) {
+                return Err(ControlError::new("RESOURCE_OWNER_MISSING"));
+            }
+            for entry in entries {
+                fs::remove_file(entry.path()).map_err(io_error)?;
+            }
+            return fs::remove_dir(&root).map_err(io_error);
+        }
+        let actual: Value = serde_json::from_slice(&fs::read(&marker).map_err(io_error)?)
+            .map_err(|_| ControlError::new("RESOURCE_OWNER_INVALID"))?;
+        let old_process_owner = matches!(engine, Engine::Process { .. })
+            && actual.as_object().is_some_and(|o| o.len() == 2)
+            && actual["plan_digest"] == expected["plan_digest"]
+            && actual["cgroup_parent"] == expected["cgroup_parent"];
+        if actual != expected && !old_process_owner {
+            return Err(ControlError::new("RESOURCE_OWNER_MISMATCH"));
+        }
+        let all = mounts_below(&root)?;
+        let mut mounted = Vec::new();
+        for name in ["workspace", "candidate", "scoring"] {
+            let path = root.join(name);
+            if all.contains(&path) {
+                mounted.push(path);
+            }
+        }
+        if all.len() != mounted.len() {
+            return Err(ControlError::new("UNEXPECTED_ATTEMPT_MOUNT"));
+        }
+        let mut backend = Self {
+            engine,
+            root,
+            session_id,
+            cgroup: group.exists().then_some(group),
+            mounted,
+            resources: None,
+            image: None,
+            frozen: false,
+            internet_access: false,
+            image_archives: vec![],
+        };
+        backend.close()
+    }
+
+    /// Trusted host-side transport still belongs to the attempt's resource group.
+    pub fn managed_command(&self, argv: &[String]) -> Result<Command> {
+        if argv.is_empty() {
+            return Err(ControlError::new("EMPTY_COMMAND"));
+        }
+        let group = self.roles_group()?;
+        let mut cmd = command("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '%s' \"$$\" > \"$1/cgroup.procs\" || exit 125; shift; exec \"$@\"",
+            "uenv",
+        ])
+        .arg(group)
+        .args(argv);
+        Ok(cmd)
+    }
+
+    /// Start a long-lived role inside the attempt's resource group. The
+    /// administrator provisions SDK dependencies into a read-only rootfs.
+    /// Only Environment receives the task workspace; Agent and Scorer get a
+    /// private temporary directory and communicate through inherited RPC pipes.
+    pub fn role_command(
+        &self,
+        role: &str,
+        platform_rootfs: &Path,
+        package_directory: &Path,
+        argv: &[String],
+        bootstrap: &str,
+        timeout_ms: u64,
+    ) -> Result<Command> {
+        if !matches!(
+            role,
+            "agent" | "environment" | "scorer" | "harness" | "external_service"
+        ) || argv.is_empty()
+        {
+            return Err(ControlError::new("INVALID_ROLE_COMMAND"));
+        }
+        if matches!(role, "environment" | "harness")
+            && matches!(self.engine, Engine::Docker { .. } | Engine::Podman { .. })
+        {
+            return self.container_role_command(
+                role,
+                platform_rootfs,
+                package_directory,
+                argv,
+                bootstrap,
+                timeout_ms,
+            );
+        }
+        let (bubblewrap, _) = Self::host_isolation(&self.engine);
+        let rootfs = match &self.engine {
+            Engine::Process { rootfs, .. } if matches!(role, "environment" | "harness") => {
+                rootfs.as_path()
+            }
+            _ => platform_rootfs,
+        };
+        let cgroup = self.roles_group()?;
+        let mut cmd = command("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '%s' \"$$\" > \"$1/cgroup.procs\" || exit 125; shift; exec \"$@\"",
+            "uenv",
+        ])
+        .arg(cgroup)
+        .arg(bubblewrap)
+        .args([
+            "--unshare-all",
+            "--unshare-user",
+            "--die-with-parent",
+            "--new-session",
+            "--disable-userns",
+            "--cap-drop",
+            "ALL",
+            "--clearenv",
+            "--ro-bind",
+        ])
+        .arg(rootfs)
+        .arg("/")
+        .args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+        // These two reserved mount points are prepared by the administrator.
+        // A writable staging parent lets bwrap create package subdirectories
+        // even when the selected task rootfs has no UEnv installation.
+        if !rootfs.join("opt/uenv").is_dir() || !rootfs.join("packages").is_dir() {
+            return Err(ControlError::new("ROLE_MOUNT_POINT_MISSING"));
+        }
+        cmd.args(["--tmpfs", "/opt/uenv", "--tmpfs", "/packages"]);
+        for (source, destination) in
+            Self::role_mounts(platform_rootfs, package_directory, bootstrap, &argv[0])?
+        {
+            cmd.arg("--ro-bind").arg(source).arg(destination);
+        }
+        cmd.args(["--remount-ro", "/opt/uenv", "--remount-ro", "/packages"]);
+        if self.internet_access && matches!(role, "environment" | "harness" | "external_service") {
+            Self::enable_process_network(&mut cmd, rootfs)?;
+        }
+
+        if matches!(role, "environment" | "harness") {
+            cmd.arg("--bind")
+                .arg(self.root.join(if role == "harness" {
+                    "scoring"
+                } else {
+                    "workspace"
+                }))
+                .arg("/workspace");
+            if role == "harness" {
+                cmd.arg("--ro-bind")
+                    .arg(self.root.join("workspace"))
+                    .arg("/tmp/uenv-candidate");
+            }
+        } else {
+            cmd.args(["--tmpfs", "/workspace"]);
+        }
+        cmd.args([
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "XDG_CACHE_HOME",
+            "/tmp/cache",
+            "--setenv",
+            "LITELLM_LOCAL_MODEL_COST_MAP",
+            "True",
+            "--setenv",
+            "DO_NOT_TRACK",
+            "1",
+            "--setenv",
+            "OPENHANDS_SUPPRESS_BANNER",
+            "1",
+        ]);
+        if !self.internet_access || !matches!(role, "environment" | "harness" | "external_service")
+        {
+            cmd.args(["--setenv", "HF_HUB_OFFLINE", "1"]);
+        }
+        cmd.args([
+            "--chdir",
+            "/workspace",
+            "--setenv",
+            "PATH",
+            "/usr/bin:/bin",
+            "--setenv",
+            "PYTHONDONTWRITEBYTECODE",
+            "1",
+            "--setenv",
+            "UENV_BOOTSTRAP",
+            bootstrap,
+            "--uid",
+            "65534",
+            "--gid",
+            "65534",
+            "--",
+        ])
+        .args(argv);
+        Ok(cmd)
+    }
+
+    fn create_container(&self, name: &str, cmd: &mut Command, timeout_ms: u64) -> Result<()> {
+        // Creation and starting are separate requests. If creation times out,
+        // no later daemon completion can start task code.
+        uenv_common::storage::write_immutable(
+            &self.root.join(format!("create-{name}.pending")),
+            name.as_bytes(),
+        )?;
+        let created = checked(cmd, timeout_ms)?;
+        let id = std::str::from_utf8(&created.stdout)
+            .map_err(|_| ControlError::new("CONTAINER_ID_INVALID"))?
+            .trim();
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ControlError::new("CONTAINER_ID_INVALID"));
+        }
+        uenv_common::storage::write_immutable(
+            &self.root.join(format!("create-{name}.ack")),
+            id.as_bytes(),
+        )?;
+        Ok(())
+    }
+
+    fn start_container(&self, name: &str, interactive: bool) -> Result<Command> {
+        let engine = self.engine_command()?;
+        let argv: Vec<String> = std::iter::once(engine.get_program())
+            .chain(engine.get_args())
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let mut cmd = self.managed_command(&argv)?;
+        cmd.args(["start", "--attach"]);
+        if interactive {
+            cmd.arg("--interactive");
+        }
+        cmd.arg(name);
+        Ok(cmd)
+    }
+
+    fn cleanup_container_record(&self, name: &str) -> Result<()> {
+        let pending = self.root.join(format!("create-{name}.pending"));
+        let ack = self.root.join(format!("create-{name}.ack"));
+        let cleaned = self.root.join(format!("create-{name}.cleaned"));
+        if cleaned.exists() {
+            return Ok(());
+        }
+        let removed = self.remove_owned_container(name)?;
+        if pending.exists() {
+            if fs::read(&pending).map_err(io_error)? != name.as_bytes() {
+                return Err(ControlError::new("CONTAINER_OWNER_INVALID"));
+            }
+            // An absent container after an unanswered create is not evidence
+            // that creation failed. Preserve the intent and reservation for recovery.
+            if !removed && !ack.exists() {
+                return Err(ControlError::new("CONTAINER_CREATION_UNCONFIRMED"));
+            }
+            // Keep the durable confirmation until removing the whole owned
+            // session. A crash between unlinking two markers cannot recreate
+            // an ambiguous pending record after the container was deleted.
+            uenv_common::storage::write_immutable(&cleaned, b"cleaned")?;
+        }
+        Ok(())
+    }
+
+    fn cleanup_containers(&self) -> Result<()> {
+        if !matches!(self.engine, Engine::Docker { .. } | Engine::Podman { .. })
+            || !self.root.exists()
+        {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.root).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            let filename = entry.file_name();
+            let Some(name) = filename
+                .to_str()
+                .and_then(|s| s.strip_prefix("create-"))
+                .and_then(|s| s.strip_suffix(".pending"))
+            else {
+                continue;
+            };
+            let allowed = ["environment", "harness"]
+                .iter()
+                .any(|role| name == format!("{}-{role}", self.session_id))
+                || name
+                    .strip_prefix(&format!("{}-command-", self.session_id))
+                    .is_some_and(|n| n.parse::<u64>().is_ok());
+            if !allowed || !entry.file_type().map_err(io_error)?.is_file() {
+                return Err(ControlError::new("CONTAINER_OWNER_INVALID"));
+            }
+            names.push(name.to_owned());
+        }
+        for name in names {
+            self.cleanup_container_record(&name)?;
+        }
+        Ok(())
+    }
+
+    fn container_owner(&self) -> Result<String> {
+        uenv_contracts::digest(&json!({"root":self.root,"session_id":self.session_id}))
+    }
+
+    fn container_command(&self, name: &str, workspace: &Path, readonly: bool) -> Result<Command> {
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| ControlError::new("BACKEND_NOT_OPEN"))?;
+        let parent = self
+            .cgroup
+            .as_ref()
+            .ok_or_else(|| ControlError::new("BACKEND_NOT_OPEN"))?
+            .strip_prefix("/sys/fs/cgroup")
+            .map_err(|_| ControlError::new("CGROUP_PATH_UNSUPPORTED"))?;
+        let engine = self.engine_command()?;
+        let argv: Vec<String> = std::iter::once(engine.get_program())
+            .chain(engine.get_args())
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let mut cmd = self.managed_command(&argv)?;
+        cmd.args(["create", "--name"])
+            .arg(name)
+            .args(["--label"])
+            .arg(format!("uenv.session_digest={}", self.container_owner()?))
+            .args([
+                "--pull",
+                "never",
+                "--network",
+                if self.internet_access && !readonly {
+                    "host"
+                } else {
+                    "none"
+                },
+                "--read-only",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--user",
+                "65534:65534",
+                "--cgroupns",
+                "private",
+                "--log-driver",
+                "none",
+            ])
+            .arg("--cgroup-parent")
+            .arg(format!("/{}", parent.display()))
+            .arg("--cpus")
+            .arg(resources["cpu_cores"].to_string())
+            .arg("--memory")
+            .arg(resources["memory_bytes"].to_string())
+            .arg("--memory-swap")
+            .arg(resources["memory_bytes"].to_string())
+            .arg("--pids-limit")
+            .arg(resources["process_limit"].to_string())
+            .args([
+                "--tmpfs",
+                "/tmp:rw,nosuid,nodev,size=16777216",
+                "--workdir",
+                "/workspace",
+                "--mount",
+            ])
+            .arg(format!(
+                "type=bind,src={},dst=/workspace{}",
+                workspace.display(),
+                if readonly { ",readonly" } else { "" }
+            ));
+        Ok(cmd)
+    }
+
+    // Platform code is mounted identically for Process, Docker and Podman.
+    // The optional portable interpreter never changes task-command PATH.
+    fn role_mounts(
+        platform: &Path,
+        package: &Path,
+        bootstrap: &str,
+        interpreter: &str,
+    ) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let platform = platform.canonicalize().map_err(io_error)?;
+        let settings: Value = serde_json::from_str(bootstrap)
+            .map_err(|_| ControlError::new("INVALID_ROLE_BOOTSTRAP"))?;
+        let mut destinations = std::collections::BTreeSet::new();
+        destinations.insert(package.to_path_buf());
+        if let Some(packages) = settings.get("component_packages").and_then(Value::as_array) {
+            for installed in packages {
+                destinations.insert(PathBuf::from(uenv_contracts::string(
+                    installed,
+                    "directory",
+                )?));
+            }
+        }
+        if let Some(agent) = settings
+            .get("agent_package")
+            .filter(|value| !value.is_null())
+        {
+            destinations.insert(PathBuf::from(uenv_contracts::string(agent, "directory")?));
+        }
+        for destination in &destinations {
+            if !destination.starts_with("/packages") || destination == Path::new("/packages") {
+                return Err(ControlError::new("INVALID_INSTALLED_PACKAGE_PATH"));
+            }
+        }
+        destinations.insert(PathBuf::from("/opt/uenv/python"));
+        if Path::new(interpreter).starts_with("/opt/uenv/runtime") {
+            destinations.insert(PathBuf::from("/opt/uenv/runtime"));
+        }
+        destinations
+            .into_iter()
+            .map(|destination| {
+                let relative = destination
+                    .strip_prefix("/")
+                    .map_err(|_| ControlError::new("INVALID_INSTALLED_PACKAGE_PATH"))?;
+                if relative
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                {
+                    return Err(ControlError::new("INVALID_INSTALLED_PACKAGE_PATH"));
+                }
+                let source = platform.join(relative).canonicalize().map_err(io_error)?;
+                if !source.starts_with(&platform)
+                    || !source.is_dir()
+                    || source.to_string_lossy().contains(',')
+                    || destination.to_string_lossy().contains(',')
+                {
+                    return Err(ControlError::new("INSTALLED_PACKAGE_PATH_ESCAPE"));
+                }
+                Ok((source, destination))
+            })
+            .collect()
+    }
+
+    fn container_role_command(
+        &self,
+        role: &str,
+        platform: &Path,
+        package: &Path,
+        argv: &[String],
+        bootstrap: &str,
+        timeout_ms: u64,
+    ) -> Result<Command> {
+        let mounts = Self::role_mounts(platform, package, bootstrap, &argv[0])?;
+        let mut cmd = self.container_command(
+            &format!("{}-{role}", self.session_id),
+            &self.root.join(if role == "harness" {
+                "scoring"
+            } else {
+                "workspace"
+            }),
+            false,
+        )?;
+        if role == "harness" {
+            cmd.arg("--mount").arg(format!(
+                "type=bind,src={},dst=/tmp/uenv-candidate,readonly",
+                self.root.join("workspace").display()
+            ));
+        }
+        for (source, destination) in mounts {
+            cmd.arg("--mount").arg(format!(
+                "type=bind,src={},dst={},readonly",
+                source.display(),
+                destination.display()
+            ));
+        }
+        if !self.internet_access {
+            cmd.args(["--env", "HF_HUB_OFFLINE=1"]);
+        }
+        cmd.arg("--interactive")
+            .args([
+                "--env",
+                "HOME=/tmp",
+                "--env",
+                "PYTHONDONTWRITEBYTECODE=1",
+                "--env",
+                "DO_NOT_TRACK=1",
+            ])
+            .arg("--env")
+            .arg(format!("UENV_BOOTSTRAP={bootstrap}"))
+            .arg("--entrypoint")
+            .arg(&argv[0])
+            .arg(
+                self.image
+                    .as_ref()
+                    .ok_or_else(|| ControlError::new("BACKEND_NOT_OPEN"))?,
+            )
+            .args(&argv[1..]);
+        let name = format!("{}-{role}", self.session_id);
+        self.create_container(&name, &mut cmd, timeout_ms)?;
+        self.start_container(&name, true)
+    }
+
+    fn remove_owned_container(&self, name: &str) -> Result<bool> {
+        let listed = checked(
+            self.engine_command()?.args([
+                "container",
+                "ls",
+                "-aq",
+                "--no-trunc",
+                "--filter",
+                &format!("name=^/{name}$"),
+            ]),
+            5000,
+        )?;
+        let id = std::str::from_utf8(&listed.stdout)
+            .map_err(|_| ControlError::new("CONTAINER_ID_INVALID"))?
+            .trim();
+        if id.is_empty() {
+            return Ok(false);
+        }
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ControlError::new("CONTAINER_ID_INVALID"));
+        }
+        let inspected = checked(
+            self.engine_command()?.args([
+                "container",
+                "inspect",
+                id,
+                "--format",
+                "{{json .Config.Labels}}",
+            ]),
+            5000,
+        )?;
+        let labels: Value = serde_json::from_slice(&inspected.stdout)
+            .map_err(|_| ControlError::new("CONTAINER_OWNER_INVALID"))?;
+        if labels["uenv.session_digest"].as_str() != Some(self.container_owner()?.as_str()) {
+            return Err(ControlError::new("CONTAINER_OWNER_MISMATCH"));
+        }
+        // Delete the inspected immutable ID, never a name that could be reused.
+        let mut remove = self.engine_command()?;
+        remove.args(["rm", "-f"]);
+        if matches!(self.engine, Engine::Podman { .. }) {
+            // Podman defaults to a ten-second graceful stop even with -f.
+            // A tool deadline must revoke writes immediately, like Docker rm -f.
+            remove.args(["--time", "0"]);
+        }
+        let removed = run(remove.arg(id), 5000, OUTPUT_LIMIT)?;
+        if removed.exit_code != 0 {
+            let remaining = checked(
+                self.engine_command()?.args([
+                    "container",
+                    "ls",
+                    "-aq",
+                    "--no-trunc",
+                    "--filter",
+                    &format!("id={id}"),
+                ]),
+                5000,
+            )?;
+            if !remaining.stdout.is_empty() {
+                return Err(ControlError::new("CONTAINER_CLEANUP_FAILED"));
+            }
+        }
+        Ok(true)
+    }
+
+    fn engine_command(&self) -> Result<Command> {
+        self.engine.command()
+    }
+
+    /// Prepare the plan's immutable image on this Worker before creating task
+    /// resources. Downloads use the administrator's engine independently of task
+    /// internet_access. Image cache ownership belongs to the engine, not an attempt.
+    fn prepare_image(&self, image: &str, remaining: impl Fn() -> Result<u64>) -> Result<()> {
+        let archive = self
+            .image_archives
+            .iter()
+            .find(|entry| entry.image == image && entry.backend_id == self.engine_id())
+            .and_then(|entry| entry.archive.as_ref());
+        crate::images::prepare(&self.engine, image, archive, remaining)
+    }
+    fn engine_id(&self) -> &str {
+        match self.engine {
+            Engine::Docker { .. } => "backends/docker",
+            Engine::Podman { .. } => "backends/podman",
+            Engine::Process { .. } => "backends/process",
+        }
+    }
+    pub fn with_image_archives(mut self, archives: Vec<crate::images::PreparedImage>) -> Self {
+        self.image_archives = archives;
+        self
+    }
+
+    fn mount_workspace(&mut self, name: &str, disk_bytes: u64, timeout: u64) -> Result<PathBuf> {
+        let path = self.root.join(name);
+        fs::create_dir(&path).map_err(io_error)?;
+        checked(
+            command("/usr/bin/mount")
+                .args(["-t", "tmpfs", "-o"])
+                .arg(format!("size={disk_bytes},mode=1777,nosuid,nodev"))
+                .arg("tmpfs")
+                .arg(&path),
+            timeout,
+        )?;
+        self.mounted.push(path.clone());
+        Ok(path)
+    }
+
+    /// Private grading space uses only the unused part of the one disk quota.
+    /// Candidate filesystem is already read-only; its usage cannot grow.
+    pub fn prepare_harness(&mut self, timeout_ms: u64) -> Result<()> {
+        if !self.frozen {
+            return Err(ControlError::new("BACKEND_NOT_FROZEN"));
+        }
+        let started = Instant::now();
+        let usage = checked(
+            command("/usr/bin/df")
+                .args(["-B1", "--output=avail"])
+                .arg(self.root.join("workspace")),
+            timeout_ms,
+        )?;
+        let available = std::str::from_utf8(&usage.stdout)
+            .ok()
+            .and_then(|s| s.lines().last())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|n| *n >= 4096)
+            .ok_or_else(|| ControlError::new("SCORING_DISK_BUDGET_EXHAUSTED"))?;
+        let limit = u64_field(
+            self.resources
+                .as_ref()
+                .ok_or_else(|| ControlError::new("BACKEND_NOT_OPEN"))?,
+            "disk_bytes",
+        )?;
+        let remaining = timeout_ms
+            .checked_sub(started.elapsed().as_millis() as u64)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?;
+        self.mount_workspace("scoring", available.min(limit), remaining)?;
+        Ok(())
+    }
+
+    /// Command execution for the platform's session/ToolHost integration. The
+    /// same argv interface works with process, Docker and Podman.
+    pub fn execute(&mut self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput> {
+        if self.frozen {
+            return Err(ControlError::new("BACKEND_FROZEN"));
+        }
+        self.execute_in(argv, "workspace", false, timeout_ms)
+    }
+
+    /// Read the fixed candidate after freeze. Does not expose a scoring writer
+    /// to Agent and cannot be used to install hidden tests in its workspace.
+    pub fn inspect_frozen(&mut self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput> {
+        if !self.frozen {
+            return Err(ControlError::new("BACKEND_NOT_FROZEN"));
+        }
+        self.execute_in(argv, "workspace", true, timeout_ms)
+    }
+
+    fn execute_in(
+        &mut self,
+        argv: &[String],
+        directory: &str,
+        readonly: bool,
+        timeout: u64,
+    ) -> Result<CommandOutput> {
+        if argv.is_empty() || argv[0].is_empty() {
+            return Err(ControlError::new("EMPTY_COMMAND"));
+        }
+        if self.resources.is_none() {
+            return Err(ControlError::new("BACKEND_NOT_OPEN"));
+        }
+        let workspace = self.root.join(directory);
+        match &self.engine {
+            Engine::Process {
+                rootfs, bubblewrap, ..
+            } => {
+                let cgroup = self
+                    .cgroup
+                    .as_ref()
+                    .ok_or_else(|| ControlError::new("CGROUP_UNAVAILABLE"))?;
+                let command_group = cgroup.join(format!(
+                    "command-{}",
+                    SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                fs::create_dir(&command_group).map_err(io_error)?;
+                // The fixed launcher moves itself before launching any task
+                // code. Its arguments are paths, never interpolated shell text.
+                let mut cmd = command("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "printf '%s' \"$$\" > \"$1/cgroup.procs\" || exit 125; shift; exec \"$@\"",
+                    "uenv",
+                ])
+                .arg(&command_group)
+                .arg(bubblewrap)
+                .args([
+                    "--unshare-all",
+                    "--unshare-user",
+                    "--die-with-parent",
+                    "--new-session",
+                    "--disable-userns",
+                    "--cap-drop",
+                    "ALL",
+                    "--clearenv",
+                ])
+                .args(["--ro-bind"])
+                .arg(rootfs)
+                .arg("/")
+                .arg(if readonly { "--ro-bind" } else { "--bind" })
+                .arg(&workspace)
+                .arg("/workspace")
+                .args([
+                    "--proc",
+                    "/proc",
+                    "--dev",
+                    "/dev",
+                    "--tmpfs",
+                    "/tmp",
+                    "--chdir",
+                    "/workspace",
+                    "--setenv",
+                    "PATH",
+                    "/usr/bin:/bin",
+                    "--uid",
+                    "65534",
+                    "--gid",
+                    "65534",
+                ]);
+                if self.internet_access && !readonly {
+                    Self::enable_process_network(&mut cmd, rootfs)?;
+                }
+                cmd.arg("--").args(argv);
+                let result = run(&mut cmd, timeout, OUTPUT_LIMIT);
+                // Kill any remaining namespace descendants, including setsid.
+                fs::write(command_group.join("cgroup.kill"), "1").map_err(io_error)?;
+                remove_cgroup(&command_group)?;
+                result
+            }
+            Engine::Docker { .. } | Engine::Podman { .. } => {
+                let started = Instant::now();
+                let name = format!(
+                    "{}-command-{}",
+                    self.session_id,
+                    SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+                );
+                let mut cmd = self.container_command(&name, &workspace, readonly)?;
+                cmd.arg("--entrypoint")
+                    .arg(&argv[0])
+                    .arg(self.image.as_ref().unwrap())
+                    .args(&argv[1..]);
+                let result = self
+                    .create_container(&name, &mut cmd, timeout)
+                    .and_then(|_| {
+                        let remaining = timeout
+                            .checked_sub(started.elapsed().as_millis() as u64)
+                            .filter(|n| *n > 0)
+                            .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?;
+                        run(
+                            &mut self.start_container(&name, false)?,
+                            remaining,
+                            OUTPUT_LIMIT,
+                        )
+                    });
+                self.cleanup_container_record(&name)?;
+                result
+            }
+        }
+    }
+}
+
+impl Backend for LinuxBackend {
+    fn open(
+        &mut self,
+        backend: &Value,
+        runtime: Option<&Value>,
+        internet_access: bool,
+        timeout_ms: u64,
+    ) -> Result<Value> {
+        if let Engine::Podman { executable, .. } = &self.engine
+            && !executable.is_file()
+        {
+            return Err(ControlError::new("PODMAN_RUNTIME_UNAVAILABLE"));
+        }
+        if self.resources.is_some() {
+            return Err(ControlError::new("BACKEND_ALREADY_OPEN"));
+        }
+        let started = Instant::now();
+        let remaining = || {
+            timeout_ms
+                .checked_sub(started.elapsed().as_millis() as u64)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))
+        };
+        let resources = &backend["resources"];
+        let cpu = resources["cpu_cores"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.01 && *v <= 1024.0)
+            .ok_or_else(|| ControlError::new("INVALID_CPU_LIMIT"))?;
+        for field in ["memory_bytes", "process_limit", "disk_bytes"] {
+            if u64_field(resources, field)? == 0 {
+                return Err(ControlError::new("INVALID_RESOURCE_LIMIT"));
+            }
+        }
+        match &self.engine {
+            Engine::Process {
+                profile_id,
+                rootfs,
+                bubblewrap,
+                cgroup_parent: _,
+            } => {
+                if backend
+                    .pointer("/implementation/id")
+                    .and_then(Value::as_str)
+                    != Some("backends/process")
+                    || backend
+                        .pointer("/config/data/runtime_profile")
+                        .and_then(Value::as_str)
+                        != Some(profile_id.as_str())
+                    || runtime.is_some()
+                    || !rootfs.is_dir()
+                    || !bubblewrap.is_file()
+                {
+                    return Err(ControlError::new("PROCESS_RUNTIME_UNAVAILABLE"));
+                }
+            }
+            Engine::Docker { .. } | Engine::Podman { .. } => {
+                let expected = if matches!(self.engine, Engine::Docker { .. }) {
+                    "backends/docker"
+                } else {
+                    "backends/podman"
+                };
+                if backend
+                    .pointer("/implementation/id")
+                    .and_then(Value::as_str)
+                    != Some(expected)
+                {
+                    return Err(ControlError::new("BACKEND_IMPLEMENTATION_MISMATCH"));
+                }
+                let image = runtime
+                    .and_then(|v| v["image"].as_str())
+                    .ok_or_else(|| ControlError::new("MISSING_IMAGE"))?;
+                self.prepare_image(image, remaining)?;
+                let driver_format = if matches!(self.engine, Engine::Podman { .. }) {
+                    "{{.Host.CgroupManager}}"
+                } else {
+                    "{{.CgroupDriver}}"
+                };
+                let driver = checked(
+                    self.engine_command()?
+                        .args(["info", "--format", driver_format]),
+                    remaining()?,
+                )?;
+                if driver.stdout != b"cgroupfs\n" {
+                    return Err(ControlError::new("CONTAINER_CGROUP_DRIVER_UNSUPPORTED"));
+                }
+                if matches!(self.engine, Engine::Podman { .. }) {
+                    let runroot = checked(
+                        self.engine_command()?
+                            .args(["info", "--format", "{{.Store.RunRoot}}"]),
+                        remaining()?,
+                    )?;
+                    let path = std::str::from_utf8(&runroot.stdout)
+                        .map_err(|_| ControlError::new("PODMAN_RUNROOT_INVALID"))?
+                        .trim();
+                    // Podman 4.9 validates this limit in its conmon exit helper,
+                    // even when storage.conf initially accepted a longer path.
+                    if path.is_empty() || path.len() > 50 {
+                        return Err(ControlError::new("PODMAN_RUNROOT_INVALID"));
+                    }
+                }
+                self.image = Some(image.to_owned());
+            }
+        }
+        self.create_resource_group(resources, cpu)?;
+        self.mount_workspace(
+            "workspace",
+            u64_field(resources, "disk_bytes")?,
+            remaining()?,
+        )?;
+        self.resources = Some(resources.clone());
+        self.internet_access = internet_access;
+        let marker = self.root.join("workspace/.uenv-mount-owner");
+        fs::write(&marker, self.session_id.as_bytes()).map_err(io_error)?;
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o444)).map_err(io_error)?;
+        let probe = self.execute(
+            &["/bin/cat".into(), "/workspace/.uenv-mount-owner".into()],
+            remaining()?,
+        )?;
+        if probe.exit_code != 0 || probe.stdout != self.session_id.as_bytes() {
+            return Err(ControlError::new("BACKEND_WORKSPACE_NOT_VISIBLE"));
+        }
+        fs::remove_file(marker).map_err(io_error)?;
+        Ok(json!({"session_id": self.session_id, "backend": backend["implementation"]}))
+    }
+
+    fn freeze(&mut self, timeout_ms: u64) -> Result<()> {
+        if self.frozen {
+            return Ok(());
+        }
+        if self.resources.is_none() {
+            return Err(ControlError::new("BACKEND_NOT_OPEN"));
+        }
+        // Freeze the existing filesystem itself, including already-bound role
+        // views. Scoring reads this same immutable tree. Copying it would double
+        // disk use and charge copied tmpfs pages to the Worker daemon's cgroup.
+        // A still-open writer can prevent remount; fail closed rather than score
+        // a mutable or partially copied workspace.
+        checked(
+            command("/usr/bin/mount")
+                .args(["-o", "remount,ro,nosuid,nodev"])
+                .arg(self.root.join("workspace")),
+            timeout_ms,
+        )?;
+        self.frozen = true;
+        Ok(())
+    }
+
+    fn run_harness(&mut self, _: &Value) -> Result<Value> {
+        Err(ControlError::new("HARNESS_ADAPTER_UNAVAILABLE"))
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.cleanup_containers()?;
+        if let Some(group) = &self.cgroup {
+            if group.join("cgroup.kill").exists() {
+                fs::write(group.join("cgroup.kill"), "1").map_err(io_error)?;
+            }
+            remove_cgroup(group)?;
+            self.cgroup = None;
+        }
+        while let Some(path) = self.mounted.last() {
+            checked(command("/usr/bin/umount").arg(path), 5000)?;
+            self.mounted.pop();
+        }
+        if self.root.exists() {
+            fs::remove_dir_all(&self.root).map_err(io_error)?;
+        }
+        self.resources = None;
+        Ok(())
+    }
+}
+
+impl Drop for LinuxBackend {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+fn mounts_below(root: &Path) -> Result<Vec<PathBuf>> {
+    let data = fs::read_to_string("/proc/self/mountinfo").map_err(io_error)?;
+    let mut mounts = std::collections::BTreeMap::new();
+    for line in data.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() < 6 {
+            continue;
+        }
+        let path = PathBuf::from(
+            fields[4]
+                .replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\012", "\n")
+                .replace("\\134", "\\"),
+        );
+        if !path.starts_with(root) {
+            continue;
+        }
+        let identity = (fields[2].to_owned(), fields[3].to_owned());
+        // Shared mount propagation can report the same filesystem at the same
+        // path through two parent peers. One unmount propagates to both peers.
+        // A different filesystem stacked at that path is still unexpected.
+        if mounts
+            .insert(path, identity.clone())
+            .is_some_and(|old| old != identity)
+        {
+            return Err(ControlError::new("UNEXPECTED_ATTEMPT_MOUNT"));
+        }
+    }
+    Ok(mounts.into_keys().collect())
+}
+
+fn remove_cgroup(group: &Path) -> Result<()> {
+    if !group.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(group).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        if entry.file_type().map_err(io_error)?.is_dir() {
+            remove_cgroup(&entry.path())?;
+        }
+    }
+    let started = Instant::now();
+    loop {
+        match fs::remove_dir(group) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if started.elapsed() < Duration::from_secs(2) => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(_) => return Err(ControlError::new("CGROUP_CLEANUP_FAILED")),
+        }
+    }
+}
+
+impl Engine {
+    pub(crate) fn command(&self) -> Result<Command> {
+        match self {
+            Engine::Docker {
+                executable, socket, ..
+            } => {
+                let mut cmd = command(executable);
+                cmd.arg("--host")
+                    .arg(format!("unix://{}", socket.display()));
+                Ok(cmd)
+            }
+            Engine::Podman { executable, .. } => Ok(command(executable)),
+            _ => Err(ControlError::new("NOT_CONTAINER_BACKEND")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod role_mount_tests {
+    use super::*;
+    #[test]
+    fn container_image_platform_must_match_worker() {
+        assert!(validate_image_platform(b"linux/amd64\n", "x86_64").is_ok());
+        assert!(validate_image_platform(b"linux/arm64\n", "aarch64").is_ok());
+        for value in [
+            b"linux/arm64".as_slice(),
+            b"windows/amd64",
+            b"linux/amd64 unexpected",
+        ] {
+            assert_eq!(
+                validate_image_platform(value, "x86_64").unwrap_err().code,
+                "IMAGE_PLATFORM_MISMATCH"
+            );
+        }
+    }
+
+    #[test]
+    fn same_mount_set_contains_only_platform_namespaces() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in [
+            "packages/data",
+            "packages/tools",
+            "packages/agent",
+            "packages/unselected",
+            "opt/uenv/python",
+            "opt/uenv/runtime",
+        ] {
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        let bootstrap =
+            json!({"agent_package":{"directory":"/packages/agent"},"component_packages":[
+                {"directory":"/packages/tools"},{"directory":"/packages/data"}
+            ]})
+            .to_string();
+        let mounts = LinuxBackend::role_mounts(
+            root.path(),
+            Path::new("/packages/data"),
+            &bootstrap,
+            "/opt/uenv/runtime/bin/python3",
+        )
+        .unwrap();
+        assert_eq!(mounts.len(), 5);
+        assert!(
+            mounts
+                .iter()
+                .any(|(_, path)| path == Path::new("/packages/agent"))
+        );
+        assert!(
+            !mounts
+                .iter()
+                .any(|(_, path)| path == Path::new("/packages/unselected"))
+        );
+        assert!(
+            mounts
+                .iter()
+                .all(|(source, _)| source.starts_with(root.path()))
+        );
+        assert_eq!(
+            LinuxBackend::role_mounts(root.path(), Path::new("/usr"), "{}", "python3")
+                .unwrap_err()
+                .code,
+            "INVALID_INSTALLED_PACKAGE_PATH"
+        );
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("packages/escape")).unwrap();
+        assert_eq!(
+            LinuxBackend::role_mounts(root.path(), Path::new("/packages/escape"), "{}", "python3")
+                .unwrap_err()
+                .code,
+            "INSTALLED_PACKAGE_PATH_ESCAPE"
+        );
+    }
+
+    fn image_engine(root: &Path, docker: bool) -> LinuxBackend {
+        let executable = root.join("engine");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 99
+if [ "$1" = "--host" ]; then shift 2; fi
+printf '%s\n' "$*" >> calls
+case "$1 $2" in
+  "image inspect") test -f ready || exit 1; cat platform ;;
+  "image pull")
+    test ! -f fail || exit 7
+    if test -f slow; then sleep 10; fi
+    touch ready ;;
+  *) exit 98 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let platform = match std::env::consts::ARCH {
+            "aarch64" => "linux/arm64\n",
+            _ => "linux/amd64\n",
+        };
+        fs::write(root.join("platform"), platform).unwrap();
+        let isolation = HostIsolation {
+            bubblewrap: "/unused".into(),
+            cgroup_parent: "/unused".into(),
+        };
+        let engine = if docker {
+            Engine::Docker {
+                executable,
+                socket: root.join("socket"),
+                isolation,
+            }
+        } else {
+            Engine::Podman {
+                executable,
+                isolation,
+            }
+        };
+        LinuxBackend::new(engine, root).unwrap()
+    }
+
+    #[test]
+    fn image_preparation_pins_cache_and_rejects_bad_platform() {
+        for docker in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let backend = image_engine(root.path(), docker);
+            let image = format!("registry.example/repo@sha256:{}", "a".repeat(64));
+            for value in ["repo:latest", "-repo@sha256:abc", "repo @sha256:abc"] {
+                assert!(backend.prepare_image(value, || Ok(2000)).is_err());
+            }
+            assert!(!root.path().join("calls").exists());
+            backend.prepare_image(&image, || Ok(2000)).unwrap();
+            let calls = fs::read_to_string(root.path().join("calls")).unwrap();
+            assert_eq!(calls.lines().count(), 3);
+            assert!(calls.lines().all(|line| line.ends_with(&image)));
+            assert_eq!(
+                calls
+                    .lines()
+                    .filter(|line| line.starts_with("image pull"))
+                    .count(),
+                1
+            );
+            backend.prepare_image(&image, || Ok(2000)).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.path().join("calls"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                4
+            );
+            fs::write(root.path().join("platform"), "windows/amd64").unwrap();
+            assert_eq!(
+                backend.prepare_image(&image, || Ok(2000)).unwrap_err().code,
+                "IMAGE_PLATFORM_MISMATCH"
+            );
+            assert_eq!(
+                fs::read_to_string(root.path().join("calls"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                5
+            );
+        }
+    }
+
+    #[test]
+    fn image_preparation_failure_and_timeout_do_not_report_ready() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = image_engine(root.path(), false);
+        let image = format!("registry.example/repo@sha256:{}", "b".repeat(64));
+        fs::write(root.path().join("fail"), "").unwrap();
+        assert_eq!(
+            backend.prepare_image(&image, || Ok(2000)).unwrap_err().code,
+            "IMAGE_PREPARATION_FAILED"
+        );
+        assert!(!root.path().join("ready").exists());
+        fs::remove_file(root.path().join("fail")).unwrap();
+        fs::write(root.path().join("slow"), "").unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            backend.prepare_image(&image, || Ok(100)).unwrap_err().code,
+            "PROCESS_TIMEOUT"
+        );
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(!root.path().join("ready").exists());
+    }
+
+    #[test]
+    #[ignore = "requires a dedicated engine and an explicitly selected absent test image"]
+    fn real_engine_downloads_exact_missing_image() {
+        let base = PathBuf::from(std::env::var("UENV_BACKEND_TEST_ROOT").unwrap());
+        let image = std::env::var("UENV_BACKEND_TEST_IMAGE").unwrap();
+        let mode = std::env::var("UENV_BACKEND_TEST_ENGINE").unwrap();
+        let isolation = HostIsolation {
+            bubblewrap: base.join("tools/usr/bin/bwrap"),
+            cgroup_parent: "/sys/fs/cgroup".into(),
+        };
+        let engine = match mode.as_str() {
+            "docker" => Engine::Docker {
+                executable: base.join("../.tools/docker/docker"),
+                socket: base.join("dkr/docker.sock"),
+                isolation,
+            },
+            "podman" => Engine::Podman {
+                executable: base.join("pdm/podman"),
+                isolation,
+            },
+            _ => panic!("container backend required"),
+        };
+        let parent = base.join("image-preparation-sessions");
+        fs::create_dir_all(&parent).unwrap();
+        let backend = LinuxBackend::new(engine, &parent).unwrap();
+        let missing = run(
+            backend
+                .engine_command()
+                .unwrap()
+                .args(["image", "inspect", &image]),
+            10000,
+            OUTPUT_LIMIT,
+        )
+        .unwrap();
+        assert_ne!(
+            missing.exit_code, 0,
+            "cold-cache verification requires a missing image"
+        );
+        backend.prepare_image(&image, || Ok(60000)).unwrap();
+        let cached = run(
+            backend
+                .engine_command()
+                .unwrap()
+                .args(["image", "inspect", &image]),
+            10000,
+            OUTPUT_LIMIT,
+        )
+        .unwrap();
+        assert_eq!(cached.exit_code, 0);
+        // Existing immutable cache entries can be reused without a new download.
+        backend.prepare_image(&image, || Ok(10000)).unwrap();
+        assert!(backend.cgroup.is_none());
+        assert!(backend.mounted.is_empty());
+    }
+}

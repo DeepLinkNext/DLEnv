@@ -1,0 +1,148 @@
+import asyncio
+from copy import deepcopy
+import json
+from pathlib import Path
+import unittest
+from urllib.error import HTTPError
+from aiohttp import ClientSession
+from uenv.bridge.model_gateway import ModelGateway
+from uenv.worker.model_provider import OpenAIModelProvider
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.token = "isolated-model-gateway-test-token"
+        self.calls = []
+        self.command = dict(
+            model=json.loads(
+                (
+                    ROOT / "tests/fixtures/contracts/episodes/gsm8k/run_spec.json"
+                ).read_text()
+            )["model"],
+            generation_id="generation-test",
+            messages=[dict(role="user", content=[dict(kind="text", text="2+3?")])],
+            tools=[],
+            seed=7,
+            remaining_timeout_ms=5000,
+            training=dict(
+                parallel_mode="sync",
+                require_token_trace=True,
+                version_policy="fixed_episode",
+                requested_policy_version="policy-4",
+                max_policy_lag=0,
+            ),
+        )
+        self.command["model"]["credential_ref"] = "test-gateway-token"
+        self.response = dict(
+            model=self.command["model"]["model_id"],
+            choices=[
+                dict(message=dict(role="assistant", content="5"), finish_reason="stop")
+            ],
+            usage=dict(completion_tokens=1),
+            policy_version="policy-4",
+            parameter_version=4,
+            tokenizer=dict(
+                id="tokenizers/test", version="1.0.0", digest="sha256:" + "1" * 64
+            ),
+            input_token_ids=[1, 2],
+            output_token_ids=[3],
+            output_logprobs=[-0.1],
+            loss_mask=[1],
+        )
+
+        async def generate(request):
+            self.calls.append(deepcopy(request))
+            return deepcopy(self.response)
+
+        self.gateway = ModelGateway(generate, token=self.token, max_concurrent=1)
+        self.command["model"]["endpoint"] = await self.gateway.start()
+        self.provider = OpenAIModelProvider({}, lambda ref: self.token)
+
+    async def asyncTearDown(self):
+        await self.gateway.close()
+
+    async def invoke(self):
+        return await asyncio.to_thread(self.provider.generate, self.command)
+
+    async def test_worker_provider_gateway_preserves_config_and_actual_trace(self):
+        result = await self.invoke()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(
+            self.calls[0]["temperature"],
+            self.command["model"]["generation"]["temperature"],
+        )
+        self.assertEqual(self.calls[0]["seed"], 7)
+        self.assertEqual(self.calls[0]["training"], self.command["training"])
+        self.assertEqual(result["policy_version"], "policy-4")
+        self.assertEqual(result["output_token_ids"], [3])
+        self.assertEqual(result["output_logprobs"], [-0.1])
+        self.assertEqual(result["messages"], self.command["messages"])
+
+    async def test_missing_or_wrong_versions_are_not_filled_or_retried(self):
+        for field, value in (
+            ("policy_version", None),
+            ("policy_version", "wrong"),
+            ("model", "wrong"),
+            ("output_token_ids", None),
+        ):
+            original = deepcopy(self.response)
+            if value is None:
+                self.response.pop(field)
+            else:
+                self.response[field] = value
+            before = len(self.calls)
+            with self.assertRaises(HTTPError) as failure:
+                await self.invoke()
+            self.assertEqual(failure.exception.code, 502)
+            self.assertEqual(len(self.calls), before + 1)
+            self.response = original
+
+    async def test_authentication_and_strict_fields_before_callback(self):
+        await self.invoke()
+        body = deepcopy(self.calls[-1])
+        self.calls.clear()
+        async with ClientSession() as session:
+            url = self.gateway.endpoint + "/chat/completions"
+            async with session.post(url, json=body) as response:
+                self.assertEqual(response.status, 401)
+            body["override_temperature"] = 0.2
+            async with session.post(
+                url, json=body, headers={"Authorization": "Bearer " + self.token}
+            ) as response:
+                self.assertEqual(response.status, 400)
+            del body["override_temperature"]
+            body["training"]["max_policy_lag"] = -1
+            async with session.post(
+                url, json=body, headers={"Authorization": "Bearer " + self.token}
+            ) as response:
+                self.assertEqual(response.status, 400)
+        self.assertEqual(self.calls, [])
+
+    async def test_capacity_and_client_disconnect_cancel_generation(self):
+        await self.invoke()
+        body = deepcopy(self.calls[-1])
+        entered, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def blocked(request):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        self.gateway.generate = blocked
+        async with ClientSession(
+            headers={"Authorization": "Bearer " + self.token}
+        ) as session:
+            url = self.gateway.endpoint + "/chat/completions"
+            first = asyncio.create_task(session.post(url, json=body))
+            await asyncio.wait_for(entered.wait(), 2)
+            async with session.post(url, json=body) as response:
+                self.assertEqual(response.status, 503)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            await asyncio.wait_for(cancelled.wait(), 2)
+            self.assertEqual(self.gateway.active, 0)

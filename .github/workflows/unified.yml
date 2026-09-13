@@ -1,0 +1,36 @@
+name: Unified protocol regression
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  contracts-and-runtime:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Rust used by the migration
+        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+      - name: Install unified Python packages and protocol compiler
+        run: |
+          python -m pip install setuptools wheel
+          python -m pip install -c scripts/requirements-runtime.txt -e python/uenv_sdk -e python/uenv_worker -e 'python/uenv_bridge[training,web]'
+          python -m pip install -r scripts/requirements-contracts.txt
+      - name: Check generated contracts
+        run: |
+          python scripts/build_contracts.py
+          git diff --exit-code -- contracts python/uenv_sdk/src/uenv/v1 python/uenv_sdk/src/uenv/sdk/resources docs/generated
+      - name: Python and release boundary regression
+        run: |
+          python -m unittest discover -s python/uenv_sdk/tests
+          python -m unittest discover -s python/uenv_worker/tests
+          python -m unittest discover -s tests -p 'test_*.py'
+      - name: Unified runtime and preserved Rust rules
+        run: cargo test --locked --workspace --lib --tests
+# Privileged Process/Docker/Podman, systemd, real OpenHands and Trainer tests
+# require the dedicated integration host. This job is not their acceptance.

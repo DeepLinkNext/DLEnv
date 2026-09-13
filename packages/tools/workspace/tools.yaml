@@ -1,0 +1,5 @@
+id: tools/workspace
+version: 1.0.0
+entrypoints:
+  tools: uenv_workspace_tools.tools
+models: {}

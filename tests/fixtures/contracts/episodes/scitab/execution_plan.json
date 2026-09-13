@@ -1,0 +1,119 @@
+{
+  "run_id": "demo-scitab",
+  "episode_id": "episode-scitab",
+  "task": {
+    "schema_version": "vnext.3",
+    "task_id": "scitab/demo-scitab",
+    "dataset": {
+      "id": "scitab",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "sample_id": "demo-scitab",
+    "input": {
+      "schema_ref": "uenv://packages/datasets/scitab/1.0.0/ScitabInput",
+      "data": {
+        "claim": "A exceeds B.",
+        "paper": "Synthetic paper",
+        "paper_id": "paper-1",
+        "table_id": "table-1",
+        "caption": "Values",
+        "columns": [
+          "A",
+          "B"
+        ],
+        "rows": [
+          [
+            "2",
+            "1"
+          ]
+        ]
+      }
+    },
+    "input_digest": "sha256:7aa329d2b04179abdd1f14dcf9fdf94931960d0169c1e1e7728666a28ea7ebb5"
+  },
+  "seed": 0,
+  "private_data": {
+    "schema_ref": "uenv://packages/datasets/scitab/1.0.0/ScitabPrivateData",
+    "data": {
+      "answer": "supports"
+    }
+  },
+  "purpose": "evaluation",
+  "model": {
+    "endpoint": "http://localhost:9000/v1",
+    "model_id": "example",
+    "source": "simulated",
+    "credential_ref": "",
+    "generation": {
+      "temperature": 0,
+      "top_p": 1,
+      "max_output_tokens": 1024,
+      "stop": []
+    },
+    "max_transport_retries": 0
+  },
+  "limits": {
+    "total_timeout_ms": 300000,
+    "finalize_reserve_ms": 120000,
+    "max_generations": 1,
+    "max_tool_calls": 0,
+    "max_total_output_tokens": 32768
+  },
+  "environment": {
+    "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+    "data": {}
+  },
+  "scoring": {
+    "enabled": true,
+    "config": {
+      "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+      "data": {}
+    }
+  },
+  "dataset_package": {
+    "id": "datasets/scitab",
+    "version": "1.0.0",
+    "digest": "sha256:bc0b3a298aa3d2624be1094696d9606450541547ec0a1858e4a1a965d3db5757"
+  },
+  "agent": {
+    "implementation": {
+      "id": "agents/plain",
+      "version": "1.0.0",
+      "digest": "sha256:d2a3763c366a1567bdb13711c7b81c46f94e18ad78c3e6edca263269c0b15fc2"
+    },
+    "config": {
+      "schema_ref": "uenv://schemas/vnext/PlainAgentConfig",
+      "data": {
+        "history_policy": "full",
+        "system_prompt": ""
+      }
+    }
+  },
+  "backend": {
+    "implementation": {
+      "id": "backends/process",
+      "version": "1.0.0",
+      "digest": "sha256:daad2e104ac238cc4586f7392c3844154e8a468cae8bf9960768dea8a1becb4e"
+    },
+    "config": {
+      "schema_ref": "uenv://schemas/vnext/ProcessBackendConfig",
+      "data": {
+        "runtime_profile": "example-only"
+      }
+    },
+    "resources": {
+      "cpu_cores": 1,
+      "memory_bytes": 1073741824,
+      "process_limit": 64,
+      "disk_bytes": 1073741824
+    }
+  },
+  "tools": [],
+  "attempt_id": 1,
+  "required_capabilities": [],
+  "internet_access": false,
+  "deadline_at_ms": 1800000300000,
+  "plan_digest": "sha256:82dd426e3ba6c8be7bb93af7b3f26bc7a3f2615322e5d85bdcd9951c5d69f146"
+}

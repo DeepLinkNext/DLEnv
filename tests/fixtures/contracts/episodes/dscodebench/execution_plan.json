@@ -1,0 +1,128 @@
+{
+  "run_id": "demo-dscodebench",
+  "episode_id": "episode-dscodebench",
+  "task": {
+    "schema_version": "vnext.3",
+    "task_id": "dscodebench/demo-dscodebench",
+    "dataset": {
+      "id": "dscodebench",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "sample_id": "demo-dscodebench",
+    "input": {
+      "schema_ref": "uenv://packages/datasets/dscodebench/1.0.0/DscodebenchInput",
+      "data": {
+        "instruction": "Return x + 1.",
+        "library": "python",
+        "entry_point": "solve"
+      }
+    },
+    "input_digest": "sha256:927e81aaadfa73b033a27fae5e8354854a5f80390f3364e03f3e41bbeabafc54"
+  },
+  "seed": 0,
+  "private_data": {
+    "schema_ref": "uenv://packages/datasets/dscodebench/1.0.0/DscodebenchPrivateData",
+    "data": {
+      "tests": {
+        "uri": "reference/fixtures/tests.json",
+        "digest": "sha256:708e62980f6134fdfc5feb7754006c2a9639083fc33458d94cc8c6c4b88bdf6c",
+        "size_bytes": 73,
+        "media_type": "application/json"
+      },
+      "reference_solution": null,
+      "num_tests": 2,
+      "test_seed": 7,
+      "evaluation_plan": {
+        "setup_argv": [],
+        "test_argv": [
+          "fixture-tests"
+        ],
+        "cwd": "/workspace",
+        "timeout_ms": 120000
+      }
+    }
+  },
+  "purpose": "evaluation",
+  "model": {
+    "endpoint": "http://localhost:9000/v1",
+    "model_id": "example",
+    "source": "simulated",
+    "credential_ref": "",
+    "generation": {
+      "temperature": 0,
+      "top_p": 1,
+      "max_output_tokens": 1024,
+      "stop": []
+    },
+    "max_transport_retries": 0
+  },
+  "limits": {
+    "total_timeout_ms": 300000,
+    "finalize_reserve_ms": 120000,
+    "max_generations": 1,
+    "max_tool_calls": 60,
+    "max_total_output_tokens": 32768
+  },
+  "environment": {
+    "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+    "data": {}
+  },
+  "scoring": {
+    "enabled": true,
+    "config": {
+      "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+      "data": {}
+    }
+  },
+  "dataset_package": {
+    "id": "datasets/dscodebench",
+    "version": "1.0.0",
+    "digest": "sha256:87933f99c78b31003cba0159734a169b5a39b613519ae6630c33c047971fbbb5"
+  },
+  "agent": {
+    "implementation": {
+      "id": "agents/plain",
+      "version": "1.0.0",
+      "digest": "sha256:d2a3763c366a1567bdb13711c7b81c46f94e18ad78c3e6edca263269c0b15fc2"
+    },
+    "config": {
+      "schema_ref": "uenv://schemas/vnext/PlainAgentConfig",
+      "data": {
+        "history_policy": "full",
+        "system_prompt": ""
+      }
+    }
+  },
+  "backend": {
+    "implementation": {
+      "id": "backends/docker",
+      "version": "1.0.0",
+      "digest": "sha256:8d79b535263ce829f7e80c368bbdeab724e9e6439229706521ff89fec106da9c"
+    },
+    "resources": {
+      "cpu_cores": 1,
+      "memory_bytes": 1073741824,
+      "process_limit": 64,
+      "disk_bytes": 1073741824
+    },
+    "config": {
+      "schema_ref": "uenv://schemas/vnext/ContainerBackendConfig",
+      "data": {}
+    }
+  },
+  "tools": [],
+  "runtime": {
+    "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "image_source": "run"
+  },
+  "attempt_id": 1,
+  "required_capabilities": [
+    "exec.v1",
+    "filesystem.v1"
+  ],
+  "internet_access": false,
+  "deadline_at_ms": 1800000300000,
+  "plan_digest": "sha256:2e4578a407f9d4a0afdcd1e93289a7cfed78018e9289519575f26c8eb339850b"
+}

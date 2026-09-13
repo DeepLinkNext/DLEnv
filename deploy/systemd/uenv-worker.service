@@ -1,0 +1,20 @@
+[Unit]
+Description=UEnv worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+StateDirectory=uenv/worker
+WorkingDirectory=/var/lib/uenv/worker
+ExecStart=/opt/uenv/current/bin/uenv-worker --config /etc/uenv/worker.json
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=90
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,440 @@
+"""Build, verify and load immutable Python component releases.
+
+Author input is dataset.yaml, agent.yaml or tools.yaml. Runtime input is manifest.json and its pinned
+wheel; the author tree is never a fallback. Model bindings are generated wheel
+metadata, not a second author-maintained execution configuration.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import base64
+import csv
+import hashlib
+import errno
+import inspect
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+from . import UEnvModel, bind_schema, model_json_schema
+from .package_loader import (
+    MODEL_ROLES,
+    build_manifest,
+    load_package,
+    load_symbol,
+    package_schema_id,
+    validate_author_package,
+    package_role,
+)
+from .schema_registry import SchemaRegistry, canonical_bytes
+
+WHEEL_MEDIA_TYPE = "application/vnd.python.wheel"
+BINDINGS_NAME = "uenv_models.json"
+
+
+def _digest(content):
+    return "sha256:" + hashlib.sha256(content).hexdigest()
+
+
+def _relative(value):
+    path = PurePosixPath(value)
+    if (
+        not value
+        or "\\" in value
+        or path.is_absolute()
+        or any(part in ("", ".", "..") for part in value.split("/"))
+    ):
+        raise ValueError("INVALID_PACKAGE_ARTIFACT_PATH")
+    return Path(*path.parts)
+
+
+def _file_digest(path):
+    hasher = hashlib.sha256()
+    size = 0
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            size += len(chunk)
+            hasher.update(chunk)
+    return "sha256:" + hasher.hexdigest(), size
+
+
+def _artifact(path, root, media_type):
+    digest, size = _file_digest(path)
+    return {
+        "uri": path.relative_to(root).as_posix(),
+        "digest": digest,
+        "size_bytes": size,
+        "media_type": media_type,
+    }
+
+
+def _sync_tree(root):
+    for path in root.rglob("*"):
+        if path.is_file():
+            with path.open("rb") as stream:
+                os.fsync(stream.fileno())
+    # Persist child directory entries before making the root visible.
+    if os.name == "posix":
+        for path in sorted(
+            [root, *(p for p in root.rglob("*") if p.is_dir())],
+            key=lambda p: len(p.parts),
+            reverse=True,
+        ):
+            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+
+def _commit_directory(stage, destination):
+    _sync_tree(stage)
+    try:
+        os.rename(stage, destination)
+    except OSError as error:
+        if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+            raise
+        return False
+    if os.name == "posix":
+        descriptor = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    return True
+
+
+def _wheel_contents(path):
+    with zipfile.ZipFile(path) as archive:
+        entries = archive.infolist()
+        if len({item.filename for item in entries}) != len(entries):
+            raise ValueError("DUPLICATE_WHEEL_MEMBER")
+        contents = {}
+        total = 0
+        for item in entries:
+            _relative(item.filename.rstrip("/"))
+            mode = item.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise ValueError("WHEEL_SYMLINK_NOT_ALLOWED")
+            if item.is_dir():
+                continue
+            total += item.file_size
+            if total > 256 * 1024 * 1024:
+                raise ValueError("CODE_WHEEL_TOO_LARGE")
+            contents[item.filename] = archive.read(item)
+    metadata = [name for name in contents if name.endswith(".dist-info/WHEEL")]
+    if len(metadata) != 1 or b"Root-Is-Purelib: true" not in contents[metadata[0]]:
+        raise ValueError("CODE_WHEEL_MUST_BE_PURE_PYTHON")
+    # Dataset code is Python. Platform/native dependencies are installed by the
+    # administrator in the role runtime, not executed by this loader.
+    if any(
+        ".data/" in name or name.endswith((".pth", ".so", ".pyd")) for name in contents
+    ):
+        raise ValueError("WHEEL_REQUIRES_PLATFORM_INSTALLATION")
+    return metadata[0].rsplit("/", 1)[0], contents
+
+
+def _add_model_bindings(wheel, models):
+    info, contents = _wheel_contents(wheel)
+    contents[info + "/" + BINDINGS_NAME] = canonical_bytes(models)
+    record = info + "/RECORD"
+    contents.pop(record, None)
+    rows = [
+        [
+            name,
+            "sha256="
+            + base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+            .decode()
+            .rstrip("="),
+            str(len(data)),
+        ]
+        for name, data in sorted(contents.items())
+    ]
+    rows.append([record, "", ""])
+    buffer = io.StringIO(newline="")
+    csv.writer(buffer, lineterminator="\n").writerows(rows)
+    contents[record] = buffer.getvalue().encode()
+    # Fixed archive metadata avoids changing the digest merely due to build time.
+    with zipfile.ZipFile(wheel, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in sorted(contents.items()):
+            entry = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            entry.external_attr = (stat.S_IFREG | 0o644) << 16
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(entry, data)
+
+
+def build_release(package_directory, output):
+    """Build one new local publication bundle; never overwrite a version."""
+    source, output = Path(package_directory).resolve(), Path(output).absolute()
+    if output.exists():
+        raise FileExistsError(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    package = load_package(source)  # Explicitly trusted author-side operation.
+    with tempfile.TemporaryDirectory(
+        prefix=".uenv-build-", dir=output.parent
+    ) as temporary:
+        stage = Path(temporary)
+        code = stage / "code"
+        code.mkdir()
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "wheel",
+                "--no-deps",
+                "--no-build-isolation",
+                "--disable-pip-version-check",
+                "--wheel-dir",
+                str(code),
+                str(source),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if result.returncode:
+            raise ValueError("WHEEL_BUILD_FAILED: " + result.stderr[-4000:])
+        wheels = list(code.glob("*.whl"))
+        if len(wheels) != 1:
+            raise ValueError("EXPECTED_ONE_CODE_WHEEL")
+        _add_model_bindings(wheels[0], package["declaration"].get("models", {}))
+        manifest = build_manifest(package, stage)
+        manifest["artifacts"] = [_artifact(wheels[0], stage, WHEEL_MEDIA_TYPE)]
+        (stage / "manifest.json").write_bytes(canonical_bytes(manifest))
+        component = {
+            "id": manifest["id"],
+            "version": manifest["version"],
+            "digest": _digest(canonical_bytes(manifest)),
+        }
+        verify_release(stage, component)
+        # Same-filesystem rename commits only a fully verified publication.
+        if not _commit_directory(stage, output):
+            raise FileExistsError(output)
+    return component
+
+
+def verify_release(directory, component):
+    """Verify all bytes and schemas without importing dataset code."""
+    directory = Path(directory).resolve(strict=True)
+    manifest_path = directory / "manifest.json"
+    if manifest_path.is_symlink():
+        raise ValueError("PACKAGE_SYMLINK_NOT_ALLOWED")
+    manifest = json.loads(manifest_path.read_bytes())
+    registry = SchemaRegistry.bundled()
+    registry.validate("PackageManifest", manifest)
+    if (
+        any(manifest[key] != component[key] for key in ("id", "version"))
+        or _digest(canonical_bytes(manifest)) != component["digest"]
+    ):
+        raise ValueError("INSTALLED_PACKAGE_IDENTITY_MISMATCH")
+    paths = {}
+    for ref in manifest["artifacts"] + manifest["schemas"]:
+        relative = _relative(ref["uri"])
+        path = directory / relative
+        if any(
+            parent.is_symlink()
+            for parent in [path, *path.parents]
+            if parent != directory
+        ):
+            raise ValueError("PACKAGE_SYMLINK_NOT_ALLOWED")
+        if not path.resolve(strict=True).is_relative_to(directory):
+            raise ValueError("PACKAGE_ARTIFACT_ESCAPE")
+        if ref["uri"] in paths and paths[ref["uri"]][0] != ref:
+            raise ValueError("CONFLICTING_PACKAGE_ARTIFACT")
+        actual_digest, actual_size = _file_digest(path)
+        if actual_size != ref["size_bytes"] or actual_digest != ref["digest"]:
+            raise ValueError("PACKAGE_ARTIFACT_INTEGRITY_MISMATCH")
+        paths[ref["uri"]] = (ref, path)
+    for ref in manifest["schemas"]:
+        registry.register_artifact(ref, paths[ref["uri"]][1].read_bytes())
+    wheels = [
+        path for ref, path in paths.values() if ref["media_type"] == WHEEL_MEDIA_TYPE
+    ]
+    if len(wheels) != 1:
+        raise ValueError("EXPECTED_ONE_CODE_WHEEL")
+    info, contents = _wheel_contents(wheels[0])
+    models = json.loads(contents[info + "/" + BINDINGS_NAME])
+    if (
+        not isinstance(models, dict)
+        or set(models) - MODEL_ROLES
+        or any(
+            not isinstance(value, str) or len(value.split(":")) != 2
+            for value in models.values()
+        )
+    ):
+        raise ValueError("INVALID_PUBLISHED_MODEL_BINDINGS")
+    if package_role(manifest) == "dataset" and "input" not in models:
+        raise ValueError("PUBLISHED_INPUT_MODEL_MISSING")
+    seen_tools = set()
+    for tool in manifest["provided_tools"]:
+        implementation = tool["implementation"]
+        name = tool["entrypoint"].split(":")[-1]
+        if (
+            implementation
+            != {"id": manifest["id"] + "/tools/" + name, "version": manifest["version"]}
+            or name in seen_tools
+            or (tool.get("native") and package_role(manifest) != "agent")
+        ):
+            raise ValueError("INVALID_PUBLISHED_TOOL_IDENTITY")
+        seen_tools.add(name)
+        reference = tool["input_schema"]
+        if reference["uri"] not in paths or paths[reference["uri"]][0] != reference:
+            raise ValueError("UNDECLARED_TOOL_SCHEMA")
+    return manifest, registry, wheels[0], models
+
+
+def _runtime_permissions(directory):
+    # Only published code/schema files are in this tree. Private sample material
+    # is never installed here. Both Process and container role users can read it.
+    for path in directory.rglob("*"):
+        path.chmod(0o555 if path.is_dir() else 0o444)
+    directory.chmod(0o555)
+
+
+def install_release(source, cache, component):
+    """Atomically cache a verified bundle by digest; reuse only verified bytes."""
+    source, cache = Path(source).resolve(strict=True), Path(cache).resolve()
+    manifest, _, _, _ = verify_release(source, component)
+    destination = cache / component["digest"].removeprefix("sha256:")
+    cache.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        verify_release(destination, component)
+        _runtime_permissions(destination)
+        return destination
+    with tempfile.TemporaryDirectory(prefix=".uenv-install-", dir=cache) as temporary:
+        stage = Path(temporary)
+        for relative in [
+            "manifest.json",
+            *{ref["uri"] for ref in manifest["artifacts"] + manifest["schemas"]},
+        ]:
+            target = stage / _relative(relative)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / relative, target)
+        verify_release(stage, component)
+        _runtime_permissions(stage)
+        if not _commit_directory(stage, destination):
+            verify_release(destination, component)
+    return destination
+
+
+def load_release(directory, component):
+    """Load classes from the verified wheel in an isolated role process."""
+    manifest, registry, wheel, bindings = verify_release(directory, component)
+    declaration = {
+        "id": manifest["id"],
+        "version": manifest["version"],
+        "entrypoints": manifest["entrypoints"],
+        "models": bindings,
+    }
+    if "required_tool_names" in manifest:
+        declaration["required_tool_names"] = manifest["required_tool_names"]
+    # Zip import avoids running setup hooks or .pth files at Worker startup.
+    sys.path.insert(0, str(wheel))
+
+    def symbol(reference):
+        value = load_symbol(reference)
+        filename = inspect.getfile(value)
+        if not filename.startswith(str(wheel) + "/"):
+            # Shared SDK models are allowed; component classes must be in wheel.
+            if not (
+                isinstance(value, type)
+                and issubclass(value, UEnvModel)
+                and (value.__dict__.get("__schema_id__") or "").startswith(
+                    "uenv://schemas/vnext/"
+                )
+            ):
+                raise ValueError("PACKAGE_MODULE_ORIGIN_MISMATCH")
+        return value
+
+    package = {"directory": Path(directory), "declaration": declaration, "tools": {}}
+    for entry, role in [
+        ("dataset_adapter", "adapter"),
+        ("environment", "environment"),
+        ("scorer", "scorer"),
+        ("evaluation", "evaluation"),
+        ("agent", "agent"),
+    ]:
+        if entry in manifest["entrypoints"]:
+            cls = symbol(manifest["entrypoints"][entry])
+            if f"{cls.__module__}:{cls.__name__}" != manifest["entrypoints"][entry]:
+                raise ValueError("PACKAGE_ENTRYPOINT_ALIAS")
+            package[role] = cls
+    for role, reference in bindings.items():
+        if reference.startswith("uenv://schemas/vnext/"):
+            if not role.endswith("_config") or reference not in registry.extensions:
+                raise ValueError("INVALID_SHARED_CONFIG_SCHEMA")
+            continue
+        model = symbol(reference)
+        identifier = package_schema_id(declaration, model)
+        bind_schema(model, identifier)
+        actual = model_json_schema(model, identifier)
+        if registry.extensions.get(identifier) != actual:
+            raise ValueError("PUBLISHED_MODEL_SCHEMA_MISMATCH")
+        package[role + "_model"] = model
+    expected = {
+        role + "_config": identifier
+        for role, identifier in manifest["config_schemas"].items()
+    }
+    if "task_schema" in manifest:
+        expected["input"] = manifest["task_schema"]
+    if "private_schema" in manifest:
+        expected["private_data"] = manifest["private_schema"]
+    for role, identifier in expected.items():
+        model = package.get(role + "_model")
+        if (
+            model.__schema_id__
+            if model
+            else bindings.get(role, "uenv://schemas/vnext/EmptyConfig")
+        ) != identifier:
+            raise ValueError("PUBLISHED_MODEL_ROLE_MISMATCH")
+    validate_author_package(package)
+    from .tools import ToolDefinition
+
+    for tool in manifest["provided_tools"]:
+        definition = load_symbol(tool["entrypoint"])
+        if tool.get("native"):
+            if package_role(manifest) != "agent" or definition.native_factory is None:
+                raise ValueError("INVALID_NATIVE_TOOL_EXPORT")
+            definition = replace(definition, entrypoint=tool["entrypoint"])
+        elif definition.native_factory is not None:
+            raise ValueError("UNDECLARED_NATIVE_TOOL")
+        module = sys.modules[tool["entrypoint"].split(":")[0]]
+        if not module.__file__.startswith(str(wheel) + "/"):
+            raise ValueError("PACKAGE_TOOL_ORIGIN_MISMATCH")
+        if (
+            not isinstance(definition, ToolDefinition)
+            or definition.entrypoint != tool["entrypoint"]
+            or definition.execution_scope != tool["execution_scope"]
+            or definition.description != tool["description"]
+            or definition.side_effect != tool["side_effect"]
+            or list(definition.required_capabilities) != tool["required_capabilities"]
+        ):
+            raise ValueError("PUBLISHED_TOOL_MISMATCH")
+        advertised = json.loads(
+            (Path(directory) / _relative(tool["input_schema"]["uri"])).read_bytes()
+        )
+        advertised.pop("$id", None)
+        actual_input = dict(definition.input_schema)
+        actual_input.pop("$id", None)
+        if advertised != actual_input:
+            raise ValueError("PUBLISHED_TOOL_SCHEMA_MISMATCH")
+        if definition.config_model is None:
+            if tool["config_schema"] != "uenv://schemas/vnext/EmptyConfig":
+                raise ValueError("PUBLISHED_TOOL_CONFIG_MISMATCH")
+        else:
+            identifier = package_schema_id(declaration, definition.config_model)
+            if identifier != tool["config_schema"] or registry.extensions.get(
+                identifier
+            ) != model_json_schema(definition.config_model, identifier):
+                raise ValueError("PUBLISHED_TOOL_CONFIG_MISMATCH")
+        package["tools"][tool["entrypoint"].split(":")[1]] = definition
+    return package

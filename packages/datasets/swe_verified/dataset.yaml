@@ -1,0 +1,14 @@
+id: datasets/swe-verified
+version: 1.0.0
+entrypoints:
+  dataset_adapter: swe_verified.dataset_adapter:SweVerifiedAdapter
+  environment: swe_verified.environment:SweVerifiedEnvironment
+  evaluation: swe_verified.evaluation:evaluate
+  scorer: swe_verified.scorer:SweVerifiedScorer
+models:
+  input: swe_verified.models:SweVerifiedInput
+  private_data: swe_verified.models:SweVerifiedPrivateData
+internet_access: true
+required_capabilities:
+- exec.v1
+- filesystem.v1
