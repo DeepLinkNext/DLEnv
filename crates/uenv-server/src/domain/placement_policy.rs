@@ -1,4 +1,5 @@
 //! Candidate ranking only; no SQL, RPC or resource ownership changes.
+use crate::domain::resource_fit::DominantResourceUtilization;
 use serde::Deserialize;
 use serde_json::Value;
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -12,6 +13,7 @@ pub enum PlacementStrategy {
 pub struct Candidate {
     pub registration: Value,
     pub effective_load: u64,
+    pub projected_resource_utilization: DominantResourceUtilization,
     pub image_ready: bool,
 }
 pub fn rank_candidates(
@@ -36,9 +38,16 @@ pub fn rank_candidates(
         } else {
             std::cmp::Ordering::Equal
         };
+        let resources = if strategy == PlacementStrategy::LeastLoaded {
+            a.projected_resource_utilization
+                .cmp(&b.projected_resource_utilization)
+        } else {
+            std::cmp::Ordering::Equal
+        };
         let ai = id(a);
         let bi = id(b);
         ratio
+            .then(resources)
             .then_with(|| b.image_ready.cmp(&a.image_ready))
             .then_with(|| {
                 after

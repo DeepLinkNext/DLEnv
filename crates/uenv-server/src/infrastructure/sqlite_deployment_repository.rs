@@ -96,7 +96,7 @@ impl DeploymentRepository for SqliteDeploymentRepository {
         owner: &str,
         settings: &AutoscalingSettings,
         config: &DeploymentConfiguration,
-        probes: &[(String, MachineProbe)],
+        probes: &[ProvisioningCapacity],
         registration: &Value,
         now: u64,
     ) -> Result<Option<ManagedWorker>> {
@@ -121,62 +121,112 @@ impl DeploymentRepository for SqliteDeploymentRepository {
         }
         let requirement = vec![
             registration["resource_capacity"].clone(),
-            config.worker.control_resources.clone(),
+            config.worker().control_resources.clone(),
         ];
-        for machine in &config.machines {
-            let Some((_, probe)) = probes.iter().find(|(id, _)| id == &machine.id) else {
-                continue;
-            };
-            let on_machine = active
-                .iter()
-                .filter(|i| i.machine.id == machine.id)
-                .collect::<Vec<_>>();
-            // Changing a live machine identity/address cannot silently move its allocation.
-            if on_machine.iter().any(|i| {
-                serde_json::to_value(&i.machine).ok() != serde_json::to_value(machine).ok()
-            }) {
-                continue;
+        let worker_id = format!("managed-{}", uuid::Uuid::new_v4().simple());
+        let scheme = if config.worker().config["tls"].is_null() {
+            "http"
+        } else {
+            "https"
+        };
+        let selected = match config {
+            DeploymentConfiguration::Systemd {
+                machines,
+                program,
+                program_digest,
+                ..
+            } => {
+                let mut selected = None;
+                for machine in machines {
+                    let Some(probe) = probes.iter().find(|probe| probe.target_id == machine.id)
+                    else {
+                        continue;
+                    };
+                    let on_machine = active
+                        .iter()
+                        .filter(|instance| {
+                            instance
+                                .systemd_machine()
+                                .is_some_and(|current| current.id == machine.id)
+                        })
+                        .collect::<Vec<_>>();
+                    // A changed machine identity cannot silently inherit old allocations.
+                    if on_machine.iter().any(|instance| {
+                        serde_json::to_value(instance.systemd_machine().unwrap()).ok()
+                            != serde_json::to_value(machine).ok()
+                    }) {
+                        continue;
+                    }
+                    let mut total = on_machine
+                        .iter()
+                        .flat_map(|instance| instance.allocations())
+                        .collect::<Vec<_>>();
+                    total.extend(requirement.clone());
+                    let mut not_started = on_machine
+                        .iter()
+                        .filter(|instance| instance.state == InstanceState::Starting)
+                        .flat_map(|instance| instance.allocations())
+                        .collect::<Vec<_>>();
+                    not_started.extend(requirement.clone());
+                    if !resource_fit::fits(&machine.resource_capacity, &total)?
+                        || !probe.admits(&not_started, now)
+                    {
+                        continue;
+                    }
+                    let Some(port) = (machine.port_start..=machine.port_end).find(|port| {
+                        on_machine.iter().all(|instance| {
+                            !matches!(
+                                instance.location,
+                                WorkerLocation::Systemd { port: used, .. } if used == *port
+                            )
+                        })
+                    }) else {
+                        continue;
+                    };
+                    let host = if machine.worker_host.contains(':') {
+                        format!("[{}]", machine.worker_host)
+                    } else {
+                        machine.worker_host.clone()
+                    };
+                    selected = Some((
+                        WorkerLocation::Systemd {
+                            machine: machine.clone(),
+                            port,
+                            program: program.clone(),
+                            program_digest: program_digest.clone(),
+                        },
+                        format!("{scheme}://{host}:{port}"),
+                    ));
+                    break;
+                }
+                selected
             }
-            let mut total = on_machine
-                .iter()
-                .flat_map(|i| i.allocations())
-                .collect::<Vec<_>>();
-            total.extend(requirement.clone());
-            let mut not_started = on_machine
-                .iter()
-                .filter(|i| i.state == InstanceState::Starting)
-                .flat_map(|i| i.allocations())
-                .collect::<Vec<_>>();
-            not_started.extend(requirement.clone());
-            if !resource_fit::fits(&machine.resource_capacity, &total)?
-                || !probe.admits(&not_started, now)
-            {
-                continue;
-            }
-            let Some(port) = (machine.port_start..=machine.port_end)
-                .find(|p| on_machine.iter().all(|i| i.port != *p))
-            else {
-                continue;
-            };
-            let worker_id = format!("managed-{}", uuid::Uuid::new_v4().simple());
+            DeploymentConfiguration::Kubernetes {
+                namespace,
+                image,
+                service_account,
+                storage_class,
+                worker_port,
+                ..
+            } => Some((
+                WorkerLocation::Kubernetes {
+                    namespace: namespace.clone(),
+                    image: image.clone(),
+                    service_account: service_account.clone(),
+                    storage_class: storage_class.clone(),
+                    worker_port: *worker_port,
+                },
+                format!("{scheme}://{worker_id}.{namespace}.svc:{worker_port}"),
+            )),
+        };
+        if let Some((location, endpoint)) = selected {
             let mut reg = registration.clone();
             reg["worker_id"] = json!(worker_id);
-            let scheme = if config.worker.config["tls"].is_null() {
-                "http"
-            } else {
-                "https"
-            };
-            let host = if machine.worker_host.contains(':') {
-                format!("[{}]", machine.worker_host)
-            } else {
-                machine.worker_host.clone()
-            };
-            reg["endpoint"] = json!(format!("{scheme}://{host}:{port}"));
+            reg["endpoint"] = json!(endpoint);
             let instance = ManagedWorker {
                 worker_id,
-                machine: machine.clone(),
-                port,
-                template: config.worker.clone(),
+                location,
+                template: config.worker().clone(),
                 registration: reg,
                 token: format!(
                     "{}{}",
@@ -215,11 +265,15 @@ impl DeploymentRepository for SqliteDeploymentRepository {
         expected.idle_since_ms = i.idle_since_ms;
         expected.retry_after_ms = i.retry_after_ms;
         expected.last_error = i.last_error.clone();
-        if encode(&expected)? != encode(i)?
-            || (old.state == InstanceState::Stopped && i.state != InstanceState::Stopped)
-            || (i.state == InstanceState::Stopped && old.state != InstanceState::Draining)
-            || (i.state == InstanceState::Draining && old.state != InstanceState::Draining)
-        {
+        let valid_state = old.state == i.state
+            || matches!(
+                (old.state, i.state),
+                (InstanceState::Starting, InstanceState::Running)
+                    | (InstanceState::Running, InstanceState::Starting)
+                    | (InstanceState::Draining, InstanceState::Stopping)
+                    | (InstanceState::Stopping, InstanceState::Stopped)
+            );
+        if encode(&expected)? != encode(i)? || !valid_state {
             return Err(ControlError::new("INVALID_INSTANCE_TRANSITION"));
         }
         tx.execute(

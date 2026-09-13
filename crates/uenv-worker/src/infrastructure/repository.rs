@@ -45,26 +45,6 @@ pub struct WorkerLedger {
     db: Connection,
 }
 impl WorkerLedger {
-    /// Read-only deployment inspection. Never create, migrate or chmod the database.
-    /// One read transaction observes a consistent snapshot of all completion queues.
-    pub fn check_drained(path: &Path) -> Result<()> {
-        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|_| ControlError::new("WORKER_LEDGER_UNCONFIRMED"))?;
-        db.busy_timeout(std::time::Duration::from_secs(2))
-            .map_err(db_error)?;
-        db.execute_batch("BEGIN").map_err(db_error)?;
-        let ledger = Self { db };
-        if !ledger.unfinished()?.is_empty()
-            || !ledger.pending_reports()?.is_empty()
-            || !ledger.unresolved_cleanup()?.is_empty()
-            || !ledger.pending_cleanups()?.is_empty()
-            || !ledger.pending_spool_cleanup(1)?.is_empty()
-        {
-            return Err(ControlError::new("WORKER_NOT_DRAINED"));
-        }
-        Ok(())
-    }
-
     pub fn open(path: &Path) -> Result<Self> {
         let db = open(path)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS resource_cleanup(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,attempts INTEGER NOT NULL,completed INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id));").map_err(db_error)?;
@@ -99,6 +79,14 @@ impl WorkerLedger {
         }
         db.execute_batch("CREATE INDEX IF NOT EXISTS execution_spool_cleanup ON executions(acked,spool_cleared);").map_err(db_error)?;
         Ok(Self { db })
+    }
+
+    pub fn ready_to_stop(&self) -> Result<bool> {
+        Ok(self.unfinished()?.is_empty()
+            && self.pending_reports()?.is_empty()
+            && self.unresolved_cleanup()?.is_empty()
+            && self.pending_cleanups()?.is_empty()
+            && self.pending_spool_cleanup(1)?.is_empty())
     }
     #[allow(clippy::too_many_arguments)]
     pub fn claim(

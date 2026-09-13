@@ -28,7 +28,9 @@ if _version_not_supported:
 
 
 class EpisodeServiceStub(object):
-    """An authenticated batch submission carries the only shared run configuration.
+    """本文件功能：服务接口：定义 Bridge、Server 和 Worker 之间唯一有效的 gRPC 调用路径。
+    面向 Bridge 和 SDK 的任务入口。所有提交、查询、取消和结果读取都经过 Server。
+    SubmitBatch 中的 RunSpec 是该批次唯一运行配置，其他 RPC 不得补充配置。
     """
 
     def __init__(self, channel):
@@ -80,53 +82,63 @@ class EpisodeServiceStub(object):
 
 
 class EpisodeServiceServicer(object):
-    """An authenticated batch submission carries the only shared run configuration.
+    """本文件功能：服务接口：定义 Bridge、Server 和 Worker 之间唯一有效的 gRPC 调用路径。
+    面向 Bridge 和 SDK 的任务入口。所有提交、查询、取消和结果读取都经过 Server。
+    SubmitBatch 中的 RunSpec 是该批次唯一运行配置，其他 RPC 不得补充配置。
     """
 
     def ListRuns(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """分页列出当前调用方提交过的 run 及其进度。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def GetRunStatus(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """查询一个 run 中各调度状态的 episode 数量。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def CancelRun(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """请求取消一个 run 中尚未完成的全部 episode。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def UploadInputFile(self, request_iterator, context):
-        """Missing associated documentation comment in .proto file."""
+        """在提交任务前上传 TaskSpec 引用的大文件，并返回 ArtifactRef。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def SubmitBatch(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """批量提交共享同一 RunSpec 的 episode，是任务进入 Server 的唯一入口。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def ReadResults(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """按游标连续读取 Server 已持久化的 EpisodeResult。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def ReadResultFile(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """读取 EpisodeResult 中已经登记并授权的回答附件、评分证据或轨迹文件。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def CancelEpisode(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """取消一个明确的 episode，不影响同一 run 中的其他 episode。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -183,7 +195,9 @@ def add_EpisodeServiceServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class EpisodeService(object):
-    """An authenticated batch submission carries the only shared run configuration.
+    """本文件功能：服务接口：定义 Bridge、Server 和 Worker 之间唯一有效的 gRPC 调用路径。
+    面向 Bridge 和 SDK 的任务入口。所有提交、查询、取消和结果读取都经过 Server。
+    SubmitBatch 中的 RunSpec 是该批次唯一运行配置，其他 RPC 不得补充配置。
     """
 
     @staticmethod
@@ -404,7 +418,8 @@ class EpisodeService(object):
 
 
 class ControlPlaneServiceStub(object):
-    """Missing associated documentation comment in .proto file."""
+    """Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
+    """
 
     def __init__(self, channel):
         """Constructor.
@@ -435,28 +450,33 @@ class ControlPlaneServiceStub(object):
 
 
 class ControlPlaneServiceServicer(object):
-    """Missing associated documentation comment in .proto file."""
+    """Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
+    """
 
     def RegisterWorker(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """Worker 启动后登记地址、容量和运行能力，使其成为调度候选。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def ReportResult(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """Worker 携带原租约上报一个 attempt 的最终结果。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def WorkerHeartbeat(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """Worker 定期上报当前槽位和资源占用，供 Server 调度与扩缩容计算。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def ConfirmCleanup(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """Worker 完成后端和会话清理后通知 Server 释放对应预占资源。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -493,7 +513,8 @@ def add_ControlPlaneServiceServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class ControlPlaneService(object):
-    """Missing associated documentation comment in .proto file."""
+    """Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
+    """
 
     @staticmethod
     def RegisterWorker(request,
@@ -605,7 +626,8 @@ class ControlPlaneService(object):
 
 
 class WorkerServiceStub(object):
-    """Missing associated documentation comment in .proto file."""
+    """Server 调用的 Worker 控制面。任务派发、撤回、取消和缩容排空都经过这里。
+    """
 
     def __init__(self, channel):
         """Constructor.
@@ -636,29 +658,33 @@ class WorkerServiceStub(object):
 
 
 class WorkerServiceServicer(object):
-    """Missing associated documentation comment in .proto file."""
+    """Server 调用的 Worker 控制面。任务派发、撤回、取消和缩容排空都经过这里。
+    """
 
     def DrainWorker(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """Server 缩容前要求 Worker 停止接收新任务并等待现有任务结束。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def AbortDispatch(self, request, context):
-        """Retract an exact dispatch; Worker durably proves whether it was never claimed.
+        """Server 撤回一次尚未被 Worker 接管的精确派发；Worker 必须持久化证明处理结果。
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def Dispatch(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """Server 把已锁定 ExecutionPlan 和租约派发给选中的 Worker。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
     def CancelEpisode(self, request, context):
-        """Missing associated documentation comment in .proto file."""
+        """Server 要求 Worker 停止一个已经派发的 episode。
+        """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
@@ -695,7 +721,8 @@ def add_WorkerServiceServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class WorkerService(object):
-    """Missing associated documentation comment in .proto file."""
+    """Server 调用的 Worker 控制面。任务派发、撤回、取消和缩容排空都经过这里。
+    """
 
     @staticmethod
     def DrainWorker(request,

@@ -5,6 +5,7 @@
 .runtime-tests/
 .ruff_cache/
 .pytest_cache/
+.dependencies/
 .cargo/config.toml
 secrets/
 .env

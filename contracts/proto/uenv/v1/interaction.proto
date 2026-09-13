@@ -3,68 +3,70 @@ package uenv.v1;
 import "uenv/v1/annotations.proto";
 import "uenv/v1/common.proto";
 
+// 本文件功能：智能体交互：统一模型消息、环境观察、模型生成和工具调用记录。
+
 message ContentPart {
-  option (message_rule) = "{\"description\":\"有序内容项；文本、文件引用、已登记模型的结构化内容三选一\",\"additionalProperties\":false,\"oneOf\":[{\"properties\":{\"kind\":{\"const\":\"text\"}},\"required\":[\"text\"],\"not\":{\"anyOf\":[{\"required\":[\"artifact\"]},{\"required\":[\"structured\"]}]}},{\"properties\":{\"kind\":{\"const\":\"artifact\"}},\"required\":[\"artifact\"],\"not\":{\"anyOf\":[{\"required\":[\"text\"]},{\"required\":[\"structured\"]}]}},{\"properties\":{\"kind\":{\"const\":\"structured\"}},\"required\":[\"structured\"],\"not\":{\"anyOf\":[{\"required\":[\"text\"]},{\"required\":[\"artifact\"]}]}}]}";
-  optional string kind = 1 [json_name = "kind", (required) = true, (field_rule) = "{\"description\":\"内容种类\",\"enum\":[\"text\",\"artifact\",\"structured\"]}"];
-  optional string text = 2 [json_name = "text", (field_rule) = "{\"description\":\"原始文本，不截断\"}"];
-  optional ArtifactRef artifact = 3 [json_name = "artifact"];
-  optional TypedConfig structured = 4 [json_name = "structured", (field_rule) = "{\"description\":\"公开结构化内容；作者传入 UEnvModel，SDK 生成信封，按已登记 schema 校验内部字段\"}"];
+  option (message_rule) = "{\"description\":\"【功能：交互内容表达】有序内容项；文本、文件引用、已登记模型的结构化内容三选一\",\"additionalProperties\":false,\"oneOf\":[{\"properties\":{\"kind\":{\"const\":\"text\"}},\"required\":[\"text\"],\"not\":{\"anyOf\":[{\"required\":[\"artifact\"]},{\"required\":[\"structured\"]}]}},{\"properties\":{\"kind\":{\"const\":\"artifact\"}},\"required\":[\"artifact\"],\"not\":{\"anyOf\":[{\"required\":[\"text\"]},{\"required\":[\"structured\"]}]}},{\"properties\":{\"kind\":{\"const\":\"structured\"}},\"required\":[\"structured\"],\"not\":{\"anyOf\":[{\"required\":[\"text\"]},{\"required\":[\"artifact\"]}]}}]}";
+  optional string kind = 1 [json_name = "kind", (required) = true, (field_rule) = "{\"description\":\"【功能：交互内容表达】内容种类\",\"enum\":[\"text\",\"artifact\",\"structured\"]}"];
+  optional string text = 2 [json_name = "text", (field_rule) = "{\"description\":\"【功能：交互内容表达】原始文本，不截断\"}"];
+  optional ArtifactRef artifact = 3 [json_name = "artifact", (field_rule) = "{\"description\":\"【功能：交互内容表达】发送方在内容存于文件时填写引用；接收方按权限读取并校验摘要，不把大文件塞入消息正文\"}"];
+  optional TypedConfig structured = 4 [json_name = "structured", (field_rule) = "{\"description\":\"【功能：交互内容表达】公开结构化内容；作者传入 UEnvModel，SDK 生成信封，按已登记 schema 校验内部字段\"}"];
 }
 
 message Message {
-  option (message_rule) = "{\"description\":\"规范模型消息；assistant 可包含已归一化的工具请求，实际执行另记事件\",\"additionalProperties\":false,\"allOf\":[{\"if\":{\"required\":[\"tool_calls\"]},\"then\":{\"properties\":{\"role\":{\"const\":\"assistant\"}}}},{\"if\":{\"properties\":{\"role\":{\"const\":\"tool\"}}},\"then\":{\"required\":[\"tool_call_id\"]},\"else\":{\"not\":{\"required\":[\"tool_call_id\"]}}},{\"if\":{\"required\":[\"reasoning_content\"]},\"then\":{\"properties\":{\"role\":{\"const\":\"assistant\"}}}}]}";
-  optional string role = 1 [json_name = "role", (required) = true, (field_rule) = "{\"description\":\"消息来源\",\"enum\":[\"system\",\"user\",\"assistant\",\"tool\"]}"];
-  repeated ContentPart content = 2 [json_name = "content", (required) = true, (field_rule) = "{\"description\":\"有序内容段\"}"];
-  optional string tool_call_id = 3 [json_name = "tool_call_id", (field_rule) = "{\"description\":\"不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
-  optional bytes tool_calls = 4 [(json_value) = true, json_name = "tool_calls", (field_rule) = "{\"description\":\"assistant 请求工具；复用统一结构，模型 API 只映射调用身份、名字和参数\",\"minItems\":1,\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/ToolCall\"}}"];
-  optional string reasoning_content = 5 [json_name = "reasoning_content", (field_rule) = "{\"description\": \"模型返回的独立推理文本；保留用于轨迹、评分及后续 assistant 消息，不作为最终答案，不改变 token 事实\"}"];
+  option (message_rule) = "{\"description\":\"【功能：模型上下文】规范模型消息；assistant 可包含已归一化的工具请求，实际执行另记事件\",\"additionalProperties\":false,\"allOf\":[{\"if\":{\"required\":[\"tool_calls\"]},\"then\":{\"properties\":{\"role\":{\"const\":\"assistant\"}}}},{\"if\":{\"properties\":{\"role\":{\"const\":\"tool\"}}},\"then\":{\"required\":[\"tool_call_id\"]},\"else\":{\"not\":{\"required\":[\"tool_call_id\"]}}},{\"if\":{\"required\":[\"reasoning_content\"]},\"then\":{\"properties\":{\"role\":{\"const\":\"assistant\"}}}}]}";
+  optional string role = 1 [json_name = "role", (required) = true, (field_rule) = "{\"description\":\"【功能：模型上下文】消息来源\",\"enum\":[\"system\",\"user\",\"assistant\",\"tool\"]}"];
+  repeated ContentPart content = 2 [json_name = "content", (required) = true, (field_rule) = "{\"description\":\"【功能：模型上下文】有序内容段\"}"];
+  optional string tool_call_id = 3 [json_name = "tool_call_id", (field_rule) = "{\"description\":\"【功能：模型上下文】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
+  optional bytes tool_calls = 4 [(json_value) = true, json_name = "tool_calls", (field_rule) = "{\"description\":\"【功能：模型上下文】assistant 请求工具；复用统一结构，模型 API 只映射调用身份、名字和参数\",\"minItems\":1,\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/ToolCall\"}}"];
+  optional string reasoning_content = 5 [json_name = "reasoning_content", (field_rule) = "{\"description\": \"【功能：模型上下文】模型返回的独立推理文本；保留用于轨迹、评分及后续 assistant 消息，不作为最终答案，不改变 token 事实\"}"];
 }
 
 message Observation {
-  option (message_rule) = "{\"description\":\"公开观测；content 统一承载文本、文件引用和结构化内容，不另设 data\",\"additionalProperties\":false}";
-  repeated ContentPart content = 1 [json_name = "content", (required) = true, (field_rule) = "{\"description\":\"有序原始可见内容\"}"];
-  optional bool terminated = 2 [json_name = "terminated", (required) = true, (field_rule) = "{\"description\":\"环境到达自然终态；reset 通常为 false\"}"];
-  optional bool episode_truncated = 3 [json_name = "episode_truncated", (required) = true, (field_rule) = "{\"description\":\"因外部预算等限制截断\"}"];
+  option (message_rule) = "{\"description\":\"【功能：环境向 Agent 返回信息】公开观测；content 统一承载文本、文件引用和结构化内容，不另设 data\",\"additionalProperties\":false}";
+  repeated ContentPart content = 1 [json_name = "content", (required) = true, (field_rule) = "{\"description\":\"【功能：环境向 Agent 返回信息】有序原始可见内容\"}"];
+  optional bool terminated = 2 [json_name = "terminated", (required) = true, (field_rule) = "{\"description\":\"【功能：环境向 Agent 返回信息】环境到达自然终态；reset 通常为 false\"}"];
+  optional bool episode_truncated = 3 [json_name = "episode_truncated", (required) = true, (field_rule) = "{\"description\":\"【功能：环境向 Agent 返回信息】因外部预算等限制截断\"}"];
 }
 
 message GenerationEvent {
-  option (message_rule) = "{\"description\":\"一次模型调用的原始记录；逐调用保留版本和 token 对齐\",\"additionalProperties\":false,\"allOf\":[{\"if\":{\"properties\":{\"finish_reason\":{\"const\":\"tool_calls\"}}},\"then\":{\"required\":[\"tool_calls\"]},\"else\":{\"not\":{\"required\":[\"tool_calls\"]}}},{\"if\":{\"required\":[\"raw_response\"]},\"then\":{\"properties\":{\"finish_reason\":{\"const\":\"length\"}}}}],\"dependentRequired\":{\"output_logprobs\":[\"output_token_ids\"],\"loss_mask\":[\"output_token_ids\"]}}";
-  optional string generation_id = 1 [json_name = "generation_id", (required) = true, (field_rule) = "{\"description\":\"不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
-  optional string model_id = 2 [json_name = "model_id", (required) = true, (field_rule) = "{\"description\":\"实际模型\"}"];
-  optional string policy_version = 3 [json_name = "policy_version", (field_rule) = "{\"description\":\"实际策略版本\"}"];
-  optional int64 parameter_version = 4 [json_name = "parameter_version", (field_rule) = "{\"minimum\":0,\"description\":\"实际参数版本序号\"}"];
-  optional ResolvedComponent tokenizer = 5 [json_name = "tokenizer"];
-  optional string source = 6 [json_name = "source", (required) = true, (field_rule) = "{\"description\":\"真实或模拟\",\"enum\":[\"real\",\"simulated\"]}"];
-  repeated Message messages = 7 [json_name = "messages", (required) = true, (field_rule) = "{\"description\":\"该次真实输入消息\"}"];
-  repeated ContentPart response = 8 [json_name = "response", (required) = true, (field_rule) = "{\"description\":\"该次原始内容输出；结构化工具请求在 tool_calls 中保留\"}"];
-  optional bytes tool_calls = 9 [(json_value) = true, json_name = "tool_calls", (field_rule) = "{\"description\":\"本次模型请求的工具列表；身份和参数源自模型，implementation、generation_id、timeout_ms 由受控模型适配绑定；实际获准执行另写 tool_call 事件\",\"minItems\":1,\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/ToolCall\"}}"];
-  optional int64 output_token_count = 10 [json_name = "output_token_count", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"本次实际生成 token 数；预算统计的唯一来源\"}"];
-  optional bytes input_token_ids = 11 [(json_value) = true, json_name = "input_token_ids", (field_rule) = "{\"description\":\"真实输入 token 序列\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"token ID\"},\"type\":\"array\"}"];
-  optional bytes output_token_ids = 12 [(json_value) = true, json_name = "output_token_ids", (field_rule) = "{\"description\":\"真实生成 token 序列；存在时长度必须等于 output_token_count\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"token ID\"},\"type\":\"array\"}"];
-  optional bytes output_logprobs = 13 [(json_value) = true, json_name = "output_logprobs", (field_rule) = "{\"description\":\"长度必须等于 output_token_ids\",\"items\":{\"type\":\"number\",\"description\":\"token 对数概率\"},\"type\":\"array\"}"];
-  optional bytes loss_mask = 14 [(json_value) = true, json_name = "loss_mask", (field_rule) = "{\"description\":\"与生成 token 一一对应\",\"items\":{\"type\":\"integer\",\"enum\":[0,1],\"description\":\"是否参与训练损失\"},\"type\":\"array\"}"];
-  optional string finish_reason = 15 [json_name = "finish_reason", (required) = true, (field_rule) = "{\"description\":\"模型停止原因\",\"enum\":[\"stop\",\"tool_calls\",\"length\",\"cancelled\",\"error\"]}"];
-  optional int64 duration_ms = 16 [json_name = "duration_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"模型调用耗时\"}"];
-  optional bytes raw_response = 18 [(json_value) = true, json_name = "raw_response", (field_rule) = "{\"type\": \"object\", \"description\": \"模型适配器填写原始截断响应；轨迹与评分读取生成证据，禁止据此执行工具或替代配置\"}"];
-  optional string reasoning_content = 19 [json_name = "reasoning_content", (field_rule) = "{\"description\": \"模型返回的独立推理文本；保留用于轨迹、评分及后续 assistant 消息，不作为最终答案，不改变 token 事实\"}"];
+  option (message_rule) = "{\"description\":\"【功能：模型单次生成记录】一次模型调用的原始记录；逐调用保留版本和 token 对齐\",\"additionalProperties\":false,\"allOf\":[{\"if\":{\"properties\":{\"finish_reason\":{\"const\":\"tool_calls\"}}},\"then\":{\"required\":[\"tool_calls\"]},\"else\":{\"not\":{\"required\":[\"tool_calls\"]}}},{\"if\":{\"required\":[\"raw_response\"]},\"then\":{\"properties\":{\"finish_reason\":{\"const\":\"length\"}}}}],\"dependentRequired\":{\"output_logprobs\":[\"output_token_ids\"],\"loss_mask\":[\"output_token_ids\"]}}";
+  optional string generation_id = 1 [json_name = "generation_id", (required) = true, (field_rule) = "{\"description\":\"【功能：模型单次生成记录】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
+  optional string model_id = 2 [json_name = "model_id", (required) = true, (field_rule) = "{\"description\":\"【功能：模型单次生成记录】实际模型\"}"];
+  optional string policy_version = 3 [json_name = "policy_version", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】实际策略版本\"}"];
+  optional int64 parameter_version = 4 [json_name = "parameter_version", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型单次生成记录】实际参数版本序号\"}"];
+  optional ResolvedComponent tokenizer = 5 [json_name = "tokenizer", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】ModelProvider 填写实际使用的 tokenizer 组件版本；训练端据此解释 token 和 logprob\"}"];
+  optional string source = 6 [json_name = "source", (required) = true, (field_rule) = "{\"description\":\"【功能：模型单次生成记录】真实或模拟\",\"enum\":[\"real\",\"simulated\"]}"];
+  repeated Message messages = 7 [json_name = "messages", (required) = true, (field_rule) = "{\"description\":\"【功能：模型单次生成记录】该次真实输入消息\"}"];
+  repeated ContentPart response = 8 [json_name = "response", (required) = true, (field_rule) = "{\"description\":\"【功能：模型单次生成记录】该次原始内容输出；结构化工具请求在 tool_calls 中保留\"}"];
+  optional bytes tool_calls = 9 [(json_value) = true, json_name = "tool_calls", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】本次模型请求的工具列表；身份和参数源自模型，implementation、generation_id、timeout_ms 由受控模型适配绑定；实际获准执行另写 tool_call 事件\",\"minItems\":1,\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/ToolCall\"}}"];
+  optional int64 output_token_count = 10 [json_name = "output_token_count", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型单次生成记录】本次实际生成 token 数；预算统计的唯一来源\"}"];
+  optional bytes input_token_ids = 11 [(json_value) = true, json_name = "input_token_ids", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】真实输入 token 序列\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"token ID\"},\"type\":\"array\"}"];
+  optional bytes output_token_ids = 12 [(json_value) = true, json_name = "output_token_ids", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】真实生成 token 序列；存在时长度必须等于 output_token_count\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"token ID\"},\"type\":\"array\"}"];
+  optional bytes output_logprobs = 13 [(json_value) = true, json_name = "output_logprobs", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】长度必须等于 output_token_ids\",\"items\":{\"type\":\"number\",\"description\":\"token 对数概率\"},\"type\":\"array\"}"];
+  optional bytes loss_mask = 14 [(json_value) = true, json_name = "loss_mask", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】与生成 token 一一对应\",\"items\":{\"type\":\"integer\",\"enum\":[0,1],\"description\":\"是否参与训练损失\"},\"type\":\"array\"}"];
+  optional string finish_reason = 15 [json_name = "finish_reason", (required) = true, (field_rule) = "{\"description\":\"【功能：模型单次生成记录】模型停止原因\",\"enum\":[\"stop\",\"tool_calls\",\"length\",\"cancelled\",\"error\"]}"];
+  optional int64 duration_ms = 16 [json_name = "duration_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型单次生成记录】模型调用耗时\"}"];
+  optional bytes raw_response = 18 [(json_value) = true, json_name = "raw_response", (field_rule) = "{\"type\": \"object\", \"description\": \"【功能：模型单次生成记录】模型适配器填写原始截断响应；轨迹与评分读取生成证据，禁止据此执行工具或替代配置\"}"];
+  optional string reasoning_content = 19 [json_name = "reasoning_content", (field_rule) = "{\"description\": \"【功能：模型单次生成记录】模型返回的独立推理文本；保留用于轨迹、评分及后续 assistant 消息，不作为最终答案，不改变 token 事实\"}"];
 }
 
 message ToolCall {
-  option (message_rule) = "{\"description\":\"规范工具调用；模型请求与实际执行复用字段，阶段由所属消息或事件确定；动态 arguments 按工具 schema 验证\",\"additionalProperties\":false}";
-  optional string tool_call_id = 1 [json_name = "tool_call_id", (required) = true, (field_rule) = "{\"description\":\"不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
-  optional string generation_id = 2 [json_name = "generation_id", (required) = true, (field_rule) = "{\"description\":\"不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
-  optional ResolvedComponent implementation = 3 [json_name = "implementation", (required) = true];
-  optional string name = 4 [json_name = "name", (required) = true, (field_rule) = "{\"description\":\"ExecutionPlan.tools 中的唯一工具名；implementation 必须与该项一致\"}"];
-  optional bytes arguments = 5 [(json_value) = true, json_name = "arguments", (required) = true, (field_rule) = "{\"description\":\"模型填写的工具参数；执行前由 ToolHost 按已加载工具的 input_schema 严格校验\",\"type\":\"object\"}"];
-  optional int64 timeout_ms = 6 [json_name = "timeout_ms", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"允许执行时间\"}"];
+  option (message_rule) = "{\"description\":\"【功能：模型请求调用工具】规范工具调用；模型请求与实际执行复用字段，阶段由所属消息或事件确定；动态 arguments 按工具 schema 验证\",\"additionalProperties\":false}";
+  optional string tool_call_id = 1 [json_name = "tool_call_id", (required) = true, (field_rule) = "{\"description\":\"【功能：模型请求调用工具】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
+  optional string generation_id = 2 [json_name = "generation_id", (required) = true, (field_rule) = "{\"description\":\"【功能：模型请求调用工具】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
+  optional ResolvedComponent implementation = 3 [json_name = "implementation", (required) = true, (field_rule) = "{\"description\":\"【功能：模型请求调用工具】ToolHost 填写本次会话已锁定的工具实现；轨迹和重放据此确认实际执行代码版本\"}"];
+  optional string name = 4 [json_name = "name", (required) = true, (field_rule) = "{\"description\":\"【功能：模型请求调用工具】ExecutionPlan.tools 中的唯一工具名；implementation 必须与该项一致\"}"];
+  optional bytes arguments = 5 [(json_value) = true, json_name = "arguments", (required) = true, (field_rule) = "{\"description\":\"【功能：模型请求调用工具】模型填写的工具参数；执行前由 ToolHost 按已加载工具的 input_schema 严格校验\",\"type\":\"object\"}"];
+  optional int64 timeout_ms = 6 [json_name = "timeout_ms", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：模型请求调用工具】允许执行时间\"}"];
 }
 
 message ToolResult {
-  option (message_rule) = "{\"description\":\"统一工具结果信封，公开反馈仅在 observation 中保存\",\"additionalProperties\":false}";
-  optional string tool_call_id = 1 [json_name = "tool_call_id", (required) = true, (field_rule) = "{\"description\":\"不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
-  optional string status = 2 [json_name = "status", (required) = true, (field_rule) = "{\"description\":\"调用执行状态\",\"enum\":[\"ok\",\"error\",\"timeout\",\"cancelled\"]}"];
-  optional Observation observation = 3 [json_name = "observation", (required) = true];
-  optional bool output_truncated = 4 [json_name = "output_truncated", (required) = true, (field_rule) = "{\"description\":\"输出预览是否裁剪\"}"];
-  optional ArtifactRef raw_output_ref = 5 [json_name = "raw_output_ref"];
-  optional ErrorRecord error = 6 [json_name = "error"];
+  option (message_rule) = "{\"description\":\"【功能：工具执行结果】统一工具结果信封，公开反馈仅在 observation 中保存\",\"additionalProperties\":false}";
+  optional string tool_call_id = 1 [json_name = "tool_call_id", (required) = true, (field_rule) = "{\"description\":\"【功能：工具执行结果】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
+  optional string status = 2 [json_name = "status", (required) = true, (field_rule) = "{\"description\":\"【功能：工具执行结果】调用执行状态\",\"enum\":[\"ok\",\"error\",\"timeout\",\"cancelled\"]}"];
+  optional Observation observation = 3 [json_name = "observation", (required) = true, (field_rule) = "{\"description\":\"【功能：工具执行结果】ToolHost 将工具返回内容规范化为 Observation；Agent 把它加入下一次模型上下文\"}"];
+  optional bool output_truncated = 4 [json_name = "output_truncated", (required) = true, (field_rule) = "{\"description\":\"【功能：工具执行结果】输出预览是否裁剪\"}"];
+  optional ArtifactRef raw_output_ref = 5 [json_name = "raw_output_ref", (field_rule) = "{\"description\":\"【功能：工具执行结果】ToolHost 在原始输出较大或需保真时填写文件引用；公开 Observation 只保留模型需要的内容\"}"];
+  optional ErrorRecord error = 6 [json_name = "error", (field_rule) = "{\"description\":\"【功能：工具执行结果】ToolHost 在工具调用失败时填写结构化错误；Agent 和 Worker 据此决定继续交互还是结束\"}"];
 }

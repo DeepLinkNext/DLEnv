@@ -45,10 +45,6 @@ struct Tls {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() == 3 && args[1] == "--check-drained" {
-        WorkerLedger::check_drained(std::path::Path::new(&args[2]))?;
-        return Ok(());
-    }
     if args.len() != 3 || args[1] != "--config" {
         eprintln!("Usage: uenv-worker --config <deployment.json>");
         std::process::exit(2);

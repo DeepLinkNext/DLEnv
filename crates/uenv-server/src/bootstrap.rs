@@ -117,22 +117,43 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     let autoscaler = if config.autoscaling.enabled {
         let deployment = config.deployment.clone().ok_or("deployment required")?;
+        if deployments
+            .lock()
+            .map_err(|_| "deployment repository lock poisoned")?
+            .instances()?
+            .iter()
+            .any(|worker| {
+                worker.state != crate::domain::deployment::InstanceState::Stopped
+                    && !worker.matches_provider(&deployment)
+            })
+        {
+            return Err("active managed Workers use another deployment provider".into());
+        }
+        let worker = deployment.worker();
         let worker_catalog = InstalledCatalog::load(std::path::Path::new(
-            deployment.worker.config["catalog"]
+            worker.config["catalog"]
                 .as_str()
                 .ok_or("Worker catalog required")?,
         ))?;
         worker_catalog.resolve()?;
         let registration = serde_json::json!({"worker_id":"managed-template","endpoint":"http://127.0.0.1:1",
-            "capacity":deployment.worker.config["capacity"],"capabilities":deployment.worker.config["capabilities"],
+            "capacity":worker.config["capacity"],"capabilities":worker.config["capabilities"],
             "components":worker_catalog.components.iter().map(|c|c.component.clone()).collect::<Vec<_>>(),
-            "resource_capacity":deployment.worker.config["resource_capacity"]});
+            "resource_capacity":worker.config["resource_capacity"]});
         app.schema.validate("WorkerRegistration", &registration)?;
+        let provisioner: Arc<dyn crate::domain::ports::WorkerProvisioner> = match &deployment {
+            crate::domain::deployment::DeploymentConfiguration::Systemd { .. } => Arc::new(
+                crate::infrastructure::deployment::systemd_provisioner::SystemdWorkerProvisioner::new(&deployment)?,
+            ),
+            crate::domain::deployment::DeploymentConfiguration::Kubernetes { .. } => Arc::new(
+                crate::infrastructure::deployment::kubernetes::KubernetesWorkerProvisioner::new(&deployment)?,
+            ),
+        };
         let manager = Arc::new(
             crate::application::deployment_manager::DeploymentManager::new(
                 deployments,
                 app.repository.clone(),
-                Arc::new(crate::infrastructure::deployment_client::RemoteDeploymentClient),
+                provisioner,
                 Arc::new(crate::infrastructure::worker_client::GrpcWorkerControl),
                 app.changed.clone(),
                 Arc::new(uenv_common::ports::SystemClock),

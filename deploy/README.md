@@ -9,8 +9,8 @@ Hub 使用 --config /etc/uenv/hub.toml。这些文件是部署模板；安装服
 
 Worker 的 Python Host 随 uenv-worker-python wheel 安装，隔离运行库由 scripts/prepare_runtime.py 准备；
 它属于 Worker 内部实现，不单独启动一个服务。SDK 提供作者接口，Bridge 提供 uenv 命令及 UEnvClient。
-受管 Worker 停机前，部署程序调用对应 Worker 二进制的 --check-drained <worker.db> 只读检查，
-等待任务、结果上报和清理全部确认；Server 不直接查询 Worker 数据表。
+受管 Worker 停机前，Server 先把它标记为 draining，再通过 Worker drain RPC 等待任务、
+结果上报和清理全部确认。部署程序只执行 Worker 已确认的停止意图，不读取 Worker 数据库。
 
 Worker 的 component_packages 只保存已发布包的精确身份及安装位置。数据集、Agent 和工具入口均从包清单读取，不再配置 Python 类名或手写工具表。
 可先离线安装，或填写 Hub 地址让 Worker 启动时准备所列包；准备完成后使用同一个校验和加载入口。

@@ -579,45 +579,6 @@ fn dispatched_deadline_is_terminal_but_retains_cleanup_and_accepts_late_evidence
 }
 
 #[test]
-fn drain_inspection_is_read_only_and_fails_closed() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("worker.db");
-    assert_eq!(
-        WorkerLedger::check_drained(&path).unwrap_err().code,
-        "WORKER_LEDGER_UNCONFIRMED"
-    );
-    assert!(!path.exists());
-    let binary = env!("CARGO_BIN_EXE_uenv-worker");
-    assert!(
-        !std::process::Command::new(binary)
-            .arg("--check-drained")
-            .arg(&path)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    assert!(!path.exists());
-    drop(WorkerLedger::open(&path).unwrap());
-    let before = std::fs::read(&path).unwrap();
-    WorkerLedger::check_drained(&path).unwrap();
-    assert!(
-        std::process::Command::new(binary)
-            .arg("--check-drained")
-            .arg(&path)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    let invalid = temp.path().join("invalid.db");
-    std::fs::write(&invalid, b"not a database").unwrap();
-    assert!(WorkerLedger::check_drained(&invalid).is_err());
-    assert_eq!(std::fs::read(invalid).unwrap(), b"not a database");
-}
-
-#[test]
 fn drain_waits_for_execution_result_cleanup_and_spool_acknowledgements() {
     use uenv_worker::application::recovery::recover_claimed_attempt;
     let temp = tempfile::tempdir().unwrap();
@@ -633,16 +594,10 @@ fn drain_waits_for_execution_result_cleanup_and_spool_acknowledgements() {
         json!({"plan":plan,"lease":lease,"remaining_timeout_ms":1000,"consumed_usage":usage});
     let path = temp.path().join("worker.db");
     let mut ledger = WorkerLedger::open(&path).unwrap();
-    let blocked = || {
-        assert_eq!(
-            WorkerLedger::check_drained(&path).unwrap_err().code,
-            "WORKER_NOT_DRAINED"
-        )
-    };
     ledger
         .claim(&dispatch, &schema, &key, "w1", 1, now, 1)
         .unwrap();
-    blocked();
+    assert!(!ledger.ready_to_stop().unwrap());
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
     recover_claimed_attempt(
         &mut ledger,
@@ -654,17 +609,17 @@ fn drain_waits_for_execution_result_cleanup_and_spool_acknowledgements() {
         |_| Err(uenv_contracts::ControlError::new("CLEANUP_FAILED")),
     )
     .unwrap();
-    blocked();
+    assert!(!ledger.ready_to_stop().unwrap());
     let report = ledger.pending_reports().unwrap().remove(0);
     assert_eq!(report["result"]["cleanup_status"], "failed");
     ledger.acknowledge(&report).unwrap();
-    blocked();
+    assert!(!ledger.ready_to_stop().unwrap());
     ledger.begin_cleanup(&plan).unwrap();
     ledger.complete_cleanup(&plan).unwrap();
-    blocked();
+    assert!(!ledger.ready_to_stop().unwrap());
     let cleanup = ledger.pending_cleanups().unwrap().remove(0);
     ledger.acknowledge_cleanup(&cleanup).unwrap();
-    blocked();
+    assert!(!ledger.ready_to_stop().unwrap());
     ledger.mark_spool_cleared(&plan).unwrap();
-    WorkerLedger::check_drained(&path).unwrap();
+    assert!(ledger.ready_to_stop().unwrap());
 }

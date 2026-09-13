@@ -2,12 +2,12 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "uenv://schemas/vnext/OpenHandsAgentConfig",
   "type": "object",
-  "description": "OpenHands adapter 的明确可调参数",
+  "description": "【功能：OpenHands 配置】OpenHands adapter 的明确可调参数",
   "additionalProperties": false,
   "properties": {
     "system_prompt": {
       "type": "string",
-      "description": "用户附加的系统提示",
+      "description": "【功能：OpenHands 配置】用户附加的系统提示",
       "default": ""
     }
   },

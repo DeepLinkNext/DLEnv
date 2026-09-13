@@ -1,15 +1,23 @@
 syntax = "proto3";
 package uenv.v1;
 import "google/protobuf/descriptor.proto";
+
+// 本文件功能：协议生成标注：定义必填、字段校验、扩展配置和 JSON 值等生成规则。
+// 这些标注由协议生成脚本读取，不是用户提交的业务字段。
 extend google.protobuf.FieldOptions {
+  // 字段的 JSON Schema 约束和面向使用者的功能说明。
   string field_rule = 51001;
+  // 字段在 JSON 接口中是否必须出现。
   bool required = 51002;
 }
 extend google.protobuf.MessageOptions {
+  // 整个消息的 JSON Schema 约束和面向使用者的功能说明。
   string message_rule = 51003;
+  // 是否把该消息单独生成成可注册的扩展配置 schema。
   bool extension_schema = 51004;
 }
 
 // JSON-valued SDK fields use lossless UTF-8 JSON bytes on the protobuf wire.
 // This avoids google.protobuf.Value converting every number to an IEEE double.
-extend google.protobuf.FieldOptions { optional bool json_value = 51010; }
+// 把 bytes 字段解释为无损 JSON 值，供 SDK、Server 和 Worker 使用同一数值表示。
+extend google.protobuf.FieldOptions { bool json_value = 51010; }

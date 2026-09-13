@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "uenv://schemas/vnext/EvaluationPlan",
   "type": "object",
-  "description": "包拥有的评测执行计划；不能给 Agent 读取",
+  "description": "【功能：隔离评测准备】包拥有的评测执行计划；不能给 Agent 读取",
   "additionalProperties": false,
   "properties": {
     "setup_argv": {
@@ -15,7 +15,7 @@
         },
         "description": "一次命令"
       },
-      "description": "候选提交应用后、私有测试材料应用前执行的准备命令"
+      "description": "【功能：隔离评测准备】候选提交应用后、私有测试材料应用前执行的准备命令"
     },
     "test_argv": {
       "type": "array",
@@ -23,20 +23,20 @@
         "type": "string",
         "description": "参数"
       },
-      "description": "测试入口命令"
+      "description": "【功能：隔离评测准备】测试入口命令"
     },
     "cwd": {
       "type": "string",
-      "description": "评分沙箱目录"
+      "description": "【功能：隔离评测准备】评分沙箱目录"
     },
     "timeout_ms": {
       "type": "integer",
       "minimum": 1,
-      "description": "评测预算"
+      "description": "【功能：隔离评测准备】评测预算"
     },
     "pre_test_argv": {
       "type": "array",
-      "description": "私有测试材料应用后、测试入口前执行；失败属于评测准备错误。无此阶段时省略。",
+      "description": "【功能：隔离评测准备】私有测试材料应用后、测试入口前执行；失败属于评测准备错误。无此阶段时省略。",
       "items": {
         "type": "array",
         "minItems": 1,

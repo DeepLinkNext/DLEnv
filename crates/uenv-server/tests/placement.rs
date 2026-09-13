@@ -92,6 +92,11 @@ fn ratio_compares_post_assignment_load_and_rotates_ties_without_float() {
     let c = |id: &str, n, load| Candidate {
         registration: json!({"worker_id":id,"capacity":n}),
         effective_load: load,
+        projected_resource_utilization: resource_fit::dominant_utilization(
+            &resources(1.0, 1),
+            &[resources(0.0, 0)],
+        )
+        .unwrap(),
         image_ready: false,
     };
     assert_eq!(
@@ -128,6 +133,10 @@ fn ratio_compares_post_assignment_load_and_rotates_ties_without_float() {
 }
 #[test]
 fn resources_use_exact_decimal_and_integer_arithmetic() {
+    assert_eq!(
+        resource_fit::sum_cpu_cores(&[resources(0.1, 0), resources(0.2, 0)]).unwrap(),
+        "0.3"
+    );
     assert!(
         resource_fit::fits(&resources(0.3, 10), &[resources(0.1, 4), resources(0.2, 6)]).is_ok()
     );
@@ -292,6 +301,11 @@ fn image_locality_breaks_load_ties_but_does_not_override_load() {
     let c = |id: &str, load, image_ready| Candidate {
         registration: json!({"worker_id":id,"capacity":4}),
         effective_load: load,
+        projected_resource_utilization: resource_fit::dominant_utilization(
+            &resources(1.0, 1),
+            &[resources(0.0, 0)],
+        )
+        .unwrap(),
         image_ready,
     };
     for strategy in [Strategy::RoundRobin, Strategy::LeastLoaded] {
@@ -304,6 +318,36 @@ fn image_locality_breaks_load_ties_but_does_not_override_load() {
             vec!["a", "b"]
         );
     }
+}
+
+#[test]
+fn least_loaded_uses_projected_dominant_resources_before_image_locality() {
+    let candidate = |id: &str, memory: u64, image_ready: bool| Candidate {
+        registration: json!({"worker_id":id,"capacity":4}),
+        effective_load: 0,
+        projected_resource_utilization: resource_fit::dominant_utilization(
+            &json!({"cpu_cores":4,"memory_bytes":100,"disk_bytes":100,"process_limit":100}),
+            &[json!({"cpu_cores":1,"memory_bytes":memory,"disk_bytes":0,"process_limit":0})],
+        )
+        .unwrap(),
+        image_ready,
+    };
+    assert_eq!(
+        rank_candidates(
+            &[candidate("a", 80, true), candidate("b", 25, false)],
+            Strategy::LeastLoaded,
+            None,
+        ),
+        vec!["b", "a"]
+    );
+    assert_eq!(
+        rank_candidates(
+            &[candidate("a", 25, false), candidate("b", 25, true)],
+            Strategy::LeastLoaded,
+            None,
+        ),
+        vec!["b", "a"]
+    );
 }
 
 #[test]

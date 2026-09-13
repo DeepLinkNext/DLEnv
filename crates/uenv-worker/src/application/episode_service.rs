@@ -194,11 +194,7 @@ impl WorkerEpisodeService {
             .ledger
             .lock()
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
-        Ok(ledger.unfinished()?.is_empty()
-            && ledger.pending_reports()?.is_empty()
-            && ledger.unresolved_cleanup()?.is_empty()
-            && ledger.pending_cleanups()?.is_empty()
-            && ledger.pending_spool_cleanup(1)?.is_empty())
+        ledger.ready_to_stop()
     }
     pub fn pending_reports(&self) -> Result<Vec<Value>> {
         self.ledger

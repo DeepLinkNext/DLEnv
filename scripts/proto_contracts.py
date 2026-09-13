@@ -2,12 +2,28 @@
 import importlib
 import json
 from pathlib import Path
-import subprocess
 import shutil
 import os
 import sys
+
+LOCAL_DEPENDENCIES = Path(__file__).resolve().parents[1] / '.dependencies'
+if LOCAL_DEPENDENCIES.is_dir():
+    sys.path.insert(0, str(LOCAL_DEPENDENCIES))
+
 from google.protobuf import descriptor_pb2
 import grpc_tools
+from grpc_tools import protoc
+
+FUNCTION_DESCRIPTION_PREFIX = '【功能：'
+
+
+def require_function_description(name, rules):
+    description = rules.get('description')
+    if not isinstance(description, str) or not description.startswith(FUNCTION_DESCRIPTION_PREFIX):
+        raise ValueError(
+            f'{name} must define a description beginning with '
+            f'{FUNCTION_DESCRIPTION_PREFIX}功能名称】'
+        )
 
 
 def load_contracts(root):
@@ -16,12 +32,19 @@ def load_contracts(root):
     generated.mkdir(parents=True, exist_ok=True)
     descriptor = root / 'contracts/generated/uenv.pb'
     sources = sorted(source.glob('uenv/v1/*.proto'))
-    env = dict(os.environ)
-    subprocess.run([sys.executable, '-m', 'grpc_tools.protoc',
+    protoc_args = ['grpc_tools.protoc',
         '-I' + str(source), '-I' + str(Path(grpc_tools.__file__).parent / '_proto'),
         '--python_out=' + str(generated), '--grpc_python_out=' + str(generated),
         '--descriptor_set_out=' + str(descriptor), '--include_imports',
-        *[p.relative_to(source).as_posix() for p in sources]], cwd=source, env=env, check=True)
+        *[p.relative_to(source).as_posix() for p in sources]]
+    previous_cwd = Path.cwd()
+    try:
+        os.chdir(source)
+        return_code = protoc.main(protoc_args)
+    finally:
+        os.chdir(previous_cwd)
+    if return_code != 0:
+        raise RuntimeError(f"grpc_tools.protoc failed with exit code {return_code}")
     sdk = root / 'python/uenv_sdk/src/uenv/v1'
     sdk.mkdir(parents=True, exist_ok=True)
     (sdk / '__init__.py').write_text('"""Generated from contracts/proto; do not edit."""\n', encoding='utf-8')
@@ -40,6 +63,8 @@ def load_contracts(root):
             continue
         for message in file.message_type:
             rules = json.loads(message.options.Extensions[annotations.message_rule] or '{}')
+            message_name = f'{file.package}.{message.name}'
+            require_function_description(message_name, rules)
             if not message.field:
                 # EmptyConfig is an empty object; TypedConfig's abstract
                 # envelope constraints are supplied by the registered schemas.
@@ -63,6 +88,7 @@ def load_contracts(root):
                     item = {'$ref': '#/$defs/' + field.type_name.rsplit('.', 1)[-1]}
                 schema = {'type': 'array', 'items': item} if field.label == field.LABEL_REPEATED else item
                 constraints = json.loads(field.options.Extensions[annotations.field_rule] or '{}')
+                require_function_description(f'{message_name}.{field.name}', constraints)
                 if field.label == field.LABEL_REPEATED and 'items' in constraints:
                     schema['items'].update(constraints.pop('items'))
                 schema.update(constraints)

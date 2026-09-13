@@ -2,12 +2,12 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "uenv://schemas/vnext/ReadFileArgs",
   "type": "object",
-  "description": "读取工具参数",
+  "description": "【功能：读文件工具调用】读取工具参数",
   "additionalProperties": false,
   "properties": {
     "path": {
       "type": "string",
-      "description": "工作区内路径"
+      "description": "【功能：读文件工具调用】工作区内路径"
     }
   },
   "required": [

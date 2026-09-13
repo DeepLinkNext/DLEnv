@@ -3,86 +3,108 @@ package uenv.v1;
 import "uenv/v1/common.proto";
 import "uenv/v1/annotations.proto";
 import "uenv/v1/execution.proto";
-// An authenticated batch submission carries the only shared run configuration.
+
+// 本文件功能：服务接口：定义 Bridge、Server 和 Worker 之间唯一有效的 gRPC 调用路径。
+// 面向 Bridge 和 SDK 的任务入口。所有提交、查询、取消和结果读取都经过 Server。
+// SubmitBatch 中的 RunSpec 是该批次唯一运行配置，其他 RPC 不得补充配置。
 service EpisodeService {
+  // 分页列出当前调用方提交过的 run 及其进度。
   rpc ListRuns(RunListRequest) returns (RunListResponse);
+  // 查询一个 run 中各调度状态的 episode 数量。
   rpc GetRunStatus(RunQuery) returns (RunStatus);
+  // 请求取消一个 run 中尚未完成的全部 episode。
   rpc CancelRun(RunQuery) returns (Ack);
+  // 在提交任务前上传 TaskSpec 引用的大文件，并返回 ArtifactRef。
   rpc UploadInputFile(stream InputFileChunk) returns (ArtifactRef);
+  // 批量提交共享同一 RunSpec 的 episode，是任务进入 Server 的唯一入口。
   rpc SubmitBatch(BatchRequest) returns (BatchReceipt);
+  // 按游标连续读取 Server 已持久化的 EpisodeResult。
   rpc ReadResults(CursorRequest) returns (stream ResultEvent);
+  // 读取 EpisodeResult 中已经登记并授权的回答附件、评分证据或轨迹文件。
   rpc ReadResultFile(ResultFileRequest) returns (stream FileChunk);
+  // 取消一个明确的 episode，不影响同一 run 中的其他 episode。
   rpc CancelEpisode(CancelRequest) returns (Ack);
 }
+
+// Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
 service ControlPlaneService {
+  // Worker 启动后登记地址、容量和运行能力，使其成为调度候选。
   rpc RegisterWorker(WorkerRegistration) returns (Ack);
+  // Worker 携带原租约上报一个 attempt 的最终结果。
   rpc ReportResult(ResultReport) returns (Ack);
+  // Worker 定期上报当前槽位和资源占用，供 Server 调度与扩缩容计算。
   rpc WorkerHeartbeat(Heartbeat) returns (Ack);
+  // Worker 完成后端和会话清理后通知 Server 释放对应预占资源。
   rpc ConfirmCleanup(CleanupConfirmation) returns (Ack);
 }
+
+// Server 调用的 Worker 控制面。任务派发、撤回、取消和缩容排空都经过这里。
 service WorkerService {
+  // Server 缩容前要求 Worker 停止接收新任务并等待现有任务结束。
   rpc DrainWorker(WorkerDrainRequest) returns (Ack);
-  // Retract an exact dispatch; Worker durably proves whether it was never claimed.
+  // Server 撤回一次尚未被 Worker 接管的精确派发；Worker 必须持久化证明处理结果。
   rpc AbortDispatch(DispatchRequest) returns (Ack);
+  // Server 把已锁定 ExecutionPlan 和租约派发给选中的 Worker。
   rpc Dispatch(DispatchRequest) returns (Ack);
+  // Server 要求 Worker 停止一个已经派发的 episode。
   rpc CancelEpisode(CancelRequest) returns (Ack);
 }
 
 // Caller supplies identity from EpisodeResult and an existing ArtifactRef.
 // Authorization is based on the stored attempt, never on possession of a URI.
 message ResultFileRequest {
-  option (message_rule) = "{\"description\":\"调用方读取已保存 attempt 的最终回答附件、评分证据、轨迹清单或分片；不授予任意文件访问\",\"additionalProperties\":false}";
-  optional string episode_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"调用方从 EpisodeResult 取得；Server 定位任务并校验所有者\"}"];
-  optional int64 attempt_id = 2 [(required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"调用方从 EpisodeResult 取得；Server 选择该次执行已保存的结果\"}"];
-  optional ArtifactRef artifact_ref = 3 [(required) = true, (field_rule) = "{\"description\":\"调用方填写已保存结果 final_answer、score.evidence、trajectory_ref 或 event_segments 中的引用；Server 检查归属并读取相同字节\"}"];
+  option (message_rule) = "{\"description\":\"【功能：客户端读取结果附件】调用方读取已保存 attempt 的最终回答附件、评分证据、轨迹清单或分片；不授予任意文件访问\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：客户端读取结果附件】调用方从 EpisodeResult 取得；Server 定位任务并校验所有者\"}"];
+  optional int64 attempt_id = 2 [(required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：客户端读取结果附件】调用方从 EpisodeResult 取得；Server 选择该次执行已保存的结果\"}"];
+  optional ArtifactRef artifact_ref = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：客户端读取结果附件】调用方填写已保存结果 final_answer、score.evidence、trajectory_ref 或 event_segments 中的引用；Server 检查归属并读取相同字节\"}"];
 }
 message FileChunk {
-  option (message_rule) = "{\"description\":\"文件 RPC 的传输分块，不是新的轨迹格式或轨迹分片\",\"additionalProperties\":false}";
-  optional bytes data = 1 [(required) = true, (field_rule) = "{\"description\":\"Server 从已授权文件读取的原始字节；Bridge 拼接后按 ArtifactRef 验证长度与摘要\"}"];
+  option (message_rule) = "{\"description\":\"【功能：结果附件分块传输】文件 RPC 的传输分块，不是新的轨迹格式或轨迹分片\",\"additionalProperties\":false}";
+  optional bytes data = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：结果附件分块传输】Server 从已授权文件读取的原始字节；Bridge 拼接后按 ArtifactRef 验证长度与摘要\"}"];
 }
 
 message CleanupConfirmation {
-  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"Worker 在已接受结果之后确认该次资源清理完成；Server 只释放对应预占，不改写结果\"}";
-  optional string episode_id = 1 [(required) = true, (field_rule) = "{\"description\":\"Worker 从本地执行记录取得；Server 定位派发\",\"minLength\":1}"];
-  optional int64 attempt_id = 2 [(required) = true, (field_rule) = "{\"description\":\"Worker 填写原执行次数；Server 防止释放另一次执行\",\"minimum\":1}"];
-  optional Lease lease = 3 [(required) = true, (field_rule) = "{\"description\":\"Worker 填写原租约；Server 验证原派发身份\"}"];
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Worker 确认任务资源清理】Worker 在已接受结果之后确认该次资源清理完成；Server 只释放对应预占，不改写结果\"}";
+  optional string episode_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：Worker 确认任务资源清理】Worker 从本地执行记录取得；Server 定位派发\",\"minLength\":1}"];
+  optional int64 attempt_id = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：Worker 确认任务资源清理】Worker 填写原执行次数；Server 防止释放另一次执行\",\"minimum\":1}"];
+  optional Lease lease = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：Worker 确认任务资源清理】Worker 填写原租约；Server 验证原派发身份\"}"];
 }
 message WorkerDrainRequest {
-  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"Server 请求已有 Worker 停止接受新任务；不取消已运行任务\"}";
-  optional string worker_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"Server 指定目标 Worker；Worker 校验后排空，ACK 表示无活动任务、未确认结果或待确认清理\"}"];
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Worker 缩容前排空】Server 请求已有 Worker 停止接受新任务；不取消已运行任务\"}";
+  optional string worker_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：Worker 缩容前排空】Server 指定目标 Worker；Worker 校验后排空，ACK 表示无活动任务、未确认结果或待确认清理\"}"];
 }
 
 // First message: artifact_ref only. Remaining messages: data only.
 // The authenticated caller must transfer all bytes to gain submission access.
 message InputFileChunk {
-  option (message_rule) = "{\"additionalProperties\":false,\"oneOf\":[{\"required\":[\"artifact_ref\"],\"not\":{\"required\":[\"data\"]}},{\"required\":[\"data\"],\"not\":{\"required\":[\"artifact_ref\"]}}]}";
-  optional ArtifactRef artifact_ref = 1 [(field_rule) = "{\"description\":\"Bridge 填写原文件引用；Server 校验完整内容后登记调用方读取与提交权限\"}"];
-  optional bytes data = 2 [(field_rule) = "{\"description\":\"后续消息中的原始字节，每块最多 256 KiB；不属于任务字段\"}"];
+  option (message_rule) = "{\"description\":\"【功能：客户端上传任务输入文件】Bridge 先声明文件身份再分块上传；Server 校验完整字节后允许任务引用\",\"additionalProperties\":false,\"oneOf\":[{\"required\":[\"artifact_ref\"],\"not\":{\"required\":[\"data\"]}},{\"required\":[\"data\"],\"not\":{\"required\":[\"artifact_ref\"]}}]}";
+  optional ArtifactRef artifact_ref = 1 [(field_rule) = "{\"description\":\"【功能：客户端上传任务输入文件】Bridge 填写原文件引用；Server 校验完整内容后登记调用方读取与提交权限\"}"];
+  optional bytes data = 2 [(field_rule) = "{\"description\":\"【功能：客户端上传任务输入文件】后续消息中的原始字节，每块最多 256 KiB；不属于任务字段\"}"];
 }
 
 message RunQuery {
-  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"调用方指定已有 run；Server 校验所属用户，用于状态查询和整批取消\"}";
-  optional string run_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"调用方填写已有运行标识；Server 定位配置、任务和取消记录\"}"];
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：运行状态查询与整批取消】调用方指定已有 run；Server 校验所属用户，用于状态查询和整批取消\"}";
+  optional string run_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：运行状态查询与整批取消】调用方填写已有运行标识；Server 定位配置、任务和取消记录\"}"];
 }
 message RunStateCount {
-  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"Server 从同一任务表按调度状态统计，不另存一套计数账\"}";
-  optional string state = 1 [(required) = true, (field_rule) = "{\"enum\":[\"queued\",\"dispatched\",\"cancel_requested\",\"completed\",\"failed\",\"cancelled\"],\"description\":\"Server 读取任务表 state；表示排队、已派发、取消中或终态，不表示 Environment 的业务状态\"}"];
-  optional int64 episode_count = 2 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"Server 按 state 计算任务数；客户端用于显示当前运行进度\"}"];
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：运行进度统计】Server 从同一任务表按调度状态统计，不另存一套计数账\"}";
+  optional string state = 1 [(required) = true, (field_rule) = "{\"enum\":[\"queued\",\"dispatched\",\"cancel_requested\",\"completed\",\"failed\",\"cancelled\"],\"description\":\"【功能：运行进度统计】Server 读取任务表 state；表示排队、已派发、取消中或终态，不表示 Environment 的业务状态\"}"];
+  optional int64 episode_count = 2 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行进度统计】Server 按 state 计算任务数；客户端用于显示当前运行进度\"}"];
 }
 message RunStatus {
-  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"同一数据库读取事务中的运行状态快照；不是轨迹，也不是模型可见内容\"}";
-  optional string run_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"Server 返回被查询的运行标识，供客户端关联\"}"];
-  optional bool cancellation_requested = 2 [(required) = true, (field_rule) = "{\"description\":\"Server 读取持久化的整批取消标志；true 时拒绝该 run 的新批次，已接受批次仍可重传回执\"}"];
-  repeated RunStateCount counts = 3 [(required) = true, (field_rule) = "{\"maxItems\":6,\"description\":\"Server 返回各已存在状态的任务数量；缺少某状态表示其任务数为零\"}"];
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：运行状态查询结果】同一数据库读取事务中的运行状态快照；不是轨迹，也不是模型可见内容\"}";
+  optional string run_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：运行状态查询结果】Server 返回被查询的运行标识，供客户端关联\"}"];
+  optional bool cancellation_requested = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行状态查询结果】Server 读取持久化的整批取消标志；true 时拒绝该 run 的新批次，已接受批次仍可重传回执\"}"];
+  repeated RunStateCount counts = 3 [(required) = true, (field_rule) = "{\"maxItems\":6,\"description\":\"【功能：运行状态查询结果】Server 返回各已存在状态的任务数量；缺少某状态表示其任务数为零\"}"];
 }
 
 message RunListRequest {
-  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"客户端请求自己的运行列表；仅查询现行运行表，不建立独立观测账本\"}";
-  optional int64 limit = 1 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":100,\"description\":\"客户端填写每页数量；Server 限制查询规模\"}"];
-  optional int64 offset = 2 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"客户端填写分页位置；Server 按 run_id 稳定排序读取\"}"];
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：运行列表查询】客户端请求自己的运行列表；仅查询现行运行表，不建立独立观测账本\"}";
+  optional int64 limit = 1 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":100,\"description\":\"【功能：运行列表查询】客户端填写每页数量；Server 限制查询规模\"}"];
+  optional int64 offset = 2 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行列表查询】客户端填写分页位置；Server 按 run_id 稳定排序读取\"}"];
 }
 message RunListResponse {
-  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"Server 返回当前用户可访问的运行状态；单个状态与 GetRunStatus 使用同一查询\"}";
-  repeated RunStatus runs = 1 [(required) = true, (field_rule) = "{\"description\":\"Server 从当前用户的运行记录生成；页面直接展示同名字段\"}"];
-  optional int64 next_offset = 2 [(field_rule) = "{\"minimum\":0,\"description\":\"Server 在还有下一页时返回；客户端原样用于下次请求，缺省表示结束\"}"];
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：运行列表返回】Server 返回当前用户可访问的运行状态；单个状态与 GetRunStatus 使用同一查询\"}";
+  repeated RunStatus runs = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行列表返回】Server 从当前用户的运行记录生成；页面直接展示同名字段\"}"];
+  optional int64 next_offset = 2 [(field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行列表返回】Server 在还有下一页时返回；客户端原样用于下次请求，缺省表示结束\"}"];
 }

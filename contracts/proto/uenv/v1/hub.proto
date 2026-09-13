@@ -4,29 +4,31 @@ import "uenv/v1/annotations.proto";
 import "uenv/v1/common.proto";
 import "uenv/v1/task.proto";
 
+// 本文件功能：Hub 数据访问：描述组件查询、数据集清单、样本读取和受控文件读取。
+
 // HTTP request bodies use the same generated JSON contracts as all other edges.
 message HubPackageQuery {
-  option (message_rule) = "{\"additionalProperties\":false}";
-  optional ComponentRef implementation = 1 [(required) = true];
+  option (message_rule) = "{\"description\":\"【功能：Hub 组件查询】客户端提交组件版本引用；Hub 返回对应的不可变包清单，供 Server 锁定执行组件\",\"additionalProperties\":false}";
+  optional ComponentRef implementation = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 组件查询】调用方填写组件 id、version 和可选 digest；Hub 用它定位并校验唯一包版本\"}"];
 }
 message HubDataManifest {
-  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"固定数据版本；行内仍使用 TaskSpec 和 private_data，不复制业务字段\"}";
-  optional DatasetRef dataset = 1 [(required) = true];
-  repeated ArtifactRef files = 2 [(required) = true, (field_rule) = "{\"minItems\":1,\"description\":\"有序标准 JSONL 文件；整个文件按数据权限保护\"}"];
-  repeated ArtifactRef schemas = 3 [(required) = true, (field_rule) = "{\"description\":\"本数据使用的业务 schema；与代码发布使用同一模型生成结果\"}"];
-  repeated ArtifactRef artifacts = 4 [(field_rule) = "{\"description\":\"作者上传并声明的样本附件；Hub 校验每条样本中的文件引用都属于该数据版本，按数据权限读取\"}"];
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 数据集版本发布】固定数据版本；行内仍使用 TaskSpec 和 private_data，不复制业务字段\"}";
+  optional DatasetRef dataset = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 数据集版本发布】数据集作者填写不可变数据身份；Hub 用它组织样本文件、schema 和附件\"}"];
+  repeated ArtifactRef files = 2 [(required) = true, (field_rule) = "{\"minItems\":1,\"description\":\"【功能：Hub 数据集版本发布】有序标准 JSONL 文件；整个文件按数据权限保护\"}"];
+  repeated ArtifactRef schemas = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 数据集版本发布】本数据使用的业务 schema；与代码发布使用同一模型生成结果\"}"];
+  repeated ArtifactRef artifacts = 4 [(field_rule) = "{\"description\":\"【功能：Hub 数据集版本发布】作者上传并声明的样本附件；Hub 校验每条样本中的文件引用都属于该数据版本，按数据权限读取\"}"];
 
 }
 message HubSampleQuery {
-  option (message_rule) = "{\"additionalProperties\":false,\"not\":{\"required\":[\"sample_ids\",\"offset\"]}}";
-  optional DatasetRef dataset = 1 [(required) = true];
-  optional bytes sample_ids = 2 [(json_value) = true, (field_rule) = "{\"type\":\"array\",\"minItems\":1,\"maxItems\":1000,\"uniqueItems\":true,\"items\":{\"type\":\"string\",\"minLength\":1},\"description\":\"按此顺序读取明确样本；不能与 offset 同时设置\"}"];
-  optional int64 offset = 3 [(field_rule) = "{\"minimum\":0,\"description\":\"未指定 sample_ids 时的文件顺序起点；省略表示 0\"}"];
-  optional int64 limit = 4 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":1000,\"description\":\"单次返回行数上限\"}"];
+  option (message_rule) = "{\"description\":\"【功能：Hub 样本读取】Bridge 指定数据集版本和样本范围；Hub 按固定顺序返回标准样本\",\"additionalProperties\":false,\"not\":{\"required\":[\"sample_ids\",\"offset\"]}}";
+  optional DatasetRef dataset = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 样本读取】Bridge 填写要读取的数据集、版本、split 和 subset；Hub 据此选择唯一标准样本集合\"}"];
+  optional bytes sample_ids = 2 [(json_value) = true, (field_rule) = "{\"type\":\"array\",\"minItems\":1,\"maxItems\":1000,\"uniqueItems\":true,\"items\":{\"type\":\"string\",\"minLength\":1},\"description\":\"【功能：Hub 样本读取】按此顺序读取明确样本；不能与 offset 同时设置\"}"];
+  optional int64 offset = 3 [(field_rule) = "{\"minimum\":0,\"description\":\"【功能：Hub 样本读取】未指定 sample_ids 时的文件顺序起点；省略表示 0\"}"];
+  optional int64 limit = 4 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":1000,\"description\":\"【功能：Hub 样本读取】单次返回行数上限\"}"];
 }
 message HubFileQuery {
-  option (message_rule) = "{\"additionalProperties\":false,\"oneOf\":[{\"required\":[\"package\"],\"not\":{\"required\":[\"dataset\"]}},{\"required\":[\"dataset\"],\"not\":{\"required\":[\"package\"]}}]}";
-  optional ResolvedComponent package = 1;
-  optional DatasetRef dataset = 2;
-  optional ArtifactRef artifact = 3 [(required) = true];
+  option (message_rule) = "{\"description\":\"【功能：Hub 受控文件读取】系统按已锁定组件或数据集版本读取声明过的文件，并校验文件摘要\",\"additionalProperties\":false,\"oneOf\":[{\"required\":[\"package\"],\"not\":{\"required\":[\"dataset\"]}},{\"required\":[\"dataset\"],\"not\":{\"required\":[\"package\"]}}]}";
+  optional ResolvedComponent package = 1 [(field_rule) = "{\"description\":\"【功能：Hub 受控文件读取】读取组件代码或 schema 时由系统填写已锁定组件；Hub 校验文件属于该组件版本\"}"];
+  optional DatasetRef dataset = 2 [(field_rule) = "{\"description\":\"【功能：Hub 受控文件读取】读取样本附件时由系统填写数据集身份；Hub 校验文件属于该数据版本\"}"];
+  optional ArtifactRef artifact = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 受控文件读取】调用方填写 manifest 中已有文件引用；Hub 校验摘要和归属后返回相同字节\"}"];
 }

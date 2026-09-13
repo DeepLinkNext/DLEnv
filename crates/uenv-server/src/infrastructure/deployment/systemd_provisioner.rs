@@ -1,6 +1,6 @@
 //! Bounded JSON calls to an installed helper; SSH verifies administrator host keys.
 use crate::domain::deployment::*;
-use crate::domain::ports::DeploymentClient;
+use crate::domain::ports::WorkerProvisioner;
 use serde_json::Value;
 use serde_json::json;
 use std::process::Stdio;
@@ -11,7 +11,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use uenv_contracts::ControlError;
 use uenv_contracts::Result;
-pub struct RemoteDeploymentClient;
+pub struct SystemdWorkerProvisioner {
+    machines: Vec<SystemdMachine>,
+}
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace(char::from(39), "'\\''"))
 }
@@ -28,10 +30,19 @@ async fn read_bounded(reader: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-impl RemoteDeploymentClient {
+impl SystemdWorkerProvisioner {
+    pub fn new(configuration: &DeploymentConfiguration) -> Result<Self> {
+        let DeploymentConfiguration::Systemd { machines, .. } = configuration else {
+            return Err(ControlError::new("SYSTEMD_CONFIGURATION_REQUIRED"));
+        };
+        Ok(Self {
+            machines: machines.clone(),
+        })
+    }
+
     async fn invoke(
         &self,
-        machine: &Machine,
+        machine: &SystemdMachine,
         operation: &str,
         instance: Option<&ManagedWorker>,
     ) -> Result<Value> {
@@ -107,24 +118,46 @@ impl RemoteDeploymentClient {
     }
 }
 #[tonic::async_trait]
-impl DeploymentClient for RemoteDeploymentClient {
-    async fn probe(&self, m: &Machine) -> Result<MachineProbe> {
-        let mut probe: MachineProbe = serde_json::from_value(self.invoke(m, "probe", None).await?)
-            .map_err(|_| ControlError::new("INVALID_MACHINE_PROBE"))?;
-        use uenv_common::ports::Clock;
-        probe.sampled_at_ms = uenv_common::ports::SystemClock.unix_time_ms();
-        Ok(probe)
+impl WorkerProvisioner for SystemdWorkerProvisioner {
+    async fn provisioning_capacity(&self) -> Result<Vec<ProvisioningCapacity>> {
+        let mut probes = Vec::new();
+        for machine in &self.machines {
+            match self.invoke(machine, "probe", None).await {
+                Ok(value) => {
+                    let mut probe: ProvisioningCapacity = serde_json::from_value(value)
+                        .map_err(|_| ControlError::new("INVALID_MACHINE_PROBE"))?;
+                    probe.target_id = machine.id.clone();
+                    use uenv_common::ports::Clock;
+                    probe.sampled_at_ms = uenv_common::ports::SystemClock.unix_time_ms();
+                    probes.push(probe);
+                }
+                Err(error) => eprintln!(
+                    "Systemd Worker machine {} unavailable: {}",
+                    machine.id, error.code
+                ),
+            }
+        }
+        Ok(probes)
     }
-    async fn inspect(&self, i: &ManagedWorker) -> Result<ProcessState> {
-        serde_json::from_value(self.invoke(&i.machine, "inspect", Some(i)).await?)
+    async fn observe(&self, i: &ManagedWorker) -> Result<WorkerDeploymentObservation> {
+        let machine = i
+            .systemd_machine()
+            .ok_or_else(|| ControlError::new("WORKER_PROVISIONER_MISMATCH"))?;
+        serde_json::from_value(self.invoke(machine, "inspect", Some(i)).await?)
             .map_err(|_| ControlError::new("INVALID_PROCESS_STATE"))
     }
-    async fn start(&self, i: &ManagedWorker) -> Result<ProcessState> {
-        serde_json::from_value(self.invoke(&i.machine, "start", Some(i)).await?)
+    async fn ensure_running(&self, i: &ManagedWorker) -> Result<WorkerDeploymentObservation> {
+        let machine = i
+            .systemd_machine()
+            .ok_or_else(|| ControlError::new("WORKER_PROVISIONER_MISMATCH"))?;
+        serde_json::from_value(self.invoke(machine, "start", Some(i)).await?)
             .map_err(|_| ControlError::new("INVALID_PROCESS_STATE"))
     }
-    async fn stop(&self, i: &ManagedWorker) -> Result<ProcessState> {
-        serde_json::from_value(self.invoke(&i.machine, "stop", Some(i)).await?)
+    async fn ensure_stopped(&self, i: &ManagedWorker) -> Result<WorkerDeploymentObservation> {
+        let machine = i
+            .systemd_machine()
+            .ok_or_else(|| ControlError::new("WORKER_PROVISIONER_MISMATCH"))?;
+        serde_json::from_value(self.invoke(machine, "stop", Some(i)).await?)
             .map_err(|_| ControlError::new("INVALID_PROCESS_STATE"))
     }
 }

@@ -32,8 +32,8 @@ fn settings() -> AutoscalingSettings {
     }
 }
 fn configuration() -> DeploymentConfiguration {
-    DeploymentConfiguration {
-        machines: vec![Machine {
+    DeploymentConfiguration::Systemd {
+        machines: vec![SystemdMachine {
             id: "machine-1".into(),
             ssh_target: None,
             ssh_identity_file: None,
@@ -44,22 +44,57 @@ fn configuration() -> DeploymentConfiguration {
             port_end: 10010,
             resource_capacity: json!({"cpu_cores":100,"memory_bytes":100,"disk_bytes":100,"process_limit":100}),
         }],
+        program: "/tmp/uenv/worker".into(),
+        program_digest: format!("sha256:{}", "a".repeat(64)),
         worker: WorkerTemplate {
-            program: "/tmp/uenv/worker".into(),
-            program_digest: format!("sha256:{}", "a".repeat(64)),
             config: json!({"capacity":4,"resource_capacity":resources(16),"runtime":{}}),
             control_resources: resources(4),
         },
     }
 }
-fn probe(now: u64) -> MachineProbe {
-    MachineProbe {
+fn machines(configuration: &DeploymentConfiguration) -> &Vec<SystemdMachine> {
+    let DeploymentConfiguration::Systemd { machines, .. } = configuration else {
+        unreachable!()
+    };
+    machines
+}
+fn machines_mut(configuration: &mut DeploymentConfiguration) -> &mut Vec<SystemdMachine> {
+    let DeploymentConfiguration::Systemd { machines, .. } = configuration else {
+        unreachable!()
+    };
+    machines
+}
+fn probe(now: u64) -> ProvisioningCapacity {
+    ProvisioningCapacity {
+        target_id: "machine-1".into(),
         sampled_at_ms: now,
         available_memory_bytes: 1000,
         available_disk_bytes: 1000,
         cpu_pressure: 0.0,
         memory_pressure: 0.0,
         io_pressure: 0.0,
+    }
+}
+fn kubernetes_configuration(root: &Path) -> DeploymentConfiguration {
+    DeploymentConfiguration::Kubernetes {
+        namespace: "uenv".into(),
+        image: format!("example/uenv-worker@sha256:{}", "b".repeat(64)),
+        service_account: "uenv-worker".into(),
+        storage_class: "fast-rwo".into(),
+        worker_port: 19100,
+        api_server: Some("https://kubernetes.default.svc".into()),
+        token_file: Some(root.join("service-account.token")),
+        ca_certificate: Some(root.join("service-account.crt")),
+        worker: WorkerTemplate {
+            config: json!({
+                "capacity":4,
+                "resource_capacity":resources(16),
+                "runtime":{},
+                "dispatch_key_file":root.join("dispatch.key"),
+                "tls":{"certificate":root.join("worker.crt"),"private_key":root.join("worker.key")}
+            }),
+            control_resources: resources(4),
+        },
     }
 }
 fn repository(path: &Path) -> SqliteDeploymentRepository {
@@ -77,7 +112,7 @@ fn pending_workers_count_as_capacity_but_do_not_double_count_when_registered() {
             "a",
             &settings(),
             &configuration(),
-            &[("machine-1".into(), probe(now))],
+            &[probe(now)],
             &registration(),
             now,
         )
@@ -104,6 +139,98 @@ fn pending_workers_count_as_capacity_but_do_not_double_count_when_registered() {
         0
     );
 }
+
+#[test]
+fn scale_counts_apply_minimum_delay_and_both_launch_limits() {
+    let mut limits = settings();
+    limits.min_workers = 3;
+    limits.max_workers = 8;
+    limits.max_starting_workers = 2;
+    assert_eq!(scale_up_count(&limits, 1, 0, 7, false), 2);
+    assert_eq!(scale_up_count(&limits, 5, 1, 7, true), 1);
+    assert_eq!(scale_up_count(&limits, 8, 0, 7, true), 0);
+    assert_eq!(scale_down_count(&limits, 8, 7), 5);
+    assert_eq!(scale_down_count(&limits, 3, 2), 0);
+    assert_eq!(scale_down_count(&limits, 5, 1), 1);
+}
+
+#[test]
+fn kubernetes_launch_intent_needs_no_machine_probe_and_has_a_stable_service() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("server.db");
+    let mut repo = repository(&path);
+    let configuration = kubernetes_configuration(temp.path());
+    validate(&settings(), Some(&configuration)).unwrap();
+    repo.acquire("a", 100).unwrap();
+    let worker = repo
+        .reserve_launch("a", &settings(), &configuration, &[], &registration(), 100)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(worker.location, WorkerLocation::Kubernetes { .. }));
+    assert_eq!(
+        worker.registration["endpoint"],
+        format!("https://{}.uenv.svc:19100", worker.worker_id)
+    );
+    drop(repo);
+    assert_eq!(
+        repository(&path).instances().unwrap()[0].worker_id,
+        worker.worker_id
+    );
+}
+
+#[test]
+fn deployment_configuration_selects_exactly_one_provider() {
+    let temp = tempfile::tempdir().unwrap();
+    let value = serde_json::to_value(kubernetes_configuration(temp.path())).unwrap();
+    assert_eq!(value["type"], "kubernetes");
+    assert!(serde_json::from_value::<DeploymentConfiguration>(value.clone()).is_ok());
+    let mut mixed = value;
+    mixed["machines"] = json!([]);
+    assert!(serde_json::from_value::<DeploymentConfiguration>(mixed).is_err());
+    assert!(serde_json::from_value::<DeploymentConfiguration>(json!({"worker":{}})).is_err());
+    let mut systemd = serde_json::to_value(configuration()).unwrap();
+    assert_eq!(systemd["type"], "systemd");
+    systemd["namespace"] = json!("uenv");
+    assert!(serde_json::from_value::<DeploymentConfiguration>(systemd).is_err());
+}
+
+#[test]
+fn persisted_systemd_workers_from_the_previous_layout_are_migrated_on_read() {
+    let config = configuration();
+    let DeploymentConfiguration::Systemd {
+        machines,
+        program,
+        program_digest,
+        worker,
+    } = config
+    else {
+        unreachable!()
+    };
+    let old = json!({
+        "worker_id":"managed-0123456789abcdef0123456789abcdef",
+        "machine":machines[0],
+        "port":10000,
+        "template":{
+            "program":program,
+            "program_digest":program_digest,
+            "config":worker.config,
+            "control_resources":worker.control_resources
+        },
+        "registration":registration(),
+        "token":"token",
+        "state":"running",
+        "created_at_ms":1,
+        "idle_since_ms":null,
+        "retry_after_ms":1,
+        "last_error":null
+    });
+    let migrated: ManagedWorker = serde_json::from_value(old).unwrap();
+    assert!(matches!(
+        migrated.location,
+        WorkerLocation::Systemd { port: 10000, .. }
+    ));
+    assert_eq!(migrated.template.config["capacity"], 4);
+}
 #[test]
 fn machine_transactions_retain_unknown_launch_and_fence_old_coordinator() {
     let temp = tempfile::tempdir().unwrap();
@@ -113,29 +240,15 @@ fn machine_transactions_retain_unknown_launch_and_fence_old_coordinator() {
     assert!(a.acquire("a", 100).unwrap());
     assert!(!b.acquire("b", 101).unwrap());
     let mut cfg = configuration();
-    cfg.machines[0].resource_capacity["memory_bytes"] = json!(25);
+    machines_mut(&mut cfg)[0].resource_capacity["memory_bytes"] = json!(25);
     let i = a
-        .reserve_launch(
-            "a",
-            &settings(),
-            &cfg,
-            &[("machine-1".into(), probe(100))],
-            &registration(),
-            100,
-        )
+        .reserve_launch("a", &settings(), &cfg, &[probe(100)], &registration(), 100)
         .unwrap()
         .unwrap();
     assert!(
-        a.reserve_launch(
-            "a",
-            &settings(),
-            &cfg,
-            &[("machine-1".into(), probe(100))],
-            &registration(),
-            100
-        )
-        .unwrap()
-        .is_none()
+        a.reserve_launch("a", &settings(), &cfg, &[probe(100)], &registration(), 100)
+            .unwrap()
+            .is_none()
     );
     drop(a);
     let mut a = repository(&path);
@@ -146,7 +259,7 @@ fn machine_transactions_retain_unknown_launch_and_fence_old_coordinator() {
             "a",
             &settings(),
             &cfg,
-            &[("machine-1".into(), probe(30101))],
+            &[probe(30101)],
             &registration(),
             30101
         )
@@ -157,7 +270,7 @@ fn machine_transactions_retain_unknown_launch_and_fence_old_coordinator() {
             "b",
             &settings(),
             &cfg,
-            &[("machine-1".into(), probe(30101))],
+            &[probe(30101)],
             &registration(),
             30101
         )
@@ -171,15 +284,14 @@ fn machine_fragments_stale_probes_and_pressure_cannot_create_capacity() {
     let mut repo = repository(&temp.path().join("server.db"));
     repo.acquire("a", 20000).unwrap();
     let mut config = configuration();
-    config.machines[0].resource_capacity["memory_bytes"] = json!(12);
-    let mut second = config.machines[0].clone();
+    machines_mut(&mut config)[0].resource_capacity["memory_bytes"] = json!(12);
+    let mut second = machines(&config)[0].clone();
     second.id = "machine-2".into();
     second.work_directory = "/tmp/uenv/other".into();
-    config.machines.push(second);
-    let probes = vec![
-        ("machine-1".into(), probe(20000)),
-        ("machine-2".into(), probe(20000)),
-    ];
+    machines_mut(&mut config).push(second);
+    let mut second_probe = probe(20000);
+    second_probe.target_id = "machine-2".into();
+    let probes = vec![probe(20000), second_probe];
     assert!(
         repo.reserve_launch("a", &settings(), &config, &probes, &registration(), 20000)
             .unwrap()
@@ -196,7 +308,7 @@ fn invalid_configuration_and_unknown_strategy_fail_before_start() {
     s.min_workers = 11;
     assert!(validate(&s, Some(&configuration())).is_err());
     let mut cfg = configuration();
-    cfg.worker.config["worker_id"] = json!("duplicate");
+    cfg.worker_mut().config["worker_id"] = json!("duplicate");
     assert!(validate(&settings(), Some(&cfg)).is_err());
     assert!(
         serde_json::from_value::<uenv_server::config::PlacementSettings>(
@@ -206,14 +318,17 @@ fn invalid_configuration_and_unknown_strategy_fail_before_start() {
     );
     for bad in ["/tmp/uenv/../other", "/tmp/../etc"] {
         let mut cfg = configuration();
-        cfg.machines[0].work_directory = bad.into();
+        machines_mut(&mut cfg)[0].work_directory = bad.into();
         assert!(validate(&settings(), Some(&cfg)).is_err());
     }
     let mut cfg = configuration();
-    cfg.worker.program_digest = format!("sha256:{}", "z".repeat(64));
+    let DeploymentConfiguration::Systemd { program_digest, .. } = &mut cfg else {
+        unreachable!()
+    };
+    *program_digest = format!("sha256:{}", "z".repeat(64));
     assert!(validate(&settings(), Some(&cfg)).is_err());
     let mut cfg = configuration();
-    cfg.machines[0].ssh_target = Some(String::new());
+    machines_mut(&mut cfg)[0].ssh_target = Some(String::new());
     assert!(validate(&settings(), Some(&cfg)).is_err());
     let defaults: uenv_server::config::PlacementSettings =
         serde_json::from_value(json!({})).unwrap();
@@ -235,23 +350,33 @@ impl uenv_common::ports::Clock for Clock {
 struct External {
     starts: AtomicU64,
     stops: AtomicU64,
+    observation: AtomicU64,
+    stop_outcome: AtomicU64,
     allow_drain: std::sync::atomic::AtomicBool,
 }
 #[tonic::async_trait]
-impl DeploymentClient for External {
-    async fn probe(&self, _: &Machine) -> Result<MachineProbe> {
-        Ok(probe(100))
+impl WorkerProvisioner for External {
+    async fn provisioning_capacity(&self) -> Result<Vec<ProvisioningCapacity>> {
+        Ok(vec![probe(100)])
     }
-    async fn inspect(&self, _: &ManagedWorker) -> Result<ProcessState> {
-        Ok(ProcessState::Running)
+    async fn observe(&self, _: &ManagedWorker) -> Result<WorkerDeploymentObservation> {
+        Ok(if self.observation.load(Ordering::SeqCst) == 0 {
+            WorkerDeploymentObservation::Running
+        } else {
+            WorkerDeploymentObservation::Absent
+        })
     }
-    async fn start(&self, _: &ManagedWorker) -> Result<ProcessState> {
+    async fn ensure_running(&self, _: &ManagedWorker) -> Result<WorkerDeploymentObservation> {
         self.starts.fetch_add(1, Ordering::SeqCst);
-        Ok(ProcessState::Running)
+        Ok(WorkerDeploymentObservation::Running)
     }
-    async fn stop(&self, _: &ManagedWorker) -> Result<ProcessState> {
+    async fn ensure_stopped(&self, _: &ManagedWorker) -> Result<WorkerDeploymentObservation> {
         self.stops.fetch_add(1, Ordering::SeqCst);
-        Ok(ProcessState::Stopped)
+        Ok(if self.stop_outcome.load(Ordering::SeqCst) == 0 {
+            WorkerDeploymentObservation::Stopped
+        } else {
+            WorkerDeploymentObservation::Unknown
+        })
     }
 }
 #[tonic::async_trait]
@@ -308,10 +433,27 @@ async fn scale_down_waits_for_worker_outbox_and_does_not_adopt_manual_workers() 
     clock.0.store(10000, Ordering::SeqCst);
     scaler.reconcile().await.unwrap();
     assert_eq!(external.stops.load(Ordering::SeqCst), 0);
+    external.stop_outcome.store(1, Ordering::SeqCst);
     external.allow_drain.store(true, Ordering::SeqCst);
     clock.0.store(12000, Ordering::SeqCst);
     scaler.reconcile().await.unwrap();
     assert_eq!(external.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        deployments.lock().unwrap().instances().unwrap()[0].state,
+        InstanceState::Stopping
+    );
+    external.observation.store(1, Ordering::SeqCst);
+    clock.0.store(18000, Ordering::SeqCst);
+    scaler.reconcile().await.unwrap();
+    assert_eq!(external.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(external.stops.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        deployments.lock().unwrap().instances().unwrap()[0].state,
+        InstanceState::Stopping
+    );
+    external.stop_outcome.store(0, Ordering::SeqCst);
+    clock.0.store(24000, Ordering::SeqCst);
+    scaler.reconcile().await.unwrap();
     assert_eq!(
         deployments.lock().unwrap().instances().unwrap()[0].state,
         InstanceState::Stopped

@@ -11,13 +11,15 @@ fn main() {
                 .take(4 * 1024 * 1024)
                 .read_to_end(&mut bytes)
                 .unwrap();
-            uenv_server::infrastructure::deployment_host::request(&bytes).and_then(|v| {
+            uenv_server::infrastructure::deployment::systemd_host::request(&bytes).and_then(|v| {
                 std::io::stdout()
                     .write_all(serde_json::to_string(&v).unwrap().as_bytes())
                     .map_err(|_| uenv_contracts::ControlError::new("RESPONSE_WRITE_FAILED"))
             })
         } else if args.len() == 3 && args[1] == "--run-worker" {
-            uenv_server::infrastructure::deployment_host::run_worker(std::path::Path::new(&args[2]))
+            uenv_server::infrastructure::deployment::systemd_host::run_worker(std::path::Path::new(
+                &args[2],
+            ))
         } else {
             Err(uenv_contracts::ControlError::new(
                 "INVALID_DEPLOYMENT_COMMAND",

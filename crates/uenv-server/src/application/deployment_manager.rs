@@ -1,4 +1,4 @@
-//! Applies persisted instance intentions. External timeouts retain machine quota.
+//! Applies persisted Worker intentions. External timeouts retain deployment quota.
 use crate::domain::deployment::*;
 use crate::domain::ports::*;
 use serde_json::Value;
@@ -10,7 +10,7 @@ use uenv_contracts::same_json;
 pub struct DeploymentManager {
     pub repository: SharedDeploymentRepository,
     pub episodes: SharedEpisodeRepository,
-    client: Arc<dyn DeploymentClient>,
+    provisioner: Arc<dyn WorkerProvisioner>,
     workers: Arc<dyn WorkerControl>,
     changed: Arc<tokio::sync::Notify>,
     pub(crate) clock: Arc<dyn Clock + Send + Sync>,
@@ -19,7 +19,7 @@ impl DeploymentManager {
     pub fn new(
         repository: SharedDeploymentRepository,
         episodes: SharedEpisodeRepository,
-        client: Arc<dyn DeploymentClient>,
+        provisioner: Arc<dyn WorkerProvisioner>,
         workers: Arc<dyn WorkerControl>,
         changed: Arc<tokio::sync::Notify>,
         clock: Arc<dyn Clock + Send + Sync>,
@@ -27,7 +27,7 @@ impl DeploymentManager {
         Self {
             repository,
             episodes,
-            client,
+            provisioner,
             workers,
             changed,
             clock,
@@ -69,7 +69,7 @@ impl DeploymentManager {
             if now < i.retry_after_ms {
                 continue;
             }
-            let observed = match self.client.inspect(&i).await {
+            let observed = match self.provisioner.observe(&i).await {
                 Ok(v) => v,
                 Err(e) => {
                     i.last_error = Some(e.code);
@@ -95,19 +95,31 @@ impl DeploymentManager {
             {
                 return Err(ControlError::new("MANAGED_WORKER_REGISTRATION_MISMATCH"));
             }
-            if i.state == InstanceState::Draining {
+            if i.state == InstanceState::Stopping {
+                match self.provisioner.ensure_stopped(&i).await {
+                    Ok(WorkerDeploymentObservation::Stopped) => {
+                        i.state = InstanceState::Stopped;
+                        i.last_error = None;
+                        self.changed.notify_one();
+                    }
+                    Ok(_) => i.last_error = Some("WORKER_STOP_UNCONFIRMED".into()),
+                    Err(error) => i.last_error = Some(error.code),
+                }
+            } else if i.state == InstanceState::Draining {
                 // begin_drain() excludes new task reservations atomically; unresolved old
                 // reservations, cleanup and outbox reports still block physical stop.
                 let idle = snapshot
                     .is_some_and(|s| s["reservations"].as_array().is_some_and(|a| a.is_empty()));
-                if observed == ProcessState::Stopped {
+                if observed == WorkerDeploymentObservation::Stopped {
+                    i.state = InstanceState::Stopping;
+                    self.update(owner, &i, self.clock.unix_time_ms())?;
                     i.state = InstanceState::Stopped;
                     i.last_error = None;
                     self.update(owner, &i, self.clock.unix_time_ms())?;
                     self.changed.notify_one();
                     continue;
                 }
-                if idle && ready && observed == ProcessState::Running {
+                if idle && ready && observed == WorkerDeploymentObservation::Running {
                     match self
                         .workers
                         .drain(
@@ -119,8 +131,13 @@ impl DeploymentManager {
                     {
                         Ok(true) => {
                             self.renew(owner, self.clock.unix_time_ms())?;
-                            match self.client.stop(&i).await {
-                                Ok(ProcessState::Stopped) => {
+                            // Persist the confirmed stop intent before external I/O. A timeout
+                            // must retry deletion, never recreate this Worker.
+                            i.state = InstanceState::Stopping;
+                            i.last_error = None;
+                            self.update(owner, &i, self.clock.unix_time_ms())?;
+                            match self.provisioner.ensure_stopped(&i).await {
+                                Ok(WorkerDeploymentObservation::Stopped) => {
                                     i.state = InstanceState::Stopped;
                                     i.last_error = None;
                                     self.changed.notify_one();
@@ -132,13 +149,13 @@ impl DeploymentManager {
                         Ok(false) => {}
                         Err(e) => i.last_error = Some(e.code),
                     }
-                } else if observed == ProcessState::Absent {
+                } else if observed == WorkerDeploymentObservation::Absent {
                     // Same identity/database resumes recovery; never create a replacement
                     // or release allocation merely because a process died.
-                    let result = self.client.start(&i).await;
+                    let result = self.provisioner.ensure_running(&i).await;
                     i.last_error = result.err().map(|e| e.code);
                 }
-            } else if observed == ProcessState::Running && ready {
+            } else if observed == WorkerDeploymentObservation::Running && ready {
                 i.state = InstanceState::Running;
                 i.last_error = None;
                 let s = snapshot.unwrap();
@@ -153,15 +170,19 @@ impl DeploymentManager {
                 } else {
                     None
                 };
-            } else if observed == ProcessState::Absent {
+            } else if observed == WorkerDeploymentObservation::Absent {
                 self.renew(owner, self.clock.unix_time_ms())?;
                 i.idle_since_ms = None;
                 i.state = InstanceState::Starting;
-                i.last_error = match self.client.start(&i).await {
-                    Ok(ProcessState::Running) => None,
+                i.last_error = match self.provisioner.ensure_running(&i).await {
+                    Ok(WorkerDeploymentObservation::Running) => None,
                     Ok(_) => Some("WORKER_START_UNCONFIRMED".into()),
                     Err(e) => Some(e.code),
                 };
+            } else if observed == WorkerDeploymentObservation::Starting {
+                i.idle_since_ms = None;
+                i.state = InstanceState::Starting;
+                i.last_error = None;
             } else {
                 i.idle_since_ms = None;
                 i.last_error = Some("WORKER_STATE_UNCONFIRMED".into());
@@ -180,14 +201,8 @@ impl DeploymentManager {
         config: &DeploymentConfiguration,
         registration: &Value,
     ) -> Result<usize> {
-        let mut probes = Vec::new();
-        for m in &config.machines {
-            self.renew(owner, self.clock.unix_time_ms())?;
-            match self.client.probe(m).await {
-                Ok(p) => probes.push((m.id.clone(), p)),
-                Err(e) => eprintln!("Machine {} unavailable for new Workers: {}", m.id, e.code),
-            }
-        }
+        self.renew(owner, self.clock.unix_time_ms())?;
+        let probes = self.provisioner.provisioning_capacity().await?;
         let mut launched = 0;
         for _ in 0..count {
             let now = self.clock.unix_time_ms();
@@ -199,7 +214,7 @@ impl DeploymentManager {
                 .reserve_launch(owner, settings, config, &probes, registration, now)?;
             let Some(mut i) = instance else { break };
             launched += 1; // Persisted before any external operation.
-            if let Err(e) = self.client.start(&i).await {
+            if let Err(e) = self.provisioner.ensure_running(&i).await {
                 i.last_error = Some(e.code);
             }
             i.retry_after_ms = self.clock.unix_time_ms() + 5000;

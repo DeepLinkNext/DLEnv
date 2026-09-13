@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "uenv://schemas/vnext/EmptyConfig",
   "type": "object",
-  "description": "无额外参数",
+  "description": "【功能：无参数组件配置】无额外参数",
   "additionalProperties": false,
   "properties": {},
   "required": []

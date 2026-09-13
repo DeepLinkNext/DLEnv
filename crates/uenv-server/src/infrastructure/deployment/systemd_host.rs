@@ -20,7 +20,7 @@ use uenv_contracts::digest;
 #[serde(deny_unknown_fields)]
 pub struct HostRequest {
     operation: String,
-    machine: Machine,
+    machine: SystemdMachine,
     instance: Option<ManagedWorker>,
 }
 fn error() -> ControlError {
@@ -61,8 +61,19 @@ fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 }
 fn identity(i: &ManagedWorker) -> Result<String> {
     digest(
-        &json!({"worker_id":i.worker_id,"machine":i.machine,"port":i.port,"template":i.template,"registration":i.registration,"token":i.token,"created_at_ms":i.created_at_ms}),
+        &json!({"worker_id":i.worker_id,"location":i.location,"template":i.template,"registration":i.registration,"token":i.token,"created_at_ms":i.created_at_ms}),
     )
+}
+fn systemd_location(i: &ManagedWorker) -> Result<(&SystemdMachine, u16, &Path, &str)> {
+    match &i.location {
+        WorkerLocation::Systemd {
+            machine,
+            port,
+            program,
+            program_digest,
+        } => Ok((machine, *port, program, program_digest)),
+        WorkerLocation::Kubernetes { .. } => Err(ControlError::new("WORKER_PROVISIONER_MISMATCH")),
+    }
 }
 fn unit(i: &ManagedWorker) -> String {
     format!("uenv-{}.service", i.worker_id)
@@ -71,12 +82,12 @@ fn instance_dir(i: &ManagedWorker) -> Result<PathBuf> {
     if !i.worker_id.starts_with("managed-")
         || i.worker_id.len() != 40
         || !i.worker_id[8..].chars().all(|c| c.is_ascii_hexdigit())
-        || !i.machine.work_directory.is_absolute()
-        || i.machine.work_directory.components().count() < 3
+        || !systemd_location(i)?.0.work_directory.is_absolute()
+        || systemd_location(i)?.0.work_directory.components().count() < 3
     {
         return Err(error());
     }
-    Ok(i.machine.work_directory.join(&i.worker_id))
+    Ok(systemd_location(i)?.0.work_directory.join(&i.worker_id))
 }
 fn properties(i: &ManagedWorker) -> Result<BTreeMap<String, String>> {
     let output = Command::new("systemctl")
@@ -117,9 +128,9 @@ fn sessions_empty(dir: &Path) -> Result<bool> {
     }
     Ok(fs::read_dir(dir).map_err(|_| error())?.next().is_none())
 }
-fn inspect(i: &ManagedWorker, dir: &Path) -> Result<ProcessState> {
+fn inspect(i: &ManagedWorker, dir: &Path) -> Result<WorkerDeploymentObservation> {
     if !dir.join("launch.json").exists() {
-        return Ok(ProcessState::Absent);
+        return Ok(WorkerDeploymentObservation::Absent);
     }
     let saved: ManagedWorker =
         serde_json::from_slice(&fs::read(dir.join("launch.json")).map_err(|_| error())?)
@@ -128,7 +139,7 @@ fn inspect(i: &ManagedWorker, dir: &Path) -> Result<ProcessState> {
         return Err(ControlError::new("WORKER_LAUNCH_IDENTITY_CHANGED"));
     }
     if dir.join("stopped.json").exists() {
-        return Ok(ProcessState::Stopped);
+        return Ok(WorkerDeploymentObservation::Stopped);
     }
     let props = properties(i)?;
     let active = props
@@ -136,10 +147,10 @@ fn inspect(i: &ManagedWorker, dir: &Path) -> Result<ProcessState> {
         .map(String::as_str)
         .unwrap_or("inactive");
     if matches!(active, "active" | "activating") {
-        return Ok(ProcessState::Running);
+        return Ok(WorkerDeploymentObservation::Running);
     }
     if active == "deactivating" {
-        return Ok(ProcessState::Unknown);
+        return Ok(WorkerDeploymentObservation::Unknown);
     }
     let group = props
         .get("ControlGroup")
@@ -149,19 +160,20 @@ fn inspect(i: &ManagedWorker, dir: &Path) -> Result<ProcessState> {
         .as_ref()
         .is_some_and(|g| !cgroup_empty(g).unwrap_or(false))
     {
-        return Ok(ProcessState::Unknown);
+        return Ok(WorkerDeploymentObservation::Unknown);
     }
     if dir.join("stop_requested.json").exists() {
         if !sessions_empty(&dir.join("sessions"))? {
-            return Ok(ProcessState::Unknown);
+            return Ok(WorkerDeploymentObservation::Unknown);
         }
         save(&dir.join("stopped.json"), &json!({"identity":identity(i)?}))?;
-        return Ok(ProcessState::Stopped);
+        return Ok(WorkerDeploymentObservation::Stopped);
     }
-    Ok(ProcessState::Absent)
+    Ok(WorkerDeploymentObservation::Absent)
 }
 fn verify_program(i: &ManagedWorker) -> Result<()> {
-    let mut file = fs::File::open(&i.template.program).map_err(|_| error())?;
+    let (_, _, program, program_digest) = systemd_location(i)?;
+    let mut file = fs::File::open(program).map_err(|_| error())?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     loop {
@@ -171,7 +183,7 @@ fn verify_program(i: &ManagedWorker) -> Result<()> {
         }
         hasher.update(&buf[..n]);
     }
-    if format!("sha256:{:x}", hasher.finalize()) != i.template.program_digest {
+    if format!("sha256:{:x}", hasher.finalize()) != program_digest {
         return Err(ControlError::new("WORKER_PROGRAM_DIGEST_MISMATCH"));
     }
     Ok(())
@@ -183,19 +195,17 @@ fn total(i: &ManagedWorker, key: &str) -> Result<u64> {
         .ok_or_else(error)
 }
 fn total_cpu(i: &ManagedWorker) -> Result<f64> {
-    let value = i
-        .allocations()
-        .iter()
-        .try_fold(0.0, |sum, a| Some(sum + a["cpu_cores"].as_f64()?))
-        .ok_or_else(error)?;
+    let value = crate::domain::resource_fit::sum_cpu_cores(&i.allocations())?
+        .parse::<f64>()
+        .map_err(|_| error())?;
     if !value.is_finite() || value <= 0.0 {
         return Err(error());
     }
     Ok(value)
 }
-fn start(i: &ManagedWorker, dir: &Path) -> Result<ProcessState> {
+fn start(i: &ManagedWorker, dir: &Path) -> Result<WorkerDeploymentObservation> {
     let current = inspect(i, dir)?;
-    if current != ProcessState::Absent {
+    if current != WorkerDeploymentObservation::Absent {
         return Ok(current);
     }
     verify_program(i)?;
@@ -240,44 +250,27 @@ fn start(i: &ManagedWorker, dir: &Path) -> Result<ProcessState> {
                     "--property=StandardError=append:{}",
                     dir.join("worker.log").display()
                 ))
-                .arg(&i.machine.helper)
+                .arg(&systemd_location(i)?.0.helper)
                 .arg("--run-worker")
                 .arg(dir.join("launch.json")),
         )?;
     }
     inspect(i, dir)
 }
-fn stop(i: &ManagedWorker, dir: &Path) -> Result<ProcessState> {
-    if i.state != InstanceState::Draining {
+fn stop(i: &ManagedWorker, dir: &Path) -> Result<WorkerDeploymentObservation> {
+    if i.state != InstanceState::Stopping {
         return Err(ControlError::new("WORKER_DRAIN_INTENT_REQUIRED"));
     }
     let state = inspect(i, dir)?;
-    if state == ProcessState::Stopped {
+    if state == WorkerDeploymentObservation::Stopped {
         return Ok(state);
     }
-    if !sessions_empty(&dir.join("sessions"))? {
-        return Err(ControlError::new("WORKER_RESOURCES_STILL_OWNED"));
-    }
-    let db = dir.join("worker.db");
-    if !db.exists() {
-        return Err(ControlError::new("WORKER_LEDGER_UNCONFIRMED"));
-    }
     verify_program(i)?;
-    let inspection = uenv_common::process::run(
-        Command::new(&i.template.program)
-            .arg("--check-drained")
-            .arg(&db),
-        5000,
-        65536,
-    )?;
-    if inspection.exit_code != 0 {
-        return Err(ControlError::new("WORKER_NOT_DRAINED"));
-    }
     save(
         &dir.join("stop_requested.json"),
         &json!({"identity":identity(i)?}),
     )?;
-    if state == ProcessState::Running {
+    if state == WorkerDeploymentObservation::Running {
         checked(Command::new("systemctl").args(["--no-block", "stop", &unit(i)]))?;
     }
     inspect(i, dir)
@@ -294,7 +287,7 @@ fn pressure(kind: &str) -> Result<f64> {
         .parse()
         .map_err(|_| error())
 }
-fn probe(m: &Machine) -> Result<MachineProbe> {
+fn probe(m: &SystemdMachine) -> Result<ProvisioningCapacity> {
     let memory = fs::read_to_string("/proc/meminfo").map_err(|_| error())?;
     let available = memory
         .lines()
@@ -312,7 +305,8 @@ fn probe(m: &Machine) -> Result<MachineProbe> {
     }
     let stats = unsafe { stats.assume_init() };
     use uenv_common::ports::Clock;
-    Ok(MachineProbe {
+    Ok(ProvisioningCapacity {
+        target_id: m.id.clone(),
         sampled_at_ms: uenv_common::ports::SystemClock.unix_time_ms(),
         available_memory_bytes: available,
         available_disk_bytes: stats
@@ -335,7 +329,7 @@ pub fn request(input: &[u8]) -> Result<Value> {
         return serde_json::to_value(probe(m)?).map_err(|_| error());
     }
     let i = request.instance.ok_or_else(error)?;
-    if serde_json::to_value(m).ok() != serde_json::to_value(&i.machine).ok() {
+    if serde_json::to_value(m).ok() != serde_json::to_value(systemd_location(&i)?.0).ok() {
         return Err(error());
     }
     let dir = instance_dir(&i)?;
@@ -418,6 +412,7 @@ pub fn run_worker(marker: &Path) -> Result<()> {
         .to_owned();
     config["listen"] = json!(address);
     config["database"] = json!(dir.join("worker.db"));
+    config["files"] = json!(dir.join("files"));
     config["token_file"] = json!(dir.join("token"));
     config["runtime"]["session_directory"] = json!(dir.join("sessions"));
     for profile in config["runtime"]["process_profiles"]
@@ -443,7 +438,7 @@ pub fn run_worker(marker: &Path) -> Result<()> {
     token.write_all(i.token.as_bytes()).map_err(|_| error())?;
     token.sync_all().map_err(|_| error())?;
     save(&dir.join("worker.json"), &config)?;
-    let _ = Command::new(&i.template.program)
+    let _ = Command::new(systemd_location(&i)?.2)
         .args([
             "--config",
             dir.join("worker.json").to_str().ok_or_else(error)?,

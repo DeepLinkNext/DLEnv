@@ -79,7 +79,7 @@ pub trait DeploymentRepository: Send {
         owner: &str,
         settings: &AutoscalingSettings,
         configuration: &DeploymentConfiguration,
-        probes: &[(String, MachineProbe)],
+        capacity: &[ProvisioningCapacity],
         registration: &Value,
         now: u64,
     ) -> Result<Option<ManagedWorker>>;
@@ -93,11 +93,15 @@ pub trait DeploymentRepository: Send {
     ) -> Result<bool>;
 }
 #[tonic::async_trait]
-pub trait DeploymentClient: Send + Sync {
-    async fn probe(&self, machine: &Machine) -> Result<MachineProbe>;
-    async fn inspect(&self, instance: &ManagedWorker) -> Result<ProcessState>;
-    async fn start(&self, instance: &ManagedWorker) -> Result<ProcessState>;
-    async fn stop(&self, instance: &ManagedWorker) -> Result<ProcessState>;
+pub trait WorkerProvisioner: Send + Sync {
+    /// Provider-specific capacity observations. Kubernetes returns an empty list
+    /// because node placement and admission belong to Kubernetes Scheduler.
+    async fn provisioning_capacity(&self) -> Result<Vec<ProvisioningCapacity>>;
+    async fn observe(&self, instance: &ManagedWorker) -> Result<WorkerDeploymentObservation>;
+    async fn ensure_running(&self, instance: &ManagedWorker)
+    -> Result<WorkerDeploymentObservation>;
+    async fn ensure_stopped(&self, instance: &ManagedWorker)
+    -> Result<WorkerDeploymentObservation>;
 }
 
 #[tonic::async_trait]

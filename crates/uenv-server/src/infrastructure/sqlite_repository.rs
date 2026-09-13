@@ -545,6 +545,10 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             candidates.push(Candidate {
                 registration: worker.clone(),
                 effective_load: effective,
+                projected_resource_utilization: resource_fit::dominant_utilization(
+                    &worker["resource_capacity"],
+                    &allocations,
+                )?,
                 image_ready: hb["ready_images"].as_array().is_some_and(|images| {
                     images.iter().any(|image| {
                         image["backend_id"] == plan["backend"]["implementation"]["id"]

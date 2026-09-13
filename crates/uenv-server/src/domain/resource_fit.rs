@@ -4,6 +4,141 @@ use uenv_contracts::ControlError;
 use uenv_contracts::Result;
 use uenv_contracts::canonical_bytes;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Natural(Vec<u8>);
+
+impl Natural {
+    fn zero() -> Self {
+        Self(Vec::new())
+    }
+
+    fn from_digits(value: &str) -> Self {
+        let mut digits = value
+            .bytes()
+            .rev()
+            .map(|digit| digit - b'0')
+            .collect::<Vec<_>>();
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        Self(digits)
+    }
+
+    fn multiply_power_of_ten(&mut self, exponent: usize) {
+        if !self.0.is_empty() {
+            self.0.splice(0..0, std::iter::repeat_n(0, exponent));
+        }
+    }
+
+    fn add_assign(&mut self, other: &Self) {
+        let length = self.0.len().max(other.0.len());
+        self.0.resize(length + 1, 0);
+        let mut carry = 0;
+        for index in 0..length {
+            let sum = self.0[index] + other.0.get(index).copied().unwrap_or(0) + carry;
+            self.0[index] = sum % 10;
+            carry = sum / 10;
+        }
+        self.0[length] = carry;
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+    }
+
+    fn multiply(&self, other: &Self) -> Self {
+        if self.0.is_empty() || other.0.is_empty() {
+            return Self::zero();
+        }
+        let mut digits = vec![0u32; self.0.len() + other.0.len() + 1];
+        for (left_index, left) in self.0.iter().enumerate() {
+            for (right_index, right) in other.0.iter().enumerate() {
+                digits[left_index + right_index] += u32::from(*left) * u32::from(*right);
+            }
+        }
+        for index in 0..digits.len() - 1 {
+            let carry = digits[index] / 10;
+            digits[index] %= 10;
+            digits[index + 1] += carry;
+        }
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        Self(digits.into_iter().map(|digit| digit as u8).collect())
+    }
+
+    fn decimal_string(&self, scale: usize) -> String {
+        let mut value = if self.0.is_empty() {
+            "0".to_owned()
+        } else {
+            self.0
+                .iter()
+                .rev()
+                .map(|digit| char::from(b'0' + *digit))
+                .collect()
+        };
+        if scale == 0 {
+            return value;
+        }
+        if value.len() <= scale {
+            value = format!("{}{}", "0".repeat(scale + 1 - value.len()), value);
+        }
+        value.insert(value.len() - scale, '.');
+        while value.ends_with('0') {
+            value.pop();
+        }
+        if value.ends_with('.') {
+            value.pop();
+        }
+        value
+    }
+}
+
+impl Ord for Natural {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .len()
+            .cmp(&other.0.len())
+            .then_with(|| self.0.iter().rev().cmp(other.0.iter().rev()))
+    }
+}
+
+impl PartialOrd for Natural {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Ratio {
+    numerator: Natural,
+    denominator: Natural,
+}
+
+impl Ratio {
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.numerator
+            .multiply(&other.denominator)
+            .cmp(&other.numerator.multiply(&self.denominator))
+    }
+}
+
+/// Highest projected utilization among CPU, memory, disk and process capacity.
+/// Values are compared with exact decimal arithmetic and are never converted to f64.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DominantResourceUtilization(Ratio);
+
+impl Ord for DominantResourceUtilization {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.compare(&other.0)
+    }
+}
+
+impl PartialOrd for DominantResourceUtilization {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 pub fn fits(capacity: &Value, allocations: &[Value]) -> Result<bool> {
     for field in ["memory_bytes", "disk_bytes", "process_limit"] {
         let limit = capacity[field]
@@ -33,28 +168,83 @@ pub fn fits(capacity: &Value, allocations: &[Value]) -> Result<bool> {
             .collect::<Vec<_>>(),
     )
 }
+
+pub fn dominant_utilization(
+    capacity: &Value,
+    allocations: &[Value],
+) -> Result<DominantResourceUtilization> {
+    let mut dominant: Option<Ratio> = None;
+    for field in ["cpu_cores", "memory_bytes", "disk_bytes", "process_limit"] {
+        let limit = decimal(&capacity[field], "INVALID_RESOURCE_CAPACITY")?;
+        if limit.0 == Natural::zero() {
+            return Err(ControlError::new("INVALID_RESOURCE_CAPACITY"));
+        }
+        let values = allocations
+            .iter()
+            .map(|allocation| decimal(&allocation[field], "INVALID_RESOURCE_REQUIREMENT"))
+            .collect::<Result<Vec<_>>>()?;
+        let scale = values
+            .iter()
+            .map(|value| value.1)
+            .chain([limit.1])
+            .max()
+            .unwrap_or(0);
+        let mut numerator = Natural::zero();
+        for (mut value, fraction) in values {
+            value.multiply_power_of_ten(scale - fraction);
+            numerator.add_assign(&value);
+        }
+        let mut denominator = limit.0;
+        denominator.multiply_power_of_ten(scale - limit.1);
+        let utilization = Ratio {
+            numerator,
+            denominator,
+        };
+        if dominant
+            .as_ref()
+            .is_none_or(|current| utilization.compare(current).is_gt())
+        {
+            dominant = Some(utilization);
+        }
+    }
+    Ok(DominantResourceUtilization(dominant.unwrap()))
+}
+
+pub fn sum_cpu_cores(allocations: &[Value]) -> Result<String> {
+    let parsed = allocations
+        .iter()
+        .map(|allocation| decimal(&allocation["cpu_cores"], "INVALID_CPU_RESOURCE"))
+        .collect::<Result<Vec<_>>>()?;
+    let scale = parsed.iter().map(|value| value.1).max().unwrap_or(0);
+    let mut total = Natural::zero();
+    for (mut value, fraction) in parsed {
+        value.multiply_power_of_ten(scale - fraction);
+        total.add_assign(&value);
+    }
+    Ok(total.decimal_string(scale))
+}
+
+fn decimal(value: &Value, error_code: &'static str) -> Result<(Natural, usize)> {
+    if !value.is_number() {
+        return Err(ControlError::new(error_code));
+    }
+    let text =
+        String::from_utf8(canonical_bytes(value)?).map_err(|_| ControlError::new(error_code))?;
+    if text.starts_with('-') {
+        return Err(ControlError::new(error_code));
+    }
+    let fraction = text
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len());
+    Ok((Natural::from_digits(&text.replace('.', "")), fraction))
+}
 // Canonical JSON represents decimals without exponents. Add their decimal
 // digits exactly, so 0.1+0.2 fits 0.3 and integer byte counts keep all bits.
 fn decimal_sum_fits(limit: &Value, values: &[&Value]) -> Result<bool> {
-    fn decimal(v: &Value) -> Result<(String, usize)> {
-        if !v.is_number() {
-            return Err(ControlError::new("INVALID_CPU_RESOURCE"));
-        }
-        let s = String::from_utf8(canonical_bytes(v)?)
-            .map_err(|_| ControlError::new("INVALID_CPU_RESOURCE"))?;
-        if s.starts_with('-') {
-            return Err(ControlError::new("INVALID_CPU_RESOURCE"));
-        }
-        let fraction = s.split_once('.').map_or(0, |(_, b)| b.len());
-        Ok((
-            s.replace('.', "").trim_start_matches('0').to_owned(),
-            fraction,
-        ))
-    }
-    let limit = decimal(limit)?;
+    let limit = decimal(limit, "INVALID_CPU_RESOURCE")?;
     let parsed = values
         .iter()
-        .map(|v| decimal(v))
+        .map(|v| decimal(v, "INVALID_CPU_RESOURCE"))
         .collect::<Result<Vec<_>>>()?;
     let scale = parsed
         .iter()
@@ -62,9 +252,10 @@ fn decimal_sum_fits(limit: &Value, values: &[&Value]) -> Result<bool> {
         .chain([limit.1])
         .max()
         .unwrap_or(0);
-    let digits = |v: &(String, usize)| -> Vec<u8> {
-        let s = format!("{}{}", v.0, "0".repeat(scale - v.1));
-        s.bytes().rev().map(|b| b - b'0').collect()
+    let digits = |v: &(Natural, usize)| -> Vec<u8> {
+        let mut natural = v.0.clone();
+        natural.multiply_power_of_ten(scale - v.1);
+        natural.0
     };
     let mut total = vec![0u8];
     for value in parsed {

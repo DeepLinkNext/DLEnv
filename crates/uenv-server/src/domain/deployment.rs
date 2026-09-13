@@ -32,7 +32,7 @@ impl Default for AutoscalingSettings {
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Machine {
+pub struct SystemdMachine {
     pub id: String,
     /// None executes the same installed helper locally. SSH uses strict host keys.
     pub ssh_target: Option<String>,
@@ -47,22 +47,53 @@ pub struct Machine {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerTemplate {
-    pub program: PathBuf,
-    pub program_digest: String,
     /// The ordinary Worker configuration, excluding generated instance fields.
     pub config: Value,
     /// Worker daemon overhead, in addition to its task resource_capacity.
     pub control_resources: Value,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct DeploymentConfiguration {
-    pub machines: Vec<Machine>,
-    pub worker: WorkerTemplate,
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeploymentConfiguration {
+    Systemd {
+        machines: Vec<SystemdMachine>,
+        program: PathBuf,
+        program_digest: String,
+        worker: WorkerTemplate,
+    },
+    Kubernetes {
+        namespace: String,
+        image: String,
+        service_account: String,
+        storage_class: String,
+        #[serde(default = "default_worker_port")]
+        worker_port: u16,
+        api_server: Option<String>,
+        token_file: Option<PathBuf>,
+        ca_certificate: Option<PathBuf>,
+        worker: WorkerTemplate,
+    },
+}
+fn default_worker_port() -> u16 {
+    19100
+}
+impl DeploymentConfiguration {
+    pub fn worker(&self) -> &WorkerTemplate {
+        match self {
+            Self::Systemd { worker, .. } | Self::Kubernetes { worker, .. } => worker,
+        }
+    }
+    pub fn worker_mut(&mut self) -> &mut WorkerTemplate {
+        match self {
+            Self::Systemd { worker, .. } | Self::Kubernetes { worker, .. } => worker,
+        }
+    }
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct MachineProbe {
+pub struct ProvisioningCapacity {
+    #[serde(default)]
+    pub target_id: String,
     pub sampled_at_ms: u64,
     pub available_memory_bytes: u64,
     pub available_disk_bytes: u64,
@@ -70,7 +101,7 @@ pub struct MachineProbe {
     pub memory_pressure: f64,
     pub io_pressure: f64,
 }
-impl MachineProbe {
+impl ProvisioningCapacity {
     pub fn admits(&self, allocations: &[Value], now: u64) -> bool {
         if self.sampled_at_ms > now
             || now - self.sampled_at_ms > 15000
@@ -97,21 +128,39 @@ pub enum InstanceState {
     Starting,
     Running,
     Draining,
+    Stopping,
     Stopped,
 }
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum ProcessState {
+pub enum WorkerDeploymentObservation {
     Absent,
+    Starting,
     Running,
     Stopped,
     Unknown,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkerLocation {
+    Systemd {
+        machine: SystemdMachine,
+        port: u16,
+        program: PathBuf,
+        program_digest: String,
+    },
+    Kubernetes {
+        namespace: String,
+        image: String,
+        service_account: String,
+        storage_class: String,
+        worker_port: u16,
+    },
+}
+#[derive(Debug, Clone, Serialize)]
 pub struct ManagedWorker {
     pub worker_id: String,
-    pub machine: Machine,
-    pub port: u16,
+    pub location: WorkerLocation,
     pub template: WorkerTemplate,
     pub registration: Value,
     pub token: String,
@@ -121,6 +170,92 @@ pub struct ManagedWorker {
     pub retry_after_ms: u64,
     pub last_error: Option<String>,
 }
+
+#[derive(Deserialize)]
+struct CurrentManagedWorker {
+    worker_id: String,
+    location: WorkerLocation,
+    template: WorkerTemplate,
+    registration: Value,
+    token: String,
+    state: InstanceState,
+    created_at_ms: u64,
+    idle_since_ms: Option<u64>,
+    retry_after_ms: u64,
+    last_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LegacyWorkerTemplate {
+    program: PathBuf,
+    program_digest: String,
+    config: Value,
+    control_resources: Value,
+}
+
+#[derive(Deserialize)]
+struct LegacyManagedWorker {
+    worker_id: String,
+    machine: SystemdMachine,
+    port: u16,
+    template: LegacyWorkerTemplate,
+    registration: Value,
+    token: String,
+    state: InstanceState,
+    created_at_ms: u64,
+    idle_since_ms: Option<u64>,
+    retry_after_ms: u64,
+    last_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredManagedWorker {
+    Current(CurrentManagedWorker),
+    Legacy(LegacyManagedWorker),
+}
+
+impl<'de> Deserialize<'de> for ManagedWorker {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match StoredManagedWorker::deserialize(deserializer)? {
+            StoredManagedWorker::Current(worker) => Self {
+                worker_id: worker.worker_id,
+                location: worker.location,
+                template: worker.template,
+                registration: worker.registration,
+                token: worker.token,
+                state: worker.state,
+                created_at_ms: worker.created_at_ms,
+                idle_since_ms: worker.idle_since_ms,
+                retry_after_ms: worker.retry_after_ms,
+                last_error: worker.last_error,
+            },
+            StoredManagedWorker::Legacy(worker) => Self {
+                worker_id: worker.worker_id,
+                location: WorkerLocation::Systemd {
+                    machine: worker.machine,
+                    port: worker.port,
+                    program: worker.template.program,
+                    program_digest: worker.template.program_digest,
+                },
+                template: WorkerTemplate {
+                    config: worker.template.config,
+                    control_resources: worker.template.control_resources,
+                },
+                registration: worker.registration,
+                token: worker.token,
+                state: worker.state,
+                created_at_ms: worker.created_at_ms,
+                idle_since_ms: worker.idle_since_ms,
+                retry_after_ms: worker.retry_after_ms,
+                last_error: worker.last_error,
+            },
+        })
+    }
+}
 impl ManagedWorker {
     pub fn allocations(&self) -> Vec<Value> {
         vec![
@@ -128,6 +263,33 @@ impl ManagedWorker {
             self.template.control_resources.clone(),
         ]
     }
+
+    pub fn systemd_machine(&self) -> Option<&SystemdMachine> {
+        match &self.location {
+            WorkerLocation::Systemd { machine, .. } => Some(machine),
+            WorkerLocation::Kubernetes { .. } => None,
+        }
+    }
+
+    pub fn matches_provider(&self, configuration: &DeploymentConfiguration) -> bool {
+        matches!(
+            (&self.location, configuration),
+            (
+                WorkerLocation::Systemd { .. },
+                DeploymentConfiguration::Systemd { .. }
+            ) | (
+                WorkerLocation::Kubernetes { .. },
+                DeploymentConfiguration::Kubernetes { .. }
+            )
+        )
+    }
+}
+fn valid_digest(value: &str) -> bool {
+    value.starts_with("sha256:")
+        && value.len() == 71
+        && value.as_bytes()[7..]
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit())
 }
 pub fn validate(
     settings: &AutoscalingSettings,
@@ -140,10 +302,13 @@ pub fn validate(
         return Err(ControlError::new("INVALID_AUTOSCALING_LIMITS"));
     }
     if !settings.enabled {
+        if config.is_some() {
+            return Err(ControlError::new("DEPLOYMENT_REQUIRES_AUTOSCALING"));
+        }
         return Ok(());
     }
     let config = config.ok_or_else(|| ControlError::new("DEPLOYMENT_CONFIGURATION_REQUIRED"))?;
-    if config.machines.is_empty() || settings.max_workers == 0 {
+    if settings.max_workers == 0 {
         return Err(ControlError::new("NO_MANAGED_WORKER_CAPACITY"));
     }
     let safe = |s: &str| {
@@ -160,47 +325,119 @@ pub fn validate(
                 )
             })
     };
-    let mut ids = std::collections::BTreeSet::new();
-    let mut locations = std::collections::BTreeSet::new();
-    for m in &config.machines {
-        if !safe(&m.id)
-            || !ids.insert(&m.id)
-            || !locations.insert((&m.ssh_target, &m.work_directory))
-            || !absolute_clean(&m.helper)
-            || !absolute_clean(&m.work_directory)
-            || m.ssh_identity_file
-                .as_ref()
-                .is_some_and(|p| !absolute_clean(p))
-            || m.work_directory.components().count() < 3
-            || m.port_start == 0
-            || m.port_end < m.port_start
-            || m.worker_host.parse::<std::net::IpAddr>().is_err()
-            || m.worker_host
-                .chars()
-                .any(|c| !c.is_ascii_alphanumeric() && !".-:".contains(c))
-            || m.ssh_target.as_ref().is_some_and(|s| {
-                s.is_empty()
-                    || s.starts_with('-')
-                    || s.chars()
-                        .any(|c| !c.is_ascii_alphanumeric() && !"@._-:".contains(c))
-            })
-        {
-            return Err(ControlError::new("INVALID_DEPLOYMENT_MACHINE"));
+    match config {
+        DeploymentConfiguration::Systemd {
+            machines,
+            program,
+            program_digest,
+            ..
+        } => {
+            if machines.is_empty() || !absolute_clean(program) || !valid_digest(program_digest) {
+                return Err(ControlError::new("INVALID_SYSTEMD_DEPLOYMENT"));
+            }
+            let mut ids = std::collections::BTreeSet::new();
+            let mut locations = std::collections::BTreeSet::new();
+            for m in machines {
+                if !safe(&m.id)
+                    || !ids.insert(&m.id)
+                    || !locations.insert((&m.ssh_target, &m.work_directory))
+                    || !absolute_clean(&m.helper)
+                    || !absolute_clean(&m.work_directory)
+                    || m.ssh_identity_file
+                        .as_ref()
+                        .is_some_and(|p| !absolute_clean(p))
+                    || m.work_directory.components().count() < 3
+                    || m.port_start == 0
+                    || m.port_end < m.port_start
+                    || m.worker_host.parse::<std::net::IpAddr>().is_err()
+                    || m.worker_host
+                        .chars()
+                        .any(|c| !c.is_ascii_alphanumeric() && !".-:".contains(c))
+                    || m.ssh_target.as_ref().is_some_and(|s| {
+                        s.is_empty()
+                            || s.starts_with('-')
+                            || s.chars()
+                                .any(|c| !c.is_ascii_alphanumeric() && !"@._-:".contains(c))
+                    })
+                {
+                    return Err(ControlError::new("INVALID_DEPLOYMENT_MACHINE"));
+                }
+                fits(&m.resource_capacity, &[])?;
+            }
         }
-        fits(&m.resource_capacity, &[])?;
+        DeploymentConfiguration::Kubernetes {
+            namespace,
+            image,
+            service_account,
+            storage_class,
+            worker_port,
+            api_server,
+            token_file,
+            ca_certificate,
+            ..
+        } => {
+            let dns_name = |name: &str| {
+                !name.is_empty()
+                    && name.len() <= 253
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || ".-".contains(c))
+                    && name
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                    && name
+                        .as_bytes()
+                        .last()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+            };
+            if !dns_name(namespace)
+                || !dns_name(service_account)
+                || !dns_name(storage_class)
+                || *worker_port == 0
+                || !image.contains("@sha256:")
+                || image.rsplit_once("@sha256:").is_none_or(|(_, digest)| {
+                    digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                || api_server
+                    .as_ref()
+                    .is_some_and(|url| !url.starts_with("https://"))
+                || token_file
+                    .as_ref()
+                    .is_some_and(|path| !absolute_clean(path))
+                || ca_certificate
+                    .as_ref()
+                    .is_some_and(|path| !absolute_clean(path))
+            {
+                return Err(ControlError::new("INVALID_KUBERNETES_DEPLOYMENT"));
+            }
+        }
     }
-    let t = &config.worker;
-    if !absolute_clean(&t.program)
-        || !t.program_digest.starts_with("sha256:")
-        || t.program_digest.len() != 71
-        || !t.program_digest.as_bytes()[7..]
-            .iter()
-            .all(|b| b.is_ascii_hexdigit())
-        || t.config["capacity"].as_u64().unwrap_or(0) == 0
+    let t = config.worker();
+    if t.config["capacity"].as_u64().unwrap_or(0) == 0
+        || matches!(config, DeploymentConfiguration::Systemd { machines, .. } if machines.iter().any(|machine| machine.worker_host.parse::<std::net::IpAddr>().is_ok_and(|address| !address.is_loopback())))
+            && t.config["tls"].is_null()
+        || matches!(config, DeploymentConfiguration::Kubernetes { .. })
+            && (t.config["tls"].is_null()
+                || t.config["dispatch_key_file"]
+                    .as_str()
+                    .is_none_or(|path| !absolute_clean(std::path::Path::new(path)))
+                || ["certificate", "private_key"].iter().any(|field| {
+                    t.config["tls"][*field]
+                        .as_str()
+                        .is_none_or(|path| !absolute_clean(std::path::Path::new(path)))
+                }))
     {
         return Err(ControlError::new("INVALID_WORKER_TEMPLATE"));
     }
-    for generated in ["worker_id", "listen", "endpoint", "database", "token_file"] {
+    for generated in [
+        "worker_id",
+        "listen",
+        "endpoint",
+        "database",
+        "files",
+        "token_file",
+    ] {
         if t.config.get(generated).is_some() {
             return Err(ControlError::new("GENERATED_WORKER_FIELD_IN_TEMPLATE"));
         }
@@ -342,4 +579,38 @@ pub fn additional_workers(
         }
     }
     Ok(added)
+}
+
+/// Number of launch intents that may be created during this reconciliation.
+/// Minimum capacity is immediate; queued demand must first pass its delay.
+pub fn scale_up_count(
+    settings: &AutoscalingSettings,
+    active_workers: usize,
+    starting_workers: usize,
+    additional_workers_needed: usize,
+    demand_matured: bool,
+) -> usize {
+    let minimum_gap = settings.min_workers.saturating_sub(active_workers);
+    let demand = if demand_matured {
+        additional_workers_needed
+    } else {
+        0
+    };
+    minimum_gap
+        .max(demand)
+        .min(settings.max_workers.saturating_sub(active_workers))
+        .min(
+            settings
+                .max_starting_workers
+                .saturating_sub(starting_workers),
+        )
+}
+
+/// actual removals = min(eligible workers, current managed workers - min_workers)
+pub fn scale_down_count(
+    settings: &AutoscalingSettings,
+    current_managed_workers: usize,
+    eligible_workers: usize,
+) -> usize {
+    eligible_workers.min(current_managed_workers.saturating_sub(settings.min_workers))
 }

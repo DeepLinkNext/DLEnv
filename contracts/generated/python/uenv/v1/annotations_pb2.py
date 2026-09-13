@@ -25,7 +25,7 @@ _sym_db = _symbol_database.Default()
 from google.protobuf import descriptor_pb2 as google_dot_protobuf_dot_descriptor__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x19uenv/v1/annotations.proto\x12\x07uenv.v1\x1a google/protobuf/descriptor.proto:3\n\nfield_rule\x12\x1d.google.protobuf.FieldOptions\x18\xb9\x8e\x03 \x01(\t:1\n\x08required\x12\x1d.google.protobuf.FieldOptions\x18\xba\x8e\x03 \x01(\x08:7\n\x0cmessage_rule\x12\x1f.google.protobuf.MessageOptions\x18\xbb\x8e\x03 \x01(\t:;\n\x10\x65xtension_schema\x12\x1f.google.protobuf.MessageOptions\x18\xbc\x8e\x03 \x01(\x08:6\n\njson_value\x12\x1d.google.protobuf.FieldOptions\x18\xc2\x8e\x03 \x01(\x08\x88\x01\x01\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x19uenv/v1/annotations.proto\x12\x07uenv.v1\x1a google/protobuf/descriptor.proto:3\n\nfield_rule\x12\x1d.google.protobuf.FieldOptions\x18\xb9\x8e\x03 \x01(\t:1\n\x08required\x12\x1d.google.protobuf.FieldOptions\x18\xba\x8e\x03 \x01(\x08:7\n\x0cmessage_rule\x12\x1f.google.protobuf.MessageOptions\x18\xbb\x8e\x03 \x01(\t:;\n\x10\x65xtension_schema\x12\x1f.google.protobuf.MessageOptions\x18\xbc\x8e\x03 \x01(\x08:3\n\njson_value\x12\x1d.google.protobuf.FieldOptions\x18\xc2\x8e\x03 \x01(\x08\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)

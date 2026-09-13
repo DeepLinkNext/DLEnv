@@ -66,6 +66,10 @@ impl Autoscaler {
             .iter()
             .filter(|i| matches!(i.state, InstanceState::Starting | InstanceState::Running))
             .count();
+        let starting = instances
+            .iter()
+            .filter(|i| i.state == InstanceState::Starting)
+            .count();
         let needed = additional_workers(&plans, &snapshots, &instances, &self.registration, now)?;
         let since = self
             .manager
@@ -73,10 +77,9 @@ impl Autoscaler {
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
             .demand_since(&self.owner, needed > 0, now)?;
-        let minimum = self.settings.min_workers.saturating_sub(active);
         let matured =
             since.is_some_and(|t| now.saturating_sub(t) >= self.settings.scale_up_delay_ms);
-        let count = minimum.max(if matured { needed } else { 0 });
+        let count = scale_up_count(&self.settings, active, starting, needed, matured);
         if count > 0 {
             let launched = self
                 .manager
@@ -96,18 +99,20 @@ impl Autoscaler {
         }
         // Do not remove useful capacity while compatible work waits, including tasks
         // too large for the fixed template; unrelated incompatible tasks do not block.
-        for i in instances
+        let mut removable = instances
             .iter()
             .filter(|i| i.state == InstanceState::Running)
-        {
-            if i.idle_since_ms
-                .is_none_or(|t| now.saturating_sub(t) < self.settings.scale_down_idle_ms)
-                || plans
-                    .iter()
-                    .any(|p| crate::domain::resource_fit::compatible(&i.registration, p))
-            {
-                continue;
-            }
+            .filter(|i| {
+                i.idle_since_ms
+                    .is_some_and(|t| now.saturating_sub(t) >= self.settings.scale_down_idle_ms)
+                    && !plans
+                        .iter()
+                        .any(|p| crate::domain::resource_fit::compatible(&i.registration, p))
+            })
+            .collect::<Vec<_>>();
+        removable.sort_by_key(|worker| (worker.idle_since_ms, worker.worker_id.as_str()));
+        let removal_count = scale_down_count(&self.settings, active, removable.len());
+        for i in removable.into_iter().take(removal_count) {
             self.manager
                 .renew(&self.owner, self.manager.clock.unix_time_ms())?;
             self.manager

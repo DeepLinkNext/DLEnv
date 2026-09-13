@@ -72,13 +72,16 @@ fn run_episode(with_tools: bool, scope: &str) {
             .unwrap(),
     )
     .unwrap();
-    let paths = std::env::join_paths([
+    let mut python_paths = vec![
         root.join("python/uenv_sdk/src"),
         root.join("python/uenv_worker/src"),
         root.join("tests/fixtures/hosts"),
         root.join("packages"),
-    ])
-    .unwrap();
+    ];
+    if let Some(site_packages) = std::env::var_os("UENV_INTEGRATION_SITE_PACKAGES") {
+        python_paths.push(site_packages.into());
+    }
+    let paths = std::env::join_paths(python_paths).unwrap();
     let spawn = |role: &str| {
         let mut command = Command::new(
             std::env::var("UENV_INTEGRATION_PYTHON").unwrap_or_else(|_| "python".into()),
