@@ -2,18 +2,22 @@ import re
 import shutil
 import tarfile
 import tempfile
-import time
 from pathlib import Path
 
-from uenv.sdk import Environment, Observation, structured_part
+from uenv.sdk import Environment, Observation, TaskSpec, structured_part
 
 
 class SweLiteEnvironment(Environment):
     """Prepare the exact repository inside the selected Backend session."""
 
-    def reset(self, task, context) -> Observation:
-        context.check()
-        prepare_repository(task, context, image_path="/testbed")
+    def reset(self, task: TaskSpec, *, seed: int) -> Observation:
+        # task/seed 由 Worker 传入，作者只实现仓库准备和初始观察。
+        # task.input 是 models.py:SweLiteInput，包含题目、起始提交、工作区路径及公开资源。
+        # prepare_repository 使用系统提供的 self.session 执行命令，
+        # 使用 self.artifacts 读取归档；没有归档时使用镜像内的 /testbed 仓库。
+        # Backend 已由系统准备；本函数不创建容器，也不运行隐藏测试。
+
+        prepare_repository(task, self.session, self.artifacts, image_path="/testbed")
         input_data = task.input
         return Observation(content=[structured_part(input_data)])
 
@@ -29,8 +33,8 @@ def copy_contents(source, destination):
             shutil.copy2(entry, target, follow_symlinks=False)
 
 
-def prepare_repository(task, context, *, image_path):
-    context.check()
+def prepare_repository(task, session, artifacts, *, image_path):
+
     if shutil.which("git") is None:
         from uenv.sdk.errors import RpcError
 
@@ -39,18 +43,17 @@ def prepare_repository(task, context, *, image_path):
     if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base):
         raise ValueError("REPOSITORY_REQUIRES_EXACT_COMMIT")
     destination = Path(task.input.workspace_path)
-    destination = (context.session.workspace / destination).resolve()
-    if not destination.is_relative_to(context.session.workspace):
+    destination = (session.workspace / destination).resolve()
+    if not destination.is_relative_to(session.workspace):
         raise ValueError("REPOSITORY_PATH_OUTSIDE_WORKSPACE")
     destination.mkdir(parents=True, exist_ok=True)
     assets = task.input.runtime_assets
     if assets:
         for reference in assets:
-            context.check()
             if reference["media_type"] not in {"application/x-tar", "application/gzip"}:
                 raise ValueError("REPOSITORY_ASSET_REQUIRES_TAR")
-            with tempfile.TemporaryFile(dir=context.session.workspace) as data:
-                context.artifacts.copy_artifact(reference, data)
+            with tempfile.TemporaryFile(dir=session.workspace) as data:
+                artifacts.copy_artifact(reference, data)
                 data.seek(0)
                 with tarfile.open(fileobj=data, mode="r:*") as archive:
                     archive.extractall(destination, filter="data")
@@ -59,7 +62,7 @@ def prepare_repository(task, context, *, image_path):
         if not (source / ".git").exists():
             raise ValueError("REPOSITORY_NOT_PREPARED_IN_RUNTIME")
         copy_contents(source, destination)
-    context.check()
+
     command = [
         "git",
         "-c",
@@ -72,17 +75,14 @@ def prepare_repository(task, context, *, image_path):
         ["clean", "-fdx"],
         ["rev-parse", "HEAD"],
     ):
-        remaining = max(1, int((context.deadline - time.monotonic()) * 1000))
-        result = context.session.run(
-            command + arguments, remaining, cwd=str(destination)
-        )
+
+        result = session.run(command + arguments, cwd=str(destination))
         if result["exit_code"] != 0:
             raise ValueError("REPOSITORY_PREPARATION_FAILED")
     if result["stdout"].decode().strip().lower() != base.lower():
         raise ValueError("REPOSITORY_COMMIT_MISMATCH")
     for argv in getattr(task.input, "setup_argv", []):
-        remaining = max(1, int((context.deadline - time.monotonic()) * 1000))
-        result = context.session.run(argv, remaining, cwd=str(destination))
+        result = session.run(argv, cwd=str(destination))
         if result["exit_code"] != 0:
             raise ValueError("REPOSITORY_SETUP_FAILED")
     return destination

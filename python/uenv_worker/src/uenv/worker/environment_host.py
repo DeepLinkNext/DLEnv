@@ -1,10 +1,9 @@
 """Environment lifecycle inside the task process; ComponentHost owns tools."""
 
-import time
-
-from uenv.sdk import EnvironmentContext, task_from_wire, to_wire
+from uenv.sdk import task_from_wire, to_wire
 
 from .rpc import RpcError
+from .session import environment_operation
 
 
 class EnvironmentHost:
@@ -13,7 +12,6 @@ class EnvironmentHost:
         self.package, self.component, self.registry = package, component, registry
         self.session, self.artifacts = session, artifacts
         self.environment = None
-        self.context = None
         self.tools = None  # Assigned the one task ToolHost by ComponentHost.
         self._reset = False
         self._closed = False
@@ -31,7 +29,7 @@ class EnvironmentHost:
         }
 
     def prepare(self, params):
-        if self.environment is not None or params["dataset_package"] != self.component:
+        if self._closed or self.environment is not None or params["dataset_package"] != self.component:
             raise RpcError("ENVIRONMENT_PACKAGE_MISMATCH")
         if self.session is None:
             from .session import SandboxSession
@@ -51,40 +49,30 @@ class EnvironmentHost:
         if config["schema_ref"] != expected:
             raise RpcError("ENVIRONMENT_CONFIG_SCHEMA_MISMATCH")
         self.registry.validate("TypedConfig", config)
-        self.environment = self.package["environment"](config["data"])
-
-    def _context(self, remaining, seed=None):
-        seed = self.context.seed if seed is None and self.context else seed
-        self.context = EnvironmentContext(
-            self.registry,
-            self.artifacts,
-            lambda: False,
-            time.monotonic() + remaining / 1000,
-            seed,
-            self.session,
+        self.environment = self.package["environment"](
+            config["data"], session=self.session, artifacts=self.artifacts
         )
-        return self.context
 
     def reset(self, params):
-        if self.environment is None or self._reset:
+        if self._closed or self.environment is None or self._reset:
             raise RpcError("ENVIRONMENT_RESET_STATE_INVALID")
         self.registry.validate("TaskSpec", params["task"])
         task = task_from_wire(params["task"], self.package["input_model"])
         self._reset = True
-        result = to_wire(
-            self.environment.reset(
-                task, self._context(params["remaining_timeout_ms"], params["seed"])
+        with environment_operation(params["remaining_timeout_ms"]):
+            result = to_wire(
+                self.environment.reset(task, seed=params["seed"])
             )
-        )
         self.registry.validate("Observation", result)
         return result
 
     def state_snapshot(self, params):
+        if self.environment is None or not self._reset or self._closed:
+            raise RpcError("ENVIRONMENT_RESET_STATE_INVALID")
         if self.tools is None or not self.tools.frozen:
             raise RpcError("TOOLS_NOT_FROZEN")
-        state = self.environment.state_snapshot(
-            self._context(params["remaining_timeout_ms"])
-        )
+        with environment_operation(params["remaining_timeout_ms"]):
+            state = self.environment.state_snapshot()
         result = to_wire(state)
         if result is not None:
             expected = self.package.get("state_model")
@@ -100,8 +88,7 @@ class EnvironmentHost:
             if self.session is not None:
                 self.session.freeze_tools()
             if self.environment is not None:
-                self.environment.close(
-                    self._context(5000, seed=self.context.seed if self.context else 0)
-                )
+                with environment_operation(5000):
+                    self.environment.close()
         finally:
             self._closed = True

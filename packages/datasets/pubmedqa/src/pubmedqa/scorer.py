@@ -4,7 +4,6 @@ from uenv.sdk import (
     ScoreInput,
     Scorer,
     ScoreResult,
-    ScoringContext,
     binary_score,
     read_reference_text,
 )
@@ -61,6 +60,6 @@ def score_label(answer, private_data, aliases, phrases, words):
 class PubmedqaScorer(Scorer):
     """Dataset-specific scoring; reuse rule functions without intermediate bases."""
 
-    def score(self, request: ScoreInput, context: ScoringContext) -> ScoreResult:
+    def score(self, request: ScoreInput) -> ScoreResult:
         answer, private_data = read_reference_text(request)
         return score_pubmedqa(answer, private_data)

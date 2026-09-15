@@ -8,8 +8,10 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from uenv.worker.session import SandboxSession as Session
+from uenv.worker.session import environment_operation
 
 
 @unittest.skipUnless(os.name == "posix", "Runtime sessions use Linux process isolation")
@@ -21,6 +23,35 @@ class SessionTests(unittest.TestCase):
     def tearDown(self):
         self.session.freeze_tools()
         self.directory.cleanup()
+
+    def test_commands_share_budget_and_cannot_extend_it(self):
+        with self.assertRaisesRegex(TimeoutError, "EPISODE_TIMEOUT"):
+            with environment_operation(150):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    self.session.run([sys.executable, "-c", "import time; time.sleep(5)"], 10000)
+        self.assertEqual(self.session._processes, set())
+        # An omitted command timeout uses the lifecycle budget.
+        with environment_operation(2000):
+            result = self.session.run([sys.executable, "-c", "print('ok')"])
+        self.assertEqual(result["stdout"], b"ok\n")
+        with self.assertRaisesRegex(ValueError, "SESSION_COMMAND_TIMEOUT_REQUIRED"):
+            self.session.run([sys.executable, "-c", "pass"])
+
+    def test_expired_budget_rejects_next_command_and_file_write(self):
+        clock = [100.0]
+        with patch("uenv.worker.session.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(TimeoutError, "EPISODE_TIMEOUT"):
+                with environment_operation(1000):
+                    self.session.write_file("first", b"ok")
+                    clock[0] += 2
+                    with self.assertRaisesRegex(TimeoutError, "EPISODE_TIMEOUT"):
+                        self.session.write_file("late", b"bad")
+                    with patch("uenv.worker.session.subprocess.Popen") as launch:
+                        with self.assertRaisesRegex(TimeoutError, "EPISODE_TIMEOUT"):
+                            self.session.run([sys.executable, "-c", "pass"], 10000)
+                        launch.assert_not_called()
+        self.assertFalse((Path(self.directory.name) / "late").exists())
+        self.session.write_file("after", b"new operation")
 
     def test_collects_both_streams_without_pipe_deadlock(self):
         result = self.session.run(

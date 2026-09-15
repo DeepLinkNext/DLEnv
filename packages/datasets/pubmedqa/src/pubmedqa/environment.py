@@ -1,11 +1,14 @@
-from uenv.sdk import Environment, Observation, text_part
+from uenv.sdk import Environment, Observation, TaskSpec, text_part
 
 
 class PubmedqaEnvironment(Environment):
     """Dataset-specific initial observation."""
 
-    def reset(self, task, context) -> Observation:
-        context.check()
+    def reset(self, task: TaskSpec, *, seed: int) -> Observation:
+        # task/seed 由 Worker 传入，不需要数据集作者构造。
+        # task.input 是 models.py:PubmedqaInput；contexts 是摘要段落，instruction 是问题。
+        # 作者负责把公开信息组织成初始观察；标准答案不在 task 中，不在此处评分。
+
         input_data = task.input
         prompt = (
             "Read the abstract and answer yes, no, or maybe.\n"

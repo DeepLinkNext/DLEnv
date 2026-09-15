@@ -1,8 +1,8 @@
-from uenv.sdk import ScoreInput, Scorer, ScoreResult, ScoringContext, evaluate_tests
+from uenv.sdk import ScoreInput, Scorer, ScoreResult
 
 
 class SweLiteScorer(Scorer):
     """Dataset-specific scoring using the Worker-bound test execution function."""
 
-    def score(self, request: ScoreInput, context: ScoringContext) -> ScoreResult:
-        return evaluate_tests(request, context)
+    def score(self, request: ScoreInput) -> ScoreResult:
+        return self.evaluate_tests(request)

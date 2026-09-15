@@ -1,6 +1,6 @@
-from uenv.sdk import Scorer, evaluate_tests
+from uenv.sdk import Scorer
 
 
 class Gsm8kScorer(Scorer):
-    def score(self, request, context):
-        return evaluate_tests(request, context)
+    def score(self, request):
+        return self.evaluate_tests(request)

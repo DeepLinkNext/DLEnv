@@ -318,11 +318,35 @@ def validate_author_package(package: dict) -> list[str]:
                 f"{role} must be a concrete direct subclass of {base.__name__}"
             )
     evaluation = package.get("evaluation")
+    scorer = package.get("scorer")
+    if scorer is not None:
+        inspect.signature(scorer).bind(
+            {}, run_tests=object(), read_artifact=object(), read_trajectory=object()
+        )
+        if (inspect.iscoroutinefunction(scorer.score)
+                or inspect.isgeneratorfunction(scorer.score)
+                or inspect.isasyncgenfunction(scorer.score)):
+            raise TypeError("Scorer.score must be synchronous")
+        inspect.signature(scorer.score).bind(object(), object())
     if evaluation is not None:
-        if not inspect.isfunction(evaluation) or inspect.iscoroutinefunction(evaluation) or inspect.isgeneratorfunction(evaluation):
+        if (not inspect.isfunction(evaluation) or inspect.iscoroutinefunction(evaluation)
+                or inspect.isgeneratorfunction(evaluation) or inspect.isasyncgenfunction(evaluation)):
             raise TypeError("evaluation must be a function")
         inspect.signature(evaluation).bind(object(), object())
     environment = package.get("environment")
+    if environment is not None:
+        # Catch stale author APIs during package validation, before scheduling.
+        inspect.signature(environment).bind({}, session=object(), artifacts=object())
+        for method, args, kwargs in (
+            ("reset", (object(), object()), {"seed": 0}),
+            ("state_snapshot", (object(),), {}),
+            ("close", (object(),), {}),
+        ):
+            function = getattr(environment, method)
+            if (inspect.iscoroutinefunction(function) or inspect.isgeneratorfunction(function)
+                    or inspect.isasyncgenfunction(function)):
+                raise TypeError(f"Environment.{method} must be synchronous")
+            inspect.signature(function).bind(*args, **kwargs)
     if environment is not None and any(
         name in environment.__dict__ for name in ("step", "parse_action")
     ):

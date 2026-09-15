@@ -1,8 +1,8 @@
 # SWE-Pro 的实际测试执行和日志判定逻辑，由 dataset.yaml 的 evaluation 入口登记。
-# Scorer 调用 SDK.evaluate_tests 后，经 Worker/Runtime 转到私有测试进程 TestHost，
+# Scorer 调用 self.evaluate_tests 后，经 Worker/Runtime 转到私有测试进程 TestHost，
 # TestHost.run 再调用本文件 evaluate(request, context)。这里不直接接收模型调用。
 # request 是 TestExecutionRequest 字典，context 是 TestHost 提供的执行/读文件接口；
-# 它们不同于 scorer.py 接收的 ScoreInput 和 ScoringContext。
+# 它们不同于 scorer.py 接收的 ScoreInput；测试进程的执行接口由 TestHost 单独提供。
 # 流程：复制仓库 → 恢复基准版本 → 应用候选补丁 → 应用隐藏测试 → 跑测试 → 判定结果。
 
 import re

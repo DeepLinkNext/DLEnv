@@ -7,20 +7,23 @@ import re
 import shutil
 import tarfile
 import tempfile
-import time
 from pathlib import Path
 
-from uenv.sdk import Environment, Observation, structured_part
+from uenv.sdk import Environment, Observation, TaskSpec, structured_part
 
 
 class SweProEnvironment(Environment):
     """Prepare the exact repository inside the selected Backend session."""
 
-    def reset(self, task, context) -> Observation:
-        # context 提供任务期限、文件读取接口和当前 Backend 会话。
-        context.check()
+    def reset(self, task: TaskSpec, *, seed: int) -> Observation:
+        # task/seed 均由 Worker 传入，数据集作者只需实现函数体。
+        # task.input 是 models.py:SweProInput，包含题目、起始提交、工作区路径及公开资源。
+        # prepare_repository 使用系统提供的 self.session 执行命令，
+        # 使用 self.artifacts 读取归档；超时由系统统一控制。
+        # 作者负责准备仓库并返回初始观察，不需要实现上述系统接口或创建 Backend。
+
         # 有 runtime_assets 时从归档准备仓库；否则读取 SWE-Pro 镜像内的 /app。
-        prepare_repository(task, context, image_path="/app")
+        prepare_repository(task, self.session, self.artifacts, image_path="/app")
         input_data = task.input
         # 返回整个公开输入的结构化内容，而不仅是一段题目文字。
         return Observation(content=[structured_part(input_data)])
@@ -39,9 +42,9 @@ def copy_contents(source, destination):
             shutil.copy2(entry, target, follow_symlinks=False)
 
 
-def prepare_repository(task, context, *, image_path):
+def prepare_repository(task, session, artifacts, *, image_path):
     # 仓库准备依赖执行环境中的 git；缺少工具属于运行环境错误。
-    context.check()
+
     if shutil.which("git") is None:
         from uenv.sdk.errors import RpcError
 
@@ -52,19 +55,18 @@ def prepare_repository(task, context, *, image_path):
         raise ValueError("REPOSITORY_REQUIRES_EXACT_COMMIT")
     # 将任务路径解析到当前会话中，并拒绝指向工作区之外的路径。
     destination = Path(task.input.workspace_path)
-    destination = (context.session.workspace / destination).resolve()
-    if not destination.is_relative_to(context.session.workspace):
+    destination = (session.workspace / destination).resolve()
+    if not destination.is_relative_to(session.workspace):
         raise ValueError("REPOSITORY_PATH_OUTSIDE_WORKSPACE")
     destination.mkdir(parents=True, exist_ok=True)
     assets = task.input.runtime_assets
     if assets:
         # 从系统文件接口读取归档；不把 ArtifactRef 当作任意 URL 自行下载。
         for reference in assets:
-            context.check()
             if reference["media_type"] not in {"application/x-tar", "application/gzip"}:
                 raise ValueError("REPOSITORY_ASSET_REQUIRES_TAR")
-            with tempfile.TemporaryFile(dir=context.session.workspace) as data:
-                context.artifacts.copy_artifact(reference, data)
+            with tempfile.TemporaryFile(dir=session.workspace) as data:
+                artifacts.copy_artifact(reference, data)
                 data.seek(0)
                 with tarfile.open(fileobj=data, mode="r:*") as archive:
                     # 使用 tarfile 的 data 过滤器，限制越界路径、危险链接等归档成员。
@@ -75,7 +77,7 @@ def prepare_repository(task, context, *, image_path):
         if not (source / ".git").exists():
             raise ValueError("REPOSITORY_NOT_PREPARED_IN_RUNTIME")
         copy_contents(source, destination)
-    context.check()
+
     # 指定受信任仓库目录，并禁用 Git 钩子，避免准备过程触发仓库附带的钩子程序。
     command = [
         "git",
@@ -91,18 +93,15 @@ def prepare_repository(task, context, *, image_path):
         ["rev-parse", "HEAD"],
     ):
         # 每条命令使用本次任务的剩余时间，不重新获得一份完整超时预算。
-        remaining = max(1, int((context.deadline - time.monotonic()) * 1000))
-        result = context.session.run(
-            command + arguments, remaining, cwd=str(destination)
-        )
+
+        result = session.run(command + arguments, cwd=str(destination))
         if result["exit_code"] != 0:
             raise ValueError("REPOSITORY_PREPARATION_FAILED")
     if result["stdout"].decode().strip().lower() != base.lower():
         raise ValueError("REPOSITORY_COMMIT_MISMATCH")
     # 仓库恢复完成后执行公开的准备命令，例如安装项目依赖。
     for argv in getattr(task.input, "setup_argv", []):
-        remaining = max(1, int((context.deadline - time.monotonic()) * 1000))
-        result = context.session.run(argv, remaining, cwd=str(destination))
+        result = session.run(argv, cwd=str(destination))
         if result["exit_code"] != 0:
             raise ValueError("REPOSITORY_SETUP_FAILED")
     return destination

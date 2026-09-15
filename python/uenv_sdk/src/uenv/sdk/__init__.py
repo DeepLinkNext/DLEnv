@@ -4,7 +4,6 @@ from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import dataclass, field, fields
 from typing import Callable
-import time
 import json
 import hashlib
 from .modeling import (
@@ -58,10 +57,23 @@ class PreparedSample:
 class TaskSpec:
     """Typed component view; transport-only digest and envelope stay hidden."""
 
+    # 这是数据集作者在 reset(task, seed=...) 中收到的任务对象，不需要作者自行构造。
+    # Adapter 先产生 PreparedSample，SDK 组装传输数据，Worker 校验后还原成本对象。
+    # 把它当作只读任务输入使用；标准答案、隐藏测试等 private_data 不在这里。
+    # 最常用的是 task.input；其具体类型由本数据集 models.py 的公开输入模型决定。
+
+    # 系统生成的任务标识，供追踪和关联使用；不是一次执行的 episode_id。
     task_id: str
+    # 数据来源标识：id（数据集 ID）、revision（固定数据版本）、split（划分）、
+    # subset（子集，未指定时为空字符串）。由准备流程传入，不在 reset 中重新选择。
     dataset: dict
+    # Adapter 提供的样本编号，用于定位该数据版本中的一条题目。
     sample_id: str
+    # Adapter 填写的公开输入。例：GSM8K 为 Gsm8kInput，SWE-Pro 为 SweProInput。
+    # 使用 task.input.instruction 等模型属性，不需要手动解开传输层的 schema_ref/data。
     input: UEnvModel
+    # 可选的样本运行资源声明；当前有值时为 {"image": "镜像名@sha256:摘要"}。
+    # None 表示样本未单独指定。实际资源选择由系统完成，这不是启动 Backend 的接口。
     runtime: dict | None = None
 
 
@@ -122,37 +134,36 @@ class Observation:
     episode_truncated: bool = False
 
 
-@dataclass(frozen=True)
-class EnvironmentContext:
-    registry: SchemaRegistry
-    artifacts: object
-    cancelled: Callable[[], bool]
-    deadline: float
-    seed: int
-    session: Session
-
-    def check(self):
-        if self.cancelled():
-            raise RuntimeError('EPISODE_CANCELLED')
-        if time.monotonic() >= self.deadline:
-            raise TimeoutError('EPISODE_TIMEOUT')
-
-
 class Environment(ABC):
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, *, session: Session, artifacts: object):
+        # 系统创建环境时一次性提供配置和执行能力，作者通常无需重写构造函数。
+        # 这里不保存 task、seed 或截止时间；它们属于每一次调用。
         if not isinstance(config, dict):
             raise TypeError('Environment config must be an object')
         self.config = deepcopy(config)
+        # 已准备好的工作区接口：workspace、read_file、write_file、run。
+        # 它操作当前后端内的任务工作区，不负责选择或创建容器。
+        self.session = session
+        # 系统管理的文件引用：read_artifact(ref)、copy_artifact(ref, output)、
+        # put_bytes(content, media_type)。只允许访问本任务公开材料，不含私有答案。
+        self.artifacts = artifacts
 
     @abstractmethod
-    def reset(self, task: TaskSpec, context: EnvironmentContext) -> Observation:
-        """TaskSpec contains only public input and identity; no scoring material references."""
+    def reset(self, task: TaskSpec, *, seed: int) -> Observation:
+        """Initialize this task and return the Agent's first observation."""
+        # 【必须实现】task.input 是本数据集公开输入模型；seed 是本次随机种子。
+        # 纯问答返回题目；需准备工作区时调用 self.session / self.artifacts。
+        # self.session.run(argv) 自动使用本次调用剩余预算，不要求作者计算截止时间。
+        # Worker 负责输入/输出校验和运行限制；这里不调用模型、评分或调度后端。
 
-    def state_snapshot(self, context: EnvironmentContext) -> UEnvModel | None:
+    def state_snapshot(self) -> UEnvModel | None:
+        # 【可选实现】工具冻结后，返回包内登记的评分所需状态模型。
+        # 使用同一个环境实例保存的状态；没有额外状态则保留默认 None。
         return None
 
-    def close(self, context: EnvironmentContext):
+    def close(self):
         """Optional plugin cleanup; Worker still owns underlying resources."""
+        # 【可选实现】释放作者自己创建的连接等；底层容器和进程仍由系统回收。
 
 
 class AgentRuntimeError(RuntimeError):
@@ -253,50 +264,47 @@ class ScoreResult:
 binary_score = ScoreResult.binary
 
 
-@dataclass(frozen=True)
-class ScoringContext:
-    deadline: float
-    registry: SchemaRegistry
-    cancelled: Callable[[], bool]
-    run_tests: Callable | None = None
-    read_artifact: Callable | None = None
-
-    def check(self):
-        if self.cancelled():
-            raise RuntimeError('EPISODE_CANCELLED')
-        if time.monotonic() >= self.deadline:
-            raise TimeoutError('SCORER_TIMEOUT')
-
-    def remaining_timeout_ms(self) -> int:
-        self.check()
-        return max(1, int((self.deadline - time.monotonic()) * 1000))
-
-
-def read_scoring_trajectory(request: ScoreInput, context: ScoringContext) -> list[dict]:
-    """Use the same loader as collection/training, with a scoring checkpoint."""
-    from .trajectory import load_trajectory
-    if context.read_artifact is None:
-        raise RuntimeError('Worker-bound trajectory reader is unavailable')
-    def read(reference):
-        context.check()
-        return context.read_artifact(reference)
-    manifest, events = load_trajectory(request.trajectory_ref, read, context.registry,
-        identity={'task_id': request.task.task_id})
-    if manifest['trajectory_status'] != 'scoring_checkpoint':
-        raise ValueError('Expected this task scoring checkpoint')
-    context.check()
-    return events
-
-
 class Scorer(ABC):
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, *, run_tests: Callable,
+                 read_artifact: Callable, read_trajectory: Callable):
+        # Worker 创建评分器时提供能力；普通作者沿用基类构造函数即可。
+        # 这些接口只在本次评分期间有效，不提供 Agent 的可写工作区或容器管理权限。
         if not isinstance(config, dict):
             raise TypeError('Scorer config must be an object')
         self.config = deepcopy(config)
+        self._run_tests = run_tests
+        self._read_artifact = read_artifact
+        self._read_trajectory = read_trajectory
 
     @abstractmethod
-    def score(self, request: ScoreInput, context: ScoringContext) -> ScoreResult:
-        """Evaluate frozen text/files/state/trace, with optional reference material."""
+    def score(self, request: ScoreInput) -> ScoreResult:
+        """Score the submitted answer, state and trajectory using optional reference data."""
+        # 【必须实现】只接收本次评分数据，不再接收系统 context。
+        # 简单任务直接比较答案；测试评分或过程评分按需使用下面的系统方法。
+        # 超时、取消、协议校验和文件授权由 Worker/Runtime 负责。
+
+    def run_tests(self, request: ScoreInput) -> dict:
+        """Run isolated tests and return a validated TestExecutionResult."""
+        # 系统构造测试请求并检查返回报告；作者可按业务规则解释报告、计算分数。
+        return self._run_tests(request)
+
+    def read_artifact(self, reference: dict) -> bytes:
+        """Read a file authorized for this scoring request, including private material."""
+        return self._read_artifact(reference)
+
+    def read_trajectory(self, request: ScoreInput) -> list[dict]:
+        """Read and validate this task's recorded scoring checkpoint events."""
+        # 返回统一轨迹事件，可按 generation_id 计算过程奖励，不生成新回答。
+        return self._read_trajectory(request)
+
+    def evaluate_tests(self, request: ScoreInput) -> ScoreResult:
+        """Default test grading: convert a validated test report to a binary reward."""
+        # 与 run_tests 使用同一执行路径；这里只把测试报告转换为默认的 0/1 分数。
+        report = self.run_tests(request)
+        reward = float(report['success'])
+        return ScoreResult(report['success'], deepcopy(report.get('metrics',
+            [{'name':'resolved','value':reward,'unit':'ratio','direction':'higher'}])),
+            reward=reward, evidence=[deepcopy(report['report_ref'])])
 
 
 def read_reference_text(request: ScoreInput) -> tuple[str, dict]:
@@ -307,34 +315,6 @@ def read_reference_text(request: ScoreInput) -> tuple[str, dict]:
         raise ValueError('Text-only scorer cannot discard non-text answer parts')
     return ''.join(part['text'] for part in request.final_answer), request.private_data.model_dump()
 
-
-def evaluate_tests(request: ScoreInput, context: ScoringContext) -> ScoreResult:
-    """Run a Worker-bound test runner and validate its report; no model generation."""
-    context.check()
-    if context.run_tests is None:
-        raise RuntimeError('Worker-bound official test runner is unavailable')
-    if request.private_data is None or 'evaluation_plan' not in request.private_data.model_dump():
-        raise ValueError('Missing evaluation_plan')
-    evaluation_plan = request.private_data['evaluation_plan']
-    context.registry.validate('uenv://schemas/vnext/EvaluationPlan', evaluation_plan)
-    remaining_timeout_ms = min(evaluation_plan['timeout_ms'], context.remaining_timeout_ms())
-    if remaining_timeout_ms <= 0:
-        raise TimeoutError('TEST_EXECUTION_TIMEOUT')
-    command = {'final_answer':deepcopy(to_wire(request.final_answer)),
-               'private_data':model_to_envelope(request.private_data), 'remaining_timeout_ms':remaining_timeout_ms}
-    if request.state is not None:
-        command['state'] = model_to_envelope(request.state)
-    context.registry.validate('TestExecutionRequest', command)
-    report = context.run_tests(command)
-    context.registry.validate('TestExecutionResult',report)
-    if report['tests_passed'] > report['tests_run']:
-        raise ValueError('Passed tests exceed executed tests')
-    if report.get('status') != 'ok' or type(report.get('success')) is not bool:
-        raise ValueError('Test execution must complete and provide explicit success')
-    reward = float(report['success'])
-    return ScoreResult(report['success'], deepcopy(report.get('metrics',
-        [{'name':'resolved','value':reward,'unit':'ratio','direction':'higher'}])),
-        reward=reward, evidence=[deepcopy(report['report_ref'])])
 
 # User-defined tools use the same authoring API in independent and dataset packages.
 from .tools import tool

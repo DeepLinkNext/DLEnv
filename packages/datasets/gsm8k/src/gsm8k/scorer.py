@@ -11,7 +11,6 @@ from uenv.sdk import (
     ScoreInput,
     Scorer,
     ScoreResult,
-    ScoringContext,
     binary_score,
     read_reference_text,
 )
@@ -116,9 +115,9 @@ def score_gsm8k(answer, private_data):
 class Gsm8kScorer(Scorer):
     """Dataset-specific scoring; reuse rule functions without intermediate bases."""
 
-    def score(self, request: ScoreInput, context: ScoringContext) -> ScoreResult:
+    def score(self, request: ScoreInput) -> ScoreResult:
         # SDK 从统一请求中读取 final_answer 和 private_data：
         # 多个文本内容块按顺序拼接；没有私有答案或混入非文本内容块时会报错，避免静默丢数据。
-        # 本规则只需读取现有文本，所以不使用 context 发起测试或其他外部操作。
+        # 本规则只需读取现有文本，所以不需要调用测试或文件读取能力。
         answer, private_data = read_reference_text(request)
         return score_gsm8k(answer, private_data)

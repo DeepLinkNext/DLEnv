@@ -2,15 +2,16 @@
 # GSM8K 在这里所需的初始化就是提供题目；模型调用和多轮循环由所选 Agent 负责。
 # 评分由 Gsm8kScorer 负责，任务进程及执行环境的创建和回收由 Backend 负责。
 
-from uenv.sdk import Environment, Observation, text_part
+from uenv.sdk import Environment, Observation, TaskSpec, text_part
 
 
 class Gsm8kEnvironment(Environment):
     """Dataset-specific initial observation."""
 
-    def reset(self, task, context) -> Observation:
-        # context 是 Worker 提供的执行接口；开始处理前检查任务是否已取消或超时。
-        context.check()
+    def reset(self, task: TaskSpec, *, seed: int) -> Observation:
+        # task/seed 均由 Worker 传入，数据集作者只需实现函数体。
+        # 本数据集的 task.input 是 models.py:Gsm8kInput；instruction 是公开题目。
+
         # task.input 是准备阶段生成的 Gsm8kInput，只包含公开题目，不包含标准答案。
         input_data = task.input
         # text_part 把题目包装为统一的文本内容块；Observation 是 Agent 接收的初始反馈。
