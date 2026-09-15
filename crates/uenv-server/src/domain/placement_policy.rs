@@ -14,7 +14,7 @@ pub struct Candidate {
     pub registration: Value,
     pub effective_load: u64,
     pub projected_resource_utilization: DominantResourceUtilization,
-    pub image_ready: bool,
+    pub preparation_ready: bool,
 }
 pub fn rank_candidates(
     candidates: &[Candidate],
@@ -22,8 +22,8 @@ pub fn rank_candidates(
     after: Option<&str>,
 ) -> Vec<String> {
     let mut ranked = candidates.to_vec();
-    let consider_load =
-        strategy == PlacementStrategy::LeastLoaded || candidates.iter().any(|c| c.image_ready);
+    let consider_load = strategy == PlacementStrategy::LeastLoaded
+        || candidates.iter().any(|c| c.preparation_ready);
     ranked.sort_by(|a, b| {
         let id = |c: &Candidate| c.registration["worker_id"].as_str().unwrap().to_owned();
         // Load remains primary; locality only breaks equal-load ties. With
@@ -48,7 +48,7 @@ pub fn rank_candidates(
         let bi = id(b);
         ratio
             .then(resources)
-            .then_with(|| b.image_ready.cmp(&a.image_ready))
+            .then_with(|| b.preparation_ready.cmp(&a.preparation_ready))
             .then_with(|| {
                 after
                     .is_some_and(|p| ai.as_str() <= p)

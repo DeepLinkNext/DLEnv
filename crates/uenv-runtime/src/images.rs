@@ -2,6 +2,7 @@
 use crate::ControlError;
 use crate::Result;
 use crate::backends::Engine;
+use crate::process::run;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -14,7 +15,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
-use uenv_common::process::run;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,7 +85,7 @@ pub fn prepare(
         }
     };
     let execute = |command: &mut std::process::Command| {
-        uenv_common::process::run_checked(command, remaining()?, 1024 * 1024, || {
+        crate::process::run_checked(command, remaining()?, 1024 * 1024, || {
             remaining().map(|_| ())
         })
     };

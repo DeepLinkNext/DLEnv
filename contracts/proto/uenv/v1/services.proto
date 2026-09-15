@@ -28,6 +28,10 @@ service EpisodeService {
 
 // Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
 service ControlPlaneService {
+  // Worker 按原派发租约读取该计划引用的输入文件。
+  rpc ReadInputFile(AttemptFileRequest) returns (stream FileChunk);
+  // Worker 在 ReportResult 之前上传结果依赖文件；完整校验后才发布文件。
+  rpc UploadResultFile(stream AttemptFileChunk) returns (Ack);
   // Worker 启动后登记地址、容量和运行能力，使其成为调度候选。
   rpc RegisterWorker(WorkerRegistration) returns (Ack);
   // Worker 携带原租约上报一个 attempt 的最终结果。
@@ -107,4 +111,19 @@ message RunListResponse {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：运行列表返回】Server 返回当前用户可访问的运行状态；单个状态与 GetRunStatus 使用同一查询\"}";
   repeated RunStatus runs = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行列表返回】Server 从当前用户的运行记录生成；页面直接展示同名字段\"}"];
   optional int64 next_offset = 2 [(field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行列表返回】Server 在还有下一页时返回；客户端原样用于下次请求，缺省表示结束\"}"];
+}
+
+// 内部文件传输请求；复用原 attempt 和租约，不新增任务或执行配置。
+message AttemptFileRequest {
+  option (message_rule) = "{\"description\":\"【功能：Server 与 Worker 文件交付】限定到已派发 attempt 的文件请求\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：Server 与 Worker 文件交付】Worker 从原派发取得；Server 定位任务\",\"minLength\":1,\"maxLength\":256}"];
+  optional int64 attempt_id = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：Server 与 Worker 文件交付】Worker 从原派发取得；Server 定位该次执行\",\"minimum\":1}"];
+  optional Lease lease = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：Server 与 Worker 文件交付】Worker 原样携带；Server 与已保存的派发租约及 Worker 身份核对\"}"];
+  optional ArtifactRef artifact_ref = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：Server 与 Worker 文件交付】Worker 填写待交付文件的完整引用；接收方验证摘要与字节数\"}"];
+}
+
+message AttemptFileChunk {
+  option (message_rule) = "{\"description\":\"【功能：Server 与 Worker 文件交付】第一块仅含 request，后续块仅含 data；每块最多 256 KiB\",\"additionalProperties\":false,\"oneOf\":[{\"required\":[\"request\"],\"not\":{\"required\":[\"data\"]}},{\"required\":[\"data\"],\"not\":{\"required\":[\"request\"]}}]}";
+  optional AttemptFileRequest request = 1 [(field_rule) = "{\"description\":\"【功能：Server 与 Worker 文件交付】Worker 填写首块的文件身份与原租约；Server 验证上传归属\"}"];
+  optional bytes data = 2 [(field_rule) = "{\"description\":\"【功能：Server 与 Worker 文件交付】Worker 后续分块发送文件字节；Server 完整接收并验证后原子保存\"}"];
 }

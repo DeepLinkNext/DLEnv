@@ -427,6 +427,16 @@ class ControlPlaneServiceStub(object):
         Args:
             channel: A grpc.Channel.
         """
+        self.ReadInputFile = channel.unary_stream(
+                '/uenv.v1.ControlPlaneService/ReadInputFile',
+                request_serializer=uenv_dot_v1_dot_services__pb2.AttemptFileRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_services__pb2.FileChunk.FromString,
+                _registered_method=True)
+        self.UploadResultFile = channel.stream_unary(
+                '/uenv.v1.ControlPlaneService/UploadResultFile',
+                request_serializer=uenv_dot_v1_dot_services__pb2.AttemptFileChunk.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
+                _registered_method=True)
         self.RegisterWorker = channel.unary_unary(
                 '/uenv.v1.ControlPlaneService/RegisterWorker',
                 request_serializer=uenv_dot_v1_dot_execution__pb2.WorkerRegistration.SerializeToString,
@@ -452,6 +462,20 @@ class ControlPlaneServiceStub(object):
 class ControlPlaneServiceServicer(object):
     """Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
     """
+
+    def ReadInputFile(self, request, context):
+        """Worker 按原派发租约读取该计划引用的输入文件。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def UploadResultFile(self, request_iterator, context):
+        """Worker 在 ReportResult 之前上传结果依赖文件；完整校验后才发布文件。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
 
     def RegisterWorker(self, request, context):
         """Worker 启动后登记地址、容量和运行能力，使其成为调度候选。
@@ -484,6 +508,16 @@ class ControlPlaneServiceServicer(object):
 
 def add_ControlPlaneServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
+            'ReadInputFile': grpc.unary_stream_rpc_method_handler(
+                    servicer.ReadInputFile,
+                    request_deserializer=uenv_dot_v1_dot_services__pb2.AttemptFileRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_services__pb2.FileChunk.SerializeToString,
+            ),
+            'UploadResultFile': grpc.stream_unary_rpc_method_handler(
+                    servicer.UploadResultFile,
+                    request_deserializer=uenv_dot_v1_dot_services__pb2.AttemptFileChunk.FromString,
+                    response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
+            ),
             'RegisterWorker': grpc.unary_unary_rpc_method_handler(
                     servicer.RegisterWorker,
                     request_deserializer=uenv_dot_v1_dot_execution__pb2.WorkerRegistration.FromString,
@@ -515,6 +549,60 @@ def add_ControlPlaneServiceServicer_to_server(servicer, server):
 class ControlPlaneService(object):
     """Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
     """
+
+    @staticmethod
+    def ReadInputFile(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/uenv.v1.ControlPlaneService/ReadInputFile',
+            uenv_dot_v1_dot_services__pb2.AttemptFileRequest.SerializeToString,
+            uenv_dot_v1_dot_services__pb2.FileChunk.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def UploadResultFile(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_unary(
+            request_iterator,
+            target,
+            '/uenv.v1.ControlPlaneService/UploadResultFile',
+            uenv_dot_v1_dot_services__pb2.AttemptFileChunk.SerializeToString,
+            uenv_dot_v1_dot_common__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
 
     @staticmethod
     def RegisterWorker(request,

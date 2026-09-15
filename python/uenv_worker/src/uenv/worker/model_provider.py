@@ -12,11 +12,15 @@ from urllib.request import Request, urlopen
 from uenv.sdk.content import text_content
 
 from .rpc import RpcError
+from .model_content import model_content, normalize_tool_images
 
 
 class OpenAIModelProvider:
-    def __init__(self, definitions, resolve_credential=lambda ref: ""):
+    def __init__(
+        self, definitions, resolve_credential=lambda ref: "", read_artifact=None
+    ):
         self.definitions = definitions
+        self.read_artifact = read_artifact
         self.resolve_credential = resolve_credential
 
     def generate(self, command):
@@ -25,7 +29,7 @@ class OpenAIModelProvider:
         for message in command["messages"]:
             value = {
                 "role": message["role"],
-                "content": text_content(message["content"]),
+                "content": model_content(message["content"], self.read_artifact),
             }
             if "tool_call_id" in message:
                 value["tool_call_id"] = message["tool_call_id"]
@@ -47,7 +51,7 @@ class OpenAIModelProvider:
         generation = model["generation"]
         body = {
             "model": model["model_id"],
-            "messages": messages,
+            "messages": normalize_tool_images(messages),
             "temperature": generation["temperature"],
             "top_p": generation["top_p"],
             "max_tokens": generation["max_output_tokens"],

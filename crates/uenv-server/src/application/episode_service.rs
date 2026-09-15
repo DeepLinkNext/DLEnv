@@ -17,16 +17,13 @@ use uenv_contracts::ControlError;
 use uenv_contracts::Result;
 use uenv_contracts::string;
 
-type ImageResolver = dyn Fn(&Value) -> Result<Value> + Send + Sync;
-
 pub struct EpisodeApplication {
     pub schema: Arc<ContractSchema>,
     catalog: ComponentCatalog,
     profiles: BTreeMap<(String, String), AgentToolProfile>,
     pub(crate) repository: SharedEpisodeRepository,
     pub changed: Arc<tokio::sync::Notify>,
-    image_resolver: Arc<ImageResolver>,
-    files: PathBuf,
+    pub(crate) files: PathBuf,
 }
 impl EpisodeApplication {
     pub fn new(
@@ -34,7 +31,6 @@ impl EpisodeApplication {
         catalog: ComponentCatalog,
         profiles: Vec<AgentToolProfile>,
         repository: impl EpisodeRepository + 'static,
-        image_resolver: Arc<ImageResolver>,
         files: PathBuf,
     ) -> Result<Self> {
         LocalFileStore::open(&files)?;
@@ -54,7 +50,6 @@ impl EpisodeApplication {
             profiles: indexed,
             repository: Arc::new(Mutex::new(Box::new(repository))),
             changed: Arc::new(tokio::sync::Notify::new()),
-            image_resolver,
             files,
         })
     }
@@ -93,6 +88,7 @@ impl EpisodeApplication {
                 .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?;
             for episode in batch["episodes"].as_array().unwrap() {
                 let mut references = std::collections::BTreeSet::new();
+                uenv_common::references::collect_references(&batch["run_spec"], &mut references);
                 uenv_common::references::collect_references(
                     &episode["task"]["input"],
                     &mut references,
@@ -125,27 +121,13 @@ impl EpisodeApplication {
             catalog: &self.catalog,
             agent_profile: profile,
         };
-        // Component/image resolution can perform bounded external I/O. Never
-        // hold the SQLite mutex or a write transaction while resolving.
-        let started = std::time::Instant::now();
-        let resolved_images = std::cell::RefCell::new(BTreeMap::<String, Value>::new());
+        // Plan construction performs no external resource preparation.
         for episode in batch["episodes"].as_array().unwrap() {
             let id = string(episode, "episode_id")?;
             if plans.contains_key(id) {
                 continue;
             }
-            let plan = resolver.resolve(episode, &batch["run_spec"], now, &|image, _, _| {
-                if started.elapsed() > std::time::Duration::from_secs(300) {
-                    return Err(ControlError::retryable("SUBMISSION_PREPARATION_TIMEOUT"));
-                }
-                let key = uenv_contracts::digest(image)?;
-                if let Some(value) = resolved_images.borrow().get(&key) {
-                    return Ok(value.clone());
-                }
-                let value = (self.image_resolver)(image)?;
-                resolved_images.borrow_mut().insert(key, value.clone());
-                Ok(value)
-            })?;
+            let plan = resolver.resolve(episode, &batch["run_spec"], now)?;
             plans.insert(id.to_owned(), plan);
         }
         let result = self
@@ -297,6 +279,9 @@ impl EpisodeApplication {
             )?;
         let reference = &query["artifact_ref"];
         let encoded = uenv_contracts::canonical_bytes(reference)?;
+        if !self.result_file_grants(query)?.contains(&encoded) {
+            return Err(ControlError::new("RESULT_FILE_ACCESS_DENIED"));
+        }
         let mut allowed = std::collections::BTreeSet::new();
         // These references passed Worker ownership checks before result acceptance.
         if let Some(answer) = result.get("final_answer") {
@@ -337,6 +322,12 @@ impl EpisodeApplication {
                 }
                 return files.open_reader(reference);
             }
+            if now < expires {
+                let dependencies = trajectory::result_references(&result, &files, &self.schema)?;
+                if dependencies.contains(reference) {
+                    return files.open_reader(reference);
+                }
+            }
         }
         Err(ControlError::new("RESULT_FILE_ACCESS_DENIED"))
     }
@@ -353,15 +344,8 @@ impl EpisodeApplication {
             }
         }
         // Files must already be durable and readable by Server before ACK.
-        // Deployment supplies the same internal file store to Server/Workers.
-        if let Some(reference) = report["result"].get("trajectory_ref") {
-            let files = LocalFileStore::open(&self.files)?;
-            let (manifest, _) =
-                trajectory::load(reference, &report["result"], &files, &self.schema)?;
-            if manifest["trajectory_status"] == "scoring_checkpoint" {
-                return Err(ControlError::new("TRAJECTORY_NOT_FINAL"));
-            }
-        }
+        // Worker transfers dependencies through the control plane before reporting.
+        self.verify_result_files(&report["result"])?;
         let mut db = self
             .repository
             .lock()

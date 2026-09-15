@@ -5,4 +5,4 @@ pub mod sqlite_deployment_repository;
 
 pub mod deployment;
 
-pub mod image_resolver;
+pub mod storage_binding;

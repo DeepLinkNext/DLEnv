@@ -4,19 +4,27 @@ Fixtures are constructed here; no real dataset rows or private answers are commi
 """
 
 from pathlib import Path
+from copy import deepcopy
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from uenv.bridge import UEnvClient
-from uenv.sdk import DatasetAdapter, SchemaRegistry
+from uenv.sdk import DatasetAdapter
 from uenv.sdk.data_preparation import normalize_rows
-from uenv.sdk.package_loader import load_package
+from uenv.sdk.package_loader import expand_run, load_package
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class DatasetSourceLoading(unittest.TestCase):
+    def bridge_run(self, name):
+        run = json.loads((ROOT / "tests/fixtures/contracts/episodes" / name / "run_spec.json").read_text())
+        client = UEnvClient("http://localhost:1")
+        self.addCleanup(client.close)
+        return client, run
+
     def package(self, name):
         return load_package(ROOT / "packages/datasets" / name)
 
@@ -98,17 +106,8 @@ class DatasetSourceLoading(unittest.TestCase):
         self.assertIsNone(math["task"]["input"]["data"].get("difficulty"))
 
     def test_sdk_file_and_row_inputs_reach_same_normalization_boundary(self):
-        package = self.package("pubmedqa")
         row = {"QUESTION": "Question", "CONTEXTS": ["Context"], "final_decision": "yes"}
-        client = object.__new__(UEnvClient)
-        client.registry = SchemaRegistry.bundled()
-        client.index = {}
-        client.prepare = lambda run, samples, **options: list(samples)
-        run = {
-            "dataset_package": {
-                key: package["declaration"][key] for key in ("id", "version")
-            }
-        }
+        client, run = self.bridge_run("pubmedqa")
         options = {
             "package_directory": ROOT / "packages/datasets/pubmedqa",
             "dataset": {
@@ -123,7 +122,62 @@ class DatasetSourceLoading(unittest.TestCase):
             path.write_text(json.dumps({"123": row}), encoding="utf-8")
             by_file = client.prepare_raw(run, path, **options)
             by_rows = client.prepare_raw(run, [{**row, "id": "123"}], **options)
-        self.assertEqual(by_file, by_rows)
+        self.assertEqual(by_file["run_spec"], by_rows["run_spec"])
+        for key in ("task", "private_data"):
+            self.assertEqual(by_file["episodes"][0][key], by_rows["episodes"][0][key])
+
+    def test_gsm8k_raw_preparation_uses_the_expanded_run_configuration(self):
+        client, expanded = self.bridge_run("gsm8k")
+        expanded["agent"]["config"]["data"]["system_prompt"] = "Solve carefully."
+        # An installed index fixes config schemas; the public run omits TypedConfig wrappers.
+        client.index = {"components": [
+            {"component": {**expanded["dataset_package"], "digest": "sha256:" + "1" * 64},
+             "roles": ["environment", "scorer"],
+             "role_config_schemas": {"environment": expanded["environment"]["schema_ref"],
+                                     "scorer": expanded["scoring"]["config"]["schema_ref"]}},
+            *[{"component": {**expanded[role]["implementation"], "digest": "sha256:" + "2" * 64},
+               "roles": [role], "role_config_schemas": {role: expanded[role]["config"]["schema_ref"]}}
+              for role in ("agent", "backend")],
+        ]}
+        public = deepcopy(expanded)
+        public.pop("schema_version")
+        public["environment"] = public["environment"]["data"]
+        public["scoring"]["config"] = public["scoring"]["config"]["data"]
+        for role in ("agent", "backend"):
+            public[role]["config"] = public[role]["config"]["data"]
+        unchanged = deepcopy(public)
+        row = {"prompt": [{"role": "system", "content": "Solve carefully."},
+                          {"role": "user", "content": "1 + 1?"}],
+               "reward_model": {"ground_truth": "2"}}
+        options = {"package_directory": ROOT / "packages/datasets/gsm8k",
+                   "dataset": {"id": "test", "revision": "fixed", "split": "test", "subset": ""}}
+        with patch("uenv.bridge.client.expand_run", wraps=expand_run) as expand:
+            actual = client.prepare_raw(public, [row], **options)
+            self.assertEqual(expand.call_count, 1)
+        expected = client.prepare_raw(expanded, [row], **options)
+        self.assertEqual(public, unchanged)
+        self.assertEqual(actual["run_spec"], expected["run_spec"])
+        for key in ("task", "private_data"):
+            self.assertEqual(actual["episodes"][0][key], expected["episodes"][0][key])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rows.jsonl"
+            path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            from_file = client.prepare_raw(public, path, **options)
+            self.assertEqual(from_file["episodes"][0]["task"], actual["episodes"][0]["task"])
+        public["agent"]["config"]["system_prompt"] = "A different instruction."
+        with self.assertRaisesRegex(ValueError, "DIFFERS_FROM_RUNSPEC"):
+            client.prepare_raw(public, [row], **options)
+
+    def test_gsm8k_rejects_invalid_sample_ids_before_string_conversion(self):
+        package = self.package("gsm8k")
+        for sample_id in (None, [], {}, True, False, 1.5, "", " \t"):
+            with self.subTest(sample_id=sample_id), self.assertRaisesRegex(ValueError, "SAMPLE_ID"):
+                self.normalize(package, [{"id": sample_id, "question": "1+1?", "answer": "2"}])
+        with self.assertRaisesRegex(ValueError, "SAMPLE_ID"):
+            self.normalize(package, [{"question": "1+1?", "answer": "2"}])
+        for sample_id in (0, 123, "00123", "sample-a"):
+            sample = self.normalize(package, [{"id": sample_id, "question": "1+1?", "answer": "2"}])[0]
+            self.assertEqual(sample["task"]["sample_id"], str(sample_id))
 
     def test_dscodebench_prepares_private_files_without_exposing_answers(self):
         import hashlib

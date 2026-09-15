@@ -5,7 +5,6 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uenv_common::catalog::AgentToolProfile;
 use uenv_common::catalog::ComponentCatalog;
-use uenv_common::catalog::RuntimeKind;
 use uenv_common::validation::seal_plan;
 use uenv_common::validation::validate_execution_plan;
 use uenv_common::validation::validate_run_purpose;
@@ -70,13 +69,7 @@ pub struct PlanResolver<'a> {
 impl PlanResolver<'_> {
     /// Resolve one validated batch member using the same BatchRequest.run_spec.
     /// This is an internal calculation, not a separate configuration RPC.
-    pub fn resolve(
-        &self,
-        episode: &Value,
-        run: &Value,
-        accepted_at_ms: u64,
-        image_resolver: &dyn Fn(&Value, &Value, &Value) -> Result<Value>,
-    ) -> Result<Value> {
+    pub fn resolve(&self, episode: &Value, run: &Value, accepted_at_ms: u64) -> Result<Value> {
         self.schema.validate_shape("EpisodeRequest", episode)?;
         self.schema.validate_shape("RunSpec", run)?;
         validate_run_purpose(run)?;
@@ -226,46 +219,13 @@ impl PlanResolver<'_> {
         if internet_access && !backend_metadata.supports_internet_access {
             return Err(ControlError::new("INTERNET_ACCESS_UNAVAILABLE"));
         }
-        match backend_metadata
-            .runtime_kind
-            .as_ref()
-            .ok_or_else(|| ControlError::new("BACKEND_RUNTIME_KIND_MISSING"))?
-        {
-            RuntimeKind::Container => {
-                let candidates = [
-                    ("run", run.get("runtime")),
-                    ("task", task.get("runtime")),
-                    ("package", environment_metadata.default_runtime.as_ref()),
-                ];
-                let (source, runtime) = candidates
-                    .into_iter()
-                    .find_map(|(source, value)| value.map(|value| (source, value)))
-                    .ok_or_else(|| ControlError::new("MISSING_IMAGE"))?;
-                let image = runtime
-                    .get("image")
-                    .ok_or_else(|| ControlError::new("MISSING_IMAGE"))?;
-                let resolved_image = image_resolver(image, task, plan.get("backend").unwrap())?;
-                plan.insert(
-                    "runtime".to_owned(),
-                    json!({"image": resolved_image, "image_source": source}),
-                );
-            }
-            RuntimeKind::Process => {
-                // Package/task images describe an available container route. They do not
-                // force a Process run to consume an OCI image. Only a user run override
-                // is an explicit request for this execution and therefore conflicts.
-                if run.get("runtime").is_some() {
-                    return Err(ControlError::new("PROCESS_IMAGE_CONFLICT"));
-                }
-                let profile = plan
-                    .get("backend")
-                    .and_then(|v| v.pointer("/config/data/runtime_profile"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| ControlError::new("RUNTIME_PROFILE_MISSING"))?;
-                if !environment_metadata.native_profiles.contains(profile) {
-                    return Err(ControlError::new("NATIVE_PROFILE_NOT_VERIFIED"));
-                }
-            }
+        // Execution settings are forwarded unchanged. Resource interpretation
+        // and selection belong to the Worker and its installed package.
+        if let Some(runtime) = run.get("runtime") {
+            plan.insert("runtime".to_owned(), runtime.clone());
+        }
+        if let Some(key) = episode.get("preparation_key") {
+            plan.insert("preparation_key".to_owned(), key.clone());
         }
 
         plan.insert("attempt_id".to_owned(), json!(1));

@@ -1,5 +1,5 @@
 //! Durable attempt admission is separate from the model decision loop.
-use crate::application::recovery::recover_claimed_attempt;
+use crate::application::recovery::{recover_claimed_attempt, spool_directory};
 use crate::infrastructure::repository::WorkerLedger;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -13,6 +13,7 @@ use uenv_contracts::ControlError;
 use uenv_contracts::Result;
 use uenv_contracts::string;
 use uenv_contracts::u64_field;
+use uenv_runtime::event_spool::EventSpool;
 
 pub struct WorkerEpisodeService {
     schema: Arc<ContractSchema>,
@@ -103,25 +104,22 @@ impl WorkerEpisodeService {
         }
         drop(ledger); // Never hold a database lock across model or tool I/O.
         let execution = run(&mut files);
-        let mut ledger = self
-            .ledger
-            .lock()
-            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
         let result = match execution {
-            Ok(result) => {
-                ledger.finish(&result, &self.schema)?;
-                result
-            }
+            Ok(result) => result,
             Err(error) => recover_claimed_attempt(
-                &mut ledger,
                 &self.schema,
                 &mut files,
+                &spool_directory(&self.files)?,
                 dispatch,
                 SystemClock.unix_time_ms(),
                 error,
                 cleanup,
             )?,
         };
+        self.ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+            .finish(&result, &self.schema)?;
         Ok(Some(result))
     }
     pub fn abort_unclaimed(&self, dispatch: &Value) -> Result<bool> {
@@ -220,10 +218,11 @@ impl WorkerEpisodeService {
             .lock()
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
             .pending_spool_cleanup(32)?;
-        let files = LocalFileStore::open(&self.files)?;
+        let _files = LocalFileStore::open(&self.files)?;
+        let root = spool_directory(&self.files)?;
         let mut first_error = None;
         for plan in plans {
-            if let Err(error) = files.clear_acknowledged_spool(&plan) {
+            if let Err(error) = EventSpool::clear_acknowledged(&root, &plan) {
                 eprintln!("Acknowledged spool cleanup deferred: {}", error.code);
                 if first_error.is_none() {
                     first_error = Some(error);
@@ -241,6 +240,9 @@ impl WorkerEpisodeService {
             eprintln!("Spool housekeeping will retry: {}", error.code);
         }
         Ok(())
+    }
+    pub fn files_directory(&self) -> &std::path::Path {
+        &self.files
     }
     pub fn registration(&self) -> &Value {
         &self.registration

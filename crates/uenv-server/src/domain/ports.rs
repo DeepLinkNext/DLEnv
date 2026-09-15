@@ -38,6 +38,13 @@ pub trait EpisodeRepository: Send {
     fn expire_deadlines(&mut self, now: u64) -> Result<usize>;
     fn queued(&self, now: u64, limit: usize) -> Result<Vec<String>>;
     fn assigned(&self, worker_id: &str) -> Result<Vec<(Value, bool)>>;
+    fn file_dispatch(&self, worker_id: &str, request: &Value) -> Result<Value>;
+    fn grant_attempt_file(&mut self, worker_id: &str, request: &Value) -> Result<()>;
+    fn attempt_file_references(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+    ) -> Result<std::collections::BTreeSet<Vec<u8>>>;
     fn verify_report_worker(&self, worker_id: &str, report: &Value) -> Result<()>;
     fn attempt_result(&self, owner: &str, episode_id: &str, attempt_id: u64) -> Result<Value>;
     fn trajectory_expires_at(&self, owner: &str, episode_id: &str, attempt_id: u64) -> Result<u64>;

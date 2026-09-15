@@ -21,7 +21,7 @@ use uenv_contracts::wire;
 use uenv_runtime::rpc::RpcCancellation;
 
 pub trait AttemptExecutor: Send + Sync + 'static {
-    fn ready_images(&self) -> Vec<Value> {
+    fn ready_preparations(&self) -> Vec<Value> {
         Vec::new()
     }
     fn recover(&self, _plan: &Value) -> Result<()> {
@@ -49,6 +49,8 @@ pub struct WorkerGrpc {
     service: Arc<WorkerEpisodeService>,
     schema: Arc<ContractSchema>,
     token: String,
+    server_endpoint: String,
+    reporting: Arc<tokio::sync::Mutex<()>>,
     executor: Arc<dyn AttemptExecutor>,
     active: Arc<Mutex<BTreeMap<String, Active>>>,
     draining: Arc<AtomicBool>,
@@ -62,6 +64,7 @@ impl WorkerGrpc {
         schema: Arc<ContractSchema>,
         token: String,
         executor: Arc<dyn AttemptExecutor>,
+        server_endpoint: String,
     ) -> Result<Self> {
         if token.len() < 32 {
             return Err(ControlError::new("WORKER_TOKEN_TOO_SHORT"));
@@ -70,6 +73,8 @@ impl WorkerGrpc {
             service,
             schema,
             token,
+            server_endpoint,
+            reporting: Default::default(),
             executor,
             active: Default::default(),
             draining: Default::default(),
@@ -129,7 +134,50 @@ impl WorkerGrpc {
         Ok(request)
     }
     /// Failed report transmissions retain the immutable outbox for retry.
-    pub async fn synchronize(&self, endpoint: &str) -> std::result::Result<(), Status> {
+    pub async fn report_results(&self) -> std::result::Result<(), Status> {
+        let _guard = self.reporting.lock().await;
+        let reports = self.service.pending_reports().map_err(status)?;
+        if reports.is_empty() {
+            return Ok(());
+        }
+        let mut client = crate::infrastructure::file_client::connect(&self.server_endpoint).await?;
+        let mut first_error = None;
+        for report in reports {
+            let outcome = async {
+                crate::infrastructure::file_client::upload_result_files(
+                    &mut client,
+                    &self.token,
+                    self.service.files_directory().to_path_buf(),
+                    &report,
+                    self.schema.clone(),
+                )
+                .await?;
+                let message =
+                    wire::from_json("ResultReport", &report, &self.schema).map_err(status)?;
+                let ack = client
+                    .report_result(self.request(message)?)
+                    .await?
+                    .into_inner();
+                if ack.accepted == Some(true) {
+                    self.service.acknowledge(&report).map_err(status)?;
+                } else {
+                    return Err(Status::failed_precondition("RESULT_NOT_ACCEPTED"));
+                }
+                Ok::<(), Status>(())
+            }
+            .await;
+            if let Err(error) = outcome {
+                // Keep this row in the durable outbox, but do not starve other attempts.
+                eprintln!(
+                    "Result report deferred for {} attempt {}: {}",
+                    report["result"]["episode_id"], report["result"]["attempt_id"], error
+                );
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+    pub async fn synchronize(&self) -> std::result::Result<(), Status> {
         let service = self.service.clone();
         let executor = self.executor.clone();
         tokio::task::spawn_blocking(move || service.retry_cleanup(|plan| executor.recover(plan)))
@@ -137,7 +185,7 @@ impl WorkerGrpc {
             .map_err(|_| Status::internal("CLEANUP_RETRY_TASK_FAILED"))?
             .map_err(status)?;
         self.update_health().await.map_err(status)?;
-        let channel = tonic::transport::Endpoint::from_shared(endpoint.to_owned())
+        let channel = tonic::transport::Endpoint::from_shared(self.server_endpoint.clone())
             .map_err(|_| Status::invalid_argument("INVALID_SERVER_ENDPOINT"))?
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(5))
@@ -154,8 +202,8 @@ impl WorkerGrpc {
         client.register_worker(self.request(registration)?).await?;
         let mut heartbeat_value = self.service.heartbeat().map_err(status)?;
         let executor = self.executor.clone();
-        heartbeat_value["ready_images"] = serde_json::json!(
-            tokio::task::spawn_blocking(move || executor.ready_images())
+        heartbeat_value["ready_preparations"] = serde_json::json!(
+            tokio::task::spawn_blocking(move || executor.ready_preparations())
                 .await
                 .unwrap_or_default()
         );
@@ -167,16 +215,6 @@ impl WorkerGrpc {
         let heartbeat =
             wire::from_json("Heartbeat", &heartbeat_value, &self.schema).map_err(status)?;
         client.worker_heartbeat(self.request(heartbeat)?).await?;
-        for report in self.service.pending_reports().map_err(status)? {
-            let message = wire::from_json("ResultReport", &report, &self.schema).map_err(status)?;
-            let ack = client
-                .report_result(self.request(message)?)
-                .await?
-                .into_inner();
-            if ack.accepted == Some(true) {
-                self.service.acknowledge(&report).map_err(status)?;
-            }
-        }
         for confirmation in self.service.pending_cleanups().map_err(status)? {
             let message = wire::from_json("CleanupConfirmation", &confirmation, &self.schema)
                 .map_err(status)?;
@@ -299,7 +337,36 @@ impl pb::worker_service_server::WorkerService for WorkerGrpc {
                         let _ = tx.send(Ok(()));
                     }
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        this.executor.execute(&dispatch, files, &cancel)
+                        use uenv_common::ports::{Cancellation, Clock, SystemClock};
+                        let started = std::time::Instant::now();
+                        let remaining = dispatch["remaining_timeout_ms"].as_u64().unwrap().min(
+                            dispatch["plan"]["deadline_at_ms"].as_u64().unwrap().saturating_sub(SystemClock.unix_time_ms())
+                        );
+                        tokio::runtime::Handle::current().block_on(async {
+                            let transfer = crate::infrastructure::file_client::download_inputs(
+                                &this.server_endpoint, &this.token, this.service.files_directory().to_path_buf(), &dispatch, &this.schema,
+                            );
+                            tokio::select! {
+                                result = tokio::time::timeout(Duration::from_millis(remaining), transfer) => {
+                                    result.map_err(|_| ControlError::new("INPUT_TRANSFER_TIMEOUT").in_phase("prepare"))?
+                                        .map_err(|error| {
+                                            eprintln!("Input file delivery: {} {}", error.code(), error.message());
+                                            let failure = match error.code() {
+                                                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::ResourceExhausted | tonic::Code::Internal | tonic::Code::Unknown => ControlError::retryable("INPUT_TRANSFER_FAILED"),
+                                                _ => ControlError::new("INPUT_TRANSFER_FAILED"),
+                                            };
+                                            failure.in_phase("prepare")
+                                        })?;
+                                    Ok::<_, ControlError>(())
+                                },
+                                _ = async { while !cancel.is_cancelled() { tokio::time::sleep(Duration::from_millis(25)).await; } } => Err(ControlError::new("EPISODE_CANCELLED").in_phase("prepare")),
+                            }
+                        })?;
+                        let remaining = remaining.saturating_sub(started.elapsed().as_millis() as u64);
+                        if remaining == 0 { return Err(ControlError::new("INPUT_TRANSFER_TIMEOUT").in_phase("prepare")); }
+                        let mut prepared = dispatch.clone();
+                        prepared["remaining_timeout_ms"] = serde_json::json!(remaining);
+                        this.executor.execute(&prepared, files, &cancel)
                     }))
                     .unwrap_or_else(|_| Err(ControlError::new("EXECUTOR_PANICKED")));
                     if let Ok(mut active) = this.active.lock()

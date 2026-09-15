@@ -99,7 +99,7 @@
       "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258"
     },
     "config": {
-      "schema_ref": "uenv://schemas/vnext/OpenHandsAgentConfig",
+      "schema_ref": "uenv://packages/agents/openhands/1.0.0/OpenHandsAgentConfig",
       "data": {
         "system_prompt": ""
       }
@@ -213,8 +213,7 @@
     }
   ],
   "runtime": {
-    "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000",
-    "image_source": "run"
+    "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
   },
   "attempt_id": 1,
   "required_capabilities": [
@@ -223,5 +222,5 @@
   ],
   "internet_access": false,
   "deadline_at_ms": 1800000300000,
-  "plan_digest": "sha256:5523e33ce8a1bd1bc03f40fac872d3b7e7c74e3ec45d94d10eea55cc46179ab9"
+  "plan_digest": "sha256:9622f3df9004fb32b6a90c48a8f751df826e3950273d83935c9c1f3062a0bea4"
 }

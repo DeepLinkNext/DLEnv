@@ -156,7 +156,8 @@ fn restart_recovers_partial_evidence_then_replays_outbox_without_model_calls() {
         .claim(&dispatch, &schema, &key, "w1", 1, now, 1)
         .unwrap();
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
-    let root = files.spool_root().unwrap();
+    let root =
+        uenv_worker::application::recovery::spool_directory(&temp.path().join("files")).unwrap();
     let mut spool = EventSpool::open(&root, &plan).unwrap();
     spool.reserve(0).unwrap(); // No fabricated event for the interrupted write.
     spool
@@ -167,11 +168,19 @@ fn restart_recovers_partial_evidence_then_replays_outbox_without_model_calls() {
     let mut ledger = WorkerLedger::open(&path).unwrap();
     let mut cleanups = 0;
     assert_eq!(
-        recover_interrupted(&mut ledger, &schema, &mut files, now + 10, |saved| {
-            assert_eq!(saved, &plan);
-            cleanups += 1;
-            Ok(())
-        })
+        recover_interrupted(
+            &mut ledger,
+            &schema,
+            &mut files,
+            &uenv_worker::application::recovery::spool_directory(&temp.path().join("files"))
+                .unwrap(),
+            now + 10,
+            |saved| {
+                assert_eq!(saved, &plan);
+                cleanups += 1;
+                Ok(())
+            }
+        )
         .unwrap(),
         1
     );
@@ -219,9 +228,9 @@ fn failure_recovery_does_not_finish_another_active_episode() {
     }
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
     let result = recover_claimed_attempt(
-        &mut ledger,
         &schema,
         &mut files,
+        &uenv_worker::application::recovery::spool_directory(&temp.path().join("files")).unwrap(),
         &a,
         now + 1,
         ControlError::retryable("MODEL_DISCONNECTED"),
@@ -231,6 +240,7 @@ fn failure_recovery_does_not_finish_another_active_episode() {
         },
     )
     .unwrap();
+    ledger.finish(&result, &schema).unwrap();
     assert_eq!(result["error"]["retryable"], true);
     assert_eq!(ledger.unfinished().unwrap(), vec![b]);
     assert_eq!(ledger.pending_reports().unwrap().len(), 1);
@@ -319,7 +329,8 @@ fn prepared_completion_survives_crash_on_either_side_of_terminal_write() {
             .claim(&dispatch, &schema, &key, "w1", 1, now, 1)
             .unwrap();
         let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
-        let root = files.spool_root().unwrap();
+        let root = uenv_worker::application::recovery::spool_directory(&temp.path().join("files"))
+            .unwrap();
         let spool = EventSpool::open(&root, &plan).unwrap();
         let result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":1,"task_id":plan["task"]["task_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now+10,"usage":usage});
         spool.prepare_result(&result, true).unwrap();
@@ -333,7 +344,16 @@ fn prepared_completion_survives_crash_on_either_side_of_terminal_write() {
                 )
                 .unwrap();
         }
-        recover_interrupted(&mut ledger, &schema, &mut files, now + 20, |_| Ok(())).unwrap();
+        recover_interrupted(
+            &mut ledger,
+            &schema,
+            &mut files,
+            &uenv_worker::application::recovery::spool_directory(&temp.path().join("files"))
+                .unwrap(),
+            now + 20,
+            |_| Ok(()),
+        )
+        .unwrap();
         let recovered = ledger.pending_reports().unwrap().remove(0)["result"].clone();
         assert_eq!(recovered["execution_status"], "timeout");
         assert_eq!(recovered["finished_at_ms"], now + 10);
@@ -362,9 +382,14 @@ fn cleanup_retry_is_durable_bounded_and_never_rewrites_result() {
         .claim(&make(&plan), &schema, &key, "w1", 1, now, 1)
         .unwrap();
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
-    recover_interrupted(&mut ledger, &schema, &mut files, now + 10, |_| {
-        Err(ControlError::new("TEST_CLEANUP_FAILED"))
-    })
+    recover_interrupted(
+        &mut ledger,
+        &schema,
+        &mut files,
+        &uenv_worker::application::recovery::spool_directory(&temp.path().join("files")).unwrap(),
+        now + 10,
+        |_| Err(ControlError::new("TEST_CLEANUP_FAILED")),
+    )
     .unwrap();
     let report = ledger.pending_reports().unwrap().remove(0);
     assert_eq!(report["result"]["cleanup_status"], "failed");
@@ -599,10 +624,10 @@ fn drain_waits_for_execution_result_cleanup_and_spool_acknowledgements() {
         .unwrap();
     assert!(!ledger.ready_to_stop().unwrap());
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
-    recover_claimed_attempt(
-        &mut ledger,
+    let recovered = recover_claimed_attempt(
         &schema,
         &mut files,
+        &uenv_worker::application::recovery::spool_directory(&temp.path().join("files")).unwrap(),
         &dispatch,
         now + 1,
         uenv_contracts::ControlError::new("MODEL_DISCONNECTED"),
@@ -610,6 +635,7 @@ fn drain_waits_for_execution_result_cleanup_and_spool_acknowledgements() {
     )
     .unwrap();
     assert!(!ledger.ready_to_stop().unwrap());
+    ledger.finish(&recovered, &schema).unwrap();
     let report = ledger.pending_reports().unwrap().remove(0);
     assert_eq!(report["result"]["cleanup_status"], "failed");
     ledger.acknowledge(&report).unwrap();

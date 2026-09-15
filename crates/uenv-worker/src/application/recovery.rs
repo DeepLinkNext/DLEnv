@@ -3,6 +3,7 @@
 use crate::infrastructure::repository::WorkerLedger;
 use serde_json::Value;
 use serde_json::json;
+use std::path::{Path, PathBuf};
 use uenv_common::ports::FileStore;
 use uenv_contracts::ContractSchema;
 use uenv_contracts::Result;
@@ -16,54 +17,54 @@ pub fn recover_interrupted(
     ledger: &mut WorkerLedger,
     schema: &ContractSchema,
     files: &mut dyn FileStore,
+    spool_root: &Path,
     now: u64,
     mut cleanup: impl FnMut(&Value) -> Result<()>,
 ) -> Result<usize> {
     let interrupted = ledger.unfinished()?;
     for dispatch in &interrupted {
-        recover_claimed_attempt(
-            ledger,
+        let result = recover_claimed_attempt(
             schema,
             files,
+            spool_root,
             dispatch,
             now,
             uenv_contracts::ControlError::retryable("WORKER_RESTART"),
             &mut cleanup,
         )?;
+        ledger.finish(&result, schema)?;
     }
     Ok(interrupted.len())
 }
 
-/// Recover only the specified claimed attempt; never sweep concurrent work.
+/// Build a recovered result without holding the ledger. The caller commits it
+/// with WorkerLedger::finish, which checks the claimed identity and immutability.
 #[allow(clippy::too_many_arguments)]
 pub fn recover_claimed_attempt(
-    ledger: &mut WorkerLedger,
     schema: &ContractSchema,
     files: &mut dyn FileStore,
+    spool_root: &Path,
     dispatch: &Value,
     now: u64,
     failure: uenv_contracts::ControlError,
     mut cleanup: impl FnMut(&Value) -> Result<()>,
 ) -> Result<Value> {
-    let root = files
-        .spool_root()
-        .ok_or_else(|| uenv_contracts::ControlError::new("DURABLE_SPOOL_REQUIRED"))?;
     let plan = &dispatch["plan"];
     let cleanup_status = if cleanup(plan).is_ok() {
         "completed"
     } else {
         "failed"
     };
-    if let Some(mut result) = TrajectoryWriter::recover_completed(plan, schema, &root, files)? {
+    if let Some(mut result) = TrajectoryWriter::recover_completed(plan, schema, spool_root, files)?
+    {
         if cleanup_status != "completed" {
             result["cleanup_status"] = json!("failed");
         }
-        ledger.finish(&result, schema)?;
         return Ok(result);
     }
-    let spool = EventSpool::open(&root, plan)?;
+    let spool = EventSpool::open(spool_root, plan)?;
     let usage = spool.recovered_usage(&dispatch["consumed_usage"])?;
-    let mut trace = TrajectoryWriter::recover_partial(plan, schema, &root)?;
+    let mut trace = TrajectoryWriter::recover_partial(plan, schema, spool_root)?;
     let started = trace
         .events()
         .first()
@@ -81,6 +82,13 @@ pub fn recover_claimed_attempt(
     let result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],
             "task_id":plan["task"]["task_id"],"execution_status":execution_status,"cleanup_status":cleanup_status,
             "started_at_ms":started,"finished_at_ms":now,"usage":usage,"trajectory_ref":reference,"error":error});
-    ledger.finish(&result, schema)?;
     Ok(result)
+}
+
+/// Preserve the existing on-disk journal location; only Worker chooses it.
+pub fn spool_directory(files_root: &Path) -> Result<PathBuf> {
+    Ok(files_root
+        .canonicalize()
+        .map_err(|_| uenv_contracts::ControlError::new("STORAGE_IO_FAILED"))?
+        .join("spool"))
 }

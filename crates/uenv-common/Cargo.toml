@@ -2,6 +2,9 @@
 name = "uenv-common"
 version = "0.1.0"
 edition = "2024"
+[features]
+test-support = []
+
 [dependencies]
 uenv-contracts = { path = "../uenv-contracts" }
 serde = { version = "1", features = ["derive"] }

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "uenv://packages/agents/openhands/1.0.0/OpenHandsAgentConfig",
+  "title": "OpenHandsAgentConfig",
+  "description": "用户填写，Bridge 校验并补默认值，OpenHandsAgent 读取以装配会话。",
+  "type": "object",
+  "properties": {
+    "system_prompt": {
+      "type": "string",
+      "description": "用户附加的系统提示；空字符串表示不额外添加提示。",
+      "default": ""
+    }
+  },
+  "required": [],
+  "additionalProperties": false
+}

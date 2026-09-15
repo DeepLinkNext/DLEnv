@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -151,13 +152,46 @@ enabled = false
         self.assertEqual(identity, self.component)
         self.assertFalse((installed / "dataset.yaml").exists())
         index = package_catalog(
-            installed, identity, native_profiles=["verified-test-profile"]
+            installed, identity
         )
         self.assertEqual(index["components"][0]["component"], identity)
         self.assertEqual(index["components"][0]["roles"], ["environment", "scorer"])
         self.assertEqual(
             self.hub.install_package(identity, self.directory / "cache")[0], installed
         )
+
+    def test_worker_startup_installer_downloads_pinned_wheel_and_reuses_verified_cache(self):
+        # The same CLI is invoked by RuntimeSettings.prepare_packages for both
+        # systemd and Kubernetes Workers. No test-specific package loader.
+        with tempfile.TemporaryDirectory(dir=self.directory) as temporary:
+            rootfs = Path(temporary)
+            digest = self.component["digest"].removeprefix("sha256:")
+            locations = [{"component": self.component, "directory": f"/packages/{digest}"}]
+            secret = self.directory / "admin.token"
+
+            def start(endpoint):
+                return subprocess.run(
+                    [sys.executable, "-I", "-m", "uenv.sdk.installation",
+                     "--rootfs", str(rootfs), "--hub", endpoint,
+                     "--token-file", str(secret)],
+                    input=json.dumps(locations), text=True, capture_output=True, timeout=60,
+                )
+
+            first = start(f"http://127.0.0.1:{self.port}")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            directory = rootfs / "packages" / digest
+            from uenv.sdk.package_release import verify_release
+            manifest, _, wheel, _ = verify_release(directory, self.component)
+            self.assertEqual(manifest["version"], self.component["version"])
+            self.assertTrue(wheel.is_file())
+            # A restart can use the exact same cache with the Hub unreachable.
+            cached = start("http://127.0.0.1:1")
+            self.assertEqual(cached.returncode, 0, cached.stderr)
+            # Existing but corrupted bytes must not count as an installed package.
+            wheel.chmod(0o600)
+            wheel.write_bytes(wheel.read_bytes() + b"corruption")
+            corrupt = start("http://127.0.0.1:1")
+            self.assertNotEqual(corrupt.returncode, 0)
 
     def test_data_selection_order_pagination_and_bridge_preparation(self):
         registry = SchemaRegistry.bundled()
@@ -236,7 +270,16 @@ enabled = false
         import sqlite3
 
         with sqlite3.connect(self.directory / "hub.db") as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM envs").fetchone()[0], 0)
+            tables = {
+                row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations'"
+                )
+            }
+            self.assertEqual(tables, {
+                "api_tokens", "audit_log", "unified_uploads",
+                "unified_releases", "unified_samples",
+            })
         self.assertFalse((self.directory / "import").exists())
 
     def test_scoped_tokens_cannot_read_other_namespace_or_publish(self):

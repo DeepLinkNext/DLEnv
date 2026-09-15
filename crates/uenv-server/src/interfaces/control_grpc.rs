@@ -23,6 +23,22 @@ fn ack() -> Response<pb::Ack> {
 pub struct ControlGrpc(pub Arc<ControlPlane>);
 #[tonic::async_trait]
 impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
+    type ReadInputFileStream = super::file_grpc::FileStream;
+    async fn read_input_file(
+        &self,
+        request: Request<pb::AttemptFileRequest>,
+    ) -> Result<Response<Self::ReadInputFileStream>, Status> {
+        let worker = self.0.identify(request.metadata())?;
+        super::file_grpc::read_input(self.0.application.clone(), worker, request.into_inner())
+    }
+    async fn upload_result_file(
+        &self,
+        request: Request<tonic::Streaming<pb::AttemptFileChunk>>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let worker = self.0.identify(request.metadata())?;
+        super::file_grpc::upload_result(self.0.application.clone(), worker, request.into_inner())
+            .await
+    }
     async fn register_worker(
         &self,
         request: Request<pb::WorkerRegistration>,

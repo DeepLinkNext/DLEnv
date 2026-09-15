@@ -3,7 +3,6 @@
 use serde_json::Value;
 use serde_json::json;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
@@ -17,7 +16,6 @@ use uenv_contracts::ContractSchema;
 use uenv_runtime::ControlError;
 use uenv_runtime::Result;
 use uenv_runtime::ports::Backend;
-use uenv_runtime::ports::ToolHost;
 use uenv_runtime::rpc::*;
 use uenv_runtime::supervisor::EpisodeSupervisor;
 use uenv_worker::application::episode_service::WorkerEpisodeService;
@@ -31,8 +29,8 @@ impl Backend for FixtureBackend {
     fn freeze(&mut self, _: u64) -> Result<()> {
         Ok(())
     }
-    fn run_harness(&mut self, _: &Value) -> Result<Value> {
-        Err(ControlError::new("UNEXPECTED_HARNESS"))
+    fn run_tests(&mut self, _: &Value) -> Result<Value> {
+        Err(ControlError::new("UNEXPECTED_TEST_EXECUTION"))
     }
     fn close(&mut self) -> Result<()> {
         Ok(())
@@ -45,7 +43,7 @@ fn python_roles_complete_scored_episode_and_seal_durable_trajectory() {
 }
 
 #[test]
-fn sandbox_tool_runs_in_environment_process_and_returns_same_observation() {
+fn sandbox_tool_runs_in_agent_process_and_returns_same_observation() {
     run_episode(true, "sandbox");
 }
 
@@ -55,7 +53,7 @@ fn agent_state_tool_uses_same_controlled_file_rpc_without_a_session() {
 }
 
 #[test]
-fn external_service_tool_uses_a_separate_python_process_and_worker_step() {
+fn external_service_client_uses_same_task_process_and_worker_step() {
     run_episode(true, "external_service");
 }
 
@@ -99,16 +97,15 @@ fn run_episode(with_tools: bool, scope: &str) {
                 "UENV_TEST_BACKEND",
                 plan["backend"]["implementation"].to_string(),
             );
-        if agent_state {
+        if agent_state || scope == "external_service" {
             command.env("UENV_TEST_AGENT_STATE", "1");
         }
         RpcProcess::spawn(&mut command).unwrap()
     };
     let agent = spawn("agent");
-    let environment = spawn("environment");
+    let environment = agent.clone();
     let scorer = spawn("scorer");
     let model = spawn("model");
-    let external = (scope == "external_service").then(|| spawn("external_service"));
     plan["model"]["endpoint"] = model.call("fixture.endpoint", json!({}), 30000).unwrap();
     plan["limits"]["finalize_reserve_ms"] = json!(5000);
     if with_tools {
@@ -152,33 +149,7 @@ fn run_episode(with_tools: bool, scope: &str) {
         .unwrap();
     let readable_artifacts = Rc::new(RefCell::new(Default::default()));
 
-    let mut hosts: BTreeMap<String, Box<dyn ToolHost>> = BTreeMap::new();
-    hosts.insert(
-        "agent_state".into(),
-        Box::new(RpcToolHost::with_files(
-            agent.clone(),
-            shared.clone(),
-            readable_artifacts.clone(),
-        )),
-    );
-    hosts.insert(
-        "sandbox".into(),
-        Box::new(RpcToolHost::with_files(
-            environment.clone(),
-            shared.clone(),
-            readable_artifacts.clone(),
-        )),
-    );
-    if let Some(external) = external {
-        hosts.insert(
-            scope.into(),
-            Box::new(RpcToolHost::with_files(
-                external,
-                shared.clone(),
-                readable_artifacts.clone(),
-            )),
-        );
-    }
+    let mut tools = RpcToolHost::with_artifact_access(agent.clone(), readable_artifacts.clone());
     let mut registration = json!({"worker_id":"worker-test","endpoint":"http://127.0.0.1:1","capacity":1,"capabilities":[],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
     for tool in plan["tools"].as_array().unwrap() {
         registration["components"]
@@ -199,20 +170,28 @@ fn run_episode(with_tools: bool, scope: &str) {
         .execute(
             &dispatch,
             |files| {
-                EpisodeSupervisor::new(&schema, &SystemClock, Default::default()).execute(
-                    &dispatch,
-                    &mut RpcAgentHost(agent),
-                    &mut RpcEnvironmentHost {
-                        readable_artifacts: readable_artifacts.clone(),
-                        process: environment,
-                        files: shared,
-                    },
-                    Some(&mut RpcScorerHost(scorer)),
-                    &mut FixtureBackend,
-                    &mut RpcToolRouter::new(hosts),
-                    &mut RpcModelProvider(model.clone()),
-                    files,
-                )
+                EpisodeSupervisor::new(&schema, &SystemClock, Default::default())
+                    .with_spool(&uenv_worker::application::recovery::spool_directory(
+                        &store_path,
+                    )?)
+                    .execute(
+                        &dispatch,
+                        &mut RpcAgentHost {
+                            process: agent,
+                            files: shared.clone(),
+                            readable_artifacts: readable_artifacts.clone(),
+                        },
+                        &mut RpcEnvironmentHost {
+                            readable_artifacts: readable_artifacts.clone(),
+                            process: environment,
+                            files: shared,
+                        },
+                        Some(&mut RpcScorerHost(scorer)),
+                        &mut FixtureBackend,
+                        &mut tools,
+                        &mut RpcModelProvider(model.clone()),
+                        files,
+                    )
             },
             |_| Ok(()),
         )

@@ -20,34 +20,36 @@ def _take_braced(text):
     raise ValueError("Unbalanced braces")
 
 
-def _numeric(text):
+def _numeric(text, depth=0):
+    if depth > 32:
+        return None
     try:
-        text = text.strip()
-        for command in ("\\dfrac{", "\\tfrac{", "\\frac{"):
-            while command in text:
-                start = text.index(command)
-                numerator, rest = _take_braced(text[start + len(command) :])
-                if not rest.startswith("{"):
-                    return None
-                denominator, tail = _take_braced(rest[1:])
-                text = (
-                    text[:start] + numerator.strip() + "/" + denominator.strip() + tail
-                )
-        cleaned = ""
-        for character in text:
-            if character in "0123456789./-":
-                cleaned += character
-            elif character == "+" and not cleaned:
-                pass
-            elif character in ",$ \t\n\r":
-                pass
-            else:
+        text = text.strip().strip("$").strip()
+        match = re.match(r"([+-]?)\\(?:dfrac|tfrac|frac)\{", text)
+        if match:
+            numerator, rest = _take_braced(text[match.end() :])
+            if not rest.startswith("{"):
                 return None
-        if "/" in cleaned:
-            numerator, denominator = cleaned.split("/", 1)
-            value = float(numerator) / float(denominator)
+            denominator, tail = _take_braced(rest[1:])
+            if tail.strip():
+                return None
+            a, b = _numeric(numerator, depth + 1), _numeric(denominator, depth + 1)
+            if a is None or b is None:
+                return None
+            value = (-1 if match[1] == "-" else 1) * a / b
+        elif text.count("/") == 1:
+            a, b = (_numeric(part, depth + 1) for part in text.split("/"))
+            if a is None or b is None:
+                return None
+            value = a / b
         else:
-            value = float(cleaned)
+            # Commas may group thousands; they cannot erase tuple separators.
+            if not re.fullmatch(
+                r"[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?",
+                text,
+            ):
+                return None
+            value = float(text.replace(",", ""))
         return value if math.isfinite(value) else None
     except (ValueError, ZeroDivisionError, OverflowError):
         return None
@@ -93,14 +95,12 @@ def _assignment(text):
 
 
 def _math_normalize(text):
-    text = re.sub(
-        r"\\([A-Za-z]*)",
-        lambda m: "*" if m[1] in {"frac", "cdot", "times"} else "",
-        text,
-    )
-    return "".join(
-        c for c in text if c.isascii() and (c.isalnum() or c in ".+-*/[](),^")
-    ).lower()
+    # Only remove presentation differences. Braces, case, operators and unknown
+    # characters are mathematical information, not disposable punctuation.
+    text = re.sub(r"\\(?:dfrac|tfrac)\b", r"\\frac", text)
+    text = re.sub(r"\\(?:cdot|times)\b", "*", text)
+    text = re.sub(r"\\(?:left|right)\b", "", text)
+    return re.sub(r"\s+", "", text).strip("$")
 
 
 def score_olymmath(answer, private_data):

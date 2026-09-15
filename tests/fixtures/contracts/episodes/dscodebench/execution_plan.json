@@ -114,8 +114,7 @@
   },
   "tools": [],
   "runtime": {
-    "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000",
-    "image_source": "run"
+    "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
   },
   "attempt_id": 1,
   "required_capabilities": [
@@ -124,5 +123,5 @@
   ],
   "internet_access": false,
   "deadline_at_ms": 1800000300000,
-  "plan_digest": "sha256:2e4578a407f9d4a0afdcd1e93289a7cfed78018e9289519575f26c8eb339850b"
+  "plan_digest": "sha256:59ff4b9ede0cc9bce1b32fa063ad26ed0a71cc36807bf7871cdbc6254ac0317a"
 }

@@ -26,7 +26,7 @@ Adapter、Environment、Scorer 分别直接继承 SDK 同名基类。测试和�
 | dataset_adapter.py | normalize(row)；原文件不是 JSONL 时覆盖 read_rows(path) | Bridge 的统一准备流程 | 返回 PreparedSample，分开公开输入和私有评分材料 |
 | environment.py | reset；按需 state_snapshot、close | Worker 的环境进程 | 准备任务工作区并返回公开 Observation |
 | scorer.py | score(request, context) | Worker 的评分进程 | 对单条 episode 返回 ScoreResult，可读取已记录生成进行过程评分 |
-| evaluation.py | evaluate(request, context) | SDK 隔离评分进程 | 在任务后端内执行测试，返回测试结果和报告，供 Scorer 生成分数 |
+| evaluation.py | evaluate(request, context) | Worker 的隔离评分进程 | 在任务后端内执行测试，返回测试结果和报告，供 Scorer 生成分数 |
 | tools.py | SDK @tool 函数 | 系统统一工具调用路径 | 实现数据集专有操作，不增加作者自定义 step 路径 |
 
 ## 准备数据
@@ -59,7 +59,8 @@ entrypoints:
 
 ~~~text
 Worker → Scorer.score
-       → SDK evaluate_harness → Worker 通用隔离执行
+       → SDK evaluate_tests → ScoringContext.run_tests → Worker
+       → TestHost 评分测试进程
        → 已验证数据集 wheel 中的 evaluate(request, context)
        → 测试结果和报告 → Scorer → ScoreResult
 ~~~
@@ -71,7 +72,36 @@ EvaluationPlan 只包含 setup_argv、test_argv、cwd、timeout_ms 和可选 pre
 Scorer 通过 SDK 申请执行，不能自行创建 Docker/Podman 或把候选代码放到评分控制进程运行。
 
 SWE 各包的 Adapter 决定源格式和命令，Environment 准备仓库，evaluation.py 应用补丁、执行测试、解析日志。
-DSCodeBench 的 test_runner.py 是包内辅助脚本；系统加载 wheel 后将脚本放到评分工作区，
-由任务环境的 Python 执行，从而使用任务依赖。它不是新组件，也不需要额外部署登记。
+DSCodeBench 的 evaluation.py 和 test_runner.py 负责可信的评分编排。参考程序生成一次测试输入；候选程序使用同一批输入，
+两者通过 `context.run_program(argv=..., files=...)` 分别进入同一 Backend 下的独立进程和工作区。每次调用结束后清理子进程和临时文件。
+program.py 在任务环境的 Python 中执行计算，value_codec.py 仅转换数据；对候选结果不使用 pickle，也不接受候选自报的通过率或奖励。
+比较程序独立运行，最终由可信评价函数生成报告。这些辅助文件随同一 wheel 发布，不是新组件，也不需要额外登记。
+当前单次调用沿用后端的 1 MiB 命令输出上限，输入文件合计最多 4 MiB；超限或遇到不支持的运行时对象时显式失败。
+传输支持常用 Python 容器以及 NumPy、Pandas、Torch、SciPy 数据值，不传输函数、类实例或可执行反序列化对象。
 
 新增数据集只需编写、校验并发布本包；沿用统一的包安装与调度流程，不修改 Server/Worker。
+
+## 固定运行镜像
+
+需要默认容器镜像的包在 `dataset.yaml` 声明 `runtime.image`，其值必须是 `repository@sha256:` 加 64 位小写十六进制摘要。发布工具校验并将原值写入版本化 manifest，Worker 从已验证包直接读取。无需容器镜像的包省略该项，不新增占位字段或虚构摘要。
+
+SWE 等每条任务使用不同镜像的数据集，在发布样本的 `task.runtime.image` 中记录各自摘要；原始样本 Adapter 只做字段转换，不拼接 `:latest`。用户显式镜像覆盖同样必须固定。Server 不参与镜像选择、解析、下载或缓存管理。
+
+## 工具返回值
+
+所有 UEnv Python 工具必须标注 `-> Observation`，并显式返回该类型；无反馈时返回
+`Observation(content=[])`。`content` 中每项必须符合系统 `ContentPart` 规范，文本用
+`text_part()` 构造，结构化业务内容用 `structured_part()`，文件使用 artifact 内容块。
+`@tool` 在加载时检查返回类型标注，调用后检查实际返回类型；Worker 的 `ToolHost` 再校验
+统一 Observation 协议，包括直接构造的工具定义和原生工具回调。系统不再把字符串、数字、
+字典或 None 自动包装成观察。框架原生结果由 Agent 接入层转换为 Observation，MCP 只负责传输。
+
+```python
+from uenv.sdk import Observation, text_part
+from uenv.sdk.tools import tool
+
+@tool(side_effect="read_only")
+def add(left: int, right: int) -> Observation:
+    """计算两个整数之和。"""
+    return Observation(content=[text_part(str(left + right))])
+```

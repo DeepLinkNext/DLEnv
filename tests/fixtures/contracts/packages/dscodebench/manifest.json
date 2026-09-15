@@ -27,8 +27,8 @@
     },
     {
       "uri": "generated/packages/dscodebench/schemas/DscodebenchPrivateData.schema.json",
-      "digest": "sha256:4cedb98bb29241530fe48a5a33d94ce8230a947274ea6c9d7169c49623e9f36d",
-      "size_bytes": 1178,
+      "digest": "sha256:3ab457ceba50092f68be17920bf2cbeb80597d66f7825b62847cdc3c68f03153",
+      "size_bytes": 1175,
       "media_type": "application/schema+json"
     }
   ],

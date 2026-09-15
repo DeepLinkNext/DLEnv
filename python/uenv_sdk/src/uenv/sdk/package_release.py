@@ -415,6 +415,7 @@ def load_release(directory, component):
             or definition.entrypoint != tool["entrypoint"]
             or definition.execution_scope != tool["execution_scope"]
             or definition.description != tool["description"]
+            or definition.companion != tool.get("companion")
             or definition.side_effect != tool["side_effect"]
             or list(definition.required_capabilities) != tool["required_capabilities"]
         ):

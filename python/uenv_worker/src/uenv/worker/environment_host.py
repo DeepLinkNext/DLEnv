@@ -1,33 +1,22 @@
-"""Environment and sandbox tools share one Backend-managed Python process."""
+"""Environment lifecycle inside the task process; ComponentHost owns tools."""
 
-import asyncio
-import threading
 import time
-from copy import deepcopy
-from types import SimpleNamespace
 
 from uenv.sdk import EnvironmentContext, task_from_wire, to_wire
 
 from .rpc import RpcError
-from .tools import ToolHost
 
 
 class EnvironmentHost:
-    def __init__(
-        self, package, component, registry, session, artifacts, definitions=None
-    ):
+    def __init__(self, package, component, registry, session, artifacts):
         # Bootstrap has verified and installed the exact package before imports.
         self.package, self.component, self.registry = package, component, registry
         self.session, self.artifacts = session, artifacts
-        self.definitions = definitions or {}
         self.environment = None
         self.context = None
-        self.tools = ToolHost(registry)
-        self.loop = asyncio.new_event_loop()
-        self.loop_lock = threading.RLock()
+        self.tools = None  # Assigned the one task ToolHost by ComponentHost.
         self._reset = False
         self._closed = False
-        self._tool_deadline = 0.0
 
     def bind(self, peer):
         from .session import RpcFileStore
@@ -38,10 +27,6 @@ class EnvironmentHost:
             "environment.prepare": self.prepare,
             "environment.reset": self.reset,
             "environment.state_snapshot": self.state_snapshot,
-            "tools.prepare": self.prepare_tools,
-            "tools.validate": self.validate_tool,
-            "tools.execute": self.execute_tool,
-            "tools.freeze": self.freeze,
             "host.close": self.close,
         }
 
@@ -94,48 +79,8 @@ class EnvironmentHost:
         self.registry.validate("Observation", result)
         return result
 
-    def prepare_tools(self, params):
-        if self.environment is None or params["session"] != self.session.identity:
-            raise RpcError("TOOL_SESSION_MISMATCH")
-        if any(
-            b["execution_scope"] != "sandbox" or "native_agent" in b
-            for b in params["tools"]
-        ):
-            raise RpcError("TOOL_EXECUTION_SCOPE_MISMATCH")
-        contexts = {
-            b["name"]: SimpleNamespace(
-                config=deepcopy(b["config"]["data"]),
-                environment=self.environment,
-                session=self.session,
-                artifacts=self.artifacts,
-                freeze=self.session.freeze_tools,
-                remaining_timeout_ms=lambda: max(
-                    0, int((self._tool_deadline - time.monotonic()) * 1000)
-                ),
-            )
-            for b in params["tools"]
-        }
-        return self.tools.prepare(params["tools"], self.definitions, contexts, {})
-
-    def validate_tool(self, params):
-        self.tools.validate_call(params["binding"], params["call"])
-
-    def execute_tool(self, params):
-        self.validate_tool(params)
-        with self.loop_lock:
-            self._tool_deadline = time.monotonic() + params["call"]["timeout_ms"] / 1000
-            try:
-                return self.loop.run_until_complete(self.tools.execute(params["call"]))
-            finally:
-                self._tool_deadline = 0.0
-
-    def freeze(self, params):
-        with self.loop_lock:
-            self.loop.run_until_complete(self.tools.freeze())
-            self.session.freeze_tools()
-
     def state_snapshot(self, params):
-        if not self.tools.frozen:
+        if self.tools is None or not self.tools.frozen:
             raise RpcError("TOOLS_NOT_FROZEN")
         state = self.environment.state_snapshot(
             self._context(params["remaining_timeout_ms"])
@@ -152,15 +97,11 @@ class EnvironmentHost:
         if self._closed:
             return None
         try:
-            self.loop.run_until_complete(self.tools.freeze())
+            if self.session is not None:
+                self.session.freeze_tools()
+            if self.environment is not None:
+                self.environment.close(
+                    self._context(5000, seed=self.context.seed if self.context else 0)
+                )
         finally:
-            try:
-                if self.environment is not None:
-                    self.environment.close(
-                        self._context(
-                            5000, seed=self.context.seed if self.context else 0
-                        )
-                    )
-            finally:
-                self._closed = True
-                self.loop.close()
+            self._closed = True

@@ -48,12 +48,6 @@ message PlainAgentConfig {
   optional string system_prompt = 2 [json_name = "system_prompt", (required) = true, (field_rule) = "{\"description\":\"【功能：PlainAgent 配置】智能体系统提示词；空表示不额外添加\",\"default\":\"\"}"];
 }
 
-message OpenHandsAgentConfig {
-  option (message_rule) = "{\"description\":\"【功能：OpenHands 配置】OpenHands adapter 的明确可调参数\",\"additionalProperties\":false}";
-  option (extension_schema) = true;
-  optional string system_prompt = 1 [json_name = "system_prompt", (required) = true, (field_rule) = "{\"description\":\"【功能：OpenHands 配置】用户附加的系统提示\",\"default\":\"\"}"];
-}
-
 message ProcessBackendConfig {
   option (message_rule) = "{\"description\":\"【功能：进程后端配置】进程任务后端；无容器镜像\",\"additionalProperties\":false}";
   option (extension_schema) = true;
@@ -129,7 +123,7 @@ message Usage {
   option (message_rule) = "{\"description\":\"【功能：episode 用量统计】本 episode 截至当前 attempt 的累计用量；不同操作独立计数，基础设施重试不清零\",\"additionalProperties\":false}";
   optional int64 generation_count = 1 [json_name = "generation_count", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：episode 用量统计】模型生成调用次数\"}"];
   optional int64 tool_call_count = 2 [json_name = "tool_call_count", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：episode 用量统计】工具执行次数\"}"];
-  optional int64 output_token_count = 3 [json_name = "output_token_count", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：episode 用量统计】已确认的实际生成 token 数；轨迹不完整时只表示已确认部分，不能推断缺失调用未消耗 token\"}"];
+  optional int64 output_token_count = 3 [json_name = "output_token_count", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：episode 用量统计】Worker 计入输出预算的累计 token 数；有效响应按实际生成量结算，响应丢失或无法校验时保留该调用上限作为预留，轨迹标为不完整；预算和重试读取此值，实际训练 token 只读取 GenerationEvent\"}"];
 }
 
 message Ack {

@@ -6,8 +6,6 @@ name = "uenv-worker-python"
 version = "0.1.0"
 requires-python = ">=3.11"
 description = "Private Python execution processes of the Rust UEnv Worker"
-dependencies = ["uenv-sdk==0.1.0"]
-[project.optional-dependencies]
-mcp = ["mcp==1.26.0"]
+dependencies = ["uenv-sdk==0.1.0", "mcp==1.26.0", "uvicorn>=0.31.1,<1"]
 [tool.setuptools.packages.find]
 where = ["src"]

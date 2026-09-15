@@ -14,7 +14,7 @@ use tonic::metadata::MetadataMap;
 use tonic::transport::Identity;
 use tonic::transport::Server;
 use tonic::transport::ServerTlsConfig;
-use uenv_common::installation::InstalledCatalog;
+use uenv_common::catalog_loader::InstalledCatalog;
 use uenv_contracts::auth;
 use uenv_contracts::protocol as pb;
 
@@ -58,8 +58,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let _storage_access = uenv_common::storage::StorageAccess::service(&config.files)?;
     use crate::domain::ports::EpisodeRepository;
-    _storage_access.bind_server(&repository.storage_identity()?)?;
-    let termination = uenv_common::shutdown::signal()?;
+    crate::infrastructure::storage_binding::bind_server(
+        &_storage_access,
+        &repository.storage_identity()?,
+    )?;
+    let termination = uenv_common::termination_signal::signal()?;
     let tokens: Vec<_> = config
         .clients
         .values()
@@ -94,9 +97,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         catalog,
         installed.agent_profiles,
         repository,
-        Arc::new(move |image| {
-            crate::infrastructure::image_resolver::resolve(image, config.image_resolver.as_ref())
-        }),
         config.files,
     )?);
     let deployments: crate::domain::ports::SharedDeploymentRepository =

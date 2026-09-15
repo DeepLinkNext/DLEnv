@@ -6,7 +6,7 @@ def _answer(request, context):
         elif part["kind"] == "artifact":
             values.append(context.read_artifact(part["artifact"]).decode())
         else:
-            raise ValueError("HARNESS_EXPECTS_TEXT_SUBMISSION")
+            raise ValueError("TEST_EXECUTION_EXPECTS_TEXT_SUBMISSION")
     return "\n".join(values)
 
 
@@ -22,7 +22,7 @@ def _error(code, report):
 
 
 def evaluate(request, context):
-    import json
+    from .test_runner import evaluate_problem
 
     private = request["private_data"]["data"]
     if not private.get("reference_solution"):
@@ -35,7 +35,7 @@ def evaluate(request, context):
     for argv in [*plan["setup_argv"], *plan.get("pre_test_argv", [])]:
         result = context.session.run(argv, context.remaining_ms(), cwd=plan["cwd"])
         if result["exit_code"]:
-            return _error("HARNESS_SETUP_FAILED", {})
+            return _error("TEST_EXECUTION_SETUP_FAILED", {})
     arguments = {
         "ground_truth_code": context.read_artifact(
             private["reference_solution"]
@@ -45,39 +45,11 @@ def evaluate(request, context):
         "num_tests": private["num_tests"],
         "random_seed": private["test_seed"],
     }
-    request_path = ".uenv-dscodebench-request.json"
-    context.session.write_file(request_path, json.dumps(arguments).encode())
-    from importlib.resources import files
-
-    runner_path = ".uenv-dscodebench-runner.py"
-    context.session.write_file(
-        runner_path, files(__package__).joinpath("test_runner.py").read_bytes()
-    )
-    command = context.session.run(
-        [
-            "python3",
-            str(context.session.workspace / runner_path),
-            str(context.session.workspace / request_path),
-        ],
-        context.remaining_ms(),
-        cwd=plan["cwd"],
-    )
-    if command["exit_code"]:
-        return _error(
-            "DSCODEBENCH_EVALUATOR_FAILED",
-            {
-                "exit_code": command["exit_code"],
-                "stderr": command["stderr"].decode(errors="replace"),
-            },
-        )
-    try:
-        result = json.loads(command["stdout"])
-    except (ValueError, UnicodeDecodeError):
-        return _error("DSCODEBENCH_INVALID_REPORT", {})
-    if not isinstance(result, dict) or not isinstance(result.get("passed"), bool):
-        return _error("DSCODEBENCH_INVALID_REPORT", {})
-    if result.get("error_category") in {"dependency_error", "harness_error", "timeout"}:
-        return _error("DSCODEBENCH_HARNESS_FAILED", result)
+    # The protected evaluator owns the grade. Candidate code runs in a fresh
+    # Backend sandbox and receives inputs only, never the reference/report.
+    result = evaluate_problem(**arguments, run_program=context.run_program)
+    if result.get("error_category") in {"dependency_error", "test_execution_error", "timeout"}:
+        return _error("DSCODEBENCH_TEST_EXECUTION_FAILED", result)
     return {
         "status": "ok",
         "success": result["passed"],

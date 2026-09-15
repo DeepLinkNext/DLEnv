@@ -310,30 +310,29 @@ impl Drop for RpcProcess {
 
 pub struct RpcToolHost {
     process: Rc<RpcProcess>,
-    files: Option<Rc<RefCell<dyn FileStore>>>,
     readable: Rc<RefCell<std::collections::BTreeSet<Vec<u8>>>>,
 }
 impl RpcToolHost {
     pub fn new(process: Rc<RpcProcess>) -> Self {
         Self {
             process,
-            files: None,
             readable: Default::default(),
         }
     }
-    pub fn with_files(
+    pub fn with_artifact_access(
         process: Rc<RpcProcess>,
-        files: Rc<RefCell<dyn FileStore>>,
         readable: Rc<RefCell<std::collections::BTreeSet<Vec<u8>>>>,
     ) -> Self {
-        Self {
-            process,
-            files: Some(files),
-            readable,
-        }
+        Self { process, readable }
     }
 }
 impl ToolHost for RpcToolHost {
+    fn can_read_artifact(&self, reference: &Value) -> Result<bool> {
+        Ok(self
+            .readable
+            .borrow()
+            .contains(&uenv_contracts::canonical_bytes(reference)?))
+    }
     fn prepare(&mut self, tools: &[Value], session: &Value, ms: u64) -> Result<Vec<Value>> {
         let value = self.process.call(
             "tools.prepare",
@@ -353,21 +352,10 @@ impl ToolHost for RpcToolHost {
         )?;
         Ok(())
     }
-    fn call_tool(&mut self, binding: &Value, call: &Value) -> Result<Value> {
-        let params = json!({"binding":binding,"call":call});
-        let timeout = call["timeout_ms"].as_u64().unwrap_or(1);
-        if let Some(files) = &self.files {
-            call_with_files(
-                &self.process,
-                "tools.execute",
-                params,
-                timeout,
-                files,
-                &self.readable,
-            )
-        } else {
-            self.process.call("tools.execute", params, timeout)
-        }
+    fn call_tool(&mut self, _binding: &Value, _call: &Value) -> Result<Value> {
+        // Production execution stays local to the Agent process, between
+        // step.begin and step.complete. There is no remote execute endpoint.
+        Err(ControlError::new("LOCAL_TOOL_EXECUTION_REQUIRED"))
     }
     fn freeze(&mut self, ms: u64) -> Result<()> {
         self.process.call("tools.freeze", json!({}), ms)?;
@@ -379,6 +367,33 @@ impl ToolHost for RpcToolHost {
 }
 
 pub struct RpcModelProvider(pub Rc<RpcProcess>);
+impl RpcModelProvider {
+    pub fn generate_with_files(
+        &mut self,
+        request: &Value,
+        files: Rc<RefCell<dyn FileStore>>,
+    ) -> Result<Value> {
+        let mut allowed = std::collections::BTreeSet::new();
+        uenv_common::references::collect_references(&request["messages"], &mut allowed);
+        let mut readers = uenv_common::storage::ArtifactReaders::default();
+        self.0.call_with(
+            "model.generate",
+            request.clone(),
+            uenv_contracts::u64_field(request, "remaining_timeout_ms")?,
+            &mut |method, params| match method {
+                "__poll" => Ok(Value::Null),
+                "model.read_artifact" => readers.read_chunk(params, |reference| {
+                    if !allowed.contains(&uenv_contracts::canonical_bytes(reference)?) {
+                        return Err(ControlError::new("MODEL_ARTIFACT_ACCESS_DENIED"));
+                    }
+                    files.borrow().open_reader(reference)
+                }),
+                _ => Err(ControlError::new("RPC_METHOD_NOT_ALLOWED")),
+            },
+        )
+    }
+}
+
 impl ModelProvider for RpcModelProvider {
     fn generate(&mut self, request: &Value) -> Result<Value> {
         self.0.call(
@@ -389,7 +404,11 @@ impl ModelProvider for RpcModelProvider {
     }
 }
 
-pub struct RpcAgentHost(pub Rc<RpcProcess>);
+pub struct RpcAgentHost {
+    pub process: Rc<RpcProcess>,
+    pub files: Rc<RefCell<dyn FileStore>>,
+    pub readable_artifacts: Rc<RefCell<std::collections::BTreeSet<Vec<u8>>>>,
+}
 impl AgentHost for RpcAgentHost {
     fn prepare(
         &mut self,
@@ -398,7 +417,7 @@ impl AgentHost for RpcAgentHost {
         model_id: &str,
         ms: u64,
     ) -> Result<Vec<Value>> {
-        let value = self.0.call(
+        let value = self.process.call(
             "agent.prepare",
             json!({"agent":agent,"tools":tools,"model_id":model_id}),
             ms,
@@ -415,23 +434,37 @@ impl AgentHost for RpcAgentHost {
         runtime: &mut AgentRuntime<'_>,
         ms: u64,
     ) -> Result<Value> {
-        self.0.call_with(
+        let mut readers = uenv_common::storage::ArtifactReaders::default();
+        let result = self.process.call_with(
             "agent.run",
             json!({"task":task,"observation":observation,"seed":runtime.seed()}),
             ms,
             &mut |method, params| match method {
                 "generate" => runtime.generate(params),
-                "step" => runtime.step(params),
+                "step.begin" => runtime.begin_step(params),
+                "step.complete" => runtime.complete_step(params),
+                "file.read_artifact" | "file.write_artifact" => {
+                    runtime.check_rpc_active()?;
+                    public_file_request(
+                        method,
+                        params,
+                        &self.files,
+                        &self.readable_artifacts,
+                        &mut readers,
+                    )
+                }
                 "__poll" => {
                     runtime.check_rpc_active()?;
                     Ok(Value::Null)
                 }
                 _ => Err(ControlError::new("RPC_METHOD_NOT_ALLOWED")),
             },
-        )
+        )?;
+        runtime.require_no_pending_tool()?;
+        Ok(result)
     }
     fn close(&mut self) -> Result<()> {
-        self.0.shutdown()
+        self.process.shutdown()
     }
 }
 
@@ -512,7 +545,7 @@ impl ScorerHost for RpcScorerHost {
                 context.remaining_timeout_ms()?;
                 match method {
                     "__poll" => Ok(Value::Null),
-                    "scoring.run_harness" => context.run_harness(params),
+                    "scoring.run_tests" => context.run_tests(params),
                     "scoring.read_artifact" => {
                         readers.read_chunk(params, |reference| context.open_artifact(reference))
                     }
@@ -526,82 +559,6 @@ impl ScorerHost for RpcScorerHost {
     }
 }
 
-/// Routing consumes the single resolved execution_scope. Unsupported routes
-/// fail preparation; a sandbox binding can never fall back to the Agent host.
-pub struct RpcToolRouter {
-    hosts: std::collections::BTreeMap<String, Box<dyn ToolHost>>,
-    prepared: Vec<String>,
-}
-impl RpcToolRouter {
-    pub fn new(hosts: std::collections::BTreeMap<String, Box<dyn ToolHost>>) -> Self {
-        Self {
-            hosts,
-            prepared: Vec::new(),
-        }
-    }
-    fn host(&self, binding: &Value) -> Result<&dyn ToolHost> {
-        self.hosts
-            .get(uenv_contracts::string(binding, "execution_scope")?)
-            .map(|v| v.as_ref())
-            .ok_or_else(|| ControlError::new("TOOL_SCOPE_UNAVAILABLE"))
-    }
-}
-impl ToolHost for RpcToolRouter {
-    fn prepare(&mut self, tools: &[Value], session: &Value, ms: u64) -> Result<Vec<Value>> {
-        let start = Instant::now();
-        let mut actual = Vec::new();
-        for binding in tools {
-            self.host(binding)?;
-        }
-        for (scope, host) in &mut self.hosts {
-            let selected = tools
-                .iter()
-                .filter(|v| v["execution_scope"] == *scope)
-                .cloned()
-                .collect::<Vec<_>>();
-            let remaining = ms
-                .checked_sub(start.elapsed().as_millis() as u64)
-                .filter(|v| *v > 0)
-                .ok_or_else(|| ControlError::new("TOOL_PREPARE_TIMEOUT"))?;
-            self.prepared.push(scope.clone());
-            actual.extend(host.prepare(&selected, session, remaining)?);
-        }
-        Ok(actual)
-    }
-    fn validate_call(&self, binding: &Value, call: &Value) -> Result<()> {
-        self.host(binding)?.validate_call(binding, call)
-    }
-    fn call_tool(&mut self, binding: &Value, call: &Value) -> Result<Value> {
-        self.hosts
-            .get_mut(uenv_contracts::string(binding, "execution_scope")?)
-            .ok_or_else(|| ControlError::new("TOOL_SCOPE_UNAVAILABLE"))?
-            .call_tool(binding, call)
-    }
-    fn freeze(&mut self, ms: u64) -> Result<()> {
-        let start = Instant::now();
-        for scope in &self.prepared {
-            let remaining = ms
-                .checked_sub(start.elapsed().as_millis() as u64)
-                .filter(|v| *v > 0)
-                .ok_or_else(|| ControlError::new("TOOL_FREEZE_TIMEOUT"))?;
-            self.hosts.get_mut(scope).unwrap().freeze(remaining)?;
-        }
-        Ok(())
-    }
-    fn close(&mut self) -> Result<()> {
-        let mut failure = None;
-        for scope in &self.prepared {
-            if let Err(e) = self.hosts.get_mut(scope).unwrap().close() {
-                failure.get_or_insert(e);
-            }
-        }
-        match failure {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-}
-
 /// The same task-bound file operations serve reset, tools and final state.
 fn call_with_files(
     process: &RpcProcess,
@@ -612,7 +569,19 @@ fn call_with_files(
     readable: &Rc<RefCell<std::collections::BTreeSet<Vec<u8>>>>,
 ) -> Result<Value> {
     let mut readers = uenv_common::storage::ArtifactReaders::default();
-    process.call_with(method, params, ms, &mut |method, params| match method {
+    process.call_with(method, params, ms, &mut |method, params| {
+        public_file_request(method, params, files, readable, &mut readers)
+    })
+}
+
+fn public_file_request(
+    method: &str,
+    params: &Value,
+    files: &Rc<RefCell<dyn FileStore>>,
+    readable: &Rc<RefCell<std::collections::BTreeSet<Vec<u8>>>>,
+    readers: &mut uenv_common::storage::ArtifactReaders,
+) -> Result<Value> {
+    match method {
         "__poll" => Ok(Value::Null),
         "file.read_artifact" => readers.read_chunk(params, |reference| {
             if !readable
@@ -635,5 +604,5 @@ fn call_with_files(
             Ok(reference)
         }
         _ => Err(ControlError::new("RPC_METHOD_NOT_ALLOWED")),
-    })
+    }
 }

@@ -12,13 +12,17 @@ pub trait Backend {
     ) -> Result<Value>;
     /// Makes the attempt filesystem/session immutable for final scoring.
     fn freeze(&mut self, remaining_timeout_ms: u64) -> Result<()>;
-    fn run_harness(&mut self, request: &Value) -> Result<Value>;
+    fn run_tests(&mut self, request: &Value) -> Result<Value>;
     fn close(&mut self) -> Result<()>;
 }
 
 /// Attempt-scoped tool router. Its implementation dispatches agent_state,
 /// sandbox, and external_service bindings without changing the selected set.
 pub trait ToolHost {
+    /// Only admitted public inputs and actual file writes in this attempt.
+    fn can_read_artifact(&self, _reference: &Value) -> Result<bool> {
+        Ok(false)
+    }
     /// Binds every selected tool to the attempt and returns the actual routable
     /// table. The Supervisor compares this table with ExecutionPlan.tools.
     fn prepare(
@@ -89,7 +93,11 @@ pub trait AgentHost {
 }
 
 pub trait ScoringContext {
-    fn run_harness(&mut self, request: &Value) -> Result<Value>;
+    /// Reading private scoring inputs does not authorize publishing them as evidence.
+    fn can_publish_artifact(&self, _reference: &Value) -> Result<bool> {
+        Ok(false)
+    }
+    fn run_tests(&mut self, request: &Value) -> Result<Value>;
     fn read_artifact(&self, reference: &Value) -> Result<Vec<u8>>;
     fn open_artifact(&self, reference: &Value) -> Result<Box<dyn std::io::Read>> {
         Ok(Box::new(std::io::Cursor::new(

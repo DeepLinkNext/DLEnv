@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use serde_json::Map;
 use serde_json::Value;
@@ -18,13 +19,13 @@ use crate::runtime::TrajectoryWriter;
 use crate::runtime::ensure_plan_backend_started;
 use crate::scoring::BackendScoringContext;
 use crate::scoring::run_score;
+use crate::tool_validation::verify_actual_tools;
 use uenv_common::ports::Cancellation;
 use uenv_common::ports::Clock;
 use uenv_common::ports::FileStore;
 use uenv_common::ports::NEVER_CANCELLED;
 use uenv_common::validation::validate_execution_plan;
 use uenv_common::validation::validate_result_for_plan;
-use uenv_common::validation::verify_actual_tools;
 use uenv_contracts::ContractSchema;
 use uenv_contracts::array;
 use uenv_contracts::u64_field;
@@ -34,6 +35,7 @@ pub struct EpisodeSupervisor<'a> {
     clock: &'a dyn Clock,
     cancellation: &'a dyn Cancellation,
     host_capabilities: BTreeSet<String>,
+    spool_directory: Option<PathBuf>,
 }
 
 struct CompletedAttempt {
@@ -53,6 +55,7 @@ impl<'a> EpisodeSupervisor<'a> {
             clock,
             cancellation: &NEVER_CANCELLED,
             host_capabilities,
+            spool_directory: None,
         }
     }
 
@@ -67,7 +70,14 @@ impl<'a> EpisodeSupervisor<'a> {
             clock,
             cancellation,
             host_capabilities,
+            spool_directory: None,
         }
+    }
+
+    /// Worker supplies the durable journal directory independently of file storage.
+    pub fn with_spool(mut self, directory: &Path) -> Self {
+        self.spool_directory = Some(directory.to_path_buf());
+        self
     }
 
     /// The only per-attempt execution entry. All effective choices come from
@@ -108,8 +118,8 @@ impl<'a> EpisodeSupervisor<'a> {
 
         let started_at_ms = self.clock.unix_time_ms();
         let mut budget = BudgetEnforcer::from_dispatch(dispatch, self.clock)?;
-        let mut trajectory = match artifacts.spool_root() {
-            Some(root) => TrajectoryWriter::with_spool(plan, self.schema, &root)?,
+        let mut trajectory = match self.spool_directory.as_deref() {
+            Some(root) => TrajectoryWriter::with_spool(plan, self.schema, root)?,
             None => TrajectoryWriter::from_plan(plan, self.schema)?,
         };
         let attempt = (|| {
@@ -327,6 +337,13 @@ impl<'a> EpisodeSupervisor<'a> {
             .validate_shape("Observation", &observation)
             .map_err(|error| error.in_phase("environment"))?;
         self.check_cancelled()?;
+        validate_public_artifact_references(
+            &observation,
+            &plan["task"],
+            environment_host,
+            artifacts,
+        )
+        .map_err(|error| error.in_phase("environment"))?;
         trajectory
             .record(
                 "observation",
@@ -361,6 +378,7 @@ impl<'a> EpisodeSupervisor<'a> {
             let submitted = agent_host
                 .run_agent(&plan["task"], &observation, &mut runtime, agent_timeout_ms)
                 .map_err(|error| error.in_phase("agent"))?;
+            runtime.require_no_pending_tool()?;
             (submitted, runtime.termination_reason().to_owned())
         };
         self.check_cancelled()?;
@@ -532,7 +550,7 @@ fn validate_public_artifact_references(
 #[cfg(test)]
 mod artifact_access_tests {
     use super::*;
-    use uenv_common::ports::MemoryFileStore;
+    use uenv_common::test_support::MemoryFileStore;
     struct Environment {
         own: Option<Value>,
     }

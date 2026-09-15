@@ -1,10 +1,8 @@
 //! Core error type shared by the data layer and domain logic.
 //!
-//! The server maps these onto HTTP status codes / `ErrorCode` (see
-//! `uenv-hub::errors` and `docs/errors.md`). Keeping a single error enum
+//! The HTTP error boundary maps these onto status codes / `ErrorCode`.
+//! Keeping a single error enum
 //! here is what makes that mapping total and unambiguous.
-
-use uenv_contracts::hub_http::ValidationReport;
 
 /// Result alias used throughout the core crate.
 pub type Result<T> = std::result::Result<T, HubError>;
@@ -16,25 +14,9 @@ pub enum HubError {
     #[error("{kind} not found: {id}")]
     NotFound { kind: &'static str, id: String },
 
-    /// A uniqueness constraint would be violated (env or version exists).
-    #[error("{kind} already exists: {id}")]
-    AlreadyExists { kind: &'static str, id: String },
-
-    /// A version string is not valid semver.
-    #[error("invalid semantic version: {0}")]
-    InvalidVersion(String),
-
-    /// A version constraint could not be parsed.
-    #[error("invalid version constraint: {0}")]
-    InvalidConstraint(String),
-
     /// The manifest failed structural validation.
     #[error("invalid manifest: {0}")]
     InvalidManifest(String),
-
-    /// JSON Schema validation of config / interface failed.
-    #[error("schema validation failed")]
-    SchemaValidation(ValidationReport),
 
     /// Caller is not allowed to operate on a namespace (domain-level check).
     #[error("forbidden: {0}")]
@@ -60,13 +42,6 @@ pub enum HubError {
 impl HubError {
     pub fn not_found(kind: &'static str, id: impl Into<String>) -> Self {
         Self::NotFound {
-            kind,
-            id: id.into(),
-        }
-    }
-
-    pub fn already_exists(kind: &'static str, id: impl Into<String>) -> Self {
-        Self::AlreadyExists {
             kind,
             id: id.into(),
         }

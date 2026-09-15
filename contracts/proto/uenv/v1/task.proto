@@ -14,8 +14,8 @@ message DatasetRef {
 }
 
 message RuntimeSpec {
-  option (message_rule) = "{\"description\":\"【功能：任务镜像选择】镜像候选；按 run、task、package 优先级选择，字段始终叫 image\",\"additionalProperties\":false}";
-  optional string image = 1 [json_name = "image", (required) = true, (field_rule) = "{\"description\":\"【功能：任务镜像选择】非空 OCI 镜像引用；执行计划必须锁定内容 digest\",\"minLength\":1}"];
+  option (message_rule) = "{\"description\":\"【功能：任务镜像选择】发布前固定镜像版本；Worker 按 run、task、package 优先级选择，Server 不解析运行资源\",\"additionalProperties\":false}";
+  optional string image = 1 [json_name = "image", (required) = true, (field_rule) = "{\"description\": \"【功能：任务镜像选择】包作者在发布包或数据前填写固定内容摘要；显式覆盖也必须固定；Worker 下载和校验，Server 原样转发\", \"pattern\": \"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$\", \"maxLength\": 1024}"];
 }
 
 message TaskSpec {
@@ -26,5 +26,5 @@ message TaskSpec {
   optional string sample_id = 4 [json_name = "sample_id", (required) = true, (field_rule) = "{\"description\":\"【功能：公开任务输入】数据集内稳定样本 ID\"}"];
   optional TypedConfig input = 5 [json_name = "input", (required) = true, (field_rule) = "{\"description\":\"【功能：公开任务输入】公开业务字段，必须由 dataset package 声明其 schema\"}"];
   optional string input_digest = 6 [json_name = "input_digest", (required) = true, (field_rule) = "{\"description\":\"【功能：公开任务输入】内容 SHA-256；必须对应实际字节\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}"];
-  optional RuntimeSpec runtime = 7 [json_name = "runtime", (field_rule) = "{\"description\":\"【功能：公开任务输入】可选样本镜像候选，不是最终执行镜像\"}"];
+  optional RuntimeSpec runtime = 7 [json_name = "runtime", (field_rule) = "{\"description\":\"【功能：公开任务输入】发布数据前填写的固定样本镜像；Worker 执行时选择，Server 不解释\"}"];
 }

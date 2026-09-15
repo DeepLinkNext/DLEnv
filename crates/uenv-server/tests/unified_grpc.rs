@@ -9,7 +9,6 @@ use tonic::Status;
 use uenv_common::catalog::AgentToolProfile;
 use uenv_common::catalog::ComponentCatalog;
 use uenv_common::catalog::ComponentMetadata;
-use uenv_common::catalog::RuntimeKind;
 use uenv_contracts::ContractSchema;
 use uenv_contracts::protocol as pb;
 use uenv_contracts::wire;
@@ -61,14 +60,10 @@ fn application(db: &Path) -> Arc<EpisodeApplication> {
             .unwrap();
     }
     let mut catalog = ComponentCatalog::default();
-    for (component, roles, runtime_kind) in [
-        (&p["dataset_package"], vec!["environment", "scorer"], None),
-        (&p["agent"]["implementation"], vec!["agent"], None),
-        (
-            &p["backend"]["implementation"],
-            vec!["backend"],
-            Some(RuntimeKind::Process),
-        ),
+    for (component, roles) in [
+        (&p["dataset_package"], vec!["environment", "scorer"]),
+        (&p["agent"]["implementation"], vec!["agent"]),
+        (&p["backend"]["implementation"], vec!["backend"]),
     ] {
         let config: BTreeMap<String, String> = roles
             .iter()
@@ -89,11 +84,10 @@ fn application(db: &Path) -> Arc<EpisodeApplication> {
                 required_capabilities: BTreeSet::new(),
                 task_schemas: [p["task"]["input"]["schema_ref"].as_str().unwrap().into()].into(),
                 private_schemas: [p["private_data"]["schema_ref"].as_str().unwrap().into()].into(),
-                native_profiles: ["example-only".into()].into(),
+
                 tool: None,
-                default_runtime: None,
+
                 requires_internet_access: false,
-                runtime_kind,
                 supports_internet_access: false,
             })
             .unwrap();
@@ -107,7 +101,6 @@ fn application(db: &Path) -> Arc<EpisodeApplication> {
                 required_names: BTreeSet::new(),
             }],
             EpisodeRepository::open(db, 100).unwrap(),
-            Arc::new(|_| panic!("process backend must not resolve an image")),
             db.with_extension("files"),
         )
         .unwrap(),
@@ -287,4 +280,178 @@ async fn grpc_batch_is_authenticated_idempotent_and_cancellation_is_durable() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert!(reopened.read_results("alice",&json!({"run_id":batch["run_spec"]["run_id"],"after_sequence":rows[0]["sequence"],"limit":10})).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack() {
+    use uenv_common::ports::FileStore;
+    use uenv_common::storage::LocalFileStore;
+    use uenv_server::application::control_plane::ControlPlane;
+    use uenv_server::domain::placement_policy::PlacementStrategy;
+    use uenv_server::interfaces::control_grpc::ControlGrpc;
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(&dir.path().join("server.db"));
+    let batch = fixture("batch_request");
+    app.submit("alice", &batch, 1000).unwrap();
+    let plan = fixture("execution_plan");
+    let worker = json!({"worker_id":"worker-a","endpoint":"http://127.0.0.1:19100","capacity":1,
+        "capabilities":plan["required_capabilities"],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let dispatch = app
+        .dispatch(
+            batch["episodes"][0]["episode_id"].as_str().unwrap(),
+            &worker,
+            &[1; 32],
+            1,
+            1000,
+            10000,
+        )
+        .unwrap();
+    let mut source = LocalFileStore::open(&dir.path().join("worker-files")).unwrap();
+    let bytes = vec![b'x'; 600_000];
+    let reference = source
+        .put_bytes(&bytes, "application/octet-stream")
+        .unwrap();
+    let query = json!({"episode_id":dispatch["plan"]["episode_id"],"attempt_id":1,"lease":dispatch["lease"],"artifact_ref":reference});
+    assert!(app.begin_attempt_upload("worker-b", &query).is_err());
+    let mut stale = query.clone();
+    stale["lease"]["token"] = json!("wrong");
+    assert!(app.begin_attempt_upload("worker-a", &stale).is_err());
+    assert!(app.open_attempt_input("worker-a", &query, 1001).is_err());
+    assert!(app.open_attempt_input("worker-a", &query, 11000).is_err());
+    let result = json!({"run_id":dispatch["plan"]["run_id"],"episode_id":query["episode_id"],"attempt_id":1,
+        "task_id":dispatch["plan"]["task"]["task_id"],"execution_status":"failed","cleanup_status":"completed",
+        "usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0},"started_at_ms":1000,"finished_at_ms":1001,
+        "error":{"code":"TEST_FAILURE","phase":"agent","message":"test","retryable":false},
+        "final_answer":[{"kind":"artifact","artifact":reference}]});
+    let report = json!({"lease":dispatch["lease"],"result":result});
+    assert!(app.accept_worker_result("worker-a", &report, 1002).is_err());
+    let plane = ControlPlane::new(
+        app.clone(),
+        BTreeMap::from([("worker-a".to_owned(), "t".repeat(32))]),
+        vec![1; 32],
+        1,
+        PlacementStrategy::LeastLoaded,
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, wait) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(
+                pb::control_plane_service_server::ControlPlaneServiceServer::new(ControlGrpc(
+                    Arc::new(plane),
+                )),
+            )
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                async {
+                    let _ = wait.await;
+                },
+            )
+            .await
+            .unwrap();
+    });
+    let mut client = pb::control_plane_service_client::ControlPlaneServiceClient::connect(format!(
+        "http://{address}"
+    ))
+    .await
+    .unwrap();
+    let header: pb::AttemptFileRequest =
+        wire::from_json("AttemptFileRequest", &query, &app.schema).unwrap();
+    let header_chunk = pb::AttemptFileChunk {
+        request: Some(header.clone()),
+        data: None,
+    };
+    assert_eq!(
+        client
+            .upload_result_file(Request::new(tokio_stream::iter(vec![header_chunk.clone()])))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    let mut corrupted = vec![header_chunk.clone()];
+    corrupted.extend(bytes.chunks(256 * 1024).map(|part| pb::AttemptFileChunk {
+        request: None,
+        data: Some(vec![b'y'; part.len()]),
+    }));
+    for (label, chunks) in [
+        ("digest mismatch", corrupted),
+        (
+            "truncated",
+            vec![
+                header_chunk.clone(),
+                pb::AttemptFileChunk {
+                    request: None,
+                    data: Some(vec![b'x'; 3]),
+                },
+            ],
+        ),
+        (
+            "repeated header",
+            vec![header_chunk.clone(), header_chunk.clone()],
+        ),
+        (
+            "oversized chunk",
+            vec![
+                header_chunk.clone(),
+                pb::AttemptFileChunk {
+                    request: None,
+                    data: Some(vec![b'x'; 262145]),
+                },
+            ],
+        ),
+    ] {
+        let mut req = Request::new(tokio_stream::iter(chunks));
+        req.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {}", "t".repeat(32)).parse().unwrap(),
+        );
+        assert!(client.upload_result_file(req).await.is_err(), "{label}");
+        assert!(app.accept_worker_result("worker-a", &report, 1002).is_err());
+    }
+    // Both a fresh transfer and a duplicate complete transfer are valid.
+    for _ in 0..2 {
+        let mut chunks = vec![header_chunk.clone()];
+        chunks.extend(bytes.chunks(256 * 1024).map(|part| pb::AttemptFileChunk {
+            request: None,
+            data: Some(part.to_vec()),
+        }));
+        let mut req = Request::new(tokio_stream::iter(chunks));
+        req.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {}", "t".repeat(32)).parse().unwrap(),
+        );
+        assert_eq!(
+            client
+                .upload_result_file(req)
+                .await
+                .unwrap()
+                .into_inner()
+                .accepted,
+            Some(true)
+        );
+    }
+    app.accept_worker_result("worker-a", &report, 1002).unwrap();
+    app.accept_worker_result("worker-a", &report, 1003).unwrap();
+    let file_query =
+        json!({"episode_id":query["episode_id"],"attempt_id":1,"artifact_ref":reference});
+    let mut returned = vec![];
+    app.open_result_file_at("alice", &file_query, 1003)
+        .unwrap()
+        .read_to_end(&mut returned)
+        .unwrap();
+    assert_eq!(returned, bytes);
+    assert!(app.open_result_file_at("bob", &file_query, 1003).is_err());
+    // Uploading a result never grants input-file ownership to an unrelated caller.
+    let db = rusqlite::Connection::open(dir.path().join("server.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM input_files", [], |r| r
+            .get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
+    stop.send(()).unwrap();
+    server.await.unwrap();
 }

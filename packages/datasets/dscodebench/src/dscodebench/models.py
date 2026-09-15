@@ -26,5 +26,5 @@ class DscodebenchPrivateData(UEnvModel):
     num_tests: Annotated[int, Field("Number of tests", minimum=1)]
     test_seed: Annotated[int, Field("Test sampling seed", minimum=0)]
     evaluation_plan: Annotated[
-        EvaluationPlan, Field("Only harness execution configuration")
+        EvaluationPlan, Field("Only test execution configuration")
     ]

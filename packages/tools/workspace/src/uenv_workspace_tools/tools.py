@@ -34,9 +34,9 @@ def terminal(argv: list[str], cwd: str, *, context) -> Observation:
     side_effect="read_only",
     required_capabilities=("filesystem.v1",),
 )
-def read_file(path: str, *, context) -> str:
+def read_file(path: str, *, context) -> Observation:
     """Read a UTF-8 text file within the task workspace, up to 1 MiB."""
-    return context.session.read_file(path).decode("utf-8")
+    return Observation(content=[text_part(context.session.read_file(path).decode("utf-8"))])
 
 
 @tool(
@@ -44,9 +44,10 @@ def read_file(path: str, *, context) -> str:
     side_effect="idempotent",
     required_capabilities=("filesystem.v1",),
 )
-def write_file(path: str, content: str, *, context) -> None:
+def write_file(path: str, content: str, *, context) -> Observation:
     """Replace a UTF-8 file within the task workspace; its parent must exist."""
     context.session.write_file(path, content.encode("utf-8"))
+    return Observation(content=[])
 
 
 @tool(

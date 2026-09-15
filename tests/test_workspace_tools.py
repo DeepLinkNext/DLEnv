@@ -6,6 +6,7 @@ import unittest
 from uenv.sdk.package_loader import load_package
 from uenv.worker.session import SandboxSession as Session
 from unittest.mock import Mock
+from uenv.sdk import Observation, text_part
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,8 +32,12 @@ class WorkspaceToolsTests(unittest.TestCase):
         return asyncio.run(getattr(self.tools, name).execute(arguments, self.context))
 
     def test_write_read_and_command_share_one_workspace(self):
-        self.execute("write_file", path="answer.txt", content="five")
-        self.assertEqual(self.execute("read_file", path="answer.txt"), "five")
+        written = self.execute("write_file", path="answer.txt", content="five")
+        self.assertEqual(written, Observation(content=[]))
+        self.assertEqual(
+            self.execute("read_file", path="answer.txt"),
+            Observation(content=[text_part("five")]),
+        )
         result = self.execute("terminal", argv=["/bin/cat", "answer.txt"], cwd=".")
         self.assertIn('"stdout": "five"', result.content[0]["text"])
 

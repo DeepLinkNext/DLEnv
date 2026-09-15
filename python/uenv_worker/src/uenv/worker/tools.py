@@ -1,7 +1,7 @@
 """Tool definitions and host-side format conversion, with no budget authority.
 
-The Worker alone calls ToolHost.execute after admitting a call through step.
-Agent integrations receive a step transport, never this host's executors.
+The task process executes after Worker admission through step.begin, then
+submits the result through step.complete. Native values stay in this process.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ from uenv.sdk import (
     to_wire,
 )
 from uenv.sdk.errors import RpcError
-from uenv.sdk.tools import observation_from_output
 
 _TOOL_OWNER = ContextVar("uenv_tool_owner", default=None)
 
@@ -53,7 +52,7 @@ class ToolHost:
 
     Native factories are supplied by the selected Agent integration. They read
     framework definitions instead of duplicating the parameter schema in UEnv.
-    This host is not exposed to untrusted Agent code as a local capability.
+    Agent and tool code share a sandbox, not a Python security boundary.
     """
 
     def __init__(self, registry):
@@ -117,7 +116,7 @@ class ToolHost:
         self._prepared = True
         return [deepcopy(value[0]) for value in staged.values()]
 
-    async def execute(self, call):
+    async def execute(self, call, execute=None):
         # One reference Host serializes operations, including tools sharing an
         # Environment. Production may parallelize only independent resources.
         async with self._lock:
@@ -125,12 +124,12 @@ class ToolHost:
             threads = set(threading.enumerate())
             token = _TOOL_OWNER.set(self)
             try:
-                return await self._execute(call)
+                return await self._execute(call, execute)
             finally:
                 _TOOL_OWNER.reset(token)
                 self._background_threads.update(set(threading.enumerate()) - threads)
 
-    async def _execute(self, call):
+    async def _execute(self, call, execute=None):
         if self._frozen:
             raise RuntimeError("TOOL_HOST_FROZEN")
         binding, definition, context = self._tools[call["name"]]
@@ -142,7 +141,7 @@ class ToolHost:
             raise ValueError("TOOL_CONTEXT_IS_SYSTEM_INJECTED")
         Draft202012Validator(definition.input_schema).validate(arguments)
         try:
-            value = definition.execute(arguments, context)
+            value = (execute or definition.execute)(arguments, context)
             if inspect.isawaitable(value):
                 value = await value
         except (
@@ -184,7 +183,9 @@ class ToolHost:
                     "operation_id": call["tool_call_id"],
                 },
             }
-        observation = to_wire(observation_from_output(value))
+        if not isinstance(value, Observation):
+            raise TypeError("Tool must return Observation")
+        observation = to_wire(value)
         self.registry.validate("Observation", observation)
         if (observation["terminated"] or observation["episode_truncated"]) and getattr(
             context, "environment", None

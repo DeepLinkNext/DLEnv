@@ -174,7 +174,19 @@ class AgentContext(ABC):
     observation: Observation
     tools: tuple[dict, ...]
     seed: int
+    artifacts: object  # Task-authorized file reads and writes supplied by Worker.
+    tool_services: dict[str, str]  # Worker-created endpoints by selected tool name.
     # observation is the current reset/step result, including end flags.
+
+    @property
+    def mcp_config(self) -> dict:
+        """Worker-managed MCP connection for selected Python tools.
+
+        Pass this to the framework's MCP client. Calls must preserve arguments
+        returned by generate(); URLs and credentials must not be persisted.
+        An empty tool selection returns an empty configuration.
+        """
+        raise NotImplementedError("The Worker supplies the MCP connection")
 
     @abstractmethod
     async def generate(self, messages: list[dict]) -> dict:
@@ -246,7 +258,7 @@ class ScoringContext:
     deadline: float
     registry: SchemaRegistry
     cancelled: Callable[[], bool]
-    run_harness: Callable | None = None
+    run_tests: Callable | None = None
     read_artifact: Callable | None = None
 
     def check(self):
@@ -296,29 +308,29 @@ def read_reference_text(request: ScoreInput) -> tuple[str, dict]:
     return ''.join(part['text'] for part in request.final_answer), request.private_data.model_dump()
 
 
-def evaluate_harness(request: ScoreInput, context: ScoringContext) -> ScoreResult:
-    """Run a Worker-bound test harness and validate its report; no model generation."""
+def evaluate_tests(request: ScoreInput, context: ScoringContext) -> ScoreResult:
+    """Run a Worker-bound test runner and validate its report; no model generation."""
     context.check()
-    if context.run_harness is None:
-        raise RuntimeError('Worker-bound official harness is unavailable')
+    if context.run_tests is None:
+        raise RuntimeError('Worker-bound official test runner is unavailable')
     if request.private_data is None or 'evaluation_plan' not in request.private_data.model_dump():
         raise ValueError('Missing evaluation_plan')
     evaluation_plan = request.private_data['evaluation_plan']
     context.registry.validate('uenv://schemas/vnext/EvaluationPlan', evaluation_plan)
     remaining_timeout_ms = min(evaluation_plan['timeout_ms'], context.remaining_timeout_ms())
     if remaining_timeout_ms <= 0:
-        raise TimeoutError('HARNESS_TIMEOUT')
+        raise TimeoutError('TEST_EXECUTION_TIMEOUT')
     command = {'final_answer':deepcopy(to_wire(request.final_answer)),
                'private_data':model_to_envelope(request.private_data), 'remaining_timeout_ms':remaining_timeout_ms}
     if request.state is not None:
         command['state'] = model_to_envelope(request.state)
-    context.registry.validate('HarnessRequest', command)
-    report = context.run_harness(command)
-    context.registry.validate('HarnessResult',report)
+    context.registry.validate('TestExecutionRequest', command)
+    report = context.run_tests(command)
+    context.registry.validate('TestExecutionResult',report)
     if report['tests_passed'] > report['tests_run']:
         raise ValueError('Passed tests exceed executed tests')
     if report.get('status') != 'ok' or type(report.get('success')) is not bool:
-        raise ValueError('Harness must complete and provide explicit success')
+        raise ValueError('Test execution must complete and provide explicit success')
     reward = float(report['success'])
     return ScoreResult(report['success'], deepcopy(report.get('metrics',
         [{'name':'resolved','value':reward,'unit':'ratio','direction':'higher'}])),

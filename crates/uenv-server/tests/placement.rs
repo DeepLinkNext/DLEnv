@@ -97,7 +97,7 @@ fn ratio_compares_post_assignment_load_and_rotates_ties_without_float() {
             &[resources(0.0, 0)],
         )
         .unwrap(),
-        image_ready: false,
+        preparation_ready: false,
     };
     assert_eq!(
         rank_candidates(&[c("a", 4, 2), c("b", 16, 3)], Strategy::LeastLoaded, None),
@@ -297,8 +297,8 @@ fn released_history_is_not_loaded_into_scheduling_snapshots() {
 }
 
 #[test]
-fn image_locality_breaks_load_ties_but_does_not_override_load() {
-    let c = |id: &str, load, image_ready| Candidate {
+fn resource_readiness_breaks_load_ties_but_does_not_override_load() {
+    let c = |id: &str, load, preparation_ready| Candidate {
         registration: json!({"worker_id":id,"capacity":4}),
         effective_load: load,
         projected_resource_utilization: resource_fit::dominant_utilization(
@@ -306,7 +306,7 @@ fn image_locality_breaks_load_ties_but_does_not_override_load() {
             &[resources(0.0, 0)],
         )
         .unwrap(),
-        image_ready,
+        preparation_ready,
     };
     for strategy in [Strategy::RoundRobin, Strategy::LeastLoaded] {
         assert_eq!(
@@ -321,8 +321,8 @@ fn image_locality_breaks_load_ties_but_does_not_override_load() {
 }
 
 #[test]
-fn least_loaded_uses_projected_dominant_resources_before_image_locality() {
-    let candidate = |id: &str, memory: u64, image_ready: bool| Candidate {
+fn least_loaded_uses_projected_dominant_resources_before_resource_readiness() {
+    let candidate = |id: &str, memory: u64, preparation_ready: bool| Candidate {
         registration: json!({"worker_id":id,"capacity":4}),
         effective_load: 0,
         projected_resource_utilization: resource_fit::dominant_utilization(
@@ -330,7 +330,7 @@ fn least_loaded_uses_projected_dominant_resources_before_image_locality() {
             &[json!({"cpu_cores":1,"memory_bytes":memory,"disk_bytes":0,"process_limit":0})],
         )
         .unwrap(),
-        image_ready,
+        preparation_ready,
     };
     assert_eq!(
         rank_candidates(
@@ -351,8 +351,8 @@ fn least_loaded_uses_projected_dominant_resources_before_image_locality() {
 }
 
 #[test]
-fn image_cache_uses_exact_backend_digest_and_never_admits_unavailable_workers() {
-    let image = format!("repo/test@sha256:{}", "a".repeat(64));
+fn readiness_keys_never_admit_unavailable_workers() {
+    let key = format!("sha256:{}", "a".repeat(64));
     for scenario in [
         "ready",
         "other_backend",
@@ -367,7 +367,7 @@ fn image_cache_uses_exact_backend_digest_and_never_admits_unavailable_workers() 
         let mut plan = fixture("execution_plan");
         plan["backend"]["implementation"]["id"] = json!("backends/docker");
         plan["backend"]["resources"] = resources(1.0, 12);
-        plan["runtime"] = json!({"image":image, "image_source":"run"});
+        plan["preparation_key"] = json!(key);
         plan.as_object_mut().unwrap().remove("plan_digest");
         plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
         repo.submit("alice", &batch, &schema(), &|_, _| Ok(plan.clone()))
@@ -376,10 +376,12 @@ fn image_cache_uses_exact_backend_digest_and_never_admits_unavailable_workers() 
         register(&mut repo, &plan, "a-cold", 4, now);
         register(&mut repo, &plan, "z-cached", 4, now);
         let mut heartbeat = hb("z-cached", if scenario == "full" { 0 } else { 4 });
-        heartbeat["ready_images"] = json!([{
-            "backend_id": if scenario == "other_backend" {"backends/podman"} else {"backends/docker"},
-            "image": if scenario == "other_digest" {format!("repo/test@sha256:{}", "b".repeat(64))} else {image.clone()}
-        }]);
+        heartbeat["ready_preparations"] =
+            json!([if ["other_backend", "other_digest"].contains(&scenario) {
+                format!("sha256:{}", "b".repeat(64))
+            } else {
+                key.clone()
+            }]);
         heartbeat["draining"] = json!(scenario == "draining");
         schema().validate("Heartbeat", &heartbeat).unwrap();
         let at = if scenario == "stale" {

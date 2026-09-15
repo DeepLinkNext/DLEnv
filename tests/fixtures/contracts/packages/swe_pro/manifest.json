@@ -27,8 +27,8 @@
     },
     {
       "uri": "generated/packages/swe_pro/schemas/SweProPrivateData.schema.json",
-      "digest": "sha256:763d82d30e8787f9f4e380582b0f6a116ff4d7ae470ec80f85920bee16896b17",
-      "size_bytes": 1257,
+      "digest": "sha256:fbe0174393632acd0303a00688348b54a5a979bf7791e7eef016457c7b84618c",
+      "size_bytes": 1254,
       "media_type": "application/schema+json"
     }
   ],

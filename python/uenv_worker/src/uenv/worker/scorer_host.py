@@ -51,7 +51,7 @@ class ScorerHost:
             time.monotonic() + params["remaining_timeout_ms"] / 1000,
             self.registry,
             lambda: False,
-            run_harness=lambda value: self.peer.request("scoring.run_harness", value),
+            run_tests=lambda value: self.peer.request("scoring.run_tests", value),
             read_artifact=lambda ref: read_artifact(
                 self.peer, "scoring.read_artifact", ref
             ),

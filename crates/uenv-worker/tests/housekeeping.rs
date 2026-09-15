@@ -2,7 +2,6 @@ use serde_json::Value;
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
-use uenv_common::ports::FileStore;
 use uenv_common::storage::LocalFileStore;
 use uenv_contracts::ContractSchema;
 use uenv_contracts::Result;
@@ -58,8 +57,8 @@ async fn acknowledged_spool_cleanup_error_does_not_prevent_server_connection() {
         .acknowledge(&ledger.pending_reports().unwrap()[0])
         .unwrap();
     let path = tmp.path().join("files");
-    let files = LocalFileStore::open(&path).unwrap();
-    let spool_root = files.spool_root().unwrap();
+    let _files = LocalFileStore::open(&path).unwrap();
+    let spool_root = uenv_worker::application::recovery::spool_directory(&path).unwrap();
     drop(EventSpool::open(&spool_root, &plan).unwrap());
     let directory = std::fs::read_dir(&spool_root)
         .unwrap()
@@ -72,10 +71,17 @@ async fn acknowledged_spool_cleanup_error_does_not_prevent_server_connection() {
     let service = Arc::new(
         WorkerEpisodeService::new(schema.clone(), registration, 1, key, ledger, path).unwrap(),
     );
-    let grpc = WorkerGrpc::new(service, schema, "t".repeat(32), Arc::new(NoExecution)).unwrap();
+    let grpc = WorkerGrpc::new(
+        service,
+        schema,
+        "t".repeat(32),
+        Arc::new(NoExecution),
+        "http://[".into(),
+    )
+    .unwrap();
     // Invalid URI is rejected after housekeeping, proving housekeeping no longer short-circuits synchronization.
     for _ in 0..2 {
-        let error = grpc.synchronize("http://[").await.unwrap_err();
+        let error = grpc.synchronize().await.unwrap_err();
         assert_eq!(error.message(), "INVALID_SERVER_ENDPOINT");
     }
     assert!(directory.join("unexpected-entry").exists());

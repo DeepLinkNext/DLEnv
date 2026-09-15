@@ -26,6 +26,7 @@ pub struct BackendScoringContext<'a> {
     monotonic_deadline_ms: u64,
     score_input: &'a Value,
     readable: RefCell<BTreeSet<Vec<u8>>>,
+    publishable: RefCell<BTreeSet<Vec<u8>>>,
 }
 
 impl<'a> BackendScoringContext<'a> {
@@ -39,6 +40,17 @@ impl<'a> BackendScoringContext<'a> {
     ) -> Self {
         let mut readable = BTreeSet::new();
         collect_references(score_input, &mut readable);
+        let mut publishable = BTreeSet::new();
+        // Supervisor validated the Environment's state files and created this
+        // checkpoint. Neither derives publication grants from private_data.
+        for value in [
+            &score_input["task"]["input"],
+            &score_input["final_answer"],
+            &score_input["state"],
+            &score_input["trajectory_ref"],
+        ] {
+            collect_references(value, &mut publishable);
+        }
         Self {
             backend,
             artifacts,
@@ -47,17 +59,24 @@ impl<'a> BackendScoringContext<'a> {
             monotonic_deadline_ms,
             score_input,
             readable: RefCell::new(readable),
+            publishable: RefCell::new(publishable),
         }
     }
 }
 
 impl ScoringContext for BackendScoringContext<'_> {
-    fn run_harness(&mut self, request: &Value) -> Result<Value> {
+    fn can_publish_artifact(&self, reference: &Value) -> Result<bool> {
+        Ok(self
+            .publishable
+            .borrow()
+            .contains(&uenv_contracts::canonical_bytes(reference)?))
+    }
+    fn run_tests(&mut self, request: &Value) -> Result<Value> {
         let remaining = self.remaining_timeout_ms()?;
-        ContractSchema::bundled().validate_shape("HarnessRequest", request)?;
+        ContractSchema::bundled().validate_shape("TestExecutionRequest", request)?;
         for field in ["final_answer", "private_data", "state"] {
             if request.get(field) != self.score_input.get(field) {
-                return Err(ControlError::new("HARNESS_INPUT_MISMATCH"));
+                return Err(ControlError::new("TEST_EXECUTION_INPUT_MISMATCH"));
             }
         }
         let requested = u64_field(request, "remaining_timeout_ms")?;
@@ -67,15 +86,18 @@ impl ScoringContext for BackendScoringContext<'_> {
             .ok_or_else(|| ControlError::new("MISSING_EVALUATION_PLAN"))?;
         let configured = u64_field(evaluation_plan, "timeout_ms")?;
         if requested == 0 || configured == 0 {
-            return Err(ControlError::new("INVALID_HARNESS_TIMEOUT"));
+            return Err(ControlError::new("INVALID_TEST_EXECUTION_TIMEOUT"));
         }
         let mut effective = request.clone();
         effective["remaining_timeout_ms"] = json!(requested.min(configured).min(remaining));
-        let result = self.backend.run_harness(&effective)?;
+        let result = self.backend.run_tests(&effective)?;
         if let Some(reference) = result.get("report_ref") {
             ContractSchema::bundled().validate_shape("ArtifactRef", reference)?;
             self.artifacts.open_reader(reference)?;
             self.readable
+                .borrow_mut()
+                .insert(uenv_contracts::canonical_bytes(reference)?);
+            self.publishable
                 .borrow_mut()
                 .insert(uenv_contracts::canonical_bytes(reference)?);
         }
@@ -105,6 +127,10 @@ impl ScoringContext for BackendScoringContext<'_> {
                 return Err(ControlError::new("SCORING_TRAJECTORY_IDENTITY_MISMATCH"));
             }
             collect_references(&manifest["event_segments"], &mut self.readable.borrow_mut());
+            collect_references(
+                &manifest["event_segments"],
+                &mut self.publishable.borrow_mut(),
+            );
         }
         Ok(bytes)
     }
@@ -157,6 +183,9 @@ pub fn run_score(
         validate_candidate_score(schema, &candidate)?;
         for reference in array(&candidate, "evidence")? {
             schema.validate_shape("ArtifactRef", reference)?;
+            if !context.can_publish_artifact(reference)? {
+                return Err(ControlError::new("SCORING_ARTIFACT_ACCESS_DENIED"));
+            }
             context.open_artifact(reference)?;
         }
         validate_generation_rewards(schema, &candidate, request, context)?;

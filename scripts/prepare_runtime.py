@@ -115,10 +115,10 @@ def prepare(rootfs, archive, digest, wheelhouse, openhands=False):
         )
         imports = (
             "from uenv.sdk import SchemaRegistry; SchemaRegistry.bundled(); "
-            "import uenv.worker.component_host"
+            "import mcp, uvicorn; import uenv.worker.component_host"
         )
         if openhands:
-            imports += "; import openhands.sdk, mcp"
+            imports += "; import uenv_openhands_agent.tools; import openhands.sdk, openhands.tools, mcp"
         subprocess.run(
             [str(python), "-S", "-c", imports],
             env={**env, "PYTHONPATH": str(library)},

@@ -1,9 +1,11 @@
 //! Linux session drivers. All paths/executables here are administrator-owned;
 //! only BackendSpec.resources and the resolved runtime come from the plan.
-//! Dataset harness logic is provided by installed Python packages.
+//! Dataset test evaluation logic is provided by installed Python packages.
 use crate::ControlError;
 use crate::Result;
 use crate::ports::Backend;
+use crate::process::CommandOutput;
+use crate::process::run;
 use serde_json::Value;
 use serde_json::json;
 use std::fs;
@@ -16,8 +18,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
-use uenv_common::process::CommandOutput;
-use uenv_common::process::run;
 use uenv_contracts::u64_field;
 
 const OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -59,6 +59,7 @@ pub struct LinuxBackend {
     resources: Option<Value>,
     image: Option<String>,
     frozen: bool,
+    companion_name: Option<String>,
     internet_access: bool,
     image_archives: Vec<crate::images::PreparedImage>,
 }
@@ -102,7 +103,7 @@ impl LinuxBackend {
         }
         let resolver = Path::new("/etc/resolv.conf")
             .canonicalize()
-            .map_err(io_error)?;
+            .map_err(|_| ControlError::new("NETWORK_RESOLVER_UNAVAILABLE"))?;
         if !resolver.is_file() {
             return Err(ControlError::new("NETWORK_RESOLVER_UNAVAILABLE"));
         }
@@ -191,6 +192,7 @@ impl LinuxBackend {
             resources: None,
             image: None,
             frozen: false,
+            companion_name: None,
             internet_access: false,
             image_archives: vec![],
         })
@@ -221,6 +223,7 @@ impl LinuxBackend {
             resources: None,
             image: None,
             frozen: false,
+            companion_name: None,
             internet_access: false,
             image_archives: vec![],
         })
@@ -331,6 +334,7 @@ impl LinuxBackend {
             resources: None,
             image: None,
             frozen: false,
+            companion_name: None,
             internet_access: false,
             image_archives: vec![],
         };
@@ -356,8 +360,8 @@ impl LinuxBackend {
 
     /// Start a long-lived role inside the attempt's resource group. The
     /// administrator provisions SDK dependencies into a read-only rootfs.
-    /// Only Environment receives the task workspace; Agent and Scorer get a
-    /// private temporary directory and communicate through inherited RPC pipes.
+    /// Agent, Environment and local tools share the task role and workspace.
+    /// Scorer remains isolated; private tests run in a separate scoring workspace.
     pub fn role_command(
         &self,
         role: &str,
@@ -369,12 +373,12 @@ impl LinuxBackend {
     ) -> Result<Command> {
         if !matches!(
             role,
-            "agent" | "environment" | "scorer" | "harness" | "external_service"
+            "agent" | "environment" | "scorer" | "test" | "external_service"
         ) || argv.is_empty()
         {
             return Err(ControlError::new("INVALID_ROLE_COMMAND"));
         }
-        if matches!(role, "environment" | "harness")
+        if matches!(role, "agent" | "environment" | "test")
             && matches!(self.engine, Engine::Docker { .. } | Engine::Podman { .. })
         {
             return self.container_role_command(
@@ -388,7 +392,7 @@ impl LinuxBackend {
         }
         let (bubblewrap, _) = Self::host_isolation(&self.engine);
         let rootfs = match &self.engine {
-            Engine::Process { rootfs, .. } if matches!(role, "environment" | "harness") => {
+            Engine::Process { rootfs, .. } if matches!(role, "agent" | "environment" | "test") => {
                 rootfs.as_path()
             }
             _ => platform_rootfs,
@@ -429,19 +433,21 @@ impl LinuxBackend {
             cmd.arg("--ro-bind").arg(source).arg(destination);
         }
         cmd.args(["--remount-ro", "/opt/uenv", "--remount-ro", "/packages"]);
-        if self.internet_access && matches!(role, "environment" | "harness" | "external_service") {
+        if self.internet_access
+            && matches!(role, "agent" | "environment" | "test" | "external_service")
+        {
             Self::enable_process_network(&mut cmd, rootfs)?;
         }
 
-        if matches!(role, "environment" | "harness") {
+        if matches!(role, "agent" | "environment" | "test") {
             cmd.arg("--bind")
-                .arg(self.root.join(if role == "harness" {
+                .arg(self.root.join(if role == "test" {
                     "scoring"
                 } else {
                     "workspace"
                 }))
                 .arg("/workspace");
-            if role == "harness" {
+            if role == "test" {
                 cmd.arg("--ro-bind")
                     .arg(self.root.join("workspace"))
                     .arg("/tmp/uenv-candidate");
@@ -457,16 +463,11 @@ impl LinuxBackend {
             "XDG_CACHE_HOME",
             "/tmp/cache",
             "--setenv",
-            "LITELLM_LOCAL_MODEL_COST_MAP",
-            "True",
-            "--setenv",
             "DO_NOT_TRACK",
             "1",
-            "--setenv",
-            "OPENHANDS_SUPPRESS_BANNER",
-            "1",
         ]);
-        if !self.internet_access || !matches!(role, "environment" | "harness" | "external_service")
+        if !self.internet_access
+            || !matches!(role, "agent" | "environment" | "test" | "external_service")
         {
             cmd.args(["--setenv", "HF_HUB_OFFLINE", "1"]);
         }
@@ -570,7 +571,7 @@ impl LinuxBackend {
             else {
                 continue;
             };
-            let allowed = ["environment", "harness"]
+            let allowed = ["agent", "environment", "test", "companion"]
                 .iter()
                 .any(|role| name == format!("{}-{role}", self.session_id))
                 || name
@@ -581,6 +582,8 @@ impl LinuxBackend {
             }
             names.push(name.to_owned());
         }
+        // Remove namespace consumers before the companion that owns the namespace.
+        names.sort_by_key(|name| (name.ends_with("-companion"), name.clone()));
         for name in names {
             self.cleanup_container_record(&name)?;
         }
@@ -608,6 +611,22 @@ impl LinuxBackend {
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
         let mut cmd = self.managed_command(&argv)?;
+        let network = if name == format!("{}-agent", self.session_id) {
+            self.companion_name
+                .as_ref()
+                .map(|n| format!("container:{n}"))
+        } else if name == format!("{}-companion", self.session_id) {
+            Some(
+                if self.internet_access {
+                    "bridge"
+                } else {
+                    "none"
+                }
+                .into(),
+            )
+        } else {
+            None
+        };
         cmd.args(["create", "--name"])
             .arg(name)
             .args(["--label"])
@@ -616,11 +635,13 @@ impl LinuxBackend {
                 "--pull",
                 "never",
                 "--network",
-                if self.internet_access && !readonly {
-                    "host"
-                } else {
-                    "none"
-                },
+                network
+                    .as_deref()
+                    .unwrap_or(if self.internet_access && !readonly {
+                        "host"
+                    } else {
+                        "none"
+                    }),
                 "--read-only",
                 "--cap-drop",
                 "ALL",
@@ -645,7 +666,7 @@ impl LinuxBackend {
             .arg(resources["process_limit"].to_string())
             .args([
                 "--tmpfs",
-                "/tmp:rw,nosuid,nodev,size=16777216",
+                "/tmp:rw,nosuid,nodev,size=268435456",
                 "--workdir",
                 "/workspace",
                 "--mount",
@@ -731,14 +752,14 @@ impl LinuxBackend {
         let mounts = Self::role_mounts(platform, package, bootstrap, &argv[0])?;
         let mut cmd = self.container_command(
             &format!("{}-{role}", self.session_id),
-            &self.root.join(if role == "harness" {
+            &self.root.join(if role == "test" {
                 "scoring"
             } else {
                 "workspace"
             }),
             false,
         )?;
-        if role == "harness" {
+        if role == "test" {
             cmd.arg("--mount").arg(format!(
                 "type=bind,src={},dst=/tmp/uenv-candidate,readonly",
                 self.root.join("workspace").display()
@@ -778,7 +799,38 @@ impl LinuxBackend {
         self.start_container(&name, true)
     }
 
-    fn remove_owned_container(&self, name: &str) -> Result<bool> {
+    /// A package-declared service in the same attempt, never a second scheduler job.
+    pub fn start_companion(&mut self, spec: &Value, timeout_ms: u64) -> Result<String> {
+        if matches!(self.engine, Engine::Process { .. }) {
+            return Err(ControlError::new("COMPANION_BACKEND_UNSUPPORTED"));
+        }
+        if self.companion_name.is_some() {
+            return Err(ControlError::new("COMPANION_ALREADY_STARTED"));
+        }
+        uenv_contracts::ContractSchema::bundled().validate("CompanionContainer", spec)?;
+        let started = Instant::now();
+        let remaining = || {
+            timeout_ms
+                .checked_sub(started.elapsed().as_millis() as u64)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))
+        };
+        let image = uenv_contracts::string(spec, "image")?;
+        self.prepare_image(image, remaining)?;
+        let argv: Vec<String> = serde_json::from_value(spec["argv"].clone())
+            .map_err(|_| ControlError::new("INVALID_COMPANION_COMMAND"))?;
+        let name = format!("{}-companion", self.session_id);
+        let mut cmd = self.container_command(&name, &self.root.join("workspace"), false)?;
+        cmd.args(["--env", "HOME=/tmp", "--entrypoint", &argv[0]])
+            .arg(image)
+            .args(&argv[1..]);
+        self.create_container(&name, &mut cmd, remaining()?)?;
+        checked(self.engine_command()?.args(["start", &name]), remaining()?)?;
+        self.companion_name = Some(name);
+        Ok(format!("http://127.0.0.1:{}", u64_field(spec, "port")?))
+    }
+
+    fn owned_container_id(&self, name: &str) -> Result<Option<String>> {
         let listed = checked(
             self.engine_command()?.args([
                 "container",
@@ -794,7 +846,7 @@ impl LinuxBackend {
             .map_err(|_| ControlError::new("CONTAINER_ID_INVALID"))?
             .trim();
         if id.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ControlError::new("CONTAINER_ID_INVALID"));
@@ -814,6 +866,43 @@ impl LinuxBackend {
         if labels["uenv.session_digest"].as_str() != Some(self.container_owner()?.as_str()) {
             return Err(ControlError::new("CONTAINER_OWNER_MISMATCH"));
         }
+        Ok(Some(id.to_owned()))
+    }
+
+    fn stop_owned_container(&self, name: &str, timeout_ms: u64) -> Result<()> {
+        let Some(id) = self.owned_container_id(name)? else {
+            return Ok(());
+        };
+        // Keep the stopped container record until namespace consumers are removed.
+        // Podman rejects removing a container while another container uses its netns.
+        let stopped = run(
+            self.engine_command()?
+                .args(["kill", "--signal", "KILL", &id]),
+            timeout_ms,
+            OUTPUT_LIMIT,
+        )?;
+        if stopped.exit_code != 0 {
+            let state = checked(
+                self.engine_command()?.args([
+                    "container",
+                    "inspect",
+                    &id,
+                    "--format",
+                    "{{.State.Running}}",
+                ]),
+                5000,
+            )?;
+            if std::str::from_utf8(&state.stdout).ok().map(str::trim) != Some("false") {
+                return Err(ControlError::new("COMPANION_STOP_FAILED"));
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_owned_container(&self, name: &str) -> Result<bool> {
+        let Some(id) = self.owned_container_id(name)? else {
+            return Ok(false);
+        };
         // Delete the inspected immutable ID, never a name that could be reused.
         let mut remove = self.engine_command()?;
         remove.args(["rm", "-f"]);
@@ -822,7 +911,7 @@ impl LinuxBackend {
             // A tool deadline must revoke writes immediately, like Docker rm -f.
             remove.args(["--time", "0"]);
         }
-        let removed = run(remove.arg(id), 5000, OUTPUT_LIMIT)?;
+        let removed = run(remove.arg(&id), 5000, OUTPUT_LIMIT)?;
         if removed.exit_code != 0 {
             let remaining = checked(
                 self.engine_command()?.args([
@@ -886,7 +975,7 @@ impl LinuxBackend {
 
     /// Private grading space uses only the unused part of the one disk quota.
     /// Candidate filesystem is already read-only; its usage cannot grow.
-    pub fn prepare_harness(&mut self, timeout_ms: u64) -> Result<()> {
+    pub fn prepare_tests(&mut self, timeout_ms: u64) -> Result<()> {
         if !self.frozen {
             return Err(ControlError::new("BACKEND_NOT_FROZEN"));
         }
@@ -924,6 +1013,58 @@ impl LinuxBackend {
             return Err(ControlError::new("BACKEND_FROZEN"));
         }
         self.execute_in(argv, "workspace", false, timeout_ms)
+    }
+
+    /// A grading program gets a fresh directory in the existing scoring quota,
+    /// the task runtime, and only its explicitly supplied files. It shares no
+    /// grading process, descriptors, environment or private material. Reuse the
+    /// normal command driver and its namespace/cgroup/container cleanup.
+    pub fn run_program(&mut self, request: &Value, timeout_ms: u64) -> Result<CommandOutput> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Program {
+            argv: Vec<String>,
+            files: std::collections::BTreeMap<String, String>,
+        }
+        let program: Program = serde_json::from_value(request.clone())
+            .map_err(|_| ControlError::new("INVALID_GRADING_PROGRAM"))?;
+        if !self.frozen || !self.root.join("scoring").is_dir() {
+            return Err(ControlError::new("BACKEND_NOT_FROZEN"));
+        }
+        if program.argv.is_empty()
+            || program.files.len() > 16
+            || program.files.values().map(String::len).sum::<usize>() > 4 * 1024 * 1024
+            || program.files.keys().any(|name| {
+                name.is_empty()
+                    || name.len() > 128
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    || name == "."
+                    || name == ".."
+            })
+        {
+            return Err(ControlError::new("INVALID_GRADING_PROGRAM"));
+        }
+        let directory = format!(
+            "scoring/program-{}",
+            SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let workspace = self.root.join(&directory);
+        fs::create_dir(&workspace).map_err(io_error)?;
+        fs::set_permissions(&workspace, fs::Permissions::from_mode(0o777)).map_err(io_error)?;
+        let result = (|| {
+            for (name, content) in program.files {
+                let path = workspace.join(name);
+                fs::write(&path, content).map_err(io_error)?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o444)).map_err(io_error)?;
+            }
+            self.execute_in(&program.argv, &directory, false, timeout_ms)
+        })();
+        // execute_in has stopped all descendants before returning. Failure to
+        // reclaim files remains an attempt cleanup failure, never a valid grade.
+        fs::remove_dir_all(workspace).map_err(io_error)?;
+        result
     }
 
     /// Read the fixed candidate after freeze. Does not expose a scoring writer
@@ -1179,6 +1320,14 @@ impl Backend for LinuxBackend {
         if self.resources.is_none() {
             return Err(ControlError::new("BACKEND_NOT_OPEN"));
         }
+        let started = Instant::now();
+        if let Some(name) = &self.companion_name {
+            self.stop_owned_container(name, timeout_ms)?;
+        }
+        let remaining = timeout_ms
+            .checked_sub(started.elapsed().as_millis() as u64)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?;
         // Freeze the existing filesystem itself, including already-bound role
         // views. Scoring reads this same immutable tree. Copying it would double
         // disk use and charge copied tmpfs pages to the Worker daemon's cgroup.
@@ -1188,14 +1337,14 @@ impl Backend for LinuxBackend {
             command("/usr/bin/mount")
                 .args(["-o", "remount,ro,nosuid,nodev"])
                 .arg(self.root.join("workspace")),
-            timeout_ms,
+            remaining,
         )?;
         self.frozen = true;
         Ok(())
     }
 
-    fn run_harness(&mut self, _: &Value) -> Result<Value> {
-        Err(ControlError::new("HARNESS_ADAPTER_UNAVAILABLE"))
+    fn run_tests(&mut self, _: &Value) -> Result<Value> {
+        Err(ControlError::new("TEST_EXECUTION_ADAPTER_UNAVAILABLE"))
     }
 
     fn close(&mut self) -> Result<()> {
@@ -1300,6 +1449,25 @@ impl Engine {
 #[cfg(test)]
 mod role_mount_tests {
     use super::*;
+    #[test]
+    fn process_backend_rejects_companion_without_starting_an_engine() {
+        let root = tempfile::tempdir().unwrap();
+        let mut backend = LinuxBackend::new(
+            Engine::Process {
+                profile_id: "test".into(),
+                rootfs: root.path().into(),
+                bubblewrap: root.path().join("absent"),
+                cgroup_parent: root.path().into(),
+            },
+            root.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            backend.start_companion(&json!({}), 1000).unwrap_err().code,
+            "COMPANION_BACKEND_UNSUPPORTED"
+        );
+    }
+
     #[test]
     fn container_image_platform_must_match_worker() {
         assert!(validate_image_platform(b"linux/amd64\n", "x86_64").is_ok());

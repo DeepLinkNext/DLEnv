@@ -12,7 +12,7 @@ def _answer(request, context):
         elif part["kind"] == "artifact":
             values.append(context.read_artifact(part["artifact"]).decode())
         else:
-            raise ValueError("HARNESS_EXPECTS_TEXT_SUBMISSION")
+            raise ValueError("TEST_EXECUTION_EXPECTS_TEXT_SUBMISSION")
     return "\n".join(values)
 
 
@@ -55,10 +55,10 @@ def _run_swe(request, context, parser):
         run(git + ["reset", "--hard", base])["exit_code"]
         or run(git + ["clean", "-fdx"])["exit_code"]
     ):
-        return _error("HARNESS_REPOSITORY_RESET_FAILED", logs)
+        return _error("TEST_EXECUTION_REPOSITORY_RESET_FAILED", logs)
     for argv in context.task["input"]["data"].get("setup_argv", []):
         if run(argv)["exit_code"]:
-            return _error("HARNESS_REPOSITORY_SETUP_FAILED", logs)
+            return _error("TEST_EXECUTION_REPOSITORY_SETUP_FAILED", logs)
     patch = _answer(request, context)
     candidate = Path("/tmp/uenv-candidate.patch")
     candidate.write_text(patch)
@@ -72,14 +72,14 @@ def _run_swe(request, context, parser):
         }
     for argv in plan["setup_argv"]:
         if run(argv)["exit_code"]:
-            return _error("HARNESS_SETUP_FAILED", logs)
+            return _error("TEST_EXECUTION_SETUP_FAILED", logs)
     hidden = Path("/tmp/uenv-hidden.patch")
     hidden.write_bytes(context.read_artifact(private["test_patch"]))
     if run(git + ["apply", "--", str(hidden)])["exit_code"]:
-        return _error("HARNESS_TEST_PATCH_REJECTED", logs)
+        return _error("TEST_EXECUTION_TEST_PATCH_REJECTED", logs)
     for argv in plan.get("pre_test_argv", []):
         if run(argv)["exit_code"]:
-            return _error("HARNESS_PRE_TEST_FAILED", logs)
+            return _error("TEST_EXECUTION_PRE_TEST_FAILED", logs)
     test = run(plan["test_argv"])
     output = (
         test["stdout"].decode(errors="replace")

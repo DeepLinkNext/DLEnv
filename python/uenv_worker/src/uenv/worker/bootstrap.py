@@ -14,7 +14,9 @@ from uenv.sdk.package_release import load_release
 
 
 def settings():
-    return json.loads(os.environ["UENV_BOOTSTRAP"])
+    # Consume process construction data once. Child shells should not inherit
+    # the package/schema table (which can exceed terminal environment limits).
+    return json.loads(os.environ.pop("UENV_BOOTSTRAP"))
 
 
 def registry(config):
@@ -29,13 +31,12 @@ def package(config):
 
 
 def definitions(loaded, config, scope):
-    from uenv.sdk.tools import ToolDefinition
 
     bindings = config.get("tool_bindings", [])
     selected = {
         b["implementation"]["id"]
         for b in bindings
-        if b["execution_scope"] == scope and "native_agent" not in b
+        if (scope is None or b["execution_scope"] == scope) and "native_agent" not in b
     }
     declaration = loaded["declaration"]
     result = {
@@ -55,36 +56,7 @@ def definitions(loaded, config, scope):
                 if prefix + name in selected
             }
         )
-    if scope == "agent_state":
-        # Remote tools need a schema in the Agent host, never their executors.
-        def remote_only(*args, **kwargs):
-            raise RuntimeError("REMOTE_TOOL_REQUIRES_WORKER_STEP")
-
-        for binding in bindings:
-            if (
-                binding["execution_scope"] != "agent_state"
-                and "native_agent" not in binding
-            ):
-                schema = config["tool_schemas"][binding["name"]]
-                result[binding["implementation"]["id"]] = ToolDefinition(
-                    schema["description"], schema["input_schema"], remote_only
-                )
     return result
-
-
-def create_environment():
-    from .environment_host import EnvironmentHost
-
-    config = settings()
-    loaded = package(config)
-    return EnvironmentHost(
-        loaded,
-        config["dataset_package"],
-        registry(config),
-        None,
-        None,
-        definitions(loaded, config, "sandbox"),
-    )
 
 
 def create_scorer():
@@ -96,6 +68,7 @@ def create_scorer():
 
 def create_agent():
     from .component_host import ComponentHost
+    from .environment_host import EnvironmentHost
 
     config = settings()
     loaded = package(config)
@@ -110,11 +83,15 @@ def create_agent():
         native[name] = getattr(value, "native_factory", None) or value
     return ComponentHost(
         registry(config),
-        definitions(loaded, config, "agent_state"),
+        definitions(loaded, config, None),
         native_factories=native,
         input_models={model.__schema_id__: model},
         agent_types=agent_types,
         workspace="/workspace",
+        tool_services=config.get("tool_services", {}),
+        environment_host=EnvironmentHost(
+            loaded, config["dataset_package"], registry(config), None, None
+        ),
     )
 
 
@@ -132,13 +109,4 @@ def create_model():
         registry(config),
         tools,
         lambda reference: credentials[reference] if reference else "",
-    )
-
-
-def create_external_service():
-    from .external_tool_host import ExternalToolHost
-
-    config = settings()
-    return ExternalToolHost(
-        registry(config), definitions(package(config), config, "external_service")
     )

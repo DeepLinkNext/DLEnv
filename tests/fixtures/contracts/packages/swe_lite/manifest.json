@@ -27,8 +27,8 @@
     },
     {
       "uri": "generated/packages/swe_lite/schemas/SweLitePrivateData.schema.json",
-      "digest": "sha256:abd95bfaba2664b1857125606e277eabc915331d311263af35216547b0145097",
-      "size_bytes": 1261,
+      "digest": "sha256:ff5efc1d929243863eb1a7fc3f2fd6ac9e99406c77c5499d5a671f1f81a56ee1",
+      "size_bytes": 1258,
       "media_type": "application/schema+json"
     }
   ],

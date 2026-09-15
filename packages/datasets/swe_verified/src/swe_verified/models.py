@@ -30,5 +30,5 @@ class SweVerifiedPrivateData(UEnvModel):
     ]
     pass_to_pass: Annotated[list[str], Field("Tests that must remain passing")]
     evaluation_plan: Annotated[
-        EvaluationPlan, Field("Only harness execution configuration")
+        EvaluationPlan, Field("Only test execution configuration")
     ]

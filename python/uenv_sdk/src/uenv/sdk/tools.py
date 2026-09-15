@@ -1,15 +1,14 @@
-"""Public tool definitions, schema conversion and Agent tool clients.
+"""Public tool definitions and schema conversion.
 
-Worker owns tool execution, admission, budgets and lifecycle.
+Worker owns admission, budgets and lifecycle; tool executors run in the task process.
 """
 
 from __future__ import annotations
 
 import inspect
-import json
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Callable, get_type_hints
+from typing import Awaitable, Callable, get_type_hints
 
 from jsonschema import Draft202012Validator
 
@@ -17,8 +16,6 @@ from . import (
     Observation,
     UEnvModel,
     model_json_schema,
-    structured_part,
-    text_part,
 )
 
 
@@ -26,7 +23,7 @@ from . import (
 class ToolDefinition:
     description: str
     input_schema: dict
-    execute: Callable
+    execute: Callable[..., Observation | Awaitable[Observation]] | None
     entrypoint: str | None = None
     execution_scope: str = "sandbox"
     required_capabilities: tuple[str, ...] = ()
@@ -34,6 +31,7 @@ class ToolDefinition:
     shutdown: Callable | None = None
     native_factory: object | None = None
     config_model: type[UEnvModel] | None = None
+    companion: dict | None = None
 
 
 def tool(
@@ -43,8 +41,9 @@ def tool(
     required_capabilities=(),
     side_effect="non_idempotent",
     config_model=None,
+    companion=None,
 ):
-    """Declare a Python tool; reserve keyword-only context for Host injection."""
+    """Declare a tool returning Observation; context is injected by the Host."""
     if function is None:
         return lambda fn: tool(
             fn,
@@ -52,12 +51,17 @@ def tool(
             required_capabilities=required_capabilities,
             side_effect=side_effect,
             config_model=config_model,
+            companion=companion,
         )
     if execution_scope not in ("sandbox", "agent_state", "external_service"):
         raise ValueError("INVALID_TOOL_EXECUTION_SCOPE")
     if execution_scope == "external_service":
         required_capabilities = tuple(
             sorted(set(required_capabilities) | {"internet_access.v1"})
+        )
+    if companion is not None:
+        required_capabilities = tuple(
+            sorted(set(required_capabilities) | {"companion_container.v1"})
         )
     if side_effect not in ("read_only", "idempotent", "non_idempotent"):
         raise ValueError("INVALID_TOOL_SIDE_EFFECT")
@@ -95,36 +99,18 @@ def tool(
         model, f"urn:uenv:tool:{function.__module__}:{function.__name__}"
     )
     Draft202012Validator.check_schema(schema)
-    if "return" not in hints:
-        raise TypeError("Tool return needs a type")
-    output_validator = None
-    if hints["return"] is not Observation:
-        output_model = type(
-            function.__name__ + "Return",
-            (UEnvModel,),
-            {"__annotations__": {"value": hints["return"]}},
-        )
-        output_validator = Draft202012Validator(
-            model_json_schema(output_model, schema["$id"] + ":return")
-        )
+    if hints.get("return") is not Observation:
+        raise TypeError("Tool return type must be Observation")
 
-    async def execute(arguments, context):
+    async def execute(arguments, context) -> Observation:
         values = model(**arguments)
         kwargs = {name: getattr(values, name) for name in annotations}
         if "context" in signature.parameters:
             kwargs["context"] = context
         result = function(**kwargs)
         result = await result if inspect.isawaitable(result) else result
-        if output_validator is not None:
-            output_validator.validate(
-                {
-                    "value": result.model_dump()
-                    if isinstance(result, UEnvModel)
-                    else result
-                }
-            )
-        elif not isinstance(result, Observation):
-            raise TypeError("Tool declared Observation but returned another type")
+        if not isinstance(result, Observation):
+            raise TypeError("Tool must return Observation")
         return result
 
     return ToolDefinition(
@@ -136,79 +122,5 @@ def tool(
         tuple(required_capabilities),
         side_effect,
         config_model=config_model,
+        companion=deepcopy(companion),
     )
-
-
-def observation_from_output(value):
-    if isinstance(value, Observation):
-        return value
-    if isinstance(value, str):
-        return Observation([text_part(value)])
-    if isinstance(value, UEnvModel):
-        return Observation([structured_part(value)])
-    if value is None or isinstance(value, (bool, int, float, list, dict)):
-        return Observation(
-            [text_part(json.dumps(value, ensure_ascii=False, allow_nan=False))]
-        )
-    raise TypeError("Unsupported tool return type")
-
-
-class NativeToolAdapter:
-    """Framework integrator supplies conversion once; authors do not implement it.
-
-    decode converts JSON to the native Action; encode converts the original
-    native return to Observation. The original result can remain in Agent Host
-    memory, so the framework need not reconstruct private session objects from RPC.
-    """
-
-    def __init__(self, description, input_schema, decode, execute, encode):
-        self._decode, self._execute, self._encode = decode, execute, encode
-        self.definition = ToolDefinition(
-            description, deepcopy(input_schema), self.execute
-        )
-
-    @classmethod
-    def from_openhands(cls, native_tool, conversation, encode_observation):
-        """Use the SDK's existing schema, Action validator and original executor.
-
-        No OpenHands import is required until an integration supplies an actual
-        ToolDefinition. encode_observation is the integration's common content
-        conversion, not a function each dataset/tool author must implement.
-        The native tool here must be the saved original, never its step proxy.
-        """
-        return cls(
-            native_tool.description,
-            native_tool.action_type.model_json_schema(),
-            native_tool.action_type.model_validate,
-            lambda action, context: native_tool(action, conversation),
-            encode_observation,
-        )
-
-    async def execute(self, arguments, context):
-        action = self._decode(arguments)
-        result = self._execute(action, context)
-        if inspect.isawaitable(result):
-            result = await result
-        return self._encode(result)
-
-
-def verify_agent_tools(bindings, actual_tools):
-    """Fail before generation if framework defaults add or replace any tool."""
-    expected = {item["name"]: item for item in bindings}
-    names = [item["name"] for item in actual_tools]
-    if len(names) != len(set(names)) or expected != {
-        item["name"]: item for item in actual_tools
-    }:
-        raise ValueError("AGENT_TOOL_TABLE_MISMATCH")
-    # Names alone do not prove an execution hook was installed: integration tests
-    # must also exercise the proxy and show that every invocation reaches step.
-
-
-class AgentToolClient:
-    """Only calls the Worker transport; never invokes a native executor directly."""
-
-    def __init__(self, step):
-        self._step = step
-
-    async def call_tool(self, call):
-        return await self._step(deepcopy(call))

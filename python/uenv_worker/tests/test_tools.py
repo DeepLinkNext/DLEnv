@@ -1,4 +1,4 @@
-"""Actual Python execution/conversion tests; Worker gating is tested in Rust."""
+"""Explicit Observation execution tests; Worker gating is tested in Rust."""
 
 import unittest
 from copy import deepcopy
@@ -7,7 +7,9 @@ from types import SimpleNamespace
 from jsonschema import ValidationError
 from uenv.sdk import Observation, text_part, tool
 from uenv.sdk.schema_registry import SchemaRegistry
-from uenv.sdk.tools import AgentToolClient, NativeToolAdapter, verify_agent_tools
+from uenv.sdk.tools import ToolDefinition
+from uenv.sdk.errors import RpcError
+from uenv.worker.agent_context import WorkerAgentContext
 from uenv.worker.tools import ToolHost
 
 AGENT = {"id": "agents/example", "version": "1", "digest": "sha256:" + "a" * 64}
@@ -31,19 +33,68 @@ def binding(name, native=False):
 
 
 class ToolsTests(unittest.IsolatedAsyncioTestCase):
+    def test_tool_declaration_requires_observation_return_annotation(self):
+        def example():
+            raise AssertionError("Declaration validation must not execute the tool")
+
+        for annotation in (str, int, dict, list, type(None), None):
+            with self.subTest(annotation=annotation):
+                example.__annotations__ = (
+                    {} if annotation is None else {"return": annotation}
+                )
+                with self.assertRaisesRegex(TypeError, "return type must be Observation"):
+                    tool(example)
+
+    async def test_declared_observation_rejects_ordinary_runtime_values(self):
+        for value in ("text", 5, None, [], {}, {"content": []}):
+            with self.subTest(value=value):
+                @tool
+                async def invalid() -> Observation:
+                    return value
+
+                with self.assertRaisesRegex(TypeError, "must return Observation"):
+                    await invalid.execute({}, None)
+
+    async def test_host_validates_direct_and_native_callback_results(self):
+        b = binding("result", True)
+        value = Observation(content=[])
+        definition = ToolDefinition("Result", {"type": "object"}, lambda args, ctx: value)
+        host = ToolHost(SchemaRegistry.bundled())
+        host.prepare(
+            [b], {b["implementation"]["id"]: definition},
+            {"result": SimpleNamespace(config={})}, AGENT,
+        )
+        self.addAsyncCleanup(host.freeze)
+        call = {
+            "name": "result", "implementation": b["implementation"],
+            "arguments": {}, "tool_call_id": "result-1",
+        }
+        result = await host.execute(call)
+        self.assertEqual(result["observation"], {
+            "content": [], "terminated": False, "episode_truncated": False,
+        })
+        for value in ("text", 5, None, [], {"content": []}):
+            for callback in (None, lambda args, ctx: value):
+                with self.subTest(value=value, callback=callback is not None):
+                    with self.assertRaisesRegex(TypeError, "must return Observation"):
+                        await host.execute(call, callback)
+        for value in (Observation(content=["text"]), Observation(content=[{"result": 5}])):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                await host.execute(call)
+
     async def test_freeze_cancels_only_tool_owned_background_tasks(self):
         import asyncio
 
         writes = []
 
         @tool
-        async def background() -> str:
+        async def background() -> Observation:
             async def writer():
                 await asyncio.sleep(0.05)
                 writes.append("unexpected")
 
             asyncio.create_task(writer())
-            return "started"
+            return Observation(content=[text_part("started")])
 
         b = binding("background")
         host = ToolHost(SchemaRegistry.bundled())
@@ -67,53 +118,17 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(writes, [])
         self.assertTrue(host.frozen)
 
-    async def test_openhands_adapter_reads_original_schema_and_executor(self):
-        calls = []
-
-        class Action:
-            @classmethod
-            def model_json_schema(cls):
-                return {
-                    "type": "object",
-                    "properties": {"command": {"type": "string"}},
-                    "required": ["command"],
-                    "additionalProperties": False,
-                }
-
-            @classmethod
-            def model_validate(cls, data):
-                value = cls()
-                value.command = data["command"]
-                return value
-
-        class Definition:
-            description = "SDK terminal fixture"
-            action_type = Action
-
-            def __call__(self, action, conversation):
-                calls.append((action.command, conversation))
-                return SimpleNamespace(text="native result")
-
-        session = object()
-        adapter = NativeToolAdapter.from_openhands(
-            Definition(), session, lambda value: Observation([text_part(value.text)])
-        )
-        result = await adapter.execute({"command": "pwd"}, None)
-        self.assertEqual(calls, [("pwd", session)])
-        self.assertEqual(result.content, [text_part("native result")])
-        self.assertEqual(adapter.definition.input_schema, Action.model_json_schema())
-
     async def test_shared_state_is_serial_and_freeze_waits_for_active_call(self):
         import asyncio
 
         entered, release = asyncio.Event(), asyncio.Event()
 
         @tool
-        async def slow(*, context) -> str:
+        async def slow(*, context) -> Observation:
             entered.set()
             await release.wait()
             context.writes.append("done")
-            return "done"
+            return Observation(content=[text_part("done")])
 
         b = binding("slow")
         context = SimpleNamespace(config={}, writes=[])
@@ -142,10 +157,10 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
         executions = []
 
         @tool
-        def add(value: int, *, context) -> str:
+        def add(value: int, *, context) -> Observation:
             """Add to the current value."""
             executions.append("python")
-            return str(context.base + value)
+            return Observation(content=[text_part(str(context.base + value))])
 
         class NativeAction:
             def __init__(self, amount):
@@ -156,7 +171,12 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
             executions.append("native")
             return SimpleNamespace(answer=context.base + action.amount)
 
-        native = NativeToolAdapter(
+        # Fake framework conversion belongs only to this test fixture.
+        def execute_native(arguments, context):
+            output = original_executor(NativeAction(**arguments), context)
+            return Observation([text_part(str(output.answer))])
+
+        native = ToolDefinition(
             "Native add",
             {
                 "type": "object",
@@ -164,9 +184,7 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
                 "required": ["amount"],
                 "additionalProperties": False,
             },
-            lambda arguments: NativeAction(**arguments),
-            original_executor,
-            lambda output: Observation([text_part(str(output.answer))]),
+            execute_native,
         )
         bindings = [binding("add"), binding("native_add", True)]
         host = ToolHost(SchemaRegistry.bundled())
@@ -174,20 +192,25 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
             bindings,
             {
                 bindings[0]["implementation"]["id"]: add,
-                bindings[1]["implementation"]["id"]: native.definition,
+                bindings[1]["implementation"]["id"]: native,
             },
             {b["name"]: SimpleNamespace(config={}, base=2) for b in bindings},
             AGENT,
         )
         requests = []
 
-        async def step_transport(call):
-            requests.append(deepcopy(call))
-            return await host.execute(
-                call
-            )  # Test transport, not a second budget authority.
+        class Peer:
+            def request(self, method, value):
+                if method == "step.begin":
+                    requests.append(deepcopy(value))
+                    return {"call": value}
+                if method == "step.complete":
+                    return value
+                raise AssertionError(method)
 
-        client = AgentToolClient(step_transport)
+        client = WorkerAgentContext(
+            Peer(), SchemaRegistry.bundled(), bindings, host.execute
+        )
         for b, arguments in zip(bindings, [{"value": 3}, {"amount": 3}]):
             result = await client.call_tool(
                 {
@@ -197,8 +220,8 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
                     "arguments": arguments,
                 }
             )
-            self.assertEqual(result["observation"]["content"], [text_part("5")])
-            self.assertNotIn("data", result)
+            self.assertIsInstance(result, Observation)
+            self.assertEqual(result.content, [text_part("5")])
         self.assertEqual(executions, ["python", "native"])
         self.assertEqual(len(requests), 2)
         self.assertNotIn("context", add.input_schema["properties"])
@@ -207,9 +230,9 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
         executions = []
 
         @tool
-        def echo(value: int) -> str:
+        def echo(value: int) -> Observation:
             executions.append(value)
-            return str(value)
+            return Observation(content=[text_part(str(value))])
 
         b = binding("echo")
         host = ToolHost(SchemaRegistry.bundled())
@@ -244,14 +267,24 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
             await host.execute({"name": "echo"})
 
     async def test_denied_transport_never_calls_executor(self):
-        async def denied(call):
-            raise RuntimeError("TOOL_CALL_LIMIT")
+        from unittest.mock import AsyncMock
+        from uenv.sdk import AgentRuntimeError
 
-        client = AgentToolClient(denied)
-        with self.assertRaisesRegex(RuntimeError, "TOOL_CALL_LIMIT"):
-            await client.call_tool({"name": "native"})
+        class DeniedPeer:
+            def request(self, method, call):
+                if method != "step.begin":
+                    raise AssertionError(method)
+                raise RpcError("TOOL_CALL_LIMIT")
 
-    def test_native_owner_version_and_hidden_defaults_are_rejected(self):
+        executor = AsyncMock()
+        client = WorkerAgentContext(
+            DeniedPeer(), SchemaRegistry.bundled(), [], executor
+        )
+        with self.assertRaisesRegex(AgentRuntimeError, "TOOL_CALL_LIMIT"):
+            await client.call_tool({"name": "native", "tool_call_id": "denied"})
+        executor.assert_not_awaited()
+
+    def test_native_owner_version_and_duplicate_bindings_are_rejected(self):
         b = binding("native", True)
         for owner, changed in (
             ({}, b),
@@ -259,14 +292,17 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaisesRegex(ValueError, "NATIVE_TOOL"):
                 ToolHost(SchemaRegistry.bundled()).prepare([changed], {}, {}, owner)
-        verify_agent_tools([b], [deepcopy(b)])
-        for actual in (
-            [],
-            [{"name": "native"}, {"name": "hidden"}],
-            [{"name": "native"}] * 2,
-        ):
-            with self.assertRaisesRegex(ValueError, "TOOL_TABLE"):
-                verify_agent_tools([b], actual)
+        definition = ToolDefinition(
+            "Test native tool", {"type": "object"},
+            lambda args, ctx: Observation(content=[text_part("ok")]),
+        )
+        with self.assertRaisesRegex(ValueError, "DUPLICATE_TOOL_NAME"):
+            ToolHost(SchemaRegistry.bundled()).prepare(
+                [b, deepcopy(b)],
+                {b["implementation"]["id"]: definition},
+                {b["name"]: SimpleNamespace(config={})},
+                AGENT,
+            )
 
 
 if __name__ == "__main__":

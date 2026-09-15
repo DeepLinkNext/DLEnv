@@ -203,7 +203,7 @@ impl DeploymentRepository for SqliteDeploymentRepository {
             }
             DeploymentConfiguration::Kubernetes {
                 namespace,
-                image,
+                container_template,
                 service_account,
                 storage_class,
                 worker_port,
@@ -211,7 +211,7 @@ impl DeploymentRepository for SqliteDeploymentRepository {
             } => Some((
                 WorkerLocation::Kubernetes {
                     namespace: namespace.clone(),
-                    image: image.clone(),
+                    container_template: container_template.clone(),
                     service_account: service_account.clone(),
                     storage_class: storage_class.clone(),
                     worker_port: *worker_port,

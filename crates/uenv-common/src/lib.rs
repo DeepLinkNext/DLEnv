@@ -3,13 +3,13 @@ pub use uenv_contracts as contracts;
 pub use uenv_contracts::ControlError;
 pub use uenv_contracts::Result;
 pub mod catalog;
-pub mod installation;
+pub mod catalog_loader;
 pub mod lease;
 pub mod ports;
-#[cfg(target_os = "linux")]
-pub mod process;
 pub mod references;
-pub mod shutdown;
 pub mod storage;
+pub mod termination_signal;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod trajectory;
 pub mod validation;

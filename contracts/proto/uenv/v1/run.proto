@@ -24,7 +24,7 @@ message ResolvedToolBinding {
   optional string name = 1 [json_name = "name", (required) = true, (field_rule) = "{\"description\":\"【功能：执行计划锁定工具】本次会话唯一模型可见工具名\",\"minLength\":1}"];
   optional ResolvedComponent implementation = 2 [json_name = "implementation", (required) = true, (field_rule) = "{\"description\":\"【功能：执行计划锁定工具】Server 将用户选择解析成包含 digest 的工具版本；Worker 只能加载该实现\"}"];
   optional TypedConfig config = 3 [json_name = "config", (required) = true, (field_rule) = "{\"description\":\"【功能：执行计划锁定工具】Server 保存已校验工具参数；ToolHost 创建工具时只读取这一处配置\"}"];
-  optional string execution_scope = 4 [json_name = "execution_scope", (required) = true, (field_rule) = "{\"description\":\"【功能：执行计划锁定工具】工具的受管执行位置\",\"enum\":[\"agent_state\",\"sandbox\",\"external_service\"]}"];
+  optional string execution_scope = 4 [json_name = "execution_scope", (required) = true, (field_rule) = "{\"description\":\"【功能：执行计划锁定工具】工具所需的上下文：sandbox 注入当前 Environment 和任务工作空间；agent_state 与 external_service 不注入环境；均在本次任务进程执行，不用于选择独立进程\",\"enum\":[\"agent_state\",\"sandbox\",\"external_service\"]}"];
   repeated string required_capabilities = 5 [json_name = "required_capabilities", (required) = true, (field_rule) = "{\"description\":\"【功能：执行计划锁定工具】用于兼容性检查，不授予权限\",\"items\":{\"description\":\"版本化运行能力标识\"}}"];
   optional ResolvedComponent native_agent = 6 [json_name = "native_agent", (field_rule) = "{\"description\":\"【功能：执行计划锁定工具】仅框架自带工具具有；必须等于本次所选 Agent，绑定代码及依赖版本\"}"];
 }
@@ -109,5 +109,5 @@ message RunSpec {
   optional RetryPolicy retry = 12 [json_name = "retry", (required) = true, (field_rule) = "{\"default\":{},\"description\":\"【功能：整批运行配置提交】用户填写基础设施失败重试上限和退避；只有 Server 读取并决定新 attempt\"}"];
   optional int64 trajectory_retention_days = 13 [json_name = "trajectory_retention_days", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：整批运行配置提交】Server 从本次结果首次接纳起保存权威轨迹的天数；不改变记录内容或续期重传\",\"default\":7}"];
   optional TrainingSpec training = 14 [json_name = "training", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】仅 purpose=training 时必填；评测和轨迹采集时禁止出现\"}"];
-  optional RuntimeSpec runtime = 15 [json_name = "runtime", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户显式镜像选择，优先于 task 和 package\"}"];
+  optional RuntimeSpec runtime = 15 [json_name = "runtime", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户显式固定镜像覆盖；Worker 优先于 task 和 package 使用，Server 原样转发\"}"];
 }

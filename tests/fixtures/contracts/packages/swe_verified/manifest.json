@@ -27,8 +27,8 @@
     },
     {
       "uri": "generated/packages/swe_verified/schemas/SweVerifiedPrivateData.schema.json",
-      "digest": "sha256:d1a8280a0ab33ca549bc2d508120248fc442105e27c13bdc7611d80f60a9f992",
-      "size_bytes": 1277,
+      "digest": "sha256:a9f7e48a4f2c4f963bfc82c8b5b045380c8ce4f626b6c94bfbfbd560a71a0686",
+      "size_bytes": 1274,
       "media_type": "application/schema+json"
     }
   ],

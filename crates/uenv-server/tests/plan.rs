@@ -8,7 +8,6 @@ use serde_json::json;
 use uenv_common::catalog::AgentToolProfile;
 use uenv_common::catalog::ComponentCatalog;
 use uenv_common::catalog::ComponentMetadata;
-use uenv_common::catalog::RuntimeKind;
 use uenv_common::catalog::ToolMetadata;
 use uenv_common::validation::seal_plan;
 use uenv_common::validation::validate_execution_plan;
@@ -45,7 +44,7 @@ fn insert_component(
     role: &str,
     config_schema: &str,
     task_schema: &str,
-    runtime_kind: Option<RuntimeKind>,
+
     tool: Option<ToolMetadata>,
 ) {
     catalog
@@ -58,11 +57,10 @@ fn insert_component(
             required_capabilities: BTreeSet::new(),
             task_schemas: BTreeSet::from([task_schema.to_owned()]),
             private_schemas: BTreeSet::new(),
-            native_profiles: BTreeSet::from(["example-only".to_owned()]),
+
             tool,
-            default_runtime: None,
+
             requires_internet_access: false,
-            runtime_kind,
             supports_internet_access: true,
         })
         .unwrap();
@@ -83,7 +81,6 @@ fn catalog_rejects_a_conflicting_requested_digest() {
         "uenv://schemas/vnext/EmptyConfig",
         "uenv://schemas/vnext/InstructionInput",
         None,
-        None,
     );
     let conflicting = json!({
         "id": "agents/example",
@@ -98,7 +95,12 @@ fn catalog_rejects_a_conflicting_requested_digest() {
 
 #[test]
 fn native_tools_must_match_selected_agent_and_owner_version() {
-    let schema = ContractSchema::bundled();
+    let mut schema = ContractSchema::bundled();
+    schema
+        .register_extension(read(design_root().join(
+            "tests/fixtures/contracts/packages/openhands/schemas/OpenHandsAgentConfig.schema.json",
+        )))
+        .unwrap();
     let plan = read(
         design_root().join("tests/fixtures/contracts/episodes/swe_verified/execution_plan.json"),
     );
@@ -213,11 +215,11 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
                 required_capabilities: strings(&package, "required_capabilities"),
                 task_schemas: BTreeSet::from([task_schema.to_owned()]),
                 private_schemas,
-                native_profiles: BTreeSet::from(["example-only".to_owned()]),
+
                 tool: None,
-                default_runtime: package.get("runtime").cloned(),
+
                 requires_internet_access: package["internet_access"].as_bool().unwrap(),
-                runtime_kind: None,
+
                 supports_internet_access: false,
             })
             .unwrap();
@@ -228,26 +230,13 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
             run["agent"]["config"]["schema_ref"].as_str().unwrap(),
             task_schema,
             None,
-            None,
         );
-        let runtime_kind = if run
-            .pointer("/backend/config/schema_ref")
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .ends_with("/ContainerBackendConfig")
-        {
-            RuntimeKind::Container
-        } else {
-            RuntimeKind::Process
-        };
         insert_component(
             &mut catalog,
             expected["backend"]["implementation"].clone(),
             "backend",
             run["backend"]["config"]["schema_ref"].as_str().unwrap(),
             task_schema,
-            Some(runtime_kind),
             None,
         );
 
@@ -258,7 +247,6 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
                 "tool",
                 tool["config"]["schema_ref"].as_str().unwrap(),
                 task_schema,
-                None,
                 Some(ToolMetadata {
                     native_agent: tool.get("native_agent").cloned(),
                     execution_scope: tool["execution_scope"].as_str().unwrap().to_owned(),
@@ -281,9 +269,7 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
             agent_profile: &profile,
         };
         let rebuilt = resolver
-            .resolve(episode, run, 1_800_000_000_000, &|image, _, _| {
-                Ok(image.clone())
-            })
+            .resolve(episode, run, 1_800_000_000_000)
             .unwrap_or_else(|error| panic!("{}: {}", folder.display(), error.code));
         assert_eq!(rebuilt, expected, "{}", folder.display());
         validate_execution_plan(&rebuilt, &schema).unwrap();
@@ -298,9 +284,7 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
             "answer": "private"
         }});
         let unscored = resolver
-            .resolve(&source, &collection, 1_800_000_000_000, &|image, _, _| {
-                Ok(image.clone())
-            })
+            .resolve(&source, &collection, 1_800_000_000_000)
             .unwrap();
         assert_eq!(unscored["scoring"]["enabled"], false);
         assert!(unscored.get("private_data").is_none());
@@ -329,12 +313,7 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
         multi["episodes"].as_array_mut().unwrap().push(second);
         validate_batch_submission(&multi, Some(run), &schema).unwrap();
         let second_plan = resolver
-            .resolve(
-                &multi["episodes"][1],
-                &multi["run_spec"],
-                1_800_000_000_000,
-                &|image, _, _| Ok(image.clone()),
-            )
+            .resolve(&multi["episodes"][1], &multi["run_spec"], 1_800_000_000_000)
             .unwrap();
         let mut expected_second = expected.clone();
         expected_second["episode_id"] = json!("second-episode");

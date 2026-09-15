@@ -3,11 +3,11 @@ use serde_json::json;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
-use uenv_common::process::run;
 use uenv_runtime::backends::Engine;
 use uenv_runtime::backends::HostIsolation;
 use uenv_runtime::backends::LinuxBackend;
 use uenv_runtime::ports::Backend;
+use uenv_runtime::process::run;
 
 fn shell(script: &str) -> Vec<String> {
     vec!["/bin/sh".into(), "-c".into(), script.into()]
@@ -277,9 +277,9 @@ fn real_backends_isolate_files_network_processes_and_freeze() {
         .unwrap();
     assert_eq!(output.stdout, b"candidate");
     assert_ne!(output.exit_code, 0);
-    backend.prepare_harness(5000).unwrap();
+    backend.prepare_tests(5000).unwrap();
     let mut grading = backend.role_command(
-        "harness", &base.join("rootfs"), Path::new("/packages/test"),
+        "test", &base.join("rootfs"), Path::new("/packages/test"),
         &shell("set -e; test $(cat /tmp/uenv-candidate/answer) = candidate; ! echo changed > /tmp/uenv-candidate/answer; dd if=/dev/zero of=within-budget bs=1048576 count=2 2>/dev/null; ! dd if=/dev/zero of=exceeds-budget bs=1048576 count=2 2>/dev/null"),
         "{}", 5000,
     ).unwrap();
@@ -293,7 +293,7 @@ fn real_backends_isolate_files_network_processes_and_freeze() {
     if mode == "process" {
         let mut grading = backend
             .role_command(
-                "harness",
+                "test",
                 &base.join("rootfs"),
                 Path::new("/packages/test"),
                 &shell("sleep 30 & wait"),
@@ -398,7 +398,7 @@ fn recovery_removes_private_grading_mount_after_interruption() {
         "resources":{"cpu_cores":0.5,"memory_bytes":134217728,"process_limit":24,"disk_bytes":4194304}});
     backend.open(&spec, None, false, 5000).unwrap();
     backend.freeze(5000).unwrap();
-    backend.prepare_harness(5000).unwrap();
+    backend.prepare_tests(5000).unwrap();
     std::mem::forget(backend);
     LinuxBackend::recover_attempt(engine(), &parent, &plan).unwrap();
     assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);

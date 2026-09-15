@@ -1,5 +1,4 @@
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use uenv_contracts::ContractSchema;
 use uenv_contracts::ControlError;
@@ -170,23 +169,6 @@ pub fn validate_result_for_plan(
         {
             return Err(ControlError::new("MISSING_SUCCESSFUL_SCORE"));
         }
-    }
-    Ok(())
-}
-
-pub fn verify_actual_tools(expected: &[Value], actual: &[Value]) -> Result<()> {
-    fn routes(values: &[Value]) -> Result<BTreeMap<String, Value>> {
-        let mut routes = BTreeMap::new();
-        for value in values {
-            let name = string(value, "name")?.to_owned();
-            if routes.insert(name, value.clone()).is_some() {
-                return Err(ControlError::new("DUPLICATE_ACTUAL_TOOL_NAME"));
-            }
-        }
-        Ok(routes)
-    }
-    if routes(expected)? != routes(actual)? {
-        return Err(ControlError::new("ACTUAL_TOOL_ROUTING_MISMATCH"));
     }
     Ok(())
 }

@@ -350,28 +350,6 @@ pub fn request(input: &[u8]) -> Result<Value> {
     };
     serde_json::to_value(state).map_err(|_| error())
 }
-fn set_quota(group: &Path, r: &Value) -> Result<()> {
-    let cpu = r["cpu_cores"].as_f64().ok_or_else(error)?;
-    if !cpu.is_finite() || cpu <= 0.0 {
-        return Err(error());
-    }
-    fs::write(
-        group.join("cpu.max"),
-        format!("{} 100000", (cpu * 100000.0).ceil() as u64),
-    )
-    .map_err(|_| error())?;
-    for (file, key) in [
-        ("memory.max", "memory_bytes"),
-        ("pids.max", "process_limit"),
-    ] {
-        fs::write(
-            group.join(file),
-            r[key].as_u64().ok_or_else(error)?.to_string(),
-        )
-        .map_err(|_| error())?;
-    }
-    fs::write(group.join("memory.swap.max"), "0").map_err(|_| error())
-}
 pub fn run_worker(marker: &Path) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let i: ManagedWorker =
@@ -389,16 +367,6 @@ pub fn run_worker(marker: &Path) -> Result<()> {
     if !relative.ends_with(&unit(&i)) {
         return Err(ControlError::new("WORKER_NOT_IN_OWNED_UNIT"));
     }
-    let root = Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/'));
-    let daemon = root.join("daemon");
-    let tasks = root.join("tasks");
-    fs::create_dir_all(&daemon).map_err(|_| error())?;
-    fs::create_dir_all(&tasks).map_err(|_| error())?;
-    fs::write(daemon.join("cgroup.procs"), std::process::id().to_string()).map_err(|_| error())?;
-    fs::write(root.join("cgroup.subtree_control"), "+cpu +memory +pids").map_err(|_| error())?;
-    set_quota(&daemon, &i.template.control_resources)?;
-    set_quota(&tasks, &i.registration["resource_capacity"])?;
-    fs::write(tasks.join("cgroup.subtree_control"), "+cpu +memory +pids").map_err(|_| error())?;
     private_dir(&dir.join("sessions"))?;
     let mut config = i.template.config.clone();
     config["worker_id"] = json!(i.worker_id);
@@ -415,18 +383,6 @@ pub fn run_worker(marker: &Path) -> Result<()> {
     config["files"] = json!(dir.join("files"));
     config["token_file"] = json!(dir.join("token"));
     config["runtime"]["session_directory"] = json!(dir.join("sessions"));
-    for profile in config["runtime"]["process_profiles"]
-        .as_object_mut()
-        .ok_or_else(error)?
-        .values_mut()
-    {
-        profile["cgroup_parent"] = json!(tasks);
-    }
-    for engine in ["docker", "podman"] {
-        if let Some(container) = config["runtime"][engine].as_object_mut() {
-            container.insert("cgroup_parent".into(), json!(tasks));
-        }
-    }
     use std::os::unix::fs::OpenOptionsExt;
     let mut token = fs::OpenOptions::new()
         .create(true)
@@ -442,6 +398,8 @@ pub fn run_worker(marker: &Path) -> Result<()> {
         .args([
             "--config",
             dir.join("worker.json").to_str().ok_or_else(error)?,
+            "--delegate-cgroup",
+            &serde_json::to_string(&i.template.control_resources).map_err(|_| error())?,
         ])
         .exec();
     Err(error())

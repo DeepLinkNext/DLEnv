@@ -20,7 +20,7 @@
         "version": "1.0.0"
       },
       "config": {
-        "schema_ref": "uenv://schemas/vnext/OpenHandsAgentConfig",
+        "schema_ref": "uenv://packages/agents/openhands/1.0.0/OpenHandsAgentConfig",
         "data": {
           "system_prompt": ""
         }

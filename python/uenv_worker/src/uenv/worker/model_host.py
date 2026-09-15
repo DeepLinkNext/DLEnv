@@ -9,6 +9,11 @@ class ModelHost:
         self.provider = OpenAIModelProvider(definitions, credential_resolver)
 
     def bind(self, peer):
+        from uenv.sdk.artifact_io import read_artifact
+
+        self.provider.read_artifact = lambda ref: read_artifact(
+            peer, "model.read_artifact", ref
+        )
         return {"model.generate": self.generate, "host.close": self.close}
 
     def generate(self, command):

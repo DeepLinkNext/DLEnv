@@ -1,4 +1,4 @@
-"""Actual isolated harness fixture; not a dataset scoring rule."""
+"""Actual isolated test runner fixture; not a dataset scoring rule."""
 
 from pathlib import Path
 import errno

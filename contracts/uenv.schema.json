@@ -229,7 +229,7 @@
         "output_token_count": {
           "type": "integer",
           "minimum": 0,
-          "description": "【功能：episode 用量统计】已确认的实际生成 token 数；轨迹不完整时只表示已确认部分，不能推断缺失调用未消耗 token"
+          "description": "【功能：episode 用量统计】Worker 计入输出预算的累计 token 数；有效响应按实际生成量结算，响应丢失或无法校验时保留该调用上限作为预留，轨迹标为不完整；预算和重试读取此值，实际训练 token 只读取 GenerationEvent"
         }
       },
       "required": [
@@ -295,13 +295,14 @@
     },
     "RuntimeSpec": {
       "type": "object",
-      "description": "【功能：任务镜像选择】镜像候选；按 run、task、package 优先级选择，字段始终叫 image",
+      "description": "【功能：任务镜像选择】发布前固定镜像版本；Worker 按 run、task、package 优先级选择，Server 不解析运行资源",
       "additionalProperties": false,
       "properties": {
         "image": {
           "type": "string",
-          "description": "【功能：任务镜像选择】非空 OCI 镜像引用；执行计划必须锁定内容 digest",
-          "minLength": 1
+          "description": "【功能：任务镜像选择】包作者在发布包或数据前填写固定内容摘要；显式覆盖也必须固定；Worker 下载和校验，Server 原样转发",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$",
+          "maxLength": 1024
         }
       },
       "required": [
@@ -342,7 +343,7 @@
         },
         "runtime": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/RuntimeSpec",
-          "description": "【功能：公开任务输入】可选样本镜像候选，不是最终执行镜像"
+          "description": "【功能：公开任务输入】发布数据前填写的固定样本镜像；Worker 执行时选择，Server 不解释"
         }
       },
       "required": [
@@ -418,7 +419,7 @@
         },
         "execution_scope": {
           "type": "string",
-          "description": "【功能：执行计划锁定工具】工具的受管执行位置",
+          "description": "【功能：执行计划锁定工具】工具所需的上下文：sandbox 注入当前 Environment 和任务工作空间；agent_state 与 external_service 不注入环境；均在本次任务进程执行，不用于选择独立进程",
           "enum": [
             "agent_state",
             "sandbox",
@@ -872,7 +873,7 @@
         },
         "runtime": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/RuntimeSpec",
-          "description": "【功能：整批运行配置提交】用户显式镜像选择，优先于 task 和 package"
+          "description": "【功能：整批运行配置提交】用户显式固定镜像覆盖；Worker 优先于 task 和 package 使用，Server 原样转发"
         }
       },
       "required": [
@@ -1226,7 +1227,7 @@
         "output_token_count": {
           "type": "integer",
           "minimum": 0,
-          "description": "【功能：模型单次生成记录】本次实际生成 token 数；预算统计的唯一来源"
+          "description": "【功能：模型单次生成记录】本次实际生成 token 数；用于结算该次调用的预算预留，不包含响应缺失调用的估计"
         },
         "input_token_ids": {
           "description": "【功能：模型单次生成记录】真实输入 token 序列",
@@ -1591,9 +1592,9 @@
         "scorer"
       ]
     },
-    "HarnessRequest": {
+    "TestExecutionRequest": {
       "type": "object",
-      "description": "【功能：隔离评测执行】Scorer -> Worker 提供的 harness 执行能力",
+      "description": "【功能：隔离评测执行】Scorer 请求 Worker 在隔离评分环境中运行数据集测试",
       "additionalProperties": false,
       "properties": {
         "final_answer": {
@@ -1623,9 +1624,9 @@
         "remaining_timeout_ms"
       ]
     },
-    "HarnessResult": {
+    "TestExecutionResult": {
       "type": "object",
-      "description": "【功能：隔离评测结果】harness 结果，候选失败和 harness 错误不同",
+      "description": "【功能：隔离评测结果】评分测试的执行结果；候选未通过测试与测试执行错误分别表示",
       "additionalProperties": false,
       "allOf": [
         {
@@ -1759,6 +1760,11 @@
           "description": "【功能：Bridge 提交单条任务】不透明身份标识；不得用其他实体的 ID 代填",
           "minLength": 1,
           "maxLength": 256
+        },
+        "preparation_key": {
+          "type": "string",
+          "description": "【功能：Bridge 提交单条任务】Bridge 自动产生的可选资源就绪提示；Server 原样转发并与 Worker 就绪标识比较；不选择或覆盖运行配置，缺失只关闭就绪偏好",
+          "pattern": "^sha256:[0-9a-f]{64}$"
         }
       },
       "required": [
@@ -2020,29 +2026,8 @@
           "description": "【功能：Server 生成唯一执行计划】是否开启任务联网；Server 从数据集包锁定，Backend 落实；true 不设 UEnv 地址、端口或协议白名单"
         },
         "runtime": {
-          "description": "【功能：Server 生成唯一执行计划】本条计划唯一生效的容器资源，不是待选择的候选",
-          "properties": {
-            "image": {
-              "type": "string",
-              "description": "唯一生效镜像；task.runtime 只是原始任务候选，Worker 不再消费它",
-              "pattern": "^[^@\\s]+@sha256:[0-9a-f]{64}$"
-            },
-            "image_source": {
-              "type": "string",
-              "description": "最终镜像的来源，用于审计",
-              "enum": [
-                "run",
-                "task",
-                "package"
-              ]
-            }
-          },
-          "required": [
-            "image",
-            "image_source"
-          ],
-          "additionalProperties": false,
-          "type": "object"
+          "$ref": "urn:uenv:vnext:contracts#/$defs/RuntimeSpec",
+          "description": "【功能：Server 生成唯一执行计划】原样转发用户显式运行配置；Worker 从该配置、任务及已验证包选择运行资源；不由 Server 补充默认值"
         },
         "plan_digest": {
           "type": "string",
@@ -2053,6 +2038,11 @@
           "type": "integer",
           "minimum": 0,
           "description": "【功能：Server 生成唯一执行计划】首次接纳时间加 limits.total_timeout_ms，重试不续期；Worker 唯一总截止时间"
+        },
+        "preparation_key": {
+          "type": "string",
+          "description": "【功能：Server 生成唯一执行计划】Bridge 自动产生的可选资源就绪提示；Server 原样转发并与 Worker 就绪标识比较；不选择或覆盖运行配置，缺失只关闭就绪偏好",
+          "pattern": "^sha256:[0-9a-f]{64}$"
         }
       },
       "required": [
@@ -2096,7 +2086,7 @@
         },
         "consumed_usage": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/Usage",
-          "description": "【功能：Server 向 Worker 派发任务】此前 attempt 已确认消耗的 episode 累计用量；首次派发全为 0"
+          "description": "【功能：Server 向 Worker 派发任务】此前 attempt 已计入预算的 episode 累计用量，包含响应未确认调用的预留；首次派发全为 0"
         }
       },
       "required": [
@@ -2190,7 +2180,7 @@
         },
         "usage": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/Usage",
-          "description": "【功能：Worker 返回 episode 结果】Worker 汇总本 episode 已确认用量；Server 保存并在基础设施重试时继续累计"
+          "description": "【功能：Worker 返回 episode 结果】Worker 汇总本 episode 已计入预算的用量；Server 保存并在基础设施重试时继续累计，响应未确认调用的预留不清零"
         },
         "started_at_ms": {
           "type": "integer",
@@ -2311,31 +2301,14 @@
           "type": "boolean",
           "description": "【功能：Worker 负载与健康状态上报】不再接受新任务"
         },
-        "ready_images": {
-          "description": "【功能：Worker 负载与健康状态上报】Worker 填写当前引擎已就绪的固定镜像；Server 仅用于选机偏好，缺失表示未知，执行前仍须检查。",
+        "ready_preparations": {
+          "description": "【功能：Worker 负载与健康状态上报】Worker 填写当前已准备运行资源的不透明标识；Server 只与 preparation_key 比较用于同负载排序；未知或过期不会免除执行前检查",
           "type": "array",
           "maxItems": 512,
           "uniqueItems": true,
           "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "backend_id": {
-                "type": "string",
-                "enum": [
-                  "backends/docker",
-                  "backends/podman"
-                ]
-              },
-              "image": {
-                "type": "string",
-                "pattern": "^[^@\\s]+@sha256:[0-9a-f]{64}$"
-              }
-            },
-            "required": [
-              "backend_id",
-              "image"
-            ]
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
           }
         }
       },
@@ -2799,6 +2772,38 @@
         "artifact"
       ]
     },
+    "CompanionContainer": {
+      "type": "object",
+      "description": "【功能：工具配套容器】工具包作者声明，Worker 读取并创建同一 attempt 的配套服务；多个已选工具的声明必须一致",
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "type": "string",
+          "description": "【功能：工具配套容器】固定镜像引用；不覆盖任务镜像，Worker 校验并准备",
+          "pattern": "^.+@sha256:[0-9a-f]{64}$"
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "【功能：工具配套容器】包作者填写完整启动命令；Backend 直接执行，不使用 shell 拼接",
+          "minItems": 1
+        },
+        "port": {
+          "type": "integer",
+          "description": "【功能：工具配套容器】包作者声明服务监听端口；Backend 生成同任务内部连接地址",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      },
+      "required": [
+        "image",
+        "argv",
+        "port"
+      ]
+    },
     "ToolSpec": {
       "type": "object",
       "description": "【功能：工具发布】用户工具发布声明",
@@ -2822,7 +2827,7 @@
         },
         "execution_scope": {
           "type": "string",
-          "description": "【功能：工具发布】工具的受管执行位置",
+          "description": "【功能：工具发布】工具所需的上下文：sandbox 注入当前 Environment 和任务工作空间；agent_state 与 external_service 不注入环境；均在本次任务进程执行，不用于选择独立进程",
           "enum": [
             "agent_state",
             "sandbox",
@@ -2857,6 +2862,10 @@
         "native": {
           "type": "boolean",
           "description": "【功能：工具发布】由 Agent 接入代码导出原生工具时生成；普通 Python 工具省略"
+        },
+        "companion": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/CompanionContainer",
+          "description": "【功能：工具配套容器】仅需要配套服务的工具声明；Worker 从固定包读取，不由 RunSpec 再覆盖"
         }
       },
       "required": [
@@ -3132,7 +3141,7 @@
       "properties": {
         "runtime": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/RuntimeSpec",
-          "description": "【功能：组件包发布与安装】数据集包默认镜像候选"
+          "description": "【功能：组件包发布与安装】包作者发布前填写的固定默认镜像；Worker 从已验证 manifest 读取"
         },
         "id": {
           "type": "string",
@@ -3465,6 +3474,77 @@
         "runs"
       ]
     },
+    "AttemptFileRequest": {
+      "type": "object",
+      "description": "【功能：Server 与 Worker 文件交付】限定到已派发 attempt 的文件请求",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "description": "【功能：Server 与 Worker 文件交付】Worker 从原派发取得；Server 定位任务",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "attempt_id": {
+          "type": "integer",
+          "description": "【功能：Server 与 Worker 文件交付】Worker 从原派发取得；Server 定位该次执行",
+          "minimum": 1
+        },
+        "lease": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Lease",
+          "description": "【功能：Server 与 Worker 文件交付】Worker 原样携带；Server 与已保存的派发租约及 Worker 身份核对"
+        },
+        "artifact_ref": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
+          "description": "【功能：Server 与 Worker 文件交付】Worker 填写待交付文件的完整引用；接收方验证摘要与字节数"
+        }
+      },
+      "required": [
+        "episode_id",
+        "attempt_id",
+        "lease",
+        "artifact_ref"
+      ]
+    },
+    "AttemptFileChunk": {
+      "type": "object",
+      "description": "【功能：Server 与 Worker 文件交付】第一块仅含 request，后续块仅含 data；每块最多 256 KiB",
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "request"
+          ],
+          "not": {
+            "required": [
+              "data"
+            ]
+          }
+        },
+        {
+          "required": [
+            "data"
+          ],
+          "not": {
+            "required": [
+              "request"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "request": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/AttemptFileRequest",
+          "description": "【功能：Server 与 Worker 文件交付】Worker 填写首块的文件身份与原租约；Server 验证上传归属"
+        },
+        "data": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "description": "【功能：Server 与 Worker 文件交付】Worker 后续分块发送文件字节；Server 完整接收并验证后原子保存"
+        }
+      },
+      "required": []
+    },
     "StateEvent": {
       "type": "object",
       "description": "【功能：轨迹生命周期记录】基础生命周期事件",
@@ -3793,7 +3873,7 @@
         },
         "usage": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/Usage",
-          "description": "【功能：轨迹终态记录】Worker 填写本 episode 最终累计用量；训练和审计端读取实际模型与工具消耗"
+          "description": "【功能：轨迹终态记录】Worker 填写本 episode 最终预算用量与调用次数；响应未确认调用按预留计入，实际训练 token 读取 generation 事件"
         },
         "error": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ErrorRecord",

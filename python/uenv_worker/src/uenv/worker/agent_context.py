@@ -1,6 +1,7 @@
 """Agent-side public capabilities over the Worker transport."""
 
 import asyncio
+import json
 from copy import deepcopy
 
 from uenv.sdk import AgentContext, AgentRuntimeError, Observation, task_from_wire
@@ -17,12 +18,22 @@ def observation_from_result(result):
 
 
 class WorkerAgentContext(AgentContext):
-    def __init__(self, peer, registry, tools):
+    def __init__(self, peer, registry, tools, execute_tool=None):
         self._peer, self._registry = peer, registry
         self._tools = deepcopy(tools)
         self._task = None
         self._observation = Observation()
         self._seed = None
+        self._execute_tool = execute_tool
+        self._step_lock = asyncio.Lock()
+        self._mcp_factory = None
+        self._mcp_pending = {}
+
+    @property
+    def mcp_config(self):
+        if self._mcp_factory is None:
+            raise AgentRuntimeError({"code": "MCP_NOT_PREPARED"})
+        return deepcopy(self._mcp_factory())
 
     def bind_task(self, task, observation, seed, input_model):
         if self._task is not None:
@@ -56,10 +67,50 @@ class WorkerAgentContext(AgentContext):
             raise AgentRuntimeError({"code": error.code}) from error
 
     async def generate(self, messages):
-        return await self._request("generate", messages)
+        generation = await self._request("generate", messages)
+        python_names = {b["name"] for b in self._tools if "native_agent" not in b}
+        self._mcp_pending = {
+            c["tool_call_id"]: deepcopy(c)
+            for c in generation.get("tool_calls", [])
+            if c["name"] in python_names
+        }
+        return generation
 
-    async def call_tool(self, call):
-        result = await self._request("step", call)
-        self._registry.validate("ToolResult", result)
-        self._observation = observation_from_result(result)
-        return self.observation
+    async def call_mcp_tool(self, name, arguments):
+        # MCP carries name/arguments, not UEnv's internal generation identity.
+        # Claim an existing generated call; never invent an identity or retry.
+        encoded = json.dumps(
+            arguments, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+        for key, call in list(self._mcp_pending.items()):
+            if (
+                call["name"] == name
+                and json.dumps(
+                    call["arguments"],
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                == encoded
+            ):
+                self._mcp_pending.pop(key)
+                return await self.call_tool(call)
+        raise AgentRuntimeError({"code": "TOOL_CALL_NOT_GENERATED"})
+
+    async def call_tool(self, call, *, execute=None):
+        # One local entry for Python and framework tools. Worker owns the
+        # admission/completion transaction; native objects never cross RPC.
+        async with self._step_lock:
+            self._mcp_pending.pop(call["tool_call_id"], None)
+            if self._execute_tool is None:
+                raise AgentRuntimeError({"code": "TOOL_EXECUTOR_UNAVAILABLE"})
+            admitted = await self._request("step.begin", call)
+            if "result" in admitted:
+                result = admitted["result"]
+            else:
+                effective = admitted["call"]
+                result = await self._execute_tool(effective, execute)
+                result = await self._request("step.complete", result)
+            self._registry.validate("ToolResult", result)
+            self._observation = observation_from_result(result)
+            return self.observation

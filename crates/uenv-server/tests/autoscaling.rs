@@ -78,7 +78,7 @@ fn probe(now: u64) -> ProvisioningCapacity {
 fn kubernetes_configuration(root: &Path) -> DeploymentConfiguration {
     DeploymentConfiguration::Kubernetes {
         namespace: "uenv".into(),
-        image: format!("example/uenv-worker@sha256:{}", "b".repeat(64)),
+        container_template: json!({"image": format!("example/uenv-worker@sha256:{}", "b".repeat(64)), "imagePullPolicy":"IfNotPresent"}),
         service_account: "uenv-worker".into(),
         storage_class: "fast-rwo".into(),
         worker_port: 19100,

@@ -10,13 +10,6 @@ use crate::Result;
 use crate::contracts::string;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RuntimeKind {
-    Process,
-    Container,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComponentMetadata {
     pub component: Value,
@@ -27,14 +20,9 @@ pub struct ComponentMetadata {
     pub required_capabilities: BTreeSet<String>,
     pub task_schemas: BTreeSet<String>,
     pub private_schemas: BTreeSet<String>,
-    pub native_profiles: BTreeSet<String>,
     /// Tool execution metadata, independent of Agent transport (SDK or MCP).
     pub tool: Option<ToolMetadata>,
-    /// Dataset-package runtime copied into the component catalog at install time.
-    /// It is metadata for the selected Environment, not another component selector.
-    pub default_runtime: Option<Value>,
     pub requires_internet_access: bool,
-    pub runtime_kind: Option<RuntimeKind>,
     pub supports_internet_access: bool,
 }
 

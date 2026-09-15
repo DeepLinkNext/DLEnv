@@ -1,4 +1,4 @@
-//! Verified code releases. Deployment supplies only identity and location.
+//! Verified releases and Worker-local installation settings.
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -21,6 +21,9 @@ pub struct InstalledPackage {
     pub component: Value,
     /// Absolute path inside the platform rootfs, containing only published files.
     pub directory: PathBuf,
+    /// Administrator-verified native profiles for this package, Worker-only.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub native_profiles: std::collections::BTreeSet<String>,
 }
 #[derive(Clone)]
 pub struct InstalledTool {

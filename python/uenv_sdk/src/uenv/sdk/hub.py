@@ -229,7 +229,7 @@ class HubClient:
         return rows
 
 
-def package_catalog(directory, component, *, native_profiles=()):
+def package_catalog(directory, component):
     """Generate catalog metadata from verified files without importing code."""
     directory = Path(directory)
     manifest, _, _, _ = verify_release(directory, component)
@@ -249,11 +249,11 @@ def package_catalog(directory, component, *, native_profiles=()):
             "required_capabilities": capabilities,
             "task_schemas": [],
             "private_schemas": [],
-            "native_profiles": [],
+
             "tool": None,
-            "default_runtime": None,
+
             "requires_internet_access": False,
-            "runtime_kind": None,
+
             "supports_internet_access": False,
         }
 
@@ -271,8 +271,6 @@ def package_catalog(directory, component, *, native_profiles=()):
                 private_schemas=[manifest["private_schema"]]
                 if "private_schema" in manifest
                 else [],
-                native_profiles=list(native_profiles),
-                default_runtime=manifest.get("runtime"),
                 requires_internet_access=manifest["internet_access"],
             )
         components.append(metadata)
@@ -302,15 +300,24 @@ def package_catalog(directory, component, *, native_profiles=()):
     return {"components": components, "schemas": schemas, "agent_profiles": profiles}
 
 
-def package_installation(directory, component, *, runtime_directory=None):
-    """Generate Worker-only paths and tool descriptions from the same release.
+def package_installation(directory, component, *, runtime_directory=None, native_profiles=()):
+    """Generate Worker installation identity, path and verified native profiles.
 
     runtime_directory is its read-only path inside the platform rootfs; it does
     not select a component or override any RunSpec field.
     """
     directory = Path(directory)
     manifest, _, _, _ = verify_release(directory, component)
+    if isinstance(native_profiles, (str, bytes)):
+        raise ValueError("Native profiles must be a sequence of names")
+    profiles = list(native_profiles)
+    if (any(not isinstance(profile, str) or not profile or profile != profile.strip() for profile in profiles)
+            or len(set(profiles)) != len(profiles)):
+        raise ValueError("Native profiles must have unique nonempty names")
+    if profiles and "environment" not in manifest["entrypoints"]:
+        raise ValueError("Native profiles belong to a dataset installation")
     return {
         "component": deepcopy(component),
         "directory": str(runtime_directory or directory),
+        **({"native_profiles": profiles} if profiles else {}),
     }

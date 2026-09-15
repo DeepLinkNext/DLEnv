@@ -79,3 +79,64 @@ pub fn load(
     }
     Ok((manifest, events))
 }
+
+/// Protocol-defined file dependencies, never an authorization decision. Raw
+/// model responses and tool arguments are evidence, not file declarations.
+pub fn event_references(kind: &str, payload: &Value) -> BTreeSet<Vec<u8>> {
+    use crate::references::collect_references as collect;
+    let mut references = BTreeSet::new();
+    match kind {
+        "observation" => collect(&payload["content"], &mut references),
+        "generation" => {
+            collect(&payload["response"], &mut references);
+            if let Some(messages) = payload["messages"].as_array() {
+                for message in messages {
+                    collect(&message["content"], &mut references);
+                }
+            }
+        }
+        "tool_result" => {
+            collect(&payload["observation"]["content"], &mut references);
+            collect(&payload["raw_output_ref"], &mut references);
+        }
+        "score" => collect(&payload["evidence"], &mut references),
+        _ => (),
+    }
+    references
+}
+
+/// Files needed to retain/read the result. Callers must also verify provenance.
+pub fn result_references(
+    result: &Value,
+    files: &dyn FileStore,
+    schema: &ContractSchema,
+) -> Result<Vec<Value>> {
+    let mut references = BTreeSet::new();
+    for value in [
+        &result["final_answer"],
+        &result["score"]["evidence"],
+        &result["trajectory_ref"],
+    ] {
+        crate::references::collect_references(value, &mut references);
+    }
+    if let Some(root) = result.get("trajectory_ref") {
+        let (manifest, events) = load(root, result, files, schema)?;
+        if manifest["trajectory_status"] == "scoring_checkpoint" {
+            return Err(ControlError::new("TRAJECTORY_NOT_FINAL"));
+        }
+        crate::references::collect_references(&manifest["event_segments"], &mut references);
+        for event in events {
+            references.extend(event_references(
+                event["kind"].as_str().unwrap(),
+                &event["payload"],
+            ));
+        }
+    }
+    references
+        .into_iter()
+        .map(|bytes| {
+            serde_json::from_slice(&bytes)
+                .map_err(|_| ControlError::new("INVALID_ARTIFACT_REFERENCE"))
+        })
+        .collect()
+}

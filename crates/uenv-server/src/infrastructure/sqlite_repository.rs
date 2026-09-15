@@ -6,6 +6,7 @@ use rusqlite::TransactionBehavior;
 use rusqlite::params;
 use serde_json::Value;
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::path::Path;
 use uenv_common::validation::validate_execution_plan;
 use uenv_common::validation::validate_result_for_plan;
@@ -76,6 +77,7 @@ impl SqliteEpisodeRepository {
           CREATE TABLE IF NOT EXISTS retry_delays(episode_id TEXT PRIMARY KEY,not_before_ms INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS dispatches(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,worker_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));
           CREATE TABLE IF NOT EXISTS attempt_leases(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,lease TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));").map_err(db_error)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS attempt_files(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,reference TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id,reference),FOREIGN KEY(episode_id,attempt_id) REFERENCES dispatches(episode_id,attempt_id));").map_err(db_error)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS workers(worker_id TEXT PRIMARY KEY,registration TEXT NOT NULL,heartbeat TEXT,seen_at_ms INTEGER NOT NULL DEFAULT 0,draining INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS placement_cursor(id INTEGER PRIMARY KEY,last_worker TEXT);").map_err(db_error)?;
         let run_columns: Vec<String> = db
@@ -549,11 +551,10 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
                     &worker["resource_capacity"],
                     &allocations,
                 )?,
-                image_ready: hb["ready_images"].as_array().is_some_and(|images| {
-                    images.iter().any(|image| {
-                        image["backend_id"] == plan["backend"]["implementation"]["id"]
-                            && image["image"] == plan["runtime"]["image"]
-                    })
+                preparation_ready: plan.get("preparation_key").is_some_and(|key| {
+                    hb["ready_preparations"]
+                        .as_array()
+                        .is_some_and(|ready| ready.contains(key))
                 }),
             });
         }
@@ -659,7 +660,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
                 "active_leases",
                 "available_slots",
                 "draining",
-                "ready_images",
+                "ready_preparations",
             ]
             .iter()
             .any(|k| old.as_ref().unwrap()[*k] != current[*k]);
@@ -915,6 +916,75 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             Ok((decode(raw)?, state != "dispatched"))
         })
         .collect()
+    }
+    fn file_dispatch(&self, worker_id: &str, request: &Value) -> Result<Value> {
+        let row: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT worker_id,payload FROM dispatches WHERE episode_id=? AND attempt_id=?",
+                params![
+                    string(request, "episode_id")?,
+                    u64_field(request, "attempt_id")?
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let (assigned, raw) =
+            row.ok_or_else(|| ControlError::new("FILE_TRANSFER_ACCESS_DENIED"))?;
+        let dispatch = decode(raw)?;
+        if assigned != worker_id || dispatch["lease"] != request["lease"] {
+            return Err(ControlError::new("FILE_TRANSFER_ACCESS_DENIED"));
+        }
+        Ok(dispatch)
+    }
+    fn grant_attempt_file(&mut self, worker_id: &str, request: &Value) -> Result<()> {
+        self.file_dispatch(worker_id, request)?;
+        self.db
+            .execute(
+                "INSERT INTO attempt_files VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                params![
+                    string(request, "episode_id")?,
+                    u64_field(request, "attempt_id")?,
+                    encode(&request["artifact_ref"])?
+                ],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+    fn attempt_file_references(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+    ) -> Result<BTreeSet<Vec<u8>>> {
+        let mut allowed = BTreeSet::new();
+        let dispatch: Option<String> = self
+            .db
+            .query_row(
+                "SELECT payload FROM dispatches WHERE episode_id=? AND attempt_id=?",
+                params![episode_id, attempt_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(raw) = dispatch {
+            // Private scoring inputs never become client-readable through their presence in a plan.
+            uenv_common::references::collect_references(
+                &decode(raw)?["plan"]["task"]["input"],
+                &mut allowed,
+            );
+        }
+        let mut query = self
+            .db
+            .prepare("SELECT reference FROM attempt_files WHERE episode_id=? AND attempt_id=?")
+            .map_err(db_error)?;
+        for raw in query
+            .query_map(params![episode_id, attempt_id], |r| r.get::<_, String>(0))
+            .map_err(db_error)?
+        {
+            allowed.insert(canonical_bytes(&decode(raw.map_err(db_error)?)?)?);
+        }
+        Ok(allowed)
     }
     fn verify_report_worker(&self, worker_id: &str, report: &Value) -> Result<()> {
         let saved: String = self

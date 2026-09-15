@@ -71,11 +71,24 @@ pub struct RuntimeSettings {
     pub prepared_images: Vec<uenv_runtime::images::PreparedImage>,
 }
 pub struct ManagedExecutor {
+    /// Advisory cache keys derived once from verified immutable packages.
+    pub package_readiness: BTreeMap<String, Vec<String>>,
     pub settings: RuntimeSettings,
     pub schema: Arc<ContractSchema>,
     pub schemas: Vec<Value>,
     pub capabilities: BTreeSet<String>,
     pub files: PathBuf,
+}
+
+fn merge_companion(selected: &mut Option<Value>, service: &Value) -> Result<()> {
+    if selected
+        .as_ref()
+        .is_some_and(|existing| existing != service)
+    {
+        return Err(ControlError::new("COMPANION_REQUIREMENTS_CONFLICT"));
+    }
+    *selected = Some(service.clone());
+    Ok(())
 }
 
 type Slot = Rc<RefCell<Option<Rc<RpcProcess>>>>;
@@ -95,7 +108,12 @@ impl RoleProcess {
 }
 impl AgentHost for RoleProcess {
     fn prepare(&mut self, a: &Value, t: &[Value], m: &str, ms: u64) -> Result<Vec<Value>> {
-        RpcAgentHost(self.get()?).prepare(a, t, m, ms)
+        RpcAgentHost {
+            process: self.get()?,
+            files: self.files.clone(),
+            readable_artifacts: self.readable_artifacts.clone(),
+        }
+        .prepare(a, t, m, ms)
     }
     fn run_agent(
         &mut self,
@@ -104,11 +122,21 @@ impl AgentHost for RoleProcess {
         r: &mut AgentRuntime<'_>,
         ms: u64,
     ) -> Result<Value> {
-        RpcAgentHost(self.get()?).run_agent(t, o, r, ms)
+        RpcAgentHost {
+            process: self.get()?,
+            files: self.files.clone(),
+            readable_artifacts: self.readable_artifacts.clone(),
+        }
+        .run_agent(t, o, r, ms)
     }
     fn close(&mut self) -> Result<()> {
         if let Some(p) = self.slot.borrow().clone() {
-            RpcAgentHost(p).close()
+            RpcAgentHost {
+                process: p,
+                files: self.files.clone(),
+                readable_artifacts: self.readable_artifacts.clone(),
+            }
+            .close()
         } else {
             Ok(())
         }
@@ -178,41 +206,30 @@ impl ScorerHost for RoleProcess {
 }
 impl ModelProvider for RoleProcess {
     fn generate(&mut self, r: &Value) -> Result<Value> {
-        RpcModelProvider(self.get()?).generate(r)
+        RpcModelProvider(self.get()?).generate_with_files(r, self.files.clone())
     }
 }
 impl ToolHost for RoleProcess {
+    fn can_read_artifact(&self, reference: &Value) -> Result<bool> {
+        Ok(self
+            .readable_artifacts
+            .borrow()
+            .contains(&uenv_contracts::canonical_bytes(reference)?))
+    }
     fn prepare(&mut self, t: &[Value], s: &Value, ms: u64) -> Result<Vec<Value>> {
-        RpcToolHost::with_files(
-            self.get()?,
-            self.files.clone(),
-            self.readable_artifacts.clone(),
-        )
-        .prepare(t, s, ms)
+        RpcToolHost::with_artifact_access(self.get()?, self.readable_artifacts.clone())
+            .prepare(t, s, ms)
     }
     fn validate_call(&self, b: &Value, c: &Value) -> Result<()> {
-        RpcToolHost::with_files(
-            self.get()?,
-            self.files.clone(),
-            self.readable_artifacts.clone(),
-        )
-        .validate_call(b, c)
+        RpcToolHost::with_artifact_access(self.get()?, self.readable_artifacts.clone())
+            .validate_call(b, c)
     }
     fn call_tool(&mut self, b: &Value, c: &Value) -> Result<Value> {
-        RpcToolHost::with_files(
-            self.get()?,
-            self.files.clone(),
-            self.readable_artifacts.clone(),
-        )
-        .call_tool(b, c)
+        RpcToolHost::with_artifact_access(self.get()?, self.readable_artifacts.clone())
+            .call_tool(b, c)
     }
     fn freeze(&mut self, ms: u64) -> Result<()> {
-        RpcToolHost::with_files(
-            self.get()?,
-            self.files.clone(),
-            self.readable_artifacts.clone(),
-        )
-        .freeze(ms)
+        RpcToolHost::with_artifact_access(self.get()?, self.readable_artifacts.clone()).freeze(ms)
     }
     fn close(&mut self) -> Result<()> {
         Ok(())
@@ -225,14 +242,34 @@ struct RoleBackend {
     slots: BTreeMap<String, Slot>,
     cancel: RpcCancellation,
     files: Rc<RefCell<dyn FileStore>>,
-    harness_result: Option<Value>,
+    test_result: Option<Value>,
     task: Value,
+    runtime: Option<Value>,
+    companion: Option<Value>,
+    companion_tools: Vec<String>,
 }
 impl Backend for RoleBackend {
-    fn open(&mut self, b: &Value, r: Option<&Value>, internet: bool, ms: u64) -> Result<Value> {
+    fn open(&mut self, b: &Value, _r: Option<&Value>, internet: bool, ms: u64) -> Result<Value> {
         let started = std::time::Instant::now();
-        let session = self.backend.open(b, r, internet, ms)?;
-        let encoded = self.bootstrap.to_string();
+        let session = self.backend.open(b, self.runtime.as_ref(), internet, ms)?;
+        let mut task_bootstrap = self.bootstrap.clone();
+        if let Some(spec) = &self.companion {
+            if self.cancel.is_cancelled() {
+                return Err(ControlError::new("EPISODE_CANCELLED"));
+            }
+            let remaining = ms
+                .checked_sub(started.elapsed().as_millis() as u64)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?;
+            let endpoint = self.backend.start_companion(spec, remaining)?;
+            task_bootstrap["tool_services"] = json!(
+                self.companion_tools
+                    .iter()
+                    .map(|name| (name.clone(), endpoint.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            );
+        }
+        let encoded = task_bootstrap.to_string();
         for (role, slot) in &self.slots {
             let mut cmd = if role == "model" {
                 // Only the trusted transport gets model credentials/network.
@@ -273,17 +310,11 @@ impl Backend for RoleBackend {
         Ok(session)
     }
     fn freeze(&mut self, ms: u64) -> Result<()> {
-        // Tools have settled before this boundary. External services need no
-        // scoring state; terminate their namespace to stop even detached children.
-        if let Some(slot) = self.slots.get("external_service")
-            && let Some(process) = slot.borrow_mut().take()
-        {
-            process.close();
-        }
+        // Tool executors have closed before freezing the task filesystem.
         self.backend.freeze(ms)
     }
-    fn run_harness(&mut self, request: &Value) -> Result<Value> {
-        if let Some(result) = &self.harness_result {
+    fn run_tests(&mut self, request: &Value) -> Result<Value> {
+        if let Some(result) = &self.test_result {
             return Ok(result.clone());
         }
         let started = std::time::Instant::now();
@@ -296,14 +327,14 @@ impl Backend for RoleBackend {
         };
         let mut bootstrap = self.bootstrap.clone();
         bootstrap["task"] = self.task.clone();
-        self.backend.prepare_harness(remaining()?)?;
+        self.backend.prepare_tests(remaining()?)?;
         let mut command = self.backend.role_command(
-            "harness",
+            "test",
             &self.settings.platform_rootfs,
             std::path::Path::new(string(&bootstrap, "package_directory")?),
             &self
                 .settings
-                .role_arguments("uenv.worker.harness_host:create")?,
+                .role_arguments("uenv.worker.test_host:create")?,
             &bootstrap.to_string(),
             remaining()?,
         )?;
@@ -312,14 +343,23 @@ impl Backend for RoleBackend {
         uenv_common::references::collect_references(request, &mut allowed);
         let mut readers = uenv_common::storage::ArtifactReaders::default();
         let result = process.call_with(
-            "harness.run",
+            "test.run",
             request.clone(),
             remaining()?,
             &mut |method, params| {
                 remaining()?;
                 match method {
                     "__poll" => Ok(Value::Null),
-                    "harness.read_artifact" => readers.read_chunk(params, |reference| {
+                    "test.run_program" => {
+                        let output = self.backend.run_program(params, remaining()?)?;
+                        if self.cancel.is_cancelled() {
+                            return Err(ControlError::new("EPISODE_CANCELLED"));
+                        }
+                        Ok(json!({"exit_code": output.exit_code,
+                            "stdout": String::from_utf8_lossy(&output.stdout),
+                            "stderr": String::from_utf8_lossy(&output.stderr)}))
+                    }
+                    "test.read_artifact" => readers.read_chunk(params, |reference| {
                         if !allowed.contains(&uenv_contracts::canonical_bytes(reference)?) {
                             return Err(ControlError::new("SCORING_ARTIFACT_ACCESS_DENIED"));
                         }
@@ -333,19 +373,19 @@ impl Backend for RoleBackend {
         let mut result = result?;
         let report = result
             .as_object_mut()
-            .ok_or_else(|| ControlError::new("INVALID_HARNESS_RESULT"))?
+            .ok_or_else(|| ControlError::new("INVALID_TEST_EXECUTION_RESULT"))?
             .remove("report")
-            .ok_or_else(|| ControlError::new("HARNESS_REPORT_MISSING"))?;
+            .ok_or_else(|| ControlError::new("TEST_EXECUTION_REPORT_MISSING"))?;
         result["report_ref"] = self.files.borrow_mut().put_bytes(
             &uenv_contracts::canonical_bytes(&report)?,
             "application/json",
         )?;
-        ContractSchema::bundled().validate("HarnessResult", &result)?;
+        ContractSchema::bundled().validate("TestExecutionResult", &result)?;
         let count = uenv_contracts::u64_field(&result, "tests_run")?;
         if uenv_contracts::u64_field(&result, "tests_passed")? > count {
-            return Err(ControlError::new("INVALID_HARNESS_TEST_COUNTS"));
+            return Err(ControlError::new("INVALID_TEST_EXECUTION_TEST_COUNTS"));
         }
-        self.harness_result = Some(result.clone());
+        self.test_result = Some(result.clone());
         Ok(result)
     }
     fn close(&mut self) -> Result<()> {
@@ -358,17 +398,44 @@ impl Backend for RoleBackend {
     }
 }
 impl AttemptExecutor for ManagedExecutor {
-    fn ready_images(&self) -> Vec<Value> {
+    fn ready_preparations(&self) -> Vec<Value> {
         let mut values = Vec::new();
         for id in ["backends/docker", "backends/podman"] {
             let plan = json!({"backend":{"implementation":{"id":id}}});
             if let Ok(engine) = self.engine(&plan) {
                 match uenv_runtime::images::ready(&engine, id) {
-                    Ok(images) => values.extend(images),
+                    Ok(images) => {
+                        for image in images {
+                            if let Ok(key) = super::runtime_resources::preparation_key(
+                                id,
+                                &json!({"image":image["image"]}),
+                            ) {
+                                if let Some(packages) = self.package_readiness.get(&key) {
+                                    values.extend(packages.iter().map(|value| json!(value)));
+                                }
+                                values.push(json!(key));
+                            }
+                        }
+                    }
                     Err(error) => eprintln!("Image inventory unavailable: {}", error.code),
                 }
             }
         }
+        for (profile, settings) in &self.settings.process_profiles {
+            if settings.rootfs.is_dir()
+                && settings.bubblewrap.is_file()
+                && settings.cgroup_parent.is_dir()
+                && let Ok(key) = super::runtime_resources::preparation_key(
+                    "backends/process",
+                    &json!({"runtime_profile":profile}),
+                )
+            {
+                values.push(json!(key));
+            }
+        }
+        values.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        values.dedup();
+        values.truncate(512);
         values
     }
 
@@ -401,6 +468,8 @@ impl AttemptExecutor for ManagedExecutor {
         let mut selected_packages: BTreeMap<String, InstalledPackage> = BTreeMap::new();
         let mut native_factories = BTreeMap::new();
         let mut tool_schemas = BTreeMap::new();
+        let mut companion: Option<Value> = None;
+        let mut companion_tools = Vec::new();
         for binding in plan["tools"].as_array().unwrap() {
             let matches: Vec<_> = packages
                 .iter()
@@ -426,6 +495,14 @@ impl AttemptExecutor for ManagedExecutor {
                     .iter()
                     .find(|t| t["implementation"]["id"] == binding["implementation"]["id"])
                     .unwrap();
+                if let Some(service) = spec.get("companion") {
+                    self.schema.validate("CompanionContainer", service)?;
+                    if matches!(engine, Engine::Process { .. }) {
+                        return Err(ControlError::new("COMPANION_BACKEND_UNSUPPORTED"));
+                    }
+                    merge_companion(&mut companion, service)?;
+                    companion_tools.push(string(binding, "name")?.to_owned());
+                }
                 let native = if spec["native"] == true {
                     Some(&owner.location.component)
                 } else {
@@ -457,17 +534,9 @@ impl AttemptExecutor for ManagedExecutor {
             Rc::new(RefCell::new(LocalFileStore::open(&self.files)?));
         let mut roles: BTreeMap<String, RoleProcess> = BTreeMap::new();
         let readable_artifacts = Rc::new(RefCell::new(BTreeSet::new()));
-        for name in ["agent", "environment", "model"]
+        for name in ["agent", "model"]
             .into_iter()
             .chain((plan["scoring"]["enabled"] == true).then_some("scorer"))
-            .chain(
-                plan["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t["execution_scope"] == "external_service")
-                    .then_some("external_service"),
-            )
         {
             roles.insert(
                 name.into(),
@@ -490,32 +559,35 @@ impl AttemptExecutor for ManagedExecutor {
                 .collect(),
             cancel: cancel.clone(),
             files: shared.clone(),
-            harness_result: None,
+            test_result: None,
+            companion,
+            companion_tools,
             task: plan["task"].clone(),
+            runtime: super::runtime_resources::select_runtime(
+                plan,
+                &dataset_package.manifest,
+                &dataset_package.location.native_profiles,
+            )?,
         };
         let mut agent = roles["agent"].clone();
-        let mut environment = roles["environment"].clone();
+        let mut environment = agent.clone();
         let mut model = roles["model"].clone();
         let mut scorer = roles.get("scorer").cloned();
-        let mut hosts: BTreeMap<String, Box<dyn ToolHost>> = BTreeMap::new();
-        hosts.insert("agent_state".into(), Box::new(agent.clone()));
-        hosts.insert("sandbox".into(), Box::new(environment.clone()));
-        if let Some(external) = roles.get("external_service") {
-            hosts.insert("external_service".into(), Box::new(external.clone()));
-        }
+        let mut tools = agent.clone();
         EpisodeSupervisor::with_cancellation(
             &self.schema,
             &SystemClock,
             cancel,
             self.capabilities.clone(),
         )
+        .with_spool(&super::recovery::spool_directory(&self.files)?)
         .execute(
             dispatch,
             &mut agent,
             &mut environment,
             scorer.as_mut().map(|s| s as &mut dyn ScorerHost),
             &mut backend,
-            &mut RpcToolRouter::new(hosts),
+            &mut tools,
             &mut model,
             files,
         )
@@ -672,5 +744,26 @@ impl RuntimeSettings {
             result.push(package);
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod companion_tests {
+    use super::*;
+    #[test]
+    fn selected_tools_share_one_exact_service_or_fail_without_replacing_it() {
+        let first = json!({"image":"registry/browser@sha256:aaa","argv":["/browser"],"port":9222});
+        let mut selected = None;
+        merge_companion(&mut selected, &first).unwrap();
+        merge_companion(&mut selected, &first).unwrap();
+        for field in ["image", "argv", "port"] {
+            let mut different = first.clone();
+            different[field] = Value::Null;
+            assert_eq!(
+                merge_companion(&mut selected, &different).unwrap_err().code,
+                "COMPANION_REQUIREMENTS_CONFLICT"
+            );
+            assert_eq!(selected.as_ref(), Some(&first));
+        }
     }
 }

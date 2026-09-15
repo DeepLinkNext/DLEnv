@@ -9,7 +9,7 @@
 //!   "request_id": "req_..." }
 //! ```
 //!
-//! See `docs/errors.md` for the full code ↔ status table.
+//! Only errors produced by the unified registry and administration are exposed.
 
 use crate::HubError;
 use axum::Json;
@@ -19,7 +19,6 @@ use axum::response::Response;
 use uenv_contracts::hub_http::ErrorBody;
 use uenv_contracts::hub_http::ErrorCode;
 use uenv_contracts::hub_http::ErrorResponse;
-use uenv_contracts::hub_http::ValidationReport;
 
 tokio::task_local! {
     /// Per-request id, set by the request-id middleware and read when building
@@ -70,16 +69,6 @@ impl ApiError {
             "rate limit exceeded",
         )
     }
-
-    fn from_validation(report: &ValidationReport) -> Self {
-        let details = serde_json::to_value(report).unwrap_or(serde_json::Value::Null);
-        Self::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            ErrorCode::SchemaValidationFailed,
-            "schema validation failed",
-        )
-        .with_details(details)
-    }
 }
 
 impl From<HubError> for ApiError {
@@ -91,37 +80,11 @@ impl From<HubError> for ApiError {
                 format!("{kind} not found: {id}"),
             )
             .with_details(serde_json::json!({ "kind": kind, "id": id })),
-            HubError::AlreadyExists { kind, id } => {
-                let code = if kind == "version" {
-                    ErrorCode::VersionAlreadyExists
-                } else if kind == "env" {
-                    ErrorCode::EnvAlreadyExists
-                } else {
-                    ErrorCode::Conflict
-                };
-                ApiError::new(
-                    StatusCode::CONFLICT,
-                    code,
-                    format!("{kind} already exists: {id}"),
-                )
-                .with_details(serde_json::json!({ "kind": kind, "id": id }))
-            }
-            HubError::InvalidVersion(v) => ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                ErrorCode::InvalidVersion,
-                format!("invalid semantic version: {v}"),
-            ),
-            HubError::InvalidConstraint(c) => ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                ErrorCode::InvalidConstraint,
-                format!("invalid version constraint: {c}"),
-            ),
             HubError::InvalidManifest(m) => ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 ErrorCode::InvalidManifest,
                 m,
             ),
-            HubError::SchemaValidation(report) => ApiError::from_validation(&report),
             HubError::Forbidden(m) => ApiError::forbidden(m),
             HubError::Conflict(m) => ApiError::new(StatusCode::CONFLICT, ErrorCode::Conflict, m),
             HubError::Database(e) => {

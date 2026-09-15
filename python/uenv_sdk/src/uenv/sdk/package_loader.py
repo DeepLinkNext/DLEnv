@@ -282,6 +282,8 @@ def validate_declaration(declaration: dict) -> None:
         raise ValueError(
             "Runtime image and internet access belong to the dataset environment"
         )
+    from .runtime_resources import validate_runtime
+    validate_runtime(declaration.get("runtime"))
     if type(declaration.get("internet_access", False)) is not bool:
         raise ValueError("internet_access must be a boolean")
     for field in ("required_capabilities", "required_tool_names"):
@@ -471,6 +473,8 @@ def build_manifest(package: dict, output: Path) -> dict:
                 }
             )
             manifest["provided_tools"][-1]["config_schema"] = config_id
+        if definition.companion is not None:
+            manifest["provided_tools"][-1]["companion"] = deepcopy(definition.companion)
         if definition.native_factory is not None:
             manifest["provided_tools"][-1]["native"] = True
     if "private_data" in schema_ids:

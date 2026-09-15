@@ -29,6 +29,8 @@ class AgentContextTests(unittest.IsolatedAsyncioTestCase):
         class Peer:
             def request(self, method, value):
                 self.method = method
+                if method == "step.begin":
+                    return {"call": value}
                 return {
                     "tool_call_id": "call-1",
                     "status": "ok",
@@ -42,7 +44,17 @@ class AgentContextTests(unittest.IsolatedAsyncioTestCase):
             "*.json"
         ):
             registry.register(json.loads(schema.read_text(encoding="utf-8")))
-        context = WorkerAgentContext(peer, registry, [])
+
+        async def execute(call, callback):
+            self.assertEqual(peer.method, "step.begin")
+            return {
+                "tool_call_id": "call-1",
+                "status": "ok",
+                "observation": deepcopy(feedback),
+                "output_truncated": False,
+            }
+
+        context = WorkerAgentContext(peer, registry, [], execute)
         context.bind_task(
             plan["task"],
             {"content": [], "terminated": False, "episode_truncated": False},
@@ -55,6 +67,6 @@ class AgentContextTests(unittest.IsolatedAsyncioTestCase):
         observed = await context.call_tool({"tool_call_id": "call-1"})
         self.assertIsInstance(observed, Observation)
         self.assertEqual(observed.content, feedback["content"])
-        self.assertEqual(peer.method, "step")
+        self.assertEqual(peer.method, "step.complete")
         observed.content.clear()
         self.assertEqual(context.observation.content, feedback["content"])

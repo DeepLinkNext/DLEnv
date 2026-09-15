@@ -3,7 +3,6 @@
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentSettings {
-    pub image_resolver: Option<crate::infrastructure::image_resolver::ImageResolverSettings>,
     pub metrics: Option<MetricsSettings>,
     pub listen: std::net::SocketAddr,
     pub database: std::path::PathBuf,
@@ -49,9 +48,6 @@ impl Default for PlacementSettings {
 }
 impl DeploymentSettings {
     pub fn validate_unified(&self) -> Result<(), String> {
-        if let Some(settings) = &self.image_resolver {
-            settings.validate().map_err(|e| e.code.to_string())?;
-        }
         if let Some(metrics) = &self.metrics
             && (!metrics.listen.ip().is_loopback() || metrics.listen == self.listen)
         {

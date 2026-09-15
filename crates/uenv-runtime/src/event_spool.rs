@@ -22,6 +22,80 @@ pub struct EventSpool {
     identity: Value,
 }
 impl EventSpool {
+    /// Called only for a durable Worker ACK; authoritative objects are separate.
+    pub fn clear_acknowledged(root: &Path, plan: &Value) -> Result<()> {
+        let identity = canonical_bytes(&json!([
+            plan["run_id"],
+            plan["episode_id"],
+            plan["attempt_id"]
+        ]))?;
+        let directory = root.join(digest_bytes(&identity).replace(':', "-"));
+        if !directory.try_exists().map_err(io_error)? {
+            return Ok(());
+        }
+        if directory.canonicalize().map_err(io_error)? != directory || !directory.is_dir() {
+            return Err(ControlError::new("INVALID_SPOOL_CLEANUP_PATH"));
+        }
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(&directory).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            if !entry.file_type().map_err(io_error)?.is_file() {
+                return Err(ControlError::new("UNEXPECTED_SPOOL_ENTRY"));
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let numbered = name.split_once('.').is_some_and(|(stem, ext)| {
+                stem.len() == 20
+                    && stem.bytes().all(|b| b.is_ascii_digit())
+                    && matches!(ext, "json" | "reserved" | "usage")
+            });
+            let pending = name.strip_prefix(".pending-").is_some_and(|s| {
+                s.split_once('-').is_some_and(|(a, b)| {
+                    !a.is_empty()
+                        && !b.is_empty()
+                        && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+                })
+            });
+            if !numbered
+                && !pending
+                && !matches!(
+                    name.as_str(),
+                    "identity.json" | "plan.json" | "completion.json"
+                )
+            {
+                return Err(ControlError::new("UNEXPECTED_SPOOL_ENTRY"));
+            }
+            paths.push(entry.path());
+        }
+        // An empty directory can remain if a crash occurred just before rmdir.
+        if !paths.is_empty() {
+            if fs::read(directory.join("identity.json")).map_err(io_error)? != identity {
+                return Err(ControlError::new("SPOOL_IDENTITY_MISMATCH"));
+            }
+            let record = directory.join("plan.json");
+            if record.exists() {
+                if fs::read(record).map_err(io_error)?
+                    != canonical_bytes(&json!({
+                        "plan_digest":plan["plan_digest"],"task_id":plan["task"]["task_id"]
+                    }))?
+                {
+                    return Err(ControlError::new("SPOOL_PLAN_MISMATCH"));
+                }
+            } else if paths.len() != 1 {
+                return Err(ControlError::new("SPOOL_PLAN_MISSING"));
+            }
+        }
+        paths.sort_by_key(|p| match p.file_name().and_then(|n| n.to_str()) {
+            Some("identity.json") => 2,
+            Some("plan.json") => 1,
+            _ => 0,
+        });
+        for path in paths {
+            fs::remove_file(path).map_err(io_error)?;
+        }
+        fs::remove_dir(&directory).map_err(io_error)?;
+        sync_directory(root)
+    }
+
     pub fn open(root: &Path, plan: &Value) -> Result<Self> {
         let identity = canonical_bytes(&json!([
             plan["run_id"],
@@ -166,7 +240,7 @@ mod spool_cleanup_tests {
         let answer = files.put_bytes(b"answer", "text/plain").unwrap();
         let plan = json!({"run_id":"r","episode_id":"e","attempt_id":1,
             "plan_digest":"sealed","task":{"task_id":"t"}});
-        let root = files.spool_root().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("spool");
         let mut spool = EventSpool::open(&root, &plan).unwrap();
         spool.reserve(0).unwrap();
         spool
@@ -177,19 +251,23 @@ mod spool_cleanup_tests {
         let mut wrong = plan.clone();
         wrong["plan_digest"] = json!("other");
         assert_eq!(
-            files.clear_acknowledged_spool(&wrong).unwrap_err().code,
+            EventSpool::clear_acknowledged(&root, &wrong)
+                .unwrap_err()
+                .code,
             "SPOOL_PLAN_MISMATCH"
         );
         let unexpected = spool.root.join("unrelated.txt");
         fs::write(&unexpected, b"preserve").unwrap();
         assert_eq!(
-            files.clear_acknowledged_spool(&plan).unwrap_err().code,
+            EventSpool::clear_acknowledged(&root, &plan)
+                .unwrap_err()
+                .code,
             "UNEXPECTED_SPOOL_ENTRY"
         );
         assert!(spool.root.join("00000000000000000000.json").exists());
         fs::remove_file(unexpected).unwrap();
-        files.clear_acknowledged_spool(&plan).unwrap();
-        files.clear_acknowledged_spool(&plan).unwrap();
+        EventSpool::clear_acknowledged(&root, &plan).unwrap();
+        EventSpool::clear_acknowledged(&root, &plan).unwrap();
         assert!(!spool.root.exists());
         assert_eq!(files.read(&answer).unwrap(), b"answer");
     }

@@ -19,7 +19,7 @@ pub fn prune(
     apply: bool,
 ) -> Result<Value> {
     let access = StorageAccess::maintenance(root)?;
-    access.bind_server(&repository.storage_identity()?)?;
+    crate::infrastructure::storage_binding::bind_server(&access, &repository.storage_identity()?)?;
     let snapshot = repository.retention_snapshot(now)?;
     let files = access.file_store();
     let schema = ContractSchema::bundled();

@@ -14,8 +14,13 @@ def prepare_packages(platform_rootfs, locations, hub):
     if not isinstance(locations, list) or len(locations) > 1000:
         raise ValueError("Invalid package installation list")
     for installed in locations:
-        if set(installed) != {"component", "directory"}:
-            raise ValueError("Installation contains only component and directory")
+        if not {"component", "directory"} <= set(installed) or set(installed) - {"component", "directory", "native_profiles"}:
+            raise ValueError("Installation contains component, directory and optional native_profiles")
+        profiles = installed.get("native_profiles", [])
+        if (not isinstance(profiles, list)
+                or any(not isinstance(p, str) or not p or p != p.strip() for p in profiles)
+                or len(set(profiles)) != len(profiles)):
+            raise ValueError("Invalid native profiles")
         identity = installed["component"]
         SchemaRegistry.bundled().validate("ResolvedComponent", identity)
         value = installed["directory"]

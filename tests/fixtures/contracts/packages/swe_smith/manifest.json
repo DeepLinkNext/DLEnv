@@ -27,8 +27,8 @@
     },
     {
       "uri": "generated/packages/swe_smith/schemas/SweSmithPrivateData.schema.json",
-      "digest": "sha256:d436088b64f0599424bbd47a082a07bef0d6cbcba9e13db2603ab5d488dc5b17",
-      "size_bytes": 1259,
+      "digest": "sha256:e35196c0bfdf8aec62c354f5ec7fde419ff688c2de0979233ea0c700768a8ebc",
+      "size_bytes": 1256,
       "media_type": "application/schema+json"
     }
   ],

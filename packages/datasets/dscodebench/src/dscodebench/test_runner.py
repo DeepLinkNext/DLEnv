@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DSCodeBench official-style single-problem harness (adapted from run_test.py).
+"""DSCodeBench official-style single-problem test runner (adapted from run_test.py).
 
 Upstream batch evaluator: ShuyinOuyang/DSCodeBench
 `benchmark_construction_evaluation/run_test.py`.
@@ -12,6 +12,8 @@ candidate, compare outputs.
 from __future__ import annotations
 
 import ast
+from copy import deepcopy
+import json
 import math
 import os
 import re
@@ -219,7 +221,11 @@ def add_matplotlib_agg(code: str) -> str:
 
 
 def get_additional_code(
-    code: str, is_matplotlib_or_seaborn: bool, test_case_number: int = 0
+    code: str,
+    is_matplotlib_or_seaborn: bool,
+    test_case_number: int = 0,
+    *,
+    generate_inputs: bool = True,
 ) -> str:
     n = "" if test_case_number == 0 else str(test_case_number)
     main_function_name, function_parameter_count = (
@@ -228,6 +234,10 @@ def get_additional_code(
     if main_function_name is None:
         raise ValueError("no top-level function found in candidate/ground-truth code")
 
+    prepare_inputs = (
+        f"test_cases = list(test_case_input_generator({n}))" if generate_inputs else ""
+    )
+    prepare_inputs += "\noriginal_inputs = deepcopy(test_cases)"
     if is_matplotlib_or_seaborn:
         call = (
             f"{main_function_name}(test_cases[i])"
@@ -238,7 +248,7 @@ def get_additional_code(
 from PIL import Image
 import numpy as np
 
-test_cases = test_case_input_generator({n})
+{prepare_inputs}
 output_list = []
 for i in range(len(test_cases)):
     {call}
@@ -248,13 +258,13 @@ for i in range(len(test_cases)):
 
     if function_parameter_count == 1:
         return f"""
-test_cases = test_case_input_generator({n})
+{prepare_inputs}
 output_list = []
 for i in range(len(test_cases)):
     output_list.append({main_function_name}(test_cases[i]))
 """
     return f"""
-test_cases = test_case_input_generator({n})
+{prepare_inputs}
 output_list = []
 for i in range(len(test_cases)):
     output_list.append({main_function_name}(*test_cases[i]))
@@ -282,7 +292,10 @@ def prepare_exec_code(
     import_libs = list(set(import_libs))
     random_seed_code = add_random_seed_code(import_libs, random_seed)
     additional_code = get_additional_code(
-        code, is_matplotlib_or_seaborn, test_case_number
+        code,
+        is_matplotlib_or_seaborn,
+        test_case_number,
+        generate_inputs=is_ground_truth_code,
     )
     return (
         code
@@ -298,24 +311,22 @@ def prepare_exec_code(
 def get_code_output_list(
     exec_code: str, test_case_input_list: list[Any] | None = None
 ) -> tuple[list[Any], list[Any]]:
-    local_namespace: dict[str, Any] = {}
+    local_namespace: dict[str, Any] = {"deepcopy": deepcopy}
     if test_case_input_list is not None:
-        local_namespace["test_cases"] = test_case_input_list
+        local_namespace["test_cases"] = deepcopy(test_case_input_list)
     with tempfile.TemporaryDirectory(prefix="uenv-dscode-") as tmp_dir:
         old_dir = os.getcwd()
         try:
             os.chdir(tmp_dir)
-            exec(exec_code, local_namespace)  # noqa: S102 — intentional harness exec
+            exec(exec_code, local_namespace)  # noqa: S102 — intentional test execution
             outputs = local_namespace.get("output_list", [])
-            inputs = local_namespace.get("test_cases", [])
+            inputs = local_namespace.get("original_inputs", [])
             return inputs, outputs
-        except Exception:
-            return [], []
         finally:
             os.chdir(old_dir)
 
 
-def get_exec_output(
+def evaluate_isolated(
     ground_truth_code: str,
     test_solution_code: str,
     test_case_script: str,
@@ -323,27 +334,70 @@ def get_exec_output(
     is_matplotlib_or_seaborn: bool = False,
     test_case_number: int = 200,
     random_seed: int = 42,
-) -> tuple[list[Any], list[Any], list[Any]]:
-    exec_gt = prepare_exec_code(
-        ground_truth_code,
-        test_case_script,
-        is_ground_truth_code=True,
-        random_seed=random_seed,
-        is_matplotlib_or_seaborn=is_matplotlib_or_seaborn,
-        test_case_number=test_case_number,
-    )
-    inputs, gt_outputs = get_code_output_list(exec_gt)
+    run_program=None,
+) -> list[int]:
+    if not callable(run_program):
+        raise ValueError("Worker isolated grading program runner required")
+    from importlib.resources import files as package_files
 
-    exec_sol = prepare_exec_code(
-        test_solution_code,
-        test_case_script,
-        is_ground_truth_code=True,
-        random_seed=random_seed,
-        is_matplotlib_or_seaborn=is_matplotlib_or_seaborn,
-        test_case_number=test_case_number,
+    source = package_files(__package__)
+    files = {
+        name: source.joinpath(name).read_text(encoding="utf-8")
+        for name in ("program.py", "test_runner.py", "value_codec.py")
+    }
+
+    def execute(request, expected):
+        output = run_program(
+            argv=["python3", "/workspace/program.py", "/workspace/request.json"],
+            files={**files, "request.json": json.dumps(request, allow_nan=False)},
+        )
+        if output["exit_code"]:
+            raise ValueError("Grading program failed: " + output["stderr"][-4096:])
+        result = json.loads(output["stdout"])
+        if not isinstance(result, dict) or set(result) != expected:
+            raise ValueError("Invalid grading program output")
+        return result
+
+    reference = execute(
+        {
+            "mode": "reference",
+            "code": ground_truth_code,
+            "test_script": test_case_script,
+            "num_tests": test_case_number,
+            "seed": random_seed,
+            "is_plot": is_matplotlib_or_seaborn,
+        },
+        {"inputs", "outputs"},
     )
-    _, sol_outputs = get_code_output_list(exec_sol, test_case_input_list=inputs)
-    return inputs, gt_outputs, sol_outputs
+    try:
+        candidate = execute(
+            {
+                "mode": "candidate",
+                "code": test_solution_code,
+                "inputs": reference["inputs"],
+                "seed": random_seed,
+                "is_plot": is_matplotlib_or_seaborn,
+            },
+            {"outputs"},
+        )
+    except (ValueError, KeyError):
+        # Candidate crashes and forged reports are wrong answers. Reference
+        # failures remain test execution errors; never change either into a reward.
+        candidate = {"outputs": {"type": "list", "value": []}}
+    comparison = execute(
+        {
+            "mode": "compare",
+            "reference": reference["outputs"],
+            "candidate": candidate["outputs"],
+        },
+        {"flags"},
+    )
+    flags = comparison["flags"]
+    if not isinstance(flags, list) or any(
+        type(v) is not int or v not in (0, 1) for v in flags
+    ):
+        raise ValueError("Invalid comparison output")
+    return flags
 
 
 def _allclose(a: Any, b: Any) -> bool:
@@ -382,7 +436,7 @@ def _as_bool_equal(eq: Any) -> bool:
 
 
 def values_equal(result: Any, ans: Any) -> bool:
-    """Compare harness outputs; heavy libs are optional."""
+    """Compare test outputs; heavy libs are optional."""
     try:
         if isinstance(result, tuple):
             if not isinstance(ans, tuple) or len(result) != len(ans):
@@ -464,7 +518,7 @@ def evaluate_outputs(
     return results
 
 
-def _classify_harness_error(error: str | None) -> str | None:
+def _classify_test_execution_error(error: str | None) -> str | None:
     if not error:
         return None
     lower = error.lower()
@@ -482,11 +536,11 @@ def _classify_harness_error(error: str | None) -> str | None:
         return "candidate_runtime_error"
     if "some tests failed" in lower:
         return "wrong_answer"
-    if "harness exec failed" in lower or "ground-truth produced no outputs" in lower:
-        return "harness_error"
+    if "test_execution exec failed" in lower or "ground-truth produced no outputs" in lower:
+        return "test_execution_error"
     if "empty candidate" in lower:
         return "candidate_runtime_error"
-    return "harness_error"
+    return "test_execution_error"
 
 
 def evaluate_problem(
@@ -496,6 +550,7 @@ def evaluate_problem(
     test_script: str,
     num_tests: int = 200,
     random_seed: int = 42,
+    run_program=None,
 ) -> dict[str, Any]:
     """Run official-style evaluation for one DSCodeBench problem."""
     is_plot = "output.png" in ground_truth_code
@@ -513,41 +568,34 @@ def evaluate_problem(
             "tests_run": tests_run,
             "tests_passed": tests_passed,
             "error": error,
-            "error_category": error_category or _classify_harness_error(error),
+            "error_category": error_category or _classify_test_execution_error(error),
         }
 
     if not candidate_code.strip():
         return _fail("empty candidate code", error_category="candidate_runtime_error")
     if not ground_truth_code.strip():
-        return _fail("empty ground_truth_code", error_category="harness_error")
+        return _fail("empty ground_truth_code", error_category="test_execution_error")
     if "test_case_input_generator" not in test_script:
         return _fail(
             "test_script missing test_case_input_generator",
-            error_category="harness_error",
+            error_category="test_execution_error",
         )
 
     try:
-        _inputs, gt_out, sol_out = get_exec_output(
+        flags = evaluate_isolated(
             ground_truth_code,
             candidate_code,
             test_script,
             is_matplotlib_or_seaborn=is_plot,
             test_case_number=num_tests,
             random_seed=random_seed,
+            run_program=run_program,
         )
     except Exception as exc:  # noqa: BLE001
-        return _fail(f"harness exec failed: {exc}")
+        return _fail(f"test_execution exec failed: {exc}")
 
-    if not gt_out:
+    if not flags:
         return _fail("ground-truth produced no outputs (syntax/runtime error?)")
-    if not sol_out:
-        return _fail(
-            "candidate produced no outputs (syntax/runtime error?)",
-            tests_run=len(gt_out),
-            error_category="candidate_runtime_error",
-        )
-
-    flags = evaluate_outputs(gt_out, sol_out)
     tests_run = len(flags)
     tests_passed = sum(flags)
     passed = tests_run > 0 and tests_passed == tests_run
@@ -558,28 +606,3 @@ def evaluate_problem(
         "error": None if passed else "some tests failed",
         "error_category": None if passed else "wrong_answer",
     }
-
-
-if __name__ == "__main__":
-    # This file is also the versioned evaluator for the task's own Python.
-    # It uses no SDK imports, so image libraries need not match platform ABI.
-    import contextlib
-    import json
-    import sys
-    from pathlib import Path
-
-    if len(sys.argv) != 2:
-        raise SystemExit("Usage: test_runner.py REQUEST.json")
-    arguments = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    expected = {
-        "ground_truth_code",
-        "candidate_code",
-        "test_script",
-        "num_tests",
-        "random_seed",
-    }
-    if not isinstance(arguments, dict) or set(arguments) != expected:
-        raise SystemExit("Invalid DSCodeBench evaluator request")
-    with contextlib.redirect_stdout(sys.stderr):
-        result = evaluate_problem(**arguments)
-    print(json.dumps(result, allow_nan=False))

@@ -1,0 +1,271 @@
+"""Real OpenHands executors and a real Conversation; only the model is scripted.
+
+This checks same-process execution. Linux sandbox and Rust admission are covered
+separately by test_unified_services and the Worker pipeline tests.
+"""
+from uenv.sdk import Observation, text_part
+
+import asyncio
+from contextlib import ExitStack
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "packages/agents/openhands/src"))
+
+
+def official_tools_available():
+    try:
+        return importlib.util.find_spec("openhands.tools") is not None
+    except ModuleNotFoundError:
+        return False
+
+
+@unittest.skipUnless(
+    official_tools_available(), "Requires pinned official OpenHands tools"
+)
+class OpenHandsLocalTools(unittest.TestCase):
+    def test_native_and_python_tools_share_process_workspace_and_step(self):
+        from uenv.sdk import SchemaRegistry, Observation, text_part, tool
+        from uenv.worker.tools import ToolHost
+        from uenv_openhands_agent.agent import OpenHandsIntegration
+        from uenv_openhands_agent import tools as native_tools
+
+        @tool
+        def read_created_file(path: str, ignored: str | None = None) -> Observation:
+            self.assertEqual(os.getpid(), parent_pid)
+            self.assertIsNone(ignored)
+            return Observation(content=[text_part(Path(path).read_text())])
+
+        parent_pid = os.getpid()
+        identity = {
+            "id": "agents/openhands",
+            "version": "1.0.0",
+            "digest": "sha256:" + "1" * 64,
+        }
+        selected = {
+            name: getattr(native_tools, name)
+            for name in ("terminal", "file_editor", "task_tracker", "think", "finish")
+        }
+        selected["read_created_file"] = read_created_file
+        bindings = []
+        for name, definition in selected.items():
+            binding = {
+                "name": name,
+                "implementation": {**identity, "id": identity["id"] + "/tools/" + name},
+                "execution_scope": definition.execution_scope,
+                "required_capabilities": [],
+                "config": {
+                    "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+                    "data": {},
+                },
+            }
+            if definition.native_factory:
+                binding["native_agent"] = identity
+            bindings.append(binding)
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = str(Path(directory) / "candidate.txt")
+            script = [
+                (
+                    "file_editor",
+                    {"command": "create", "path": target, "file_text": "before"},
+                ),
+                (
+                    "file_editor",
+                    {
+                        "command": "str_replace",
+                        "path": target,
+                        "old_str": "before",
+                        "new_str": "after",
+                    },
+                ),
+                ("read_created_file", {"path": target, "ignored": None}),
+                ("terminal", {"command": "pwd; cat candidate.txt", "timeout": 5}),
+                ("think", {"thought": "The same task file is visible."}),
+                ("task_tracker", {"command": "view"}),
+                ("finish", {"message": "done"}),
+            ]
+            host = ToolHost(SchemaRegistry.bundled())
+            returned = []
+
+            from uenv.worker.agent_context import WorkerAgentContext
+            from uenv.worker.interfaces.mcp_server import McpToolServer
+
+            class Context(WorkerAgentContext):
+                async def generate(self, messages):
+                    index = len(returned)
+                    if index == 3:
+                        assert messages[-1]["content"] == [
+                            text_part("after")
+                        ], messages[-1]
+                    name, args = script[index]
+                    b = next(b for b in bindings if b["name"] == name)
+                    call = {
+                        "tool_call_id": f"call-{index}",
+                        "generation_id": f"gen-{index}",
+                        "name": name,
+                        "implementation": b["implementation"],
+                        "arguments": args,
+                        "timeout_ms": 10000,
+                    }
+                    self._mcp_pending = {call["tool_call_id"]: call}
+                    return {
+                        "generation_id": f"gen-{index}",
+                        "response": [],
+                        "tool_calls": [call],
+                        "finish_reason": "tool_calls",
+                        "output_token_count": 1,
+                        "model_id": "test-model",
+                    }
+
+                async def call_tool(self, call, *, execute=None):
+                    result = await host.execute(call, execute)
+                    returned.append(result)
+                    return Observation(**result["observation"])
+
+            context = Context(None, SchemaRegistry.bundled(), bindings)
+            mcp_calls = []
+
+            async def call_mcp(name, arguments):
+                mcp_calls.append((name, arguments))
+                return await asyncio.wrap_future(
+                    asyncio.run_coroutine_threadsafe(
+                        context.call_mcp_tool(name, arguments),
+                        integration._context_loop,
+                    )
+                )
+
+            mcp_server = McpToolServer(
+                {"read_created_file": read_created_file}, call_mcp
+            )
+            context._mcp_factory = lambda: mcp_server.client_config
+            self.addCleanup(mcp_server.close)
+            integration = OpenHandsIntegration(
+                context,
+                bindings,
+                {
+                    b["implementation"]["id"]: selected[b["name"]].native_factory
+                    for b in bindings
+                    if "native_agent" in b
+                },
+                {"read_created_file": read_created_file},
+                directory,
+                "test-model",
+            )
+            # Exercise the real framework guard, not a test-only SDK validator.
+            from uenv.sdk.errors import RpcError
+
+            actual_tools = list(integration.conversation.agent._tools.values())
+            for altered in (
+                [],
+                actual_tools[:-1],
+                [*actual_tools, SimpleNamespace(name="hidden_default")],
+            ):
+                with self.assertRaisesRegex(RpcError, "AGENT_TOOL_TABLE_MISMATCH"):
+                    integration.conversation.agent.llm.completion([], tools=altered)
+            definitions = {**selected, **integration.tool_definitions()}
+            host.prepare(
+                bindings,
+                {b["implementation"]["id"]: definitions[b["name"]] for b in bindings},
+                {
+                    b["name"]: SimpleNamespace(config={}, environment=None)
+                    for b in bindings
+                },
+                identity,
+            )
+            # Observe real executors from tests instead of adding counters to
+            # production sessions. Also verify that the exact native result
+            # object reaches the framework, rather than a reconstructed copy.
+            native_results, framework_results = [], []
+
+            def record_returns(method, results):
+                def observed(executor, *args, **kwargs):
+                    value = method(executor, *args, **kwargs)
+                    results.append(value)
+                    return value
+
+                return observed
+
+            spies = ExitStack()
+            self.addCleanup(spies.close)
+            for executor_type in {
+                type(definition.executor)
+                for definition in integration.native_definitions.values()
+            }:
+                spies.enter_context(
+                    patch.object(
+                        executor_type,
+                        "__call__",
+                        record_returns(executor_type.__call__, native_results),
+                    )
+                )
+            wrapper_type = type(
+                integration.conversation.agent._tools["finish"].executor
+            )
+            spies.enter_context(
+                patch.object(
+                    wrapper_type,
+                    "__call__",
+                    record_returns(wrapper_type.__call__, framework_results),
+                )
+            )
+            try:
+                result = asyncio.run(
+                    integration.run_async(
+                        {
+                            "content": [
+                                text_part("Execute each requested tool, then finish.")
+                            ],
+                            "terminated": False,
+                            "episode_truncated": False,
+                        }
+                    )
+                )
+                self.assertEqual(result, [text_part("done")])
+                self.assertEqual(len(returned), len(script))
+                self.assertEqual(
+                    returned[2]["observation"]["content"], [text_part("after")]
+                )
+                self.assertIn(
+                    directory, returned[3]["observation"]["content"][0]["text"]
+                )
+                self.assertEqual(len(native_results), 6)
+                self.assertEqual(len(framework_results), 6)
+                for original, returned_to_framework in zip(
+                    native_results, framework_results
+                ):
+                    self.assertIs(returned_to_framework, original)
+                self.assertEqual(
+                    mcp_calls,
+                    [("read_created_file", {"path": target, "ignored": None})],
+                )
+            finally:
+                integration.close()
+                asyncio.run(host.freeze())
+
+    def test_publication_does_not_start_native_executors(self):
+        from unittest.mock import patch
+        from openhands.tools.terminal.definition import (
+            TerminalTool,
+            TerminalAction,
+            TOOL_DESCRIPTION,
+        )
+        from uenv_openhands_agent.agent import export_native_tool
+
+        with patch.object(
+            TerminalTool,
+            "create",
+            side_effect=AssertionError("publication started terminal"),
+        ):
+            exported = export_native_tool(
+                TerminalTool, TerminalAction, TOOL_DESCRIPTION
+            )
+        self.assertEqual(exported.input_schema, TerminalAction.model_json_schema())
+        self.assertIs(exported.native_factory, TerminalTool)

@@ -55,7 +55,8 @@ def normalize_rows(package, dataset, rows, *, registry=None, upload_file=None, r
                 "input_digest": _digest(public),
             }
             if prepared.runtime is not None:
-                task["runtime"] = deepcopy(prepared.runtime)
+                from .runtime_resources import validate_runtime
+                task["runtime"] = deepcopy(validate_runtime(prepared.runtime))
             registry.validate("TaskSpec", task)
             sample = {"task": task}
             if prepared.private_data is not None:

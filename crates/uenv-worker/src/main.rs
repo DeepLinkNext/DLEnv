@@ -9,7 +9,7 @@ use std::time::Duration;
 use tonic::transport::Identity;
 use tonic::transport::Server;
 use tonic::transport::ServerTlsConfig;
-use uenv_common::installation::InstalledCatalog;
+use uenv_common::catalog_loader::InstalledCatalog;
 use uenv_contracts::protocol as pb;
 use uenv_worker::application::episode_service::WorkerEpisodeService;
 use uenv_worker::application::managed_executor::ManagedExecutor;
@@ -42,16 +42,30 @@ struct Tls {
     certificate: PathBuf,
     private_key: PathBuf,
 }
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 3 || args[1] != "--config" {
+    if !matches!(args.len(), 3 | 5)
+        || args[1] != "--config"
+        || (args.len() == 5 && args[3] != "--delegate-cgroup")
+    {
         eprintln!("Usage: uenv-worker --config <deployment.json>");
         std::process::exit(2);
     }
-    let config: Config = serde_json::from_slice(&std::fs::read(&args[2])?)?;
+    let mut raw_config: Value = serde_json::from_slice(&std::fs::read(&args[2])?)?;
+    if args.len() == 5 {
+        // Only the deployment launcher provides this bootstrap argument.
+        // All execution thereafter uses the ordinary validated Worker config.
+        let control: Value = serde_json::from_str(&args[4])?;
+        let root = uenv_worker::bootstrap::current()?;
+        let tasks =
+            uenv_worker::bootstrap::initialize(&root, &control, &raw_config["resource_capacity"])?;
+        uenv_worker::bootstrap::bind_runtime(&mut raw_config, &tasks)?;
+    }
+    let config: Config = serde_json::from_value(raw_config)?;
     let _storage_access = uenv_common::storage::StorageAccess::service(&config.files)?;
-    let termination = uenv_common::shutdown::signal()?;
+    let termination = uenv_common::termination_signal::signal()?;
     if !config.listen.ip().is_loopback() && config.tls.is_none() {
         return Err("Non-loopback Worker listeners require TLS".into());
     }
@@ -99,6 +113,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "Worker database is already owned by another process")?;
     let mut ledger = WorkerLedger::open(&config.database)?;
     let executor = Arc::new(ManagedExecutor {
+        package_readiness: uenv_worker::application::runtime_resources::package_readiness(
+            &packages,
+        )?,
         settings: config.runtime,
         schema: schema.clone(),
         schemas: installation.schemas,
@@ -114,6 +131,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut ledger,
         &schema,
         &mut files,
+        &uenv_worker::application::recovery::spool_directory(&config.files)?,
         uenv_common::ports::SystemClock.unix_time_ms(),
         |_| Ok(()),
     )?;
@@ -137,6 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .trim()
             .to_owned(),
         executor.clone(),
+        config.server_endpoint.clone(),
     )?
     .with_health(health.clone());
     health
@@ -147,13 +166,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
     let (shutdown, mut stop) = tokio::sync::watch::channel(false);
     let synchronizer = rpc.clone();
-    let server_endpoint = config.server_endpoint.clone();
+    let reporter = rpc.clone();
+    let mut report_stop = stop.clone();
+    let report_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = report_stop.changed() => break,
+                _ = async {
+                    if let Err(error) = reporter.report_results().await {
+                        eprintln!("Result delivery deferred: {} {}", error.code(), error.message());
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } => {}
+            }
+        }
+    });
     let task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         loop {
             tokio::select! {
                 _=stop.changed()=>break,
-                _=interval.tick()=>if let Err(error)=synchronizer.synchronize(&config.server_endpoint).await{eprintln!("Worker synchronization: {} {}",error.code(),error.message());}
+                _=interval.tick()=>if let Err(error)=synchronizer.synchronize().await{eprintln!("Worker synchronization: {} {}",error.code(),error.message());}
             }
         }
     });
@@ -216,7 +249,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    if let Err(error) = drain.synchronize(&server_endpoint).await {
+    if let Err(error) = tokio::time::timeout_at(deadline, async {
+        drain.report_results().await?;
+        drain.synchronize().await
+    })
+    .await
+    .unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded("RESULT_DELIVERY_DEFERRED")))
+    {
         eprintln!(
             "Final report transmission deferred to restart: {}",
             error.code()
@@ -224,6 +263,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let _ = shutdown.send(true);
     let _ = task.await;
+    let _ = report_task.await;
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn delegated_template_becomes_a_valid_worker_config() {
+        let mut config = json!({
+            "worker_id":"managed-test", "listen":"0.0.0.0:19100", "endpoint":"https://worker:19100",
+            "server_endpoint":"https://server:19100", "database":"/data/worker.db", "files":"/data/files",
+            "catalog":"/etc/catalog.json", "token_file":"/secret/token", "dispatch_key_file":"/secret/dispatch",
+            "epoch":1,"capacity":1,"capabilities":[],"resource_capacity":{},
+            "runtime":{"python":"/usr/bin/python3", "role_python":"/usr/bin/python3", "platform_rootfs":"/runtime",
+                "session_directory":"/data/sessions", "process_profiles":{"default":{"rootfs":"/task","bubblewrap":"/usr/bin/bwrap"}},
+                "docker":{"executable":"/bin/docker","socket":"/run/docker.sock","bubblewrap":"/usr/bin/bwrap"},
+                "podman":{"executable":"/bin/podman","bubblewrap":"/usr/bin/bwrap"}}
+        });
+        assert!(serde_json::from_value::<Config>(config.clone()).is_err());
+        uenv_worker::bootstrap::bind_runtime(&mut config, std::path::Path::new("/delegated/tasks"))
+            .unwrap();
+        let config: Config = serde_json::from_value(config).unwrap();
+        assert_eq!(
+            config.runtime.process_profiles["default"].cgroup_parent,
+            PathBuf::from("/delegated/tasks")
+        );
+        assert_eq!(
+            config.runtime.docker.unwrap().cgroup_parent,
+            PathBuf::from("/delegated/tasks")
+        );
+        assert_eq!(
+            config.runtime.podman.unwrap().cgroup_parent,
+            PathBuf::from("/delegated/tasks")
+        );
+    }
 }

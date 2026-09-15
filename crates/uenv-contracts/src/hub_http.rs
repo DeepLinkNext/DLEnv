@@ -19,18 +19,8 @@ pub enum ErrorCode {
     Forbidden,
     #[serde(rename = "NOT_FOUND")]
     NotFound,
-    #[serde(rename = "VERSION_ALREADY_EXISTS")]
-    VersionAlreadyExists,
-    #[serde(rename = "ENV_ALREADY_EXISTS")]
-    EnvAlreadyExists,
     #[serde(rename = "INVALID_MANIFEST")]
     InvalidManifest,
-    #[serde(rename = "INVALID_VERSION")]
-    InvalidVersion,
-    #[serde(rename = "INVALID_CONSTRAINT")]
-    InvalidConstraint,
-    #[serde(rename = "SCHEMA_VALIDATION_FAILED")]
-    SchemaValidationFailed,
     #[serde(rename = "RATE_LIMITED")]
     RateLimited,
     #[serde(rename = "CONFLICT")]
@@ -118,76 +108,6 @@ pub struct AuditEntryDto {
     pub source_ip: Option<String>,
 }
 
-// ---------------------------------------------------------------------------
-// Validation details returned by the Hub error boundary
-// ---------------------------------------------------------------------------
-
-/// Severity of a validation issue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Severity {
-    Error,
-    Warning,
-}
-
-/// A single validation problem with a JSON pointer-ish location.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ValidationIssue {
-    pub severity: Severity,
-    pub location: String,
-    pub message: String,
-}
-
-/// Result of validating a manifest / schema locally or server-side.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ValidationReport {
-    pub valid: bool,
-    pub issues: Vec<ValidationIssue>,
-}
-
-impl ValidationReport {
-    pub fn ok() -> Self {
-        Self {
-            valid: true,
-            issues: Vec::new(),
-        }
-    }
-
-    pub fn error(location: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            valid: false,
-            issues: vec![ValidationIssue {
-                severity: Severity::Error,
-                location: location.into(),
-                message: message.into(),
-            }],
-        }
-    }
-
-    pub fn push_error(&mut self, location: impl Into<String>, message: impl Into<String>) {
-        self.valid = false;
-        self.issues.push(ValidationIssue {
-            severity: Severity::Error,
-            location: location.into(),
-            message: message.into(),
-        });
-    }
-
-    pub fn push_warning(&mut self, location: impl Into<String>, message: impl Into<String>) {
-        self.issues.push(ValidationIssue {
-            severity: Severity::Warning,
-            location: location.into(),
-            message: message.into(),
-        });
-    }
-
-    pub fn merge(&mut self, other: ValidationReport) {
-        if !other.valid {
-            self.valid = false;
-        }
-        self.issues.extend(other.issues);
-    }
-}
 /// Response for `GET /version`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionInfo {

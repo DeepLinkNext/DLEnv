@@ -78,6 +78,24 @@ def main(argv=None):
     profile = "release" if args.profile == "release" else "debug"
     with tempfile.TemporaryDirectory(prefix=".uenv-release-", dir=output) as temp:
         stage = Path(temp) / name
+        # Build from clean source snapshots. setuptools does not remove deleted
+        # modules from an existing build/lib directory on incremental builds.
+        projects = {}
+        for project in (
+            "python/uenv_sdk",
+            "python/uenv_worker",
+            "python/uenv_bridge",
+            "packages/agents/openhands",
+        ):
+            destination = Path(temp) / "sources" / Path(project).name
+            shutil.copytree(
+                ROOT / project,
+                destination,
+                ignore=shutil.ignore_patterns(
+                    "build", "dist", "*.egg-info", "__pycache__"
+                ),
+            )
+            projects[project] = str(destination)
         (stage / "bin").mkdir(parents=True)
         for binary in (
             "uenv-server",
@@ -100,9 +118,9 @@ def main(argv=None):
             str(ROOT / "scripts/requirements-runtime.txt"),
             "--wheel-dir",
             str(stage / "wheels"),
-            str(ROOT / "python/uenv_sdk") + "[build]",
-            str(ROOT / "python/uenv_worker"),
-            str(ROOT / "python/uenv_bridge") + "[training,web]",
+            projects["python/uenv_sdk"] + "[build]",
+            projects["python/uenv_worker"],
+            projects["python/uenv_bridge"] + "[training,web]",
         )
         if args.with_openhands:
             # Agent processes do not use Bridge gRPC. Resolve their dependencies
@@ -118,9 +136,9 @@ def main(argv=None):
                 str(ROOT / "scripts/requirements-openhands.txt"),
                 "--wheel-dir",
                 str(stage / "role-wheels"),
-                str(ROOT / "python/uenv_sdk"),
-                str(ROOT / "python/uenv_worker") + "[mcp]",
-                str(ROOT / "packages/agents/openhands"),
+                projects["python/uenv_sdk"],
+                projects["python/uenv_worker"] + "[mcp]",
+                projects["packages/agents/openhands"],
             )
         (stage / "scripts").mkdir()
         for filename in (

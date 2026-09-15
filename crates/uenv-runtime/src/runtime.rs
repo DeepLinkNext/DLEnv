@@ -133,7 +133,7 @@ impl BudgetEnforcer {
         Ok(())
     }
 
-    pub fn begin_model(&mut self, clock: &dyn Clock) -> Result<u64> {
+    pub fn begin_model(&mut self, clock: &dyn Clock, requested: u64) -> Result<u64> {
         self.check_interaction(clock)?;
         if self.usage.generation_count >= self.max_generations {
             return Err(ControlError::new("GENERATION_LIMIT"));
@@ -142,13 +142,17 @@ impl BudgetEnforcer {
             return Err(ControlError::new("OUTPUT_TOKEN_LIMIT"));
         }
         self.usage.generation_count += 1;
-        Ok(self.max_total_output_tokens - self.usage.output_token_count)
+        let reserved = requested.min(self.max_total_output_tokens - self.usage.output_token_count);
+        self.usage.output_token_count += reserved;
+        Ok(reserved)
     }
 
-    pub fn finish_model(&mut self, output_tokens: u64) -> Result<()> {
+    pub fn finish_model(&mut self, reserved: u64, output_tokens: u64) -> Result<()> {
         self.usage.output_token_count = self
             .usage
             .output_token_count
+            .checked_sub(reserved)
+            .ok_or_else(|| ControlError::new("INVALID_TOKEN_RESERVATION"))?
             .checked_add(output_tokens)
             .ok_or_else(|| ControlError::new("OUTPUT_TOKEN_LIMIT"))?;
         if self.usage.output_token_count > self.max_total_output_tokens {
@@ -491,6 +495,7 @@ pub struct AgentRuntime<'a> {
     pub model_provider: &'a mut dyn ModelProvider,
     pub budget: &'a mut BudgetEnforcer,
     pub trajectory: &'a mut TrajectoryWriter,
+    public_inputs: BTreeSet<Vec<u8>>,
     model: Value,
     training: Option<Value>,
     tools: Vec<Value>,
@@ -505,6 +510,7 @@ pub struct AgentRuntime<'a> {
     fixed_parameter_version: Option<Value>,
     tool_call_ids: BTreeSet<String>,
     next_generation_index: u64,
+    pending_tool: Option<(Value, bool, u64)>,
 }
 
 impl<'a> AgentRuntime<'a> {
@@ -521,6 +527,13 @@ impl<'a> AgentRuntime<'a> {
         initial_observation: &Value,
     ) -> Result<Self> {
         schema.validate_shape("Observation", initial_observation)?;
+        let mut public_inputs = BTreeSet::new();
+        uenv_common::references::collect_references(&plan["task"]["input"], &mut public_inputs);
+        // Supervisor validated reset output before admitting it to the Agent.
+        public_inputs.extend(uenv_common::trajectory::event_references(
+            "observation",
+            initial_observation,
+        ));
         Ok(Self {
             schema,
             clock,
@@ -529,6 +542,7 @@ impl<'a> AgentRuntime<'a> {
             model_provider,
             budget,
             trajectory,
+            public_inputs,
             model: plan
                 .get("model")
                 .cloned()
@@ -546,6 +560,7 @@ impl<'a> AgentRuntime<'a> {
             fixed_parameter_version: None,
             tool_call_ids: BTreeSet::new(),
             next_generation_index: 0,
+            pending_tool: None,
         })
     }
 
@@ -554,9 +569,25 @@ impl<'a> AgentRuntime<'a> {
         self.record_budget_denial(result)
     }
 
+    fn validate_event_files(&self, kind: &str, payload: &Value) -> Result<()> {
+        for encoded in uenv_common::trajectory::event_references(kind, payload) {
+            let reference: Value = serde_json::from_slice(&encoded)
+                .map_err(|_| ControlError::new("INVALID_ARTIFACT_REFERENCE"))?;
+            if !self.public_inputs.contains(&encoded)
+                && !self.tool_host.can_read_artifact(&reference)?
+            {
+                return Err(ControlError::new("OUTPUT_ARTIFACT_ACCESS_DENIED"));
+            }
+        }
+        Ok(())
+    }
+
     fn generate_inner(&mut self, messages: &Value) -> Result<Value> {
+        self.require_no_pending_tool()?;
         self.check_interaction_open()?;
         let messages = prepare_model_messages(messages, self.schema)
+            .map_err(|error| error.in_phase("model"))?;
+        self.validate_event_files("generation", &json!({"messages":messages}))
             .map_err(|error| error.in_phase("model"))?;
         let mut model = object(&self.model, "ModelSpec")?.clone();
         let generation = model
@@ -573,7 +604,7 @@ impl<'a> AgentRuntime<'a> {
             .map_err(|error| error.in_phase("model"))?;
         let remaining_tokens = self
             .budget
-            .begin_model(self.clock)
+            .begin_model(self.clock, configured)
             .map_err(|error| error.in_phase("model"))?;
         let generation_id = format!(
             "{}:{}:generation:{}",
@@ -603,11 +634,9 @@ impl<'a> AgentRuntime<'a> {
         }
         let trace_was_complete = self.trajectory.complete;
         self.trajectory.complete = false; // Execution may happen before a valid event returns.
-        let mut reservation = self.budget.usage();
-        reservation.output_token_count = reservation
-            .output_token_count
-            .saturating_add(configured.min(remaining_tokens));
-        self.trajectory.persist_usage(&reservation)?;
+        // Retain this reservation in memory and on disk if the response is lost
+        // or invalid: the remote model may already have consumed these tokens.
+        self.trajectory.persist_usage(&self.budget.usage())?;
         let event = self.model_provider.generate(&command).map_err(|error| {
             error
                 .in_phase("model")
@@ -642,16 +671,24 @@ impl<'a> AgentRuntime<'a> {
                 .in_phase("model")
                 .with_operation(generation_id.clone())
         })?;
+        self.validate_event_files("generation", &event)
+            .map_err(|error| {
+                error
+                    .in_phase("model")
+                    .with_operation(generation_id.clone())
+            })?;
         if !self.generation_ids.insert(generation_id.clone()) {
             return Err(ControlError::new("DUPLICATE_GENERATION_ID")
                 .in_phase("model")
                 .with_operation(generation_id));
         }
-        self.budget.finish_model(output_tokens).map_err(|error| {
-            error
-                .in_phase("model")
-                .with_operation(generation_id.clone())
-        })?;
+        self.budget
+            .finish_model(remaining_tokens, output_tokens)
+            .map_err(|error| {
+                error
+                    .in_phase("model")
+                    .with_operation(generation_id.clone())
+            })?;
         if output_tokens > configured.min(remaining_tokens) {
             return Err(ControlError::new("MODEL_OUTPUT_LIMIT_EXCEEDED")
                 .in_phase("model")
@@ -805,12 +842,38 @@ impl<'a> AgentRuntime<'a> {
         Ok(output_token_count)
     }
 
+    /// Synchronous host entry uses the same admission/completion transaction.
     pub fn step(&mut self, call: &Value) -> Result<Value> {
-        let result = self.step_inner(call);
+        let admitted = self.begin_step(call)?;
+        if let Some(result) = admitted.get("result") {
+            return Ok(result.clone());
+        }
+        let effective = &admitted["call"];
+        let binding = self
+            .tools
+            .iter()
+            .find(|b| b["name"] == effective["name"])
+            .cloned()
+            .ok_or_else(|| ControlError::new("TOOL_NOT_SELECTED"))?;
+        let reply = self.tool_host.call_tool(&binding, effective);
+        self.finish_step_reply(reply)
+    }
+
+    /// Admit once in Worker; the sandbox then executes the selected tool locally.
+    pub fn begin_step(&mut self, call: &Value) -> Result<Value> {
+        let result = self.begin_step_inner(call);
         self.record_budget_denial(result)
     }
 
-    fn step_inner(&mut self, call: &Value) -> Result<Value> {
+    pub fn require_no_pending_tool(&self) -> Result<()> {
+        if self.pending_tool.is_some() {
+            return Err(ControlError::new("TOOL_CALL_IN_PROGRESS").in_phase("tool"));
+        }
+        Ok(())
+    }
+
+    fn begin_step_inner(&mut self, call: &Value) -> Result<Value> {
+        self.require_no_pending_tool()?;
         self.check_interaction_open()?;
         self.schema
             .validate_shape("ToolCall", call)
@@ -909,12 +972,35 @@ impl<'a> AgentRuntime<'a> {
         // Once execution starts, an invalid/missing reply leaves an uncertain
         // operation. A synthetic error record cannot make that trace complete.
         self.trajectory.complete = false;
-        let reply = if let Some(error) = argument_error {
+        let deadline = self
+            .clock
+            .monotonic_ms()
+            .saturating_add(u64_field(&effective_call, "timeout_ms")?);
+        self.pending_tool = Some((effective_call.clone(), trace_was_complete, deadline));
+        if let Some(error) = argument_error {
             let mut result = failed_tool_result(&effective_call, &error);
             result["observation"]["content"] = json!([{"kind":"text","text":"Invalid tool arguments. Follow the selected tool parameter schema."}]);
-            Ok(result)
+            return self
+                .finish_step_reply(Ok(result))
+                .map(|result| json!({"result":result}));
+        }
+        Ok(json!({"call":effective_call}))
+    }
+
+    pub fn complete_step(&mut self, result: &Value) -> Result<Value> {
+        self.finish_step_reply(Ok(result.clone()))
+    }
+
+    fn finish_step_reply(&mut self, reply: Result<Value>) -> Result<Value> {
+        let (effective_call, trace_was_complete, deadline) = self
+            .pending_tool
+            .take()
+            .ok_or_else(|| ControlError::new("TOOL_CALL_NOT_ADMITTED").in_phase("tool"))?;
+        let tool_call_id = string(&effective_call, "tool_call_id")?.to_owned();
+        let reply = if self.clock.monotonic_ms() >= deadline {
+            Err(ControlError::new("TOOL_TIMEOUT"))
         } else {
-            self.tool_host.call_tool(binding, &effective_call)
+            reply
         };
         let result = match reply {
             Ok(result) => result,
@@ -961,6 +1047,8 @@ impl<'a> AgentRuntime<'a> {
                 })?;
             return Err(failure);
         }
+        self.validate_event_files("tool_result", &result)
+            .map_err(|error| error.in_phase("tool").with_operation(tool_call_id.clone()))?;
         if result["status"] != "cancelled" {
             self.current_observation = result["observation"].clone();
         }
@@ -982,6 +1070,13 @@ impl<'a> AgentRuntime<'a> {
 
     /// IPC wait loops must observe cancellation even when the Agent is idle.
     pub fn check_rpc_active(&self) -> Result<()> {
+        if self
+            .pending_tool
+            .as_ref()
+            .is_some_and(|(_, _, deadline)| self.clock.monotonic_ms() >= *deadline)
+        {
+            return Err(ControlError::new("TOOL_TIMEOUT").in_phase("tool"));
+        }
         self.check_active()?;
         self.budget.remaining_interaction_ms(self.clock)?;
         Ok(())
@@ -1067,7 +1162,7 @@ fn prepare_model_messages(messages: &Value, schema: &ContractSchema) -> Result<V
             if part["kind"] == "structured" {
                 // Package schema validation happens at the managed host/RPC edge.
                 // No guessing that a text response is a typed model on the way back.
-                let text = serde_json::to_string(&part["structured"]["data"])
+                let text = String::from_utf8(canonical_bytes(&part["structured"]["data"])?)
                     .map_err(|_| ControlError::new("STRUCTURED_CONTENT_SERIALIZATION_FAILED"))?;
                 *part = json!({"kind": "text", "text": text});
             }
@@ -1163,7 +1258,7 @@ mod trajectory_segment_tests {
             writer.record("unknown", json!({}), 1).unwrap_err().code,
             "UNKNOWN_TRAJECTORY_EVENT_KIND"
         );
-        let mut artifacts = uenv_common::ports::MemoryFileStore::default();
+        let mut artifacts = uenv_common::test_support::MemoryFileStore::default();
         let reference = writer.seal(2, &mut artifacts).unwrap();
         let manifest: Value = serde_json::from_slice(&artifacts.read(&reference).unwrap()).unwrap();
         assert_eq!(manifest["trajectory_status"], "final_partial");

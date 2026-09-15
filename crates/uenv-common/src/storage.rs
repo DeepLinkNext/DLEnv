@@ -5,7 +5,6 @@ mod readers;
 mod upload;
 use crate::ControlError;
 use crate::Result;
-use crate::contracts::canonical_bytes;
 use crate::contracts::digest_bytes;
 use crate::contracts::string;
 use crate::contracts::u64_field;
@@ -93,81 +92,6 @@ impl LocalFileStore {
         Ok(StorageAccess::service(root)?.file_store())
     }
 
-    /// Called only for a durable Worker ACK; authoritative objects are separate.
-    pub fn clear_acknowledged_spool(&self, plan: &Value) -> Result<()> {
-        let identity = canonical_bytes(&json!([
-            plan["run_id"],
-            plan["episode_id"],
-            plan["attempt_id"]
-        ]))?;
-        let parent = self.root.join("spool");
-        let directory = parent.join(digest_bytes(&identity).replace(':', "-"));
-        if !directory.try_exists().map_err(io_error)? {
-            return Ok(());
-        }
-        if directory.canonicalize().map_err(io_error)? != directory || !directory.is_dir() {
-            return Err(ControlError::new("INVALID_SPOOL_CLEANUP_PATH"));
-        }
-        let mut paths = Vec::new();
-        for entry in fs::read_dir(&directory).map_err(io_error)? {
-            let entry = entry.map_err(io_error)?;
-            if !entry.file_type().map_err(io_error)?.is_file() {
-                return Err(ControlError::new("UNEXPECTED_SPOOL_ENTRY"));
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let numbered = name.split_once('.').is_some_and(|(stem, ext)| {
-                stem.len() == 20
-                    && stem.bytes().all(|b| b.is_ascii_digit())
-                    && matches!(ext, "json" | "reserved" | "usage")
-            });
-            let pending = name.strip_prefix(".pending-").is_some_and(|s| {
-                s.split_once('-').is_some_and(|(a, b)| {
-                    !a.is_empty()
-                        && !b.is_empty()
-                        && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
-                })
-            });
-            if !numbered
-                && !pending
-                && !matches!(
-                    name.as_str(),
-                    "identity.json" | "plan.json" | "completion.json"
-                )
-            {
-                return Err(ControlError::new("UNEXPECTED_SPOOL_ENTRY"));
-            }
-            paths.push(entry.path());
-        }
-        // An empty directory can remain if a crash occurred just before rmdir.
-        if !paths.is_empty() {
-            if fs::read(directory.join("identity.json")).map_err(io_error)? != identity {
-                return Err(ControlError::new("SPOOL_IDENTITY_MISMATCH"));
-            }
-            let record = directory.join("plan.json");
-            if record.exists() {
-                if fs::read(record).map_err(io_error)?
-                    != canonical_bytes(&json!({
-                        "plan_digest":plan["plan_digest"],"task_id":plan["task"]["task_id"]
-                    }))?
-                {
-                    return Err(ControlError::new("SPOOL_PLAN_MISMATCH"));
-                }
-            } else if paths.len() != 1 {
-                return Err(ControlError::new("SPOOL_PLAN_MISSING"));
-            }
-        }
-        paths.sort_by_key(|p| match p.file_name().and_then(|n| n.to_str()) {
-            Some("identity.json") => 2,
-            Some("plan.json") => 1,
-            _ => 0,
-        });
-        for path in paths {
-            fs::remove_file(path).map_err(io_error)?;
-        }
-        fs::remove_dir(&directory).map_err(io_error)?;
-        sync_directory(&parent)
-    }
-
     pub fn object_exists(&self, reference: &Value) -> Result<bool> {
         self.object_path(string(reference, "digest")?)?
             .try_exists()
@@ -238,8 +162,5 @@ impl FileStore for LocalFileStore {
             .read_to_end(&mut bytes)
             .map_err(io_error)?;
         Ok(bytes)
-    }
-    fn spool_root(&self) -> Option<PathBuf> {
-        Some(self.root.join("spool"))
     }
 }

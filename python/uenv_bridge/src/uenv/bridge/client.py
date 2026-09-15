@@ -140,6 +140,8 @@ class UEnvClient:
         declaration = package["declaration"]
         if any(selected.get(key) != declaration[key] for key in ("id", "version")):
             raise ValueError("Raw adapter package must match RunSpec.dataset_package")
+        # Adapter 与后续提交使用同一份已展开配置，不能各自解释 run.yaml。
+        run = self._prepare_run(run)
         if isinstance(rows, (str, Path)):
             rows = package["adapter"].read_rows(rows)
         samples = normalize_rows(package, dataset, rows, registry=self.registry,
@@ -147,12 +149,8 @@ class UEnvClient:
                                  run_spec=run)
         return self.prepare(run, samples, **options)
 
-    def prepare(self, run, samples, *, seed=0, batch_id=None):
-        """samples are standardized {task, private_data?} records from prepare.
-
-        DatasetAdapter normalizes raw samples before this boundary. No adapter,
-        dataset name, or purpose can select a different submission transport.
-        """
+    def _prepare_run(self, run):
+        """Resolve public settings once; validate already expanded RunSpec values."""
         run = deepcopy(run)
         run.setdefault("run_id", str(uuid4()))
         if "schema_version" in run:
@@ -164,6 +162,15 @@ class UEnvClient:
                     "Public run configuration requires an installed package index"
                 )
             run = expand_run(run, self.index, self.registry)
+        return run
+
+    def prepare(self, run, samples, *, seed=0, batch_id=None):
+        """samples are standardized {task, private_data?} records from prepare.
+
+        DatasetAdapter normalizes raw samples before this boundary. No adapter,
+        dataset name, or purpose can select a different submission transport.
+        """
+        run = self._prepare_run(run)
         batch_id = batch_id or str(uuid4())
         episodes = []
         for index, sample in enumerate(samples):
@@ -179,6 +186,10 @@ class UEnvClient:
                 sample_index=index,
                 seed=seed,
             )
+            from uenv.sdk.runtime_resources import preparation_hint
+            key = preparation_hint(run, sample["task"], self.index)
+            if key is not None:
+                episode["preparation_key"] = key
             episodes.append(episode)
         request = {"run_spec": run, "batch_id": batch_id, "episodes": episodes}
         self.registry.validate("BatchRequest", request)

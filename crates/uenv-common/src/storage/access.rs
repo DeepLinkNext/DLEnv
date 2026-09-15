@@ -1,6 +1,5 @@
 //! Process-lifetime storage access. Maintenance excludes every managed service.
 use super::io_error;
-use super::write_immutable;
 use crate::ControlError;
 use crate::Result;
 use std::fs;
@@ -47,16 +46,11 @@ impl StorageAccess {
     pub fn maintenance(root: &Path) -> Result<Self> {
         Self::open(root, true)
     }
-    pub fn bind_server(&self, identity: &str) -> Result<()> {
-        let path = self.root.join(".server-identity");
-        if self.maintenance {
-            if fs::read(&path).map_err(io_error)? != identity.as_bytes() {
-                return Err(ControlError::new("FILE_STORE_SERVER_MISMATCH"));
-            }
-            Ok(())
-        } else {
-            write_immutable(&path, identity.as_bytes())
-        }
+    pub fn directory(&self) -> &Path {
+        &self.root
+    }
+    pub fn is_maintenance(&self) -> bool {
+        self.maintenance
     }
     pub fn file_store(&self) -> super::LocalFileStore {
         super::LocalFileStore {
@@ -95,19 +89,15 @@ impl StorageAccess {
 mod tests {
     use super::*;
     #[test]
-    fn maintenance_requires_all_services_closed_and_correct_server() {
+    fn maintenance_requires_all_services_closed() {
         let temp = tempfile::tempdir().unwrap();
         let a = StorageAccess::service(temp.path()).unwrap();
         let b = StorageAccess::service(temp.path()).unwrap();
-        a.bind_server("first").unwrap();
-        assert!(b.bind_server("second").is_err());
         assert!(StorageAccess::maintenance(temp.path()).is_err());
         drop(a);
         assert!(StorageAccess::maintenance(temp.path()).is_err());
         drop(b);
-        let maintenance = StorageAccess::maintenance(temp.path()).unwrap();
-        maintenance.bind_server("first").unwrap();
-        assert!(maintenance.bind_server("second").is_err());
+        let _maintenance = StorageAccess::maintenance(temp.path()).unwrap();
         assert!(StorageAccess::service(temp.path()).is_err());
     }
 }

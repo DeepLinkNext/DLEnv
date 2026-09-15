@@ -9,7 +9,7 @@ import asyncio
 import importlib
 import sys
 import threading
-from contextvars import ContextVar
+import time
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -31,8 +31,13 @@ class ComponentHost:
         contexts=None,
         agent_types=None,
         input_models=None,
+        environment_host=None,
+        tool_services=None,
     ):
         self.registry = registry
+        self.tool_services = deepcopy(tool_services or {})
+        self.environment_host = environment_host
+        self._tool_deadline = 0.0
         if not agent_types:
             raise ValueError("AGENT_PACKAGE_REQUIRED")
         self.agent_types = agent_types
@@ -42,43 +47,49 @@ class ComponentHost:
         self.workspace = workspace
         self.contexts = contexts
         self.bindings = None
-        self.local_bindings = None
         self.agent_spec = None
         self._closed = False
         self.host = ToolHost(registry)
+        if environment_host is not None:
+            environment_host.tools = self.host
         self.integration = None
-        self.mcp = None
+        self.mcp_server = None
+        self._mcp_lock = threading.Lock()
+        self._tools_frozen = False
         self.definitions = {}
-        self.active_call = ContextVar("uenv_tool_call", default={})
         self.loop = asyncio.new_event_loop()
         self.loop_thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.loop_thread.start()
 
     def bind(self, peer):
         self.peer = peer
+        environment_handlers = (
+            self.environment_host.bind(peer) if self.environment_host else {}
+        )
         return {
+            **{
+                k: v
+                for k, v in environment_handlers.items()
+                if k.startswith("environment.")
+            },
             "tools.prepare": self.prepare_tools,
             "agent.prepare": self.prepare_agent,
             "agent.run": self.run_agent,
             "tools.validate": self.validate_tool,
-            "tools.execute": self.execute_tool,
             "tools.freeze": self.freeze_tools,
             "host.close": self.close,
         }
 
     def prepare_tools(self, params):
-        if self.local_bindings is not None:
+        if self.bindings is not None:
             raise RpcError("TOOL_HOST_ALREADY_PREPARED")
-        if any(b["execution_scope"] != "agent_state" for b in params["tools"]):
-            raise RpcError("TOOL_EXECUTION_SCOPE_MISMATCH")
-        self.local_bindings = deepcopy(params["tools"])
-        return self.local_bindings
+        self.bindings = deepcopy(params["tools"])
+        return self.bindings
 
     def prepare_agent(self, params):
-        local = [b for b in params["tools"] if b["execution_scope"] == "agent_state"]
-        if self.agent_spec is not None or local != self.local_bindings:
+        local = params["tools"]
+        if self.agent_spec is not None or local != self.bindings:
             raise RpcError("AGENT_TOOL_TABLE_MISMATCH")
-        self.bindings = deepcopy(params["tools"])
         self.agent_spec = deepcopy(params["agent"])
         implementation = self.agent_spec["implementation"]
         self.registry.validate("TypedConfig", self.agent_spec["config"])
@@ -86,35 +97,35 @@ class ComponentHost:
         if not isinstance(agent_type, type) or not issubclass(agent_type, AgentRunner):
             raise RpcError("AGENT_ENTRYPOINT_UNAVAILABLE")
         self.agent = agent_type(self.agent_spec["config"]["data"])
-        self.context = WorkerAgentContext(self.peer, self.registry, self.bindings)
+        self.context = WorkerAgentContext(
+            self.peer, self.registry, self.bindings, self.execute_local
+        )
+        from .session import RpcFileStore
+
+        self.context.artifacts = RpcFileStore(self.peer)
+        self.context.tool_services = deepcopy(self.tool_services)
         selected_python = {
             b["name"]: self.python_definitions[b["implementation"]["id"]]
             for b in self.bindings
             if "native_agent" not in b
         }
+        self.context._mcp_factory = lambda: self.mcp_config(selected_python)
         # Only integrations with native framework state need this preparation
         # hook. Every agent, including OpenHands, still runs via AgentRunner.
         prepare = getattr(self.agent, "prepare", None)
         if prepare is not None:
-            from .interfaces.mcp_server import McpToolServer
-
-            if selected_python:
-                self.mcp = McpToolServer(
-                    selected_python,
-                    lambda name, args: self.integration.call_mcp_tool(name, args),
-                )
             prepare(
                 self.context,
                 self.bindings,
                 self.native_factories,
-                self.mcp.client_config if self.mcp else {},
+                selected_python,
                 self.workspace,
                 params["model_id"],
             )
             self.integration = self.agent.integration
             self.definitions = {
                 **selected_python,
-                **self.integration.tool_definitions(self.active_call.get),
+                **self.integration.tool_definitions(),
             }
         else:
             if any("native_agent" in b for b in self.bindings):
@@ -123,24 +134,38 @@ class ComponentHost:
         from .session import RpcFileStore
 
         artifacts = RpcFileStore(self.peer)
-        contexts = self.contexts or {
-            b["name"]: SimpleNamespace(
-                config=b["config"]["data"], environment=None, artifacts=artifacts
+        contexts = self.contexts or {}
+        for binding in self.bindings:
+            name = binding["name"]
+            if name in contexts:
+                continue
+            env = self.environment_host
+            values = dict(
+                config=deepcopy(binding["config"]["data"]),
+                service_endpoint=self.tool_services.get(name),
+                environment=(
+                    env.environment
+                    if env and binding["execution_scope"] == "sandbox"
+                    else None
+                ),
+                artifacts=artifacts,
+                remaining_timeout_ms=lambda: max(
+                    0, int((self._tool_deadline - time.monotonic()) * 1000)
+                ),
             )
-            for b in self.bindings
-        }
+            if env and binding["execution_scope"] == "sandbox":
+                values.update(session=env.session, freeze=env.session.freeze_tools)
+            contexts[name] = SimpleNamespace(**values)
         definitions_by_id = {
             b["implementation"]["id"]: self.definitions[b["name"]]
             for b in self.bindings
         }
-        self.host.prepare(
-            self.local_bindings, definitions_by_id, contexts, implementation
-        )
+        self.host.prepare(self.bindings, definitions_by_id, contexts, implementation)
         return self.bindings
 
     def validate_tool(self, params):
         call, binding = params["call"], params["binding"]
-        if binding not in self.local_bindings:
+        if binding not in self.bindings:
             raise RpcError("TOOL_EXECUTION_SCOPE_MISMATCH")
         if (
             binding not in self.bindings
@@ -158,19 +183,42 @@ class ComponentHost:
             raise RpcError("TOOL_CONTEXT_IS_SYSTEM_INJECTED")
         return None
 
-    def execute_tool(self, params):
-        self.validate_tool(params)
+    def mcp_config(self, definitions):
+        # One task-local service, created only when an Agent requests MCP.
+        # Protocol handling uses its own thread; execution returns to the same
+        # task loop and ToolHost as direct SDK calls.
+        with self._mcp_lock:
+            if self._closed or self._tools_frozen:
+                raise RpcError("TOOL_HOST_FROZEN")
+            if not definitions:
+                return {}
+            if self.mcp_server is None:
+                from .interfaces.mcp_server import McpToolServer
 
-        async def execute():
-            token = self.active_call.set(params["call"])
-            try:
-                return await self.host.execute(params["call"])
-            finally:
-                self.active_call.reset(token)
+                async def call(name, arguments):
+                    return await asyncio.wrap_future(
+                        asyncio.run_coroutine_threadsafe(
+                            self.context.call_mcp_tool(name, arguments), self.loop
+                        )
+                    )
 
-        return asyncio.run_coroutine_threadsafe(execute(), self.loop).result()
+                self.mcp_server = McpToolServer(
+                    definitions, call, self.context.artifacts.read_artifact
+                )
+            return self.mcp_server.client_config
+
+    async def execute_local(self, call, execute=None):
+        self._tool_deadline = time.monotonic() + call["timeout_ms"] / 1000
+        try:
+            return await self.host.execute(call, execute)
+        finally:
+            self._tool_deadline = 0.0
 
     def freeze_tools(self, params):
+        with self._mcp_lock:
+            self._tools_frozen = True
+            if self.mcp_server:
+                self.mcp_server.freeze()
         asyncio.run_coroutine_threadsafe(self.host.freeze(), self.loop).result()
         return None
 
@@ -199,7 +247,9 @@ class ComponentHost:
         self.context.bind_task(
             params["task"], params["observation"], params["seed"], model
         )
-        return asyncio.run(self.agent.run(self.context))
+        return asyncio.run_coroutine_threadsafe(
+            self.agent.run(self.context), self.loop
+        ).result()
 
     def close(self, params=None):
         if self._closed:
@@ -207,11 +257,18 @@ class ComponentHost:
         self._closed = True
         try:
             try:
-                if self.integration:
-                    self.integration.close()
+                try:
+                    self.freeze_tools({})
+                finally:
+                    if self.integration:
+                        self.integration.close()
             finally:
-                if self.mcp:
-                    self.mcp.close()
+                try:
+                    if self.mcp_server:
+                        self.mcp_server.close()
+                finally:
+                    if self.environment_host:
+                        self.environment_host.close()
         finally:
             self.loop.call_soon_threadsafe(self.loop.stop)
             self.loop_thread.join(timeout=5)

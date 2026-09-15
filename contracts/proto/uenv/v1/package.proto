@@ -6,18 +6,26 @@ import "uenv/v1/task.proto";
 
 // 本文件功能：组件包发布：描述数据集包、Agent 包和工具包进入 Hub 时的清单。
 
+message CompanionContainer {
+  option (message_rule) = "{\"description\":\"【功能：工具配套容器】工具包作者声明，Worker 读取并创建同一 attempt 的配套服务；多个已选工具的声明必须一致\",\"additionalProperties\":false}";
+  optional string image = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：工具配套容器】固定镜像引用；不覆盖任务镜像，Worker 校验并准备\",\"pattern\":\"^.+@sha256:[0-9a-f]{64}$\"}"];
+  repeated string argv = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：工具配套容器】包作者填写完整启动命令；Backend 直接执行，不使用 shell 拼接\",\"minItems\":1,\"items\":{\"type\":\"string\",\"minLength\":1}}"];
+  optional int32 port = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：工具配套容器】包作者声明服务监听端口；Backend 生成同任务内部连接地址\",\"minimum\":1,\"maximum\":65535}"];
+}
+
 message ToolSpec {
   option (message_rule) = "{\"description\":\"【功能：工具发布】用户工具发布声明\",\"additionalProperties\":false}";
   optional ComponentRef implementation = 1 [json_name = "implementation", (required) = true, (field_rule) = "{\"description\":\"【功能：工具发布】发布器填写工具所在组件版本；安装器和 ToolHost 据此加载同一份实现\"}"];
   optional string entrypoint = 2 [json_name = "entrypoint", (required) = true, (field_rule) = "{\"description\":\"【功能：工具发布】Python 函数或 ToolExecutor 的 module:symbol 入口\"}"];
   optional string config_schema = 3 [json_name = "config_schema", (required) = true, (field_rule) = "{\"description\":\"【功能：工具发布】ToolExecutor 构造配置的精确 schema 标识\"}"];
   optional string description = 4 [json_name = "description", (required) = true, (field_rule) = "{\"description\":\"【功能：工具发布】给 Agent 的说明\"}"];
-  optional string execution_scope = 5 [json_name = "execution_scope", (required) = true, (field_rule) = "{\"description\":\"【功能：工具发布】工具的受管执行位置\",\"enum\":[\"agent_state\",\"sandbox\",\"external_service\"]}"];
+  optional string execution_scope = 5 [json_name = "execution_scope", (required) = true, (field_rule) = "{\"description\":\"【功能：工具发布】工具所需的上下文：sandbox 注入当前 Environment 和任务工作空间；agent_state 与 external_service 不注入环境；均在本次任务进程执行，不用于选择独立进程\",\"enum\":[\"agent_state\",\"sandbox\",\"external_service\"]}"];
   repeated string required_capabilities = 6 [json_name = "required_capabilities", (required) = true, (field_rule) = "{\"description\":\"【功能：工具发布】用于兼容性检查，不授予权限\",\"items\":{\"description\":\"版本化运行能力标识\"}}"];
   optional ArtifactRef input_schema = 7 [json_name = "input_schema", (required) = true, (field_rule) = "{\"description\":\"【功能：工具发布】作者发布参数 schema，ToolHost 在执行前校验 arguments\"}"];
   optional ArtifactRef output_schema = 8 [json_name = "output_schema", (field_rule) = "{\"description\":\"【功能：工具发布】作者按需发布结构化返回 schema，ToolHost 校验工具返回值；纯文本工具省略\"}"];
   optional string side_effect = 9 [json_name = "side_effect", (required) = true, (field_rule) = "{\"description\":\"【功能：工具发布】副作用与重试依据\",\"enum\":[\"read_only\",\"idempotent\",\"non_idempotent\"]}"];
   optional bool native = 10 [(field_rule) = "{\"description\":\"【功能：工具发布】由 Agent 接入代码导出原生工具时生成；普通 Python 工具省略\"}"];
+  optional CompanionContainer companion = 11 [(field_rule) = "{\"description\":\"【功能：工具配套容器】仅需要配套服务的工具声明；Worker 从固定包读取，不由 RunSpec 再覆盖\"}"];
 }
 
 message EntryPoints {
@@ -32,7 +40,7 @@ message EntryPoints {
 
 message PackageManifest {
   option (message_rule) = "{\"description\":\"【功能：组件包发布与安装】数据集、Agent、独立工具使用同一代码包发布与安装协议；角色由入口确定\",\"additionalProperties\":false,\"oneOf\":[{\"properties\":{\"entrypoints\":{\"type\":\"object\",\"properties\":{\"dataset_adapter\":{\"type\":\"string\",\"minLength\":1},\"environment\":{\"type\":\"string\",\"minLength\":1},\"scorer\":{\"type\":\"string\",\"minLength\":1},\"evaluation\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"dataset_adapter\",\"environment\"],\"additionalProperties\":false},\"config_schemas\":{\"type\":\"object\",\"properties\":{\"environment\":{\"type\":\"string\",\"minLength\":1},\"scorer\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"environment\"],\"additionalProperties\":false}},\"required\":[\"task_schema\",\"internet_access\"],\"not\":{\"required\":[\"required_tool_names\"]}},{\"properties\":{\"entrypoints\":{\"type\":\"object\",\"properties\":{\"agent\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"agent\"],\"additionalProperties\":false},\"config_schemas\":{\"type\":\"object\",\"properties\":{\"agent\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"agent\"],\"additionalProperties\":false}},\"required\":[\"required_tool_names\"],\"not\":{\"anyOf\":[{\"required\":[\"task_schema\"]},{\"required\":[\"private_schema\"]},{\"required\":[\"internet_access\"]},{\"required\":[\"runtime\"]}]}},{\"properties\":{\"entrypoints\":{\"type\":\"object\",\"properties\":{\"tools\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"tools\"],\"additionalProperties\":false},\"config_schemas\":{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false},\"provided_tools\":{\"minItems\":1}},\"not\":{\"anyOf\":[{\"required\":[\"task_schema\"]},{\"required\":[\"private_schema\"]},{\"required\":[\"internet_access\"]},{\"required\":[\"runtime\"]},{\"required\":[\"required_tool_names\"]}]}}],\"allOf\":[{\"if\":{\"properties\":{\"entrypoints\":{\"required\":[\"scorer\"]}}},\"then\":{\"properties\":{\"config_schemas\":{\"required\":[\"scorer\"]}}},\"else\":{\"properties\":{\"config_schemas\":{\"not\":{\"required\":[\"scorer\"]}}}}},{\"if\":{\"properties\":{\"entrypoints\":{\"required\":[\"evaluation\"]}}},\"then\":{\"properties\":{\"entrypoints\":{\"required\":[\"scorer\"]}}}}]}";
-  optional RuntimeSpec runtime = 1 [json_name = "runtime", (field_rule) = "{\"description\":\"【功能：组件包发布与安装】数据集包默认镜像候选\"}"];
+  optional RuntimeSpec runtime = 1 [json_name = "runtime", (field_rule) = "{\"description\":\"【功能：组件包发布与安装】包作者发布前填写的固定默认镜像；Worker 从已验证 manifest 读取\"}"];
   optional string id = 2 [json_name = "id", (required) = true, (field_rule) = "{\"description\":\"【功能：组件包发布与安装】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string version = 3 [json_name = "version", (required) = true, (field_rule) = "{\"description\":\"【功能：组件包发布与安装】精确版本\"}"];
   optional EntryPoints entrypoints = 4 [json_name = "entrypoints", (required) = true, (field_rule) = "{\"description\":\"【功能：组件包发布与安装】包作者声明实际提供的角色入口；Hub 校验后由安装器登记到组件目录\"}"];

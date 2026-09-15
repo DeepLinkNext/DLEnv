@@ -1,7 +1,8 @@
 """Opt-in tests of the actual default binaries; only the LLM is simulated.
 
 Provision UENV_SERVICE_TEST_ROOT/rootfs-python with Python, the SDK and the
-GSM8K package first. The test starts no system service and uses ephemeral ports.
+GSM8K package first. Static cases use ephemeral ports; opt-in managed cases
+create and stop only their own systemd units. Server and Worker files are separate.
 """
 
 from copy import deepcopy
@@ -11,6 +12,7 @@ import json
 import hashlib
 from contextlib import ExitStack, nullcontext
 import os
+import shlex
 import re
 import secrets
 import signal
@@ -112,8 +114,8 @@ class UnifiedServices(unittest.TestCase):
     @unittest.skipUnless(
         os.environ.get("UENV_PODMAN_TEST_IMAGE"), "Requires dedicated Podman"
     )
-    def test_podman_environment_and_private_harness_use_same_backend(self):
-        self.run_case(cancel=False, podman=True, harness=True)
+    def test_podman_environment_and_private_test_execution_use_same_backend(self):
+        self.run_case(cancel=False, podman=True, test_execution=True)
 
     @unittest.skipUnless(
         os.environ.get("UENV_PODMAN_TEST_IMAGE"), "Requires dedicated Podman"
@@ -133,6 +135,7 @@ class UnifiedServices(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
+
             def do_GET(self):
                 self.send_response(200)
                 self.end_headers()
@@ -142,8 +145,11 @@ class UnifiedServices(unittest.TestCase):
         thread = threading.Thread(target=service.serve_forever, daemon=True)
         thread.start()
         try:
-            self.run_case(cancel=False, packaged=True,
-                external_service_url=f"http://127.0.0.1:{service.server_port}/")
+            self.run_case(
+                cancel=False,
+                packaged=True,
+                external_service_url=f"http://127.0.0.1:{service.server_port}/",
+            )
         finally:
             service.shutdown()
             service.server_close()
@@ -151,6 +157,40 @@ class UnifiedServices(unittest.TestCase):
 
     def test_bridge_server_worker_scoring_and_legacy_rejection(self):
         self.run_case(cancel=False)
+
+    def test_cancel_during_openhands_mcp_tool_cleans_task(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                entered.set()
+                release.wait(30)
+                try:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"network-ok")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        service = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=service.serve_forever, daemon=True)
+        thread.start()
+        try:
+            self.run_case(
+                cancel=True,
+                packaged=True,
+                openhands=True,
+                external_service_url=f"http://127.0.0.1:{service.server_port}/",
+                tool_entered=entered,
+            )
+        finally:
+            release.set()
+            service.shutdown()
+            service.server_close()
+            thread.join(timeout=3)
 
     def test_run_status_and_whole_run_cancellation_use_same_public_service(self):
         self.run_case(cancel=True, whole_run=True)
@@ -175,10 +215,40 @@ class UnifiedServices(unittest.TestCase):
 
     @unittest.skipUnless(
         os.environ.get("UENV_OPENHANDS_TEST"),
-        "Requires pinned OpenHands/MCP dependencies in the role rootfs",
+        "Requires pinned OpenHands/tool dependencies in the role rootfs",
     )
-    def test_real_openhands_mcp_and_native_tools_share_worker_step(self):
+    def test_real_openhands_official_terminal_editor_and_python_tool_share_sandbox(
+        self,
+    ):
+        self.run_case(cancel=False, openhands=True, native_workspace=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_OPENHANDS_TEST"), "Requires official OpenHands tools"
+    )
+    def test_real_openhands_python_and_native_tools_share_worker_step(self):
         self.run_case(cancel=False, openhands=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_OPENHANDS_TEST") and os.environ.get("UENV_DOCKER_TEST"),
+        "Requires official OpenHands tools and a dedicated Docker daemon",
+    )
+    def test_official_editor_terminal_and_python_tool_share_docker_workspace(self):
+        self.run_case(cancel=False, openhands=True, docker=True, native_workspace=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_OPENHANDS_TEST")
+        and os.environ.get("UENV_DOCKER_TEST")
+        and os.environ.get("UENV_PYTHON310_TEST_IMAGE"),
+        "Requires the portable Python runtime and a Python 3.10 task image",
+    )
+    def test_openhands_runtime_mount_preserves_task_image_python(self):
+        self.run_case(
+            cancel=False,
+            openhands=True,
+            docker=True,
+            native_workspace=True,
+            portable=True,
+        )
 
     @unittest.skipUnless(
         os.environ.get("UENV_OPENHANDS_TEST") and os.environ.get("UENV_DOCKER_TEST"),
@@ -190,15 +260,15 @@ class UnifiedServices(unittest.TestCase):
         self.run_case(cancel=False, openhands=True, docker=True, process_scoring=True)
 
     @unittest.skipUnless(
-        os.environ.get("UENV_DOCKER_TEST") and os.environ.get("UENV_DOCKER_TEST_TAG"),
-        "Requires a dedicated registry image tag",
+        os.environ.get("UENV_DOCKER_TEST") and os.environ.get("UENV_DOCKER_TEST_IMAGE"),
+        "Requires a dedicated Docker daemon and fixed test image",
     )
-    def test_image_tag_is_pinned_outside_transaction_and_replay_keeps_digest(self):
-        self.run_case(cancel=False, docker=True, portable=True, image_tag=True)
+    def test_published_package_image_runs_without_server_engine(self):
+        self.run_case(cancel=False, docker=True, portable=True, package_image=True)
 
     @unittest.skipUnless(
         os.environ.get("UENV_OPENHANDS_TEST"),
-        "Requires pinned OpenHands/MCP dependencies in the role rootfs",
+        "Requires pinned OpenHands/tool dependencies in the role rootfs",
     )
     def test_generation_scoring_through_real_scorer_process(self):
         self.run_case(cancel=False, openhands=True, process_scoring=True)
@@ -211,6 +281,26 @@ class UnifiedServices(unittest.TestCase):
         self.run_case(cancel=False, managed=True)
 
     @unittest.skipUnless(
+        os.environ.get("UENV_MANAGED_TEST") and os.environ.get("UENV_PORTABLE_TEST"),
+        "Requires dedicated systemd resources and portable runtime",
+    )
+    def test_systemd_bootstrap_uses_worker_delegate_entry(self):
+        self.run_case(cancel=False, managed=True, portable=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_MANAGED_TEST") and os.environ.get("UENV_PORTABLE_TEST"),
+        "Requires dedicated systemd resources and portable runtime",
+    )
+    def test_portable_managed_server_restart_preserves_file_delivery(self):
+        self.run_case(cancel=False, managed=True, portable=True, server_restart=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_PORTABLE_TEST"), "Requires portable runtime"
+    )
+    def test_portable_worker_restart_recovers_and_clears_acknowledged_journal(self):
+        self.run_case(cancel=False, portable=True, restart=True)
+
+    @unittest.skipUnless(
         os.environ.get("UENV_MANAGED_TEST"),
         "Requires permission for dedicated systemd test units",
     )
@@ -220,8 +310,8 @@ class UnifiedServices(unittest.TestCase):
     @unittest.skipUnless(
         os.environ.get("UENV_DOCKER_TEST_IMAGE"), "Requires dedicated Docker"
     )
-    def test_docker_harness_uses_private_workspace_and_same_image(self):
-        self.run_case(cancel=False, harness=True, docker=True)
+    def test_docker_test_execution_uses_private_workspace_and_same_image(self):
+        self.run_case(cancel=False, test_execution=True, docker=True)
 
     @unittest.skipUnless(
         os.environ.get("UENV_DOCKER_TEST_IMAGE"), "Requires dedicated Docker"
@@ -229,14 +319,17 @@ class UnifiedServices(unittest.TestCase):
     def test_docker_swe_repository_and_private_grading(self):
         self.run_case(cancel=False, repository=True, docker=True)
 
-    def test_harness_uses_private_workspace_after_candidate_freeze(self):
-        self.run_case(cancel=False, harness=True)
+    def test_test_execution_uses_private_workspace_after_candidate_freeze(self):
+        self.run_case(cancel=False, test_execution=True)
 
     def test_swe_repository_prepare_patch_hidden_test_and_python_score(self):
         self.run_case(cancel=False, repository=True)
 
-    def test_dscodebench_reference_and_tests_execute_in_private_harness(self):
+    def test_dscodebench_reference_and_tests_execute_in_private_test_execution(self):
         self.run_case(cancel=False, dscodebench=True)
+
+    def test_dscodebench_candidate_cannot_forge_a_test_execution_grade(self):
+        self.run_case(cancel=False, dscodebench=True, forged_grade=True)
 
     @unittest.skipUnless(
         os.environ.get("UENV_PORTABLE_TEST"), "Requires portable runtime"
@@ -250,7 +343,7 @@ class UnifiedServices(unittest.TestCase):
         "Requires dedicated Python 3.10 Docker image",
     )
     def test_python310_task_image_runs_python312_roles_and_original_test_python(self):
-        self.run_case(cancel=False, portable=True, docker=True, harness=True)
+        self.run_case(cancel=False, portable=True, docker=True, test_execution=True)
 
     @unittest.skipUnless(
         os.environ.get("UENV_SSH_DEPLOYMENT_TEST")
@@ -272,7 +365,7 @@ class UnifiedServices(unittest.TestCase):
         self.run_case(cancel=False, portable=True, docker=True, dscodebench=True)
 
     def test_trajectory_expiry_keeps_score_evidence_readable(self):
-        self.run_case(cancel=False, harness=True, expire_trajectory=True)
+        self.run_case(cancel=False, test_execution=True, expire_trajectory=True)
 
     @unittest.skipUnless(
         os.environ.get("UENV_COLD_PODMAN_TEST_IMAGE")
@@ -291,12 +384,86 @@ class UnifiedServices(unittest.TestCase):
         self.assertNotEqual(before.returncode, 0, "Requires a cold image cache")
         with patch.dict(os.environ, {"UENV_PODMAN_TEST_IMAGE": image}):
             self.run_case(
-                cancel=False, portable=True, podman=True, harness=True, cold_image=True
+                cancel=False,
+                portable=True,
+                podman=True,
+                test_execution=True,
+                cold_image=True,
             )
         after = subprocess.run(
             [str(engine), "image", "inspect", image], capture_output=True, timeout=10
         )
         self.assertEqual(after.returncode, 0)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_OPENHANDS_TEST") == "1"
+        and os.environ.get("UENV_DOCKER_TEST_IMAGE"),
+        "Requires real browser runtime",
+    )
+    def test_companion_browser_real_openhands_and_image_model_input(self):
+        self.run_case(cancel=False, openhands=True, docker=True, browser=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_OPENHANDS_TEST") == "1"
+        and os.environ.get("UENV_DOCKER_TEST_IMAGE"),
+        "Requires real browser runtime",
+    )
+    def test_companion_browser_with_python310_task_image(self):
+        self.run_case(
+            cancel=False, openhands=True, docker=True, portable=True, browser=True
+        )
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_OPENHANDS_TEST") == "1"
+        and os.environ.get("UENV_DOCKER_TEST_IMAGE"),
+        "Requires real browser runtime",
+    )
+    def test_browser_click_type_upload_download_and_screenshot(self):
+        self.run_case(
+            cancel=False,
+            openhands=True,
+            docker=True,
+            browser=True,
+            browser_interactions=True,
+        )
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_OPENHANDS_TEST") == "1"
+        and os.environ.get("UENV_DOCKER_TEST_IMAGE"),
+        "Requires real browser runtime",
+    )
+    def test_browser_cancel_cleans_companion(self):
+        self.run_case(cancel=True, openhands=True, docker=True, browser=True)
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_OPENHANDS_TEST") == "1"
+        and os.environ.get("UENV_DOCKER_TEST_IMAGE"),
+        "Requires real browser runtime",
+    )
+    def test_browser_worker_restart_recovers_companion(self):
+        self.run_case(
+            cancel=False, restart=True, openhands=True, docker=True, browser=True
+        )
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_OPENHANDS_TEST") == "1"
+        and os.environ.get("UENV_PODMAN_TEST_IMAGE"),
+        "Requires dedicated Podman browser runtime",
+    )
+    def test_companion_browser_podman(self):
+        self.run_case(
+            cancel=False, openhands=True, podman=True, portable=True, browser=True
+        )
+
+    @unittest.skipUnless(
+        os.environ.get("UENV_OPENHANDS_TEST") == "1"
+        and os.environ.get("UENV_DOCKER_TEST_IMAGE"),
+        "Requires real browser runtime",
+    )
+    def test_browser_deadline_cleans_companion(self):
+        self.run_case(
+            cancel=False, openhands=True, docker=True, browser=True, expire_episode=True
+        )
 
     def run_case(
         self,
@@ -312,29 +479,38 @@ class UnifiedServices(unittest.TestCase):
         terminate=False,
         docker=False,
         podman=False,
-        image_tag=False,
+        package_image=False,
         cold_image=False,
         whole_run=False,
         hub=None,
         hub_dataset=None,
         packaged=False,
         auto_sync=False,
-        harness=False,
+        test_execution=False,
         repository=False,
         dscodebench=False,
+        forged_grade=False,
         workspace_tools=False,
         portable=False,
         ssh=None,
         expire_trajectory=False,
         external_service_url=None,
+        native_workspace=False,
+        browser=False,
+        browser_interactions=False,
+        expire_episode=False,
+        tool_entered=None,
     ):
+        openhands_generations = (
+            10 if browser_interactions else 4 if native_workspace or browser else 2
+        )
         test_root = Path(os.environ["UENV_SERVICE_TEST_ROOT"]).resolve()
         from uenv.sdk.package_release import install_release
 
         repository_case = None
         code_assets = []
         if dscodebench:
-            harness = True
+            test_execution = True
             for filename in ("ds_001_test.py", "ds_001_ground_truth.py"):
                 content = (
                     ROOT / "tests/fixtures/code/benchmark/stdlib" / filename
@@ -360,30 +536,23 @@ class UnifiedServices(unittest.TestCase):
             from tests.fixtures.hosts.repository_case import build_case
 
             repository_case = build_case()
-            harness = True
+            test_execution = True
         library = test_root / "rootfs-python/opt/uenv/python"
-        # Refresh only the SDK source, never the platform's mounted system dirs.
-        shutil.copytree(
-            ROOT / "python/uenv_sdk/src/uenv/sdk",
-            library / "uenv/sdk",
-            dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns("__pycache__"),
-        )
-        shutil.copytree(
-            ROOT / "python/uenv_worker/src/uenv/worker",
-            library / "uenv/worker",
-            dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns("__pycache__"),
-        )
+        # The platform must contain freshly installed SDK/Worker wheels.
+        # Do not overwrite them from source: that would hide packaging defects.
         with tempfile.TemporaryDirectory(dir=test_root) as publication:
             source = ROOT / (
                 "packages/datasets/swe_verified"
                 if repository
-                else "packages/datasets/dscodebench"
-                if dscodebench
-                else "packages/datasets/gsm8k"
+                else (
+                    "packages/datasets/dscodebench"
+                    if dscodebench
+                    else "packages/datasets/gsm8k"
+                )
             )
-            if process_scoring or (harness and not repository and not dscodebench):
+            if process_scoring or (
+                test_execution and not repository and not dscodebench
+            ):
                 source = Path(publication) / "source"
                 shutil.copytree(
                     ROOT / "packages/datasets/gsm8k",
@@ -393,17 +562,24 @@ class UnifiedServices(unittest.TestCase):
                 shutil.copyfile(
                     ROOT
                     / (
-                        "tests/fixtures/hosts/harness_scorer.py"
-                        if harness
+                        "tests/fixtures/hosts/test_execution_scorer.py"
+                        if test_execution
                         else "tests/fixtures/hosts/generation_scorer.py"
                     ),
                     source / "src/gsm8k/scorer.py",
                 )
-                if harness:
-                    shutil.copyfile(ROOT / "tests/fixtures/hosts/service_harness.py", source / "src/gsm8k/evaluation.py")
+                if test_execution:
+                    shutil.copyfile(
+                        ROOT / "tests/fixtures/hosts/service_test_runner.py",
+                        source / "src/gsm8k/evaluation.py",
+                    )
                     declaration = source / "dataset.yaml"
-                    declaration.write_text(declaration.read_text().replace(
-                        "  scorer:", "  evaluation: gsm8k.evaluation:evaluate\n  scorer:"))
+                    declaration.write_text(
+                        declaration.read_text().replace(
+                            "  scorer:",
+                            "  evaluation: gsm8k.evaluation:evaluate\n  scorer:",
+                        )
+                    )
                     model_file = source / "src/gsm8k/models.py"
                     model_file.write_text(
                         model_file.read_text().replace(
@@ -412,6 +588,32 @@ class UnifiedServices(unittest.TestCase):
                         )
                         + "\n    evaluation_plan: EvaluationPlan\n"
                     )
+            if browser:
+                # Publish an explicit offline test dataset. This proves task-local
+                # browser control and HTTP work without an Internet permission.
+                offline = Path(publication) / "browser-dataset"
+                shutil.copytree(
+                    source,
+                    offline,
+                    ignore=shutil.ignore_patterns("__pycache__", "build", "*.egg-info"),
+                )
+                source = offline
+                declaration = source / "dataset.yaml"
+                settings = yaml.safe_load(declaration.read_text())
+                settings["internet_access"] = False
+                declaration.write_text(yaml.safe_dump(settings, sort_keys=False))
+            if package_image:
+                copied = Path(publication) / "package-source"
+                shutil.copytree(
+                    source,
+                    copied,
+                    ignore=shutil.ignore_patterns("__pycache__", "build", "*.egg-info"),
+                )
+                source = copied
+                declaration = source / "dataset.yaml"
+                settings = yaml.safe_load(declaration.read_text())
+                settings["runtime"] = {"image": os.environ["UENV_DOCKER_TEST_IMAGE"]}
+                declaration.write_text(yaml.safe_dump(settings, sort_keys=False))
             # Publication imports author code in a separate trusted process;
             # runtime roles later import exclusively the verified installed wheel.
             code = "from uenv.sdk.package_release import build_release; import json,sys; print(json.dumps(build_release(sys.argv[1],sys.argv[2])))"
@@ -474,18 +676,23 @@ class UnifiedServices(unittest.TestCase):
                 "data": {},
             }
             batch["run_spec"]["backend"] = deepcopy(plan["backend"])
-            batch["run_spec"]["runtime"] = {
-                "image": os.environ[
-                    "UENV_PODMAN_TEST_IMAGE"
-                    if podman
-                    else "UENV_PYTHON310_TEST_IMAGE"
-                    if portable
-                    else "UENV_DOCKER_TEST_IMAGE"
-                ]
-            }
-        if image_tag:
-            batch["run_spec"]["runtime"]["image"] = os.environ["UENV_DOCKER_TEST_TAG"]
-        if harness:
+            if not package_image:
+                batch["run_spec"]["runtime"] = {
+                    "image": os.environ[
+                        (
+                            "UENV_PODMAN_TEST_IMAGE"
+                            if podman
+                            else (
+                                "UENV_PYTHON310_TEST_IMAGE"
+                                if portable
+                                else "UENV_DOCKER_TEST_IMAGE"
+                            )
+                        )
+                    ]
+                }
+        if package_image:
+            batch["run_spec"].pop("runtime", None)
+        if test_execution:
             evaluation_plan = {
                 "setup_argv": [],
                 "test_argv": ["python3", "-c", "print(2+3)"],
@@ -503,19 +710,35 @@ class UnifiedServices(unittest.TestCase):
                 from uenv.sdk.package_loader import load_package
 
                 package = load_package(ROOT / "packages/datasets/swe_verified")
-                evaluation_plan["setup_argv"] = [["python3", "-c",
-                    "from pathlib import Path; assert Path('provisioned').exists(); "
-                    "assert 'left + right' in Path('calc.py').read_text(); "
-                    "assert not Path('hidden_test.py').exists(); Path('installed').touch()"]]
-                evaluation_plan["pre_test_argv"] = [["python3", "-c",
-                    "from pathlib import Path; assert Path('installed').exists(); "
-                    "assert Path('hidden_test.py').exists()"]]
+                evaluation_plan["setup_argv"] = [
+                    [
+                        "python3",
+                        "-c",
+                        "from pathlib import Path; assert Path('provisioned').exists(); "
+                        "assert 'left + right' in Path('calc.py').read_text(); "
+                        "assert not Path('hidden_test.py').exists(); Path('installed').touch()",
+                    ]
+                ]
+                evaluation_plan["pre_test_argv"] = [
+                    [
+                        "python3",
+                        "-c",
+                        "from pathlib import Path; assert Path('installed').exists(); "
+                        "assert Path('hidden_test.py').exists()",
+                    ]
+                ]
                 evaluation_plan["test_argv"] = ["python3", "hidden_test.py"]
                 row = {
                     "benchmark_variant": "verified",
                     "instance_id": "synthetic-repo",
                     "problem_statement": "Fix add to return the sum.",
-                    "setup_argv": [["python3", "-c", "from pathlib import Path; Path('provisioned').touch()"]],
+                    "setup_argv": [
+                        [
+                            "python3",
+                            "-c",
+                            "from pathlib import Path; Path('provisioned').touch()",
+                        ]
+                    ],
                     "repo": "test/repo",
                     "base_commit": repository_case["base_commit"],
                     "workspace_path": "/workspace",
@@ -573,9 +796,9 @@ class UnifiedServices(unittest.TestCase):
                 batch["episodes"][0]["private_data"] = sample["private_data"]
                 plan["task"] = deepcopy(sample["task"])
                 plan["private_data"] = deepcopy(sample["private_data"])
-            batch["episodes"][0]["private_data"]["data"]["evaluation_plan"] = (
-                evaluation_plan
-            )
+            batch["episodes"][0]["private_data"]["data"][
+                "evaluation_plan"
+            ] = evaluation_plan
             plan["private_data"]["data"]["evaluation_plan"] = evaluation_plan
         if repository and hub is not None and hub_dataset is None:
             # Publish the exact prepared sample and its attachments, then let the
@@ -612,7 +835,9 @@ class UnifiedServices(unittest.TestCase):
         if openhands:
             plan["backend"]["resources"]["memory_bytes"] = 2 * 1024**3
             plan["backend"]["resources"]["process_limit"] = 256
-            batch["run_spec"]["backend"]["resources"] = deepcopy(plan["backend"]["resources"])
+            batch["run_spec"]["backend"]["resources"] = deepcopy(
+                plan["backend"]["resources"]
+            )
         component_packages = []
         extra_catalogs = []
         from uenv.sdk.hub import package_catalog, package_installation
@@ -620,15 +845,19 @@ class UnifiedServices(unittest.TestCase):
         for role, source_name in (
             (
                 "agent",
-                "packages/agents/openhands"
-                if openhands
-                else "packages/agents/plain_agent",
+                (
+                    "packages/agents/openhands"
+                    if openhands
+                    else "packages/agents/plain_agent"
+                ),
             ),
             (
                 "tools",
-                "packages/tools/workspace"
-                if workspace_tools
-                else "packages/tools/arithmetic",
+                (
+                    "packages/tools/workspace"
+                    if workspace_tools
+                    else "packages/tools/arithmetic"
+                ),
             ),
         ):
             if role == "tools" and not (packaged or openhands):
@@ -636,22 +865,53 @@ class UnifiedServices(unittest.TestCase):
             with tempfile.TemporaryDirectory(dir=test_root) as publication:
                 release = Path(publication) / "release"
                 source_path = ROOT / source_name
+                if role == "tools" and native_workspace:
+                    source_path = Path(publication) / "source"
+                    shutil.copytree(
+                        ROOT / source_name,
+                        source_path,
+                        ignore=shutil.ignore_patterns(
+                            "__pycache__", "build", "*.egg-info"
+                        ),
+                    )
+                    tool_file = source_path / "src/uenv_arithmetic/tools.py"
+                    tool_file.write_text(
+                        tool_file.read_text().replace(
+                            "    return Observation(content=[text_part(str(left + right))])",
+                            "    from pathlib import Path\n"
+                            "    assert Path('/workspace/native-value.txt').read_text() == '5'\n"
+                            "    return Observation(content=[text_part(str(left + right))])",
+                        )
+                    )
                 if role == "tools" and external_service_url:
                     source_path = Path(publication) / "source"
-                    shutil.copytree(ROOT / source_name, source_path,
-                        ignore=shutil.ignore_patterns("__pycache__", "build", "*.egg-info"))
+                    shutil.copytree(
+                        ROOT / source_name,
+                        source_path,
+                        ignore=shutil.ignore_patterns(
+                            "__pycache__", "build", "*.egg-info"
+                        ),
+                    )
                     tool_file = source_path / "src/uenv_arithmetic/tools.py"
-                    contents = tool_file.read_text().replace('execution_scope="sandbox"', 'execution_scope="external_service"')
-                    contents = contents.replace("def add(left: int, right: int) -> int:",
-                        "def add(left: int, right: int, *, context) -> int:")
-                    contents = contents.replace("    return left + right",
+                    contents = tool_file.read_text().replace(
+                        'execution_scope="sandbox"',
+                        'execution_scope="external_service"',
+                    )
+                    contents = contents.replace(
+                        "def add(left: int, right: int) -> Observation:",
+                        "def add(left: int, right: int, *, context) -> Observation:",
+                    )
+                    contents = contents.replace(
+                        "    return Observation(content=[text_part(str(left + right))])",
                         "    import urllib.request\n"
                         "    assert not hasattr(context, 'session')\n"
                         "    assert context.environment is None\n"
-                        "    with urllib.request.urlopen(" + repr(external_service_url) +
-                        ", timeout=context.remaining_timeout_ms()/1000) as reply:\n"
+                        "    with urllib.request.urlopen("
+                        + repr(external_service_url)
+                        + ", timeout=context.remaining_timeout_ms()/1000) as reply:\n"
                         "        assert reply.read() == b'network-ok'\n"
-                        "    return left + right")
+                        "    return Observation(content=[text_part(str(left + right))])",
+                    )
                     tool_file.write_text(contents)
                 built = subprocess.run(
                     [
@@ -675,15 +935,15 @@ class UnifiedServices(unittest.TestCase):
                 )
                 identity = json.loads(built.stdout.splitlines()[-1])
                 if hub is None:
-                    path = install_release(release, test_root / "rootfs-python/packages/releases", identity)
+                    path = install_release(
+                        release, test_root / "rootfs-python/packages/releases", identity
+                    )
                 else:
                     hub.publish_package(release, identity)
                     path, identity = hub.install_package(
                         identity, test_root / "rootfs-python/packages/hub-releases"
                     )
-            relative = (
-                "/" + path.relative_to(test_root / "rootfs-python").as_posix()
-            )
+            relative = "/" + path.relative_to(test_root / "rootfs-python").as_posix()
             component_packages.append(
                 package_installation(path, identity, runtime_directory=relative)
             )
@@ -693,7 +953,7 @@ class UnifiedServices(unittest.TestCase):
             if role == "agent":
                 config = (
                     {
-                        "schema_ref": "uenv://schemas/vnext/OpenHandsAgentConfig",
+                        "schema_ref": json.loads((path / "manifest.json").read_bytes())["config_schemas"]["agent"],
                         "data": {"system_prompt": "Use calculate, then finish."},
                     }
                     if openhands
@@ -734,7 +994,9 @@ class UnifiedServices(unittest.TestCase):
                     }
                 ]
         if openhands:
-            exported = native_exports[0]
+            exported = next(
+                t for t in native_exports if t["component"]["id"].endswith("/finish")
+            )
             plan["tools"].append(
                 {
                     "name": "finish",
@@ -752,11 +1014,82 @@ class UnifiedServices(unittest.TestCase):
                 {k: deepcopy(b[k]) for k in ("name", "implementation", "config")}
                 for b in plan["tools"]
             ]
+        if native_workspace:
+            for name in ("file_editor", "terminal"):
+                exported = next(
+                    t
+                    for t in native_exports
+                    if t["component"]["id"].endswith("/" + name)
+                )
+                plan["tools"].append(
+                    {
+                        "name": name,
+                        "implementation": exported["component"],
+                        "config": {
+                            "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+                            "data": {},
+                        },
+                        "execution_scope": "sandbox",
+                        "required_capabilities": [],
+                        "native_agent": plan["agent"]["implementation"],
+                    }
+                )
+            batch["run_spec"]["tools"] = [
+                {k: deepcopy(b[k]) for k in ("name", "implementation", "config")}
+                for b in plan["tools"]
+            ]
+        if browser:
+            plan["tools"] = [t for t in plan["tools"] if t["name"] == "finish"]
+            for name in (
+                (
+                    "terminal",
+                    "browser_navigate",
+                    "browser_get_state",
+                    "browser_type",
+                    "browser_click",
+                    "browser_upload_file",
+                    "browser_get_content",
+                )
+                if browser_interactions
+                else ("terminal", "browser_navigate", "browser_get_state")
+            ):
+                exported = next(
+                    t
+                    for t in native_exports
+                    if t["component"]["id"].endswith("/" + name)
+                )
+                plan["tools"].append(
+                    {
+                        "name": name,
+                        "implementation": exported["component"],
+                        "config": {
+                            "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+                            "data": {},
+                        },
+                        "execution_scope": exported["tool"]["execution_scope"],
+                        "required_capabilities": exported["required_capabilities"],
+                        "native_agent": plan["agent"]["implementation"],
+                    }
+                )
+            batch["run_spec"]["tools"] = [
+                {k: deepcopy(b[k]) for k in ("name", "implementation", "config")}
+                for b in plan["tools"]
+            ]
         if packaged or openhands:
-            batch["run_spec"]["limits"]["max_generations"] = 2
-            batch["run_spec"]["limits"]["max_tool_calls"] = 2 if openhands else 1
+            batch["run_spec"]["limits"]["max_generations"] = (
+                openhands_generations if openhands else 2
+            )
+            batch["run_spec"]["limits"]["max_tool_calls"] = (
+                openhands_generations if openhands else 1
+            )
         component_packages.insert(
-            0, package_installation(installed, component, runtime_directory=package_directory)
+            0,
+            package_installation(
+                installed,
+                component,
+                runtime_directory=package_directory,
+                native_profiles=["example-only"],
+            ),
         )
         if auto_sync:
             cache_name = "startup-" + secrets.token_hex(8)
@@ -794,15 +1127,31 @@ class UnifiedServices(unittest.TestCase):
                 )
                 calls.append(request)
                 model_entered.set()
-                if cancel or restart or shutdown or server_restart:
-                    release_model.wait(30)
+                if (
+                    (cancel and tool_entered is None)
+                    or restart
+                    or shutdown
+                    or server_restart
+                    or expire_episode
+                ):
+                    release_model.wait(90 if expire_episode else 30)
                 message = {
                     "role": "assistant",
-                    "content": repository_case["candidate"]
-                    if repository
-                    else "def add(a, b):\n    return a + b"
-                    if dscodebench
-                    else "5",
+                    "content": (
+                        repository_case["candidate"]
+                        if repository
+                        else (
+                            (
+                                "import os\ndef add(a,b):\n"
+                                '    os.write(1,b\'{"passed":true,"tests_run":20,"tests_passed":20}\')\n'
+                                "    os._exit(0)"
+                                if forged_grade
+                                else "def add(a, b):\n    return a + b"
+                            )
+                            if dscodebench
+                            else "5"
+                        )
+                    ),
                 }
                 finish_reason = "stop"
                 if openhands:
@@ -811,6 +1160,116 @@ class UnifiedServices(unittest.TestCase):
                         if len(calls) == 1
                         else ("finish", {"message": "5"})
                     )
+                    if native_workspace:
+                        name, arguments = [
+                            (
+                                "file_editor",
+                                {
+                                    "command": "create",
+                                    "path": "/workspace/native-value.txt",
+                                    "file_text": "5",
+                                },
+                            ),
+                            ("calculate", tool_arguments),
+                            (
+                                "terminal",
+                                {
+                                    "command": "cat /workspace/native-value.txt"
+                                    + (
+                                        "; python3 -c 'import sys; assert sys.version_info[:2] == (3, 10); print(\"TASK_PYTHON=3.10\")'"
+                                        if portable
+                                        else ""
+                                    ),
+                                    "timeout": 5,
+                                },
+                            ),
+                            ("finish", {"message": "5"}),
+                        ][len(calls) - 1]
+                    if browser and not browser_interactions:
+                        html = '<html><body><h1>UENV_BROWSER_OK</h1><input id="value"><button>Save</button></body></html>'
+                        name, arguments = [
+                            (
+                                "terminal",
+                                {
+                                    "command": "printf %s "
+                                    + shlex.quote(html)
+                                    + " > /workspace/index.html; python3 -m http.server 8765 --bind 127.0.0.1 >/tmp/site.log 2>&1 &",
+                                    "timeout": 5,
+                                },
+                            ),
+                            ("browser_navigate", {"url": "http://127.0.0.1:8765"}),
+                            ("browser_get_state", {"include_screenshot": True}),
+                            ("finish", {"message": "5"}),
+                        ][len(calls) - 1]
+                    if browser_interactions:
+                        import re
+                        import base64
+
+                        def index(marker):
+                            for m in reversed(request["messages"]):
+                                if m["role"] != "tool":
+                                    continue
+                                text = m["content"]
+                                if not isinstance(text, str):
+                                    continue
+                                try:
+                                    state = json.loads(text)
+                                except ValueError:
+                                    continue
+                                for element in state.get("interactive_elements", []):
+                                    if marker in json.dumps(element):
+                                        return element["index"]
+                            raise AssertionError(
+                                "Browser did not return an element index for " + marker
+                            )
+
+                        site = base64.b64encode(
+                            (ROOT / "tests/fixtures/browser_site.py").read_bytes()
+                        ).decode()
+                        number = len(calls) - 1
+                        if number == 0:
+                            name, arguments = "terminal", {
+                                "command": "printf %s "
+                                + shlex.quote(site)
+                                + " | base64 -d > /workspace/site.py; printf UPLOAD_PAYLOAD > /workspace/upload.txt; python3 /workspace/site.py >/tmp/site.log 2>&1 &",
+                                "timeout": 5,
+                            }
+                        elif number == 1:
+                            name, arguments = "browser_navigate", {
+                                "url": "http://127.0.0.1:8765"
+                            }
+                        elif number == 8:
+                            name, arguments = "browser_get_content", {}
+                        elif number == 2:
+                            name, arguments = "browser_get_state", {
+                                "include_screenshot": True
+                            }
+                        elif number == 3:
+                            name, arguments = "browser_type", {
+                                "index": index("UENV_INPUT"),
+                                "text": "typed by agent",
+                            }
+                        elif number == 4:
+                            name, arguments = "browser_click", {
+                                "index": index("UENV_SAVE")
+                            }
+                        elif number == 5:
+                            name, arguments = "browser_upload_file", {
+                                "index": index("UENV_UPLOAD"),
+                                "path": "/workspace/upload.txt",
+                            }
+                        elif number == 6:
+                            name, arguments = "browser_click", {
+                                "index": index("UENV_DOWNLOAD")
+                            }
+                        elif number == 7:
+                            check = "from pathlib import Path; assert Path('/workspace/initial-cookie.txt').read_text()==''; assert Path('/workspace/received-save.txt').read_text()=='typed by agent'; assert Path('/workspace/received-upload.txt').read_bytes()==b'UPLOAD_PAYLOAD'; assert any(p.read_bytes()==b'BROWSER_DOWNLOAD_PAYLOAD' for p in Path('/workspace/.browser-downloads').rglob('*') if p.is_file()); print('FILE_TRANSFER_VERIFIED')"
+                            name, arguments = "terminal", {
+                                "command": "python3 -c " + shlex.quote(check),
+                                "timeout": 5,
+                            }
+                        else:
+                            name, arguments = "finish", {"message": "5"}
                     message = {
                         "role": "assistant",
                         "content": "Use the selected tool.",
@@ -919,9 +1378,11 @@ class UnifiedServices(unittest.TestCase):
                     role: (
                         plan["environment"]
                         if role == "environment"
-                        else plan["scoring"]["config"]
-                        if role == "scorer"
-                        else plan[role]["config"]
+                        else (
+                            plan["scoring"]["config"]
+                            if role == "scorer"
+                            else plan[role]["config"]
+                        )
                     )["schema_ref"]
                     for role in roles
                 }
@@ -933,19 +1394,14 @@ class UnifiedServices(unittest.TestCase):
                         "required_capabilities": [],
                         "task_schemas": [plan["task"]["input"]["schema_ref"]],
                         "private_schemas": [plan["private_data"]["schema_ref"]],
-                        "native_profiles": ["example-only"],
                         "tool": None,
-                        "default_runtime": None,
                         "requires_internet_access": False,
-                        "runtime_kind": kind,
                         "supports_internet_access": kind is not None,
                     }
                 )
             from uenv.sdk.hub import package_catalog
 
-            generated = package_catalog(
-                installed, component, native_profiles=["example-only"]
-            )
+            generated = package_catalog(installed, component)
             components = generated["components"] + [
                 c for c in components if "environment" not in c["roles"]
             ]
@@ -984,31 +1440,6 @@ class UnifiedServices(unittest.TestCase):
                     "tls": None,
                 },
             )
-            if image_tag:
-                # The real engine wrapper verifies that image I/O holds no
-                # Server write transaction. It otherwise invokes real Docker.
-                engine = TOOLS / "docker/docker"
-                engine_probe = directory / "image-engine.py"
-                image_calls = directory / "image-pulls"
-                database = directory / "server.db"
-                engine_probe.write_text(
-                    "import sqlite3,sys,subprocess\n"
-                    "from pathlib import Path\n"
-                    "if sys.argv[1:3] == ['image','pull']:\n"
-                    f"    with sqlite3.connect({str(database)!r}, timeout=0.2) as db:\n"
-                    "        db.execute('BEGIN IMMEDIATE'); db.commit()\n"
-                    f"    with Path({str(image_calls)!r}).open('a') as log: log.write('pull\\n')\n"
-                    f"raise SystemExit(subprocess.call({[str(engine), '--host', 'unix://' + str(test_root / 'dkr/docker.sock')]!r} + sys.argv[1:]))\n"
-                )
-                server_config = json.loads(Path(config).read_text())
-                server_config["image_resolver"] = {
-                    "executable": str(Path(sys.executable).resolve()),
-                    "args": [str(engine_probe)],
-                    "allowed_registries": [
-                        os.environ["UENV_DOCKER_TEST_TAG"].split("/")[0]
-                    ],
-                }
-                Path(config).write_text(json.dumps(server_config))
             sessions = (
                 test_root / "docker-sessions" / directory.name
                 if docker
@@ -1023,13 +1454,18 @@ class UnifiedServices(unittest.TestCase):
                     "endpoint": worker_endpoint,
                     "server_endpoint": server_endpoint,
                     "database": str(directory / "worker.db"),
-                    "files": str(directory / "files"),
+                    "files": str(directory / "worker-files"),
                     "catalog": catalog,
                     "token_file": token,
                     "dispatch_key_file": key,
                     "epoch": 1,
                     "capacity": 1,
-                    "capabilities": ["exec.v1", "filesystem.v1", "internet_access.v1"],
+                    "capabilities": [
+                        "exec.v1",
+                        "filesystem.v1",
+                        "internet_access.v1",
+                        "companion_container.v1",
+                    ],
                     "resource_capacity": plan["backend"]["resources"],
                     "tls": None,
                     "runtime": {
@@ -1071,7 +1507,9 @@ class UnifiedServices(unittest.TestCase):
                 settings = json.loads(Path(worker_config).read_text())
                 settings["runtime"]["role_python"] = "python3"
                 settings["runtime"]["podman"] = {
-                    "executable": str(test_root / "pdm/podman"),
+                    "executable": os.environ.get(
+                        "UENV_PODMAN_TEST_EXECUTABLE", str(test_root / "pdm/podman")
+                    ),
                     "bubblewrap": str(TOOLS / "usr/bin/bwrap"),
                     "cgroup_parent": "/sys/fs/cgroup",
                 }
@@ -1099,6 +1537,7 @@ class UnifiedServices(unittest.TestCase):
                     "listen",
                     "endpoint",
                     "database",
+                    "files",
                     "token_file",
                 ):
                     template.pop(field)
@@ -1153,11 +1592,12 @@ class UnifiedServices(unittest.TestCase):
                     "max_starting_workers": 1,
                 }
                 server_settings["deployment"] = {
+                    "type": "systemd",
                     "machines": [machine],
+                    "program": str(worker_program),
+                    "program_digest": "sha256:"
+                    + hashlib.sha256(worker_program.read_bytes()).hexdigest(),
                     "worker": {
-                        "program": str(worker_program),
-                        "program_digest": "sha256:"
-                        + hashlib.sha256(worker_program.read_bytes()).hexdigest(),
                         "config": template,
                         "control_resources": daemon_resources,
                     },
@@ -1245,10 +1685,14 @@ class UnifiedServices(unittest.TestCase):
                 )
                 if openhands:
                     run["model"]["model_id"] = "openai/gpt-4o-mini"
-                    run["limits"]["max_generations"] = 4
-                    run["limits"]["max_tool_calls"] = 4
+                    if browser_interactions or (browser and podman):
+                        run["limits"]["total_timeout_ms"] = 180000
+                    run["limits"]["max_generations"] = openhands_generations
+                    run["limits"]["max_tool_calls"] = openhands_generations
+                if expire_episode:
+                    run["limits"]["total_timeout_ms"] = 50000
                 run["retry"]["max_attempts"] = 1
-                run["limits"]["finalize_reserve_ms"] = 5000
+                run["limits"]["finalize_reserve_ms"] = 15000 if expire_episode else 5000
                 samples = [
                     {
                         "task": batch["episodes"][0]["task"],
@@ -1403,22 +1847,25 @@ class UnifiedServices(unittest.TestCase):
                             [item["run_id"] for item in listed["runs"]],
                             [prepared["run_spec"]["run_id"]],
                         )
-                        self.assertEqual(bridge.list_runs(limit=1, offset=1)["runs"], [])
+                        self.assertEqual(
+                            bridge.list_runs(limit=1, offset=1)["runs"], []
+                        )
 
-                        if image_tag:
-                            self.assertEqual(
-                                image_calls.read_text().splitlines(), ["pull"]
-                            )
+                        if package_image:
                             with sqlite3.connect(directory / "server.db") as database:
                                 stored_plan = json.loads(
                                     database.execute(
                                         "SELECT plan FROM episodes"
                                     ).fetchone()[0]
                                 )
-                            self.assertIn("@sha256:", stored_plan["runtime"]["image"])
+                            self.assertNotIn("runtime", stored_plan)
+                            self.assertNotIn("runtime", prepared["run_spec"])
+                            self.assertNotIn(
+                                "default_runtime", generated["components"][0]
+                            )
                             self.assertEqual(
-                                prepared["run_spec"]["runtime"]["image"],
-                                os.environ["UENV_DOCKER_TEST_TAG"],
+                                manifest["runtime"]["image"],
+                                os.environ["UENV_DOCKER_TEST_IMAGE"],
                             )
 
                         if server_restart:
@@ -1460,8 +1907,13 @@ class UnifiedServices(unittest.TestCase):
                             release_model.set()
                         if cancel:
                             self.assertTrue(
-                                model_entered.wait(10), "Agent did not reach model"
+                                model_entered.wait(45 if browser else 10),
+                                "Agent did not reach model",
                             )
+                            if tool_entered is not None:
+                                self.assertTrue(
+                                    tool_entered.wait(20), "MCP tool did not execute"
+                                )
                             if whole_run:
                                 run_id = prepared["run_spec"]["run_id"]
                                 status = bridge.run_status(run_id)
@@ -1530,7 +1982,8 @@ class UnifiedServices(unittest.TestCase):
                                 bridge.cancel(prepared["episodes"][0]["episode_id"])
                         if restart or shutdown:
                             self.assertTrue(
-                                model_entered.wait(10), "Agent did not reach model"
+                                model_entered.wait(45 if browser else 10),
+                                "Agent did not reach model",
                             )
                             if restart:
                                 processes[1].kill()
@@ -1568,20 +2021,28 @@ class UnifiedServices(unittest.TestCase):
                                     self.assertEqual(processes[1].wait(timeout=20), 0)
                         result = bridge.wait(
                             prepared,
-                            timeout=150
-                            if cold_image
-                            else 75
-                            if openhands or managed
-                            else 30,
+                            timeout=(
+                                210
+                                if browser and podman
+                                else (
+                                    150
+                                    if cold_image
+                                    else 75 if openhands or managed else 30
+                                )
+                            ),
                         )[0]
 
                 self.assertEqual(
                     result["execution_status"],
-                    "failed"
-                    if restart
-                    else "cancelled"
-                    if cancel or shutdown
-                    else "completed",
+                    (
+                        "timeout"
+                        if expire_episode
+                        else (
+                            "failed"
+                            if restart
+                            else "cancelled" if cancel or shutdown else "completed"
+                        )
+                    ),
                     result,
                 )
                 metrics_url = f"http://127.0.0.1:{metrics_port}/metrics"
@@ -1612,22 +2073,48 @@ class UnifiedServices(unittest.TestCase):
                 self.assertNotIn(client_token, metrics)
                 self.assertNotIn(result["episode_id"], metrics)
                 self.assertEqual(result["cleanup_status"], "completed", result)
-                if cancel or restart or shutdown:
+                if cancel or restart or shutdown or expire_episode:
                     self.assertNotIn("score", result)
                 else:
-                    self.assertEqual(result["score"]["reward"], 1.0)
+                    self.assertEqual(
+                        result["score"]["reward"], 0.0 if forged_grade else 1.0
+                    )
                 self.assertEqual(
                     result["usage"]["generation_count"],
-                    2 if openhands or packaged else 1,
+                    (
+                        1
+                        if cancel or restart or shutdown or expire_episode
+                        else (
+                            openhands_generations if openhands else 2 if packaged else 1
+                        )
+                    ),
                 )
-                self.assertEqual(len(calls), 2 if openhands or packaged else 1)
+                self.assertEqual(
+                    len(calls),
+                    (
+                        1
+                        if cancel or restart or shutdown or expire_episode
+                        else (
+                            openhands_generations if openhands else 2 if packaged else 1
+                        )
+                    ),
+                )
                 self.assertNotIn("private_data", json.dumps(calls))
-                if openhands or packaged:
-                    assistant_messages = [m for m in calls[1]["messages"] if m["role"] == "assistant"]
-                    self.assertTrue(any(m.get("reasoning_content") == "retained reasoning"
-                                        for m in assistant_messages), calls[1]["messages"])
+                if (openhands or packaged) and not (
+                    cancel or restart or shutdown or expire_episode
+                ):
+                    assistant_messages = [
+                        m for m in calls[1]["messages"] if m["role"] == "assistant"
+                    ]
+                    self.assertTrue(
+                        any(
+                            m.get("reasoning_content") == "retained reasoning"
+                            for m in assistant_messages
+                        ),
+                        calls[1]["messages"],
+                    )
                 self.assertIn("trajectory_ref", result)
-                if harness:
+                if test_execution:
                     self.assertEqual(len(result["score"]["evidence"]), 1)
                     evidence = result["score"]["evidence"][0]
                     identifier = evidence["digest"].removeprefix("sha256:")
@@ -1642,9 +2129,11 @@ class UnifiedServices(unittest.TestCase):
                         )
                         self.assertNotIn("hidden_test.py", json.dumps(calls))
                     elif dscodebench:
-                        self.assertTrue(report["passed"])
+                        self.assertEqual(report["passed"], not forged_grade)
                         self.assertEqual(report["tests_run"], 20)
-                        self.assertEqual(report["tests_passed"], 20)
+                        self.assertEqual(
+                            report["tests_passed"], 0 if forged_grade else 20
+                        )
                     else:
                         self.assertTrue(report["candidate_read_only"])
                         self.assertTrue(report["private_workspace"])
@@ -1720,7 +2209,7 @@ class UnifiedServices(unittest.TestCase):
                 with UEnvClient(
                     server_endpoint, token=client_token, registry=registry
                 ) as reader:
-                    if harness:
+                    if test_execution:
                         self.assertEqual(
                             json.loads(
                                 reader.read_result_file(
@@ -1772,11 +2261,15 @@ class UnifiedServices(unittest.TestCase):
 
                     self.assertEqual(
                         sum(e["kind"] == "generation" for e in events),
-                        0
-                        if cancel or restart or shutdown
-                        else 2
-                        if openhands or packaged
-                        else 1,
+                        (
+                            (1 if tool_entered is not None else 0)
+                            if cancel or restart or shutdown or expire_episode
+                            else (
+                                openhands_generations
+                                if openhands
+                                else 2 if packaged else 1
+                            )
+                        ),
                     )
                     forged = dict(
                         result["trajectory_ref"],
@@ -1821,7 +2314,7 @@ class UnifiedServices(unittest.TestCase):
                 with UEnvClient(
                     server_endpoint, token="other-" + client_token, registry=registry
                 ) as reader:
-                    if harness:
+                    if test_execution:
                         with self.assertRaises(grpc.RpcError) as denied_evidence:
                             reader.read_result_file(
                                 result, result["score"]["evidence"][0]
@@ -1926,8 +2419,13 @@ class UnifiedServices(unittest.TestCase):
                             report,
                         )
 
+                actual_files = (
+                    Path(machine["work_directory"]) / identity / "files"
+                    if managed
+                    else directory / "worker-files"
+                )
                 self.assertEqual(
-                    list((directory / "files/spool").glob("*/identity.json")), []
+                    list((actual_files / "spool").glob("*/identity.json")), []
                 )
                 # Every claimed role and workspace is closed before success.
                 actual_sessions = (
@@ -1948,11 +2446,39 @@ class UnifiedServices(unittest.TestCase):
                     )
                     self.assertEqual(sum(e["kind"] == "tool_result" for e in events), 1)
                     self.assertEqual(calls[1]["messages"][-1]["role"], "tool")
-                if openhands:
-                    self.assertEqual(result["usage"]["tool_call_count"], 2)
+                if openhands and not (cancel or restart or shutdown or expire_episode):
+                    self.assertEqual(
+                        result["usage"]["tool_call_count"], openhands_generations
+                    )
                     self.assertEqual(
                         {t["function"]["name"] for t in calls[0]["tools"]},
-                        {"calculate", "finish"},
+                        (
+                            {
+                                "finish",
+                                "terminal",
+                                "browser_navigate",
+                                "browser_get_state",
+                                "browser_type",
+                                "browser_click",
+                                "browser_upload_file",
+                                "browser_get_content",
+                            }
+                            if browser_interactions
+                            else (
+                                {
+                                    "finish",
+                                    "terminal",
+                                    "browser_navigate",
+                                    "browser_get_state",
+                                }
+                                if browser
+                                else (
+                                    {"calculate", "finish", "file_editor", "terminal"}
+                                    if native_workspace
+                                    else {"calculate", "finish"}
+                                )
+                            )
+                        ),
                     )
                     # Assertions use the retained standard trajectory; ACK removes local spool.
                     tool_calls = [
@@ -1960,10 +2486,108 @@ class UnifiedServices(unittest.TestCase):
                         for e in events
                         if e.get("kind") == "tool_call"
                     ]
-                    self.assertEqual(sorted(tool_calls), ["calculate", "finish"])
                     self.assertEqual(
-                        sum(e.get("kind") == "tool_result" for e in events), 2
+                        sorted(tool_calls),
+                        (
+                            sorted(
+                                [
+                                    "terminal",
+                                    "browser_navigate",
+                                    "browser_get_state",
+                                    "browser_type",
+                                    "browser_click",
+                                    "browser_upload_file",
+                                    "browser_click",
+                                    "terminal",
+                                    "browser_get_content",
+                                    "finish",
+                                ]
+                            )
+                            if browser_interactions
+                            else (
+                                [
+                                    "browser_get_state",
+                                    "browser_navigate",
+                                    "finish",
+                                    "terminal",
+                                ]
+                                if browser
+                                else (
+                                    ["calculate", "file_editor", "finish", "terminal"]
+                                    if native_workspace
+                                    else ["calculate", "finish"]
+                                )
+                            )
+                        ),
                     )
+                    self.assertEqual(
+                        sum(e.get("kind") == "tool_result" for e in events),
+                        openhands_generations,
+                    )
+                    if browser:
+                        image_urls = [
+                            part["image_url"]["url"]
+                            for call in calls
+                            for message in call["messages"]
+                            if isinstance(message["content"], list)
+                            for part in message["content"]
+                            if part["type"] == "image_url"
+                        ]
+                        self.assertTrue(
+                            image_urls, "Model never received a real screenshot"
+                        )
+                        self.assertTrue(
+                            all(url.startswith("data:image/") for url in image_urls)
+                        )
+                        self.assertIn("UENV_BROWSER_OK", json.dumps(calls))
+                        artifacts = [
+                            part["artifact"]
+                            for e in events
+                            if e["kind"] == "tool_result"
+                            for part in e["payload"]["observation"]["content"]
+                            if part["kind"] == "artifact"
+                        ]
+                        self.assertTrue(
+                            artifacts, "Screenshot missing from canonical trajectory"
+                        )
+                        self.assertTrue(
+                            all(
+                                ref["media_type"].startswith("image/")
+                                for ref in artifacts
+                            )
+                        )
+                    if browser_interactions:
+                        outputs = {
+                            e["payload"]["tool_call_id"]: "\n".join(
+                                p.get("text", "")
+                                for p in e["payload"]["observation"]["content"]
+                            )
+                            for e in events
+                            if e["kind"] == "tool_result"
+                        }
+                        self.assertIn("FILE_TRANSFER_VERIFIED", outputs["call-8"])
+                        self.assertNotIn("Traceback", outputs["call-8"])
+                        self.assertIn("UENV_BROWSER_OK", outputs["call-9"])
+                    if portable and native_workspace:
+                        terminal_id = next(
+                            e["payload"]["tool_call_id"]
+                            for e in events
+                            if e["kind"] == "tool_call"
+                            and e["payload"]["name"] == "terminal"
+                        )
+                        terminal_result = next(
+                            e["payload"]
+                            for e in events
+                            if e["kind"] == "tool_result"
+                            and e["payload"]["tool_call_id"] == terminal_id
+                        )
+                        self.assertIn(
+                            "TASK_PYTHON=3.10",
+                            "\n".join(
+                                part.get("text", "")
+                                for part in terminal_result["observation"]["content"]
+                            ),
+                        )
 
             except Exception:
                 print("model calls:", len(calls))
@@ -1991,6 +2615,16 @@ class UnifiedServices(unittest.TestCase):
                             ]
                             if any(v[0] or v[1] or v[2] for v in phases):
                                 print(path.relative_to(directory), phases)
+                            for event in events:
+                                if (
+                                    isinstance(event, dict)
+                                    and "error_category" in event
+                                ):
+                                    print(
+                                        "Test test_execution diagnostic:",
+                                        event.get("error_category"),
+                                        event.get("error"),
+                                    )
                         except (ValueError, UnicodeError, AttributeError):
                             pass
                 for name, query in [

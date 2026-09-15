@@ -41,9 +41,10 @@ import asyncio,json,sys
 from uenv.sdk.package_release import load_release
 p=load_release(sys.argv[1],json.loads(sys.argv[2]))
 if sys.argv[3]=='tools':
-    assert asyncio.run(p['tools']['add'].execute({'left':2,'right':3},None)) == 5
+    from uenv.sdk import Observation,text_part
+    assert asyncio.run(p['tools']['add'].execute({'left':2,'right':3},None)) == Observation(content=[text_part('5')])
     from types import SimpleNamespace
-    assert asyncio.run(p['tools']['multiply'].execute({'left':2,'right':3},SimpleNamespace(config={'scale':2}))) == 12
+    assert asyncio.run(p['tools']['multiply'].execute({'left':2,'right':3},SimpleNamespace(config={'scale':2}))) == Observation(content=[text_part('12')])
 else:
     from uenv.sdk import Observation,text_part
     class Context:
@@ -71,6 +72,8 @@ else:
                 {"component": identity, "directory": str(installed)},
             )
             catalog = package_catalog(installed, identity)
+            for entry in catalog["components"]:
+                self.assertFalse({"native_profiles", "default_runtime", "runtime_kind"} & entry.keys())
             self.assertEqual(
                 catalog["components"][0]["roles"],
                 ["agent"] if role == "agent" else ["tool"],
@@ -91,6 +94,14 @@ else:
         manifest["entrypoints"]["environment"] = "wrong:Environment"
         with self.assertRaises(Exception):
             SchemaRegistry.bundled().validate("PackageManifest", manifest)
+
+    def test_native_profiles_are_worker_dataset_installation_settings(self):
+        directory, identity = self.releases["agent"]
+        for invalid in ("native", ["native", "native"], [""], [" native"]):
+            with self.assertRaises(ValueError):
+                package_installation(directory, identity, native_profiles=invalid)
+        with self.assertRaisesRegex(ValueError, "dataset installation"):
+            package_installation(directory, identity, native_profiles=["native"])
 
     def test_generated_tool_schema_matches_executable_definition(self):
         directory, identity = self.releases["tools"]

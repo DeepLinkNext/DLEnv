@@ -10,7 +10,7 @@ use serde_json::json;
 use uenv_common::ports::Cancellation;
 use uenv_common::ports::Clock;
 use uenv_common::ports::FileStore;
-use uenv_common::ports::MemoryFileStore;
+use uenv_common::test_support::MemoryFileStore;
 use uenv_common::validation::seal_plan;
 use uenv_common::validation::validate_result_for_plan;
 use uenv_contracts::ContractSchema;
@@ -74,7 +74,7 @@ impl Backend for BackendProbe {
         mark(&self.lifecycle, "backend.open");
         self.opened = true;
         self.open_timeout_ms = Some(timeout_ms);
-        Ok(json!({"session_id": "session-1"}))
+        Ok(json!({"session_id": "session-1", "backend": plan()["backend"]["implementation"]}))
     }
 
     fn freeze(&mut self, timeout_ms: u64) -> Result<()> {
@@ -84,8 +84,8 @@ impl Backend for BackendProbe {
         Ok(())
     }
 
-    fn run_harness(&mut self, _: &Value) -> Result<Value> {
-        Err(ControlError::new("HARNESS_NOT_USED"))
+    fn run_tests(&mut self, _: &Value) -> Result<Value> {
+        Err(ControlError::new("TEST_EXECUTION_NOT_USED"))
     }
 
     fn close(&mut self) -> Result<()> {
@@ -714,6 +714,78 @@ fn plan_with_test_tool() -> Value {
 }
 
 #[test]
+fn local_step_is_admitted_once_and_incomplete_or_late_calls_cannot_succeed() {
+    for late in [false, true] {
+        let p = plan_with_test_tool();
+        let schema = ContractSchema::bundled();
+        let clock = FixedClock(Cell::new(1_800_000_000_100));
+        let mut budget = BudgetEnforcer::from_dispatch(&dispatch(&p), &clock).unwrap();
+        let mut trajectory =
+            uenv_runtime::runtime::TrajectoryWriter::from_plan(&p, &schema).unwrap();
+        let mut tools = ToolHostProbe::default();
+        let mut model = ToolCallingModel::default();
+        let observation = json!({"content":[],"terminated":false,"episode_truncated":false});
+        let mut runtime = AgentRuntime::new(
+            &p,
+            &schema,
+            &clock,
+            &uenv_common::ports::NEVER_CANCELLED,
+            &mut tools,
+            &mut model,
+            &mut budget,
+            &mut trajectory,
+            &observation,
+        )
+        .unwrap();
+        let messages = json!([{"role":"user","content":[{"kind":"text","text":"test"}]}]);
+        let generation = runtime.generate(&messages).unwrap();
+        let call = &generation["tool_calls"][0];
+        let admitted = runtime.begin_step(call).unwrap();
+        assert_eq!(admitted["call"]["tool_call_id"], call["tool_call_id"]);
+        assert_eq!(runtime.usage().tool_call_count, 1);
+        assert_eq!(
+            runtime.begin_step(call).unwrap_err().code,
+            "TOOL_CALL_IN_PROGRESS"
+        );
+        assert_eq!(
+            runtime.generate(&messages).unwrap_err().code,
+            "TOOL_CALL_IN_PROGRESS"
+        );
+        assert!(runtime.require_no_pending_tool().is_err());
+        let reply = json!({"tool_call_id":call["tool_call_id"],"status":"ok",
+            "observation":observation,"output_truncated":false});
+        if late {
+            clock.0.set(clock.0.get() + 1001);
+            assert_eq!(runtime.check_rpc_active().unwrap_err().code, "TOOL_TIMEOUT");
+            assert_eq!(
+                runtime.complete_step(&reply).unwrap_err().code,
+                "TOOL_TIMEOUT"
+            );
+        } else {
+            assert_eq!(runtime.complete_step(&reply).unwrap(), reply);
+            assert_eq!(
+                runtime.complete_step(&reply).unwrap_err().code,
+                "TOOL_CALL_NOT_ADMITTED"
+            );
+        }
+        assert_eq!(runtime.usage().tool_call_count, 1);
+        drop(runtime);
+        let mut files = MemoryFileStore::default();
+        let reference = trajectory.seal(clock.unix_time_ms(), &mut files).unwrap();
+        let manifest: Value = serde_json::from_slice(&files.read(&reference).unwrap()).unwrap();
+        assert_eq!(
+            manifest["trajectory_status"],
+            if late {
+                "final_partial"
+            } else {
+                "final_complete"
+            }
+        );
+        assert_eq!(tools.executions, 0, "Worker must not execute a second copy");
+    }
+}
+
+#[test]
 fn finalization_and_scoring_use_the_reserve_without_extending_the_deadline() {
     struct SharedClock(Rc<Cell<u64>>);
     impl Clock for SharedClock {
@@ -944,7 +1016,7 @@ impl ScorerHost for ForgingScorer {
 struct NoServices;
 
 impl ScoringContext for NoServices {
-    fn run_harness(&mut self, _: &Value) -> Result<Value> {
+    fn run_tests(&mut self, _: &Value) -> Result<Value> {
         unreachable!()
     }
     fn read_artifact(&self, _: &Value) -> Result<Vec<u8>> {
@@ -958,7 +1030,7 @@ impl ScoringContext for NoServices {
 struct TimedOutServices;
 
 impl ScoringContext for TimedOutServices {
-    fn run_harness(&mut self, _: &Value) -> Result<Value> {
+    fn run_tests(&mut self, _: &Value) -> Result<Value> {
         unreachable!()
     }
     fn read_artifact(&self, _: &Value) -> Result<Vec<u8>> {
@@ -1020,7 +1092,7 @@ fn finalize_reserve_and_call_limits_are_enforced_in_rust() {
     reserve_dispatch["remaining_timeout_ms"] = plan["limits"]["finalize_reserve_ms"].clone();
     let mut budget = BudgetEnforcer::from_dispatch(&reserve_dispatch, &clock).unwrap();
     assert_eq!(
-        budget.begin_model(&clock).unwrap_err().code,
+        budget.begin_model(&clock, 1).unwrap_err().code,
         "FINALIZE_RESERVE_REACHED"
     );
 
@@ -1028,10 +1100,10 @@ fn finalize_reserve_and_call_limits_are_enforced_in_rust() {
     plan["limits"]["max_generations"] = json!(1);
     let initial_dispatch = dispatch(&plan);
     let mut budget = BudgetEnforcer::from_dispatch(&initial_dispatch, &clock).unwrap();
-    budget.begin_model(&clock).unwrap();
-    budget.finish_model(1).unwrap();
+    budget.begin_model(&clock, 1).unwrap();
+    budget.finish_model(1, 1).unwrap();
     assert_eq!(
-        budget.begin_model(&clock).unwrap_err().code,
+        budget.begin_model(&clock, 1).unwrap_err().code,
         "GENERATION_LIMIT"
     );
 
@@ -1043,7 +1115,7 @@ fn finalize_reserve_and_call_limits_are_enforced_in_rust() {
     .to_value();
     let mut budget = BudgetEnforcer::from_dispatch(&retry_dispatch, &clock).unwrap();
     assert_eq!(
-        budget.begin_model(&clock).unwrap_err().code,
+        budget.begin_model(&clock, 1).unwrap_err().code,
         "GENERATION_LIMIT"
     );
 }
@@ -1918,13 +1990,13 @@ fn invalid_metric_values_never_become_successful_scores() {
 }
 
 #[test]
-fn harness_uses_frozen_inputs_and_current_worker_budget() {
+fn test_execution_uses_frozen_inputs_and_current_worker_budget() {
     use uenv_common::ports::NEVER_CANCELLED;
     use uenv_runtime::scoring::BackendScoringContext;
-    struct HarnessBackend {
+    struct TestBackend {
         calls: Vec<Value>,
     }
-    impl Backend for HarnessBackend {
+    impl Backend for TestBackend {
         fn open(&mut self, _: &Value, _: Option<&Value>, _: bool, _: u64) -> Result<Value> {
             unreachable!()
         }
@@ -1934,7 +2006,7 @@ fn harness_uses_frozen_inputs_and_current_worker_budget() {
         fn close(&mut self) -> Result<()> {
             Ok(())
         }
-        fn run_harness(&mut self, request: &Value) -> Result<Value> {
+        fn run_tests(&mut self, request: &Value) -> Result<Value> {
             self.calls.push(request.clone());
             Ok(json!({}))
         }
@@ -1943,7 +2015,7 @@ fn harness_uses_frozen_inputs_and_current_worker_budget() {
         "private_data":{"schema_ref":"urn:test:private", "data":{"evaluation_plan":{"timeout_ms":400}}}});
     let mut request = input.clone();
     request["remaining_timeout_ms"] = json!(9999);
-    let mut backend = HarnessBackend { calls: vec![] };
+    let mut backend = TestBackend { calls: vec![] };
     let clock = FixedClock(Cell::new(100));
     let files = MemoryFileStore::default();
     {
@@ -1955,20 +2027,20 @@ fn harness_uses_frozen_inputs_and_current_worker_budget() {
             1000,
             &input,
         );
-        context.run_harness(&request).unwrap();
+        context.run_tests(&request).unwrap();
         clock.0.set(900);
-        context.run_harness(&request).unwrap();
+        context.run_tests(&request).unwrap();
         for field in ["final_answer", "private_data", "state"] {
             let mut changed = request.clone();
             changed[field] = json!({});
             assert_eq!(
-                context.run_harness(&changed).unwrap_err().code,
-                "HARNESS_INPUT_MISMATCH"
+                context.run_tests(&changed).unwrap_err().code,
+                "TEST_EXECUTION_INPUT_MISMATCH"
             );
         }
         clock.0.set(1000);
         assert_eq!(
-            context.run_harness(&request).unwrap_err().code,
+            context.run_tests(&request).unwrap_err().code,
             "SCORER_TIMEOUT"
         );
     }
@@ -2182,7 +2254,22 @@ fn scoring_evidence_must_be_readable_in_this_attempt() {
     request["trajectory_ref"] = files
         .put_bytes(b"unused checkpoint", "application/json")
         .unwrap();
-    for (reference, accepted) in [(own, true), (foreign, false)] {
+    let private = files
+        .put_bytes(b"this attempt ground truth", "text/plain")
+        .unwrap();
+    request["private_data"] = plan["private_data"].clone();
+    request["private_data"]["data"]["material"] = private.clone();
+    let state_file = files
+        .put_bytes(b"validated environment state", "text/plain")
+        .unwrap();
+    request["state"] =
+        json!({"schema_ref":"uenv://schemas/vnext/EmptyConfig","data":{"file":state_file}});
+    for (reference, accepted) in [
+        (own, true),
+        (state_file, true),
+        (foreign, false),
+        (private, false),
+    ] {
         let mut backend = BackendProbe::default();
         let mut context = BackendScoringContext::new(
             &mut backend,
@@ -2256,4 +2343,220 @@ fn invalid_tool_arguments_return_recorded_feedback_and_allow_next_generation() {
     let manifest: Value =
         serde_json::from_slice(&files.read(&result["trajectory_ref"]).unwrap()).unwrap();
     assert_eq!(manifest["trajectory_status"], "final_complete");
+}
+
+#[test]
+fn raw_model_evidence_does_not_grant_file_access() {
+    let schema = ContractSchema::bundled();
+    let mut p = plan();
+    p["scoring"] = json!({"enabled":false});
+    p["purpose"] = json!("trajectory_collection");
+    p.as_object_mut().unwrap().remove("private_data");
+    p = seal_plan(&p).unwrap();
+    let mut files = MemoryFileStore::default();
+    let foreign = files
+        .put_bytes(b"private material from another episode", "text/plain")
+        .unwrap();
+    struct Model(Value);
+    impl ModelProvider for Model {
+        fn generate(&mut self, r: &Value) -> Result<Value> {
+            Ok(
+                json!({"generation_id":r["generation_id"],"model_id":r["model"]["model_id"],"source":r["model"]["source"],"messages":r["messages"],"response":[{"kind":"text","text":"5"}],"output_token_count":1,"finish_reason":"length","duration_ms":1,"raw_response":{"untrusted":self.0}}),
+            )
+        }
+    }
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let result = EpisodeSupervisor::new(&schema, &clock, capabilities(&p))
+        .execute(
+            &dispatch(&p),
+            &mut AgentProbe::default(),
+            &mut EnvironmentProbe::default(),
+            None,
+            &mut BackendProbe::default(),
+            &mut ToolHostProbe::default(),
+            &mut Model(foreign.clone()),
+            &mut files,
+        )
+        .unwrap();
+    assert_eq!(result["execution_status"], "completed");
+    let refs = uenv_common::trajectory::result_references(&result, &files, &schema).unwrap();
+    assert!(!refs.contains(&foreign));
+}
+
+#[test]
+fn failed_generation_keeps_reserved_token_budget() {
+    let schema = ContractSchema::bundled();
+    let mut p = plan();
+    p["limits"]["max_generations"] = json!(2);
+    p["limits"]["max_total_output_tokens"] = json!(10);
+    p["model"]["generation"]["max_output_tokens"] = json!(10);
+    p = seal_plan(&p).unwrap();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let mut budget = BudgetEnforcer::from_dispatch(&dispatch(&p), &clock).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut trace =
+        uenv_runtime::runtime::TrajectoryWriter::with_spool(&p, &schema, temp.path()).unwrap();
+    struct Lost(Vec<Value>);
+    impl ModelProvider for Lost {
+        fn generate(&mut self, r: &Value) -> Result<Value> {
+            self.0.push(r.clone());
+            Err(ControlError::new("MODEL_RESPONSE_INVALID"))
+        }
+    }
+    let mut model = Lost(vec![]);
+    let mut tools = ToolHostProbe::default();
+    let initial = json!({"content":[],"terminated":false,"episode_truncated":false});
+    {
+        let mut runtime = AgentRuntime::new(
+            &p,
+            &schema,
+            &clock,
+            &uenv_common::ports::NEVER_CANCELLED,
+            &mut tools,
+            &mut model,
+            &mut budget,
+            &mut trace,
+            &initial,
+        )
+        .unwrap();
+        let messages = json!([{"role":"user","content":[{"kind":"text","text":"generate"}]}]);
+        assert!(runtime.generate(&messages).is_err());
+        assert!(runtime.generate(&messages).is_err());
+    }
+    assert_eq!(model.0.len(), 1);
+    assert_eq!(model.0[0]["model"]["generation"]["max_output_tokens"], 10);
+    assert_eq!(budget.usage().output_token_count, 10);
+    let spool = uenv_runtime::event_spool::EventSpool::open(temp.path(), &p).unwrap();
+    assert_eq!(
+        spool
+            .recovered_usage(&dispatch(&p)["consumed_usage"])
+            .unwrap(),
+        budget.usage().to_value()
+    );
+}
+
+#[test]
+fn public_files_need_attempt_grants_before_entering_the_trajectory() {
+    struct FileEnvironment(Value, bool, bool);
+    impl EnvironmentHost for FileEnvironment {
+        fn can_read_artifact(&self, reference: &Value) -> Result<bool> {
+            Ok(self.1 && reference == &self.0)
+        }
+        fn prepare(&mut self, _: &Value, _: &Value, _: &Value, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn reset(&mut self, _: &Value, _: u64, _: u64) -> Result<Value> {
+            Ok(
+                json!({"content": if self.2 {json!([{"kind":"artifact","artifact":self.0}])} else {json!([])}, "terminated":false,"episode_truncated":false}),
+            )
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    struct FileModel(Value, bool);
+    impl ModelProvider for FileModel {
+        fn generate(&mut self, request: &Value) -> Result<Value> {
+            if self.1 {
+                let mut event = ModelProbe::default().generate(request)?;
+                event["response"] = json!([{"kind":"artifact","artifact":self.0}]);
+                Ok(event)
+            } else {
+                ToolCallingModel::default().generate(request)
+            }
+        }
+    }
+    struct FileTools(ToolHostProbe, Value, bool, bool);
+    impl ToolHost for FileTools {
+        fn can_read_artifact(&self, reference: &Value) -> Result<bool> {
+            Ok(self.2 && reference == &self.1)
+        }
+        fn prepare(&mut self, t: &[Value], s: &Value, ms: u64) -> Result<Vec<Value>> {
+            self.0.prepare(t, s, ms)
+        }
+        fn validate_call(&self, b: &Value, c: &Value) -> Result<()> {
+            self.0.validate_call(b, c)
+        }
+        fn call_tool(&mut self, b: &Value, c: &Value) -> Result<Value> {
+            let mut result = self.0.call_tool(b, c)?;
+            if self.3 {
+                result["raw_output_ref"] = self.1.clone();
+            } else {
+                result["observation"]["content"] = json!([{"kind":"artifact","artifact":self.1}]);
+            }
+            Ok(result)
+        }
+        fn freeze(&mut self, ms: u64) -> Result<()> {
+            self.0.freeze(ms)
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    struct FileAgent;
+    impl AgentHost for FileAgent {
+        fn prepare(&mut self, _: &Value, tools: &[Value], _: &str, _: u64) -> Result<Vec<Value>> {
+            Ok(tools.to_vec())
+        }
+        fn run_agent(
+            &mut self,
+            _: &Value,
+            observation: &Value,
+            runtime: &mut AgentRuntime<'_>,
+            _: u64,
+        ) -> Result<Value> {
+            let event =
+                runtime.generate(&json!([{"role":"user","content":observation["content"]}]))?;
+            if let Some(calls) = event["tool_calls"].as_array() {
+                runtime.step(&calls[0])?;
+            }
+            Ok(event["response"].clone())
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    for source in ["reset", "generation", "tool_result", "raw_output"] {
+        for granted in [false, true] {
+            let schema = ContractSchema::bundled();
+            let mut p = plan_with_test_tool();
+            p["purpose"] = json!("trajectory_collection");
+            p["scoring"] = json!({"enabled":false});
+            p.as_object_mut().unwrap().remove("private_data");
+            let p = seal_plan(&p).unwrap();
+            let mut files = MemoryFileStore::default();
+            let reference = files
+                .put_bytes(b"requires an attempt grant", "text/plain")
+                .unwrap();
+            let clock = FixedClock(Cell::new(1_800_000_000_100));
+            let result = EpisodeSupervisor::new(&schema, &clock, capabilities(&p))
+                .execute(
+                    &dispatch(&p),
+                    &mut FileAgent,
+                    &mut FileEnvironment(reference.clone(), granted, source == "reset"),
+                    None,
+                    &mut BackendProbe::default(),
+                    &mut FileTools(
+                        ToolHostProbe::default(),
+                        reference.clone(),
+                        granted,
+                        source == "raw_output",
+                    ),
+                    &mut FileModel(reference.clone(), source == "generation"),
+                    &mut files,
+                )
+                .unwrap();
+            assert_eq!(
+                result["execution_status"],
+                if granted { "completed" } else { "failed" },
+                "{source}: {result}"
+            );
+            if !granted {
+                assert_eq!(result["error"]["code"], "OUTPUT_ARTIFACT_ACCESS_DENIED");
+            }
+            let references =
+                uenv_common::trajectory::result_references(&result, &files, &schema).unwrap();
+            assert_eq!(references.contains(&reference), granted, "{source}");
+        }
+    }
 }

@@ -37,7 +37,7 @@
     },
     "evaluation_plan": {
       "$ref": "uenv://schemas/vnext/EvaluationPlan",
-      "description": "Only harness execution configuration"
+      "description": "Only test execution configuration"
     }
   },
   "required": [

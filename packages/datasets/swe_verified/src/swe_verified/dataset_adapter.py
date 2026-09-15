@@ -167,25 +167,8 @@ def prepare_row(source, adapter):
         row[canonical] = tests
     if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", row["base_commit"]):
         raise ValueError("SWE_REQUIRES_EXACT_BASE_COMMIT")
-    runtime = sample_runtime(row)
-    if runtime is None and variant in ("verified", "lite"):
-        row["runtime"] = {
-            "image": "swebench/sweb.eval.x86_64."
-            + row["instance_id"].replace("__", "_1776_")
-            + ":latest"
-        }
-    elif runtime is None and variant == "smith":
-        instance = row["instance_id"]
-        owner, separator, rest = instance.partition("__")
-        parts = rest.split(".")
-        suffix = (
-            owner + "_1776_" + parts[0] + "." + parts[1][:8]
-            if separator and len(parts) > 1 and parts[0] and parts[1]
-            else instance.replace("__", "_1776_")
-        )
-        row["runtime"] = {
-            "image": ("swebench/swesmith.x86_64." + suffix + ":latest").lower()
-        }
+    # Image identities are supplied with the published sample or package.
+    # Never derive a mutable tag while preparing an execution request.
     if "setup_argv" in row and row.get("setup_cmd"):
         raise ValueError("CONFLICTING_SWE_PROVISION_CONFIGURATION")
     row.setdefault(

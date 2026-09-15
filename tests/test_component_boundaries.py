@@ -42,6 +42,32 @@ class ComponentBoundaries(unittest.TestCase):
                             dependency.replace("-", "_") + "::", text, str(path)
                         )
 
+    def test_server_has_no_task_image_execution_or_resolution(self):
+        server = ROOT / "crates/uenv-server/src"
+        self.assertFalse((server / "infrastructure/image_resolver.rs").exists())
+        for path in server.rglob("*.rs"):
+            production = path.read_text().split("#[cfg(test)]", 1)[0]
+            for forbidden in ('image_resolver', 'ready_images', 'image_source',
+                              'uenv_common::process', '["image"]', 'RuntimeKind::'):
+                self.assertNotIn(forbidden, production, str(path))
+
+    def test_common_excludes_service_lifecycle_and_execution_settings(self):
+        common = ROOT / "crates/uenv-common/src"
+        for old in ("installation.rs", "worker_cgroup.rs", "process.rs"):
+            self.assertFalse((common / old).exists())
+        for path in common.rglob("*.rs"):
+            if path.name == "test_support.rs":
+                continue
+            source = path.read_text().split("#[cfg(test)]", 1)[0]
+            for name in ("clear_acknowledged_spool", "spool_root", "bind_server",
+                         "verify_actual_tools", "native_profiles", "default_runtime",
+                         "RuntimeKind", "MemoryFileStore"):
+                self.assertNotIn(name, source, str(path))
+        launcher = (ROOT / "crates/uenv-server/src/infrastructure/deployment/systemd_host.rs").read_text()
+        self.assertIn('"--delegate-cgroup"', launcher)
+        self.assertNotIn("worker_cgroup", launcher)
+        self.assertNotIn("cgroup.subtree_control", launcher)
+
     def test_sdk_and_components_do_not_import_worker_or_bridge(self):
         roots = [ROOT / "python/uenv_sdk/src", ROOT / "packages"]
         for root in roots:

@@ -54,18 +54,18 @@ def main(argv=None):
     )
     index.add_argument("directory", type=Path)
     index.add_argument("--component", required=True, type=Path)
-    index.add_argument(
-        "--native-profile",
-        action="append",
-        default=[],
-        help="Process profile already verified by the administrator",
-    )
     location = operations.add_parser(
         "location", help="Export verified Worker package identity and runtime path"
     )
     location.add_argument("directory", type=Path)
     location.add_argument("--component", required=True, type=Path)
     location.add_argument("--runtime-directory", required=True, type=Path)
+    location.add_argument(
+        "--native-profile",
+        action="append",
+        default=[],
+        help="Process profile already verified by the administrator",
+    )
     data = commands.add_parser(
         "data", help="Publish normalized JSONL or fetch a fixed sample selection"
     )
@@ -106,11 +106,11 @@ def main(argv=None):
         component = json.loads(args.component.read_text(encoding="utf-8"))
         if args.operation == "location":
             result = package_installation(
-                args.directory, component, runtime_directory=args.runtime_directory
+                args.directory, component, runtime_directory=args.runtime_directory, native_profiles=args.native_profile
             )
         elif args.operation == "index":
             result = package_catalog(
-                args.directory, component, native_profiles=args.native_profile
+                args.directory, component
             )
         else:
             hub = HubClient(args.hub, token=os.environ.get("UENV_HUB_TOKEN"))

@@ -63,7 +63,7 @@ pub enum DeploymentConfiguration {
     },
     Kubernetes {
         namespace: String,
-        image: String,
+        container_template: Value,
         service_account: String,
         storage_class: String,
         #[serde(default = "default_worker_port")]
@@ -151,7 +151,7 @@ pub enum WorkerLocation {
     },
     Kubernetes {
         namespace: String,
-        image: String,
+        container_template: Value,
         service_account: String,
         storage_class: String,
         worker_port: u16,
@@ -367,7 +367,7 @@ pub fn validate(
         }
         DeploymentConfiguration::Kubernetes {
             namespace,
-            image,
+            container_template,
             service_account,
             storage_class,
             worker_port,
@@ -395,10 +395,10 @@ pub fn validate(
                 || !dns_name(service_account)
                 || !dns_name(storage_class)
                 || *worker_port == 0
-                || !image.contains("@sha256:")
-                || image.rsplit_once("@sha256:").is_none_or(|(_, digest)| {
-                    digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
+                || !container_template.is_object()
+                || container_template
+                    .as_object()
+                    .is_some_and(|fields| fields.is_empty())
                 || api_server
                     .as_ref()
                     .is_some_and(|url| !url.starts_with("https://"))
