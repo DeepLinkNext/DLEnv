@@ -67,7 +67,7 @@ def create_scorer():
 
 
 def create_agent():
-    from .component_host import ComponentHost
+    from .task_host import TaskHost
     from .environment_host import EnvironmentHost
 
     config = settings()
@@ -81,7 +81,7 @@ def create_agent():
     for name, entrypoint in config.get("native_factories", {}).items():
         value = agent_release["tools"][entrypoint.split(":")[1]]
         native[name] = getattr(value, "native_factory", None) or value
-    return ComponentHost(
+    return TaskHost(
         registry(config),
         definitions(loaded, config, None),
         native_factories=native,

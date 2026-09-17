@@ -1,6 +1,8 @@
 """Dataset additions need no second system registration or preparation path."""
 
 import ast
+import hashlib
+import json
 import unittest
 from pathlib import Path
 
@@ -11,6 +13,54 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DatasetPackageOwnership(unittest.TestCase):
+    def test_contract_fixtures_match_package_versions_and_content(self):
+        """An author-package release must not leave runnable fixtures stale."""
+        fixtures = ROOT / "tests/fixtures/contracts"
+        versions = {
+            load_package(p.parent)["declaration"]["id"]:
+            load_package(p.parent)["declaration"]["version"]
+            for p in (ROOT / "packages/datasets").glob("*/dataset.yaml")
+        }
+
+        def digest(value):
+            content = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+            return "sha256:" + hashlib.sha256(content).hexdigest()
+
+        manifests = {}
+        for path in (fixtures / "packages").glob("*/manifest.json"):
+            manifest = json.loads(path.read_text())
+            if manifest["id"] not in versions:
+                continue
+            self.assertEqual(manifest["version"], versions[manifest["id"]], str(path))
+            manifests[manifest["id"]] = digest(manifest)
+            for reference in manifest["schemas"]:
+                content = (path.parent / reference["uri"]).read_bytes()
+                self.assertEqual(reference["size_bytes"], len(content), str(path))
+                self.assertEqual(reference["digest"], "sha256:" + hashlib.sha256(content).hexdigest(), str(path))
+
+        def check(value):
+            if isinstance(value, list):
+                for item in value:
+                    check(item)
+            elif isinstance(value, dict):
+                if value.get("id") in versions and "version" in value:
+                    self.assertEqual(value["version"], versions[value["id"]])
+                    if "digest" in value:
+                        self.assertEqual(value["digest"], manifests[value["id"]])
+                if "input_digest" in value and "input" in value:
+                    self.assertEqual(value["input_digest"], digest(value["input"]))
+                if "plan_digest" in value:
+                    self.assertEqual(value["plan_digest"], digest({k: v for k, v in value.items() if k != "plan_digest"}))
+                for item in value.values():
+                    check(item)
+            elif isinstance(value, str) and value.startswith("uenv://packages/datasets/"):
+                dataset, version, _ = value.removeprefix("uenv://packages/").rsplit("/", 2)
+                self.assertEqual(version, versions[dataset])
+
+        for path in fixtures.rglob("*.json"):
+            with self.subTest(fixture=path.relative_to(fixtures)):
+                check(json.loads(path.read_text()))
+
     def test_all_packages_are_self_contained_and_use_the_author_template(self):
         packages = ROOT / "packages/datasets"
         names = {p.name for p in packages.iterdir() if (p / "dataset.yaml").is_file()}

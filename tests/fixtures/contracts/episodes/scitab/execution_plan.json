@@ -12,7 +12,7 @@
     },
     "sample_id": "demo-scitab",
     "input": {
-      "schema_ref": "uenv://packages/datasets/scitab/1.0.0/ScitabInput",
+      "schema_ref": "uenv://packages/datasets/scitab/1.0.1/ScitabInput",
       "data": {
         "claim": "A exceeds B.",
         "paper": "Synthetic paper",
@@ -31,11 +31,11 @@
         ]
       }
     },
-    "input_digest": "sha256:7aa329d2b04179abdd1f14dcf9fdf94931960d0169c1e1e7728666a28ea7ebb5"
+    "input_digest": "sha256:86df9177cf646a70a48038ffaf712d134424ee58493d6684d76d5275e64e2ce3"
   },
   "seed": 0,
   "private_data": {
-    "schema_ref": "uenv://packages/datasets/scitab/1.0.0/ScitabPrivateData",
+    "schema_ref": "uenv://packages/datasets/scitab/1.0.1/ScitabPrivateData",
     "data": {
       "answer": "supports"
     }
@@ -74,8 +74,8 @@
   },
   "dataset_package": {
     "id": "datasets/scitab",
-    "version": "1.0.0",
-    "digest": "sha256:bc0b3a298aa3d2624be1094696d9606450541547ec0a1858e4a1a965d3db5757"
+    "version": "1.0.1",
+    "digest": "sha256:e51a0a7257f0f98540ab208a969d8163f561368e22d0e704e8a4d4db503c36ab"
   },
   "agent": {
     "implementation": {
@@ -115,5 +115,5 @@
   "required_capabilities": [],
   "internet_access": false,
   "deadline_at_ms": 1800000300000,
-  "plan_digest": "sha256:82dd426e3ba6c8be7bb93af7b3f26bc7a3f2615322e5d85bdcd9951c5d69f146"
+  "plan_digest": "sha256:4646e142b476afbe8e597e7e5c1114861a807d2202ee0ee0994ae0f95ba484fc"
 }

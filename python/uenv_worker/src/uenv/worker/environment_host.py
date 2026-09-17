@@ -1,4 +1,4 @@
-"""Environment lifecycle inside the task process; ComponentHost owns tools."""
+"""Environment lifecycle inside the task process; TaskHost owns tools."""
 
 from uenv.sdk import task_from_wire, to_wire
 
@@ -12,7 +12,7 @@ class EnvironmentHost:
         self.package, self.component, self.registry = package, component, registry
         self.session, self.artifacts = session, artifacts
         self.environment = None
-        self.tools = None  # Assigned the one task ToolHost by ComponentHost.
+        self.tools = None  # Assigned the one task ToolHost by TaskHost.
         self._reset = False
         self._closed = False
 

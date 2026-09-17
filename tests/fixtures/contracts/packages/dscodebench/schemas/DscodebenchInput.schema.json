@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/dscodebench/1.0.0/DscodebenchInput",
+  "$id": "uenv://packages/datasets/dscodebench/1.0.1/DscodebenchInput",
   "title": "DscodebenchInput",
   "description": "Model-visible DSCodeBench problem.",
   "type": "object",

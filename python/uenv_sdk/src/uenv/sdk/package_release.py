@@ -79,8 +79,17 @@ def _artifact(path, root, media_type):
 def _sync_tree(root):
     for path in root.rglob("*"):
         if path.is_file():
-            with path.open("rb") as stream:
-                os.fsync(stream.fileno())
+            # Windows _commit/fsync requires a writable file descriptor. This
+            # is the private staging tree, never an already published bundle.
+            mode = path.stat().st_mode
+            try:
+                if os.name == "nt":
+                    path.chmod(mode | stat.S_IWRITE)
+                with path.open("r+b" if os.name == "nt" else "rb") as stream:
+                    os.fsync(stream.fileno())
+            finally:
+                if os.name == "nt":
+                    path.chmod(mode)
     # Persist child directory entries before making the root visible.
     if os.name == "posix":
         for path in sorted(
@@ -343,7 +352,7 @@ def load_release(directory, component):
     def symbol(reference):
         value = load_symbol(reference)
         filename = inspect.getfile(value)
-        if not filename.startswith(str(wheel) + "/"):
+        if not Path(filename).is_relative_to(wheel):
             # Shared SDK models are allowed; component classes must be in wheel.
             if not (
                 isinstance(value, type)
@@ -408,7 +417,7 @@ def load_release(directory, component):
         elif definition.native_factory is not None:
             raise ValueError("UNDECLARED_NATIVE_TOOL")
         module = sys.modules[tool["entrypoint"].split(":")[0]]
-        if not module.__file__.startswith(str(wheel) + "/"):
+        if not Path(module.__file__).is_relative_to(wheel):
             raise ValueError("PACKAGE_TOOL_ORIGIN_MISMATCH")
         if (
             not isinstance(definition, ToolDefinition)

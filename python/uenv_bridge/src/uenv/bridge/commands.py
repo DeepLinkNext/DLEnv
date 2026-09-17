@@ -70,28 +70,182 @@ def main(argv=None):
         "data", help="Publish normalized JSONL or fetch a fixed sample selection"
     )
     data_operations = data.add_subparsers(dest="operation", required=True)
+    browse = data_operations.add_parser("list", help="列出有权查看的数据版本和样本数量")
+    browse.add_argument("--search", default="", help="按数据集 ID 搜索")
+    preview = data_operations.add_parser(
+        "preview", help="分页预览样本，不导出整个数据集"
+    )
+    preview.add_argument("id", help="数据集 ID；从 data list 中选择")
+    preview.add_argument("--revision", required=True, help="明确的数据版本")
+    preview.add_argument("--split", required=True, help="数据划分，例如 train 或 test")
+    preview.add_argument("--subset", default="", help="数据子集；未划分时省略")
+    preview.add_argument("--offset", type=int, default=0)
+    preview.add_argument("--limit", type=int, default=5)
+    preview.add_argument(
+        "--include-private", action="store_true", help="同时显示有权读取的评分材料"
+    )
+    preview.add_argument("--full", action="store_true", help="不截短长文本")
+    preview.add_argument(
+        "--json", action="store_true", help="输出 JSONL；默认不包含评分材料"
+    )
     data_publish = data_operations.add_parser("publish")
-    data_publish.add_argument("--hub", required=True)
     data_publish.add_argument("--dataset", required=True, type=Path)
-    data_publish.add_argument("--samples", required=True, action="append", type=Path)
+    data_publish.add_argument("--samples", action="append", type=Path)
     data_publish.add_argument("--schema", action="append", default=[], type=Path)
+    data_publish.add_argument(
+        "--package",
+        type=Path,
+        help="Author dataset package; builds code and generates schemas",
+    )
+    data_publish.add_argument(
+        "--source",
+        action="append",
+        type=Path,
+        help="原始数据文件，可重复指定；由数据集 Adapter 读取和转换",
+    )
+    data_publish.add_argument(
+        "--artifact",
+        action="append",
+        default=[],
+        type=Path,
+        help="Explicit local attachment file",
+    )
     data_fetch = data_operations.add_parser("fetch")
-    data_fetch.add_argument("--hub", required=True)
-    data_fetch.add_argument("--selection", required=True, type=Path)
+    selection_group = data_fetch.add_mutually_exclusive_group(required=True)
+    selection_group.add_argument("--selection", type=Path)
+    selection_group.add_argument(
+        "--dataset", type=Path, help="Stream the entire fixed revision"
+    )
+    data_fetch.add_argument("--cache", type=Path)
+    prefetch = data_operations.add_parser(
+        "prefetch", help="Cache a fixed revision before training"
+    )
+    prefetch.add_argument("--dataset", required=True, type=Path)
+    prefetch.add_argument("--cache", required=True, type=Path)
+    prefetch.add_argument("--attachments", action="store_true")
+    info = data_operations.add_parser(
+        "info", help="Show data and selected code versions together"
+    )
+    info.add_argument("id", nargs="?", help="数据集 ID")
+    info.add_argument("--id", dest="legacy_id", help=argparse.SUPPRESS)
+    info.add_argument("--package-id", help="按需额外查看指定代码包；不表示绑定或兼容")
+    for command in (browse, info):
+        command.add_argument("--offset", type=int, default=0)
+        command.add_argument("--limit", type=int, default=100)
+        command.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    for command in (browse, info, preview, data_publish, data_fetch, prefetch):
+        command.add_argument(
+            "--hub",
+            default=os.environ.get("UENV_HUB_URL"),
+            required=not bool(os.environ.get("UENV_HUB_URL")),
+            help="Hub 地址；也可用 UENV_HUB_URL 统一设置",
+        )
     args = parser.parse_args(argv)
     if args.command == "data":
         from uenv.sdk.hub import HubClient
         from uenv.sdk.package_loader import load_yaml
 
-        hub = HubClient(args.hub, token=os.environ.get("UENV_HUB_TOKEN"))
+        hub = HubClient(
+            args.hub,
+            token=os.environ.get("UENV_HUB_TOKEN"),
+            cache=getattr(args, "cache", None),
+        )
+        if args.operation in {"list", "info"}:
+            from .data_output import format_dataset_list
+
+            identity = None
+            if args.operation == "info":
+                if args.id and args.legacy_id:
+                    parser.error("不要同时使用位置参数和 --id")
+                identity = args.id or args.legacy_id
+                if not identity:
+                    parser.error("data info 需要数据集 ID；先运行 data list 查看")
+            result = hub.list_datasets(
+                id=identity,
+                search=getattr(args, "search", ""),
+                offset=args.offset,
+                limit=args.limit,
+            )
+            if getattr(args, "package_id", None):
+                result["packages"] = hub.list_releases(
+                    "package", args.package_id, offset=args.offset, limit=args.limit
+                )
+            print(
+                json.dumps(result, ensure_ascii=False)
+                if args.json
+                else format_dataset_list(result, identity)
+            )
+            return
+        if args.operation == "preview":
+            from .data_output import format_sample
+
+            dataset = dict(
+                id=args.id, revision=args.revision, split=args.split, subset=args.subset
+            )
+            rows = hub.samples(dataset, offset=args.offset, limit=args.limit)
+            for row in rows:
+                if not args.include_private:
+                    row = {
+                        key: value
+                        for key, value in row.items()
+                        if key != "private_data"
+                    }
+                print(
+                    json.dumps(row, ensure_ascii=False)
+                    if args.json
+                    else format_sample(row, full=args.full)
+                )
+            if not args.json:
+                print(f"显示 {len(rows)} 条样本，从第 {args.offset + 1} 条开始。")
+                if len(rows) == args.limit:
+                    print(
+                        f"可用 --offset {args.offset + len(rows)} 继续读取（下一页可能为空）。"
+                    )
+                if not args.include_private:
+                    print("评分材料默认隐藏；需要时使用 --include-private。")
+            return
         if args.operation == "publish":
+            if bool(args.samples) == bool(args.source):
+                parser.error("Choose --source or --samples")
+            if args.source and not args.package:
+                parser.error("--source requires --package (the dataset Adapter)")
+            if args.package and args.schema:
+                parser.error(
+                    "--package generates schemas; do not also provide --schema"
+                )
+            if args.package:
+                result = hub.publish_dataset(
+                    args.package,
+                    load_yaml(args.dataset),
+                    args.source or args.samples,
+                    normalized=bool(args.samples),
+                    artifact_files=args.artifact,
+                )
+                print(json.dumps(result, ensure_ascii=False))
+                return
+            artifacts = [hub.upload(path) for path in args.artifact]
             print(
                 json.dumps(
                     hub.publish_data(
-                        load_yaml(args.dataset), args.samples, schemas=args.schema
+                        load_yaml(args.dataset),
+                        args.samples,
+                        schemas=args.schema,
+                        artifacts=artifacts,
                     )
                 )
             )
+        elif args.operation == "prefetch":
+            print(
+                json.dumps(
+                    hub.prefetch_data(
+                        load_yaml(args.dataset), attachments=args.attachments
+                    ),
+                    ensure_ascii=False,
+                )
+            )
+        elif args.dataset:
+            for row in hub.iter_samples(load_yaml(args.dataset)):
+                print(json.dumps(row, ensure_ascii=False))
         else:
             selection = load_yaml(args.selection)
             from uenv.sdk import SchemaRegistry
@@ -106,12 +260,13 @@ def main(argv=None):
         component = json.loads(args.component.read_text(encoding="utf-8"))
         if args.operation == "location":
             result = package_installation(
-                args.directory, component, runtime_directory=args.runtime_directory, native_profiles=args.native_profile
+                args.directory,
+                component,
+                runtime_directory=args.runtime_directory,
+                native_profiles=args.native_profile,
             )
         elif args.operation == "index":
-            result = package_catalog(
-                args.directory, component
-            )
+            result = package_catalog(args.directory, component)
         else:
             hub = HubClient(args.hub, token=os.environ.get("UENV_HUB_TOKEN"))
             if args.operation == "publish":

@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 from uenv.sdk import SchemaRegistry, tool, Observation, text_part
 from uenv.worker.session import SandboxSession as Session
-from uenv.worker.component_host import ComponentHost
+from uenv.worker.task_host import TaskHost
 from uenv.worker.environment_host import EnvironmentHost
 from uenv.worker.scorer_host import ScorerHost
 from uenv.worker.model_host import ModelHost
@@ -98,7 +98,7 @@ def create_agent():
     package = load_package(
         Path(__file__).resolve().parents[3] / "packages/agents/plain_agent"
     )
-    return ComponentHost(
+    return TaskHost(
         registry(),
         {"tools/add": definition},
         agent_types={"agents/plain": package["agent"]},

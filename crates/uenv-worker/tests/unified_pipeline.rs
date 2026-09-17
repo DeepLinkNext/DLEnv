@@ -87,7 +87,7 @@ fn run_episode(with_tools: bool, scope: &str) {
         command
             .args([
                 "-m",
-                "uenv.worker.component_host",
+                "uenv.worker.task_host",
                 &format!("pipeline_components:create_{role}"),
             ])
             .env("PYTHONPATH", &paths)

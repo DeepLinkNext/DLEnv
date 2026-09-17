@@ -12,7 +12,7 @@
     },
     "sample_id": "demo-pubmedqa",
     "input": {
-      "schema_ref": "uenv://packages/datasets/pubmedqa/1.0.0/PubmedqaInput",
+      "schema_ref": "uenv://packages/datasets/pubmedqa/1.0.1/PubmedqaInput",
       "data": {
         "instruction": "Does the provided abstract support the statement?",
         "contexts": [
@@ -20,13 +20,13 @@
         ]
       }
     },
-    "input_digest": "sha256:1ade3f8f79574b65e697961b7c8ae3169e493dfe17bc573b4c353e3382d2b08c"
+    "input_digest": "sha256:5cba1ddfd34abddbbd4316028e076c51324f5f0627080dc7b01ec0b174779008"
   },
   "seed": 0,
   "sample_index": 0,
   "batch_id": "batch-pubmedqa",
   "private_data": {
-    "schema_ref": "uenv://packages/datasets/pubmedqa/1.0.0/PubmedqaPrivateData",
+    "schema_ref": "uenv://packages/datasets/pubmedqa/1.0.1/PubmedqaPrivateData",
     "data": {
       "answer": "maybe"
     }

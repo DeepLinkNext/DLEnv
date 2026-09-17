@@ -1,12 +1,12 @@
 {
   "id": "datasets/swe-verified",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "entrypoints": {
     "dataset_adapter": "swe_verified.dataset_adapter:SweVerifiedAdapter",
     "environment": "swe_verified.environment:SweVerifiedEnvironment",
     "scorer": "swe_verified.scorer:SweVerifiedScorer"
   },
-  "task_schema": "uenv://packages/datasets/swe-verified/1.0.0/SweVerifiedInput",
+  "task_schema": "uenv://packages/datasets/swe-verified/1.0.1/SweVerifiedInput",
   "config_schemas": {
     "environment": "uenv://schemas/vnext/EmptyConfig",
     "scorer": "uenv://schemas/vnext/EmptyConfig"
@@ -20,17 +20,17 @@
   "provided_tools": [],
   "schemas": [
     {
-      "uri": "generated/packages/swe_verified/schemas/SweVerifiedInput.schema.json",
-      "digest": "sha256:a797da3e8ef55cb40f2c42b0d24f40a7cbd3ba546254073a00c7a1dfe7f526bb",
+      "uri": "schemas/SweVerifiedInput.schema.json",
+      "digest": "sha256:32e22170f51351f282bca2bd054a3c3253f7b36c11bae2565764bae772b54a73",
       "size_bytes": 1099,
       "media_type": "application/schema+json"
     },
     {
-      "uri": "generated/packages/swe_verified/schemas/SweVerifiedPrivateData.schema.json",
-      "digest": "sha256:a9f7e48a4f2c4f963bfc82c8b5b045380c8ce4f626b6c94bfbfbd560a71a0686",
+      "uri": "schemas/SweVerifiedPrivateData.schema.json",
+      "digest": "sha256:fad749660f94126b05d77311e7dd54aabd4ba262bc5a85d006846208e24c3861",
       "size_bytes": 1274,
       "media_type": "application/schema+json"
     }
   ],
-  "private_schema": "uenv://packages/datasets/swe-verified/1.0.0/SweVerifiedPrivateData"
+  "private_schema": "uenv://packages/datasets/swe-verified/1.0.1/SweVerifiedPrivateData"
 }

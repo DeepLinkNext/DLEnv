@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/swe-pro/1.0.0/SweProInput",
+  "$id": "uenv://packages/datasets/swe-pro/1.0.1/SweProInput",
   "title": "SweProInput",
   "description": "Model-visible SWE-bench Pro task.",
   "type": "object",

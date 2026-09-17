@@ -41,7 +41,7 @@ class DscodebenchScoringTests(unittest.TestCase):
     def evaluate(self, candidate, generator, reference="def solve(x): return x"):
         self.requests = []
 
-        def run_program(*, argv, files):
+        def run_program(*, argv, files, output_files):
             # Local protocol regression only. Linux sandbox isolation is tested
             # separately by the real Backend, never by this subprocess helper.
             self.requests.append(json.loads(files["request.json"]))
@@ -59,6 +59,10 @@ class DscodebenchScoringTests(unittest.TestCase):
                     "exit_code": process.returncode,
                     "stdout": process.stdout,
                     "stderr": process.stderr,
+                    "output_files": {
+                        name: Path(directory, name).read_bytes()
+                        for name in output_files if Path(directory, name).is_file()
+                    },
                 }
 
         return dscodebench.evaluate_problem(
@@ -121,6 +125,17 @@ def solve(x):
         self.assertEqual(decode(json.loads(json.dumps(encode(values)))), values)
         with self.assertRaises(ValueError):
             decode({"type": "pickle", "value": "anything"})
+
+    def test_large_reference_candidate_and_comparison_use_files(self):
+        # Three 3-MiB strings exceed both stdout's 1 MiB and RPC's 8 MiB.
+        # Keep all test inputs identical between reference and candidate.
+        score = self.evaluate(
+            "def solve(x): return x",
+            "def test_case_input_generator(n): return ['x' * (3 * 1024 * 1024) for _ in range(n)]",
+        )
+        self.assertTrue(score["passed"], score)
+        self.assertEqual(score["tests_run"], 3)
+        self.assertNotIn("outputs", self.requests[1])
 
 
 if __name__ == "__main__":

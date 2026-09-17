@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/pubmedqa/1.0.0/PubmedqaInput",
+  "$id": "uenv://packages/datasets/pubmedqa/1.0.1/PubmedqaInput",
   "title": "PubmedqaInput",
   "description": "Model-visible PubMedQA task data.",
   "type": "object",

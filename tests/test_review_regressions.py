@@ -14,9 +14,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from uenv.sdk import SchemaRegistry, text_part, Observation
-from uenv.worker.model_provider import OpenAIModelProvider
+from uenv.worker.openai_model_provider import OpenAIModelProvider
 from uenv.sdk.package_loader import load_package
-from uenv.worker.tools import ToolHost
+from uenv.worker.tool_host import ToolHost
 from uenv.sdk.tools import tool
 from uenv.worker.session import SandboxSession as Session
 from uenv.sdk.errors import RpcError
@@ -100,7 +100,7 @@ class ReviewRegressionTests(unittest.TestCase):
                 "usage": {"completion_tokens": 10},
             }
             with patch(
-                "uenv.worker.model_provider.urlopen",
+                "uenv.worker.openai_model_provider.urlopen",
                 return_value=io.BytesIO(json.dumps(response).encode()),
             ):
                 result = provider.generate(command)

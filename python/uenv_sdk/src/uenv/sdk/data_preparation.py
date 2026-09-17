@@ -11,7 +11,9 @@ def _digest(value):
     return "sha256:" + hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
-def normalize_rows(package, dataset, rows, *, registry=None, upload_file=None, run_spec=None):
+def normalize_rows(
+    package, dataset, rows, *, registry=None, upload_file=None, run_spec=None
+):
     """Run the selected package's Adapter; yield standardized task/private_data.
 
     Dataset identity belongs to the data source, not the selected code package.
@@ -30,7 +32,9 @@ def normalize_rows(package, dataset, rows, *, registry=None, upload_file=None, r
                 registry.register(model_json_schema(model, identifier))
 
     def samples():
-        adapter = package["adapter"]().bind_preparation(upload_file=upload_file, run_spec=run_spec)
+        adapter = package["adapter"]().bind_preparation(
+            upload_file=upload_file, run_spec=run_spec
+        )
         seen = set()
         for row in rows:
             if not isinstance(row, dict):
@@ -56,6 +60,7 @@ def normalize_rows(package, dataset, rows, *, registry=None, upload_file=None, r
             }
             if prepared.runtime is not None:
                 from .runtime_resources import validate_runtime
+
                 task["runtime"] = deepcopy(validate_runtime(prepared.runtime))
             registry.validate("TaskSpec", task)
             sample = {"task": task}
@@ -99,3 +104,19 @@ def artifact_references(value):
     elif isinstance(value, list):
         for child in value:
             yield from artifact_references(child)
+
+
+def validate_package_sample(sample, *, task_schemas, private_schemas):
+    """Check package ownership after ordinary schema validation, without imports.
+
+    A valid schema from another installed dataset is not a valid input for the
+    selected Environment. Absence of private data is allowed (e.g. collection).
+    The Server repeats this check against its authoritative installed catalog.
+    """
+    if sample["task"]["input"]["schema_ref"] not in task_schemas:
+        raise ValueError("COMPONENT_TASK_SCHEMA_MISMATCH")
+    if (
+        "private_data" in sample
+        and sample["private_data"]["schema_ref"] not in private_schemas
+    ):
+        raise ValueError("SCORER_PRIVATE_SCHEMA_MISMATCH")

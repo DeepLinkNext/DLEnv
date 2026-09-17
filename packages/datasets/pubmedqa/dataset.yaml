@@ -1,5 +1,5 @@
 id: datasets/pubmedqa
-version: 1.0.0
+version: 1.0.1
 entrypoints:
   dataset_adapter: pubmedqa.dataset_adapter:PubmedqaAdapter
   environment: pubmedqa.environment:PubmedqaEnvironment

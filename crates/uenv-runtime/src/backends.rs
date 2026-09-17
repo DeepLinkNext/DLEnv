@@ -21,6 +21,12 @@ use std::time::Instant;
 use uenv_contracts::u64_field;
 
 const OUTPUT_LIMIT: usize = 1024 * 1024;
+mod program_files;
+
+pub struct ProgramOutput {
+    pub command: CommandOutput,
+    pub output_files: Vec<String>,
+}
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -666,7 +672,9 @@ impl LinuxBackend {
             .arg(resources["process_limit"].to_string())
             .args([
                 "--tmpfs",
-                "/tmp:rw,nosuid,nodev,size=268435456",
+                // Roles run as uid 65534. Do not inherit a task image's 0755
+                // /tmp permissions: HOME and framework caches must be writable.
+                "/tmp:rw,nosuid,nodev,size=268435456,mode=1777",
                 "--workdir",
                 "/workspace",
                 "--mount",
@@ -1019,33 +1027,14 @@ impl LinuxBackend {
     /// the task runtime, and only its explicitly supplied files. It shares no
     /// grading process, descriptors, environment or private material. Reuse the
     /// normal command driver and its namespace/cgroup/container cleanup.
-    pub fn run_program(&mut self, request: &Value, timeout_ms: u64) -> Result<CommandOutput> {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Program {
-            argv: Vec<String>,
-            files: std::collections::BTreeMap<String, String>,
-        }
-        let program: Program = serde_json::from_value(request.clone())
+    pub fn run_program(&mut self, request: &Value, timeout_ms: u64) -> Result<ProgramOutput> {
+        let started = Instant::now();
+        let program: program_files::Program = serde_json::from_value(request.clone())
             .map_err(|_| ControlError::new("INVALID_GRADING_PROGRAM"))?;
         if !self.frozen || !self.root.join("scoring").is_dir() {
             return Err(ControlError::new("BACKEND_NOT_FROZEN"));
         }
-        if program.argv.is_empty()
-            || program.files.len() > 16
-            || program.files.values().map(String::len).sum::<usize>() > 4 * 1024 * 1024
-            || program.files.keys().any(|name| {
-                name.is_empty()
-                    || name.len() > 128
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                    || name == "."
-                    || name == ".."
-            })
-        {
-            return Err(ControlError::new("INVALID_GRADING_PROGRAM"));
-        }
+        let transfer = program_files::Transfer::open(&self.root.join("scoring"), &program)?;
         let directory = format!(
             "scoring/program-{}",
             SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
@@ -1054,12 +1043,20 @@ impl LinuxBackend {
         fs::create_dir(&workspace).map_err(io_error)?;
         fs::set_permissions(&workspace, fs::Permissions::from_mode(0o777)).map_err(io_error)?;
         let result = (|| {
-            for (name, content) in program.files {
-                let path = workspace.join(name);
-                fs::write(&path, content).map_err(io_error)?;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o444)).map_err(io_error)?;
+            transfer.copy_inputs(&workspace, &program.input_files)?;
+            let remaining = timeout_ms
+                .checked_sub(started.elapsed().as_millis() as u64)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| ControlError::new("SCORER_TIMEOUT"))?;
+            let command = self.execute_in(&program.argv, &directory, false, remaining)?;
+            let output_files = transfer.collect_outputs(&workspace, &program.output_files)?;
+            if started.elapsed().as_millis() >= timeout_ms as u128 {
+                return Err(ControlError::new("SCORER_TIMEOUT"));
             }
-            self.execute_in(&program.argv, &directory, false, timeout_ms)
+            Ok(ProgramOutput {
+                command,
+                output_files,
+            })
         })();
         // execute_in has stopped all descendants before returning. Failure to
         // reclaim files remains an attempt cleanup failure, never a valid grade.

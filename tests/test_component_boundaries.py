@@ -96,7 +96,7 @@ class ComponentBoundaries(unittest.TestCase):
         for name in (
             "rpc.py",
             "bootstrap.py",
-            "model_provider.py",
+            "openai_model_provider.py",
             "agents.py",
             "cli.py",
         ):

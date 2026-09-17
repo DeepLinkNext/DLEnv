@@ -14,6 +14,53 @@ pub(crate) struct SampleIndex {
     pub offset: i64,
     pub length: i64,
 }
+pub(crate) async fn list_datasets(
+    pool: &SqlitePool,
+    query: &Value,
+    namespaces: Option<&[String]>,
+) -> Result<Vec<Value>> {
+    let scope = namespaces.map(serde_json::to_string).transpose()?;
+    let id = query["id"].as_str();
+    // Filter permissions BEFORE LIMIT/OFFSET: neither rows nor pagination reveal
+    // inaccessible namespaces. Bound parameters make search terms literal.
+    let rows = sqlx::query(
+        "SELECT r.body, (SELECT COUNT(*) FROM unified_samples s WHERE s.id=r.id AND s.revision=r.revision) AS sample_count
+         FROM unified_releases r WHERE r.kind='data'
+         AND (? IS NULL OR r.id=?)
+         AND instr(lower(r.id), lower(?))>0
+         AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(?) n WHERE n.value=substr(r.id,1,instr(r.id || '/', '/')-1)))
+         ORDER BY r.id, json_extract(r.body,'$.dataset.revision'), json_extract(r.body,'$.dataset.split'), json_extract(r.body,'$.dataset.subset'), r.revision
+         LIMIT ? OFFSET ?",
+    )
+    .bind(id).bind(id).bind(query["search"].as_str().unwrap_or(""))
+    .bind(&scope).bind(&scope)
+    .bind(query["limit"].as_i64().unwrap() + 1)
+    .bind(query["offset"].as_i64().unwrap())
+    .fetch_all(pool).await?;
+    rows.into_iter()
+        .map(|row| {
+            let manifest: Value = serde_json::from_str(row.try_get("body")?)?;
+            let count: i64 = row.try_get("sample_count")?;
+            Ok(serde_json::json!({"dataset": manifest["dataset"], "sample_count": count}))
+        })
+        .collect()
+}
+
+pub(crate) async fn list(
+    pool: &SqlitePool,
+    kind: &str,
+    id: &str,
+    offset: i64,
+    limit: i64,
+) -> Result<Vec<Value>> {
+    let bodies: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM unified_releases WHERE kind=? AND id=? ORDER BY COALESCE(json_extract(body,'$.dataset.revision'), revision), revision LIMIT ? OFFSET ?",
+    ).bind(kind).bind(id).bind(limit).bind(offset).fetch_all(pool).await?;
+    bodies
+        .into_iter()
+        .map(|body| Ok(serde_json::from_str(&body)?))
+        .collect()
+}
 pub(crate) async fn get(pool: &SqlitePool, kind: &str, id: &str, revision: &str) -> Result<Value> {
     let body: Option<String> = sqlx::query_scalar(
         "SELECT body FROM unified_releases WHERE kind=? AND id=? AND revision=?",

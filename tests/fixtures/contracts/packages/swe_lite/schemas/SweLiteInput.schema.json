@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/swe-lite/1.0.0/SweLiteInput",
+  "$id": "uenv://packages/datasets/swe-lite/1.0.1/SweLiteInput",
   "title": "SweLiteInput",
   "description": "Model-visible SWE-bench Lite task.",
   "type": "object",

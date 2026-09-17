@@ -146,7 +146,7 @@ def main(argv=None):
             [
                 str(python),
                 "-c",
-                "from uenv.sdk import SchemaRegistry; SchemaRegistry.bundled(); from uenv.bridge import UEnvClient; import uenv.worker.component_host",
+                "from uenv.sdk import SchemaRegistry; SchemaRegistry.bundled(); from uenv.bridge import UEnvClient; import uenv.worker.task_host",
             ],
             check=True,
         )

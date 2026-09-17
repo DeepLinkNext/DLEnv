@@ -51,6 +51,14 @@ def _run_swe(request, context, parser):
         )
         return result
 
+    official = private.get("test_patch") is None
+    if official:
+        # Agent 位于删除隐藏测试后的任务提交；评分恢复其固定父提交。
+        # 必须先验证提交结构，不能把任意上一个版本误当作评分基准。
+        try:
+            base = scoring_base(base, git, run)
+        except ValueError as error:
+            return _error(str(error), logs)
     if (
         run(git + ["reset", "--hard", base])["exit_code"]
         or run(git + ["clean", "-fdx"])["exit_code"]
@@ -73,10 +81,24 @@ def _run_swe(request, context, parser):
     for argv in plan["setup_argv"]:
         if run(argv)["exit_code"]:
             return _error("TEST_EXECUTION_SETUP_FAILED", logs)
-    hidden = Path("/tmp/uenv-hidden.patch")
-    hidden.write_bytes(context.read_artifact(private["test_patch"]))
-    if run(git + ["apply", "--", str(hidden)])["exit_code"]:
-        return _error("TEST_EXECUTION_TEST_PATCH_REJECTED", logs)
+    if official:
+        from .official import profile
+        repository_profile = profile(context.task["input"]["data"]["repo"])
+        tracked = run(git + ["ls-tree", "-r", "--name-only", "-z", base])
+        if tracked["exit_code"]:
+            return _error("SWE_SMITH_TEST_TREE_UNAVAILABLE", logs)
+        paths = [p for p in tracked["stdout"].decode().split("\0") if p]
+        # 恢复全部已登记测试路径，防止候选补丁修改可见的回归测试。
+        tests = [p for p in paths if repository_profile._is_test_path(str(Path(p).parent), Path(p).name)]
+        for start in range(0, len(tests), 128):
+            literals = [":(literal)" + p for p in tests[start:start + 128]]
+            if run(git + ["checkout", base, "--", *literals])["exit_code"]:
+                return _error("SWE_SMITH_TEST_RESTORE_FAILED", logs)
+    else:
+        hidden = Path("/tmp/uenv-hidden.patch")
+        hidden.write_bytes(context.read_artifact(private["test_patch"]))
+        if run(git + ["apply", "--", str(hidden)])["exit_code"]:
+            return _error("TEST_EXECUTION_TEST_PATCH_REJECTED", logs)
     for argv in plan.get("pre_test_argv", []):
         if run(argv)["exit_code"]:
             return _error("TEST_EXECUTION_PRE_TEST_FAILED", logs)
@@ -86,9 +108,14 @@ def _run_swe(request, context, parser):
         + "\n"
         + test["stderr"].decode(errors="replace")
     )
-    grade = grade_report(
-        output, private["fail_to_pass"], private["pass_to_pass"], parser=parser
-    )
+    if official:
+        from .official import grade as official_grade
+        grade = official_grade(context.task["input"]["data"]["repo"], output,
+                               private["fail_to_pass"], private["pass_to_pass"])
+    else:
+        grade = grade_report(
+            output, private["fail_to_pass"], private["pass_to_pass"], parser=parser
+        )
     return {
         "status": "ok",
         "success": grade["success"],
@@ -107,6 +134,23 @@ def evaluate(request, context):
         if context.task["input"]["data"]["repo"].strip().lower() == "django/django"
         else "pytest",
     )
+
+
+def scoring_base(base, git, run):
+    """只接受官方隐藏测试移除提交，返回经 Git 解析的完整父提交。"""
+    message = run(git + ["show", "-s", "--format=%s", base])
+    parent = run(git + ["rev-parse", base + "^"])
+    changes = run(git + ["diff-tree", "--no-commit-id", "--name-status", "-r", base])
+    if any(result["exit_code"] for result in (message, parent, changes)):
+        raise ValueError("SWE_SMITH_TEST_COMMIT_UNAVAILABLE")
+    if message["stdout"].decode().strip() != "Remove F2P Tests":
+        raise ValueError("SWE_SMITH_UNEXPECTED_TASK_COMMIT")
+    if any(not line.startswith("D\t") for line in changes["stdout"].decode().splitlines()):
+        raise ValueError("SWE_SMITH_UNEXPECTED_TASK_COMMIT")
+    resolved = parent["stdout"].decode().strip()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", resolved):
+        raise ValueError("SWE_SMITH_INVALID_TEST_COMMIT")
+    return resolved
 
 
 _STATUSES = {"PASSED", "FAILED", "ERROR", "SKIPPED", "XFAIL", "XPASS"}

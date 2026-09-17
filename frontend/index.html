@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>UEnv · 运行工作台</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航">
+      <a class="brand" href="#runs"><span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span><span>UEnv<small>智能体环境平台</small></span></a>
+      <div class="workspace"><span class="workspace-avatar">研</span><div>研究工作空间<small>交互设计预览</small></div></div>
+      <div class="nav-label">工作台</div>
+      <nav id="main-nav"></nav>
+      <div class="sidebar-bottom"><div class="prototype-dot"></div><strong>原型模式</strong><p>所有数据均为示例<br>未连接服务器，不会执行任务</p><button class="sidebar-link" data-action="coverage">查看接口接入说明 ↗</button></div>
+    </aside>
+    <div class="main-shell">
+      <header class="topbar"><button class="menu-toggle btn" aria-label="展开导航" data-action="menu">☰</button><div id="breadcrumb">工作台 / 运行</div><div class="topbar-right"><span class="preview-tag">交互原型 · 示例数据</span><button class="avatar" data-action="coverage" aria-label="查看原型范围">研</button></div></header>
+      <main id="view"></main>
+      <footer class="page-footer"><span>UEnv Console <b>设计预览 01</b></span><span>统一配置 · 统一执行 · 统一轨迹</span></footer>
+    </div>
+  </div>
+  <dialog id="modal" aria-labelledby="modal-title"><div id="modal-content"></div></dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

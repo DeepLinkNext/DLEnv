@@ -1,5 +1,5 @@
 id: datasets/scitab
-version: 1.0.0
+version: 1.0.1
 entrypoints:
   dataset_adapter: scitab.dataset_adapter:ScitabAdapter
   environment: scitab.environment:ScitabEnvironment

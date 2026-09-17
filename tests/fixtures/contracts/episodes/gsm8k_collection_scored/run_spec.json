@@ -3,7 +3,7 @@
   "purpose": "trajectory_collection",
   "dataset_package": {
     "id": "datasets/gsm8k",
-    "version": "1.0.0"
+    "version": "1.0.1"
   },
   "scoring": {
     "enabled": true,

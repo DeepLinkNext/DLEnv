@@ -12,7 +12,7 @@
     },
     "sample_id": "demo-pubmedqa",
     "input": {
-      "schema_ref": "uenv://packages/datasets/pubmedqa/1.0.0/PubmedqaInput",
+      "schema_ref": "uenv://packages/datasets/pubmedqa/1.0.1/PubmedqaInput",
       "data": {
         "instruction": "Does the provided abstract support the statement?",
         "contexts": [
@@ -20,11 +20,11 @@
         ]
       }
     },
-    "input_digest": "sha256:1ade3f8f79574b65e697961b7c8ae3169e493dfe17bc573b4c353e3382d2b08c"
+    "input_digest": "sha256:5cba1ddfd34abddbbd4316028e076c51324f5f0627080dc7b01ec0b174779008"
   },
   "seed": 0,
   "private_data": {
-    "schema_ref": "uenv://packages/datasets/pubmedqa/1.0.0/PubmedqaPrivateData",
+    "schema_ref": "uenv://packages/datasets/pubmedqa/1.0.1/PubmedqaPrivateData",
     "data": {
       "answer": "maybe"
     }
@@ -63,8 +63,8 @@
   },
   "dataset_package": {
     "id": "datasets/pubmedqa",
-    "version": "1.0.0",
-    "digest": "sha256:b04283e9173b3a39b1aba2aaa259f32ccc0596afc006039f1002f70c0cf5aad9"
+    "version": "1.0.1",
+    "digest": "sha256:7af9fa46a3c7bba3fdc45e52ab19024832497ae06e4bb3faf219ae0d6805967c"
   },
   "agent": {
     "implementation": {
@@ -104,5 +104,5 @@
   "required_capabilities": [],
   "internet_access": false,
   "deadline_at_ms": 1800000300000,
-  "plan_digest": "sha256:319261663f29c12d628fd029f5cc76186685db0444d0c2979d48066f3b3d63f7"
+  "plan_digest": "sha256:3eb2907d1df690ca4eb90de726666529bed25860024bb21ae5c93fe76a2f832a"
 }

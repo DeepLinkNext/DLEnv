@@ -33,8 +33,17 @@ pub(crate) fn authorize(p: &TokenInfo, id: &str, write: bool) -> Result<()> {
     if write && p.role != Role::Publisher {
         return Err(HubError::Forbidden("publisher role required".into()));
     }
-    if !p.namespaces.iter().any(|n| n == "*" || n == namespace) {
+    if readable_namespaces(p).is_some_and(|names| !names.iter().any(|n| n == namespace)) {
         return Err(HubError::Forbidden("namespace access denied".into()));
     }
     Ok(())
+}
+
+/// None means unrestricted reads. Both direct reads and discovery use this rule.
+pub(crate) fn readable_namespaces(p: &TokenInfo) -> Option<&[String]> {
+    if p.role == Role::Admin || p.namespaces.iter().any(|n| n == "*") {
+        None
+    } else {
+        Some(&p.namespaces)
+    }
 }

@@ -9,7 +9,7 @@
   },
   "sample_id": "demo-olymmath",
   "input": {
-    "schema_ref": "uenv://packages/datasets/olymmath/1.0.0/OlymmathInput",
+    "schema_ref": "uenv://packages/datasets/olymmath/1.0.1/OlymmathInput",
     "data": {
       "instruction": "Compute 1/2.",
       "language": "en",
@@ -17,5 +17,5 @@
       "subject": "arithmetic"
     }
   },
-  "input_digest": "sha256:2e289848c246e931ef1fa4237a4b7a7e7fbc0e30bd0c852c08b78adfec86369c"
+  "input_digest": "sha256:cb8b571fd89b36217a80b179b8e6c84d66450673720f7d03b88bbd0d8f94c13d"
 }

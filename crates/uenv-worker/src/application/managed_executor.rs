@@ -276,7 +276,7 @@ impl Backend for RoleBackend {
                 let mut c = self.backend.managed_command(&[
                     self.settings.python.to_string_lossy().into_owned(),
                     "-m".into(),
-                    "uenv.worker.component_host".into(),
+                    "uenv.worker.task_host".into(),
                     "uenv.worker.bootstrap:create_model".into(),
                 ])?;
                 c.env("UENV_BOOTSTRAP", &encoded);
@@ -355,9 +355,10 @@ impl Backend for RoleBackend {
                         if self.cancel.is_cancelled() {
                             return Err(ControlError::new("EPISODE_CANCELLED"));
                         }
-                        Ok(json!({"exit_code": output.exit_code,
-                            "stdout": String::from_utf8_lossy(&output.stdout),
-                            "stderr": String::from_utf8_lossy(&output.stderr)}))
+                        Ok(json!({"exit_code": output.command.exit_code,
+                            "stdout": String::from_utf8_lossy(&output.command.stdout),
+                            "stderr": String::from_utf8_lossy(&output.command.stderr),
+                            "output_files": output.output_files}))
                     }
                     "test.read_artifact" => readers.read_chunk(params, |reference| {
                         if !allowed.contains(&uenv_contracts::canonical_bytes(reference)?) {
@@ -682,7 +683,7 @@ impl RuntimeSettings {
         // supply code to the role. Task subprocesses keep their own image env.
         Ok(vec![
             self.role_python.clone(), "-I".into(), "-S".into(), "-c".into(),
-            "import runpy,sys; sys.path.insert(0,'/opt/uenv/python'); runpy.run_module('uenv.worker.component_host',run_name='__main__')".into(),
+            "import runpy,sys; sys.path.insert(0,'/opt/uenv/python'); runpy.run_module('uenv.worker.task_host',run_name='__main__')".into(),
             factory.into(),
         ])
     }

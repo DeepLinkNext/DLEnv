@@ -12,18 +12,18 @@
     },
     "sample_id": "demo-dscodebench",
     "input": {
-      "schema_ref": "uenv://packages/datasets/dscodebench/1.0.0/DscodebenchInput",
+      "schema_ref": "uenv://packages/datasets/dscodebench/1.0.1/DscodebenchInput",
       "data": {
         "instruction": "Return x + 1.",
         "library": "python",
         "entry_point": "solve"
       }
     },
-    "input_digest": "sha256:927e81aaadfa73b033a27fae5e8354854a5f80390f3364e03f3e41bbeabafc54"
+    "input_digest": "sha256:b42e90c749c9ba37d787fad8ec36702d6f6c1949ac9ce8fb75f9d866ecc0ea53"
   },
   "seed": 0,
   "private_data": {
-    "schema_ref": "uenv://packages/datasets/dscodebench/1.0.0/DscodebenchPrivateData",
+    "schema_ref": "uenv://packages/datasets/dscodebench/1.0.1/DscodebenchPrivateData",
     "data": {
       "tests": {
         "uri": "reference/fixtures/tests.json",
@@ -78,8 +78,8 @@
   },
   "dataset_package": {
     "id": "datasets/dscodebench",
-    "version": "1.0.0",
-    "digest": "sha256:87933f99c78b31003cba0159734a169b5a39b613519ae6630c33c047971fbbb5"
+    "version": "1.0.1",
+    "digest": "sha256:960b62ba4ddbd4f218fefaff788d680712e750eaf2c584a36a2e8e700dee9141"
   },
   "agent": {
     "implementation": {
@@ -123,5 +123,5 @@
   ],
   "internet_access": false,
   "deadline_at_ms": 1800000300000,
-  "plan_digest": "sha256:59ff4b9ede0cc9bce1b32fa063ad26ed0a71cc36807bf7871cdbc6254ac0317a"
+  "plan_digest": "sha256:74338cf16e497655516a2883b5dda6a99905d032f018df628da81529ecffbc9d"
 }

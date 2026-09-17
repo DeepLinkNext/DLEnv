@@ -8,7 +8,11 @@ from uuid import uuid4
 import grpc
 from uenv.sdk import SchemaRegistry
 from uenv.sdk.package_loader import expand_run, load_package
-from uenv.sdk.data_preparation import normalize_rows, validate_sample
+from uenv.sdk.data_preparation import (
+    normalize_rows,
+    validate_sample,
+    validate_package_sample,
+)
 from pathlib import Path
 from uenv.v1 import execution_pb2 as pb, common_pb2, services_pb2, services_pb2_grpc
 from .wire import encode, decode
@@ -27,6 +31,7 @@ class UEnvClient:
     ):
         self.registry = registry or SchemaRegistry.bundled()
         self.index = deepcopy(index)
+        self._dataset_contracts = {}
         for schema in (index or {}).get("schemas", []):
             self.registry.register(schema)
         if rpc_timeout <= 0:
@@ -108,6 +113,21 @@ class UEnvClient:
         self, run, *, hub, dataset, sample_ids=None, offset=None, limit=1000, **options
     ):
         """Fetch authorized immutable rows before the same prepare/submit boundary."""
+        run = self._prepare_run(run)
+        manifest, component = hub.package(run["dataset_package"])
+        if "environment" not in manifest["entrypoints"]:
+            raise ValueError("Selected package does not provide an Environment")
+        if run["scoring"]["enabled"] and "scorer" not in manifest["entrypoints"]:
+            raise ValueError("Selected dataset package does not provide a Scorer")
+        hub.register_package_schemas(manifest, component, self.registry)
+        from uenv.sdk.schema_registry import canonical_bytes
+
+        self._dataset_contracts[canonical_bytes(run["dataset_package"])] = {
+            "task_schemas": [manifest["task_schema"]],
+            "private_schemas": [manifest["private_schema"]]
+            if "private_schema" in manifest
+            else [],
+        }
         samples = hub.samples(
             dataset,
             sample_ids=sample_ids,
@@ -144,9 +164,14 @@ class UEnvClient:
         run = self._prepare_run(run)
         if isinstance(rows, (str, Path)):
             rows = package["adapter"].read_rows(rows)
-        samples = normalize_rows(package, dataset, rows, registry=self.registry,
-                                 upload_file=self.upload_file,
-                                 run_spec=run)
+        samples = normalize_rows(
+            package,
+            dataset,
+            rows,
+            registry=self.registry,
+            upload_file=self.upload_file,
+            run_spec=run,
+        )
         return self.prepare(run, samples, **options)
 
     def _prepare_run(self, run):
@@ -172,12 +197,45 @@ class UEnvClient:
         """
         run = self._prepare_run(run)
         batch_id = batch_id or str(uuid4())
+        from uenv.sdk.schema_registry import canonical_bytes
+
+        metadata = self._dataset_contracts.get(canonical_bytes(run["dataset_package"]))
+        if self.index and self.index.get("components"):
+            reference = run["dataset_package"]
+            matches = [
+                entry
+                for entry in self.index["components"]
+                if "environment" in entry["roles"]
+                and all(
+                    reference.get(k) == entry["component"][k] for k in ("id", "version")
+                )
+                and (
+                    "digest" not in reference
+                    or reference["digest"] == entry["component"]["digest"]
+                )
+            ]
+            if len(matches) != 1:
+                raise ValueError("Expected one installed environment component")
+            metadata = matches[0]
+        if (
+            metadata is not None
+            and not {"task_schemas", "private_schemas"} <= metadata.keys()
+        ):
+            raise ValueError(
+                "Dataset catalog must declare task_schemas and private_schemas"
+            )
         episodes = []
         for index, sample in enumerate(samples):
             sample = deepcopy(sample)
             if not run["scoring"]["enabled"] and isinstance(sample, dict):
                 sample.pop("private_data", None)
             sample = validate_sample(sample, self.registry)
+            if metadata is not None:
+                validate_package_sample(
+                    sample,
+                    task_schemas=metadata["task_schemas"],
+                    private_schemas=metadata["private_schemas"],
+                )
             episode = dict(
                 sample,
                 request_id=str(uuid4()),
@@ -187,6 +245,7 @@ class UEnvClient:
                 seed=seed,
             )
             from uenv.sdk.runtime_resources import preparation_hint
+
             key = preparation_hint(run, sample["task"], self.index)
             if key is not None:
                 episode["preparation_key"] = key
@@ -201,6 +260,7 @@ class UEnvClient:
     def evaluate_prepared(self, prepared, **options):
         """Evaluate/export through the same submission and result methods."""
         from .evaluation import evaluate_prepared
+
         return evaluate_prepared(self, prepared, **options)
 
     def submit_prepared(self, prepared):

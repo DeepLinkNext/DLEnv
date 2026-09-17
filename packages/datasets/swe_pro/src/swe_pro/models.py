@@ -39,6 +39,11 @@ class SweProPrivateData(UEnvModel):
 
     # 隐藏测试补丁；evaluation.py 在应用 Agent 的候选补丁之后再应用它。
     test_patch: Annotated[ArtifactRef, Field("Hidden test patch")]
+    # 官方每题各有一份测试脚本与日志解析器；通过附件发布，仅评分进程读取。
+    test_script: Annotated[ArtifactRef | None, Field("Official test runner script")] = (
+        None
+    )
+    test_parser: Annotated[ArtifactRef | None, Field("Official test log parser")] = None
     # 可选标准修复补丁。当前 evaluation.py 不应用它，也不拿它和 Agent 补丁逐字比较。
     reference_patch: Annotated[
         ArtifactRef | None, Field("Optional reference patch")

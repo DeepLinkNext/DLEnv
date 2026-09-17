@@ -2,6 +2,7 @@ import json
 import re
 import shlex
 from copy import deepcopy
+from pathlib import Path
 
 from uenv.sdk import DatasetAdapter, PreparedSample
 
@@ -10,6 +11,22 @@ from .models import SweSmithInput, SweSmithPrivateData
 
 class SweSmithAdapter(DatasetAdapter):
     """Dataset-owned normalization; runtime resources are prepared by Environment."""
+
+    @staticmethod
+    def read_rows(path):
+        # 发布 with-problem-statement 子集：保留原始文件，只跳过没有题目的记录。
+        # 同目录锁文件由准备工具写入真实远端提交和镜像摘要；执行时不再解析可变标签。
+        lock = None
+        for row in DatasetAdapter.read_rows(path):
+            if not isinstance(row.get("problem_statement"), str) or not row["problem_statement"].strip():
+                continue
+            if not row.get("base_commit"):
+                if lock is None:
+                    lock = json.loads((Path(path).parent / "uenv-source-lock.json").read_text())
+                repo = lock["repositories"][row["repo"]]
+                row["base_commit"] = repo["commits"][row["instance_id"]]
+                row["image_name"] = repo["images"][row["image_name"]]
+            yield row
 
     def normalize(self, row: dict) -> PreparedSample:
         row = prepare_row(row, self)
@@ -25,7 +42,7 @@ class SweSmithAdapter(DatasetAdapter):
                 setup_argv=row["setup_argv"],
             ),
             private_data=SweSmithPrivateData(
-                test_patch=row["test_patch"],
+                test_patch=row.get("test_patch"),
                 reference_patch=row.get("reference_patch"),
                 fail_to_pass=normalize_test_ids(row["FAIL_TO_PASS"]),
                 pass_to_pass=normalize_test_ids(row["PASS_TO_PASS"]),
@@ -70,6 +87,13 @@ def evaluation_plan(row):
         if any(row.get(key) for key in ("test_cmd", "install_cmd", "pre_test_cmd")):
             raise ValueError("CONFLICTING_SWE_EVALUATION_CONFIGURATION")
         return deepcopy(row["evaluation_plan"])
+    if row["repo"].startswith("swesmith/") and row.get("test_patch") is None:
+        from .official import test_command
+        if any(row.get(key) for key in ("test_cmd", "install_cmd", "pre_test_cmd")):
+            raise ValueError("SWE_SMITH_PROVIDE_EXPLICIT_EVALUATION_PLAN")
+        return {"setup_argv": [], "pre_test_argv": [],
+                "test_argv": ["bash", "-lc", test_command(row)],
+                "cwd": row["workspace_path"], "timeout_ms": 600000}
     repo = row["repo"].strip().lower()
     runner = (
         "multi-runner"
@@ -138,6 +162,10 @@ def evaluation_plan(row):
 def prepare_row(source, adapter):
     variant = "smith"
     row = deepcopy(source)
+    required = ("instance_id", "repo", "base_commit", "problem_statement")
+    missing = [field for field in required if field not in row]
+    if missing:
+        raise ValueError("SWE_SOURCE_FIELDS_REQUIRED: " + ", ".join(missing))
     if row.get("benchmark_variant", variant) != variant:
         raise ValueError("SWE package received another benchmark variant")
     row.setdefault("workspace_path", "/workspace/repo")
@@ -176,8 +204,13 @@ def prepare_row(source, adapter):
         [["bash", "-lc", row["setup_cmd"]]] if row.get("setup_cmd") else [],
     )
     row["evaluation_plan"] = evaluation_plan(row)
-    row["test_patch"] = adapter.store_text(row["test_patch"])
-    reference = row.get("reference_patch", row.get("patch"))
+    if row.get("test_patch") is not None:
+        row["test_patch"] = adapter.store_text(row["test_patch"])
+    elif not row["repo"].startswith("swesmith/"):
+        raise ValueError("SWE_SMITH_TEST_SOURCE_REQUIRED")
+    # 官方 patch 引入错误，不能当作参考修复；评分依赖目标测试，不应用它。
+    # 原始 bug patch 保留在原始文件，任务执行不需要再传输一份。
+    reference = row.get("reference_patch")
     if reference is not None:
         row["reference_patch"] = adapter.store_text(reference)
     return row

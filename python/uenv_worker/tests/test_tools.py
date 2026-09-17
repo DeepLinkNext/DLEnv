@@ -10,7 +10,7 @@ from uenv.sdk.schema_registry import SchemaRegistry
 from uenv.sdk.tools import ToolDefinition
 from uenv.sdk.errors import RpcError
 from uenv.worker.agent_context import WorkerAgentContext
-from uenv.worker.tools import ToolHost
+from uenv.worker.tool_host import ToolHost
 
 AGENT = {"id": "agents/example", "version": "1", "digest": "sha256:" + "a" * 64}
 

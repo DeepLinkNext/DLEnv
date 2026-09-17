@@ -29,6 +29,58 @@ pub struct Registry {
     pub files: BlobStore,
 }
 impl Registry {
+    pub async fn list_datasets(&self, p: &TokenInfo, query: &Value) -> Result<Value> {
+        contract("HubDatasetQuery", query)?;
+        if let Some(id) = query["id"].as_str() {
+            authorize(p, id, false)?;
+        }
+        let mut rows = repository::list_datasets(
+            &self.pool,
+            query,
+            crate::domain::registry::readable_namespaces(p),
+        )
+        .await?;
+        let limit = query["limit"].as_u64().unwrap() as usize;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let mut page = json!({"datasets": rows});
+        if more {
+            page["next_offset"] = json!(
+                query["offset"]
+                    .as_i64()
+                    .unwrap()
+                    .checked_add(limit as i64)
+                    .ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?
+            );
+        }
+        Ok(page)
+    }
+    pub async fn list_releases(&self, p: &TokenInfo, query: &Value) -> Result<Value> {
+        contract("HubReleaseQuery", query)?;
+        let id = query["id"].as_str().unwrap();
+        authorize(p, id, false)?;
+        let offset = query["offset"].as_i64().unwrap();
+        let limit = query["limit"].as_i64().unwrap();
+        let mut releases = repository::list(
+            &self.pool,
+            query["kind"].as_str().unwrap(),
+            id,
+            offset,
+            limit + 1,
+        )
+        .await?;
+        let more = releases.len() > limit as usize;
+        releases.truncate(limit as usize);
+        let mut response = json!({"releases": releases});
+        if more {
+            response["next_offset"] = json!(
+                offset
+                    .checked_add(limit)
+                    .ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?
+            );
+        }
+        Ok(response)
+    }
     pub async fn open(store: &SqliteStore, root: &Path) -> Result<Self> {
         Ok(Self {
             pool: store.pool().clone(),

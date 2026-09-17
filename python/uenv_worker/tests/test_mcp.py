@@ -1,4 +1,4 @@
-"""Real MCP HTTP with a framework-neutral client and managed ComponentHost."""
+"""Real MCP HTTP with a framework-neutral client and managed TaskHost."""
 
 import asyncio
 import base64
@@ -11,7 +11,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from uenv.sdk import AgentRunner, SchemaRegistry, text_part, tool, Observation
 from uenv.sdk.errors import RpcError
-from uenv.worker.component_host import ComponentHost
+from uenv.worker.task_host import TaskHost
 
 
 class McpTests(unittest.IsolatedAsyncioTestCase):
@@ -91,7 +91,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                         result = await client.call_tool(call["name"], call["arguments"])
                         return result.structuredContent["content"]
 
-        self.host = ComponentHost(
+        self.host = TaskHost(
             SchemaRegistry.bundled(),
             {"tools/echo": echo},
             agent_types={identity["id"]: ClientAgent},

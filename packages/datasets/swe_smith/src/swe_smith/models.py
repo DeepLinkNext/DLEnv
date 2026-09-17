@@ -21,7 +21,9 @@ class SweSmithInput(UEnvModel):
 class SweSmithPrivateData(UEnvModel):
     """Scorer-only SWE-smith tests."""
 
-    test_patch: Annotated[ArtifactRef, Field("Hidden test patch")]
+    # 官方 Smith 任务将隐藏测试保存在任务提交的父提交，不提供 test_patch。
+    # 显式自带测试补丁的样本仍可提供此字段；不能用空补丁伪造缺失材料。
+    test_patch: Annotated[ArtifactRef | None, Field("Explicit hidden test patch, if supplied")] = None
     reference_patch: Annotated[
         ArtifactRef | None, Field("Optional reference patch")
     ] = None

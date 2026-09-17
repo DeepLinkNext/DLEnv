@@ -70,6 +70,15 @@ def prepare_repository(task, session, artifacts, *, image_path):
         "-c",
         "core.hooksPath=/dev/null",
     ]
+    # 旧镜像可能没有后来发布的任务分支。仅在固定提交缺失时获取该提交，
+    # 不切换到可变分支；获取后仍由下面的 HEAD 校验保证版本一致。
+    known = session.run(command + ["cat-file", "-e", base + "^{commit}"], cwd=str(destination))
+    if known["exit_code"]:
+        if not re.fullmatch(r"swesmith/[A-Za-z0-9_.-]+", task.input.repo):
+            raise ValueError("SWE_SMITH_UNKNOWN_REPOSITORY")
+        fetched = session.run(command + ["fetch", "--no-tags", "https://github.com/" + task.input.repo + ".git", base], cwd=str(destination))
+        if fetched["exit_code"]:
+            raise ValueError("SWE_SMITH_FIXED_COMMIT_UNAVAILABLE")
     for arguments in (
         ["reset", "--hard", base],
         ["clean", "-fdx"],

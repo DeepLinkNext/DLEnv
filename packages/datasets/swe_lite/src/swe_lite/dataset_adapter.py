@@ -138,6 +138,10 @@ def evaluation_plan(row):
 def prepare_row(source, adapter):
     variant = "lite"
     row = deepcopy(source)
+    required = ("instance_id", "repo", "base_commit", "problem_statement", "test_patch")
+    missing = [field for field in required if field not in row]
+    if missing:
+        raise ValueError("SWE_SOURCE_FIELDS_REQUIRED: " + ", ".join(missing))
     if row.get("benchmark_variant", variant) != variant:
         raise ValueError("SWE package received another benchmark variant")
     row.setdefault("workspace_path", "/workspace/repo")

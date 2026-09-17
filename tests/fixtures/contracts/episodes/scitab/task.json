@@ -9,7 +9,7 @@
   },
   "sample_id": "demo-scitab",
   "input": {
-    "schema_ref": "uenv://packages/datasets/scitab/1.0.0/ScitabInput",
+    "schema_ref": "uenv://packages/datasets/scitab/1.0.1/ScitabInput",
     "data": {
       "claim": "A exceeds B.",
       "paper": "Synthetic paper",
@@ -28,5 +28,5 @@
       ]
     }
   },
-  "input_digest": "sha256:7aa329d2b04179abdd1f14dcf9fdf94931960d0169c1e1e7728666a28ea7ebb5"
+  "input_digest": "sha256:86df9177cf646a70a48038ffaf712d134424ee58493d6684d76d5275e64e2ce3"
 }

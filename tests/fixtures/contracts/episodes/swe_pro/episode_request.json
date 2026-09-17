@@ -12,7 +12,7 @@
     },
     "sample_id": "demo-swe_pro",
     "input": {
-      "schema_ref": "uenv://packages/datasets/swe-pro/1.0.0/SweProInput",
+      "schema_ref": "uenv://packages/datasets/swe-pro/1.0.1/SweProInput",
       "data": {
         "instruction": "Synthetic repository repair task.",
         "repo": "example/repo",
@@ -28,13 +28,13 @@
         ]
       }
     },
-    "input_digest": "sha256:677dfbcd803f4c2b5bd8f600a718adca958d2a4fb1448ccca687474085e13383"
+    "input_digest": "sha256:8f8ccb0eb4b6f328ad5414db0344dc8b6937814054a370c0805ee1e43d936a04"
   },
   "seed": 0,
   "sample_index": 0,
   "batch_id": "batch-swe_pro",
   "private_data": {
-    "schema_ref": "uenv://packages/datasets/swe-pro/1.0.0/SweProPrivateData",
+    "schema_ref": "uenv://packages/datasets/swe-pro/1.0.1/SweProPrivateData",
     "data": {
       "test_patch": {
         "uri": "reference/fixtures/tests.json",

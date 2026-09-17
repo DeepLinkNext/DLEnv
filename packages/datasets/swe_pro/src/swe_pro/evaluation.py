@@ -6,6 +6,8 @@
 # 流程：复制仓库 → 恢复基准版本 → 应用候选补丁 → 应用隐藏测试 → 跑测试 → 判定结果。
 
 import re
+import json
+import sys
 from pathlib import Path
 
 from .environment import copy_contents
@@ -105,6 +107,18 @@ def _run_swe(request, context, parser):
     for argv in plan.get("pre_test_argv", []):
         if run(argv)["exit_code"]:
             return _error("TEST_EXECUTION_PRE_TEST_FAILED", logs)
+    script, parser_ref = private.get("test_script"), private.get("test_parser")
+    if bool(script) != bool(parser_ref):
+        return _error("SWE_PRO_TEST_SCRIPT_AND_PARSER_REQUIRED", logs)
+    if script:
+        # 官方脚本/解析器部分写死 /app。这里映射到隔离评分工作区，
+        # 避免误测镜像中那份没有应用候选补丁的原始仓库；不改 Hub 原附件。
+        Path("/tmp/uenv-pro-run.sh").write_text(
+            relocate_official_paths(context.read_artifact(script).decode(), cwd)
+        )
+        Path("/tmp/uenv-pro-parser.py").write_text(
+            relocate_official_paths(context.read_artifact(parser_ref).decode(), cwd)
+        )
     test = run(plan["test_argv"])
     output = (
         test["stdout"].decode(errors="replace")
@@ -112,9 +126,35 @@ def _run_swe(request, context, parser):
         + test["stderr"].decode(errors="replace")
     )
     # 测试程序可能用非零退出码表示部分用例失败；以解析到的目标用例结果进行判定。
-    grade = grade_report(
-        output, private["fail_to_pass"], private["pass_to_pass"], parser=parser
-    )
+    if script:
+        # 各项目的日志格式不同，必须使用该题官方解析器，并按完整测试名判定。
+        Path("/tmp/uenv-pro-stdout.log").write_bytes(test["stdout"])
+        Path("/tmp/uenv-pro-stderr.log").write_bytes(test["stderr"])
+        report_path = Path("/tmp/uenv-pro-report.json")
+        report_path.unlink(missing_ok=True)
+        parsed = run(
+            [
+                sys.executable,
+                "/tmp/uenv-pro-parser.py",
+                "/tmp/uenv-pro-stdout.log",
+                "/tmp/uenv-pro-stderr.log",
+                str(report_path),
+            ]
+        )
+        if parsed["exit_code"] or not report_path.is_file():
+            return _error("SWE_PRO_TEST_PARSER_FAILED", logs)
+        try:
+            grade = grade_official_report(
+                json.loads(report_path.read_text()),
+                private["fail_to_pass"],
+                private["pass_to_pass"],
+            )
+        except (ValueError, KeyError, TypeError):
+            return _error("SWE_PRO_INVALID_TEST_REPORT", logs)
+    else:
+        grade = grade_report(
+            output, private["fail_to_pass"], private["pass_to_pass"], parser=parser
+        )
     # 这里返回测试事实和原始报告，不直接创建 ScoreResult 或决定训练算法。
     # 系统随后保存报告并返回 report_ref，SDK 再据 success 构造最终评分结果。
     return {
@@ -130,6 +170,35 @@ def evaluate(request, context):
     """Execute this dataset package's tests in the private grading sandbox."""
     # SWE-Pro 项目可能使用不同测试运行器，因此选择支持多种日志格式的解析函数。
     return _run_swe(request, context, "multi_runner")
+
+
+def grade_official_report(report, fail_to_pass, pass_to_pass):
+    """Consume the official parser JSON without guessing project log formats."""
+    actual = {}
+    for test in report["tests"]:
+        name, status = test["name"], test["status"]
+        if not isinstance(name, str) or not name or status not in _STATUSES:
+            raise ValueError("INVALID_OFFICIAL_TEST_RESULT")
+        # 重复结果中有一次失败就不能判为通过。
+        actual[name] = actual.get(name, True) and status == "PASSED"
+    expected = list(dict.fromkeys([*fail_to_pass, *pass_to_pass]))
+    if not expected:
+        raise ValueError("SWE_EXPECTED_TESTS_REQUIRED")
+    per_test = {name: actual.get(name, False) for name in expected}
+    return {
+        "success": all(per_test.values()),
+        "tests_run": len(actual),
+        "tests_passed": sum(per_test.values()),
+        "per_test": per_test,
+    }
+
+
+def relocate_official_paths(source, cwd):
+    # 脚本可能在引号内外使用路径。只接受无需再次转义的工作目录，
+    # 不用不可靠的字符串转义去猜测 Shell/Python 两种语言的语法。
+    if not re.fullmatch(r"/[A-Za-z0-9_/-]+", cwd):
+        raise ValueError("SWE_PRO_OFFICIAL_WORKSPACE_PATH_UNSUPPORTED")
+    return re.sub(r"/app(?=/|$|[\s'\";:)}])", lambda _: cwd, source)
 
 
 # 可识别的 pytest 状态；只有 PASSED 算通过，跳过或预期失败都不当成修复成功。

@@ -5,7 +5,7 @@
     "purpose": "evaluation",
     "dataset_package": {
       "id": "datasets/swe-smith",
-      "version": "1.0.0"
+      "version": "1.0.1"
     },
     "scoring": {
       "enabled": true,
@@ -144,7 +144,7 @@
         },
         "sample_id": "demo-swe_smith",
         "input": {
-          "schema_ref": "uenv://packages/datasets/swe-smith/1.0.0/SweSmithInput",
+          "schema_ref": "uenv://packages/datasets/swe-smith/1.0.1/SweSmithInput",
           "data": {
             "instruction": "Synthetic repository repair task.",
             "repo": "example/repo",
@@ -160,13 +160,13 @@
             ]
           }
         },
-        "input_digest": "sha256:8e7a92edf1f7e0da60bfac5e8a1495e1db85d94707c759bfbf7821e6e9158e81"
+        "input_digest": "sha256:062cc9fc754cfbe08799dfbe748572b4ae2b06fb12563f257e070bc3736dc73f"
       },
       "seed": 0,
       "sample_index": 0,
       "batch_id": "batch-swe_smith",
       "private_data": {
-        "schema_ref": "uenv://packages/datasets/swe-smith/1.0.0/SweSmithPrivateData",
+        "schema_ref": "uenv://packages/datasets/swe-smith/1.0.1/SweSmithPrivateData",
         "data": {
           "test_patch": {
             "uri": "reference/fixtures/tests.json",

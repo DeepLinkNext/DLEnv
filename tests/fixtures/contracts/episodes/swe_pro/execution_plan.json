@@ -12,7 +12,7 @@
     },
     "sample_id": "demo-swe_pro",
     "input": {
-      "schema_ref": "uenv://packages/datasets/swe-pro/1.0.0/SweProInput",
+      "schema_ref": "uenv://packages/datasets/swe-pro/1.0.1/SweProInput",
       "data": {
         "instruction": "Synthetic repository repair task.",
         "repo": "example/repo",
@@ -28,11 +28,11 @@
         ]
       }
     },
-    "input_digest": "sha256:677dfbcd803f4c2b5bd8f600a718adca958d2a4fb1448ccca687474085e13383"
+    "input_digest": "sha256:8f8ccb0eb4b6f328ad5414db0344dc8b6937814054a370c0805ee1e43d936a04"
   },
   "seed": 0,
   "private_data": {
-    "schema_ref": "uenv://packages/datasets/swe-pro/1.0.0/SweProPrivateData",
+    "schema_ref": "uenv://packages/datasets/swe-pro/1.0.1/SweProPrivateData",
     "data": {
       "test_patch": {
         "uri": "reference/fixtures/tests.json",
@@ -89,8 +89,8 @@
   },
   "dataset_package": {
     "id": "datasets/swe-pro",
-    "version": "1.0.0",
-    "digest": "sha256:add54a3d784e818b6c9c0c4c2f5ab38643e8995c73658a7a48d9c4edcee36534"
+    "version": "1.0.1",
+    "digest": "sha256:db083701230588b5cdf752e8aaebf62dc7564e3a44f3c20f0940fbf1e3b09d74"
   },
   "agent": {
     "implementation": {
@@ -222,5 +222,5 @@
   ],
   "internet_access": false,
   "deadline_at_ms": 1800000300000,
-  "plan_digest": "sha256:9622f3df9004fb32b6a90c48a8f751df826e3950273d83935c9c1f3062a0bea4"
+  "plan_digest": "sha256:890f853fe2c4ff344c6842400f603db7bf35aee2d694760ff270e5d88901074d"
 }

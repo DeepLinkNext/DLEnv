@@ -7,6 +7,7 @@ import json
 import re
 import shlex
 from copy import deepcopy
+from pathlib import Path
 
 from uenv.sdk import DatasetAdapter, PreparedSample
 
@@ -15,6 +16,20 @@ from .models import SweProInput, SweProPrivateData
 
 class SweProAdapter(DatasetAdapter):
     """Dataset-owned normalization; runtime resources are prepared by Environment."""
+
+    @staticmethod
+    def read_rows(path):
+        # 官方 Parquet 的测试命令位于配套目录，不在数据表中。
+        # 目录必须由发布者提供；Worker 不访问发布机器，也不在线下载脚本。
+        for row in DatasetAdapter.read_rows(path):
+            if "evaluation_plan" not in row and not row.get("test_cmd"):
+                instance = row["instance_id"]
+                if Path(instance).name != instance or instance in (".", ".."):
+                    raise ValueError("SWE_PRO_INVALID_INSTANCE_ID")
+                scripts = Path(path).parent / "official" / "run_scripts" / instance
+                row["test_script"] = (scripts / "run_script.sh").read_text()
+                row["test_parser"] = (scripts / "parser.py").read_text()
+            yield row
 
     def normalize(self, row: dict) -> PreparedSample:
         # 先把原始格式整理完整，再按 models.py 中的类型构造公开和私有数据。
@@ -38,15 +53,26 @@ class SweProAdapter(DatasetAdapter):
                 fail_to_pass=normalize_test_ids(row["FAIL_TO_PASS"]),
                 pass_to_pass=normalize_test_ids(row["PASS_TO_PASS"]),
                 evaluation_plan=row["evaluation_plan"],
+                test_script=row.get("test_script"),
+                test_parser=row.get("test_parser"),
             ),
         )
 
 
 def normalize_test_ids(value):
-    # 源数据可能直接给字符串列表，也可能把该列表编码为 JSON 字符串。
+    # 源数据有字符串列表、JSON字符串，也有使用单双引号的Python列表文本。
     # 对外始终输出 list[str]；空列表可通过此处校验，评分阶段另行检查目标测试是否为空。
     if isinstance(value, str):
-        value = json.loads(value)
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            # 只解析字面量，不执行文本中的函数或代码；结果仍必须是字符串列表。
+            import ast
+
+            try:
+                value = ast.literal_eval(value)
+            except (ValueError, SyntaxError) as exc:
+                raise ValueError("SWE_PRO_TEST_IDS_MUST_BE_STRING_ARRAY") from exc
     if not isinstance(value, list) or any(
         not isinstance(item, str) or not item.strip() for item in value
     ):
@@ -82,6 +108,25 @@ def evaluation_plan(row):
     # 私有评分命令的准备函数，与公开的 setup_argv 分开：后者用于 Agent 开始前。
     # 本包 variant 固定为 pro；下面保留的非 pro 分支在当前调用中不会被选中。
     variant = "pro"
+    if row.get("test_script") or row.get("test_parser"):
+        if not row.get("test_script") or not row.get("test_parser"):
+            raise ValueError("SWE_PRO_TEST_SCRIPT_AND_PARSER_REQUIRED")
+        if any(
+            row.get(key)
+            for key in ("evaluation_plan", "test_cmd", "install_cmd", "pre_test_cmd")
+        ):
+            raise ValueError("CONFLICTING_SWE_EVALUATION_CONFIGURATION")
+        selected = normalize_test_ids(row["selected_test_files_to_run"])
+        # 官方 harness 仅执行 before_repo_set_cmd 的最后一行，以恢复测试文件；
+        # 不能重放前面的 reset，否则会抹掉 Agent 提交的补丁。
+        restore = row["before_repo_set_cmd"].strip().splitlines()[-1]
+        return {
+            "setup_argv": [],
+            "pre_test_argv": [["bash", "-lc", restore]],
+            "test_argv": ["bash", "/tmp/uenv-pro-run.sh", ",".join(selected)],
+            "cwd": row["workspace_path"],
+            "timeout_ms": 600000,
+        }
     if "evaluation_plan" in row:
         # 已给出标准计划时直接沿用，禁止旧命令字段再提供另一套有效配置。
         if any(row.get(key) for key in ("test_cmd", "install_cmd", "pre_test_cmd")):
@@ -163,6 +208,10 @@ def prepare_row(source, adapter):
     # 拷贝后再归一化，避免修改调用方持有的原始样本。
     variant = "pro"
     row = deepcopy(source)
+    required = ("instance_id", "repo", "base_commit", "problem_statement", "test_patch")
+    missing = [field for field in required if field not in row]
+    if missing:
+        raise ValueError("SWE_SOURCE_FIELDS_REQUIRED: " + ", ".join(missing))
     if row.get("benchmark_variant", variant) != variant:
         raise ValueError("SWE package received another benchmark variant")
     # 默认把仓库放在平台工作区下的 repo 目录；无独立归档时使用镜像预置仓库。
@@ -206,6 +255,16 @@ def prepare_row(source, adapter):
         [["bash", "-lc", row["setup_cmd"]]] if row.get("setup_cmd") else [],
     )
     row["evaluation_plan"] = evaluation_plan(row)
+    for field in ("test_script", "test_parser"):
+        if row.get(field) is not None:
+            row[field] = adapter.store_text(row[field])
+    # 官方任务的要求和接口说明也是题目的一部分，不能在转换时丢弃。
+    for field, heading in (
+        ("requirements", "Requirements"),
+        ("interface", "Interface"),
+    ):
+        if isinstance(row.get(field), str) and row[field].strip():
+            row["problem_statement"] += "\n\n## " + heading + "\n" + row[field]
     # store_text 是 SDK 提供的准备能力：已有 ArtifactRef 原样传递，文本则通过
     # Bridge 注入的上传接口保存为文件引用；本包不自己实现另一套文件传输。
     row["test_patch"] = adapter.store_text(row["test_patch"])

@@ -9,7 +9,7 @@
   },
   "sample_id": "demo-swe_lite",
   "input": {
-    "schema_ref": "uenv://packages/datasets/swe-lite/1.0.0/SweLiteInput",
+    "schema_ref": "uenv://packages/datasets/swe-lite/1.0.1/SweLiteInput",
     "data": {
       "instruction": "Synthetic repository repair task.",
       "repo": "example/repo",
@@ -25,5 +25,5 @@
       ]
     }
   },
-  "input_digest": "sha256:ff3e6ec528647788a11124e0b1f422a929b362e6b2c5080c26f844f2d1c8c0c4"
+  "input_digest": "sha256:666c8d0d2c5f9ef14e29a48b86e433f17f4570abd49db80c2fe8ab9b859df9da"
 }

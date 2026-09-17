@@ -49,4 +49,6 @@ if __name__ == "__main__":
     request = json.loads(Path(sys.argv[1]).read_text())
     with contextlib.redirect_stdout(sys.stderr):
         result = main(request)
-    print(json.dumps(result, allow_nan=False))
+    # Numerical test inputs/outputs may be much larger than a log or RPC frame.
+    # Backend returns this private result file only to the protected evaluator.
+    Path(sys.argv[2]).write_text(json.dumps(result, allow_nan=False), encoding="utf-8")

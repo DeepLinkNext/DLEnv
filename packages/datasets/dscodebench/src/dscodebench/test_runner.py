@@ -348,12 +348,13 @@ def evaluate_isolated(
 
     def execute(request, expected):
         output = run_program(
-            argv=["python3", "/workspace/program.py", "/workspace/request.json"],
+            argv=["python3", "/workspace/program.py", "/workspace/request.json", "/workspace/result.json"],
             files={**files, "request.json": json.dumps(request, allow_nan=False)},
+            output_files=["result.json"],
         )
         if output["exit_code"]:
             raise ValueError("Grading program failed: " + output["stderr"][-4096:])
-        result = json.loads(output["stdout"])
+        result = json.loads(output["output_files"]["result.json"])
         if not isinstance(result, dict) or set(result) != expected:
             raise ValueError("Invalid grading program output")
         return result

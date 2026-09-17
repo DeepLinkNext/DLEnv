@@ -1,11 +1,14 @@
 """Authenticated Hub preparation. Runtime execution still uses one BatchRequest."""
 
 from copy import deepcopy
+from contextlib import contextmanager
 import hashlib
 import http.client
 import json
 from pathlib import Path
 import tempfile
+import os
+import shutil
 from urllib.parse import quote, urlsplit
 
 from . import SchemaRegistry
@@ -24,7 +27,7 @@ def _refs(manifest):
 
 
 class HubClient:
-    def __init__(self, endpoint, *, token, timeout=60):
+    def __init__(self, endpoint, *, token, timeout=60, cache=None):
         parsed = urlsplit(endpoint)
         if (
             parsed.scheme not in {"http", "https"}
@@ -45,6 +48,9 @@ class HubClient:
         if not token or timeout <= 0:
             raise ValueError("Hub token and positive timeout required")
         self.origin, self.token, self.timeout = parsed, token, timeout
+        # Cache bytes, not credentials or authorization decisions. Every new
+        # dataset read still resolves the manifest using the current token.
+        self.cache = Path(cache) if cache is not None else None
 
     def _open(self, method, path, body=None, headers=None):
         cls = (
@@ -132,6 +138,14 @@ class HubClient:
             raise ValueError("Hub package identity mismatch")
         return manifest, identity
 
+    def register_package_schemas(self, manifest, component, registry):
+        """Load the selected package's schema contents, not merely their names."""
+        with tempfile.TemporaryDirectory(prefix="uenv-package-schemas-") as temporary:
+            for index, reference in enumerate(manifest["schemas"]):
+                path = Path(temporary) / str(index)
+                self._download({"package": component, "artifact": reference}, path)
+                registry.register(json.loads(path.read_bytes()))
+
     def _download(self, query, destination):
         SchemaRegistry.bundled().validate("HubFileQuery", query)
         ref = query["artifact"]
@@ -194,7 +208,157 @@ class HubClient:
 
     def download_data_file(self, dataset, reference, destination):
         """Read an explicitly declared attachment under the dataset's ACL."""
-        self._download({"dataset": dataset, "artifact": reference}, destination)
+        manifest = self.data(dataset)
+        with self._cached_data_file(manifest, reference) as path:
+            with Path(destination).open("xb") as output, path.open("rb") as source:
+                shutil.copyfileobj(source, output)
+
+    def publish_dataset(self, directory, dataset, source, **options):
+        from .data_publication import publish_dataset
+
+        return publish_dataset(self, directory, dataset, source, **options)
+
+    def data(self, dataset):
+        """Resolve an authorized immutable data manifest, without running code."""
+        SchemaRegistry.bundled().validate("DatasetRef", dataset)
+        manifest = self._json("/data/resolve", dataset)
+        SchemaRegistry.bundled().validate("HubDataManifest", manifest)
+        if manifest["dataset"] != dataset:
+            raise ValueError("Hub data revision mismatch")
+        return manifest
+
+    def list_datasets(self, *, id=None, search="", offset=0, limit=100):
+        """Browse authorized data versions and indexed counts without downloads."""
+        query = dict(search=search, offset=offset, limit=limit)
+        if id is not None:
+            query["id"] = id
+        registry = SchemaRegistry.bundled()
+        registry.validate("HubDatasetQuery", query)
+        page = self._json("/data/list", query)
+        registry.validate("HubDatasetPage", page)
+        if len(page["datasets"]) > limit:
+            raise ValueError("Invalid Hub dataset page")
+        if id is not None and any(
+            row["dataset"]["id"] != id for row in page["datasets"]
+        ):
+            raise ValueError("Hub dataset identity mismatch")
+        if "next_offset" in page and page["next_offset"] != offset + len(
+            page["datasets"]
+        ):
+            raise ValueError("Invalid Hub dataset cursor")
+        return page
+
+    def list_releases(self, kind, id, *, offset=0, limit=100):
+        query = dict(kind=kind, id=id, offset=offset, limit=limit)
+        registry = SchemaRegistry.bundled()
+        registry.validate("HubReleaseQuery", query)
+        page = self._json("/releases/list", query)
+        registry.validate("HubReleasePage", page)
+        if len(page["releases"]) > limit:
+            raise ValueError("Invalid Hub release page")
+        for release in page["releases"]:
+            registry.validate(
+                "PackageManifest" if kind == "package" else "HubDataManifest", release
+            )
+            actual = release["id"] if kind == "package" else release["dataset"]["id"]
+            if actual != id:
+                raise ValueError("Hub release identity mismatch")
+        if "next_offset" in page and page["next_offset"] != offset + len(
+            page["releases"]
+        ):
+            raise ValueError("Invalid Hub release cursor")
+        return page
+
+    def describe_dataset(self, id, *, package_id, offset=0, limit=100):
+        """Show selected code/data versions together, without inventing a binding.
+
+        Code and data IDs can differ. The caller selects both explicitly, just
+        as for a run. Compatibility is checked against actual samples at prepare.
+        Pages have independent next_offset values; never silently truncate them.
+        """
+        return {
+            "packages": self.list_releases(
+                "package", package_id, offset=offset, limit=limit
+            ),
+            "data": self.list_releases("data", id, offset=offset, limit=limit),
+        }
+
+    @contextmanager
+    def _cached_data_file(self, manifest, reference):
+        """Only an authorized manifest can grant access to cached bytes."""
+        allowed = [
+            r
+            for key in ("files", "schemas", "artifacts")
+            for r in manifest.get(key, [])
+        ]
+        if reference not in allowed:
+            raise ValueError("File is not declared by the selected data revision")
+        query = {"dataset": manifest["dataset"], "artifact": reference}
+        if self.cache is None:
+            with tempfile.TemporaryDirectory(prefix="uenv-hub-file-") as temporary:
+                path = Path(temporary) / "data"
+                self._download(query, path)
+                yield path
+            return
+        self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = self.cache / reference["digest"].removeprefix("sha256:")
+        if path.is_file():
+            hasher, size = _file_digest(path)
+            if (hasher, size) == (reference["digest"], reference["size_bytes"]):
+                yield path
+                return
+        # Unique staging directories permit simultaneous readers. Publication
+        # is atomic; an interrupted download never appears as a complete file.
+        with tempfile.TemporaryDirectory(
+            prefix=".download-", dir=self.cache
+        ) as temporary:
+            stage = Path(temporary) / "data"
+            self._download(query, stage)
+            stage.chmod(0o600)
+            os.replace(stage, path)
+        yield path
+
+    def _register_data_schemas(self, manifest, registry):
+        for reference in manifest["schemas"]:
+            with self._cached_data_file(manifest, reference) as path:
+                registry.register(json.loads(path.read_bytes()))
+
+    def iter_samples(self, dataset, *, registry=None):
+        """Read a fixed revision in file order with bounded memory and a cache.
+
+        Call once per training pass, outside rollout submission. Only data
+        loading happens here; the training framework owns shuffle and batching.
+        Attachments stay as references and are not eagerly downloaded.
+        """
+        registry = registry or SchemaRegistry.bundled()
+        manifest = self.data(dataset)
+        self._register_data_schemas(manifest, registry)
+        for reference in manifest["files"]:
+            with (
+                self._cached_data_file(manifest, reference) as path,
+                path.open("rb") as stream,
+            ):
+                while line := stream.readline(8 * 1024 * 1024 + 1):
+                    if len(line) > 8 * 1024 * 1024:
+                        raise ValueError("SAMPLE_TOO_LARGE")
+                    row = validate_sample(json.loads(line), registry)
+                    if row["task"]["dataset"] != dataset:
+                        raise ValueError("Hub sample identity mismatch")
+                    yield row
+
+    def prefetch_data(self, dataset, *, attachments=False):
+        """Explicitly cache a revision before training; no background daemon."""
+        if self.cache is None:
+            raise ValueError("prefetch_data requires an explicit cache directory")
+        manifest = self.data(dataset)
+        keys = (
+            ("files", "schemas", "artifacts") if attachments else ("files", "schemas")
+        )
+        for key in keys:
+            for reference in manifest.get(key, []):
+                with self._cached_data_file(manifest, reference):
+                    pass
+        return manifest
 
     def samples(
         self, dataset, *, sample_ids=None, offset=None, limit=1000, registry=None
@@ -206,15 +370,8 @@ class HubClient:
             query["offset"] = offset
         registry = registry or SchemaRegistry.bundled()
         registry.validate("HubSampleQuery", query)
-        manifest = self._json("/data/resolve", dataset)
-        registry.validate("HubDataManifest", manifest)
-        if manifest["dataset"] != dataset:
-            raise ValueError("Hub data revision mismatch")
-        with tempfile.TemporaryDirectory(prefix="uenv-hub-schemas-") as temp:
-            for index, ref in enumerate(manifest["schemas"]):
-                path = Path(temp) / str(index)
-                self._download({"dataset": dataset, "artifact": ref}, path)
-                registry.register(json.loads(path.read_bytes()))
+        manifest = self.data(dataset)
+        self._register_data_schemas(manifest, registry)
         rows = self._json("/data/samples", query)
         if not isinstance(rows, list) or len(rows) > limit:
             raise ValueError("Invalid Hub sample response")
@@ -249,11 +406,8 @@ def package_catalog(directory, component):
             "required_capabilities": capabilities,
             "task_schemas": [],
             "private_schemas": [],
-
             "tool": None,
-
             "requires_internet_access": False,
-
             "supports_internet_access": False,
         }
 
@@ -300,7 +454,9 @@ def package_catalog(directory, component):
     return {"components": components, "schemas": schemas, "agent_profiles": profiles}
 
 
-def package_installation(directory, component, *, runtime_directory=None, native_profiles=()):
+def package_installation(
+    directory, component, *, runtime_directory=None, native_profiles=()
+):
     """Generate Worker installation identity, path and verified native profiles.
 
     runtime_directory is its read-only path inside the platform rootfs; it does
@@ -311,8 +467,10 @@ def package_installation(directory, component, *, runtime_directory=None, native
     if isinstance(native_profiles, (str, bytes)):
         raise ValueError("Native profiles must be a sequence of names")
     profiles = list(native_profiles)
-    if (any(not isinstance(profile, str) or not profile or profile != profile.strip() for profile in profiles)
-            or len(set(profiles)) != len(profiles)):
+    if any(
+        not isinstance(profile, str) or not profile or profile != profile.strip()
+        for profile in profiles
+    ) or len(set(profiles)) != len(profiles):
         raise ValueError("Native profiles must have unique nonempty names")
     if profiles and "environment" not in manifest["entrypoints"]:
         raise ValueError("Native profiles belong to a dataset installation")

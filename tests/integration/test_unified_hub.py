@@ -22,8 +22,7 @@ from uenv.sdk.schema_registry import canonical_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 HUB_BINARY = (
-    Path(os.environ.get("UENV_SERVICE_BIN_DIR", ROOT / "target/debug"))
-    / "uenv-hub"
+    Path(os.environ.get("UENV_SERVICE_BIN_DIR", ROOT / "target/debug")) / "uenv-hub"
 )
 
 
@@ -151,36 +150,51 @@ enabled = false
         )
         self.assertEqual(identity, self.component)
         self.assertFalse((installed / "dataset.yaml").exists())
-        index = package_catalog(
-            installed, identity
-        )
+        index = package_catalog(installed, identity)
         self.assertEqual(index["components"][0]["component"], identity)
         self.assertEqual(index["components"][0]["roles"], ["environment", "scorer"])
         self.assertEqual(
             self.hub.install_package(identity, self.directory / "cache")[0], installed
         )
 
-    def test_worker_startup_installer_downloads_pinned_wheel_and_reuses_verified_cache(self):
+    def test_worker_startup_installer_downloads_pinned_wheel_and_reuses_verified_cache(
+        self,
+    ):
         # The same CLI is invoked by RuntimeSettings.prepare_packages for both
         # systemd and Kubernetes Workers. No test-specific package loader.
         with tempfile.TemporaryDirectory(dir=self.directory) as temporary:
             rootfs = Path(temporary)
             digest = self.component["digest"].removeprefix("sha256:")
-            locations = [{"component": self.component, "directory": f"/packages/{digest}"}]
+            locations = [
+                {"component": self.component, "directory": f"/packages/{digest}"}
+            ]
             secret = self.directory / "admin.token"
 
             def start(endpoint):
                 return subprocess.run(
-                    [sys.executable, "-I", "-m", "uenv.sdk.installation",
-                     "--rootfs", str(rootfs), "--hub", endpoint,
-                     "--token-file", str(secret)],
-                    input=json.dumps(locations), text=True, capture_output=True, timeout=60,
+                    [
+                        sys.executable,
+                        "-I",
+                        "-m",
+                        "uenv.sdk.installation",
+                        "--rootfs",
+                        str(rootfs),
+                        "--hub",
+                        endpoint,
+                        "--token-file",
+                        str(secret),
+                    ],
+                    input=json.dumps(locations),
+                    text=True,
+                    capture_output=True,
+                    timeout=60,
                 )
 
             first = start(f"http://127.0.0.1:{self.port}")
             self.assertEqual(first.returncode, 0, first.stderr)
             directory = rootfs / "packages" / digest
             from uenv.sdk.package_release import verify_release
+
             manifest, _, wheel, _ = verify_release(directory, self.component)
             self.assertEqual(manifest["version"], self.component["version"])
             self.assertTrue(wheel.is_file())
@@ -220,6 +234,431 @@ enabled = false
         self.assertEqual(
             prepared["episodes"][0]["private_data"], self.rows[1]["private_data"]
         )
+
+    def test_author_publication_handles_swe_hidden_files_without_dataset_branches(self):
+        dataset = {**self.dataset, "id": "datasets/author-swe", "revision": "1"}
+        source = self.directory / "swe-source.jsonl"
+        patch = "diff --git a/test.py b/test.py\n+assert True\n"
+        source.write_text(
+            json.dumps(
+                dict(
+                    instance_id="one",
+                    problem_statement="Repair it",
+                    repo="example/repo",
+                    base_commit="a" * 40,
+                    test_patch=patch,
+                    FAIL_TO_PASS=["test_one"],
+                    PASS_TO_PASS=[],
+                    test_cmd="python -m pytest",
+                )
+            )
+            + "\n"
+        )
+        published = self.hub.publish_dataset(
+            ROOT / "packages/datasets/swe_verified", dataset, source
+        )
+        self.assertEqual(len(published["data"]["artifacts"]), 1)
+        rows = self.hub.samples(dataset)
+        reference = rows[0]["private_data"]["data"]["test_patch"]
+        destination = self.directory / "downloaded-test.patch"
+        self.hub.download_data_file(dataset, reference, destination)
+        self.assertEqual(destination.read_text(), patch)
+        self.assertEqual(rows[0]["task"]["sample_id"], "one")
+        run = json.loads(
+            (
+                ROOT / "tests/fixtures/contracts/episodes/gsm8k/batch_request.json"
+            ).read_bytes()
+        )["run_spec"]
+        from uenv.bridge import UEnvClient
+
+        with UEnvClient("http://127.0.0.1:1") as bridge:
+            with self.assertRaisesRegex(ValueError, "COMPONENT_TASK_SCHEMA_MISMATCH"):
+                bridge.prepare_hub(run, hub=self.hub, dataset=dataset)
+
+    def test_version_browsing_is_paginated_and_does_not_infer_data_code_identity(self):
+        with self.assertRaisesRegex(ValueError, "HUB_HTTP_422"):
+            self.hub._json(
+                "/releases/list",
+                dict(kind="data", id=self.dataset["id"], offset=2**64, limit=1),
+            )
+        first = self.hub.list_releases("data", self.dataset["id"], limit=1)
+        self.assertEqual(first["releases"][0], self.data_manifest)
+        overview = self.hub.describe_dataset(
+            self.dataset["id"], package_id=self.component["id"]
+        )
+        self.assertEqual(
+            overview["packages"]["releases"][0]["id"], self.component["id"]
+        )
+        self.assertEqual(
+            overview["data"]["releases"][0]["dataset"]["id"], self.dataset["id"]
+        )
+        dataset = {**self.dataset, "id": "datasets/pages", "revision": "1"}
+        for revision in ("1", "2"):
+            selected = {**dataset, "revision": revision}
+            rows = list(
+                normalize_rows(
+                    self.package,
+                    selected,
+                    [{"id": "a", "question": "Q", "answer": "#### 1"}],
+                )
+            )
+            path = self.directory / ("page-" + revision + ".jsonl")
+            path.write_bytes(canonical_bytes(rows[0]) + b"\n")
+            self.hub.publish_data(selected, [path], schemas=self.schemas)
+        first = self.hub.list_releases("data", dataset["id"], limit=1)
+        self.assertEqual(first["next_offset"], 1)
+        second = self.hub.list_releases(
+            "data", dataset["id"], offset=first["next_offset"], limit=1
+        )
+        self.assertEqual(second["releases"][0]["dataset"]["revision"], "2")
+        self.assertNotIn("next_offset", second)
+
+    def test_dataset_discovery_filters_permissions_before_pagination_and_counts_rows(
+        self,
+    ):
+        for identity in ("browse/a", "browse/b", "hidden/browse-secret"):
+            dataset = {**self.dataset, "id": identity}
+            rows = list(
+                normalize_rows(
+                    self.package,
+                    dataset,
+                    [
+                        {"id": "one", "question": "Q", "answer": "#### 1"},
+                        {"id": "two", "question": "Q", "answer": "#### 2"},
+                    ],
+                )
+            )
+            path = self.directory / (identity.replace("/", "-") + ".jsonl")
+            path.write_bytes(b"".join(canonical_bytes(row) + b"\n" for row in rows))
+            for _ in range(2):
+                self.hub.publish_data(dataset, [path], schemas=self.schemas)
+        token = self.hub._json(
+            "/admin/tokens",
+            dict(
+                name="browse-reader",
+                owner="test",
+                role="reader",
+                namespaces=["browse"],
+                expires_at=None,
+            ),
+        )
+        reader = HubClient(self.hub.origin.geturl(), token=token["token"])
+        first = reader.list_datasets(limit=1)
+        self.assertEqual(first["datasets"][0]["dataset"]["id"], "browse/a")
+        self.assertEqual(first["datasets"][0]["sample_count"], 2)
+        second = reader.list_datasets(offset=first["next_offset"], limit=1)
+        self.assertEqual(second["datasets"][0]["dataset"]["id"], "browse/b")
+        self.assertNotIn("next_offset", second)
+        self.assertEqual(reader.list_datasets(search="%")["datasets"], [])
+        self.assertEqual(reader.list_datasets(search="SECRET")["datasets"], [])
+        self.assertEqual(
+            reader.list_datasets(search="BROWSE/A")["datasets"], first["datasets"]
+        )
+        with self.assertRaisesRegex(ValueError, "HUB_HTTP_403"):
+            reader.list_datasets(id="hidden/browse-secret")
+        with self.assertRaisesRegex(ValueError, "HUB_HTTP_422"):
+            reader._json("/data/list", dict(offset=-1, limit=1))
+
+    def test_training_cache_reuses_verified_files_repairs_damage_and_checks_authorization(
+        self,
+    ):
+        from unittest.mock import patch
+
+        cache = self.directory / "training-cache"
+        hub = HubClient(self.hub.origin.geturl(), token=self.hub.token, cache=cache)
+        with patch.object(hub, "_download", wraps=hub._download) as download:
+            hub.prefetch_data(self.dataset)
+            initial = download.call_count
+            self.assertGreater(initial, 0)
+            self.assertEqual(list(hub.iter_samples(self.dataset)), self.rows)
+            self.assertEqual(list(hub.iter_samples(self.dataset)), self.rows)
+            self.assertEqual(download.call_count, initial)
+            reference = self.data_manifest["files"][0]
+            (cache / reference["digest"].removeprefix("sha256:")).write_bytes(b"broken")
+            self.assertEqual(list(hub.iter_samples(self.dataset)), self.rows)
+            self.assertEqual(download.call_count, initial + 1)
+        # Cached private bytes do not grant a new token permission to read them.
+        info = self.hub._json(
+            "/admin/tokens",
+            dict(
+                name="cache-reader",
+                owner="test",
+                role="reader",
+                namespaces=["elsewhere"],
+                expires_at=None,
+            ),
+        )
+        reader = HubClient(self.hub.origin.geturl(), token=info["token"], cache=cache)
+        with self.assertRaisesRegex(ValueError, "HUB_HTTP_403"):
+            list(reader.iter_samples(self.dataset))
+        with self.assertRaisesRegex(ValueError, "HUB_HTTP_403"):
+            reader.list_releases("data", self.dataset["id"])
+
+    def test_author_cli_publishes_raw_data_then_prefetches_and_streams_it(self):
+        dataset = {**self.dataset, "id": "datasets/cli-author"}
+        dataset_path = self.directory / "cli-author-dataset.json"
+        dataset_path.write_bytes(canonical_bytes(dataset))
+        source = self.directory / "cli-author-source.jsonl"
+        source.write_text(
+            json.dumps({"id": "cli", "question": "2+3?", "answer": "#### 5"}) + "\n"
+        )
+
+        def cli(*args):
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "uenv.bridge.commands",
+                    "data",
+                    *map(str, args),
+                    "--hub",
+                    self.hub.origin.geturl(),
+                ],
+                env={**os.environ, "UENV_HUB_TOKEN": self.hub.token},
+                text=True,
+                capture_output=True,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        published = json.loads(
+            cli(
+                "publish",
+                "--package",
+                ROOT / "packages/datasets/gsm8k",
+                "--source",
+                source,
+                "--dataset",
+                dataset_path,
+            )
+        )
+        self.assertEqual(published["data"]["dataset"], dataset)
+        cache = self.directory / "cli-training-cache"
+        cli("prefetch", "--dataset", dataset_path, "--cache", cache)
+        row = json.loads(cli("fetch", "--dataset", dataset_path, "--cache", cache))
+        self.assertEqual(row["task"]["sample_id"], "cli")
+        summary = cli(
+            "info", "--id", dataset["id"], "--package-id", self.component["id"]
+        )
+        self.assertIn("样本数", summary)
+        self.assertIn(dataset["id"], summary)
+        self.assertNotIn("sha256:", summary)
+        overview = json.loads(
+            cli(
+                "info",
+                "--id",
+                dataset["id"],
+                "--package-id",
+                self.component["id"],
+                "--json",
+            )
+        )
+        self.assertEqual(overview["datasets"][0]["dataset"], dataset)
+        self.assertEqual(overview["datasets"][0]["sample_count"], 1)
+        info = json.loads(cli("info", dataset["id"], "--json"))
+        self.assertNotIn("packages", info)
+        self.assertEqual(info["datasets"], overview["datasets"])
+        listing = json.loads(cli("list", "--search", "cli-author", "--json"))
+        self.assertEqual(listing["datasets"], info["datasets"])
+        preview_args = (
+            "preview",
+            dataset["id"],
+            "--revision",
+            dataset["revision"],
+            "--split",
+            dataset["split"],
+        )
+        visible = json.loads(cli(*preview_args, "--json"))
+        self.assertNotIn("private_data", visible)
+        private = json.loads(cli(*preview_args, "--include-private", "--json"))
+        self.assertEqual(private["private_data"]["data"]["answer"], "5")
+        self.assertIn("2+3?", cli(*preview_args))
+        self.assertNotIn("sha256:", cli(*preview_args))
+
+    def test_standard_publication_rejects_wrong_package_and_handles_explicit_attachments(
+        self,
+    ):
+        dataset = {**self.dataset, "id": "datasets/standard-swe"}
+        package = load_package(ROOT / "packages/datasets/swe_verified")
+        attachment = self.directory / "standard-hidden.patch"
+        attachment.write_text("hidden test material")
+        # The standardized source may contain a non-Hub URI. Its exact reference
+        # is retained; upload ownership is proven by the explicit matching bytes.
+        import hashlib
+
+        ref = dict(
+            uri="uenv-file://sha256:"
+            + hashlib.sha256(attachment.read_bytes()).hexdigest(),
+            digest="sha256:" + hashlib.sha256(attachment.read_bytes()).hexdigest(),
+            size_bytes=attachment.stat().st_size,
+            media_type="text/plain",
+        )
+        rows = list(
+            normalize_rows(
+                package,
+                dataset,
+                [
+                    dict(
+                        instance_id="std",
+                        problem_statement="Fix",
+                        repo="owner/repo",
+                        base_commit="b" * 40,
+                        test_patch=ref,
+                        FAIL_TO_PASS=["test"],
+                        PASS_TO_PASS=[],
+                    )
+                ],
+            )
+        )
+        path = self.directory / "standard-swe.jsonl"
+        path.write_bytes(canonical_bytes(rows[0]) + b"\n")
+        from jsonschema import ValidationError
+
+        with self.assertRaises((ValueError, ValidationError)):
+            self.hub.publish_dataset(
+                ROOT / "packages/datasets/gsm8k", dataset, path, normalized=True
+            )
+        with self.assertRaisesRegex(ValueError, "local file"):
+            self.hub.publish_dataset(
+                package["directory"], dataset, path, normalized=True
+            )
+        self.hub.publish_dataset(
+            package["directory"],
+            dataset,
+            path,
+            normalized=True,
+            artifact_files=[attachment],
+        )
+        self.assertEqual(self.hub.samples(dataset), rows)
+
+    def test_multi_source_cli_mixes_jsonl_and_parquet_and_rejects_duplicate_ids(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        dataset = {**self.dataset, "id": "datasets/multi-source"}
+        descriptor = self.directory / "multi-dataset.json"
+        descriptor.write_bytes(canonical_bytes(dataset))
+        first = self.directory / "first.jsonl"
+        first.write_text(
+            json.dumps(dict(id="first", question="1+1?", answer="2")) + "\n"
+        )
+        second = self.directory / "second.parquet"
+        pq.write_table(
+            pa.Table.from_pylist(
+                [
+                    {
+                        "prompt": [
+                            {"role": "system", "content": "Old instruction"},
+                            {"role": "user", "content": "2+2?"},
+                        ],
+                        "reward_model": {"ground_truth": "4"},
+                    }
+                ]
+            ),
+            second,
+        )
+        args = [
+            sys.executable,
+            "-m",
+            "uenv.bridge.commands",
+            "data",
+            "publish",
+            "--package",
+            str(ROOT / "packages/datasets/gsm8k"),
+            "--dataset",
+            str(descriptor),
+            "--source",
+            str(first),
+            "--source",
+            str(second),
+            "--hub",
+            self.hub.origin.geturl(),
+        ]
+        result = subprocess.run(
+            args,
+            env={**os.environ, "UENV_HUB_TOKEN": self.hub.token},
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = list(self.hub.iter_samples(dataset))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(
+            {r["private_data"]["data"]["answer"] for r in rows}, {"2", "4"}
+        )
+        self.assertNotIn("Old instruction", json.dumps(rows))
+        rejected = {**dataset, "id": "datasets/multi-source-rejected"}
+        with self.assertRaisesRegex(ValueError, "Duplicate sample_id"):
+            self.hub.publish_dataset(
+                ROOT / "packages/datasets/gsm8k", rejected, [first, first]
+            )
+        self.assertEqual(self.hub.list_datasets(id=rejected["id"])["datasets"], [])
+        with self.assertRaisesRegex(ValueError, "at least one source"):
+            self.hub.publish_dataset(ROOT / "packages/datasets/gsm8k", rejected, [])
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+            self.hub.publish_dataset(
+                ROOT / "packages/datasets/gsm8k",
+                rejected,
+                [first, self.directory / "missing.parquet"],
+            )
+
+    def test_multi_source_raw_swe_uploads_patch_attachments_automatically(self):
+        dataset = {**self.dataset, "id": "datasets/raw-swe-parts"}
+        paths = []
+        for i in range(2):
+            p = self.directory / f"raw-swe-{i}.jsonl"
+            p.write_text(
+                json.dumps(
+                    dict(
+                        instance_id=f"case-{i}",
+                        repo="owner/repo",
+                        base_commit="b" * 40,
+                        problem_statement="Fix",
+                        test_patch=f"tests {i}",
+                        patch=f"reference {i}",
+                        FAIL_TO_PASS=["test"],
+                        PASS_TO_PASS=[],
+                    )
+                )
+                + "\n"
+            )
+            paths.append(p)
+        self.hub.publish_dataset(
+            ROOT / "packages/datasets/swe_verified", dataset, paths
+        )
+        rows = list(self.hub.iter_samples(dataset))
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            private = row["private_data"]["data"]
+            self.assertIn("uenv-hub-file://", private["test_patch"]["uri"])
+            self.assertIn("uenv-hub-file://", private["reference_patch"]["uri"])
+            self.assertNotIn("reference", str(row["task"]))
+
+    def test_bridge_index_rejects_valid_but_unrelated_private_schema(self):
+        from uenv.bridge import UEnvClient
+
+        index = package_catalog(self.bundle, self.component)
+        registry = SchemaRegistry.bundled()
+        run = json.loads(
+            (
+                ROOT / "tests/fixtures/contracts/episodes/gsm8k/batch_request.json"
+            ).read_bytes()
+        )["run_spec"]
+        run["dataset_package"] = self.component
+        row = deepcopy(self.rows[0])
+        # EmptyConfig is a valid registered schema, but not this Scorer's input.
+        row["private_data"] = {
+            "schema_ref": "uenv://schemas/vnext/EmptyConfig",
+            "data": {},
+        }
+        with UEnvClient("http://127.0.0.1:1", index=index, registry=registry) as bridge:
+            with self.assertRaisesRegex(ValueError, "SCORER_PRIVATE_SCHEMA_MISMATCH"):
+                bridge.prepare(run, [row])
+            run["purpose"] = "trajectory_collection"
+            run["scoring"] = {"enabled": False}
+            self.assertNotIn("private_data", bridge.prepare(run, [row])["episodes"][0])
 
     def test_immutable_publication_retries_and_conflicts(self):
         self.assertEqual(
@@ -271,15 +710,22 @@ enabled = false
 
         with sqlite3.connect(self.directory / "hub.db") as db:
             tables = {
-                row[0] for row in db.execute(
+                row[0]
+                for row in db.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' "
                     "AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations'"
                 )
             }
-            self.assertEqual(tables, {
-                "api_tokens", "audit_log", "unified_uploads",
-                "unified_releases", "unified_samples",
-            })
+            self.assertEqual(
+                tables,
+                {
+                    "api_tokens",
+                    "audit_log",
+                    "unified_uploads",
+                    "unified_releases",
+                    "unified_samples",
+                },
+            )
         self.assertFalse((self.directory / "import").exists())
 
     def test_scoped_tokens_cannot_read_other_namespace_or_publish(self):

@@ -1,6 +1,6 @@
 """Trusted model transport process; never imports or runs an Agent."""
 
-from .model_provider import OpenAIModelProvider
+from .openai_model_provider import OpenAIModelProvider
 
 
 class ModelHost:

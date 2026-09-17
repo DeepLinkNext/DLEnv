@@ -124,6 +124,15 @@ class UnifiedServices(unittest.TestCase):
         self.run_case(cancel=False, podman=True, restart=True)
 
     @unittest.skipUnless(
+        os.environ.get("UENV_PODMAN_TEST_IMAGE") and os.environ.get("UENV_OPENHANDS_TEST"),
+        "Requires dedicated Podman and official OpenHands tools",
+    )
+    def test_openhands_can_create_its_home_in_podman(self):
+        # Include a fixed test image with /tmp=0755. Backend owns the writable
+        # temporary HOME; framework startup must not depend on image permissions.
+        self.run_case(cancel=False, podman=True, openhands=True, process_scoring=True)
+
+    @unittest.skipUnless(
         os.environ.get("UENV_PODMAN_TEST_IMAGE")
         and os.environ.get("UENV_MANAGED_TEST"),
         "Requires dedicated Podman and managed-worker test resources",
@@ -1445,7 +1454,7 @@ class UnifiedServices(unittest.TestCase):
                 if docker
                 else directory / "sessions"
             )
-            sessions.mkdir()
+            sessions.mkdir(parents=True)
             worker_config = write(
                 "worker.json",
                 {
@@ -1748,7 +1757,9 @@ class UnifiedServices(unittest.TestCase):
                         ]
                     response = subprocess.run(
                         [
-                            str(ROOT / ".venv/bin/uenv-bridge"),
+                            sys.executable,
+                            "-m",
+                            "uenv.bridge.cli",
                             "--endpoint",
                             server_endpoint,
                             "--run",

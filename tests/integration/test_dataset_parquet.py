@@ -13,6 +13,57 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class DatasetParquet(unittest.TestCase):
+    def test_swe_packages_share_streaming_reader_and_keep_dataset_normalization(self):
+        import hashlib
+
+        def upload(path, *, media_type):
+            content = Path(path).read_bytes()
+            digest = "sha256:" + hashlib.sha256(content).hexdigest()
+            return dict(
+                uri="uenv-file://" + digest,
+                digest=digest,
+                size_bytes=len(content),
+                media_type=media_type,
+            )
+
+        for name in ("swe_lite", "swe_verified", "swe_pro", "swe_smith"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                package = load_package(ROOT / "packages/datasets" / name)
+                rows = [
+                    dict(
+                        instance_id=f"sample-{i}",
+                        repo="owner/repo",
+                        base_commit="a" * 40,
+                        problem_statement="Fix the issue",
+                        test_patch="test patch",
+                        patch="reference patch",
+                        FAIL_TO_PASS=["test_case"],
+                        PASS_TO_PASS=[],
+                        test_cmd="python -m unittest",
+                    )
+                    for i in range(130)
+                ]
+                path = Path(directory) / "source.parquet"
+                pq.write_table(pa.Table.from_pylist(rows), path)
+                loaded = list(package["adapter"].read_rows(path))
+                self.assertEqual(loaded, rows)
+                samples = list(
+                    normalize_rows(
+                        package,
+                        dict(
+                            id="parquet-test", revision="fixed", split="test", subset=""
+                        ),
+                        loaded,
+                        upload_file=upload,
+                    )
+                )
+                self.assertEqual(len(samples), 130)
+                self.assertEqual(samples[-1]["task"]["sample_id"], "sample-129")
+                self.assertNotIn("reference patch", str(samples[-1]["task"]))
+                self.assertEqual(
+                    samples[-1]["private_data"]["data"]["test_patch"]["size_bytes"], 10
+                )
+
     def test_gsm8k_reads_batches_and_preserves_row_order(self):
         package = load_package(ROOT / "packages/datasets/gsm8k")
         rows = [
@@ -42,7 +93,9 @@ class DatasetParquet(unittest.TestCase):
                         "subset": "",
                     },
                     loaded,
-                    run_spec={"agent": {"config": {"data": {"system_prompt": "Solve."}}}},
+                    run_spec={
+                        "agent": {"config": {"data": {"system_prompt": "Solve."}}}
+                    },
                 )
             )
         self.assertEqual(len(samples), 130)

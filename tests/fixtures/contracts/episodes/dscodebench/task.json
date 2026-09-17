@@ -9,12 +9,12 @@
   },
   "sample_id": "demo-dscodebench",
   "input": {
-    "schema_ref": "uenv://packages/datasets/dscodebench/1.0.0/DscodebenchInput",
+    "schema_ref": "uenv://packages/datasets/dscodebench/1.0.1/DscodebenchInput",
     "data": {
       "instruction": "Return x + 1.",
       "library": "python",
       "entry_point": "solve"
     }
   },
-  "input_digest": "sha256:927e81aaadfa73b033a27fae5e8354854a5f80390f3364e03f3e41bbeabafc54"
+  "input_digest": "sha256:b42e90c749c9ba37d787fad8ec36702d6f6c1949ac9ce8fb75f9d866ecc0ea53"
 }

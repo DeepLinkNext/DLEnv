@@ -33,25 +33,7 @@ class Gsm8kAdapter(DatasetAdapter):
             ),
         )
 
-    @staticmethod
-    def read_rows(path):
-        # 调用方传入文件路径时使用此入口；返回逐行样本，之后仍交给 normalize。
-        from pathlib import Path
-
-        if Path(path).suffix.lower() != ".parquet":
-            # 其他后缀使用 SDK 的默认 JSONL 读取器：文件每行是一条 JSON 样本。
-            yield from DatasetAdapter.read_rows(path)
-            return
-        try:
-            # 只有读取 Parquet 时才需要这项可选依赖，不要求所有数据准备环境安装它。
-            import pyarrow.parquet as parquet
-        except ImportError as exc:
-            raise RuntimeError(
-                "Install uenv-dataset-gsm8k[parquet] in the preparation environment"
-            ) from exc
-        # 每次读取 128 行并逐行交出，避免把完整数据集一次性加载到内存。
-        for batch in parquet.ParquetFile(path).iter_batches(batch_size=128):
-            yield from batch.to_pylist()
+    # JSONL/Parquet 文件读取继承 SDK；这里只负责 GSM8K 字段转换。
 
     def _source_row(self, row):
         # 将 VeRL 的一行数据转成 normalize 后半段使用的普通样本格式。
@@ -59,17 +41,9 @@ class Gsm8kAdapter(DatasetAdapter):
         import hashlib
         import json
 
-        # 统一数据准备代码注入本次 RunSpec，用来核对源数据中的系统提示词。
-        # 数据行不能再提供一套独立生效的 Agent 配置。
+        # 直接提交任务时核对 RunSpec；独立发布不需要运行配置。
+        # 源 system 消息不写入任务，不成为第二处生效的 Agent 配置。
         run = getattr(self, "_preparation_run_spec", None)
-        if run is None:
-            raise ValueError("GSM8K_RUNSPEC_REQUIRED_FOR_SYSTEM_PROMPT")
-        system_prompt = (
-            run.get("agent", {})
-            .get("config", {})
-            .get("data", {})
-            .get("system_prompt", "")
-        )
         if not isinstance(row, dict):
             raise TypeError("GSM8K_SOURCE_ROW_MUST_BE_OBJECT")
         if {"id", "question", "answer"} & row.keys():
@@ -85,9 +59,17 @@ class Gsm8kAdapter(DatasetAdapter):
             raise ValueError("GSM8K_UNSUPPORTED_MESSAGE_FIELDS")
         if [message["role"] for message in messages] != ["system", "user"]:
             raise ValueError("GSM8K_EXPECTS_SYSTEM_AND_USER_MESSAGES")
-        if messages[0]["content"] != system_prompt:
-            # 配置不一致时直接报错，不覆盖 RunSpec，也不把系统提示词拼进题目。
-            raise ValueError("GSM8K_SYSTEM_PROMPT_DIFFERS_FROM_RUNSPEC")
+        if not isinstance(messages[0]["content"], str):
+            raise ValueError("GSM8K_SYSTEM_PROMPT_MUST_BE_TEXT")
+        if run is not None:
+            system_prompt = (
+                run.get("agent", {})
+                .get("config", {})
+                .get("data", {})
+                .get("system_prompt", "")
+            )
+            if messages[0]["content"] != system_prompt:
+                raise ValueError("GSM8K_SYSTEM_PROMPT_DIFFERS_FROM_RUNSPEC")
         question = messages[1]["content"]
         # reward_model 是 VeRL 源数据的字段名；这里只读取其中的 ground_truth 标准答案，
         # 不会加载或调用另一个奖励模型。

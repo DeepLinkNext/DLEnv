@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/swe-verified/1.0.0/SweVerifiedInput",
+  "$id": "uenv://packages/datasets/swe-verified/1.0.1/SweVerifiedInput",
   "title": "SweVerifiedInput",
   "description": "Model-visible SWE-bench Verified task.",
   "type": "object",

@@ -18,10 +18,10 @@ from uenv.sdk import AgentRunner, UEnvModel
 
 from .agent_context import WorkerAgentContext
 from .rpc import RpcError, RpcPeer
-from .tools import ToolHost
+from .tool_host import ToolHost
 
 
-class ComponentHost:
+class TaskHost:
     def __init__(
         self,
         registry,

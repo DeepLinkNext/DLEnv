@@ -6,7 +6,7 @@ import unittest
 from urllib.error import HTTPError
 from aiohttp import ClientSession
 from uenv.bridge.model_gateway import ModelGateway
-from uenv.worker.model_provider import OpenAIModelProvider
+from uenv.worker.openai_model_provider import OpenAIModelProvider
 
 ROOT = Path(__file__).resolve().parents[1]
 

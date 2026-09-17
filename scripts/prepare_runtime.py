@@ -115,7 +115,7 @@ def prepare(rootfs, archive, digest, wheelhouse, openhands=False):
         )
         imports = (
             "from uenv.sdk import SchemaRegistry; SchemaRegistry.bundled(); "
-            "import mcp, uvicorn; import uenv.worker.component_host"
+            "import mcp, uvicorn; import uenv.worker.task_host"
         )
         if openhands:
             imports += "; import uenv_openhands_agent.tools; import openhands.sdk, openhands.tools, mcp"

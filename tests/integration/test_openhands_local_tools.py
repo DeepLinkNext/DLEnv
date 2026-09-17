@@ -33,7 +33,7 @@ def official_tools_available():
 class OpenHandsLocalTools(unittest.TestCase):
     def test_native_and_python_tools_share_process_workspace_and_step(self):
         from uenv.sdk import SchemaRegistry, Observation, text_part, tool
-        from uenv.worker.tools import ToolHost
+        from uenv.worker.tool_host import ToolHost
         from uenv_openhands_agent.agent import OpenHandsIntegration
         from uenv_openhands_agent import tools as native_tools
 

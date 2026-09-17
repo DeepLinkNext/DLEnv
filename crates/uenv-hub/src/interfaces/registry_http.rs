@@ -26,6 +26,8 @@ use uenv_contracts::hub_http::Role;
 
 pub fn router(state: AppState) -> Router {
     let protected = Router::new()
+        .route("/releases/list", post(list_releases))
+        .route("/data/list", post(list_datasets))
         .route("/packages/publish", post(publish_package))
         .route("/packages/resolve", post(package))
         .route("/data/publish", post(publish_data))
@@ -54,6 +56,20 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(super::cors::build_cors(&state.config.cors))
         .with_state(state)
+}
+async fn list_releases(
+    State(s): State<AppState>,
+    Principal(p): Principal,
+    Json(v): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(s.registry.list_releases(&p, &v).await?))
+}
+async fn list_datasets(
+    State(s): State<AppState>,
+    Principal(p): Principal,
+    Json(v): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(s.registry.list_datasets(&p, &v).await?))
 }
 async fn publish_package(
     State(s): State<AppState>,

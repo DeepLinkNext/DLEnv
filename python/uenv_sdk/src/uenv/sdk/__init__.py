@@ -1,4 +1,5 @@
 """Unified Python component SDK; Worker owns process and resource isolation."""
+
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from copy import deepcopy
@@ -24,25 +25,28 @@ from .session import Session
 def to_wire(value):
     if isinstance(value, UEnvModel):
         return model_to_envelope(value)
-    if hasattr(value, '__dataclass_fields__'):
-        return {f.name:to_wire(getattr(value,f.name)) for f in fields(value)
-                if getattr(value,f.name) is not None or f.name in {'success','reward'}}
+    if hasattr(value, "__dataclass_fields__"):
+        return {
+            f.name: to_wire(getattr(value, f.name))
+            for f in fields(value)
+            if getattr(value, f.name) is not None or f.name in {"success", "reward"}
+        }
     if isinstance(value, dict):
-        return {k:to_wire(v) for k,v in value.items()}
-    if isinstance(value, (tuple,list)):
+        return {k: to_wire(v) for k, v in value.items()}
+    if isinstance(value, (tuple, list)):
         return [to_wire(v) for v in value]
     return value
 
 
 def text_part(text):
-    return {'kind':'text','text':text}
+    return {"kind": "text", "text": text}
 
 
 def structured_part(value: UEnvModel) -> dict:
     """One public structured content item; authors do not write transport envelopes."""
     if not isinstance(value, UEnvModel):
-        raise TypeError('Structured content requires a registered UEnvModel')
-    return {'kind': 'structured', 'structured': model_to_envelope(value)}
+        raise TypeError("Structured content requires a registered UEnvModel")
+    return {"kind": "structured", "structured": model_to_envelope(value)}
 
 
 @dataclass(frozen=True)
@@ -79,11 +83,11 @@ class TaskSpec:
 
 def task_from_wire(value: dict, input_model: type[UEnvModel]) -> TaskSpec:
     return TaskSpec(
-        task_id=value['task_id'],
-        dataset=deepcopy(value['dataset']),
-        sample_id=value['sample_id'],
-        input=model_from_envelope(input_model, value['input']),
-        runtime=deepcopy(value.get('runtime')),
+        task_id=value["task_id"],
+        dataset=deepcopy(value["dataset"]),
+        sample_id=value["sample_id"],
+        input=model_from_envelope(input_model, value["input"]),
+        runtime=deepcopy(value.get("runtime")),
     )
 
 
@@ -100,23 +104,47 @@ class DatasetAdapter(ABC):
             return deepcopy(value)
         if not isinstance(value, str):
             raise TypeError("Source material must be text or ArtifactRef")
-        upload = getattr(self, "_upload_file", None)
-        if upload is None:
-            raise ValueError("MATERIAL_UPLOAD_REQUIRED")
         import tempfile
         from pathlib import Path
+
         with tempfile.TemporaryDirectory(prefix="uenv-prepare-") as directory:
             path = Path(directory) / "material"
             path.write_bytes(value.encode("utf-8"))
-            return upload(path, media_type=media_type)
+            return self.store_file(path, media_type=media_type)
+
+    def store_file(self, path, *, media_type="application/octet-stream"):
+        """Store an explicitly selected image/audio/archive/test file.
+
+        The caller provides the upload capability: publication uploads to Hub,
+        direct task preparation uploads to Server. Dataset code needs neither
+        service addresses nor credentials and returns the same ArtifactRef.
+        """
+        upload = getattr(self, "_upload_file", None)
+        if upload is None:
+            raise ValueError("MATERIAL_UPLOAD_REQUIRED")
+        return upload(path, media_type=media_type)
 
     @staticmethod
     def read_rows(path):
-        """Read source JSONL by default; override for a dataset's source format.
+        """Read JSONL or Parquet; override for a dataset-specific source layout.
 
         Runs only during trusted preparation. Hub samples remain standardized
         JSONL, and Worker never reads the original source file.
         """
+        from pathlib import Path
+
+        if Path(path).suffix.lower() == ".parquet":
+            try:
+                import pyarrow.parquet as parquet
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Install uenv-sdk[parquet] in the preparation environment"
+                ) from exc
+            # Only file decoding is shared; business fields remain in normalize().
+            with parquet.ParquetFile(path) as source:
+                for batch in source.iter_batches(batch_size=128):
+                    yield from batch.to_pylist()
+            return
         with open(path, encoding="utf-8") as source:
             for line in source:
                 if line.strip():
@@ -139,7 +167,7 @@ class Environment(ABC):
         # 系统创建环境时一次性提供配置和执行能力，作者通常无需重写构造函数。
         # 这里不保存 task、seed 或截止时间；它们属于每一次调用。
         if not isinstance(config, dict):
-            raise TypeError('Environment config must be an object')
+            raise TypeError("Environment config must be an object")
         self.config = deepcopy(config)
         # 已准备好的工作区接口：workspace、read_file、write_file、run。
         # 它操作当前后端内的任务工作区，不负责选择或创建容器。
@@ -171,11 +199,11 @@ class AgentRuntimeError(RuntimeError):
 
     def __init__(self, error: dict):
         self.error = deepcopy(error)
-        super().__init__(error['code'])
+        super().__init__(error["code"])
 
     @property
     def code(self):
-        return self.error['code']
+        return self.error["code"]
 
 
 class AgentContext(ABC):
@@ -208,11 +236,10 @@ class AgentContext(ABC):
         """Return public feedback; transport envelopes stay inside the SDK."""
 
 
-
 class AgentRunner(ABC):
     def __init__(self, config: dict):
         if not isinstance(config, dict):
-            raise TypeError('AgentRunner config must be an object')
+            raise TypeError("AgentRunner config must be an object")
         self.config = deepcopy(config)
 
     @abstractmethod
@@ -223,7 +250,7 @@ class AgentRunner(ABC):
 class ToolExecutor(ABC):
     def __init__(self, config: dict):
         if not isinstance(config, dict):
-            raise TypeError('ToolExecutor config must be an object')
+            raise TypeError("ToolExecutor config must be an object")
         self.config = deepcopy(config)
 
     @abstractmethod
@@ -256,21 +283,38 @@ class ScoreResult:
     @classmethod
     def binary(cls, passed):
         if type(passed) is not bool:
-            raise TypeError('Binary score requires an actual bool')
+            raise TypeError("Binary score requires an actual bool")
         value = float(passed)
-        return cls(passed, [{'name':'accuracy','value':value,'unit':'ratio','direction':'higher'}], value)
+        return cls(
+            passed,
+            [
+                {
+                    "name": "accuracy",
+                    "value": value,
+                    "unit": "ratio",
+                    "direction": "higher",
+                }
+            ],
+            value,
+        )
 
 
 binary_score = ScoreResult.binary
 
 
 class Scorer(ABC):
-    def __init__(self, config: dict, *, run_tests: Callable,
-                 read_artifact: Callable, read_trajectory: Callable):
+    def __init__(
+        self,
+        config: dict,
+        *,
+        run_tests: Callable,
+        read_artifact: Callable,
+        read_trajectory: Callable,
+    ):
         # Worker 创建评分器时提供能力；普通作者沿用基类构造函数即可。
         # 这些接口只在本次评分期间有效，不提供 Agent 的可写工作区或容器管理权限。
         if not isinstance(config, dict):
-            raise TypeError('Scorer config must be an object')
+            raise TypeError("Scorer config must be an object")
         self.config = deepcopy(config)
         self._run_tests = run_tests
         self._read_artifact = read_artifact
@@ -301,19 +345,36 @@ class Scorer(ABC):
         """Default test grading: convert a validated test report to a binary reward."""
         # 与 run_tests 使用同一执行路径；这里只把测试报告转换为默认的 0/1 分数。
         report = self.run_tests(request)
-        reward = float(report['success'])
-        return ScoreResult(report['success'], deepcopy(report.get('metrics',
-            [{'name':'resolved','value':reward,'unit':'ratio','direction':'higher'}])),
-            reward=reward, evidence=[deepcopy(report['report_ref'])])
+        reward = float(report["success"])
+        return ScoreResult(
+            report["success"],
+            deepcopy(
+                report.get(
+                    "metrics",
+                    [
+                        {
+                            "name": "resolved",
+                            "value": reward,
+                            "unit": "ratio",
+                            "direction": "higher",
+                        }
+                    ],
+                )
+            ),
+            reward=reward,
+            evidence=[deepcopy(report["report_ref"])],
+        )
 
 
 def read_reference_text(request: ScoreInput) -> tuple[str, dict]:
     """Opt-in extraction for rules requiring text and private reference material."""
     if request.private_data is None:
-        raise ValueError('This scoring rule requires reference material')
-    if any(part['kind'] != 'text' for part in request.final_answer):
-        raise ValueError('Text-only scorer cannot discard non-text answer parts')
-    return ''.join(part['text'] for part in request.final_answer), request.private_data.model_dump()
+        raise ValueError("This scoring rule requires reference material")
+    if any(part["kind"] != "text" for part in request.final_answer):
+        raise ValueError("Text-only scorer cannot discard non-text answer parts")
+    return "".join(
+        part["text"] for part in request.final_answer
+    ), request.private_data.model_dump()
 
 
 # User-defined tools use the same authoring API in independent and dataset packages.

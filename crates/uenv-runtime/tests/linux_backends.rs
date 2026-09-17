@@ -99,6 +99,62 @@ fn real_fixture(
     (base, mode, backend, spec, runtime)
 }
 
+#[test]
+#[ignore = "requires Linux sandbox tools and a dedicated test directory"]
+fn grading_files_are_private_bounded_and_cleaned_on_failure() {
+    let (base, mode, mut backend, mut spec, runtime) = real_fixture(false);
+    spec["resources"]["disk_bytes"] = json!(128 * 1024 * 1024);
+    let session = backend.open(&spec, runtime.as_ref(), false, 10000).unwrap();
+    let root = base
+        .join(if mode == "docker" {
+            "docker-sessions"
+        } else {
+            "sessions"
+        })
+        .join(session["session_id"].as_str().unwrap());
+    backend.freeze(10000).unwrap();
+    backend.prepare_tests(10000).unwrap();
+    let transfer = root.join("scoring/program-transfer-test");
+    std::fs::create_dir_all(transfer.join("inputs")).unwrap();
+    std::fs::create_dir_all(transfer.join("outputs")).unwrap();
+    let data = vec![b'x'; 9 * 1024 * 1024];
+    std::fs::write(transfer.join("inputs/request.bin"), &data).unwrap();
+    std::fs::write(transfer.join("inputs/secret"), b"hidden answer").unwrap();
+    let mut request = json!({"transfer":"program-transfer-test",
+        "input_files":["request.bin"], "output_files":["result.bin"],
+        "argv":shell("test ! -e /workspace/secret && test ! -e ../program-transfer-test/inputs/secret && cat request.bin > result.bin")});
+    let result = backend.run_program(&request, 15000).unwrap();
+    assert_eq!(result.command.exit_code, 0);
+    assert!(result.command.stdout.is_empty());
+    assert_eq!(
+        std::fs::read(transfer.join("outputs/result.bin")).unwrap(),
+        data
+    );
+    std::fs::remove_file(transfer.join("outputs/result.bin")).unwrap();
+    // A program cannot return a symlink to trick the host into disclosing data.
+    request["argv"] = json!(shell("ln -s /etc/passwd result.bin"));
+    assert!(backend.run_program(&request, 15000).is_err());
+    request["argv"] = json!(shell("sleep 30"));
+    assert_eq!(
+        backend.run_program(&request, 300).err().unwrap().code,
+        "PROCESS_TIMEOUT"
+    );
+    request["argv"] = json!(shell(
+        "while true; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done"
+    ));
+    assert_eq!(
+        backend.run_program(&request, 10000).err().unwrap().code,
+        "PROCESS_OUTPUT_LIMIT"
+    );
+    let remaining: Vec<_> = std::fs::read_dir(root.join("scoring"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(remaining, vec!["program-transfer-test"]);
+    backend.close().unwrap();
+    assert!(!root.exists());
+}
+
 /// Opt-in: uses only the administrator supplied independent session directory,
 /// a curated test rootfs and delegated cgroup parent. No production services.
 #[test]

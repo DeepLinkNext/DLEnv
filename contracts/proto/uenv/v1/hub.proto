@@ -7,6 +7,37 @@ import "uenv/v1/task.proto";
 // 本文件功能：Hub 数据访问：描述组件查询、数据集清单、样本读取和受控文件读取。
 
 // HTTP request bodies use the same generated JSON contracts as all other edges.
+message HubDatasetQuery {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 数据浏览】调用方浏览有权访问的数据版本；Hub 先过滤权限再分页，不选择运行配置\"}";
+  optional string id = 1 [(field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：Hub 数据浏览】调用方可指定精确数据集 ID；Hub 筛选该数据集\"}"];
+  optional string search = 2 [(field_rule) = "{\"maxLength\":256,\"description\":\"【功能：Hub 数据浏览】调用方填写 ID 搜索词；Hub 按字面子串搜索，不解释 SQL 通配符\"}"];
+  optional int64 offset = 3 [(required) = true, (field_rule) = "{\"minimum\":0,\"maximum\":9223372036854775807,\"description\":\"【功能：Hub 数据浏览】调用方指定分页起点，Hub 跳过对应数量的可见记录\"}"];
+  optional int64 limit = 4 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":100,\"description\":\"【功能：Hub 数据浏览】调用方指定每页数量，Hub 限制返回规模\"}"];
+}
+message HubDatasetSummary {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 数据浏览】Hub 从已发布数据及其样本索引生成的查询摘要，不由作者填写\"}";
+  optional DatasetRef dataset = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 数据浏览】Hub 返回已有数据身份，客户端显示或用于选择样本\"}"];
+  optional int64 sample_count = 2 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Hub 数据浏览】Hub 从当前数据版本的样本索引统计，客户端显示真实样本数量\"}"];
+}
+message HubDatasetPage {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 数据浏览】Hub 返回权限过滤后的数据版本页，客户端浏览目录\"}";
+  repeated HubDatasetSummary datasets = 1 [(required) = true, (field_rule) = "{\"maxItems\":100,\"description\":\"【功能：Hub 数据浏览】Hub 返回数据版本摘要，每项对应确定的版本、划分和子集\"}"];
+  optional int64 next_offset = 2 [(field_rule) = "{\"minimum\":0,\"description\":\"【功能：Hub 数据浏览】Hub 仅在有后续记录时填写，客户端继续分页\"}"];
+}
+
+message HubReleaseQuery {
+  option (message_rule) = "{\"description\":\"【功能：Hub 版本浏览】查询一个代码包或数据集的已发布版本；不改变运行配置\",\"additionalProperties\":false}";
+  optional string kind = 1 [(required) = true, (field_rule) = "{\"enum\":[\"package\",\"data\"],\"description\":\"【功能：Hub 版本浏览】调用方选择查询代码包或样本数据；Hub 选择对应记录\"}"];
+  optional string id = 2 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：Hub 版本浏览】调用方填写既有包或数据集 id；Hub 据此鉴权和查询，不根据名称推断二者关联\"}"];
+  optional int64 offset = 3 [(required) = true, (field_rule) = "{\"minimum\":0,\"maximum\":9223372036854775807,\"description\":\"【功能：Hub 版本浏览】调用方填写分页起点；首次为 0\"}"];
+  optional int64 limit = 4 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":100,\"description\":\"【功能：Hub 版本浏览】调用方限制每页条数；Hub 限制查询和响应大小\"}"];
+}
+message HubReleasePage {
+  option (message_rule) = "{\"description\":\"【功能：Hub 版本浏览】Hub 返回已有发布清单，不复制清单中的版本与文件字段\",\"additionalProperties\":false}";
+  optional bytes releases = 1 [(json_value) = true, (required) = true, (field_rule) = "{\"type\":\"array\",\"maxItems\":100,\"items\":{\"oneOf\":[{\"$ref\":\"#/$defs/PackageManifest\"},{\"$ref\":\"#/$defs/HubDataManifest\"}]},\"description\":\"【功能：Hub 版本浏览】Hub 返回有权读取的版本清单；客户端展示或选择版本\"}"];
+  optional int64 next_offset = 2 [(field_rule) = "{\"minimum\":0,\"description\":\"【功能：Hub 版本浏览】Hub 仅在还有下一页时返回；客户端用于继续查询\"}"];
+}
+
 message HubPackageQuery {
   option (message_rule) = "{\"description\":\"【功能：Hub 组件查询】客户端提交组件版本引用；Hub 返回对应的不可变包清单，供 Server 锁定执行组件\",\"additionalProperties\":false}";
   optional ComponentRef implementation = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 组件查询】调用方填写组件 id、version 和可选 digest；Hub 用它定位并校验唯一包版本\"}"];

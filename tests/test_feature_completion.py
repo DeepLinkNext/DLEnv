@@ -13,7 +13,7 @@ from unittest.mock import patch, Mock
 from types import SimpleNamespace
 from copy import deepcopy
 from uenv.sdk import SchemaRegistry, text_part
-from uenv.worker.model_provider import OpenAIModelProvider
+from uenv.worker.openai_model_provider import OpenAIModelProvider
 from uenv.bridge.evaluation import evaluate_prepared
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +27,7 @@ class FeatureCompletionTests(unittest.TestCase):
         response = {"model":plan["model"]["model_id"],"choices":[{"finish_reason":"stop",
                     "message":{"content":"2","reasoning_content":"compute"}}],
                     "usage":{"completion_tokens":7}}
-        with patch("uenv.worker.model_provider.urlopen",return_value=io.BytesIO(json.dumps(response).encode())) as send:
+        with patch("uenv.worker.openai_model_provider.urlopen",return_value=io.BytesIO(json.dumps(response).encode())) as send:
             result = OpenAIModelProvider({}).generate(command)
         SchemaRegistry.bundled().validate("GenerationEvent",result)
         self.assertEqual(result["response"],[text_part("2")])
@@ -45,7 +45,7 @@ class FeatureCompletionTests(unittest.TestCase):
         response = {"model":plan["model"]["model_id"],"choices":[{"finish_reason":"stop","message":message}],
                     "usage":{"completion_tokens":7}}
         def invoke():
-            with patch("uenv.worker.model_provider.urlopen",return_value=io.BytesIO(json.dumps(response).encode())):
+            with patch("uenv.worker.openai_model_provider.urlopen",return_value=io.BytesIO(json.dumps(response).encode())):
                 return OpenAIModelProvider({}).generate(command)
         result = invoke()
         self.assertEqual(result["reasoning_content"], "compute")
@@ -100,7 +100,7 @@ class SwePreparationTests(unittest.TestCase):
         upload = Mock(return_value={})
         adapter = SimpleNamespace(store_text=upload)
         row = {"instance_id":"example__repo-1", "repo":"example/repo", "base_commit":"a"*40,
-               "test_patch":"hidden", "evaluation_plan":{"setup_argv":[], "test_argv":["tests"]},
+               "problem_statement":"repair", "test_patch":"hidden", "evaluation_plan":{"setup_argv":[], "test_argv":["tests"]},
                "setup_cmd":"prepare repository", "setup_argv":[],
                "FAIL_TO_PASS":["test"],"PASS_TO_PASS":[]}
         with self.assertRaisesRegex(ValueError, "CONFLICTING_SWE_PROVISION"):

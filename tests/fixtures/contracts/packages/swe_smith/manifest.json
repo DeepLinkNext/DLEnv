@@ -1,12 +1,12 @@
 {
   "id": "datasets/swe-smith",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "entrypoints": {
     "dataset_adapter": "swe_smith.dataset_adapter:SweSmithAdapter",
     "environment": "swe_smith.environment:SweSmithEnvironment",
     "scorer": "swe_smith.scorer:SweSmithScorer"
   },
-  "task_schema": "uenv://packages/datasets/swe-smith/1.0.0/SweSmithInput",
+  "task_schema": "uenv://packages/datasets/swe-smith/1.0.1/SweSmithInput",
   "config_schemas": {
     "environment": "uenv://schemas/vnext/EmptyConfig",
     "scorer": "uenv://schemas/vnext/EmptyConfig"
@@ -20,17 +20,17 @@
   "provided_tools": [],
   "schemas": [
     {
-      "uri": "generated/packages/swe_smith/schemas/SweSmithInput.schema.json",
-      "digest": "sha256:f0b2724c50db043d21868ca33a501f6392b9b1ca01391a308677b191c41c4cde",
+      "uri": "schemas/SweSmithInput.schema.json",
+      "digest": "sha256:082732b8a6d36b7d163eea9b527c25dce67a057b061d1643af71f3392e970579",
       "size_bytes": 1081,
       "media_type": "application/schema+json"
     },
     {
-      "uri": "generated/packages/swe_smith/schemas/SweSmithPrivateData.schema.json",
-      "digest": "sha256:e35196c0bfdf8aec62c354f5ec7fde419ff688c2de0979233ea0c700768a8ebc",
+      "uri": "schemas/SweSmithPrivateData.schema.json",
+      "digest": "sha256:2efe9d94d359b489f0d355a1d173504cddc7d7772b1d81f4cb30903793a8424a",
       "size_bytes": 1256,
       "media_type": "application/schema+json"
     }
   ],
-  "private_schema": "uenv://packages/datasets/swe-smith/1.0.0/SweSmithPrivateData"
+  "private_schema": "uenv://packages/datasets/swe-smith/1.0.1/SweSmithPrivateData"
 }

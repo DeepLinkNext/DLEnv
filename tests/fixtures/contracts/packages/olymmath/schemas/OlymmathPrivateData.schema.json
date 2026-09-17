@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/olymmath/1.0.0/OlymmathPrivateData",
+  "$id": "uenv://packages/datasets/olymmath/1.0.1/OlymmathPrivateData",
   "title": "OlymmathPrivateData",
   "description": "Scorer-only OlymMATH reference answer.",
   "type": "object",
