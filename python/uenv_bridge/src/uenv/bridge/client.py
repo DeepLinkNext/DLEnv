@@ -7,15 +7,105 @@ from uuid import uuid4
 
 import grpc
 from uenv.sdk import SchemaRegistry
-from uenv.sdk.package_loader import expand_run, load_package
+from uenv.sdk.package_loader import load_package
+from uenv.sdk.run_config import prepare_run
 from uenv.sdk.data_preparation import (
     normalize_rows,
     validate_sample,
     validate_package_sample,
+    validate_dataset_releases,
+    validate_bound_sample,
 )
 from pathlib import Path
 from uenv.v1 import execution_pb2 as pb, common_pb2, services_pb2, services_pb2_grpc
 from .wire import encode, decode
+
+
+_DATASET_IDENTITY_FIELDS = ("id", "revision", "split", "subset")
+_HUB_PAGE_SIZE = 1000
+_DEFAULT_HUB_LIMIT = object()
+
+
+def _validated_sample_ids(dataset, sample_ids, registry, *, field="sample_ids"):
+    if not isinstance(sample_ids, (list, tuple)) or not sample_ids:
+        raise ValueError(f"{field} must be a non-empty list")
+    sample_ids = list(sample_ids)
+    # Validate element types before using a set, so malformed nested values
+    # produce a configuration error rather than leaking a Python TypeError.
+    if any(not isinstance(value, str) or not value for value in sample_ids):
+        raise ValueError(f"{field} entries must be non-empty strings")
+    for start in range(0, len(sample_ids), _HUB_PAGE_SIZE):
+        chunk = sample_ids[start : start + _HUB_PAGE_SIZE]
+        registry.validate(
+            "HubSampleQuery",
+            {"dataset": dataset, "sample_ids": chunk, "limit": len(chunk)},
+        )
+    if len(set(sample_ids)) != len(sample_ids):
+        raise ValueError(f"{field} must be unique")
+    return sample_ids
+
+
+def _inline_dataset(run, registry):
+    """Remove the user-facing dataset selection from a public run config."""
+    if not isinstance(run, dict):
+        raise ValueError("Run configuration must be an object")
+    run = deepcopy(run)
+    selection = run.pop("dataset", None)
+    if selection is None:
+        return run, None, None
+    if not isinstance(selection, dict):
+        raise ValueError("dataset must be an object")
+    unexpected = set(selection) - {*_DATASET_IDENTITY_FIELDS, "sample_ids"}
+    if unexpected:
+        raise ValueError(
+            "dataset accepts id, revision, split, subset and sample_ids only"
+        )
+    dataset = {key: selection[key] for key in _DATASET_IDENTITY_FIELDS if key in selection}
+    registry.validate("DatasetRef", dataset)
+    sample_ids = selection.get("sample_ids")
+    if sample_ids is not None:
+        # HubSampleQuery remains the protocol authority. Validation is chunked
+        # because one Hub request is bounded while one run may select more IDs.
+        sample_ids = _validated_sample_ids(
+            dataset, sample_ids, registry, field="dataset.sample_ids"
+        )
+    return run, dataset, sample_ids
+
+
+def _bind_dataset_package(run, component):
+    """Bind a published/local dataset implementation without silently overriding it."""
+    run = deepcopy(run)
+    selected = run.get("dataset_package", {})
+    if not isinstance(selected, dict):
+        raise ValueError("dataset_package must be an object")
+    if any(
+        key in component and component[key] != value
+        for key, value in selected.items()
+    ):
+        raise ValueError("DATASET_PACKAGE_MISMATCH")
+    run["dataset_package"] = {**deepcopy(selected), **deepcopy(component)}
+    return run
+
+
+def bind_installed_dataset(run, index, registry=None):
+    """Resolve an inline dataset through an installed catalog for config tooling."""
+    registry = registry or SchemaRegistry.bundled()
+    run, dataset, sample_ids = _inline_dataset(run, registry)
+    if dataset is None:
+        return run, None, None
+    from uenv.sdk.schema_registry import canonical_bytes
+
+    releases = validate_dataset_releases((index or {}).get("datasets", []), registry)
+    release = releases.get(canonical_bytes(dataset))
+    if release is None:
+        raise ValueError(
+            "DATASET_RELEASE_NOT_INSTALLED: config validation needs the selected dataset in --index"
+        )
+    return (
+        _bind_dataset_package(run, release["manifest"]["dataset_package"]),
+        dataset,
+        sample_ids,
+    )
 
 
 class UEnvClient:
@@ -32,6 +122,7 @@ class UEnvClient:
         self.registry = registry or SchemaRegistry.bundled()
         self.index = deepcopy(index)
         self._dataset_contracts = {}
+        self._dataset_releases = validate_dataset_releases((index or {}).get("datasets", []))
         for schema in (index or {}).get("schemas", []):
             self.registry.register(schema)
         if rpc_timeout <= 0:
@@ -110,11 +201,42 @@ class UEnvClient:
         return actual
 
     def prepare_hub(
-        self, run, *, hub, dataset, sample_ids=None, offset=None, limit=1000, **options
+        self,
+        run,
+        *,
+        hub,
+        dataset=None,
+        sample_ids=None,
+        offset=None,
+        limit=_DEFAULT_HUB_LIMIT,
+        **options,
     ):
         """Fetch authorized immutable rows before the same prepare/submit boundary."""
+        run, inline_dataset, inline_sample_ids = _inline_dataset(run, self.registry)
+        has_inline_dataset = inline_dataset is not None
+        if has_inline_dataset:
+            if (
+                any(value is not None for value in (dataset, sample_ids, offset))
+                or limit is not _DEFAULT_HUB_LIMIT
+            ):
+                raise ValueError(
+                    "Inline dataset cannot be combined with legacy Hub selection arguments"
+                )
+            dataset, sample_ids = inline_dataset, inline_sample_ids
+            limit = None
+        elif dataset is None:
+            raise ValueError("run.dataset is required for Hub preparation")
+        elif limit is _DEFAULT_HUB_LIMIT:
+            # Preserve the former Python API default for callers that still
+            # provide dataset separately. Inline dataset selection owns the
+            # new full-revision behavior.
+            limit = _HUB_PAGE_SIZE
+        release = hub.dataset_release(dataset)
+        component = release["manifest"]["dataset_package"]
+        run = _bind_dataset_package(run, component)
+        self._dataset_releases = validate_dataset_releases([*self._dataset_releases.values(), release])
         run = self._prepare_run(run)
-        manifest, component = hub.package(run["dataset_package"])
+        manifest, component = hub.package(component)
         if "environment" not in manifest["entrypoints"]:
             raise ValueError("Selected package does not provide an Environment")
         if run["scoring"]["enabled"] and "scorer" not in manifest["entrypoints"]:
@@ -128,13 +250,58 @@ class UEnvClient:
             if "private_schema" in manifest
             else [],
         }
-        samples = hub.samples(
-            dataset,
-            sample_ids=sample_ids,
-            offset=offset,
-            limit=limit,
-            registry=self.registry,
-        )
+        if sample_ids is not None:
+            if offset is not None:
+                raise ValueError("sample_ids cannot be combined with offset")
+            selected = (
+                sample_ids
+                if has_inline_dataset
+                else _validated_sample_ids(dataset, sample_ids, self.registry)
+            )
+            samples = []
+            if not has_inline_dataset:
+                # Compatibility path for the former HubSampleQuery file.
+                samples.extend(
+                    hub.samples(
+                        dataset,
+                        sample_ids=selected,
+                        limit=limit,
+                        registry=self.registry,
+                    )
+                )
+            else:
+                position = 0
+                while position < len(selected):
+                    size = min(_HUB_PAGE_SIZE, len(selected) - position)
+                    chunk = selected[position : position + size]
+                    page = hub.samples(
+                        dataset,
+                        sample_ids=chunk,
+                        limit=size,
+                        registry=self.registry,
+                    )
+                    samples.extend(page)
+                    position += size
+        elif not has_inline_dataset:
+            samples = hub.samples(
+                dataset,
+                offset=offset,
+                limit=limit,
+                registry=self.registry,
+            )
+        else:
+            samples, position = [], 0
+            while True:
+                page = hub.samples(
+                    dataset,
+                    offset=position,
+                    limit=_HUB_PAGE_SIZE,
+                    registry=self.registry,
+                )
+                samples.extend(page)
+                if len(page) < _HUB_PAGE_SIZE:
+                    break
+                position += len(page)
         prepared = self.prepare(run, samples, **options)
         # Collection mode already removed private_data, so it never downloads
         # hidden tests. No Hub credential crosses the submission boundary.
@@ -153,13 +320,28 @@ class UEnvClient:
                 self.upload_file(path, reference=reference)
         return prepared
 
-    def prepare_raw(self, run, rows, *, package_directory, dataset, **options):
+    def prepare_raw(
+        self, run, rows, *, package_directory, dataset=None, **options
+    ):
         """Normalize with the dataset package, then use the ordinary batch path."""
+        run, inline_dataset, sample_ids = _inline_dataset(run, self.registry)
+        if inline_dataset is not None:
+            if dataset is not None:
+                raise ValueError(
+                    "Inline dataset cannot be combined with the legacy dataset argument"
+                )
+            if sample_ids is not None:
+                raise ValueError(
+                    "dataset.sample_ids is not valid for raw rows; select rows in the input"
+                )
+            dataset = inline_dataset
+        elif dataset is None:
+            raise ValueError("run.dataset is required for raw preparation")
         package = load_package(Path(package_directory).resolve())
-        selected = run.get("dataset_package", {})
         declaration = package["declaration"]
-        if any(selected.get(key) != declaration[key] for key in ("id", "version")):
-            raise ValueError("Raw adapter package must match RunSpec.dataset_package")
+        run = _bind_dataset_package(
+            run, {key: declaration[key] for key in ("id", "version")}
+        )
         # Adapter 与后续提交使用同一份已展开配置，不能各自解释 run.yaml。
         run = self._prepare_run(run)
         if isinstance(rows, (str, Path)):
@@ -176,18 +358,7 @@ class UEnvClient:
 
     def _prepare_run(self, run):
         """Resolve public settings once; validate already expanded RunSpec values."""
-        run = deepcopy(run)
-        run.setdefault("run_id", str(uuid4()))
-        if "schema_version" in run:
-            run = self.registry.apply_defaults("RunSpec", run)
-            self.registry.validate("RunSpec", run)
-        else:
-            if self.index is None:
-                raise ValueError(
-                    "Public run configuration requires an installed package index"
-                )
-            run = expand_run(run, self.index, self.registry)
-        return run
+        return prepare_run(run, self.index, self.registry)
 
     def prepare(self, run, samples, *, seed=0, batch_id=None):
         """samples are standardized {task, private_data?} records from prepare.
@@ -236,8 +407,10 @@ class UEnvClient:
                     task_schemas=metadata["task_schemas"],
                     private_schemas=metadata["private_schemas"],
                 )
+            resolved_dataset = validate_bound_sample(sample, run["dataset_package"], self._dataset_releases, run.get("runtime"), scoring=run["scoring"]["enabled"])
             episode = dict(
                 sample,
+                resolved_dataset=resolved_dataset,
                 request_id=str(uuid4()),
                 episode_id=str(uuid4()),
                 batch_id=batch_id,
@@ -373,7 +546,7 @@ class UEnvClient:
             self.registry,
         )
 
-    def iter_results(self, prepared, *, timeout=600, poll_interval=0.2):
+    def iter_results(self, prepared, *, timeout=600, poll_interval=0.2, stop_event=None):
         """Yield durable terminal results as ready; closing this iterator does not cancel."""
         if timeout <= 0 or poll_interval <= 0:
             raise ValueError("wait limits must be positive")
@@ -383,6 +556,8 @@ class UEnvClient:
         deadline = time.monotonic() + timeout
         cursor = 0
         while pending:
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError("Result reader stopped")
             if time.monotonic() >= deadline:
                 raise TimeoutError("Result wait timed out; execution was not cancelled")
             for event in self.results(
@@ -402,14 +577,15 @@ class UEnvClient:
                     del pending[result["episode_id"]]
                     yield result
             if pending:
-                time.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
+                delay = min(poll_interval, max(0, deadline - time.monotonic()))
+                (stop_event.wait if stop_event is not None else time.sleep)(delay)
 
-    def wait(self, prepared, *, timeout=600, poll_interval=0.2):
+    def wait(self, prepared, *, timeout=600, poll_interval=0.2, stop_event=None):
         """Use the same result reader, returning the complete batch in input order."""
         results = {
             result["episode_id"]: result
             for result in self.iter_results(
-                prepared, timeout=timeout, poll_interval=poll_interval
+                prepared, timeout=timeout, poll_interval=poll_interval, stop_event=stop_event
             )
         }
         return [results[e["episode_id"]] for e in prepared["episodes"]]
@@ -422,6 +598,7 @@ class UEnvClient:
         tokenizer,
         timeout=600,
         poll_interval=0.2,
+        stop_event=None,
     ):
         """Yield (EpisodeResult, list[GenerationEvent]) without a new wire protocol.
 
@@ -440,7 +617,8 @@ class UEnvClient:
             else self.iter_results
         )
         builder = TrainingSampleBuilder(self.registry)
-        for result in source(prepared, timeout=timeout, poll_interval=poll_interval):
+        options = {"stop_event": stop_event} if stop_event is not None else {}
+        for result in source(prepared, timeout=timeout, poll_interval=poll_interval, **options):
             manifest, events = self.load_trajectory(result)
             generations = builder.build(
                 run_spec,

@@ -18,6 +18,9 @@ pub fn seal_plan(plan: &Value) -> Result<Value> {
 
 pub fn validate_execution_plan(plan: &Value, schema: &ContractSchema) -> Result<()> {
     schema.validate_shape("ExecutionPlan", plan)?;
+    if plan["resolved_dataset"]["dataset"] != plan["task"]["dataset"] {
+        return Err(ControlError::new("DATASET_IDENTITY_MISMATCH"));
+    }
     schema.validate_shape("ResolvedComponent", &plan["dataset_package"])?;
     schema.validate_shape("TypedConfig", &plan["environment"])?;
     if plan["scoring"]["enabled"] == true {
@@ -92,6 +95,9 @@ pub fn validate_execution_plan(plan: &Value, schema: &ContractSchema) -> Result<
 
 /// Shared semantic check for the submission and resolved plan boundaries.
 pub fn validate_run_purpose(config: &Value) -> Result<()> {
+    if config.pointer("/model/max_transport_retries").and_then(Value::as_u64) != Some(0) {
+        return Err(ControlError::new("UNSUPPORTED_MODEL_TRANSPORT_RETRIES"));
+    }
     let purpose = string(config, "purpose")?;
     if !["evaluation", "training", "trajectory_collection"].contains(&purpose) {
         return Err(ControlError::new("INVALID_PURPOSE"));

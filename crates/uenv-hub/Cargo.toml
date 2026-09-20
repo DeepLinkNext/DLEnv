@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 jsonschema_new = { package = "jsonschema", version = "0.33", default-features = false }
+uenv-common = { path = "../uenv-common" }
 uenv-contracts = { path = "../uenv-contracts" }
 tokio = { workspace = true }
 serde = { workspace = true }

@@ -219,6 +219,22 @@ impl Registry {
             return Err(invalid("FIXED_DATA_REVISION_REQUIRED"));
         }
         authorize(p, dataset["id"].as_str().unwrap(), true)?;
+        authorize(p, manifest["dataset_package"]["id"].as_str().unwrap(), true)?;
+        let package = self
+            .package(
+                p,
+                &serde_json::json!({"implementation":manifest["dataset_package"]}),
+            )
+            .await?;
+        if package["id"] != manifest["dataset_package"]["id"]
+            || package["version"] != manifest["dataset_package"]["version"]
+            || digest(&package)? != manifest["dataset_package"]["digest"]
+        {
+            return Err(invalid("DATASET_PACKAGE_MISMATCH"));
+        }
+        if package["entrypoints"].get("environment").is_none() {
+            return Err(invalid("DATASET_PACKAGE_ROLE_MISMATCH"));
+        }
         let refs = data_refs(&manifest);
         self.verify_uploads(p, &refs).await?;
         let schema = self.schemas(manifest["schemas"].as_array().unwrap())?;
@@ -233,6 +249,21 @@ impl Registry {
         let private_validator = schema
             .validator("TypedConfig")
             .map_err(|e| invalid(e.code))?;
+        let index_bytes = std::fs::read(
+            self.files
+                .path(manifest["execution_index"]["digest"].as_str().unwrap())?,
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+        let execution_index: Value = serde_json::from_slice(&index_bytes)?;
+        let release = uenv_common::dataset_catalog::DatasetRelease {
+            manifest: manifest.clone(),
+            execution_index: execution_index.clone(),
+        };
+        let mut catalog = uenv_common::dataset_catalog::DatasetCatalog::default();
+        catalog
+            .insert(release, &schema)
+            .map_err(|e| invalid(e.code))?;
+        let mut expected_index = Vec::new();
         let mut samples = Vec::new();
         let mut names = BTreeSet::new();
         for file in manifest["files"].as_array().unwrap() {
@@ -258,6 +289,20 @@ impl Registry {
                 }
                 let row: Value = serde_json::from_slice(&bytes)?;
                 validate_sample(&task_validator, &private_validator, &row, dataset)?;
+                if row["task"]["input"]["schema_ref"] != package["task_schema"]
+                    || row
+                        .get("private_data")
+                        .is_some_and(|p| p["schema_ref"] != package["private_schema"])
+                {
+                    return Err(invalid("DATASET_SCHEMA_MISMATCH"));
+                }
+                if row["task"].get("runtime").is_none() && package.get("runtime").is_some() {
+                    return Err(invalid("DATASET_RUNTIME_NOT_MATERIALIZED"));
+                }
+                expected_index.push(
+                    uenv_common::dataset_catalog::sample_entry(&row)
+                        .map_err(|e| invalid(e.code))?,
+                );
                 for reference in sample_artifacts(&row) {
                     contract("ArtifactRef", reference)?;
                     if !declared.contains(&canonical(reference)?) {
@@ -277,6 +322,9 @@ impl Registry {
                 });
                 offset += n as i64;
             }
+        }
+        if execution_index != serde_json::json!({"samples":expected_index}) {
+            return Err(invalid("DATASET_INDEX_MISMATCH"));
         }
         if samples.is_empty() {
             return Err(invalid("EMPTY_DATA_REVISION"));
@@ -389,6 +437,7 @@ fn data_refs(m: &Value) -> Vec<Value> {
         .unwrap()
         .iter()
         .chain(m["schemas"].as_array().unwrap())
+        .chain(m.get("execution_index"))
         .chain(
             m.get("artifacts")
                 .and_then(Value::as_array)
@@ -404,6 +453,7 @@ fn package_refs(m: &Value) -> Result<Vec<Value>> {
         .unwrap()
         .iter()
         .chain(m["schemas"].as_array().unwrap())
+        .chain(m.get("execution_index"))
         .cloned()
         .collect();
     for tool in m["provided_tools"].as_array().unwrap() {

@@ -2,17 +2,20 @@
 
 from copy import deepcopy
 
-from uenv.sdk import AgentRunner, AgentRuntimeError
+from jsonschema import Draft202012Validator, ValidationError
+from uenv.sdk import AgentRunner, AgentRuntimeError, model_json_schema
+from .models import PlainAgentConfig
 
 
 class PlainAgent(AgentRunner):
     def __init__(self, config):
-        if (
-            set(config) != {"history_policy", "system_prompt"}
-            or config["history_policy"] not in ("full", "last_generation")
-            or not isinstance(config["system_prompt"], str)
-        ):
-            raise ValueError("UNSUPPORTED_PLAIN_AGENT_CONFIGURATION")
+        schema = model_json_schema(PlainAgentConfig)
+        # Submission fills defaults. Direct construction must also receive a complete config.
+        schema["required"] = list(schema["properties"])
+        try:
+            Draft202012Validator(schema).validate(config)
+        except ValidationError as error:
+            raise ValueError("UNSUPPORTED_PLAIN_AGENT_CONFIGURATION") from error
         super().__init__(config)
 
     async def run(self, context):

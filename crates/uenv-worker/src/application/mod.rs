@@ -4,5 +4,9 @@ pub mod managed_executor;
 
 pub mod package_installation;
 
+pub mod coordinator;
+pub mod ports;
 pub mod recovery;
 pub mod runtime_resources;
+
+pub mod prewarm;

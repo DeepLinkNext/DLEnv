@@ -7,3 +7,5 @@ pub mod deployment;
 pub mod monitoring;
 
 pub mod retention;
+
+pub mod worker_capacity;

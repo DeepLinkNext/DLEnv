@@ -1,0 +1,7 @@
+id: agents/tutorial
+version: 0.1.0
+entrypoints:
+  agent: tutorial_agent.agent:TutorialAgent
+models:
+  agent_config: tutorial_agent.models:TutorialAgentConfig
+required_tool_names: []

@@ -169,7 +169,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, [6]);
+        assert_eq!(versions, [6, 7]);
         pool.close().await;
         let reopened = connect(&cfg).await.unwrap();
         health_check(&reopened).await.unwrap();

@@ -28,7 +28,10 @@
         ]
       }
     },
-    "input_digest": "sha256:f7134f95092a637336b48da9398aedd0ca0b898c70a05e9c56fbdabcb6167d9d"
+    "input_digest": "sha256:f7134f95092a637336b48da9398aedd0ca0b898c70a05e9c56fbdabcb6167d9d",
+    "runtime": {
+      "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
   },
   "seed": 0,
   "private_data": {
@@ -222,5 +225,14 @@
   ],
   "internet_access": false,
   "deadline_at_ms": 1800000300000,
-  "plan_digest": "sha256:1893d3d613171ffb1ba08d987ddd246e5f65704e1e49d411ba0f10474d96a2d4"
+  "resolved_dataset": {
+    "dataset": {
+      "id": "swe-verified",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "manifest_digest": "sha256:3688eda9203e7ab0c7c3e7559abe8bac8de3a820d1985d5458c4720e93e58ced"
+  },
+  "plan_digest": "sha256:750575b1366a9d8a50596119820b08c6c7cf5450c1251afadf85a61ec1f118bb"
 }

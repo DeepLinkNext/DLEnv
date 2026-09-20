@@ -1,0 +1,250 @@
+//! Coordinates durable admission, attempt lifetime, cleanup and outbox delivery.
+use crate::application::episode_service::WorkerEpisodeService;
+use crate::application::ports::{AttemptExecutor, WorkerServer};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use uenv_contracts::{ControlError, Result};
+use uenv_runtime::rpc::RpcCancellation;
+
+struct Inflight(Arc<AtomicUsize>);
+impl Drop for Inflight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+struct Active {
+    attempt: u64,
+    cancel: RpcCancellation,
+}
+#[derive(Clone)]
+pub struct WorkerCoordinator {
+    service: Arc<WorkerEpisodeService>,
+    preparation: Arc<super::prewarm::PrewarmManager>,
+    reporting: Arc<tokio::sync::Mutex<()>>,
+    executor: Arc<dyn AttemptExecutor>,
+    server: Arc<dyn WorkerServer>,
+    active: Arc<Mutex<BTreeMap<String, Active>>>,
+    draining: Arc<AtomicBool>,
+    admission: Arc<Mutex<()>>,
+    inflight: Arc<AtomicUsize>,
+}
+impl WorkerCoordinator {
+    pub fn new(
+        service: Arc<WorkerEpisodeService>,
+        executor: Arc<dyn AttemptExecutor>,
+        server: Arc<dyn WorkerServer>,
+        preparation: Arc<super::prewarm::PrewarmManager>,
+    ) -> Self {
+        Self {
+            service,
+            preparation,
+            executor,
+            server,
+            reporting: Default::default(),
+            active: Default::default(),
+            draining: Default::default(),
+            admission: Default::default(),
+            inflight: Default::default(),
+        }
+    }
+    pub fn is_serving(&self) -> Result<bool> {
+        Ok(self.preparation.is_ready()
+            && !self.draining.load(Ordering::SeqCst)
+            && !self.service.has_pending_cleanup()?)
+    }
+    pub fn drain(&self, worker_id: &Value) -> Result<bool> {
+        if worker_id != &self.service.registration()["worker_id"] {
+            return Err(ControlError::new("WORKER_IDENTITY_MISMATCH"));
+        }
+        self.begin_drain();
+        Ok(self.inflight.load(Ordering::SeqCst) == 0 && self.service.ready_to_stop()?)
+    }
+    pub fn begin_drain(&self) {
+        let _gate = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        self.draining.store(true, Ordering::SeqCst);
+    }
+    pub fn has_unfinished(&self) -> Result<bool> {
+        Ok(self.inflight.load(Ordering::SeqCst) > 0
+            || !self.service.heartbeat()?["active_leases"]
+                .as_array()
+                .unwrap()
+                .is_empty())
+    }
+    pub fn cancel_active(&self) -> Result<()> {
+        let active = self
+            .active
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_ACTIVE_LOCK_POISONED"))?;
+        for (id, attempt) in active.iter() {
+            self.service.request_cancel(id)?;
+            attempt.cancel.cancel();
+        }
+        Ok(())
+    }
+    /// Failed reports retain their immutable outbox row without starving later rows.
+    pub async fn report_results(&self) -> Result<()> {
+        let _guard = self.reporting.lock().await;
+        let mut first_error = None;
+        for report in self.service.pending_reports()? {
+            let outcome = async {
+                if !self
+                    .server
+                    .report_result(&report, self.service.files_directory())
+                    .await?
+                {
+                    return Err(ControlError::new("RESULT_NOT_ACCEPTED"));
+                }
+                self.service.acknowledge(&report)
+            }
+            .await;
+            if let Err(error) = outcome {
+                eprintln!(
+                    "Result report deferred for {} attempt {}: {}",
+                    report["result"]["episode_id"], report["result"]["attempt_id"], error
+                );
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+    pub async fn synchronize(&self) -> Result<()> {
+        let service = self.service.clone();
+        let executor = self.executor.clone();
+        tokio::task::spawn_blocking(move || service.retry_cleanup(|plan| executor.recover(plan)))
+            .await
+            .map_err(|_| ControlError::new("CLEANUP_RETRY_TASK_FAILED"))??;
+        let mut heartbeat = self.service.heartbeat()?;
+        heartbeat["ready_preparations"] = serde_json::json!(self.preparation.advisory_keys());
+        heartbeat["preparation_ready"] = Value::Bool(self.preparation.is_ready());
+        heartbeat["draining"] = Value::Bool(
+            self.draining.load(Ordering::SeqCst) || self.service.has_pending_cleanup()?,
+        );
+        self.server
+            .heartbeat(self.service.registration(), &heartbeat)
+            .await?;
+        for confirmation in self.service.pending_cleanups()? {
+            if self.server.confirm_cleanup(&confirmation).await? {
+                self.service.acknowledge_cleanup(&confirmation)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn abort_dispatch(&self, dispatch: &Value) -> Result<()> {
+        if !self.service.abort_unclaimed(&dispatch)? {
+            let id = dispatch["plan"]["episode_id"].as_str().unwrap();
+            if let Some(active) = self
+                .active
+                .lock()
+                .map_err(|_| ControlError::new("WORKER_ACTIVE_LOCK_POISONED"))?
+                .get(id)
+                && active.attempt == dispatch["plan"]["attempt_id"].as_u64().unwrap()
+            {
+                active.cancel.cancel();
+            }
+        }
+        Ok(())
+    }
+    pub async fn dispatch(&self, dispatch: Value) -> Result<()> {
+        let inflight = {
+            let _gate = self
+                .admission
+                .lock()
+                .map_err(|_| ControlError::new("WORKER_ADMISSION_LOCK_POISONED"))?;
+            if self.draining.load(Ordering::SeqCst) {
+                return Err(ControlError::new("WORKER_DRAINING"));
+            }
+            if !self.preparation.is_ready() {
+                return Err(ControlError::new("WORKER_NOT_PREPARED"));
+            }
+            self.preparation.admit(&dispatch["plan"])?;
+            self.inflight.fetch_add(1, Ordering::SeqCst);
+            Inflight(self.inflight.clone())
+        };
+        let this = self.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _inflight = inflight;
+            let mut tx = Some(tx);
+            let id = dispatch["plan"]["episode_id"].as_str().unwrap().to_owned();
+            let attempt = dispatch["plan"]["attempt_id"].as_u64().unwrap();
+            let result = this.service.execute(
+                &dispatch,
+                |files| {
+                    let cancel = RpcCancellation::default();
+                    if this.draining.load(Ordering::SeqCst)
+                        || this.service.is_attempt_cancelled(&id, attempt)?
+                    {
+                        cancel.cancel();
+                    }
+                    this.active
+                        .lock()
+                        .map_err(|_| ControlError::new("WORKER_ACTIVE_LOCK_POISONED"))?
+                        .insert(
+                            id.clone(),
+                            Active {
+                                attempt,
+                                cancel: cancel.clone(),
+                            },
+                        );
+                    if let Some(tx) = tx.take() {
+                        let _ = tx.send(Ok(()));
+                    }
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        use uenv_common::ports::{Cancellation, Clock, SystemClock};
+                        let started = std::time::Instant::now();
+                        let remaining = dispatch["remaining_timeout_ms"].as_u64().unwrap().min(
+                            dispatch["plan"]["deadline_at_ms"].as_u64().unwrap().saturating_sub(SystemClock.unix_time_ms())
+                        );
+                        tokio::runtime::Handle::current().block_on(async {
+                            let transfer = this.server.download_inputs(&dispatch, this.service.files_directory());
+                            tokio::select! {
+                                result = tokio::time::timeout(Duration::from_millis(remaining), transfer) => {
+                                    result.map_err(|_| ControlError::new("INPUT_TRANSFER_TIMEOUT").in_phase("prepare"))?
+                                        ?;
+                                    Ok::<_, ControlError>(())
+                                },
+                                _ = async { while !cancel.is_cancelled() { tokio::time::sleep(Duration::from_millis(25)).await; } } => Err(ControlError::new("EPISODE_CANCELLED").in_phase("prepare")),
+                            }
+                        })?;
+                        let remaining = remaining.saturating_sub(started.elapsed().as_millis() as u64);
+                        if remaining == 0 { return Err(ControlError::new("INPUT_TRANSFER_TIMEOUT").in_phase("prepare")); }
+                        let mut prepared = dispatch.clone();
+                        prepared["remaining_timeout_ms"] = serde_json::json!(remaining);
+                        this.executor.execute(&prepared, files, &cancel)
+                    }))
+                    .unwrap_or_else(|_| Err(ControlError::new("EXECUTOR_PANICKED")));
+                    if let Ok(mut active) = this.active.lock()
+                        && active.get(&id).is_some_and(|v| v.attempt == attempt)
+                    {
+                        active.remove(&id);
+                    }
+                    result
+                },
+                |plan| this.executor.recover(plan),
+            );
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(result.map(|_| ()));
+            } else if let Err(error) = result {
+                eprintln!("Worker attempt completion failed: {} {}", error.code, error);
+            }
+        });
+        rx.await
+            .map_err(|_| ControlError::new("WORKER_ADMISSION_TASK_FAILED"))??;
+        Ok(())
+    }
+    pub fn cancel_episode(&self, id: &str) -> Result<()> {
+        self.service.request_cancel(id)?;
+        if let Some(active) = self
+            .active
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_ACTIVE_LOCK_POISONED"))?
+            .get(id)
+        {
+            active.cancel.cancel();
+        }
+        Ok(())
+    }
+}

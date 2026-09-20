@@ -62,6 +62,8 @@ def normalize_rows(
                 from .runtime_resources import validate_runtime
 
                 task["runtime"] = deepcopy(validate_runtime(prepared.runtime))
+            if "runtime" not in task and "runtime" in package["declaration"]:
+                task["runtime"] = deepcopy(package["declaration"]["runtime"])
             registry.validate("TaskSpec", task)
             sample = {"task": task}
             if prepared.private_data is not None:
@@ -120,3 +122,54 @@ def validate_package_sample(sample, *, task_schemas, private_schemas):
         and sample["private_data"]["schema_ref"] not in private_schemas
     ):
         raise ValueError("SCORER_PRIVATE_SCHEMA_MISMATCH")
+
+
+def sample_entry(sample):
+    task = sample["task"]
+    entry = {"sample_id": task["sample_id"], "task_digest": _digest(task)}
+    if "runtime" in task:
+        entry["runtime"] = deepcopy(task["runtime"])
+    if "private_data" in sample:
+        entry["private_digest"] = _digest(sample["private_data"])
+    return entry
+
+
+def validate_dataset_releases(releases, registry=None):
+    """Verify administrator-installed snapshots and reject either binding conflict."""
+    registry = registry or SchemaRegistry.bundled()
+    datasets, packages = {}, {}
+    for release in releases:
+        manifest, index = release["manifest"], release["execution_index"]
+        registry.validate("HubDataManifest", manifest)
+        registry.validate("DatasetExecutionIndex", index)
+        ref = manifest["execution_index"]
+        if ref["digest"] != _digest(index) or ref["size_bytes"] != len(canonical_bytes(index)):
+            raise ValueError("DATASET_INDEX_DIGEST_MISMATCH")
+        key = canonical_bytes(manifest["dataset"])
+        component = manifest["dataset_package"]
+        code = (component["id"], component["version"])
+        if code in packages and packages[code] != key:
+            raise ValueError("DATASET_PACKAGE_ALREADY_BOUND")
+        if key in datasets and datasets[key] != release:
+            raise ValueError("IMMUTABLE_DATASET_CONFLICT")
+        if len({s["sample_id"] for s in index["samples"]}) != len(index["samples"]):
+            raise ValueError("DUPLICATE_SAMPLE_ID")
+        datasets[key], packages[code] = release, key
+    return datasets
+
+
+def validate_bound_sample(sample, component, releases, runtime=None, *, scoring=True):
+    release = releases.get(canonical_bytes(sample["task"]["dataset"]))
+    if release is None:
+        raise ValueError("DATASET_RELEASE_NOT_INSTALLED: install the fixed publication first")
+    if any(release["manifest"]["dataset_package"].get(k) != v for k, v in component.items()):
+        raise ValueError("DATASET_PACKAGE_MISMATCH")
+    actual = sample_entry(sample)
+    entry = next((s for s in release["execution_index"]["samples"] if s["sample_id"] == actual["sample_id"]), None)
+    if entry is None or (scoring and "private_digest" in entry and "private_digest" not in actual) or actual["task_digest"] != entry["task_digest"] or (
+        "private_digest" in actual and actual["private_digest"] != entry.get("private_digest")
+    ):
+        raise ValueError("DATASET_SAMPLE_MISMATCH")
+    if runtime is not None and runtime != entry.get("runtime"):
+        raise ValueError("DATASET_RUNTIME_MISMATCH")
+    return {"dataset":deepcopy(release["manifest"]["dataset"]), "manifest_digest":_digest(release["manifest"])}

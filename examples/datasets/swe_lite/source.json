@@ -1,0 +1,41 @@
+{
+  "name": "swe_lite",
+  "upstream": "https://huggingface.co/datasets/princeton-nlp/SWE-bench_Lite",
+  "files": [
+    {
+      "sha256": "8312f321838051849d2fa7c6ca071244733a3e90bb517ff6ca8186f722199b5c",
+      "size_bytes": 119551,
+      "records": 23,
+      "path": "data/dev-00000-of-00001.parquet",
+      "partition": "dev",
+      "source_url": "https://huggingface.co/datasets/princeton-nlp/SWE-bench_Lite/resolve/6ec7bb89b9342f664a54a6e0a6ea6501d3437cc2/data/dev-00000-of-00001.parquet",
+      "upstream_revision": "6ec7bb89b9342f664a54a6e0a6ea6501d3437cc2"
+    },
+    {
+      "sha256": "7a21f37b8bc179c7db5beeb14e88ac538ba283455c776e6b2535bbfb6e3551b4",
+      "size_bytes": 1119540,
+      "records": 300,
+      "path": "data/test-00000-of-00001.parquet",
+      "partition": "test",
+      "source_url": "https://huggingface.co/datasets/princeton-nlp/SWE-bench_Lite/resolve/6ec7bb89b9342f664a54a6e0a6ea6501d3437cc2/data/test-00000-of-00001.parquet",
+      "upstream_revision": "6ec7bb89b9342f664a54a6e0a6ea6501d3437cc2"
+    }
+  ],
+  "partitions": {
+    "dev": 23,
+    "test": 300
+  },
+  "selections": {
+    "dev": {
+      "purpose": "evaluation",
+      "count": 23
+    },
+    "test": {
+      "purpose": "evaluation",
+      "count": 300
+    }
+  },
+  "raw_count": 323,
+  "accepted_count": 323,
+  "companions": []
+}

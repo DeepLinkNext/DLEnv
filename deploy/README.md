@@ -1,5 +1,7 @@
 # 部署入口
 
+完整单机发行包的自动安装、默认内容及维护命令见 [local/README.md](local/README.md)。以下手动模板与托管 Worker 部署入口继续保留。
+
 平台构建与安装使用根目录 Makefile 和 scripts/build_release.py、scripts/install_release.py。
 只启动 uenv-server、uenv-worker、uenv-hub；需要自动扩缩容时，配置 Server 的 deployment，并在受管机器运行 uenv-deploy-agent。
 

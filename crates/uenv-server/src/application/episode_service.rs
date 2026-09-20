@@ -20,6 +20,7 @@ use uenv_contracts::string;
 pub struct EpisodeApplication {
     pub schema: Arc<ContractSchema>,
     catalog: ComponentCatalog,
+    datasets: uenv_common::dataset_catalog::DatasetCatalog,
     profiles: BTreeMap<(String, String), AgentToolProfile>,
     pub(crate) repository: SharedEpisodeRepository,
     pub changed: Arc<tokio::sync::Notify>,
@@ -29,6 +30,7 @@ impl EpisodeApplication {
     pub fn new(
         schema: Arc<ContractSchema>,
         catalog: ComponentCatalog,
+        datasets: uenv_common::dataset_catalog::DatasetCatalog,
         profiles: Vec<AgentToolProfile>,
         repository: impl EpisodeRepository + 'static,
         files: PathBuf,
@@ -47,6 +49,7 @@ impl EpisodeApplication {
         Ok(Self {
             schema,
             catalog,
+            datasets,
             profiles: indexed,
             repository: Arc::new(Mutex::new(Box::new(repository))),
             changed: Arc::new(tokio::sync::Notify::new()),
@@ -119,6 +122,7 @@ impl EpisodeApplication {
         let resolver = PlanResolver {
             schema: &self.schema,
             catalog: &self.catalog,
+            datasets: &self.datasets,
             agent_profile: profile,
         };
         // Plan construction performs no external resource preparation.

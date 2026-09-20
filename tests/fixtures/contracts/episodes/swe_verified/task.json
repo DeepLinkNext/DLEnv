@@ -25,5 +25,8 @@
       ]
     }
   },
-  "input_digest": "sha256:f7134f95092a637336b48da9398aedd0ca0b898c70a05e9c56fbdabcb6167d9d"
+  "input_digest": "sha256:f7134f95092a637336b48da9398aedd0ca0b898c70a05e9c56fbdabcb6167d9d",
+  "runtime": {
+    "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  }
 }

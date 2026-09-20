@@ -7,6 +7,7 @@ metadata, not a second author-maintained execution configuration.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import replace
 import base64
 import csv
@@ -448,3 +449,132 @@ def load_release(directory, component):
                 raise ValueError("PUBLISHED_TOOL_CONFIG_MISMATCH")
         package["tools"][tool["entrypoint"].split(":")[1]] = definition
     return package
+
+
+def package_catalog(directory, component):
+    """Generate catalog metadata from verified files without importing code."""
+    directory = Path(directory)
+    manifest, _, _, _ = verify_release(directory, component)
+    roles = [
+        r for r in ("environment", "scorer", "agent") if r in manifest["entrypoints"]
+    ]
+    schemas = [
+        json.loads((directory / _relative(r["uri"])).read_bytes())
+        for r in manifest["schemas"]
+    ]
+
+    def entry(identity, roles, configs, capabilities):
+        return {
+            "component": deepcopy(identity),
+            "roles": roles,
+            "role_config_schemas": deepcopy(configs),
+            "required_capabilities": capabilities,
+            "task_schemas": [],
+            "private_schemas": [],
+            "tool": None,
+            "requires_internet_access": False,
+            "supports_internet_access": False,
+        }
+
+    components = []
+    if roles:
+        metadata = entry(
+            component,
+            roles,
+            manifest["config_schemas"],
+            manifest["required_capabilities"],
+        )
+        if "environment" in roles:
+            metadata.update(
+                task_schemas=[manifest["task_schema"]],
+                private_schemas=[manifest["private_schema"]]
+                if "private_schema" in manifest
+                else [],
+                requires_internet_access=manifest["internet_access"],
+            )
+        components.append(metadata)
+    for tool in manifest["provided_tools"]:
+        metadata = entry(
+            {**tool["implementation"], "digest": component["digest"]},
+            ["tool"],
+            {"tool": tool["config_schema"]},
+            tool["required_capabilities"],
+        )
+        metadata["tool"] = {
+            "native_agent": deepcopy(component) if tool.get("native") else None,
+            "execution_scope": tool["execution_scope"],
+            "required_capabilities": tool["required_capabilities"],
+        }
+        components.append(metadata)
+    profiles = (
+        [
+            {
+                "agent": deepcopy(component),
+                "required_names": manifest["required_tool_names"],
+            }
+        ]
+        if "agent" in roles
+        else []
+    )
+    return {"components": components, "schemas": schemas, "agent_profiles": profiles}
+
+
+def package_installation(
+    directory, component, *, runtime_directory=None, native_profiles=()
+):
+    """Generate Worker installation identity, path and verified native profiles.
+
+    runtime_directory is its read-only path inside the platform rootfs; it does
+    not select a component or override any RunSpec field.
+    """
+    directory = Path(directory)
+    manifest, _, _, _ = verify_release(directory, component)
+    if isinstance(native_profiles, (str, bytes)):
+        raise ValueError("Native profiles must be a sequence of names")
+    profiles = list(native_profiles)
+    if any(
+        not isinstance(profile, str) or not profile or profile != profile.strip()
+        for profile in profiles
+    ) or len(set(profiles)) != len(profiles):
+        raise ValueError("Native profiles must have unique nonempty names")
+    if profiles and "environment" not in manifest["entrypoints"]:
+        raise ValueError("Native profiles belong to a dataset installation")
+    return {
+        "component": deepcopy(component),
+        "directory": str(runtime_directory or directory),
+        **({"native_profiles": profiles} if profiles else {}),
+    }
+
+
+def merge_catalogs(*catalogs):
+    """Merge installation fragments, rejecting conflicting immutable identities.
+
+    Ordered identity maps keep lookup linear in the number of entries. They are
+    only assembly indexes; returned metadata retains the existing catalog shape.
+    """
+    from .data_preparation import validate_dataset_releases
+    maps = {key: {} for key in ("components", "schemas", "agent_profiles", "datasets")}
+    for catalog in catalogs:
+        if set(catalog) - maps.keys():
+            raise ValueError("Unknown catalog section")
+        for section, values in catalog.items():
+            for value in values:
+                if section == "schemas":
+                    key = value["$id"]
+                elif section == "datasets":
+                    key = canonical_bytes(value["manifest"]["dataset"])
+                else:
+                    identity = value["component" if section == "components" else "agent"]
+                    key = (identity["id"], identity["version"])
+                prior = maps[section].get(key)
+                if prior is not None and prior != value:
+                    raise ValueError(f"Conflicting catalog identity: {section} {key}")
+                maps[section][key] = deepcopy(value)
+    result = {key: list(values.values()) for key, values in maps.items()}
+    registry = SchemaRegistry.bundled()
+    for schema in result["schemas"]:
+        registry.register(schema)
+    for component in result["components"]:
+        registry.validate("ResolvedComponent", component["component"])
+    validate_dataset_releases(result["datasets"])
+    return result

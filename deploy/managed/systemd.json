@@ -1,0 +1,16 @@
+{
+  "type": "systemd",
+  "program": "/opt/uenv/platform/bin/uenv-worker",
+  "program_digest": "sha256:REPLACE_WITH_WORKER_BINARY_SHA256",
+  "machines": [{
+    "id": "worker-host-1",
+    "ssh_target": "uenv-deploy@worker.example",
+    "ssh_identity_file": "/etc/uenv/ssh/worker_ed25519",
+    "helper": "/opt/uenv/platform/bin/uenv-deploy-agent",
+    "work_directory": "/var/lib/uenv/managed",
+    "worker_host": "192.0.2.10",
+    "port_start": 19100,
+    "port_end": 19109,
+    "resource_capacity": {"cpu_cores": 8, "memory_bytes": 17179869184, "disk_bytes": 107374182400, "process_limit": 4096}
+  }]
+}

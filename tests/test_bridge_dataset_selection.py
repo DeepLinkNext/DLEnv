@@ -1,0 +1,325 @@
+"""One run configuration owns Hub and raw dataset selection."""
+
+from copy import deepcopy
+from contextlib import redirect_stderr
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from uenv.bridge import UEnvClient
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DATASET = {
+    "id": "gsm8k",
+    "revision": "synthetic-design-fixture-v1",
+    "split": "example",
+    "subset": "",
+}
+
+
+class FakeHub:
+    def __init__(self, total=0):
+        self.release = json.loads(
+            (
+                ROOT
+                / "tests/fixtures/contracts/episodes/gsm8k/dataset_release.json"
+            ).read_text()
+        )
+        self.manifest = json.loads(
+            (
+                ROOT / "tests/fixtures/contracts/packages/gsm8k/manifest.json"
+            ).read_text()
+        )
+        self.total = total
+        self.calls = []
+
+    def dataset_release(self, dataset):
+        if dataset != DATASET:
+            raise ValueError("unexpected dataset")
+        return deepcopy(self.release)
+
+    def package(self, component):
+        return deepcopy(self.manifest), deepcopy(component)
+
+    def register_package_schemas(self, manifest, component, registry):
+        return None
+
+    def samples(
+        self, dataset, *, sample_ids=None, offset=None, limit, registry=None
+    ):
+        self.calls.append(
+            {
+                "sample_ids": deepcopy(sample_ids),
+                "offset": offset,
+                "limit": limit,
+            }
+        )
+        if sample_ids is not None:
+            return [{"sample_id": value} for value in sample_ids]
+        start = offset or 0
+        return [
+            {"sample_id": str(value)}
+            for value in range(start, min(self.total, start + limit))
+        ]
+
+
+class BridgeDatasetSelectionTests(unittest.TestCase):
+    def client(self):
+        client = UEnvClient("http://localhost:1")
+        self.addCleanup(client.close)
+        client._prepare_run = lambda value: deepcopy(value)
+
+        def prepare(run, samples, **options):
+            return {
+                "run_spec": deepcopy(run),
+                "episodes": [],
+                "selected_samples": deepcopy(samples),
+            }
+
+        client.prepare = prepare
+        return client
+
+    def run_config(self, **dataset_fields):
+        return {
+            "dataset": {**DATASET, **dataset_fields},
+            "scoring": {"enabled": False},
+        }
+
+    def test_full_dataset_is_read_across_internal_pages_without_mutating_run(self):
+        hub = FakeHub(total=2001)
+        client = self.client()
+        run = self.run_config()
+        original = deepcopy(run)
+
+        prepared = client.prepare_hub(run, hub=hub)
+
+        self.assertEqual(run, original)
+        self.assertEqual(len(prepared["selected_samples"]), 2001)
+        self.assertEqual(
+            [(call["offset"], call["limit"]) for call in hub.calls],
+            [(0, 1000), (1000, 1000), (2000, 1000)],
+        )
+        self.assertNotIn("dataset", prepared["run_spec"])
+        self.assertEqual(
+            prepared["run_spec"]["dataset_package"],
+            hub.release["manifest"]["dataset_package"],
+        )
+
+    def test_selected_ids_are_chunked_and_keep_user_order(self):
+        selected = [f"sample-{index}" for index in range(2001, 0, -1)]
+        hub = FakeHub()
+        prepared = self.client().prepare_hub(
+            self.run_config(sample_ids=selected), hub=hub
+        )
+
+        self.assertEqual(
+            [row["sample_id"] for row in prepared["selected_samples"]], selected
+        )
+        self.assertEqual([call["limit"] for call in hub.calls], [1000, 1000, 1])
+
+    def test_legacy_python_selection_keeps_the_bounded_default(self):
+        hub = FakeHub(total=2001)
+        prepared = self.client().prepare_hub(
+            {"scoring": {"enabled": False}}, hub=hub, dataset=DATASET
+        )
+
+        self.assertEqual(len(prepared["selected_samples"]), 1000)
+        self.assertEqual(hub.calls, [{"sample_ids": None, "offset": None, "limit": 1000}])
+
+    def test_invalid_legacy_limits_are_not_silently_rewritten(self):
+        for limit in (None, 0):
+            with self.subTest(limit=limit):
+                hub = FakeHub(total=1)
+                hub.samples = Mock(side_effect=ValueError("invalid limit"))
+                with self.assertRaisesRegex(ValueError, "invalid limit"):
+                    self.client().prepare_hub(
+                        {"scoring": {"enabled": False}},
+                        hub=hub,
+                        dataset=DATASET,
+                        limit=limit,
+                    )
+                self.assertEqual(hub.samples.call_args.kwargs["limit"], limit)
+
+    def test_inline_selection_rejects_pagination_invalid_ids_and_legacy_conflicts(self):
+        client, hub = self.client(), FakeHub()
+        for fields in ({"offset": 0}, {"limit": 1}, {"sample_ids": []}, {"sample_ids": [{}]}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                client.prepare_hub(self.run_config(**fields), hub=hub)
+        with self.assertRaisesRegex(ValueError, "legacy Hub selection"):
+            client.prepare_hub(self.run_config(), hub=hub, dataset=DATASET)
+        with self.assertRaisesRegex(ValueError, "non-empty list"):
+            client.prepare_hub(
+                {"scoring": {"enabled": False}},
+                hub=hub,
+                dataset=DATASET,
+                sample_ids=[],
+            )
+
+    def test_malformed_run_keeps_the_prepare_run_error_contract(self):
+        for run in ([], "invalid"):
+            with self.subTest(run=run), self.assertRaisesRegex(
+                ValueError, "Run configuration must be an object"
+            ):
+                self.client().prepare_hub(run, hub=FakeHub())
+
+    def test_legacy_dataset_package_mismatch_is_not_overwritten(self):
+        run = self.run_config()
+        run["dataset_package"] = {"id": "datasets/other", "version": "1"}
+        with self.assertRaisesRegex(ValueError, "DATASET_PACKAGE_MISMATCH"):
+            self.client().prepare_hub(run, hub=FakeHub())
+
+    def test_invalid_legacy_dataset_package_is_a_configuration_error(self):
+        run = self.run_config()
+        run["dataset_package"] = []
+        with self.assertRaisesRegex(ValueError, "dataset_package must be an object"):
+            self.client().prepare_hub(run, hub=FakeHub())
+
+    def test_standardized_samples_do_not_guess_a_package_from_inline_dataset(self):
+        from uenv.bridge.cli import main
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            run = directory / "run.yaml"
+            samples = directory / "samples.jsonl"
+            run.write_text(json.dumps(self.run_config()))
+            samples.write_text("{}\n")
+            error = io.StringIO()
+            with redirect_stderr(error), self.assertRaises(SystemExit):
+                main(
+                    [
+                        "--endpoint",
+                        "http://localhost:1",
+                        "--run",
+                        str(run),
+                        "--samples",
+                        str(samples),
+                    ]
+                )
+            self.assertIn("cannot be combined with --samples", error.getvalue())
+
+    def test_legacy_raw_dataset_file_emits_deprecation_warning(self):
+        from uenv.bridge.cli import main
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            run, samples, dataset = (
+                directory / "run.yaml",
+                directory / "samples.jsonl",
+                directory / "dataset.yaml",
+            )
+            run.write_text("{}")
+            samples.write_text("{}\n")
+            dataset.write_text(json.dumps(DATASET))
+            client = Mock()
+            client.prepare_raw.return_value = {
+                "run_spec": {"run_id": "legacy"},
+                "episodes": [],
+            }
+            client.submit_prepared.return_value = {"accepted": True}
+            manager = Mock()
+            manager.__enter__ = Mock(return_value=client)
+            manager.__exit__ = Mock(return_value=False)
+            error = io.StringIO()
+            with (
+                patch("uenv.bridge.cli.UEnvClient", return_value=manager),
+                redirect_stderr(error),
+            ):
+                main(
+                    [
+                        "--endpoint",
+                        "http://localhost:1",
+                        "--run",
+                        str(run),
+                        "--samples",
+                        str(samples),
+                        "--raw-package",
+                        str(directory),
+                        "--dataset",
+                        str(dataset),
+                    ]
+                )
+            self.assertIn("--dataset is deprecated", error.getvalue())
+
+    def test_legacy_hub_selection_file_still_uses_the_bridge_path(self):
+        from uenv.bridge.cli import main
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            run = directory / "run.yaml"
+            selection = directory / "selection.yaml"
+            run_value = {
+                "dataset_package": {"id": "datasets/gsm8k", "version": "1.0.1"},
+                "scoring": {"enabled": False},
+            }
+            selection_value = {"dataset": DATASET, "offset": 7, "limit": 3}
+            run.write_text(json.dumps(run_value))
+            selection.write_text(json.dumps(selection_value))
+            client = Mock()
+            client.prepare_hub.return_value = {
+                "run_spec": {"run_id": "legacy-hub"},
+                "episodes": [],
+            }
+            client.submit_prepared.return_value = {"accepted": True}
+            manager = Mock()
+            manager.__enter__ = Mock(return_value=client)
+            manager.__exit__ = Mock(return_value=False)
+            hub = Mock()
+            error = io.StringIO()
+            with (
+                patch("uenv.bridge.cli.UEnvClient", return_value=manager),
+                patch("uenv.sdk.hub.HubClient", return_value=hub),
+                redirect_stderr(error),
+            ):
+                main(
+                    [
+                        "--endpoint",
+                        "http://localhost:1",
+                        "--run",
+                        str(run),
+                        "--hub-selection",
+                        str(selection),
+                        "--hub-endpoint",
+                        "http://localhost:2",
+                    ]
+                )
+            self.assertIn("--hub-selection is deprecated", error.getvalue())
+            client.prepare_hub.assert_called_once_with(
+                run_value,
+                hub=hub,
+                **selection_value,
+            )
+
+    def test_raw_preparation_derives_package_and_rejects_old_mismatch(self):
+        client = self.client()
+        package = {
+            "declaration": {"id": "datasets/gsm8k", "version": "1.0.1"},
+            "adapter": object(),
+        }
+        run = self.run_config()
+        original = deepcopy(run)
+        with (
+            patch("uenv.bridge.client.load_package", return_value=package),
+            patch("uenv.bridge.client.normalize_rows", return_value=[{"normalized": True}]) as normalize,
+        ):
+            prepared = client.prepare_raw(run, [{}], package_directory="package")
+            self.assertEqual(run, original)
+            self.assertEqual(normalize.call_args.args[1], DATASET)
+            self.assertEqual(
+                prepared["run_spec"]["dataset_package"],
+                {"id": "datasets/gsm8k", "version": "1.0.1"},
+            )
+            mismatch = self.run_config()
+            mismatch["dataset_package"] = {
+                "id": "datasets/gsm8k",
+                "version": "old",
+            }
+            with self.assertRaisesRegex(ValueError, "DATASET_PACKAGE_MISMATCH"):
+                client.prepare_raw(mismatch, [{}], package_directory="package")
+
+
+if __name__ == "__main__":
+    unittest.main()

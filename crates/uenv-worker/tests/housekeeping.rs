@@ -1,3 +1,4 @@
+mod support;
 use serde_json::Value;
 use serde_json::json;
 use std::path::Path;
@@ -7,10 +8,11 @@ use uenv_contracts::ContractSchema;
 use uenv_contracts::Result;
 use uenv_runtime::event_spool::EventSpool;
 use uenv_runtime::rpc::RpcCancellation;
+use uenv_worker::application::coordinator::WorkerCoordinator;
 use uenv_worker::application::episode_service::WorkerEpisodeService;
+use uenv_worker::application::ports::AttemptExecutor;
+use uenv_worker::infrastructure::control_plane::ControlPlaneClient;
 use uenv_worker::infrastructure::repository::WorkerLedger;
-use uenv_worker::interfaces::worker_grpc::AttemptExecutor;
-use uenv_worker::interfaces::worker_grpc::WorkerGrpc;
 struct NoExecution;
 impl AttemptExecutor for NoExecution {
     fn recover(&self, _: &Value) -> Result<()> {
@@ -47,7 +49,7 @@ async fn acknowledged_spool_cleanup_error_does_not_prevent_server_connection() {
     let dispatch =
         json!({"plan":plan,"lease":lease,"remaining_timeout_ms":1000,"consumed_usage":usage});
     let registration = json!({"worker_id":"w1","endpoint":"http://127.0.0.1:1","capacity":1,"capabilities":plan["required_capabilities"],
-        "components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+        "datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
     let tmp = tempfile::tempdir().unwrap();
     let mut ledger = WorkerLedger::open(&tmp.path().join("worker.db")).unwrap();
     ledger
@@ -71,18 +73,20 @@ async fn acknowledged_spool_cleanup_error_does_not_prevent_server_connection() {
     let service = Arc::new(
         WorkerEpisodeService::new(schema.clone(), registration, 1, key, ledger, path).unwrap(),
     );
-    let grpc = WorkerGrpc::new(
+    let grpc = WorkerCoordinator::new(
         service,
-        schema,
-        "t".repeat(32),
         Arc::new(NoExecution),
-        "http://[".into(),
-    )
-    .unwrap();
+        Arc::new(ControlPlaneClient::new(
+            "http://[".into(),
+            "t".repeat(32),
+            schema,
+        )),
+        support::preparation(),
+    );
     // Invalid URI is rejected after housekeeping, proving housekeeping no longer short-circuits synchronization.
     for _ in 0..2 {
         let error = grpc.synchronize().await.unwrap_err();
-        assert_eq!(error.message(), "INVALID_SERVER_ENDPOINT");
+        assert_eq!(error.code, "INVALID_SERVER_ENDPOINT");
     }
     assert!(directory.join("unexpected-entry").exists());
 }

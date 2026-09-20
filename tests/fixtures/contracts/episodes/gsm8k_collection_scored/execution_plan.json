@@ -101,5 +101,14 @@
   "required_capabilities": [],
   "internet_access": false,
   "deadline_at_ms": 1800000300000,
-  "plan_digest": "sha256:2dffe6f3dc3a17a8bb5c9beac146bdebe7e581bbbdc492e853161630b3e1bbdd"
+  "resolved_dataset": {
+    "dataset": {
+      "id": "gsm8k",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "manifest_digest": "sha256:7e30f1d5309fafe93001cca5415620e8a73d1dc258af516dee8de257d4eef9cb"
+  },
+  "plan_digest": "sha256:6682ad1416c131c890cb515534d801a640e2c0955227f5485e59dc340561bc76"
 }

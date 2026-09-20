@@ -21,6 +21,18 @@ def run(*command):
     subprocess.run(command, cwd=ROOT, check=True)
 
 
+def build_environment():
+    """Record actual tools even for --skip-build; a channel name is not a version."""
+    return {
+        "rustc": subprocess.check_output(["rustc", "--version", "--verbose"], text=True).strip(),
+        "cargo": subprocess.check_output(["cargo", "--version"], text=True).strip(),
+        "python": sys.version,
+        "libc": list(platform.libc_ver()),
+        "kernel": platform.release(),
+        "os_release": platform.freedesktop_os_release(),
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
@@ -36,6 +48,10 @@ def main(argv=None):
         action="store_true",
         help="Include the pinned optional OpenHands/MCP wheelhouse",
     )
+    parser.add_argument("--deployment", action="store_true", help="Include complete offline single-host deployment resources")
+    parser.add_argument("--python-archive", type=Path)
+    parser.add_argument("--python-sha256")
+    parser.add_argument("--user-manual", type=Path)
     args = parser.parse_args(argv)
     if platform.system() != "Linux" or not re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9.+_-]*", args.version
@@ -46,6 +62,14 @@ def main(argv=None):
     machine = platform.machine()
     if machine not in {"x86_64", "aarch64"}:
         parser.error("Unsupported release architecture")
+    if args.deployment:
+        os_release = platform.freedesktop_os_release()
+        if os_release.get("ID") != "ubuntu" or os_release.get("VERSION_ID") != "24.04":
+            parser.error("The first deployment profile requires an Ubuntu 24.04 build host")
+        if not all((args.python_archive, args.python_sha256, args.user_manual)):
+            parser.error("--deployment requires --python-archive, --python-sha256 and --user-manual")
+        if file_digest(args.python_archive) != args.python_sha256:
+            parser.error("Trusted Python archive digest does not match")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     name = f"uenv-{args.version}-linux-{machine}-{args.profile}"
@@ -145,14 +169,24 @@ def main(argv=None):
             "install_release.py",
             "release_files.py",
             "prepare_runtime.py",
+            "deploy_local.py",
+            "deployment_content.py",
         ):
             shutil.copy2(ROOT / "scripts" / filename, stage / "scripts" / filename)
         shutil.copy2(ROOT / "install.sh", stage / "install.sh")
         (stage / "docs").mkdir()
+        shutil.copytree(ROOT / "deploy", stage / "deploy",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(ROOT / "examples", stage / "examples",
+                        ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copy2(
             ROOT / "docs/development/unified_migration.md",
             stage / "docs/unified_migration.md",
         )
+        if args.deployment:
+            from build_deployment import build_defaults
+            build_defaults(ROOT, stage, args.python_archive, args.python_sha256,
+                           args.user_manual, args.with_openhands)
         revision = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
         ).strip()
@@ -173,6 +207,9 @@ def main(argv=None):
         (stage / "BUILD_INFO").write_text(
             f"Version: {args.version}\nSource revision: {revision}\nUncommitted changes: {dirty}\nBuild profile: {args.profile}\nArchitecture: {machine}\n",
             encoding="utf-8",
+        )
+        (stage / "build-environment.json").write_text(
+            json.dumps(build_environment(), indent=2), encoding="utf-8"
         )
         write_checksums(stage)
         verify_checksums(stage)

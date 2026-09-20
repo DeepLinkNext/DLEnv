@@ -261,3 +261,23 @@ esac
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 }
+
+/// Verify the exact immutable image and platform without fetching or truncating inventory.
+pub fn verify(engine: &Engine, image: &str, timeout_ms: u64) -> Result<()> {
+    validate(image)?;
+    let output = run(
+        engine.command()?.args([
+            "image",
+            "inspect",
+            "--format",
+            "{{.Os}}/{{.Architecture}}",
+            image,
+        ]),
+        timeout_ms,
+        1024 * 1024,
+    )?;
+    if output.exit_code != 0 {
+        return Err(ControlError::new("IMAGE_NOT_PREPARED"));
+    }
+    crate::backends::validate_image_platform(&output.stdout, std::env::consts::ARCH)
+}

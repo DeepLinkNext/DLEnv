@@ -1,0 +1,41 @@
+{
+  "manifest": {
+    "release_format": "dataset.v1",
+    "dataset": {
+      "id": "pubmedqa",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "dataset_package": {
+      "id": "datasets/pubmedqa",
+      "version": "1.0.1",
+      "digest": "sha256:7af9fa46a3c7bba3fdc45e52ab19024832497ae06e4bb3faf219ae0d6805967c"
+    },
+    "files": [
+      {
+        "uri": "fixture.json",
+        "digest": "sha256:1a2dcf997b571d136424e03a1ab566660f25b2f00d6aabc390e20c5518d41886",
+        "size_bytes": 496,
+        "media_type": "application/json"
+      }
+    ],
+    "schemas": [],
+    "artifacts": [],
+    "execution_index": {
+      "uri": "fixture.json",
+      "digest": "sha256:5ebf64a97c2ec29a3770e28e94694ca1ee91a76c794ed3f10b125138d5bbee0c",
+      "size_bytes": 222,
+      "media_type": "application/json"
+    }
+  },
+  "execution_index": {
+    "samples": [
+      {
+        "sample_id": "demo-pubmedqa",
+        "task_digest": "sha256:1a2dcf997b571d136424e03a1ab566660f25b2f00d6aabc390e20c5518d41886",
+        "private_digest": "sha256:6f2b5793177154e44d601128db30aa46bcd5155ffb247d447760d3d0596d37fa"
+      }
+    ]
+  }
+}

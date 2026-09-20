@@ -111,6 +111,15 @@
         "data": {
           "answer": "maybe"
         }
+      },
+      "resolved_dataset": {
+        "dataset": {
+          "id": "pubmedqa",
+          "revision": "synthetic-design-fixture-v1",
+          "split": "example",
+          "subset": ""
+        },
+        "manifest_digest": "sha256:02c42f1a2e6dac5e4dca116af0b853929de73e7fff19d7270b97cc1296348cf1"
       }
     }
   ]

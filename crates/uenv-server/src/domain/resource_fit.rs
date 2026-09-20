@@ -280,6 +280,12 @@ fn decimal_sum_fits(limit: &Value, values: &[&Value]) -> Result<bool> {
 }
 
 pub fn compatible(worker: &Value, plan: &Value) -> bool {
+    if !worker["datasets"]
+        .as_array()
+        .is_some_and(|values| values.contains(&plan["resolved_dataset"]))
+    {
+        return false;
+    }
     let Some(capabilities) = worker["capabilities"].as_array() else {
         return false;
     };

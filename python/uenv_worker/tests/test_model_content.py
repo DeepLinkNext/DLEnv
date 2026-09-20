@@ -1,4 +1,6 @@
 import base64
+from copy import deepcopy
+import json
 import unittest
 
 from uenv.sdk.errors import RpcError
@@ -6,6 +8,18 @@ from uenv.worker.model_content import model_content, normalize_tool_images
 
 
 class ModelContentTests(unittest.TestCase):
+    def test_exported_tool_file_is_a_reference_without_reading_bytes(self):
+        reference = {"uri": "uenv-file://sha256:" + "a" * 64, "digest": "sha256:" + "a" * 64,
+                     "size_bytes": 2**30, "media_type": "application/octet-stream"}
+        parts = [{"kind": "text", "text": "saved"}, {"kind": "artifact", "artifact": reference}]
+        original = deepcopy(parts)
+        converted = model_content(parts, lambda _: self.fail("Export must not read bytes"), tool_result=True)
+        self.assertEqual(converted[0], {"type": "text", "text": "saved"})
+        self.assertEqual(json.loads(converted[1]["text"].split(": ", 1)[1]), reference)
+        self.assertEqual(parts, original)
+        with self.assertRaises(RpcError):
+            model_content(parts, lambda _: self.fail("User attachment remains unsupported"))
+
     def test_image_uses_authorized_bytes_and_keeps_text_order(self):
         reference = {
             "media_type": "image/png",

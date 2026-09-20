@@ -28,3 +28,9 @@ message TaskSpec {
   optional string input_digest = 6 [json_name = "input_digest", (required) = true, (field_rule) = "{\"description\":\"【功能：公开任务输入】内容 SHA-256；必须对应实际字节\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}"];
   optional RuntimeSpec runtime = 7 [json_name = "runtime", (field_rule) = "{\"description\":\"【功能：公开任务输入】发布数据前填写的固定样本镜像；Worker 执行时选择，Server 不解释\"}"];
 }
+
+message ResolvedDataset {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：固定数据发布与预热】完整数据发布身份\"}";
+  optional DatasetRef dataset = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】dataset\"}"];
+  optional string manifest_digest = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】manifest_digest\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}"];
+}

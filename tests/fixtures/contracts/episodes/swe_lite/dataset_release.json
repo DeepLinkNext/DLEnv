@@ -1,0 +1,44 @@
+{
+  "manifest": {
+    "release_format": "dataset.v1",
+    "dataset": {
+      "id": "swe-lite",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "dataset_package": {
+      "id": "datasets/swe-lite",
+      "version": "1.0.1",
+      "digest": "sha256:d33ec9e94bd2f913d5eade450873d4f59c9b89224157b7cd7937e84e157580a6"
+    },
+    "files": [
+      {
+        "uri": "fixture.json",
+        "digest": "sha256:b7b8debcfa08e2e94a56c81cf4adeab89a864f3665e348179dd24fbbec6188b3",
+        "size_bytes": 715,
+        "media_type": "application/json"
+      }
+    ],
+    "schemas": [],
+    "artifacts": [],
+    "execution_index": {
+      "uri": "fixture.json",
+      "digest": "sha256:ccecabe94c93c9577b323f8b0fe2a6790cf6b025c31c0bdc0031375ead906247",
+      "size_bytes": 340,
+      "media_type": "application/json"
+    }
+  },
+  "execution_index": {
+    "samples": [
+      {
+        "sample_id": "demo-swe_lite",
+        "task_digest": "sha256:9daa4beb5996a428985340b7f6e9bdd177088ad0f3eb62c4de6b8d5656423511",
+        "private_digest": "sha256:4d74b046528e6782392b6766a98738ffde2cfb3040de6b5ee0110ea480ea9b03",
+        "runtime": {
+          "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      }
+    ]
+  }
+}

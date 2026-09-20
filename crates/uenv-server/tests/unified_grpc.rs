@@ -92,10 +92,18 @@ fn application(db: &Path) -> Arc<EpisodeApplication> {
             })
             .unwrap();
     }
+    let mut datasets = uenv_common::dataset_catalog::DatasetCatalog::default();
+    datasets
+        .insert(
+            serde_json::from_value(fixture("dataset_release")).unwrap(),
+            &schema,
+        )
+        .unwrap();
     Arc::new(
         EpisodeApplication::new(
             Arc::new(schema),
             catalog,
+            datasets,
             vec![AgentToolProfile {
                 agent: p["agent"]["implementation"].clone(),
                 required_names: BTreeSet::new(),
@@ -295,7 +303,7 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
     app.submit("alice", &batch, 1000).unwrap();
     let plan = fixture("execution_plan");
     let worker = json!({"worker_id":"worker-a","endpoint":"http://127.0.0.1:19100","capacity":1,
-        "capabilities":plan["required_capabilities"],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+        "capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
     let dispatch = app
         .dispatch(
             batch["episodes"][0]["episode_id"].as_str().unwrap(),

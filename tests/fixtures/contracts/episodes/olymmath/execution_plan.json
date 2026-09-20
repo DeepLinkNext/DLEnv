@@ -104,5 +104,14 @@
   "required_capabilities": [],
   "internet_access": false,
   "deadline_at_ms": 1800000300000,
-  "plan_digest": "sha256:1a61bfc2d7fd346ece060f8a7694d5998d748319a041631413cfd150e8c76fb6"
+  "resolved_dataset": {
+    "dataset": {
+      "id": "olymmath",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "manifest_digest": "sha256:a25ccc38b85ad7a80649c8883973c9707a7adaf4305f91ad2f35b80f1c6c3264"
+  },
+  "plan_digest": "sha256:5f6e3aea7910f27dd26fb854bb59b82fcbab380ae13dcbefbadac051d740ebf6"
 }

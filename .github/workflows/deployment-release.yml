@@ -1,0 +1,77 @@
+name: Build offline deployment candidates
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Explicit candidate version
+        required: true
+      python_assets:
+        description: 'Trusted CPython 3.12 install_only assets keyed by x86_64/aarch64, each with HTTPS url and sha256'
+        required: true
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      PIP_INDEX_URL: https://pypi.org/simple
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Obtain administrator-selected runtime archive
+        env:
+          PYTHON_ASSETS: ${{ inputs.python_assets }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, pathlib, re, subprocess
+          asset = json.loads(os.environ['PYTHON_ASSETS'])[os.environ['TARGET_ARCH']]
+          if not asset['url'].startswith('https://') or not re.fullmatch('[0-9a-f]{64}', asset['sha256']):
+              raise SystemExit('HTTPS URL and independently trusted SHA-256 required')
+          subprocess.run(['curl', '--fail', '--location', '--proto', '=https', '--proto-redir', '=https',
+                          '--max-time', '300', '--output', 'python-runtime.tar.gz', asset['url']], check=True)
+          with open('python-runtime.tar.gz', 'rb') as source:
+              if hashlib.file_digest(source, 'sha256').hexdigest() != asset['sha256']:
+                  raise SystemExit('Runtime archive digest mismatch')
+          pathlib.Path('python-runtime.sha256').write_text(asset['sha256'])
+          PY
+      - name: Prepare build tools
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup default 1.96.0
+          python -m pip install -c scripts/requirements-runtime.txt setuptools wheel
+          python -m pip install -c scripts/requirements-runtime.txt -e 'python/uenv_sdk[build,grpc]' -e python/uenv_worker -e 'python/uenv_bridge[training,web]'
+      - name: Verify deployment and package boundaries
+        run: |
+          python -m unittest discover -s tests -p test_auto_deployment.py
+          python -m unittest discover -s tests -p test_platform_release.py
+          python -m unittest discover -s tests -p test_runtime_preparation.py
+          cargo test --locked -p uenv-worker bootstrap::tests --lib
+      - name: Build complete offline candidate
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          python scripts/build_release.py --version "$RELEASE_VERSION" --deployment --python-archive python-runtime.tar.gz --python-sha256 "$(cat python-runtime.sha256)" --user-manual docs/user
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deployment-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+      - name: Record acceptance boundary
+        run: |
+          echo 'Candidate only. Privileged systemd/sandbox installation, real model tasks, addon/upgrade/rollback/uninstall and clean-host acceptance are required before release.' >> "$GITHUB_STEP_SUMMARY"

@@ -115,5 +115,14 @@
   "required_capabilities": [],
   "internet_access": false,
   "deadline_at_ms": 1800000300000,
-  "plan_digest": "sha256:4646e142b476afbe8e597e7e5c1114861a807d2202ee0ee0994ae0f95ba484fc"
+  "resolved_dataset": {
+    "dataset": {
+      "id": "scitab",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "manifest_digest": "sha256:830fdca69fa245de26a3dad462cc8597a9bb634d10ccd4485ac939e7b89405e6"
+  },
+  "plan_digest": "sha256:4de05b2406ffd3efc2011e559b8efe4087b1b7eb2867b69a9142837acb9c6db8"
 }

@@ -41,5 +41,14 @@
     "data": {
       "answer": "supports"
     }
+  },
+  "resolved_dataset": {
+    "dataset": {
+      "id": "scitab",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "manifest_digest": "sha256:830fdca69fa245de26a3dad462cc8597a9bb634d10ccd4485ac939e7b89405e6"
   }
 }

@@ -13,8 +13,8 @@ import time
 from copy import deepcopy
 from types import SimpleNamespace
 
-from jsonschema import Draft202012Validator, ValidationError
 from uenv.sdk import AgentRunner, UEnvModel
+from uenv.sdk.tools import ToolContext, ToolDefinition
 
 from .agent_context import WorkerAgentContext
 from .rpc import RpcError, RpcPeer
@@ -28,7 +28,7 @@ class TaskHost:
         python_definitions,
         native_factories=None,
         workspace=".",
-        contexts=None,
+        contexts: dict[str, ToolContext] | None = None,
         agent_types=None,
         input_models=None,
         environment_host=None,
@@ -52,7 +52,7 @@ class TaskHost:
         self.host = ToolHost(registry)
         if environment_host is not None:
             environment_host.tools = self.host
-        self.integration = None
+        self.agent = None
         self.mcp_server = None
         self._mcp_lock = threading.Lock()
         self._tools_frozen = False
@@ -110,31 +110,25 @@ class TaskHost:
             if "native_agent" not in b
         }
         self.context._mcp_factory = lambda: self.mcp_config(selected_python)
-        # Only integrations with native framework state need this preparation
-        # hook. Every agent, including OpenHands, still runs via AgentRunner.
-        prepare = getattr(self.agent, "prepare", None)
-        if prepare is not None:
-            prepare(
-                self.context,
-                self.bindings,
-                self.native_factories,
-                selected_python,
-                self.workspace,
-                params["model_id"],
-            )
-            self.integration = self.agent.integration
-            self.definitions = {
-                **selected_python,
-                **self.integration.tool_definitions(),
-            }
-        else:
-            if any("native_agent" in b for b in self.bindings):
-                raise RpcError("NATIVE_TOOL_AGENT_MISMATCH")
-            self.definitions = selected_python
+        native_definitions = self.agent.prepare(
+            self.context, self.bindings, self.native_factories,
+            selected_python, self.workspace, params["model_id"],
+        )
+        if not isinstance(native_definitions, dict) or any(
+            not isinstance(name, str) or not isinstance(definition, ToolDefinition)
+            for name, definition in native_definitions.items()
+        ):
+            raise RpcError("INVALID_AGENT_PREPARE_RESULT")
+        native_names = {b["name"] for b in self.bindings if "native_agent" in b}
+        if set(native_definitions) != native_names:
+            raise RpcError("NATIVE_TOOL_AGENT_MISMATCH")
+        if native_names.intersection(selected_python):
+            raise RpcError("AGENT_TOOL_TABLE_MISMATCH")
+        self.definitions = {**selected_python, **native_definitions}
         from .session import RpcFileStore
 
         artifacts = RpcFileStore(self.peer)
-        contexts = self.contexts or {}
+        contexts: dict[str, ToolContext] = self.contexts or {}
         for binding in self.bindings:
             name = binding["name"]
             if name in contexts:
@@ -164,23 +158,7 @@ class TaskHost:
         return self.bindings
 
     def validate_tool(self, params):
-        call, binding = params["call"], params["binding"]
-        if binding not in self.bindings:
-            raise RpcError("TOOL_EXECUTION_SCOPE_MISMATCH")
-        if (
-            binding not in self.bindings
-            or call["implementation"] != binding["implementation"]
-            or call["name"] != binding["name"]
-        ):
-            raise RpcError("TOOL_CALL_BINDING_MISMATCH")
-        try:
-            Draft202012Validator(self.definitions[call["name"]].input_schema).validate(
-                call["arguments"]
-            )
-        except ValidationError:
-            raise RpcError("INVALID_TOOL_ARGUMENTS") from None
-        if "context" in call["arguments"]:
-            raise RpcError("TOOL_CONTEXT_IS_SYSTEM_INJECTED")
+        self.host.validate_call(params["binding"], params["call"])
         return None
 
     def mcp_config(self, definitions):
@@ -260,8 +238,8 @@ class TaskHost:
                 try:
                     self.freeze_tools({})
                 finally:
-                    if self.integration:
-                        self.integration.close()
+                    if self.agent is not None:
+                        self.agent.close()
             finally:
                 try:
                     if self.mcp_server:

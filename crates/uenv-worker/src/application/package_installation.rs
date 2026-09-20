@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Component;
 use std::path::Path;
@@ -156,4 +156,78 @@ impl InstalledPackage {
             tools,
         })
     }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubSettings {
+    pub endpoint: String,
+    pub token_file: PathBuf,
+}
+
+pub async fn prepare_packages(
+    python: &Path,
+    platform_rootfs: &Path,
+    component_packages: &[InstalledPackage],
+    hub: Option<&HubSettings>,
+) -> Result<()> {
+    let Some(hub) = hub else {
+        return Ok(());
+    };
+    if component_packages.is_empty() {
+        return Ok(());
+    }
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(python)
+        .args(["-m", "uenv.sdk.installation", "--rootfs"])
+        .arg(platform_rootfs)
+        .arg("--hub")
+        .arg(&hub.endpoint)
+        .arg("--token-file")
+        .arg(&hub.token_file)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| ControlError::new("PACKAGE_PREPARATION_START_FAILED"))?;
+    let bytes = serde_json::to_vec(component_packages)
+        .map_err(|_| ControlError::new("INVALID_PACKAGE_INSTALLATION"))?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err(ControlError::new("PACKAGE_INSTALLATION_TOO_LARGE"));
+    }
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&bytes)
+        .await
+        .map_err(|_| ControlError::new("PACKAGE_PREPARATION_IO_FAILED"))?;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(300), child.wait())
+        .await
+        .map_err(|_| ControlError::new("PACKAGE_PREPARATION_TIMEOUT"))?
+        .map_err(|_| ControlError::new("PACKAGE_PREPARATION_WAIT_FAILED"))?;
+    if !status.success() {
+        return Err(ControlError::new("PACKAGE_PREPARATION_FAILED"));
+    }
+    Ok(())
+}
+
+pub fn verified_packages(
+    platform_rootfs: &Path,
+    component_packages: &[InstalledPackage],
+) -> Result<Vec<VerifiedPackage>> {
+    let mut seen = BTreeSet::new();
+    let mut result = vec![];
+    for location in component_packages {
+        if !seen.insert((
+            string(&location.component, "id")?.to_owned(),
+            string(&location.component, "version")?.to_owned(),
+        )) {
+            return Err(ControlError::new("DUPLICATE_PACKAGE_INSTALLATION"));
+        }
+        let package = location.verify(platform_rootfs)?;
+        result.push(package);
+    }
+    Ok(result)
 }

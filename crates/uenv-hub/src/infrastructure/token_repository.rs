@@ -12,6 +12,65 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    /// Reuse an exact credential after an interrupted installer response.
+    pub async fn ensure_reader_token(
+        &self,
+        new: NewToken,
+        secret: &str,
+    ) -> Result<dto::CreateTokenResponse> {
+        if new.role != dto::Role::Reader
+            || secret.len() < 32
+            || secret.len() > 256
+            || !secret
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || new.namespaces.is_empty()
+            || new.namespaces.iter().any(|n| n == "*" || n.is_empty())
+            || new.expires_at.is_some()
+        {
+            return Err(HubError::InvalidManifest(
+                "Provisioned reader requires a strong secret and explicit namespaces".into(),
+            ));
+        }
+        if let Some(existing) = self.authenticate(secret).await? {
+            if existing.name != new.name
+                || existing.owner != new.owner
+                || existing.role != new.role
+                || existing.namespaces != new.namespaces
+            {
+                return Err(HubError::Conflict(
+                    "Credential already belongs to another principal".into(),
+                ));
+            }
+            return Ok(dto::CreateTokenResponse {
+                id: existing.id,
+                name: existing.name,
+                role: existing.role,
+                token: secret.into(),
+            });
+        }
+        // A revoked/expired credential must not be silently resurrected.
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM api_tokens WHERE token_prefix = ?")
+                .bind(auth::prefix_of(secret))
+                .fetch_one(&self.pool)
+                .await?;
+        if count != 0 {
+            return Err(HubError::Conflict(
+                "Credential prefix already exists; refusing replacement".into(),
+            ));
+        }
+        let name = new.name.clone();
+        let role = new.role;
+        let id = self.create_token_with_secret(new, secret).await?;
+        Ok(dto::CreateTokenResponse {
+            id,
+            name,
+            role,
+            token: secret.into(),
+        })
+    }
+
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }

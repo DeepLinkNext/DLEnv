@@ -7,15 +7,52 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from uenv.sdk import SchemaRegistry
+from uenv.sdk import AgentRunner, SchemaRegistry, ToolExecutor
 from uenv.sdk.package_release import build_release, install_release
-from uenv.sdk.package_loader import load_package, validate_declaration
-from uenv.sdk.hub import package_catalog, package_installation
+from uenv.sdk.package_loader import load_package, validate_declaration, validate_author_package
+from uenv.sdk.package_release import package_catalog, package_installation
 
 ROOT = Path(__file__).resolve().parents[3]
 
 
 class ComponentPackageTests(unittest.TestCase):
+    def test_legacy_sdk_tool_executor_warns_without_becoming_a_definition(self):
+        from uenv.sdk import ToolDefinition
+        with self.assertWarnsRegex(DeprecationWarning, "removed in 0.2.0"):
+            class Legacy(ToolExecutor):
+                async def execute(self, arguments, context):
+                    return {}
+        self.assertNotIsInstance(Legacy({}), ToolDefinition)
+
+    def test_agent_lifecycle_validation_checks_signatures_without_preparing(self):
+        package = load_package(ROOT / "packages/agents/plain_agent")
+        calls = []
+        class Valid(AgentRunner):
+            def prepare(self, context, bindings, native_factories, python_definitions, workspace, model_id):
+                calls.append("prepare")
+                return {}
+            def close(self):
+                calls.append("close")
+            async def run(self, context):
+                return []
+        validate_author_package({**package, "agent": Valid})
+        self.assertEqual(calls, [])
+        async def asynchronous(self, *args): pass
+        def synchronous(self, *args): pass
+        def generator(self, *args): yield None
+        async def async_generator(self, *args): yield None
+        def wrong_signature(self): pass
+        for method, invalid in (
+            ("prepare", asynchronous), ("close", asynchronous),
+            ("prepare", generator), ("close", async_generator),
+            ("prepare", wrong_signature), ("close", lambda self, required: None),
+            ("run", synchronous), ("run", async_generator),
+        ):
+            with self.subTest(method=method, invalid=invalid):
+                cls = type("Invalid", (AgentRunner,), {"run": Valid.run, method: invalid})
+                with self.assertRaises(TypeError):
+                    validate_author_package({**package, "agent": cls})
+
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()

@@ -1,5 +1,5 @@
 id: agents/openhands
-version: 1.0.0
+version: 1.0.1
 entrypoints:
   agent: uenv_openhands_agent.agent:OpenHandsAgent
 models:

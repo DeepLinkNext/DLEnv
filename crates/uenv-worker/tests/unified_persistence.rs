@@ -89,7 +89,7 @@ fn submit_is_atomic_and_worker_claim_is_durable_and_fenced() {
             .is_err()
     );
     let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],
-        "components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],
+        "datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],
         "resource_capacity":plan["backend"]["resources"]});
     let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
     let key = [7_u8; 32];
@@ -258,7 +258,7 @@ fn late_owned_report_survives_cancel_race_and_outbox_replay() {
     server
         .submit("alice", &batch, &schema, &|_, _| Ok(plan.clone()))
         .unwrap();
-    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
     let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
     let key = [1u8; 32];
     let dispatch = server.dispatch(id, &worker, &key, 1, now, 100).unwrap();
@@ -437,7 +437,7 @@ fn abort_before_claim_reports_once_and_releases_only_after_server_acceptance() {
             Ok(p.clone())
         })
         .unwrap();
-    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":p["required_capabilities"],"components":[p["dataset_package"],p["agent"]["implementation"],p["backend"]["implementation"]],"resource_capacity":p["backend"]["resources"]});
+    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":p["required_capabilities"],"datasets":[p["resolved_dataset"]],"components":[p["dataset_package"],p["agent"]["implementation"],p["backend"]["implementation"]],"resource_capacity":p["backend"]["resources"]});
     let dispatch = server
         .dispatch(
             p["episode_id"].as_str().unwrap(),
@@ -517,7 +517,7 @@ fn dispatched_deadline_is_terminal_but_retains_cleanup_and_accepts_late_evidence
             .unwrap();
         let worker = json!({"worker_id":"w1","endpoint":"http://127.0.0.1:1","capacity":1,
             "capabilities":plan["required_capabilities"],
-            "components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],
+            "datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],
             "resource_capacity":plan["backend"]["resources"]});
         server.register_worker(&worker).unwrap();
         let key = [7u8; 32];

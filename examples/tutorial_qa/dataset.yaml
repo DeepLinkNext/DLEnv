@@ -1,0 +1,11 @@
+id: datasets/tutorial-qa
+version: 0.1.0
+entrypoints:
+  dataset_adapter: tutorial_qa.dataset_adapter:TutorialAdapter
+  environment: tutorial_qa.environment:TutorialEnvironment
+  scorer: tutorial_qa.scorer:TutorialScorer
+models:
+  input: tutorial_qa.models:Question
+  private_data: tutorial_qa.models:ReferenceAnswer
+internet_access: false
+required_capabilities: []

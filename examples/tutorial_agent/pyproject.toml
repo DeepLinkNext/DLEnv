@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=82,<83"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uenv-tutorial-agent"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["uenv-sdk==0.1.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

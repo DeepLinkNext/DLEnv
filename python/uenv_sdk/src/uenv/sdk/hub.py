@@ -14,6 +14,8 @@ from urllib.parse import quote, urlsplit
 from . import SchemaRegistry
 from .data_preparation import validate_sample
 from .package_release import verify_release, install_release, _relative, _file_digest
+# Compatibility for the former offline metadata import paths.
+from .package_release import package_catalog as package_catalog, package_installation as package_installation
 from .schema_registry import canonical_bytes
 
 
@@ -26,8 +28,12 @@ def _refs(manifest):
     return list({r["uri"]: r for r in refs}.values())
 
 
+class _SampleResponseTooLarge(ValueError):
+    """A bounded sample read can be retried with smaller, disjoint queries."""
+
+
 class HubClient:
-    def __init__(self, endpoint, *, token, timeout=60, cache=None):
+    def __init__(self, endpoint, *, token, timeout=60, publication_timeout=600, cache=None):
         parsed = urlsplit(endpoint)
         if (
             parsed.scheme not in {"http", "https"}
@@ -45,20 +51,23 @@ class HubClient:
             "::1",
         }:
             raise ValueError("Remote Hub connections require HTTPS")
-        if not token or timeout <= 0:
-            raise ValueError("Hub token and positive timeout required")
+        if not token or timeout <= 0 or publication_timeout <= 0:
+            raise ValueError("Hub token and positive timeouts required")
         self.origin, self.token, self.timeout = parsed, token, timeout
+        # Committing a dataset validates all shards and builds its sample index.
+        # Keep ordinary reads bounded independently of this full-publication work.
+        self.publication_timeout = publication_timeout
         # Cache bytes, not credentials or authorization decisions. Every new
         # dataset read still resolves the manifest using the current token.
         self.cache = Path(cache) if cache is not None else None
 
-    def _open(self, method, path, body=None, headers=None):
+    def _open(self, method, path, body=None, headers=None, *, timeout=None):
         cls = (
             http.client.HTTPSConnection
             if self.origin.scheme == "https"
             else http.client.HTTPConnection
         )
-        conn = cls(self.origin.hostname, self.origin.port, timeout=self.timeout)
+        conn = cls(self.origin.hostname, self.origin.port, timeout=self.timeout if timeout is None else timeout)
         try:
             conn.request(
                 method,
@@ -68,19 +77,29 @@ class HubClient:
             )
             response = conn.getresponse()
             if not 200 <= response.status < 300:
+                if path == "/data/samples" and response.status == 422:
+                    raw = response.read(8193)
+                    try:
+                        error = json.loads(raw).get("error", {}) if len(raw) <= 8192 else {}
+                    except (ValueError, AttributeError):
+                        error = {}
+                    if isinstance(error, dict) and error.get("message") == "SAMPLE_RESPONSE_TOO_LARGE":
+                        raise _SampleResponseTooLarge("HUB_HTTP_422: SAMPLE_RESPONSE_TOO_LARGE")
                 raise ValueError(f"HUB_HTTP_{response.status}")
             return conn, response
         except BaseException:
             conn.close()
             raise
 
-    def _json(self, path, value):
+    def _json(self, path, value, *, timeout=None):
         conn, response = self._open(
-            "POST", path, canonical_bytes(value), {"Content-Type": "application/json"}
+            "POST", path, canonical_bytes(value), {"Content-Type": "application/json"}, timeout=timeout
         )
         try:
             raw = response.read(32 * 1024 * 1024 + 1)
             if len(raw) > 32 * 1024 * 1024:
+                if path == "/data/samples":
+                    raise _SampleResponseTooLarge("Hub response too large")
                 raise ValueError("Hub response too large")
             return json.loads(raw)
         finally:
@@ -108,6 +127,13 @@ class HubClient:
         ):
             raise ValueError("Hub upload identity mismatch")
         return result
+
+    def ensure_reader_token(self, *, name, secret, namespaces):
+        """Admin-only, resumable provisioning; never upgrades an existing token."""
+        return self._json("/admin/tokens", {
+            "name": name, "role": "reader", "secret": secret,
+            "namespaces": list(namespaces),
+        })
 
     def publish_package(self, directory, component):
         directory = Path(directory)
@@ -190,9 +216,12 @@ class HubClient:
             installed = install_release(stage, cache, component)
         return installed, component
 
-    def publish_data(self, dataset, files, *, schemas=(), artifacts=()):
+    def publish_data(self, dataset, files, *, dataset_package, execution_index, schemas=(), artifacts=()):
         """Files are already normalized JSONL; DatasetAdapter runs before this call."""
         manifest = {
+            "release_format": "dataset.v1",
+            "dataset_package": deepcopy(dataset_package),
+            "execution_index": self.upload(execution_index, media_type="application/json"),
             "dataset": deepcopy(dataset),
             "files": [self.upload(p, media_type="application/x-ndjson") for p in files],
             "schemas": [
@@ -200,8 +229,11 @@ class HubClient:
             ],
             "artifacts": [deepcopy(reference) for reference in artifacts],
         }
+        return self.publish_data_manifest(manifest)
+
+    def publish_data_manifest(self, manifest):
         SchemaRegistry.bundled().validate("HubDataManifest", manifest)
-        result = self._json("/data/publish", manifest)
+        result = self._json("/data/publish", manifest, timeout=self.publication_timeout)
         if result != manifest:
             raise ValueError("Hub data identity mismatch")
         return result
@@ -226,6 +258,16 @@ class HubClient:
         if manifest["dataset"] != dataset:
             raise ValueError("Hub data revision mismatch")
         return manifest
+
+    def dataset_release(self, dataset):
+        """Authorized, digest-verified installation snapshot; no component code runs."""
+        from .data_preparation import validate_dataset_releases
+        manifest = self.data(dataset)
+        with self._cached_data_file(manifest, manifest["execution_index"]) as path:
+            index = json.loads(path.read_bytes())
+        release = {"manifest":manifest, "execution_index":index}
+        validate_dataset_releases([release])
+        return release
 
     def list_datasets(self, *, id=None, search="", offset=0, limit=100):
         """Browse authorized data versions and indexed counts without downloads."""
@@ -270,12 +312,7 @@ class HubClient:
         return page
 
     def describe_dataset(self, id, *, package_id, offset=0, limit=100):
-        """Show selected code/data versions together, without inventing a binding.
-
-        Code and data IDs can differ. The caller selects both explicitly, just
-        as for a run. Compatibility is checked against actual samples at prepare.
-        Pages have independent next_offset values; never silently truncate them.
-        """
+        """Browse code and data releases; each dataset.v1 manifest owns its binding."""
         return {
             "packages": self.list_releases(
                 "package", package_id, offset=offset, limit=limit
@@ -291,6 +328,7 @@ class HubClient:
             for key in ("files", "schemas", "artifacts")
             for r in manifest.get(key, [])
         ]
+        allowed.append(manifest["execution_index"])
         if reference not in allowed:
             raise ValueError("File is not declared by the selected data revision")
         query = {"dataset": manifest["dataset"], "artifact": reference}
@@ -372,7 +410,28 @@ class HubClient:
         registry.validate("HubSampleQuery", query)
         manifest = self.data(dataset)
         self._register_data_schemas(manifest, registry)
-        rows = self._json("/data/samples", query)
+        def fetch(page):
+            try:
+                result = self._json("/data/samples", page)
+            except _SampleResponseTooLarge:
+                count = len(page["sample_ids"]) if "sample_ids" in page else page["limit"]
+                if count <= 1:
+                    raise
+                half = count // 2
+                left, right = deepcopy(page), deepcopy(page)
+                if "sample_ids" in page:
+                    left["sample_ids"], right["sample_ids"] = page["sample_ids"][:half], page["sample_ids"][half:]
+                else:
+                    right["offset"] = page.get("offset", 0) + half
+                left["limit"], right["limit"] = half, count - half
+                return fetch(left) + fetch(right)
+            if not isinstance(result, list) or len(result) > page["limit"]:
+                raise ValueError("Invalid Hub sample response")
+            if "sample_ids" in page and [r["task"]["sample_id"] for r in result] != page["sample_ids"]:
+                raise ValueError("Hub sample selection mismatch")
+            return result
+
+        rows = fetch(query)
         if not isinstance(rows, list) or len(rows) > limit:
             raise ValueError("Invalid Hub sample response")
         for row in rows:
@@ -384,98 +443,3 @@ class HubClient:
         ):
             raise ValueError("Hub sample selection mismatch")
         return rows
-
-
-def package_catalog(directory, component):
-    """Generate catalog metadata from verified files without importing code."""
-    directory = Path(directory)
-    manifest, _, _, _ = verify_release(directory, component)
-    roles = [
-        r for r in ("environment", "scorer", "agent") if r in manifest["entrypoints"]
-    ]
-    schemas = [
-        json.loads((directory / _relative(r["uri"])).read_bytes())
-        for r in manifest["schemas"]
-    ]
-
-    def entry(identity, roles, configs, capabilities):
-        return {
-            "component": deepcopy(identity),
-            "roles": roles,
-            "role_config_schemas": deepcopy(configs),
-            "required_capabilities": capabilities,
-            "task_schemas": [],
-            "private_schemas": [],
-            "tool": None,
-            "requires_internet_access": False,
-            "supports_internet_access": False,
-        }
-
-    components = []
-    if roles:
-        metadata = entry(
-            component,
-            roles,
-            manifest["config_schemas"],
-            manifest["required_capabilities"],
-        )
-        if "environment" in roles:
-            metadata.update(
-                task_schemas=[manifest["task_schema"]],
-                private_schemas=[manifest["private_schema"]]
-                if "private_schema" in manifest
-                else [],
-                requires_internet_access=manifest["internet_access"],
-            )
-        components.append(metadata)
-    for tool in manifest["provided_tools"]:
-        metadata = entry(
-            {**tool["implementation"], "digest": component["digest"]},
-            ["tool"],
-            {"tool": tool["config_schema"]},
-            tool["required_capabilities"],
-        )
-        metadata["tool"] = {
-            "native_agent": deepcopy(component) if tool.get("native") else None,
-            "execution_scope": tool["execution_scope"],
-            "required_capabilities": tool["required_capabilities"],
-        }
-        components.append(metadata)
-    profiles = (
-        [
-            {
-                "agent": deepcopy(component),
-                "required_names": manifest["required_tool_names"],
-            }
-        ]
-        if "agent" in roles
-        else []
-    )
-    return {"components": components, "schemas": schemas, "agent_profiles": profiles}
-
-
-def package_installation(
-    directory, component, *, runtime_directory=None, native_profiles=()
-):
-    """Generate Worker installation identity, path and verified native profiles.
-
-    runtime_directory is its read-only path inside the platform rootfs; it does
-    not select a component or override any RunSpec field.
-    """
-    directory = Path(directory)
-    manifest, _, _, _ = verify_release(directory, component)
-    if isinstance(native_profiles, (str, bytes)):
-        raise ValueError("Native profiles must be a sequence of names")
-    profiles = list(native_profiles)
-    if any(
-        not isinstance(profile, str) or not profile or profile != profile.strip()
-        for profile in profiles
-    ) or len(set(profiles)) != len(profiles):
-        raise ValueError("Native profiles must have unique nonempty names")
-    if profiles and "environment" not in manifest["entrypoints"]:
-        raise ValueError("Native profiles belong to a dataset installation")
-    return {
-        "component": deepcopy(component),
-        "directory": str(runtime_directory or directory),
-        **({"native_profiles": profiles} if profiles else {}),
-    }

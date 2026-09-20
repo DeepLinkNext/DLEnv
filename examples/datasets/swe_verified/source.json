@@ -1,0 +1,27 @@
+{
+  "name": "swe_verified",
+  "upstream": "https://huggingface.co/datasets/princeton-nlp/SWE-bench_Verified",
+  "files": [
+    {
+      "sha256": "a45b1fe4e2f0c8390b2b2938ac83e92ed5979000856808f3679c07812e9e6dcd",
+      "size_bytes": 2096679,
+      "records": 500,
+      "path": "data/test-00000-of-00001.parquet",
+      "partition": "test",
+      "source_url": "https://huggingface.co/datasets/princeton-nlp/SWE-bench_Verified/resolve/c104f840cc67f8b6eec6f759ebc8b2693d585d4a/data/test-00000-of-00001.parquet",
+      "upstream_revision": "c104f840cc67f8b6eec6f759ebc8b2693d585d4a"
+    }
+  ],
+  "partitions": {
+    "test": 500
+  },
+  "selections": {
+    "test": {
+      "purpose": "evaluation",
+      "count": 500
+    }
+  },
+  "raw_count": 500,
+  "accepted_count": 500,
+  "companions": []
+}

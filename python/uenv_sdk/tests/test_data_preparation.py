@@ -95,6 +95,8 @@ class DataPreparation(unittest.TestCase):
         run = batch["run_spec"]
         with UEnvClient("http://127.0.0.1:1", registry=self.registry) as client:
             normalized = self.prepare()
+            from tests.dataset_fixtures import install_samples
+            install_samples(client, run["dataset_package"], normalized)
             raw = client.prepare_raw(
                 run,
                 [self.row],

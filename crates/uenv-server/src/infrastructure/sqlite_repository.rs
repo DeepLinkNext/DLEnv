@@ -509,39 +509,21 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         let snapshots = worker_snapshots_in(&tx)?;
         let mut candidates = Vec::new();
         for snapshot in &snapshots {
-            let worker = &snapshot["registration"];
+            let Some(current) = crate::domain::worker_capacity::current_capacity(snapshot, now)?
+            else {
+                continue;
+            };
+            let worker = current.registration;
             let hb = &snapshot["heartbeat"];
-            if snapshot["draining"] == true
-                || hb.is_null()
-                || hb["draining"] == true
-                || now.saturating_sub(u64_field(snapshot, "seen_at_ms")?) > 15000
-                || !resource_fit::compatible(worker, &plan)
+            let effective = current.effective_load;
+            if !resource_fit::compatible(worker, &plan)
+                || effective >= u64_field(worker, "capacity")?
             {
                 continue;
             }
-            let capacity = u64_field(worker, "capacity")?;
-            let reservations = snapshot["reservations"].as_array().unwrap();
-            let reported = capacity.saturating_sub(u64_field(hb, "available_slots")?);
-            let effective = (reservations.len() as u64).max(reported);
-            if capacity == 0 || effective >= capacity {
-                continue;
-            }
-            let allocations = reservations
-                .iter()
-                .map(|d| d["plan"]["backend"]["resources"].clone())
-                .chain([plan["backend"]["resources"].clone()])
-                .collect::<Vec<_>>();
+            let mut allocations = current.allocations;
+            allocations.push(plan["backend"]["resources"].clone());
             if !resource_fit::fits(&worker["resource_capacity"], &allocations)? {
-                continue;
-            }
-            // Unknown active leases cannot be assigned zero resource usage.
-            let known = snapshot["known_leases"].as_array().unwrap();
-            if hb["active_leases"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|l| !known.contains(l))
-            {
                 continue;
             }
             candidates.push(Candidate {
@@ -661,6 +643,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
                 "available_slots",
                 "draining",
                 "ready_preparations",
+                "preparation_ready",
             ]
             .iter()
             .any(|k| old.as_ref().unwrap()[*k] != current[*k]);

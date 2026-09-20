@@ -33,6 +33,36 @@ def binding(name, native=False):
 
 
 class ToolsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_admission_and_execution_reject_identical_invalid_calls(self):
+        from uenv.worker.task_host import TaskHost
+        executed = []
+        b = binding("checked")
+        definition = ToolDefinition("Checked", {
+            "type":"object", "properties":{"value":{"type":"integer"}},
+            "required":["value"], "additionalProperties":False,
+        }, lambda args, ctx: executed.append(args) or Observation([]))
+        host = ToolHost(SchemaRegistry.bundled())
+        host.prepare([b], {b["implementation"]["id"]:definition}, {"checked":SimpleNamespace(config={})}, AGENT)
+        self.addAsyncCleanup(host.freeze)
+        adapter = SimpleNamespace(host=host)
+        valid = {"name":"checked", "implementation":b["implementation"], "arguments":{"value":1}, "tool_call_id":"c1"}
+        for changes, code in [
+            ({"arguments":{"value":"wrong"}}, "INVALID_TOOL_ARGUMENTS"),
+            ({"arguments":{"value":1,"context":{}}}, "TOOL_CONTEXT_IS_SYSTEM_INJECTED"),
+            ({"name":"unknown"}, "TOOL_CALL_BINDING_MISMATCH"),
+            ({"implementation":{**b["implementation"],"version":"other"}}, "TOOL_CALL_BINDING_MISMATCH"),
+        ]:
+            call = {**valid, **changes}
+            with self.subTest(code=code), self.assertRaisesRegex(RpcError, code):
+                TaskHost.validate_tool(adapter, {"binding":b, "call":call})
+            for callback in (None, lambda args, ctx: executed.append(args) or Observation([])):
+                with self.subTest(code=code, native=callback is not None), self.assertRaisesRegex(RpcError, code):
+                    await host.execute(call, callback)
+        self.assertEqual(executed, [])
+        self.assertIsNone(TaskHost.validate_tool(adapter, {"binding":b,"call":valid}))
+        await host.execute(valid)
+        self.assertEqual(executed,[{"value":1}])
+
     def test_tool_declaration_requires_observation_return_annotation(self):
         def example():
             raise AssertionError("Declaration validation must not execute the tool")
@@ -251,7 +281,7 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
         ):
             with (
                 self.subTest(args=args),
-                self.assertRaises((ValidationError, ValueError)),
+                self.assertRaises(RpcError),
             ):
                 await host.execute(
                     {

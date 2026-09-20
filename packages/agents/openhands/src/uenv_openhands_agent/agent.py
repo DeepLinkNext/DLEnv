@@ -25,7 +25,9 @@ import threading
 from copy import deepcopy
 from importlib.metadata import version
 
-from uenv.sdk import AgentRunner, AgentRuntimeError, Observation, text_part
+from jsonschema import Draft202012Validator, ValidationError
+from uenv.sdk import AgentRunner, AgentRuntimeError, Observation, text_part, model_json_schema
+from .models import OpenHandsAgentConfig
 from uenv.sdk.content import text_content
 from uenv.sdk.errors import RpcError
 from uenv.sdk.tools import ToolDefinition
@@ -64,7 +66,7 @@ class OpenHandsIntegration:
         from openhands.sdk.context import AgentContext
         from openhands.sdk.llm import LLMResponse, Message, MessageToolCall, TextContent
         from openhands.sdk.llm.utils.metrics import MetricsSnapshot
-        from openhands.sdk.tool import ToolExecutor
+        from openhands.sdk.tool import ToolExecutor as OpenHandsToolExecutor
 
         # bindings 是本次已解析的工具选择：包含名称、实现和配置，不在这里增添默认工具。
         # native_factories 提供官方工具工厂；python_definitions 提供用户的 UEnv Python 工具。
@@ -78,6 +80,9 @@ class OpenHandsIntegration:
         self.native_definitions = {}
         self.mcp_client = None
         self._closed_native = set()
+        self._native_executors = {}
+        self._closed = False
+        self.conversation = None
         # 用户可给工具起名称，这两个映射负责在 UEnv 名称与官方工具名称之间转换。
         self.native_to_name = {}
         self.name_to_native = {}
@@ -193,7 +198,7 @@ class OpenHandsIntegration:
                 raise RpcError("OPENHANDS_RESPONSES_API_NOT_SUPPORTED")
 
         # 官方工具保留原执行器，在统一 step 准入后运行；Python 工具由 MCP 接入。
-        class WorkerExecutor(ToolExecutor):
+        class WorkerExecutor(OpenHandsToolExecutor):
             def __init__(self, name, original):
                 self.name, self.original = name, original
 
@@ -261,6 +266,11 @@ class OpenHandsIntegration:
                         )
                     else:
                         created = factory.create(state, **binding["config"]["data"])
+                    # Own every returned executor before validating export cardinality.
+                    # Failed preparation must also release an unregistered native tool.
+                    for original in created:
+                        if original.executor is not None:
+                            owner._native_executors[id(original.executor)] = original.executor
                     if len(created) != 1:
                         raise RpcError("NATIVE_TOOL_EXPORT_MUST_BE_SINGLE")
                     original = created[0]
@@ -303,15 +313,15 @@ class OpenHandsIntegration:
         )
         # 不另存一套框架轨迹；正式轨迹由 Worker 记录。
         # 将 SDK 自身轮数上限设得足够大，实际生成次数、时间和工具次数仍受 UEnv 限制。
-        self.conversation = Conversation(
-            agent=agent,
-            workspace=workspace,
-            visualizer=None,
-            persistence_dir=None,
-            stuck_detection=False,
-            max_iteration_per_run=2**31 - 1,
-        )
         try:
+            self.conversation = Conversation(
+                agent=agent,
+                workspace=workspace,
+                visualizer=None,
+                persistence_dir=None,
+                stuck_detection=False,
+                max_iteration_per_run=2**31 - 1,
+            )
             self.conversation.agent._initialize(self.conversation.state)
         except BaseException:
             self.close()
@@ -396,14 +406,21 @@ class OpenHandsIntegration:
     # 这里释放工具连接；任务容器与配套容器的最终回收仍由 Backend 执行。
     def close_native(self, name):
         executor = self.native_definitions[name].executor
+        self._close_executor(executor)
+
+    def _close_executor(self, executor):
         if id(executor) in self._closed_native:
             return
+        # Mark before invoking external cleanup: even failure must not duplicate
+        # side effects when tool freeze and Agent.close both reach this executor.
+        self._closed_native.add(id(executor))
         if executor:
             interrupt = getattr(executor, "interrupt", None)
-            if interrupt:
-                interrupt()
-            executor.close()
-        self._closed_native.add(id(executor))
+            try:
+                if interrupt:
+                    interrupt()
+            finally:
+                executor.close()
 
     # 初始 Observation 作为用户消息交给官方循环；任务已经终止时不再调用模型。
     def run(self, observation):
@@ -436,11 +453,29 @@ class OpenHandsIntegration:
         return self.final_answer
 
     def close(self):
-        try:
-            self.conversation.close()
-        finally:
-            if self.mcp_client is not None:
-                self.mcp_client.sync_close()
+        if self._closed:
+            return
+        self._closed = True
+        errors = []
+        # A factory may have populated shared_executors before it failed. A
+        # partially initialized Conversation may not own all returned tools yet.
+        executors = [*self._native_executors.values(), *self.shared_executors.values()]
+        callbacks = [lambda executor=executor: self._close_executor(executor)
+                     for executor in executors]
+        if self.conversation is not None:
+            callbacks.append(self.conversation.close)
+        if self.mcp_client is not None:
+            callbacks.append(self.mcp_client.sync_close)
+        for callback in callbacks:
+            try:
+                callback()
+            except BaseException as error:
+                errors.append(error)
+        if errors:
+            # Preserve the original error without logging framework data or credentials.
+            if len(errors) > 1:
+                errors[0].add_note(f"{len(errors) - 1} additional cleanup steps failed")
+            raise errors[0]
 
 
 # UEnv 对外识别的 AgentRunner 实现，也是 Worker 加载此 Agent 包时使用的入口类。
@@ -456,12 +491,15 @@ class OpenHandsAgent(AgentRunner):
         python_definitions,
         workspace,
         model_id,
-    ):
+    ) -> dict[str, ToolDefinition]:
         # Agent 包当前只接受这项专用配置；模型、工具和预算使用系统已解析的配置。
-        if set(self.config) != {"system_prompt"} or not isinstance(
-            self.config["system_prompt"], str
-        ):
-            raise RpcError("OPENHANDS_CONFIG_NOT_SUPPORTED")
+        schema = model_json_schema(OpenHandsAgentConfig)
+        # Defaults are filled at submission; this boundary validates the complete result.
+        schema["required"] = list(schema["properties"])
+        try:
+            Draft202012Validator(schema).validate(self.config)
+        except ValidationError as error:
+            raise RpcError("OPENHANDS_CONFIG_NOT_SUPPORTED") from error
         self.integration = OpenHandsIntegration(
             context,
             bindings,
@@ -471,6 +509,14 @@ class OpenHandsAgent(AgentRunner):
             model_id,
             self.config["system_prompt"],
         )
+
+        return self.integration.tool_definitions()
+
+    def close(self):
+        integration = getattr(self, "integration", None)
+        if integration is not None:
+            self.integration = None
+            integration.close()
 
     async def run(self, context):
         from uenv.sdk import to_wire

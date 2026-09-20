@@ -33,17 +33,22 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .get(3)
         .is_some_and(|s| s == "--prune-expired-trajectories");
     let apply = args.get(4).is_some_and(|s| s == "--apply");
+    let check = args.len() == 4 && args[3] == "--check-config";
     if args.get(1).is_none_or(|s| s != "--config")
-        || !(args.len() == 3 || (maintenance && (args.len() == 4 || (apply && args.len() == 5))))
+        || !(args.len() == 3 || check || (maintenance && (args.len() == 4 || (apply && args.len() == 5))))
     {
         eprintln!(
-            "Usage: uenv-server --config <deployment.json> [--prune-expired-trajectories [--apply]]\nThis executable serves only the unified uenv.v1 protocol."
+            "Usage: uenv-server --config <deployment.json> [--check-config | --prune-expired-trajectories [--apply]]\nThis executable serves only the unified uenv.v1 protocol."
         );
         std::process::exit(2);
     }
     let config: crate::config::DeploymentSettings =
         serde_json::from_slice(&std::fs::read(&args[2])?)?;
     config.validate_unified()?;
+    if check {
+        println!("Configuration types and deployment constraints valid; files, credentials, runtime and cluster readiness not checked");
+        return Ok(());
+    }
     let repository = SqliteEpisodeRepository::open(&config.database, config.queue_capacity)?;
     if maintenance {
         use uenv_common::ports::Clock;
@@ -95,6 +100,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app = Arc::new(EpisodeApplication::new(
         Arc::new(schema),
         catalog,
+        installed.dataset_catalog()?,
         installed.agent_profiles,
         repository,
         config.files,
@@ -139,6 +145,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let registration = serde_json::json!({"worker_id":"managed-template","endpoint":"http://127.0.0.1:1",
             "capacity":worker.config["capacity"],"capabilities":worker.config["capabilities"],
             "components":worker_catalog.components.iter().map(|c|c.component.clone()).collect::<Vec<_>>(),
+            "datasets":worker_catalog.dataset_catalog()?.identities()?,
             "resource_capacity":worker.config["resource_capacity"]});
         app.schema.validate("WorkerRegistration", &registration)?;
         let provisioner: Arc<dyn crate::domain::ports::WorkerProvisioner> = match &deployment {

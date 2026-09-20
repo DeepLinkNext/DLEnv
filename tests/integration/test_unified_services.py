@@ -809,6 +809,12 @@ class UnifiedServices(unittest.TestCase):
                 "evaluation_plan"
             ] = evaluation_plan
             plan["private_data"]["data"]["evaluation_plan"] = evaluation_plan
+        if docker or podman:
+            # Runtime is part of the published sample, never a submission override.
+            runtime = batch["run_spec"].get("runtime", manifest.get("runtime"))
+            if runtime:
+                batch["episodes"][0]["task"]["runtime"] = deepcopy(runtime)
+                plan["task"]["runtime"] = deepcopy(runtime)
         if repository and hub is not None and hub_dataset is None:
             # Publish the exact prepared sample and its attachments, then let the
             # ordinary Bridge Hub preparation download/upload only those files.
@@ -836,10 +842,15 @@ class UnifiedServices(unittest.TestCase):
                 path = staging / "samples.jsonl"
                 path.write_bytes(canonical_bytes(sample) + b"\n")
                 schema_paths = [installed / ref["uri"] for ref in manifest["schemas"]]
+                from uenv.sdk.data_preparation import sample_entry
+                execution_index = staging / "execution-index.json"
+                execution_index.write_bytes(canonical_bytes({"samples": [sample_entry(sample)]}))
                 with self.assertRaisesRegex(ValueError, "HUB_HTTP_422"):
-                    hub.publish_data(hub_dataset, [path], schemas=schema_paths)
+                    hub.publish_data(hub_dataset, [path], schemas=schema_paths,
+                                     dataset_package=component, execution_index=execution_index)
                 hub.publish_data(
-                    hub_dataset, [path], schemas=schema_paths, artifacts=refs
+                    hub_dataset, [path], schemas=schema_paths, artifacts=refs,
+                    dataset_package=component, execution_index=execution_index
                 )
         if openhands:
             plan["backend"]["resources"]["memory_bytes"] = 2 * 1024**3
@@ -849,7 +860,7 @@ class UnifiedServices(unittest.TestCase):
             )
         component_packages = []
         extra_catalogs = []
-        from uenv.sdk.hub import package_catalog, package_installation
+        from uenv.sdk.package_release import package_catalog, package_installation
 
         for role, source_name in (
             (
@@ -967,7 +978,7 @@ class UnifiedServices(unittest.TestCase):
                     }
                     if openhands
                     else {
-                        "schema_ref": "uenv://schemas/vnext/PlainAgentConfig",
+                        "schema_ref": json.loads((path / "manifest.json").read_bytes())["config_schemas"]["agent"],
                         "data": {"history_policy": "full", "system_prompt": ""},
                     }
                 )
@@ -1408,7 +1419,7 @@ class UnifiedServices(unittest.TestCase):
                         "supports_internet_access": kind is not None,
                     }
                 )
-            from uenv.sdk.hub import package_catalog
+            from uenv.sdk.package_release import package_catalog
 
             generated = package_catalog(installed, component)
             components = generated["components"] + [
@@ -1417,9 +1428,13 @@ class UnifiedServices(unittest.TestCase):
             components = [c for c in components if "agent" not in c["roles"]]
             for extra in extra_catalogs:
                 components.extend(extra["components"])
+            from tests.dataset_fixtures import release_for
+            release = hub.dataset_release(hub_dataset) if hub is not None and hub_dataset is not None else release_for(
+                component, [{k: batch["episodes"][0][k] for k in ("task","private_data") if k in batch["episodes"][0]}])
             catalog = write(
                 "catalog.json",
                 {
+                    "datasets": [release],
                     "components": components,
                     "agent_profiles": [
                         {"agent": plan["agent"]["implementation"], "required_names": []}
@@ -1715,14 +1730,16 @@ class UnifiedServices(unittest.TestCase):
                     public["scoring"]["config"] = public["scoring"]["config"]["data"]
                     for role in ("agent", "backend"):
                         public[role]["config"] = public[role]["config"]["data"]
-                    run_path = directory / "run.yaml"
-                    run_path.write_text(yaml.safe_dump(public))
                     samples_path = directory / "tasks.jsonl"
                     samples_path.write_text(
                         "".join(json.dumps(s) + "\n" for s in samples)
                     )
                     raw_arguments = []
                     if raw:
+                        public.pop("dataset_package")
+                        public["dataset"] = deepcopy(
+                            batch["episodes"][0]["task"]["dataset"]
+                        )
                         samples_path.write_text(
                             json.dumps(
                                 {
@@ -1733,28 +1750,23 @@ class UnifiedServices(unittest.TestCase):
                             )
                             + "\n"
                         )
-                        dataset_path = directory / "dataset.yaml"
-                        dataset_path.write_text(
-                            yaml.safe_dump(batch["episodes"][0]["task"]["dataset"])
-                        )
                         raw_arguments = [
                             "--raw-package",
                             str(ROOT / "packages/datasets/gsm8k"),
-                            "--dataset",
-                            str(dataset_path),
                         ]
                     source_arguments = ["--samples", str(samples_path)]
                     if hub is not None:
-                        selection_path = directory / "hub-selection.yaml"
-                        selection_path.write_text(
-                            yaml.safe_dump({"dataset": hub_dataset, "limit": 1})
-                        )
+                        public.pop("dataset_package")
+                        public["dataset"] = {
+                            **hub_dataset,
+                            "sample_ids": [samples[0]["task"]["sample_id"]],
+                        }
                         source_arguments = [
-                            "--hub-selection",
-                            str(selection_path),
                             "--hub-endpoint",
                             hub.origin.geturl(),
                         ]
+                    run_path = directory / "run.yaml"
+                    run_path.write_text(yaml.safe_dump(public))
                     response = subprocess.run(
                         [
                             sys.executable,
@@ -1785,7 +1797,7 @@ class UnifiedServices(unittest.TestCase):
                     result = json.loads(response.stdout.splitlines()[-1])
                 else:
                     with UEnvClient(
-                        server_endpoint, token=client_token, registry=registry
+                        server_endpoint, token=client_token, registry=registry, index=json.loads(Path(catalog).read_text())
                     ) as bridge:
                         upload_assets = list(code_assets)
                         if repository and hub is None:
@@ -2218,7 +2230,7 @@ class UnifiedServices(unittest.TestCase):
                         process.send_signal(signal.SIGINT)
                         process.wait(timeout=20)
                 with UEnvClient(
-                    server_endpoint, token=client_token, registry=registry
+                    server_endpoint, token=client_token, registry=registry, index=json.loads(Path(catalog).read_text())
                 ) as reader:
                     if test_execution:
                         self.assertEqual(
@@ -2416,7 +2428,7 @@ class UnifiedServices(unittest.TestCase):
                         )
                         self.assertTrue(ack.accepted)
                     with UEnvClient(
-                        server_endpoint, token=client_token, registry=registry
+                        server_endpoint, token=client_token, registry=registry, index=json.loads(Path(catalog).read_text())
                     ) as reader:
                         with self.assertRaises(grpc.RpcError) as expired:
                             reader.load_trajectory(result)

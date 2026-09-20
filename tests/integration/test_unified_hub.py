@@ -15,7 +15,8 @@ import unittest
 
 from uenv.sdk import SchemaRegistry
 from uenv.sdk.data_preparation import normalize_rows
-from uenv.sdk.hub import HubClient, package_catalog
+from uenv.sdk.hub import HubClient
+from uenv.sdk.package_release import package_catalog
 from uenv.sdk.package_loader import load_package
 from uenv.sdk.package_release import build_release
 from uenv.sdk.schema_registry import canonical_bytes
@@ -30,6 +31,62 @@ HUB_BINARY = (
     os.environ.get("UENV_HUB_TEST"), "Requires built isolated Hub binary"
 )
 class HubIntegrationTests(unittest.TestCase):
+    def test_sdk_sharded_publication_and_adaptive_sample_reads(self):
+        dataset = {**self.dataset, "revision": "large-sharded"}
+        author = self.author_source(ROOT / "packages/datasets/gsm8k", dataset)
+        source = self.directory / "large-rows.jsonl"
+        with source.open("w") as stream:
+            for i in range(7):
+                stream.write(json.dumps({"id": str(i), "question": "x" * (5 * 1024 * 1024), "answer": "#### 5"}) + "\n")
+        bundle = self.directory / "large-bundle"
+        script = """import json,os,sys
+from uenv.sdk import data_publication as publication
+from uenv.sdk.hub import HubClient
+publication.SHARD_BYTES = 12 * 1024 * 1024
+snapshot = publication.build_dataset_release(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3], sys.argv[4])
+publication.publish_dataset_release(HubClient(sys.argv[5], token=os.environ['UENV_HUB_TOKEN']), sys.argv[4])
+print(json.dumps(snapshot))
+"""
+        result = subprocess.run([sys.executable, "-c", script, str(author), json.dumps(dataset), str(source), str(bundle), self.hub.origin.geturl()],
+            env={**os.environ, "UENV_HUB_TOKEN": self.hub.token}, check=True, capture_output=True, text=True, timeout=180)
+        snapshot = json.loads(result.stdout.splitlines()[-1])
+        self.assertEqual(len(snapshot["manifest"]["files"]), 4)
+        self.assertEqual(self.hub.dataset_release(dataset), snapshot)
+        ids = ["6", "4", "2", "0", "1", "3", "5"]
+        with self.assertRaisesRegex(ValueError, "SAMPLE_RESPONSE_TOO_LARGE"):
+            self.hub._json("/data/samples", {"dataset": dataset, "sample_ids": ids, "limit": 7})
+        selected = self.hub.samples(dataset, sample_ids=ids, limit=7)
+        self.assertEqual([row["task"]["sample_id"] for row in selected], ids)
+        self.assertTrue(all(len(row["task"]["input"]["data"]["instruction"]) == 5 * 1024 * 1024 for row in selected))
+        ordered = self.hub.samples(dataset, limit=9)
+        self.assertEqual([row["task"]["sample_id"] for row in ordered], [str(i) for i in range(7)])
+        self.assertEqual(self.hub.samples(dataset, offset=3, limit=9), ordered[3:])
+
+    def test_resumable_scoped_reader_provisioning_and_authorization(self):
+        token = secrets.token_hex(32)
+        request = dict(name="deployment-reader", secret=token, namespaces=["datasets"])
+        first = self.hub.ensure_reader_token(**request)
+        second = self.hub.ensure_reader_token(**request)
+        self.assertEqual(first, second)
+        reader = HubClient(f"http://127.0.0.1:{self.port}", token=token)
+        self.assertEqual(reader.dataset_release(self.dataset)["manifest"], self.data_manifest)
+        self.assertEqual(reader.package(self.component)[1], self.component)
+        with self.assertRaisesRegex(ValueError, "403"):
+            reader.ensure_reader_token(name="forbidden", secret=secrets.token_hex(32), namespaces=["datasets"])
+        with self.assertRaisesRegex(ValueError, "403"):
+            reader.publish_package(self.bundle, self.component)
+        with self.assertRaisesRegex(ValueError, "409"):
+            self.hub.ensure_reader_token(**{**request, "namespaces": ["agents"]})
+        with self.assertRaises(ValueError):
+            self.hub.ensure_reader_token(**{**request, "secret": "weak"})
+        with self.assertRaises(ValueError):
+            self.hub.ensure_reader_token(**{**request, "secret": secrets.token_hex(32), "namespaces": ["*"]})
+        with self.assertRaises(ValueError):
+            self.hub._json("/admin/tokens", {"name": "bad-admin", "role": "admin", "secret": secrets.token_hex(32), "namespaces": ["datasets"]})
+        outside = self.hub.ensure_reader_token(name="other-namespace", secret=secrets.token_hex(32), namespaces=["agents"])
+        with self.assertRaisesRegex(ValueError, "403"):
+            HubClient(f"http://127.0.0.1:{self.port}", token=outside["token"]).data(self.dataset)
+
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix="uenv-hub-test-")
@@ -116,12 +173,87 @@ enabled = false
             )
             manifest = json.loads((cls.bundle / "manifest.json").read_bytes())
             cls.schemas = [cls.bundle / r["uri"] for r in manifest["schemas"]]
+            from uenv.sdk.data_preparation import sample_entry
+            cls.execution_index = cls.directory / "execution-index.json"
+            cls.execution_index.write_bytes(canonical_bytes({"samples":[sample_entry(r) for r in cls.rows]}))
             cls.data_manifest = cls.hub.publish_data(
-                cls.dataset, [cls.samples_path], schemas=cls.schemas
+                cls.dataset, [cls.samples_path], schemas=cls.schemas,
+                dataset_package=cls.component, execution_index=cls.execution_index,
             )
         except BaseException:
             cls.tearDownClass()
             raise
+
+    def author_source(self, original, dataset):
+        """Each synthetic data publication now owns a distinct actual code build."""
+        import hashlib, shutil, re
+        key = hashlib.sha256(canonical_bytes(dataset)).hexdigest()[:12]
+        target = self.directory / ("author-" + Path(original).name + "-" + key)
+        if not target.exists():
+            shutil.copytree(original,target)
+            version = "1.0." + str(int(key,16))
+            declaration = target / "dataset.yaml"
+            declaration.write_text(re.sub(r"(?m)^version: .*$", "version: " + version, declaration.read_text()))
+            project = target / "pyproject.toml"
+            project.write_text(re.sub(r'(?m)^version = ".*"$', 'version = "' + version + '"', project.read_text()))
+        return target
+
+    def publish_rows(self, dataset, files, *, schemas=(), artifacts=()):
+        from uenv.sdk.data_preparation import sample_entry, _digest
+        if dataset == self.dataset:
+            component, schema_paths = self.component, self.schemas
+        else:
+            source = self.author_source(ROOT / "packages/datasets/gsm8k", dataset)
+            bundle = source.parent / (source.name + "-bundle")
+            if not bundle.exists():
+                subprocess.run([sys.executable,"-c",
+                    "from uenv.sdk.package_release import build_release; import sys; build_release(sys.argv[1],sys.argv[2])",
+                    str(source),str(bundle)],check=True,capture_output=True,text=True)
+            manifest = json.loads((bundle / "manifest.json").read_bytes())
+            component = {"id":manifest["id"],"version":manifest["version"],"digest":_digest(manifest)}
+            self.hub.publish_package(bundle,component)
+            schema_paths = [bundle / ref["uri"] for ref in manifest["schemas"]]
+        entries=[]
+        for path in files:
+            rows=[json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+            if dataset != self.dataset:
+                for row in rows:
+                    row["task"]["input"]["schema_ref"] = manifest["task_schema"]
+                    row["task"]["input_digest"] = _digest(row["task"]["input"])
+                    if "private_data" in row: row["private_data"]["schema_ref"] = manifest["private_schema"]
+                Path(path).write_bytes(b"".join(canonical_bytes(row)+b"\n" for row in rows))
+            entries.extend(sample_entry(row) for row in rows)
+        index=self.directory / ("index-"+_digest(dataset).split(":")[1]+".json")
+        index.write_bytes(canonical_bytes({"samples":entries}))
+        return self.hub.publish_data(dataset,files,schemas=schema_paths,artifacts=artifacts,
+            dataset_package=component,execution_index=index)
+
+    def publish_author(self, original, dataset, source, **options):
+        # Subprocesses keep different versions of author modules independent.
+        author = self.author_source(original,dataset)
+        paths = list(source) if isinstance(source,(tuple,list)) else [source]
+        if options.get("normalized"):
+            import yaml
+            from uenv.sdk.data_preparation import _digest
+            original_version=yaml.safe_load((Path(original)/"dataset.yaml").read_text())["version"]
+            version=yaml.safe_load((author/"dataset.yaml").read_text())["version"]
+            rewritten=[]
+            for i,path in enumerate(paths):
+                rows=[json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+                for row in rows:
+                    for value in (row["task"]["input"],row.get("private_data")):
+                        if value: value["schema_ref"]=value["schema_ref"].replace("/"+original_version+"/","/"+version+"/")
+                    row["task"]["input_digest"]=_digest(row["task"]["input"])
+                output=author/("normalized-"+str(i)+".jsonl")
+                output.write_bytes(b"".join(canonical_bytes(row)+b"\n" for row in rows));rewritten.append(output)
+            paths=rewritten
+        options["artifact_files"]=[str(p) for p in options.get("artifact_files",[])]
+        result=subprocess.run([sys.executable,"-c",
+            "import json,os,sys; from uenv.sdk.hub import HubClient; h=HubClient(sys.argv[1],token=os.environ['UENV_HUB_TOKEN']); print(json.dumps(h.publish_dataset(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]),**json.loads(sys.argv[5]))))",
+            self.hub.origin.geturl(),str(author),json.dumps(dataset),json.dumps([str(p) for p in paths]),json.dumps(options)],
+            env={**os.environ,"UENV_HUB_TOKEN":self.hub.token},capture_output=True,text=True,timeout=120)
+        if result.returncode: raise ValueError(result.stderr)
+        return json.loads(result.stdout.splitlines()[-1])
 
     @classmethod
     def tearDownClass(cls):
@@ -254,7 +386,7 @@ enabled = false
             )
             + "\n"
         )
-        published = self.hub.publish_dataset(
+        published = self.publish_author(
             ROOT / "packages/datasets/swe_verified", dataset, source
         )
         self.assertEqual(len(published["data"]["artifacts"]), 1)
@@ -272,7 +404,7 @@ enabled = false
         from uenv.bridge import UEnvClient
 
         with UEnvClient("http://127.0.0.1:1") as bridge:
-            with self.assertRaisesRegex(ValueError, "COMPONENT_TASK_SCHEMA_MISMATCH"):
+            with self.assertRaisesRegex(ValueError, "DATASET_PACKAGE_MISMATCH"):
                 bridge.prepare_hub(run, hub=self.hub, dataset=dataset)
 
     def test_version_browsing_is_paginated_and_does_not_infer_data_code_identity(self):
@@ -304,7 +436,7 @@ enabled = false
             )
             path = self.directory / ("page-" + revision + ".jsonl")
             path.write_bytes(canonical_bytes(rows[0]) + b"\n")
-            self.hub.publish_data(selected, [path], schemas=self.schemas)
+            self.publish_rows(selected, [path], schemas=self.schemas)
         first = self.hub.list_releases("data", dataset["id"], limit=1)
         self.assertEqual(first["next_offset"], 1)
         second = self.hub.list_releases(
@@ -331,7 +463,7 @@ enabled = false
             path = self.directory / (identity.replace("/", "-") + ".jsonl")
             path.write_bytes(b"".join(canonical_bytes(row) + b"\n" for row in rows))
             for _ in range(2):
-                self.hub.publish_data(dataset, [path], schemas=self.schemas)
+                self.publish_rows(dataset, [path], schemas=self.schemas)
         token = self.hub._json(
             "/admin/tokens",
             dict(
@@ -426,7 +558,7 @@ enabled = false
             cli(
                 "publish",
                 "--package",
-                ROOT / "packages/datasets/gsm8k",
+                self.author_source(ROOT / "packages/datasets/gsm8k", dataset),
                 "--source",
                 source,
                 "--dataset",
@@ -516,21 +648,23 @@ enabled = false
         from jsonschema import ValidationError
 
         with self.assertRaises((ValueError, ValidationError)):
-            self.hub.publish_dataset(
+            self.publish_author(
                 ROOT / "packages/datasets/gsm8k", dataset, path, normalized=True
             )
         with self.assertRaisesRegex(ValueError, "local file"):
-            self.hub.publish_dataset(
+            self.publish_author(
                 package["directory"], dataset, path, normalized=True
             )
-        self.hub.publish_dataset(
+        self.publish_author(
             package["directory"],
             dataset,
             path,
             normalized=True,
             artifact_files=[attachment],
         )
-        self.assertEqual(self.hub.samples(dataset), rows)
+        actual=self.hub.samples(dataset)
+        self.assertEqual(actual[0]["task"]["input"]["data"],rows[0]["task"]["input"]["data"])
+        self.assertEqual(actual[0]["private_data"]["data"],rows[0]["private_data"]["data"])
 
     def test_multi_source_cli_mixes_jsonl_and_parquet_and_rejects_duplicate_ids(self):
         import pyarrow as pa
@@ -565,7 +699,7 @@ enabled = false
             "data",
             "publish",
             "--package",
-            str(ROOT / "packages/datasets/gsm8k"),
+            str(self.author_source(ROOT / "packages/datasets/gsm8k", dataset)),
             "--dataset",
             str(descriptor),
             "--source",
@@ -591,14 +725,14 @@ enabled = false
         self.assertNotIn("Old instruction", json.dumps(rows))
         rejected = {**dataset, "id": "datasets/multi-source-rejected"}
         with self.assertRaisesRegex(ValueError, "Duplicate sample_id"):
-            self.hub.publish_dataset(
+            self.publish_author(
                 ROOT / "packages/datasets/gsm8k", rejected, [first, first]
             )
         self.assertEqual(self.hub.list_datasets(id=rejected["id"])["datasets"], [])
         with self.assertRaisesRegex(ValueError, "at least one source"):
-            self.hub.publish_dataset(ROOT / "packages/datasets/gsm8k", rejected, [])
+            self.publish_author(ROOT / "packages/datasets/gsm8k", rejected, [])
         with self.assertRaisesRegex(ValueError, "does not exist"):
-            self.hub.publish_dataset(
+            self.publish_author(
                 ROOT / "packages/datasets/gsm8k",
                 rejected,
                 [first, self.directory / "missing.parquet"],
@@ -625,7 +759,7 @@ enabled = false
                 + "\n"
             )
             paths.append(p)
-        self.hub.publish_dataset(
+        self.publish_author(
             ROOT / "packages/datasets/swe_verified", dataset, paths
         )
         rows = list(self.hub.iter_samples(dataset))
@@ -640,6 +774,7 @@ enabled = false
         from uenv.bridge import UEnvClient
 
         index = package_catalog(self.bundle, self.component)
+        index["datasets"] = [self.hub.dataset_release(self.dataset)]
         registry = SchemaRegistry.bundled()
         run = json.loads(
             (
@@ -666,7 +801,8 @@ enabled = false
         )
         self.assertEqual(
             self.hub.publish_data(
-                self.dataset, [self.samples_path], schemas=self.schemas
+                self.dataset, [self.samples_path], schemas=self.schemas,
+                dataset_package=self.component, execution_index=self.execution_index,
             ),
             self.data_manifest,
         )
@@ -678,6 +814,28 @@ enabled = false
         manifest["internet_access"] = not manifest["internet_access"]
         with self.assertRaisesRegex(ValueError, "HUB_HTTP_409"):
             self.hub._json("/packages/publish", manifest)
+
+    def test_code_data_binding_and_execution_index_are_enforced_by_hub(self):
+        from uenv.sdk.data_preparation import sample_entry, _digest
+        release = self.hub.dataset_release(self.dataset)
+        self.assertEqual(release["manifest"]["dataset_package"],self.component)
+        changed = deepcopy(self.data_manifest)
+        changed["dataset_package"]["digest"] = "sha256:" + "0"*64
+        with self.assertRaisesRegex(ValueError,"HUB_HTTP_422"):
+            self.hub.publish_data_manifest(changed)
+        second = {**self.dataset,"revision":"second"}
+        rows = deepcopy(self.rows)
+        for row in rows:
+            row["task"]["dataset"] = second
+            row["task"]["task_id"] = _digest([second,row["task"]["sample_id"]])
+        samples = self.directory / "second.jsonl"
+        samples.write_bytes(b"".join(canonical_bytes(row)+b"\n" for row in rows))
+        index = self.directory / "second-index.json"
+        index.write_bytes(canonical_bytes({"samples":[sample_entry(row) for row in rows]}))
+        with self.assertRaisesRegex(ValueError,"HUB_HTTP_409"):
+            self.hub.publish_data(second,[samples],dataset_package=self.component,execution_index=index,schemas=self.schemas)
+        with self.assertRaisesRegex(ValueError,"HUB_HTTP_422"):
+            self.hub.publish_data(self.dataset,[self.samples_path],dataset_package=self.component,execution_index=index,schemas=self.schemas)
 
     def test_restart_keeps_fixed_versions_indices_and_token_permissions(self):
         cls = type(self)

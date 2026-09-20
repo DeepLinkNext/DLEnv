@@ -1,3 +1,4 @@
+mod support;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -69,10 +70,18 @@ fn application(db: &Path) -> Arc<EpisodeApplication> {
             })
             .unwrap();
     }
+    let mut datasets = uenv_common::dataset_catalog::DatasetCatalog::default();
+    datasets
+        .insert(
+            serde_json::from_value(fixture("dataset_release")).unwrap(),
+            &schema,
+        )
+        .unwrap();
     Arc::new(
         EpisodeApplication::new(
             Arc::new(schema),
             catalog,
+            datasets,
             vec![AgentToolProfile {
                 agent: p["agent"]["implementation"].clone(),
                 required_names: BTreeSet::new(),
@@ -85,7 +94,7 @@ fn application(db: &Path) -> Arc<EpisodeApplication> {
 }
 
 fn worker(p: &Value) -> Value {
-    json!({"worker_id":"review-w1","endpoint":"http://127.0.0.1:1","capacity":2,"capabilities":p["required_capabilities"],"components":[p["dataset_package"],p["agent"]["implementation"],p["backend"]["implementation"]],"resource_capacity":{"cpu_cores":8,"memory_bytes":8589934592u64,"disk_bytes":8589934592u64,"process_limit":512}})
+    json!({"worker_id":"review-w1","endpoint":"http://127.0.0.1:1","capacity":2,"capabilities":p["required_capabilities"],"datasets":[p["resolved_dataset"]],"components":[p["dataset_package"],p["agent"]["implementation"],p["backend"]["implementation"]],"resource_capacity":{"cpu_cores":8,"memory_bytes":8589934592u64,"disk_bytes":8589934592u64,"process_limit":512}})
 }
 fn failed(p: &Value, now: u64) -> Value {
     json!({"run_id":p["run_id"],"episode_id":p["episode_id"],"task_id":p["task"]["task_id"],"attempt_id":p["attempt_id"],"execution_status":"failed","cleanup_status":"completed","finished_at_ms":now,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0},"error":{"code":"REVIEW_FAILURE","phase":"agent","message":"review","retryable":false}})
@@ -164,8 +173,9 @@ async fn missing_result_file_does_not_block_other_reports() {
     use uenv_common::storage::LocalFileStore;
     use uenv_worker::{
         application::episode_service::WorkerEpisodeService,
+        application::{coordinator::WorkerCoordinator, ports::AttemptExecutor},
+        infrastructure::control_plane::ControlPlaneClient,
         infrastructure::repository::WorkerLedger,
-        interfaces::worker_grpc::{AttemptExecutor, WorkerGrpc},
     };
     struct Never;
     impl AttemptExecutor for Never {
@@ -251,14 +261,16 @@ async fn missing_result_file_does_not_block_other_reports() {
         )
         .unwrap(),
     );
-    let grpc = WorkerGrpc::new(
+    let grpc = WorkerCoordinator::new(
         service.clone(),
-        app.schema.clone(),
-        token,
         Arc::new(Never),
-        format!("http://{addr}"),
-    )
-    .unwrap();
+        Arc::new(ControlPlaneClient::new(
+            format!("http://{addr}"),
+            token,
+            app.schema.clone(),
+        )),
+        support::preparation(),
+    );
     for _ in 0..2 {
         assert!(grpc.report_results().await.is_err());
     }

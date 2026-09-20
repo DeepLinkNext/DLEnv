@@ -1,7 +1,8 @@
 //! Assembly of installed role processes around the single EpisodeSupervisor.
+pub use super::package_installation::HubSettings;
 use super::package_installation::InstalledPackage;
-use super::package_installation::VerifiedPackage;
-use crate::interfaces::worker_grpc::AttemptExecutor;
+use super::package_installation::verified_packages;
+use crate::application::ports::AttemptExecutor;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -17,8 +18,6 @@ use uenv_contracts::ContractSchema;
 use uenv_contracts::ControlError;
 use uenv_contracts::Result;
 use uenv_contracts::string;
-use uenv_runtime::backends::Engine;
-use uenv_runtime::backends::HostIsolation;
 use uenv_runtime::backends::LinuxBackend;
 use uenv_runtime::ports::*;
 use uenv_runtime::rpc::*;
@@ -49,12 +48,6 @@ pub struct PodmanSettings {
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HubSettings {
-    pub endpoint: String,
-    pub token_file: PathBuf,
-}
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RuntimeSettings {
     pub python: PathBuf,
     pub role_python: String,
@@ -69,10 +62,10 @@ pub struct RuntimeSettings {
     pub model_credentials_file: Option<PathBuf>,
     #[serde(default)]
     pub prepared_images: Vec<uenv_runtime::images::PreparedImage>,
+    #[serde(default)]
+    pub preparation: super::prewarm::PreparationSettings,
 }
 pub struct ManagedExecutor {
-    /// Advisory cache keys derived once from verified immutable packages.
-    pub package_readiness: BTreeMap<String, Vec<String>>,
     pub settings: RuntimeSettings,
     pub schema: Arc<ContractSchema>,
     pub schemas: Vec<Value>,
@@ -399,47 +392,6 @@ impl Backend for RoleBackend {
     }
 }
 impl AttemptExecutor for ManagedExecutor {
-    fn ready_preparations(&self) -> Vec<Value> {
-        let mut values = Vec::new();
-        for id in ["backends/docker", "backends/podman"] {
-            let plan = json!({"backend":{"implementation":{"id":id}}});
-            if let Ok(engine) = self.engine(&plan) {
-                match uenv_runtime::images::ready(&engine, id) {
-                    Ok(images) => {
-                        for image in images {
-                            if let Ok(key) = super::runtime_resources::preparation_key(
-                                id,
-                                &json!({"image":image["image"]}),
-                            ) {
-                                if let Some(packages) = self.package_readiness.get(&key) {
-                                    values.extend(packages.iter().map(|value| json!(value)));
-                                }
-                                values.push(json!(key));
-                            }
-                        }
-                    }
-                    Err(error) => eprintln!("Image inventory unavailable: {}", error.code),
-                }
-            }
-        }
-        for (profile, settings) in &self.settings.process_profiles {
-            if settings.rootfs.is_dir()
-                && settings.bubblewrap.is_file()
-                && settings.cgroup_parent.is_dir()
-                && let Ok(key) = super::runtime_resources::preparation_key(
-                    "backends/process",
-                    &json!({"runtime_profile":profile}),
-                )
-            {
-                values.push(json!(key));
-            }
-        }
-        values.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-        values.dedup();
-        values.truncate(512);
-        values
-    }
-
     fn recover(&self, plan: &Value) -> Result<()> {
         ManagedExecutor::recover(self, plan)
     }
@@ -450,8 +402,11 @@ impl AttemptExecutor for ManagedExecutor {
         cancel: &RpcCancellation,
     ) -> Result<Value> {
         let plan = &dispatch["plan"];
-        let engine = self.engine(plan)?;
-        let packages = self.settings.verified_packages()?;
+        let engine = super::runtime_resources::engine(&self.settings, plan)?;
+        let packages = verified_packages(
+            &self.settings.platform_rootfs,
+            &self.settings.component_packages,
+        )?;
         let dataset_package = packages
             .iter()
             .find(|p| p.location.component == plan["dataset_package"])
@@ -596,80 +551,12 @@ impl AttemptExecutor for ManagedExecutor {
 }
 
 impl ManagedExecutor {
-    pub fn prepare_resources(&self, stop: &std::sync::atomic::AtomicBool) -> Result<()> {
-        if self.settings.prepared_images.len() > 512 {
-            return Err(ControlError::new("PREPARED_IMAGE_LIMIT"));
-        }
-        let mut seen = BTreeSet::new();
-        let start = std::time::Instant::now();
-        for entry in &self.settings.prepared_images {
-            if !seen.insert((&entry.backend_id, &entry.image)) {
-                return Err(ControlError::new("DUPLICATE_PREPARED_IMAGE"));
-            }
-            let plan = json!({"backend":{"implementation":{"id":entry.backend_id}}});
-            let engine = self.engine(&plan)?;
-            uenv_runtime::images::prepare(&engine, &entry.image, entry.archive.as_ref(), || {
-                if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Err(ControlError::new("IMAGE_PREPARATION_CANCELLED"));
-                }
-                300000u64
-                    .checked_sub(start.elapsed().as_millis() as u64)
-                    .filter(|ms| *ms > 0)
-                    .ok_or_else(|| ControlError::new("IMAGE_PREPARATION_TIMEOUT"))
-            })?;
-        }
-        Ok(())
-    }
-    fn engine(&self, plan: &Value) -> Result<Engine> {
-        match string(&plan["backend"]["implementation"], "id")? {
-            "backends/process" => {
-                let id = string(&plan["backend"]["config"]["data"], "runtime_profile")?;
-                let p = self
-                    .settings
-                    .process_profiles
-                    .get(id)
-                    .ok_or_else(|| ControlError::new("PROCESS_PROFILE_NOT_INSTALLED"))?;
-                Ok(Engine::Process {
-                    profile_id: id.into(),
-                    rootfs: p.rootfs.clone(),
-                    bubblewrap: p.bubblewrap.clone(),
-                    cgroup_parent: p.cgroup_parent.clone(),
-                })
-            }
-            "backends/docker" => {
-                let d = self
-                    .settings
-                    .docker
-                    .as_ref()
-                    .ok_or_else(|| ControlError::new("DOCKER_RUNTIME_NOT_INSTALLED"))?;
-                Ok(Engine::Docker {
-                    executable: d.executable.clone(),
-                    socket: d.socket.clone(),
-                    isolation: HostIsolation {
-                        bubblewrap: d.bubblewrap.clone(),
-                        cgroup_parent: d.cgroup_parent.clone(),
-                    },
-                })
-            }
-            "backends/podman" => {
-                let p = self
-                    .settings
-                    .podman
-                    .as_ref()
-                    .ok_or_else(|| ControlError::new("PODMAN_RUNTIME_NOT_INSTALLED"))?;
-                Ok(Engine::Podman {
-                    executable: p.executable.clone(),
-                    isolation: HostIsolation {
-                        bubblewrap: p.bubblewrap.clone(),
-                        cgroup_parent: p.cgroup_parent.clone(),
-                    },
-                })
-            }
-            _ => Err(ControlError::new("BACKEND_ROLE_DRIVER_UNAVAILABLE")),
-        }
-    }
     pub fn recover(&self, plan: &Value) -> Result<()> {
-        LinuxBackend::recover_attempt(self.engine(plan)?, &self.settings.session_directory, plan)
+        LinuxBackend::recover_attempt(
+            super::runtime_resources::engine(&self.settings, plan)?,
+            &self.settings.session_directory,
+            plan,
+        )
     }
 }
 
@@ -686,65 +573,6 @@ impl RuntimeSettings {
             "import runpy,sys; sys.path.insert(0,'/opt/uenv/python'); runpy.run_module('uenv.worker.task_host',run_name='__main__')".into(),
             factory.into(),
         ])
-    }
-
-    pub async fn prepare_packages(&self) -> Result<()> {
-        let Some(hub) = &self.hub else {
-            return Ok(());
-        };
-        if self.component_packages.is_empty() {
-            return Ok(());
-        }
-        use tokio::io::AsyncWriteExt;
-        let mut child = tokio::process::Command::new(&self.python)
-            .args(["-m", "uenv.sdk.installation", "--rootfs"])
-            .arg(&self.platform_rootfs)
-            .arg("--hub")
-            .arg(&hub.endpoint)
-            .arg("--token-file")
-            .arg(&hub.token_file)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|_| ControlError::new("PACKAGE_PREPARATION_START_FAILED"))?;
-        let bytes = serde_json::to_vec(&self.component_packages)
-            .map_err(|_| ControlError::new("INVALID_PACKAGE_INSTALLATION"))?;
-        if bytes.len() > 2 * 1024 * 1024 {
-            return Err(ControlError::new("PACKAGE_INSTALLATION_TOO_LARGE"));
-        }
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&bytes)
-            .await
-            .map_err(|_| ControlError::new("PACKAGE_PREPARATION_IO_FAILED"))?;
-        let status = tokio::time::timeout(std::time::Duration::from_secs(300), child.wait())
-            .await
-            .map_err(|_| ControlError::new("PACKAGE_PREPARATION_TIMEOUT"))?
-            .map_err(|_| ControlError::new("PACKAGE_PREPARATION_WAIT_FAILED"))?;
-        if !status.success() {
-            return Err(ControlError::new("PACKAGE_PREPARATION_FAILED"));
-        }
-        Ok(())
-    }
-
-    pub fn verified_packages(&self) -> Result<Vec<VerifiedPackage>> {
-        let mut seen = BTreeSet::new();
-        let mut result = vec![];
-        for location in &self.component_packages {
-            if !seen.insert((
-                string(&location.component, "id")?.to_owned(),
-                string(&location.component, "version")?.to_owned(),
-            )) {
-                return Err(ControlError::new("DUPLICATE_PACKAGE_INSTALLATION"));
-            }
-            let package = location.verify(&self.platform_rootfs)?;
-            result.push(package);
-        }
-        Ok(result)
     }
 }
 
@@ -768,3 +596,4 @@ mod companion_tests {
         }
     }
 }
+use uenv_runtime::backends::Engine;

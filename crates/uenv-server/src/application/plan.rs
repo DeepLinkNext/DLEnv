@@ -63,6 +63,7 @@ pub fn validate_batch_submission(
 pub struct PlanResolver<'a> {
     pub schema: &'a ContractSchema,
     pub catalog: &'a ComponentCatalog,
+    pub datasets: &'a uenv_common::dataset_catalog::DatasetCatalog,
     pub agent_profile: &'a AgentToolProfile,
 }
 
@@ -153,6 +154,22 @@ impl PlanResolver<'_> {
                 return Err(ControlError::new("COMPONENT_CONFIG_SCHEMA_MISMATCH"));
             }
         }
+        let mut sample = json!({"task":task});
+        if run["scoring"]["enabled"] == true {
+            if let Some(private) = episode.get("private_data") {
+                sample["private_data"] = private.clone();
+            }
+        }
+        let resolved_dataset = self.datasets.validate_sample(
+            &sample,
+            &resolved_package,
+            run.get("runtime"),
+            run["scoring"]["enabled"] == true,
+        )?;
+        if episode["resolved_dataset"] != resolved_dataset {
+            return Err(ControlError::new("DATASET_RELEASE_DIGEST_MISMATCH"));
+        }
+        plan.insert("resolved_dataset".to_owned(), resolved_dataset);
         plan.insert("dataset_package".to_owned(), resolved_package);
         for role in ["agent", "backend"] {
             let spec = run

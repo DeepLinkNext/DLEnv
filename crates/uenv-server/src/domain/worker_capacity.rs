@@ -1,0 +1,88 @@
+//! Trusted current capacity shared by placement and autoscaling.
+use serde_json::Value;
+use uenv_contracts::{Result, u64_field};
+
+pub struct WorkerCapacity<'a> {
+    pub registration: &'a Value,
+    pub effective_load: u64,
+    pub allocations: Vec<Value>,
+}
+
+/// A full worker is still represented so autoscaling cannot count it again as starting.
+/// Unknown leases make resource usage unknowable and exclude the snapshot.
+pub fn current_capacity(snapshot: &Value, now: u64) -> Result<Option<WorkerCapacity<'_>>> {
+    let heartbeat = &snapshot["heartbeat"];
+    if snapshot["draining"] == true
+        || heartbeat.is_null()
+        || heartbeat["preparation_ready"] != true
+        || heartbeat["draining"] == true
+        || now.saturating_sub(u64_field(snapshot, "seen_at_ms")?) > 15_000
+    {
+        return Ok(None);
+    }
+    let known = snapshot["known_leases"].as_array().unwrap();
+    if heartbeat["active_leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|lease| !known.contains(lease))
+    {
+        return Ok(None);
+    }
+    let registration = &snapshot["registration"];
+    let reservations = snapshot["reservations"].as_array().unwrap();
+    let reported = u64_field(registration, "capacity")?
+        .saturating_sub(u64_field(heartbeat, "available_slots")?);
+    Ok(Some(WorkerCapacity {
+        registration,
+        effective_load: (reservations.len() as u64).max(reported),
+        allocations: reservations
+            .iter()
+            .map(|d| d["plan"]["backend"]["resources"].clone())
+            .collect(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn snapshot() -> Value {
+        json!({"registration":{"capacity":4},"seen_at_ms":100,"draining":false,
+            "heartbeat":{"preparation_ready":true,"available_slots":2,"active_leases":["known"],"draining":false},
+            "known_leases":["known"],"reservations":[{"plan":{"backend":{"resources":{"cpu_cores":1}}}}]})
+    }
+    #[test]
+    fn load_uses_larger_of_reservations_and_heartbeat_and_keeps_full_workers() {
+        let mut s = snapshot();
+        let capacity = current_capacity(&s, 15_100).unwrap().unwrap();
+        assert_eq!(capacity.effective_load, 2);
+        assert_eq!(capacity.allocations, vec![json!({"cpu_cores":1})]);
+        s["heartbeat"]["available_slots"] = json!(4);
+        assert_eq!(
+            current_capacity(&s, 100).unwrap().unwrap().effective_load,
+            1
+        );
+        s["heartbeat"]["available_slots"] = json!(0);
+        assert_eq!(
+            current_capacity(&s, 100).unwrap().unwrap().effective_load,
+            4
+        );
+    }
+    #[test]
+    fn stale_draining_or_unknown_usage_is_not_capacity() {
+        let s = snapshot();
+        assert!(current_capacity(&s, 15_101).unwrap().is_none());
+        for (key, value) in [("draining", json!(true)), ("heartbeat", Value::Null)] {
+            let mut candidate = s.clone();
+            candidate[key] = value;
+            assert!(current_capacity(&candidate, 100).unwrap().is_none());
+        }
+        let mut s = s;
+        s["heartbeat"]["draining"] = json!(true);
+        assert!(current_capacity(&s, 100).unwrap().is_none());
+        s["heartbeat"]["draining"] = json!(false);
+        s["heartbeat"]["active_leases"] = json!(["unknown"]);
+        assert!(current_capacity(&s, 100).unwrap().is_none());
+    }
+}

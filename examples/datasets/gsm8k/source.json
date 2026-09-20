@@ -1,0 +1,37 @@
+{
+  "name": "gsm8k",
+  "upstream": "https://huggingface.co/datasets/openai/gsm8k",
+  "files": [
+    {
+      "sha256": "db7ee27e2c590e56fdd7d6d6433e4b403e4fac4b94bb6af8c86b98bba3d62aa3",
+      "size_bytes": 417551,
+      "records": 1319,
+      "path": "test.parquet",
+      "partition": "test"
+    },
+    {
+      "sha256": "5fc5b10d639268f6c5caeaef3d360ce988d3407ff04131289f4e8d939a0e8f46",
+      "size_bytes": 2314695,
+      "records": 7473,
+      "path": "train.parquet",
+      "partition": "train"
+    }
+  ],
+  "partitions": {
+    "test": 1319,
+    "train": 7473
+  },
+  "selections": {
+    "test": {
+      "purpose": "evaluation",
+      "count": 1319
+    },
+    "train": {
+      "purpose": "training",
+      "count": 7473
+    }
+  },
+  "raw_count": 8792,
+  "accepted_count": 8792,
+  "companions": []
+}

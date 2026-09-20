@@ -111,6 +111,15 @@
         "data": {
           "answer": "0.5"
         }
+      },
+      "resolved_dataset": {
+        "dataset": {
+          "id": "olymmath",
+          "revision": "synthetic-design-fixture-v1",
+          "split": "example",
+          "subset": ""
+        },
+        "manifest_digest": "sha256:a25ccc38b85ad7a80649c8883973c9707a7adaf4305f91ad2f35b80f1c6c3264"
       }
     }
   ]

@@ -5,6 +5,103 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uenv_contracts::{ControlError, Result};
 
+/// Describe drivers compiled into this exact executable. Exporting metadata is
+/// not a readiness claim: the installer selects and probes configured drivers.
+pub fn backend_index(binary: &Path, names: &[&str]) -> Result<Value> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file =
+        fs::File::open(binary).map_err(|_| ControlError::new("BACKEND_BINARY_UNREADABLE"))?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let size = file
+            .read(&mut buffer)
+            .map_err(|_| ControlError::new("BACKEND_BINARY_UNREADABLE"))?;
+        if size == 0 {
+            break;
+        }
+        hash.update(&buffer[..size]);
+    }
+    let digest = format!("sha256:{:x}", hash.finalize());
+    let selected = if names.is_empty() {
+        vec!["process", "docker", "podman"]
+    } else {
+        names.to_vec()
+    };
+    let mut components = Vec::new();
+    for name in selected {
+        if !["process", "docker", "podman"].contains(&name)
+            || components
+                .iter()
+                .any(|c: &uenv_common::catalog::ComponentMetadata| {
+                    c.component["id"] == format!("backends/{name}")
+                })
+        {
+            return Err(ControlError::new("INVALID_BACKEND_SELECTION"));
+        }
+        let schema = if name == "process" {
+            "ProcessBackendConfig"
+        } else {
+            "ContainerBackendConfig"
+        };
+        components.push(uenv_common::catalog::ComponentMetadata {
+            component: json!({"id":format!("backends/{name}"),"version":uenv_runtime::backends::BACKEND_VERSION,"digest":digest}),
+            roles: ["backend".into()].into(),
+            role_config_schemas: [("backend".into(), format!("uenv://schemas/vnext/{schema}"))].into(),
+            required_capabilities: Default::default(), task_schemas: Default::default(),
+            private_schemas: Default::default(), tool: None,
+            requires_internet_access: false, supports_internet_access: true,
+        });
+    }
+    Ok(json!({"components":components,"schemas":[],"agent_profiles":[],"datasets":[]}))
+}
+
+/// Use the production driver, quotas and cleanup before advertising tutorial.
+pub fn probe_runtime(
+    settings: &crate::application::managed_executor::RuntimeSettings,
+) -> Result<()> {
+    use uenv_runtime::backends::{Engine, LinuxBackend};
+    use uenv_runtime::ports::Backend;
+    let profile = settings
+        .process_profiles
+        .get("tutorial")
+        .ok_or_else(|| ControlError::new("TUTORIAL_PROFILE_REQUIRED"))?;
+    let mut backend = LinuxBackend::new(
+        Engine::Process {
+            profile_id: "tutorial".into(),
+            rootfs: profile.rootfs.clone(),
+            bubblewrap: profile.bubblewrap.clone(),
+            cgroup_parent: profile.cgroup_parent.clone(),
+        },
+        &settings.session_directory,
+    )?;
+    let result = (|| {
+        backend.open(&json!({"implementation":{"id":"backends/process"},
+            "config":{"data":{"runtime_profile":"tutorial"}},
+            "resources":{"cpu_cores":1,"memory_bytes":536870912,"process_limit":64,"disk_bytes":16777216}}), None, true, 90000)?;
+        let program = "import pathlib,socket; import uenv.worker.task_host,mcp,uvicorn; from uenv.sdk import SchemaRegistry; SchemaRegistry.bundled(); p=pathlib.Path('/workspace/deployment-probe'); p.write_text('ok'); assert p.read_text()=='ok'; p.unlink(); socket.getaddrinfo('pypi.org',443); s=socket.create_connection(('pypi.org',443),10); s.close()";
+        let output = backend.execute(
+            &[
+                "/usr/bin/env".into(),
+                "PYTHONPATH=/opt/uenv/python".into(),
+                settings.role_python.clone(),
+                "-c".into(),
+                program.into(),
+            ],
+            90000,
+        )?;
+        if output.exit_code != 0 {
+            eprintln!("Runtime probe: {}", String::from_utf8_lossy(&output.stderr));
+            return Err(ControlError::new("RUNTIME_PROBE_FAILED"));
+        }
+        backend.freeze(10000)?;
+        Ok(())
+    })();
+    let cleanup = backend.close();
+    result.and(cleanup)
+}
+
 fn error() -> ControlError {
     ControlError::new("WORKER_CGROUP_DELEGATION_REQUIRED")
 }
@@ -101,6 +198,28 @@ pub fn bind_runtime(config: &mut Value, tasks: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exported_backend_identity_tracks_real_binary_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("worker");
+        fs::write(&binary, b"first build").unwrap();
+        let first = backend_index(&binary, &["process"]).unwrap();
+        let installed: uenv_common::catalog_loader::InstalledCatalog =
+            serde_json::from_value(first.clone()).unwrap();
+        installed.resolve().unwrap();
+        assert_eq!(first["components"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            first["components"][0]["component"]["id"],
+            "backends/process"
+        );
+        fs::write(&binary, b"second build").unwrap();
+        assert_ne!(
+            first["components"][0]["component"]["digest"],
+            backend_index(&binary, &["process"]).unwrap()["components"][0]["component"]["digest"]
+        );
+        assert!(backend_index(&binary, &["unknown"]).is_err());
+        assert!(backend_index(&binary, &["process", "process"]).is_err());
+    }
     #[test]
     #[ignore = "requires this test process to run in an exclusively delegated Linux cgroup"]
     fn real_delegation_applies_control_and_task_quotas() {

@@ -7,7 +7,7 @@ use uenv_contracts::wire;
 #[test]
 fn preserves_optional_presence_and_64_bit_values() {
     let schema = ContractSchema::bundled();
-    let value = json!({"worker_id":"worker","timestamp_ms":9007199254740993i64,"active_leases":[],"available_slots":0,"draining":false});
+    let value = json!({"worker_id":"worker","timestamp_ms":9007199254740993i64,"preparation_ready":true,"active_leases":[],"available_slots":0,"draining":false});
     let encoded: protocol::Heartbeat = wire::from_json("Heartbeat", &value, &schema).unwrap();
     assert_eq!(
         wire::to_json("Heartbeat", &encoded, &schema).unwrap(),

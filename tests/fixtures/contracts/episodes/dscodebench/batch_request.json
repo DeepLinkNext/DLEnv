@@ -101,7 +101,10 @@
             "entry_point": "solve"
           }
         },
-        "input_digest": "sha256:b42e90c749c9ba37d787fad8ec36702d6f6c1949ac9ce8fb75f9d866ecc0ea53"
+        "input_digest": "sha256:b42e90c749c9ba37d787fad8ec36702d6f6c1949ac9ce8fb75f9d866ecc0ea53",
+        "runtime": {
+          "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }
       },
       "seed": 0,
       "sample_index": 0,
@@ -127,6 +130,15 @@
             "timeout_ms": 120000
           }
         }
+      },
+      "resolved_dataset": {
+        "dataset": {
+          "id": "dscodebench",
+          "revision": "synthetic-design-fixture-v1",
+          "split": "example",
+          "subset": ""
+        },
+        "manifest_digest": "sha256:6298f0d655f29e4da347fe4858e3a7e0c2d4feea2d5871712d24359d6d1c50c4"
       }
     }
   ]

@@ -32,57 +32,12 @@ pub fn select_runtime(
     Ok(Some(runtime.clone()))
 }
 
-/// Package defaults are advertised only when their exact image is actually ready.
-/// The Server receives opaque keys, never this Worker-local association.
-pub fn package_readiness(
-    packages: &[super::package_installation::VerifiedPackage],
-) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
-    let mut keys = std::collections::BTreeMap::<String, Vec<String>>::new();
-    for package in packages {
-        if let Some(runtime) = package.manifest.get("runtime") {
-            ContractSchema::bundled().validate("RuntimeSpec", runtime)?;
-            for backend in ["backends/docker", "backends/podman"] {
-                let image = preparation_key(backend, runtime)?;
-                let component = preparation_key(
-                    backend,
-                    &json!({"dataset_package":package.location.component}),
-                )?;
-                keys.entry(image).or_default().push(component);
-            }
-        }
-    }
-    Ok(keys)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn image(character: char) -> Value {
         json!({"image": format!("example/task@sha256:{}", character.to_string().repeat(64))})
-    }
-
-    #[test]
-    fn package_readiness_keeps_backend_and_release_identities_distinct() {
-        use super::super::package_installation::{InstalledPackage, VerifiedPackage};
-        let component = json!({"id":"datasets/example","version":"1.0.0","digest":format!("sha256:{}", "b".repeat(64))});
-        let package = VerifiedPackage {
-            location: InstalledPackage {
-                component: component.clone(),
-                directory: "/unused".into(),
-                native_profiles: BTreeSet::new(),
-            },
-            manifest: json!({"runtime": image('a')}),
-            tools: vec![],
-        };
-        let mapping = package_readiness(&[package]).unwrap();
-        assert_eq!(mapping.len(), 2);
-        for backend in ["backends/docker", "backends/podman"] {
-            let key = preparation_key(backend, &image('a')).unwrap();
-            let expected = preparation_key(backend, &json!({"dataset_package":component})).unwrap();
-            assert_eq!(mapping[&key], vec![expected]);
-        }
-        assert!(!mapping.contains_key(&preparation_key("backends/docker", &image('c')).unwrap()));
     }
 
     #[test]
@@ -154,3 +109,51 @@ mod tests {
         );
     }
 }
+
+use uenv_runtime::backends::{Engine, HostIsolation};
+pub fn engine(settings: &super::managed_executor::RuntimeSettings, plan: &Value) -> Result<Engine> {
+    match string(&plan["backend"]["implementation"], "id")? {
+        "backends/process" => {
+            let id = string(&plan["backend"]["config"]["data"], "runtime_profile")?;
+            let p = settings
+                .process_profiles
+                .get(id)
+                .ok_or_else(|| ControlError::new("PROCESS_PROFILE_NOT_INSTALLED"))?;
+            Ok(Engine::Process {
+                profile_id: id.into(),
+                rootfs: p.rootfs.clone(),
+                bubblewrap: p.bubblewrap.clone(),
+                cgroup_parent: p.cgroup_parent.clone(),
+            })
+        }
+        "backends/docker" => {
+            let d = settings
+                .docker
+                .as_ref()
+                .ok_or_else(|| ControlError::new("DOCKER_RUNTIME_NOT_INSTALLED"))?;
+            Ok(Engine::Docker {
+                executable: d.executable.clone(),
+                socket: d.socket.clone(),
+                isolation: HostIsolation {
+                    bubblewrap: d.bubblewrap.clone(),
+                    cgroup_parent: d.cgroup_parent.clone(),
+                },
+            })
+        }
+        "backends/podman" => {
+            let p = settings
+                .podman
+                .as_ref()
+                .ok_or_else(|| ControlError::new("PODMAN_RUNTIME_NOT_INSTALLED"))?;
+            Ok(Engine::Podman {
+                executable: p.executable.clone(),
+                isolation: HostIsolation {
+                    bubblewrap: p.bubblewrap.clone(),
+                    cgroup_parent: p.cgroup_parent.clone(),
+                },
+            })
+        }
+        _ => Err(ControlError::new("BACKEND_ROLE_DRIVER_UNAVAILABLE")),
+    }
+}
+use uenv_contracts::string;

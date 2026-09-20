@@ -29,6 +29,15 @@ fn read(path: impl AsRef<Path>) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
+#[test]
+fn unsupported_model_transport_retries_fail_at_submission() {
+    let schema = ContractSchema::bundled();
+    let mut batch = read(design_root().join("tests/fixtures/contracts/episodes/gsm8k/batch_request.json"));
+    batch["run_spec"]["model"]["max_transport_retries"] = json!(1);
+    let error = validate_batch_submission(&batch, None, &schema).unwrap_err();
+    assert_eq!(error.code, "UNSUPPORTED_MODEL_TRANSPORT_RETRIES");
+}
+
 fn strings(value: &Value, field: &str) -> BTreeSet<String> {
     value[field]
         .as_array()
@@ -263,7 +272,15 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
             agent: expected["agent"]["implementation"].clone(),
             required_names,
         };
+        let mut datasets = uenv_common::dataset_catalog::DatasetCatalog::default();
+        datasets
+            .insert(
+                serde_json::from_value(read(episode_folder.join("dataset_release.json"))).unwrap(),
+                &schema,
+            )
+            .unwrap();
         let resolver = PlanResolver {
+            datasets: &datasets,
             schema: &schema,
             catalog: &catalog,
             agent_profile: &profile,

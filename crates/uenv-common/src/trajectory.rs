@@ -36,6 +36,7 @@ pub fn load(
     let mut ids = BTreeSet::new();
     let mut previous = None;
     let complete = manifest["trajectory_status"] != "final_partial";
+    let mut event_validator = None;
     for segment in manifest["event_segments"].as_array().unwrap() {
         let bytes = files.read(segment)?;
         let text = std::str::from_utf8(&bytes)
@@ -43,7 +44,12 @@ pub fn load(
         for line in text.lines() {
             let event: Value = serde_json::from_str(line)
                 .map_err(|_| ControlError::new("INVALID_TRAJECTORY_JSON"))?;
-            schema.validate("TrajectoryEvent", &event)?;
+            // Preserve JSON/schema error order and avoid compilation for empty streams.
+            if event_validator.is_none() {
+                event_validator = Some(schema.validator("TrajectoryEvent")?);
+            }
+            event_validator.as_ref().unwrap().validate(&event)
+                .map_err(|_| ControlError::new("INVALID_CONTRACT:TrajectoryEvent"))?;
             for key in ["run_id", "episode_id", "attempt_id", "task_id"] {
                 if event[key] != manifest[key] {
                     return Err(ControlError::new("TRAJECTORY_IDENTITY_MISMATCH"));

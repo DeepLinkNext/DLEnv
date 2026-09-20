@@ -13,7 +13,8 @@ from unittest.mock import patch
 from uenv.bridge import UEnvClient
 from uenv.sdk import DatasetAdapter
 from uenv.sdk.data_preparation import normalize_rows
-from uenv.sdk.package_loader import expand_run, load_package
+from uenv.sdk.package_loader import load_package
+from uenv.sdk.run_config import expand_run
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -187,6 +188,8 @@ class DatasetSourceLoading(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "data.json"
             path.write_text(json.dumps({"123": row}), encoding="utf-8")
+            from tests.dataset_fixtures import install_samples
+            install_samples(client, run["dataset_package"], normalize_rows(self.package("pubmedqa"), options["dataset"], [{**row,"id":"123"}]))
             by_file = client.prepare_raw(run, path, **options)
             by_rows = client.prepare_raw(run, [{**row, "id": "123"}], **options)
         self.assertEqual(by_file["run_spec"], by_rows["run_spec"])
@@ -254,7 +257,9 @@ class DatasetSourceLoading(unittest.TestCase):
                 "subset": "",
             },
         }
-        with patch("uenv.bridge.client.expand_run", wraps=expand_run) as expand:
+        from tests.dataset_fixtures import install_samples
+        install_samples(client, expanded["dataset_package"], normalize_rows(self.package("gsm8k"), options["dataset"], [row], run_spec=expanded))
+        with patch("uenv.sdk.run_config.expand_run", wraps=expand_run) as expand:
             actual = client.prepare_raw(public, [row], **options)
             self.assertEqual(expand.call_count, 1)
         expected = client.prepare_raw(expanded, [row], **options)

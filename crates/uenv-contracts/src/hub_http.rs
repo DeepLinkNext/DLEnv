@@ -68,6 +68,10 @@ pub struct CreateTokenRequest {
     pub namespaces: Vec<String>,
     #[serde(default)]
     pub expires_at: Option<i64>,
+    /// Administrator-supplied reader secret for resumable local provisioning.
+    /// Never accepted for publisher/admin roles or returned by read APIs.
+    #[serde(default)]
+    pub secret: Option<String>,
 }
 
 /// Response for token creation. The plaintext token is shown exactly once.

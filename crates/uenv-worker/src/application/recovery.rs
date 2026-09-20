@@ -8,7 +8,7 @@ use uenv_common::ports::FileStore;
 use uenv_contracts::ContractSchema;
 use uenv_contracts::Result;
 use uenv_runtime::event_spool::EventSpool;
-use uenv_runtime::runtime::TrajectoryWriter;
+use uenv_runtime::trajectory_writer::TrajectoryWriter;
 
 /// Call at startup before admitting new work. Resource cleanup must refer to
 /// the saved attempt, not all host processes/containers. No model/tool/scorer

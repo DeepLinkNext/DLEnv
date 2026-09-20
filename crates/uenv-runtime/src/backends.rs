@@ -21,6 +21,8 @@ use std::time::Instant;
 use uenv_contracts::u64_field;
 
 const OUTPUT_LIMIT: usize = 1024 * 1024;
+/// Version of the public built-in backend contract used by RunSpec/catalogs.
+pub const BACKEND_VERSION: &str = "1.0.0";
 mod program_files;
 
 pub struct ProgramOutput {

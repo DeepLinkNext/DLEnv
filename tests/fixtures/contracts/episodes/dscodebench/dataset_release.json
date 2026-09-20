@@ -1,0 +1,44 @@
+{
+  "manifest": {
+    "release_format": "dataset.v1",
+    "dataset": {
+      "id": "dscodebench",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "dataset_package": {
+      "id": "datasets/dscodebench",
+      "version": "1.0.1",
+      "digest": "sha256:960b62ba4ddbd4f218fefaff788d680712e750eaf2c584a36a2e8e700dee9141"
+    },
+    "files": [
+      {
+        "uri": "fixture.json",
+        "digest": "sha256:b5f0cadac097f2e36e9c370e46f906c92b275943e6df1de5b1286115a95286fa",
+        "size_bytes": 456,
+        "media_type": "application/json"
+      }
+    ],
+    "schemas": [],
+    "artifacts": [],
+    "execution_index": {
+      "uri": "fixture.json",
+      "digest": "sha256:14aebb5a59711a57bd437b4819975f99eadf13c105316ec10e999de2a600af22",
+      "size_bytes": 343,
+      "media_type": "application/json"
+    }
+  },
+  "execution_index": {
+    "samples": [
+      {
+        "sample_id": "demo-dscodebench",
+        "task_digest": "sha256:4cdb90733f242ab70295ca55288b033c074f48cc1d2f59caca4414913c7dfcc2",
+        "private_digest": "sha256:25fd339d7b650a06cfc6d91623948368de8ff19f7f286d5f736590342ad9133c",
+        "runtime": {
+          "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      }
+    ]
+  }
+}

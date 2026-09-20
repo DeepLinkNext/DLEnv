@@ -1,0 +1,25 @@
+{
+  "name": "dscodebench",
+  "upstream": "https://github.com/ShuyinOuyang/DSCodeBench",
+  "files": [
+    {
+      "sha256": "5cf59cf14161016b2b50701db3ae77a186d597841e1777c47393ea78f3a6dc4c",
+      "size_bytes": 5383031,
+      "records": 1000,
+      "path": "DSCodeBench.json",
+      "partition": "test"
+    }
+  ],
+  "partitions": {
+    "test": 1000
+  },
+  "selections": {
+    "test": {
+      "purpose": "evaluation",
+      "count": 1000
+    }
+  },
+  "raw_count": 1000,
+  "accepted_count": 1000,
+  "companions": []
+}

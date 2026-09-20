@@ -150,7 +150,7 @@ fn run_episode(with_tools: bool, scope: &str) {
     let readable_artifacts = Rc::new(RefCell::new(Default::default()));
 
     let mut tools = RpcToolHost::with_artifact_access(agent.clone(), readable_artifacts.clone());
-    let mut registration = json!({"worker_id":"worker-test","endpoint":"http://127.0.0.1:1","capacity":1,"capabilities":[],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let mut registration = json!({"worker_id":"worker-test","endpoint":"http://127.0.0.1:1","capacity":1,"capabilities":[],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
     for tool in plan["tools"].as_array().unwrap() {
         registration["components"]
             .as_array_mut()

@@ -29,7 +29,7 @@ class OpenAIModelProvider:
         for message in command["messages"]:
             value = {
                 "role": message["role"],
-                "content": model_content(message["content"], self.read_artifact),
+                "content": model_content(message["content"], self.read_artifact, tool_result=message["role"] == "tool"),
             }
             if "tool_call_id" in message:
                 value["tool_call_id"] = message["tool_call_id"]

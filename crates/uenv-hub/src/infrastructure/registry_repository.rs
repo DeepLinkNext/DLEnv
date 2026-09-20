@@ -88,14 +88,16 @@ pub(crate) async fn publish(
     let inserted = sqlx::query("INSERT INTO unified_releases(kind,id,revision,body) VALUES(?,?,?,?) ON CONFLICT DO NOTHING")
         .bind(kind).bind(id).bind(revision).bind(&encoded).execute(&mut *tx).await?.rows_affected();
     if inserted == 0 {
-        let stored: String = sqlx::query_scalar(
+        let stored: Option<String> = sqlx::query_scalar(
             "SELECT body FROM unified_releases WHERE kind=? AND id=? AND revision=?",
         )
         .bind(kind)
         .bind(id)
         .bind(revision)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+        let stored =
+            stored.ok_or_else(|| HubError::Conflict("DATASET_PACKAGE_ALREADY_BOUND".into()))?;
         if stored != encoded {
             return Err(HubError::Conflict("IMMUTABLE_REVISION_CONFLICT".into()));
         }
@@ -152,4 +154,50 @@ pub(crate) async fn select(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+    use serde_json::json;
+    #[tokio::test]
+    async fn concurrent_publications_cannot_share_code_and_retry_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::infrastructure::db::connect(&crate::infrastructure::db::DbConfig {
+            url: format!("sqlite://{}", dir.path().join("hub.db").display()),
+            max_connections: 4,
+            create_if_missing: true,
+        })
+        .await
+        .unwrap();
+        let a = json!({"release_format":"dataset.v1","dataset_package":{"id":"datasets/a","version":"1"},"dataset":{"revision":"a"}});
+        let mut b = a.clone();
+        b["dataset"]["revision"] = json!("b");
+        let (first, second) = tokio::join!(
+            publish(&pool, "author", "data", "a", "a", &a, &[]),
+            publish(&pool, "author", "data", "b", "b", &b, &[])
+        );
+        assert_ne!(first.is_ok(), second.is_ok());
+        let (id, body, error) = if first.is_ok() {
+            ("a", &a, second.unwrap_err())
+        } else {
+            ("b", &b, first.unwrap_err())
+        };
+        assert!(error.to_string().contains("DATASET_PACKAGE_ALREADY_BOUND"));
+        publish(&pool, "author", "data", id, id, body, &[])
+            .await
+            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM unified_releases WHERE kind='data'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='PUBLISH'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+    }
 }

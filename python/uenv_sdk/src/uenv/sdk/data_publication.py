@@ -1,6 +1,7 @@
 """Author-side dataset publication; all dataset rules remain in its Adapter."""
 
 from pathlib import Path
+from contextlib import ExitStack
 import json
 import tempfile
 
@@ -9,16 +10,22 @@ from .data_preparation import (
     normalize_rows,
     validate_sample,
     validate_package_sample,
+    sample_entry,
 )
 from .package_loader import load_package
 from .package_release import build_release
 from .schema_registry import SchemaRegistry, canonical_bytes
 
+# Match the Hub's bounded blob/JSONL readers; shards leave room below its limit.
+MAX_FILE_BYTES = 512 * 1024 * 1024
+MAX_SAMPLE_BYTES = 8 * 1024 * 1024
+SHARD_BYTES = 128 * 1024 * 1024
 
-def publish_dataset(
-    hub, directory, dataset, source, *, normalized=False, artifact_files=()
+
+def build_dataset_release(
+    directory, dataset, source, destination, *, normalized=False, artifact_files=()
 ):
-    """Build/publish code and a fixed data revision through existing Hub APIs.
+    """Build one fixed code/data publication for online upload or offline installation.
 
     One path or a non-empty list/tuple of paths is accepted in either mode.
     Raw source loading is owned by DatasetAdapter.read_rows. Standardized input
@@ -39,82 +46,192 @@ def publish_dataset(
     registry.validate("DatasetRef", dataset)
     if not dataset["revision"].strip():
         raise ValueError("A fixed data revision is required")
-    with tempfile.TemporaryDirectory(prefix="uenv-publish-") as temporary:
-        root = Path(temporary)
-        release = root / "release"
-        component = build_release(directory, release)
-        manifest = json.loads((release / "manifest.json").read_bytes())
-        schemas = [release / reference["uri"] for reference in manifest["schemas"]]
-        for path in schemas:
-            registry.register(json.loads(path.read_bytes()))
-        uploaded = {}
+    root = Path(destination)
+    root.mkdir(parents=True, exist_ok=False)
+    release = root / "release"
+    component = build_release(directory, release)
+    manifest = json.loads((release / "manifest.json").read_bytes())
+    schemas = [release / reference["uri"] for reference in manifest["schemas"]]
+    for path in schemas:
+        registry.register(json.loads(path.read_bytes()))
+    uploaded = {}
 
-        def upload(path, *, media_type="application/octet-stream"):
-            ref = hub.upload(path, media_type=media_type)
-            uploaded[(ref["digest"], ref["size_bytes"])] = ref
-            return ref
+    def upload(path, *, media_type="application/octet-stream"):
+        import shutil
+        from .package_release import _file_digest
+        path = Path(path)
+        if path.stat().st_size > MAX_FILE_BYTES:
+            raise ValueError(f"BLOB_TOO_LARGE: {path}; each publication file must fit within {MAX_FILE_BYTES} bytes")
+        digest, size = _file_digest(path)
+        name = "blobs/" + digest.removeprefix("sha256:")
+        (root / "blobs").mkdir(exist_ok=True)
+        target = root / name
+        if not target.exists():
+            shutil.copyfile(path, target)
+        ref = {"uri": "uenv-hub-file://" + digest, "digest": digest, "size_bytes": size, "media_type": media_type}
+        uploaded[(ref["digest"], ref["size_bytes"])] = ref
+        return ref
 
-        for path in artifact_files:
-            upload(path)
-        if normalized:
+    for path in artifact_files:
+        upload(path)
+    if normalized:
 
-            def rows():
-                for path in paths:
-                    with Path(path).open(encoding="utf-8") as stream:
-                        for line in stream:
-                            if line.strip():
-                                yield json.loads(line)
+        def rows():
+            for path in paths:
+                with Path(path).open(encoding="utf-8") as stream:
+                    for line in stream:
+                        if line.strip():
+                            yield json.loads(line)
 
-            samples = rows()
-        else:
+        samples = rows()
+    else:
 
-            def rows():
-                for path in paths:
-                    yield from package["adapter"].read_rows(path)
+        def rows():
+            for path in paths:
+                yield from package["adapter"].read_rows(path)
 
-            # One Adapter instance and one validation/deduplication scope across files.
-            samples = normalize_rows(
-                package,
-                dataset,
-                rows(),
-                registry=registry,
-                upload_file=upload,
-            )
-        references, seen = {}, set()
-        output = root / "samples.jsonl"
-        with output.open("wb") as stream:
-            for sample in samples:
-                sample = validate_sample(sample, registry)
-                if sample["task"]["dataset"] != dataset:
-                    raise ValueError("Sample must match the published data revision")
-                validate_package_sample(
-                    sample,
-                    task_schemas=[manifest["task_schema"]],
-                    private_schemas=[manifest["private_schema"]]
-                    if "private_schema" in manifest
-                    else [],
-                )
-                sample_id = sample["task"]["sample_id"]
-                if sample_id in seen:
-                    raise ValueError(
-                        "Duplicate sample_id in the selected data revision"
-                    )
-                seen.add(sample_id)
-                for ref in artifact_references(sample):
-                    if (ref["digest"], ref["size_bytes"]) not in uploaded:
-                        raise ValueError(
-                            "Provide the local file for every sample attachment"
-                        )
-                    # Keep the original reference (including media type and URI).
-                    # Hub authorizes the uploaded bytes and records this exact ref.
-                    references[canonical_bytes(ref)] = ref
-                stream.write(canonical_bytes(sample) + b"\n")
-        if not seen:
-            raise ValueError("Cannot publish an empty data revision")
-        # A rejected data revision never becomes visible. The independently
-        # immutable code release can remain available if data publication fails.
-        hub.publish_package(release, component)
-        data = hub.publish_data(
-            dataset, [output], schemas=schemas, artifacts=list(references.values())
+        # One Adapter instance and one validation/deduplication scope across files.
+        samples = normalize_rows(
+            package,
+            dataset,
+            rows(),
+            registry=registry,
+            upload_file=upload,
         )
-        return {"package": component, "data": data}
+    references, seen, entries = {}, set(), []
+    outputs = [root / "samples.jsonl"]
+    with ExitStack() as stack:
+        stream = stack.enter_context(outputs[0].open("wb"))
+        size = 0
+        for sample in samples:
+            sample = validate_sample(sample, registry)
+            if "runtime" not in sample["task"] and "runtime" in manifest:
+                sample["task"]["runtime"] = manifest["runtime"]
+            entries.append(sample_entry(sample))
+            if sample["task"]["dataset"] != dataset:
+                raise ValueError("Sample must match the published data revision")
+            validate_package_sample(
+                sample,
+                task_schemas=[manifest["task_schema"]],
+                private_schemas=[manifest["private_schema"]]
+                if "private_schema" in manifest
+                else [],
+            )
+            sample_id = sample["task"]["sample_id"]
+            if sample_id in seen:
+                raise ValueError(
+                    "Duplicate sample_id in the selected data revision"
+                )
+            seen.add(sample_id)
+            for ref in artifact_references(sample):
+                if (ref["digest"], ref["size_bytes"]) not in uploaded:
+                    raise ValueError(
+                        "Provide the local file for every sample attachment"
+                    )
+                # Keep the original reference (including media type and URI).
+                # Hub authorizes the uploaded bytes and records this exact ref.
+                references[canonical_bytes(ref)] = ref
+            line = canonical_bytes(sample) + b"\n"
+            if len(line) > MAX_SAMPLE_BYTES:
+                raise ValueError(f"SAMPLE_TOO_LARGE: {sample_id}; use attachment references for large contents")
+            if size and size + len(line) > SHARD_BYTES:
+                stream.close()
+                outputs.append(root / f"samples-{len(outputs):05d}.jsonl")
+                stream = stack.enter_context(outputs[-1].open("wb"))
+                size = 0
+            stream.write(line)
+            size += len(line)
+    if not seen:
+        raise ValueError("Cannot publish an empty data revision")
+    index = {"samples": entries}
+    index_path = root / "execution-index.json"
+    index_path.write_bytes(canonical_bytes(index))
+    data = {
+        "release_format": "dataset.v1", "dataset": dataset, "dataset_package": component,
+        "files": [upload(output, media_type="application/x-ndjson") for output in outputs],
+        "schemas": [upload(p, media_type="application/schema+json") for p in schemas],
+        "artifacts": list(references.values()),
+        "execution_index": upload(index_path, media_type="application/json"),
+    }
+    registry.validate("HubDataManifest", data)
+    snapshot = {"manifest":data, "execution_index":index}
+    (root / "dataset-release.json").write_bytes(canonical_bytes(snapshot))
+    return snapshot
+
+
+def publish_dataset(hub, directory, dataset, source, **options):
+    with tempfile.TemporaryDirectory(prefix="uenv-publish-") as temporary:
+        root = Path(temporary) / "dataset"
+        build_dataset_release(directory, dataset, source, root, **options)
+        return publish_dataset_release(hub, root)
+
+
+def publish_dataset_release(hub, directory):
+    """Validate and publish an existing bundle without rebuilding code or data.
+
+    All local validation finishes before the first Hub write. The caller must
+    keep the bundle unchanged while publication is in progress.
+    """
+    root = Path(directory)
+    release = dataset_catalog(root)["datasets"][0]
+    return _publish_dataset_release(hub, root, release)
+
+
+def _publish_dataset_release(hub, root, release):
+    manifest = release["manifest"]
+    component = manifest["dataset_package"]
+    hub.publish_package(root / "release", component)
+    references = manifest["files"] + manifest["schemas"] + manifest["artifacts"] + [manifest["execution_index"]]
+    for ref in references:
+        # Attachments can retain an original URI; local storage is content addressed.
+        path = root / "blobs" / ref["digest"].removeprefix("sha256:")
+        uploaded = hub.upload(path, media_type=ref["media_type"])
+        if any(uploaded[k] != ref[k] for k in ("digest", "size_bytes", "media_type")):
+            raise ValueError("DATASET_UPLOAD_MISMATCH")
+    data = hub.publish_data_manifest(manifest)
+    return {"package":component, "data":data}
+
+
+def dataset_catalog(directory):
+    """Verify an offline bundle and export its administrator-owned catalog fragment."""
+    from .package_release import package_catalog, _file_digest
+    from .data_preparation import validate_dataset_releases
+    root = Path(directory)
+    snapshot = json.loads((root / "dataset-release.json").read_bytes())
+    validate_dataset_releases([snapshot])
+    manifest = snapshot["manifest"]
+    package_manifest = json.loads((root / "release/manifest.json").read_bytes())
+    for ref in artifact_references(package_manifest):
+        if ref["size_bytes"] > MAX_FILE_BYTES:
+            raise ValueError("BLOB_TOO_LARGE: package file exceeds the Hub upload limit")
+    metadata = package_catalog(root / "release", manifest["dataset_package"])
+    package = next(c for c in metadata["components"] if "environment" in c["roles"])
+    registry = SchemaRegistry.bundled()
+    for schema in metadata["schemas"]:
+        registry.register(schema)
+    references = manifest["files"] + manifest["schemas"] + manifest["artifacts"] + [manifest["execution_index"]]
+    for ref in references:
+        if ref["size_bytes"] > MAX_FILE_BYTES:
+            raise ValueError("BLOB_TOO_LARGE: rebuild the dataset bundle with automatic sharding")
+        path = root / "blobs" / ref["digest"].removeprefix("sha256:")
+        if _file_digest(path) != (ref["digest"], ref["size_bytes"]):
+            raise ValueError("DATASET_FILE_INTEGRITY_MISMATCH")
+    # Compare complete capabilities, including URI and media type, as the Hub does.
+    declared = {canonical_bytes(ref) for ref in manifest["artifacts"]}
+    entries = []
+    for ref in manifest["files"]:
+        with (root / "blobs" / ref["digest"].removeprefix("sha256:")).open("rb") as stream:
+            while line := stream.readline(MAX_SAMPLE_BYTES + 1):
+                if len(line) > MAX_SAMPLE_BYTES:
+                    raise ValueError("SAMPLE_TOO_LARGE")
+                sample = validate_sample(json.loads(line), registry)
+                validate_package_sample(sample, task_schemas=package["task_schemas"], private_schemas=package["private_schemas"])
+                if sample["task"]["dataset"] != manifest["dataset"]:
+                    raise ValueError("DATASET_SAMPLE_MISMATCH")
+                if any(canonical_bytes(attachment) not in declared for attachment in artifact_references(sample)):
+                    raise ValueError("UNDECLARED_SAMPLE_ARTIFACT")
+                entries.append(sample_entry(sample))
+    if {"samples":entries} != snapshot["execution_index"]:
+        raise ValueError("DATASET_INDEX_MISMATCH")
+    metadata["datasets"] = [snapshot]
+    return metadata

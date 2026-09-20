@@ -108,6 +108,15 @@
         "data": {
           "answer": "5"
         }
+      },
+      "resolved_dataset": {
+        "dataset": {
+          "id": "gsm8k",
+          "revision": "synthetic-design-fixture-v1",
+          "split": "example",
+          "subset": ""
+        },
+        "manifest_digest": "sha256:7e30f1d5309fafe93001cca5415620e8a73d1dc258af516dee8de257d4eef9cb"
       }
     }
   ]

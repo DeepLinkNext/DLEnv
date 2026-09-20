@@ -27,16 +27,18 @@ pub(crate) async fn create_token(
     Json(req): Json<dto::CreateTokenRequest>,
 ) -> ApiResult<(StatusCode, Json<dto::CreateTokenResponse>)> {
     ensure_role(&principal, Role::Admin)?;
-    let resp = state
-        .store
-        .create_token(NewToken {
-            name: req.name,
-            owner: req.owner,
-            role: req.role,
-            namespaces: req.namespaces,
-            expires_at: req.expires_at,
-        })
-        .await?;
+    let new_token = NewToken {
+        name: req.name,
+        owner: req.owner,
+        role: req.role,
+        namespaces: req.namespaces,
+        expires_at: req.expires_at,
+    };
+    let resp = if let Some(secret) = req.secret {
+        state.store.ensure_reader_token(new_token, &secret).await?
+    } else {
+        state.store.create_token(new_token).await?
+    };
     record_audit(
         &state,
         &principal,

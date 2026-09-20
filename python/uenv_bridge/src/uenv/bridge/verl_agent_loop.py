@@ -7,12 +7,13 @@ agent loop runs in this hook.
 
 import asyncio
 from copy import deepcopy
-import json
 from pathlib import Path
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase
 
 from uenv.sdk import SchemaRegistry
+from uenv.sdk.package_loader import load_yaml
+from uenv.sdk.run_config import prepare_run
 from uenv.bridge import UEnvClient
 from uenv.bridge.verl_adapter import VerlAdapter
 
@@ -33,7 +34,6 @@ class UEnvAgentLoop(AgentLoopBase):
     ):
         # VeRL passes its own tokenizer/processor/server manager through here.
         super().__init__(*args, **kwargs)
-        self.run_spec = json.loads(Path(run_spec_path).read_text(encoding="utf-8"))
         self.registry = registry or SchemaRegistry.bundled()
         if index is not None and not isinstance(index, dict):
             from omegaconf import OmegaConf
@@ -42,7 +42,7 @@ class UEnvAgentLoop(AgentLoopBase):
         for schema in (index or {}).get("schemas", []):
             self.registry.register(schema)
         self.token = token
-        self.registry.validate("RunSpec", self.run_spec)
+        self.run_spec = prepare_run(load_yaml(Path(run_spec_path)), self.index, self.registry)
         if self.run_spec["purpose"] != "training":
             raise ValueError("TRAINING_PURPOSE_REQUIRED")
         if not callable(current_parameter_version):

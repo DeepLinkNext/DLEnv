@@ -355,6 +355,26 @@
         "input_digest"
       ]
     },
+    "ResolvedDataset": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：固定数据发布与预热】完整数据发布身份",
+      "properties": {
+        "dataset": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetRef",
+          "description": "【功能：固定数据发布与预热】dataset"
+        },
+        "manifest_digest": {
+          "type": "string",
+          "description": "【功能：固定数据发布与预热】manifest_digest",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "dataset",
+        "manifest_digest"
+      ]
+    },
     "ComponentSpec": {
       "type": "object",
       "description": "【功能：Agent 实现选择】选择一个实现及其 schema 验证后的参数",
@@ -1765,6 +1785,10 @@
           "type": "string",
           "description": "【功能：Bridge 提交单条任务】Bridge 自动产生的可选资源就绪提示；Server 原样转发并与 Worker 就绪标识比较；不选择或覆盖运行配置，缺失只关闭就绪偏好",
           "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "resolved_dataset": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedDataset",
+          "description": "【功能：固定数据发布】提交者锁定数据发布摘要；Server 与安装目录核对"
         }
       },
       "required": [
@@ -1773,7 +1797,8 @@
         "task",
         "seed",
         "sample_index",
-        "batch_id"
+        "batch_id",
+        "resolved_dataset"
       ]
     },
     "BatchRequest": {
@@ -2043,6 +2068,10 @@
           "type": "string",
           "description": "【功能：Server 生成唯一执行计划】Bridge 自动产生的可选资源就绪提示；Server 原样转发并与 Worker 就绪标识比较；不选择或覆盖运行配置，缺失只关闭就绪偏好",
           "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "resolved_dataset": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedDataset",
+          "description": "【功能：固定数据发布与预热】resolved_dataset"
         }
       },
       "required": [
@@ -2063,7 +2092,8 @@
         "required_capabilities",
         "internet_access",
         "plan_digest",
-        "deadline_at_ms"
+        "deadline_at_ms",
+        "resolved_dataset"
       ]
     },
     "DispatchRequest": {
@@ -2255,6 +2285,13 @@
         "resource_capacity": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
           "description": "【功能：Worker 注册与调度容量登记】Worker 可管理的 CPU/内存/存储总量；BackendSpec.resources 是单个 episode 的资源申请"
+        },
+        "datasets": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedDataset"
+          },
+          "description": "【功能：固定数据发布与预热】datasets"
         }
       },
       "required": [
@@ -2263,7 +2300,8 @@
         "capacity",
         "capabilities",
         "components",
-        "resource_capacity"
+        "resource_capacity",
+        "datasets"
       ]
     },
     "Heartbeat": {
@@ -2310,6 +2348,10 @@
             "type": "string",
             "pattern": "^sha256:[0-9a-f]{64}$"
           }
+        },
+        "preparation_ready": {
+          "type": "boolean",
+          "description": "【功能：固定数据发布与预热】preparation_ready"
         }
       },
       "required": [
@@ -2317,7 +2359,8 @@
         "timestamp_ms",
         "active_leases",
         "available_slots",
-        "draining"
+        "draining",
+        "preparation_ready"
       ]
     },
     "CancelRequest": {
@@ -2823,12 +2866,28 @@
             "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
           },
           "description": "【功能：Hub 数据集版本发布】作者上传并声明的样本附件；Hub 校验每条样本中的文件引用都属于该数据版本，按数据权限读取"
+        },
+        "dataset_package": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent",
+          "description": "【功能：固定数据发布与预热】dataset_package"
+        },
+        "execution_index": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
+          "description": "【功能：固定数据发布与预热】execution_index"
+        },
+        "release_format": {
+          "type": "string",
+          "description": "【功能：固定数据发布与预热】release_format",
+          "const": "dataset.v1"
         }
       },
       "required": [
         "dataset",
         "files",
-        "schemas"
+        "schemas",
+        "dataset_package",
+        "execution_index",
+        "release_format"
       ]
     },
     "HubSampleQuery": {
@@ -2916,6 +2975,54 @@
       },
       "required": [
         "artifact"
+      ]
+    },
+    "DatasetSampleEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：数据执行索引】发布时自动生成并验证",
+      "properties": {
+        "sample_id": {
+          "type": "string",
+          "description": "【功能：数据执行索引】sample_id",
+          "minLength": 1
+        },
+        "task_digest": {
+          "type": "string",
+          "description": "【功能：数据执行索引】task_digest",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "private_digest": {
+          "type": "string",
+          "description": "【功能：数据执行索引】private_digest",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "runtime": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/RuntimeSpec",
+          "description": "【功能：数据执行索引】runtime"
+        }
+      },
+      "required": [
+        "sample_id",
+        "task_digest"
+      ]
+    },
+    "DatasetExecutionIndex": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：数据执行索引】发布时自动生成并验证",
+      "properties": {
+        "samples": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetSampleEntry"
+          },
+          "description": "【功能：数据执行索引】samples",
+          "minItems": 1
+        }
+      },
+      "required": [
+        "samples"
       ]
     },
     "CompanionContainer": {

@@ -18,6 +18,8 @@ message EpisodeRequest {
   optional int64 sample_index = 6 [json_name = "sample_index", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Bridge 提交单条任务】批次内位置，从 0 开始\"}"];
   optional string batch_id = 7 [json_name = "batch_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Bridge 提交单条任务】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string preparation_key = 8 [json_name = "preparation_key", (field_rule) = "{\"description\": \"【功能：Bridge 提交单条任务】Bridge 自动产生的可选资源就绪提示；Server 原样转发并与 Worker 就绪标识比较；不选择或覆盖运行配置，缺失只关闭就绪偏好\", \"pattern\": \"^sha256:[0-9a-f]{64}$\"}"];
+  optional ResolvedDataset resolved_dataset = 9 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布】提交者锁定数据发布摘要；Server 与安装目录核对\"}"];
+
 }
 
 message BatchRequest {
@@ -57,6 +59,8 @@ message ExecutionPlan {
   optional string plan_digest = 20 [json_name = "plan_digest", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】内容 SHA-256；必须对应实际字节\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}"];
   optional int64 deadline_at_ms = 21 [json_name = "deadline_at_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Server 生成唯一执行计划】首次接纳时间加 limits.total_timeout_ms，重试不续期；Worker 唯一总截止时间\"}"];
   optional string preparation_key = 22 [json_name = "preparation_key", (field_rule) = "{\"description\": \"【功能：Server 生成唯一执行计划】Bridge 自动产生的可选资源就绪提示；Server 原样转发并与 Worker 就绪标识比较；不选择或覆盖运行配置，缺失只关闭就绪偏好\", \"pattern\": \"^sha256:[0-9a-f]{64}$\"}"];
+  optional ResolvedDataset resolved_dataset = 23 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】resolved_dataset\"}"];
+
 }
 
 message DispatchRequest {
@@ -93,6 +97,8 @@ message WorkerRegistration {
   repeated string capabilities = 4 [json_name = "capabilities", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 注册与调度容量登记】运行能力\",\"items\":{\"description\":\"能力名\"}}"];
   repeated ResolvedComponent components = 5 [json_name = "components", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 注册与调度容量登记】已安装可执行组件；包括后端，不另设后端清单\"}"];
   optional Resources resource_capacity = 6 [json_name = "resource_capacity", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 注册与调度容量登记】Worker 可管理的 CPU/内存/存储总量；BackendSpec.resources 是单个 episode 的资源申请\"}"];
+  repeated ResolvedDataset datasets = 7 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】datasets\"}"];
+
 }
 
 message Heartbeat {
@@ -105,6 +111,8 @@ message Heartbeat {
   reserved 6;
   reserved "ready_images";
   optional bytes ready_preparations = 7 [(json_value) = true, json_name = "ready_preparations", (field_rule) = "{\"description\": \"【功能：Worker 负载与健康状态上报】Worker 填写当前已准备运行资源的不透明标识；Server 只与 preparation_key 比较用于同负载排序；未知或过期不会免除执行前检查\", \"type\": \"array\", \"maxItems\": 512, \"uniqueItems\": true, \"items\": {\"type\": \"string\", \"pattern\": \"^sha256:[0-9a-f]{64}$\"}}"];
+  optional bool preparation_ready = 8 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】preparation_ready\"}"];
+
 }
 
 message CancelRequest {

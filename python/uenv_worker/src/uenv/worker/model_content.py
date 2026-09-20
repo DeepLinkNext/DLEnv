@@ -1,6 +1,7 @@
 """Convert authorized UEnv image references into model API input, without URLs."""
 
 import base64
+import json
 from copy import deepcopy
 
 from uenv.sdk.content import text_content
@@ -10,7 +11,7 @@ IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 IMAGE_LIMIT = 1024 * 1024
 
 
-def model_content(parts, read_artifact):
+def model_content(parts, read_artifact, *, tool_result=False):
     if all(part["kind"] != "artifact" for part in parts):
         return text_content(parts)
     result = []
@@ -20,6 +21,13 @@ def model_content(parts, read_artifact):
             continue
         ref = part["artifact"]
         if ref["media_type"] not in IMAGE_TYPES:
+            if tool_result:
+                # An exported file is a tool result, not implicit model input.
+                # Preserve its identity without reading/sending the file bytes.
+                # The original UEnv message/trajectory retains the ArtifactRef.
+                result.append({"type": "text", "text": "Exported artifact reference (contents not provided): "
+                               + json.dumps(ref, ensure_ascii=False, sort_keys=True)})
+                continue
             raise RpcError("MODEL_CONTENT_KIND_NOT_SUPPORTED")
         if not 0 < ref["size_bytes"] <= IMAGE_LIMIT:
             raise RpcError("MODEL_IMAGE_LIMIT")

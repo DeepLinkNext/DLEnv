@@ -28,7 +28,10 @@
         ]
       }
     },
-    "input_digest": "sha256:666c8d0d2c5f9ef14e29a48b86e433f17f4570abd49db80c2fe8ab9b859df9da"
+    "input_digest": "sha256:666c8d0d2c5f9ef14e29a48b86e433f17f4570abd49db80c2fe8ab9b859df9da",
+    "runtime": {
+      "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
   },
   "seed": 0,
   "private_data": {
@@ -222,5 +225,14 @@
   ],
   "internet_access": false,
   "deadline_at_ms": 1800000300000,
-  "plan_digest": "sha256:3f72d28207e92e80aa432aad3825274522778c4cc241c366ae8965bd9de8d0ee"
+  "resolved_dataset": {
+    "dataset": {
+      "id": "swe-lite",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "manifest_digest": "sha256:c28423e26c2907287b7bd859a79b4b9be4d88c5cfe3570e94d996ffb1159c2da"
+  },
+  "plan_digest": "sha256:bb52ff90aac5c4e6f07ffa6e297cf5d7d7e2265ed5f758ef9a63a7f08a797147"
 }

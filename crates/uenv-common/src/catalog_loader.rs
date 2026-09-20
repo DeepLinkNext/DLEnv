@@ -15,6 +15,8 @@ pub struct InstalledCatalog {
     pub components: Vec<ComponentMetadata>,
     pub agent_profiles: Vec<AgentToolProfile>,
     pub schemas: Vec<Value>,
+    #[serde(default)]
+    pub datasets: Vec<crate::dataset_catalog::DatasetRelease>,
 }
 impl InstalledCatalog {
     pub fn load(path: &Path) -> Result<Self> {
@@ -22,6 +24,18 @@ impl InstalledCatalog {
             &std::fs::read(path).map_err(|_| ControlError::new("INSTALLATION_INDEX_UNREADABLE"))?,
         )
         .map_err(|_| ControlError::new("INVALID_INSTALLATION_INDEX"))
+    }
+    pub fn dataset_catalog(&self) -> Result<crate::dataset_catalog::DatasetCatalog> {
+        let (schema, components) = self.resolve()?;
+        let mut catalog = crate::dataset_catalog::DatasetCatalog::default();
+        for release in &self.datasets {
+            let component = components.get(&release.manifest["dataset_package"])?;
+            if !component.roles.contains("environment") {
+                return Err(ControlError::new("DATASET_PACKAGE_ROLE_MISMATCH"));
+            }
+            catalog.insert(release.clone(), &schema)?;
+        }
+        Ok(catalog)
     }
     pub fn resolve(&self) -> Result<(ContractSchema, ComponentCatalog)> {
         let mut schema = ContractSchema::bundled();

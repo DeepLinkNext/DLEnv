@@ -14,7 +14,33 @@ from contextlib import contextmanager
 from email import message_from_bytes
 from pathlib import Path, PurePosixPath
 
-from release_files import verify_checksums
+sys.dont_write_bytecode = True
+from release_files import verify_checksums, file_digest
+
+
+def validate_release(source):
+    """Read-only validation shared by program-only and full deployment entrypoints."""
+    verify_checksums(source)
+    expected = json.loads((source / "platform.json").read_text(encoding="utf-8"))
+    actual = {"system": platform.system(), "machine": platform.machine(),
+              "python": list(sys.version_info[:2]), "implementation": sys.implementation.name}
+    if expected != actual:
+        raise ValueError("Release platform/Python version does not match this interpreter")
+    for name in ("uenv-server", "uenv-worker", "uenv-deploy-agent", "uenv-hub"):
+        if not (source / "bin" / name).is_file():
+            raise ValueError("Incomplete platform binary set")
+    if (source / "deployment.json").is_file():
+        requirements = json.loads((source / "deployment.json").read_text())
+        system = platform.freedesktop_os_release()
+        if (system.get("ID"), system.get("VERSION_ID")) != (requirements["os_id"], requirements["os_version"]):
+            raise ValueError("Deployment release requires the declared OS distribution/version")
+        libc, version = platform.libc_ver()
+        required_libc, required_version = requirements["libc_minimum"]
+        if libc != required_libc or tuple(map(int, version.split('.'))) < tuple(map(int, required_version.split('.'))):
+            raise ValueError("System libc is older than this deployment release")
+        if tuple(map(int, platform.release().split('.')[:2])) < tuple(requirements["kernel_minimum"]):
+            raise ValueError("Kernel is older than this deployment release")
+    return platform_wheels(source / "wheels")
 
 
 @contextmanager
@@ -88,50 +114,60 @@ def main(argv=None):
         required=True,
         help="New installation directory; existing directories are never overwritten",
     )
+    parser.add_argument("--resume", action="store_true", help="Resume only a prefix bearing this exact release's installation marker")
     args = parser.parse_args(argv)
     if sys.platform != "linux" or sys.version_info < (3, 11, 8):
         parser.error("Installation requires Linux and Python >= 3.11.8")
     prefix = args.prefix.resolve()
-    if prefix.exists():
+    if prefix.exists() and not args.resume:
         parser.error(
             "Installation prefix already exists; choose a new versioned directory"
         )
     with release_directory(args.bundle) as source:
-        verify_checksums(source)
-        expected = json.loads((source / "platform.json").read_text(encoding="utf-8"))
-        actual = {
-            "system": platform.system(),
-            "machine": platform.machine(),
-            "python": list(sys.version_info[:2]),
-            "implementation": sys.implementation.name,
-        }
-        if expected != actual:
-            raise ValueError(
-                "Release platform/Python version does not match this interpreter"
-            )
-        for name in (
-            "uenv-server",
-            "uenv-worker",
-            "uenv-deploy-agent",
-            "uenv-hub",
-        ):
-            if not (source / "bin" / name).is_file():
-                raise ValueError("Incomplete platform binary set")
-        requirements = platform_wheels(source / "wheels")
-        prefix.mkdir(mode=0o755)
+        requirements = validate_release(source)
+        identity = file_digest(source / "SHA256SUMS")
+        marker = prefix / ".INSTALL_SOURCE"
+        if prefix.exists():
+            if not marker.is_file() or marker.is_symlink() or marker.read_text() != identity:
+                raise ValueError("Resume prefix does not belong to this exact release")
+        else:
+            prefix.mkdir(mode=0o755)
+            marker.write_text(identity)
+
+        def copy_tree(name):
+            for original in (source / name).rglob("*"):
+                destination = prefix / original.relative_to(source)
+                if destination.is_symlink():
+                    raise ValueError("Installation path was replaced by a symlink")
+                if original.is_dir():
+                    destination.mkdir(parents=True, exist_ok=True)
+                elif destination.exists():
+                    if file_digest(original) != file_digest(destination):
+                        raise ValueError(f"Modified installation file: {destination}")
+                else:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(original, destination)
+            (prefix / name).mkdir(exist_ok=True)
         # A failure leaves this newly-created prefix for inspection; no old
         # installation, configuration, service or symlink is replaced.
         for name in ("bin", "docs", "wheels", "scripts"):
-            shutil.copytree(source / name, prefix / name)
+            copy_tree(name)
         if (source / "role-wheels").is_dir():
-            shutil.copytree(source / "role-wheels", prefix / "role-wheels")
-        shutil.copy2(source / "BUILD_INFO", prefix / "BUILD_INFO")
-        shutil.copy2(source / "platform.json", prefix / "platform.json")
+            copy_tree("role-wheels")
+        for name in ("deploy", "examples", "defaults", "runtime"):
+            if (source / name).is_dir():
+                copy_tree(name)
+        for name in ("deployment.json", "SHA256SUMS", "install.sh", "build-environment.json", "BUILD_INFO", "platform.json"):
+            if (source / name).is_file():
+                if (prefix / name).is_symlink() or ((prefix / name).exists() and file_digest(source / name) != file_digest(prefix / name)):
+                    raise ValueError(f"Modified installation file: {prefix / name}")
+                shutil.copy2(source / name, prefix / name)
         venv.EnvBuilder(with_pip=True).create(prefix / "venv")
         python = prefix / "venv/bin/python"
         subprocess.run(
             [
                 str(python),
+                "-I",
                 "-m",
                 "pip",
                 "install",
@@ -145,13 +181,18 @@ def main(argv=None):
         subprocess.run(
             [
                 str(python),
+                "-I",
                 "-c",
                 "from uenv.sdk import SchemaRegistry; SchemaRegistry.bundled(); from uenv.bridge import UEnvClient; import uenv.worker.task_host",
             ],
             check=True,
         )
         for name in ("uenv", "uenv-bridge", "uenv-evaluate", "uenv-web"):
-            (prefix / "bin" / name).symlink_to("../venv/bin/" + name)
+            link = prefix / "bin" / name
+            target = "../venv/bin/" + name
+            if link.is_symlink() and str(link.readlink()) == target:
+                continue
+            link.symlink_to(target)
         (prefix / "INSTALLATION_COMPLETE").write_text(
             "Verified platform installation\n", encoding="utf-8"
         )

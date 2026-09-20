@@ -1,0 +1,44 @@
+{
+  "manifest": {
+    "release_format": "dataset.v1",
+    "dataset": {
+      "id": "swe-smith",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "dataset_package": {
+      "id": "datasets/swe-smith",
+      "version": "1.0.1",
+      "digest": "sha256:076a2431d237238459ad63f5e28422ac73c9cb7c65b76012a11a89e8c6656933"
+    },
+    "files": [
+      {
+        "uri": "fixture.json",
+        "digest": "sha256:6af59a2f028e99627d6124355b3881f352af97c38955a7c0ea15890018660ab1",
+        "size_bytes": 721,
+        "media_type": "application/json"
+      }
+    ],
+    "schemas": [],
+    "artifacts": [],
+    "execution_index": {
+      "uri": "fixture.json",
+      "digest": "sha256:50421058fab615e720df8b94ed45252dbbed2b38b2f527af1c355397b4ae1625",
+      "size_bytes": 341,
+      "media_type": "application/json"
+    }
+  },
+  "execution_index": {
+    "samples": [
+      {
+        "sample_id": "demo-swe_smith",
+        "task_digest": "sha256:c4b7e95851765c81b8a23921e565d307659bf2fc00f26781bd1a550b51b9afa5",
+        "private_digest": "sha256:fbe2dc31f9db527dc4bfc56cb770bc102dd7a304f44e60f620256f9a89cc50f6",
+        "runtime": {
+          "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      }
+    ]
+  }
+}

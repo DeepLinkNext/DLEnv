@@ -98,7 +98,16 @@
       },
       "seed": 0,
       "sample_index": 0,
-      "batch_id": "batch-gsm8k_collection"
+      "batch_id": "batch-gsm8k_collection",
+      "resolved_dataset": {
+        "dataset": {
+          "id": "gsm8k",
+          "revision": "synthetic-design-fixture-v1",
+          "split": "example",
+          "subset": ""
+        },
+        "manifest_digest": "sha256:a2b993e504307becdb2a66a86e7926831a1e5fa5b6f46cdae8d689c319ed0c7f"
+      }
     }
   ]
 }

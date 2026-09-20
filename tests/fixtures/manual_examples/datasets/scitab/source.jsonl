@@ -1,0 +1,1 @@
+{"id": "table-demo", "claim": "A has a greater score than B.", "table_column_names": ["Group", "Score"], "table_content_values": [["A", "8"], ["B", "5"]], "label": "supports"}

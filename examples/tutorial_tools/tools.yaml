@@ -1,0 +1,4 @@
+id: tools/tutorial
+version: 0.1.0
+entrypoints:
+  tools: tutorial_tools.tools

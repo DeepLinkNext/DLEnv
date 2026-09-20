@@ -8,6 +8,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -16,6 +17,15 @@ from install_release import release_directory, platform_wheels, main as install
 
 
 class ReleaseVerification(unittest.TestCase):
+    def test_build_environment_records_actual_tools_without_changing_platform_contract(self):
+        from build_release import build_environment
+        with patch('build_release.subprocess.check_output', side_effect=['rustc actual\n', 'cargo actual\n']), \
+             patch('build_release.platform.freedesktop_os_release', return_value={'ID': 'test'}):
+            info = build_environment()
+        self.assertEqual(info['rustc'], 'rustc actual')
+        self.assertEqual(info['cargo'], 'cargo actual')
+        self.assertEqual(info['os_release'], {'ID': 'test'})
+
     def test_checksum_rejects_changed_missing_and_undeclared_files(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -1,0 +1,51 @@
+purpose: evaluation
+dataset:
+  id: manual-pubmedqa
+  revision: demo-v1
+  split: test
+  subset: ''
+environment: {}
+agent:
+  implementation:
+    id: agents/plain
+    version: 1.0.1
+  config:
+    history_policy: full
+    system_prompt: 依据给出的摘要，只回答 yes、no 或 maybe。
+tools: []
+scoring:
+  enabled: true
+  config: {}
+backend:
+  implementation:
+    id: backends/process
+    version: 1.0.0
+  config:
+    runtime_profile: tutorial
+  resources:
+    cpu_cores: 1
+    memory_bytes: 2147483648
+    process_limit: 128
+    disk_bytes: 2147483648
+model:
+  endpoint: http://127.0.0.1:9000/v1
+  model_id: REPLACE_WITH_YOUR_MODEL
+  credential_ref: ''
+  source: real
+  generation:
+    temperature: 0
+    top_p: 1
+    max_output_tokens: 1024
+    stop: []
+  max_transport_retries: 0
+limits:
+  total_timeout_ms: 900000
+  finalize_reserve_ms: 240000
+  max_generations: 1
+  max_tool_calls: 0
+  max_total_output_tokens: 1024
+retry:
+  max_attempts: 1
+  initial_backoff_ms: 500
+  max_backoff_ms: 5000
+trajectory_retention_days: 7

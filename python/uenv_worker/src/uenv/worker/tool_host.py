@@ -12,7 +12,7 @@ import json
 import threading
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from jsonschema import Draft202012Validator, ValidationError
 from uenv.sdk import (
@@ -21,8 +21,17 @@ from uenv.sdk import (
     to_wire,
 )
 from uenv.sdk.errors import RpcError
+from uenv.sdk.tools import ToolContext, ToolDefinition
 
 _TOOL_OWNER = ContextVar("uenv_tool_owner", default=None)
+
+
+@dataclass(frozen=True)
+class _RegisteredTool:
+    # Shallow record: context/session/executor identity remains task-local and shared.
+    binding: dict
+    definition: ToolDefinition
+    context: ToolContext
 
 
 def _track_tool_tasks(loop):
@@ -57,7 +66,7 @@ class ToolHost:
 
     def __init__(self, registry):
         self.registry = registry
-        self._tools = {}
+        self._tools: dict[str, _RegisteredTool] = {}
         self._frozen = False
         self._prepared = False
         self._lock = asyncio.Lock()
@@ -73,14 +82,14 @@ class ToolHost:
         registered = self._tools.get(call["name"])
         if (
             registered is None
-            or registered[0] != binding
+            or registered.binding != binding
             or call["implementation"] != binding["implementation"]
         ):
-            raise ValueError("TOOL_CALL_BINDING_MISMATCH")
+            raise RpcError("TOOL_CALL_BINDING_MISMATCH")
         if "context" in call["arguments"]:
-            raise ValueError("TOOL_CONTEXT_IS_SYSTEM_INJECTED")
+            raise RpcError("TOOL_CONTEXT_IS_SYSTEM_INJECTED")
         try:
-            Draft202012Validator(registered[1].input_schema).validate(call["arguments"])
+            Draft202012Validator(registered.definition.input_schema).validate(call["arguments"])
         except ValidationError:
             raise RpcError("INVALID_TOOL_ARGUMENTS") from None
 
@@ -111,10 +120,10 @@ class ToolHost:
             # The Host constructs contexts using the one resolved config.
             if context.config != binding["config"]["data"]:
                 raise ValueError("TOOL_CONFIG_MISMATCH")
-            staged[name] = (deepcopy(binding), definition, context)
+            staged[name] = _RegisteredTool(deepcopy(binding), definition, context)
         self._tools = staged
         self._prepared = True
-        return [deepcopy(value[0]) for value in staged.values()]
+        return [deepcopy(value.binding) for value in staged.values()]
 
     async def execute(self, call, execute=None):
         # One reference Host serializes operations, including tools sharing an
@@ -132,14 +141,11 @@ class ToolHost:
     async def _execute(self, call, execute=None):
         if self._frozen:
             raise RuntimeError("TOOL_HOST_FROZEN")
-        binding, definition, context = self._tools[call["name"]]
-        if call["implementation"] != binding["implementation"]:
-            raise ValueError("TOOL_CALL_BINDING_MISMATCH")
+        registered = self._tools.get(call["name"])
+        self.validate_call(registered.binding if registered is not None else None, call)
+        definition, context = registered.definition, registered.context
         arguments = deepcopy(call["arguments"])
         json.dumps(arguments, allow_nan=False)
-        if "context" in arguments:
-            raise ValueError("TOOL_CONTEXT_IS_SYSTEM_INJECTED")
-        Draft202012Validator(definition.input_schema).validate(arguments)
         try:
             value = (execute or definition.execute)(arguments, context)
             if inspect.isawaitable(value):
@@ -208,8 +214,11 @@ class ToolHost:
             if self._background_tasks:
                 await asyncio.gather(*self._background_tasks, return_exceptions=True)
             seen = set()
-            for _, definition, context in self._tools.values():
-                for shutdown in (definition.shutdown, getattr(context, "freeze", None)):
+            for registered in self._tools.values():
+                for shutdown in (
+                    registered.definition.shutdown,
+                    getattr(registered.context, "freeze", None),
+                ):
                     if shutdown is not None and shutdown not in seen:
                         seen.add(shutdown)
                         result = shutdown()

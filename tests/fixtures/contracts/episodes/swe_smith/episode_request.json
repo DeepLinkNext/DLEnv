@@ -28,7 +28,10 @@
         ]
       }
     },
-    "input_digest": "sha256:062cc9fc754cfbe08799dfbe748572b4ae2b06fb12563f257e070bc3736dc73f"
+    "input_digest": "sha256:062cc9fc754cfbe08799dfbe748572b4ae2b06fb12563f257e070bc3736dc73f",
+    "runtime": {
+      "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
   },
   "seed": 0,
   "sample_index": 0,
@@ -56,5 +59,14 @@
         "timeout_ms": 120000
       }
     }
+  },
+  "resolved_dataset": {
+    "dataset": {
+      "id": "swe-smith",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "manifest_digest": "sha256:71c31b11ad518719cf6583fee5d29f3be3c79b1759d59e09ef2b39d34883695a"
   }
 }

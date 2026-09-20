@@ -38,7 +38,7 @@ def main(argv=None):
     source.add_argument(
         "--hub-selection",
         type=Path,
-        help="HubSampleQuery YAML/JSON with a fixed dataset revision",
+        help="Deprecated: HubSampleQuery file; put dataset in --run instead",
     )
     parser.add_argument(
         "--hub-endpoint", help="Authenticated Hub origin; token from UENV_HUB_TOKEN"
@@ -56,7 +56,7 @@ def main(argv=None):
     parser.add_argument(
         "--dataset",
         type=Path,
-        help="Data identity YAML/JSON with id, revision, split and subset; used with --raw-package",
+        help="Deprecated: data identity file for --raw-package; put dataset in --run instead",
     )
     parser.add_argument("--wait", action="store_true")
     parser.add_argument("--output", type=Path, help="Write unchanged EpisodeResult JSONL; requires --wait")
@@ -118,14 +118,25 @@ def main(argv=None):
         return
     if args.media_type:
         parser.error("--media-type is only valid with --upload-file")
-    if not (args.samples or args.hub_selection):
-        parser.error("--run requires --samples or --hub-selection")
-    if bool(args.raw_package) != bool(args.dataset):
-        parser.error("--raw-package and --dataset are required together")
-    if bool(args.hub_selection) != bool(args.hub_endpoint):
-        parser.error("--hub-selection and --hub-endpoint are required together")
+    run = load_yaml(args.run)
+    inline_dataset = isinstance(run, dict) and "dataset" in run
+    if args.hub_selection and inline_dataset:
+        parser.error("--hub-selection conflicts with dataset in --run")
+    if args.dataset and inline_dataset:
+        parser.error("--dataset conflicts with dataset in --run")
+    if args.dataset and not args.raw_package:
+        parser.error("--dataset requires --raw-package")
+    if args.raw_package and not (args.dataset or inline_dataset):
+        parser.error("--raw-package requires dataset in --run (or legacy --dataset)")
     if args.hub_selection and args.raw_package:
         parser.error("Hub rows are already normalized; --raw-package is not applicable")
+    embedded_hub = inline_dataset and not args.raw_package
+    if embedded_hub and args.samples:
+        parser.error("dataset in --run cannot be combined with --samples unless --raw-package is used")
+    if bool(args.hub_selection or embedded_hub) != bool(args.hub_endpoint):
+        parser.error("Hub dataset selection and --hub-endpoint are required together")
+    if not (args.samples or args.hub_selection or embedded_hub):
+        parser.error("--run requires an inline Hub dataset or --samples")
     registry = SchemaRegistry.bundled()
     index = json.loads(args.index.read_text(encoding="utf-8")) if args.index else {}
     for schema in index.get("schemas", []):
@@ -147,21 +158,36 @@ def main(argv=None):
         registry=registry,
         index=index,
     ) as client:
-        run = load_yaml(args.run)
-        if args.hub_selection:
+        if args.hub_selection or embedded_hub:
             from uenv.sdk.hub import HubClient
 
-            selection = load_yaml(args.hub_selection)
-            registry.validate("HubSampleQuery", selection)
             hub = HubClient(args.hub_endpoint, token=os.environ.get("UENV_HUB_TOKEN"))
-            prepared = client.prepare_hub(run, hub=hub, **selection)
+            if args.hub_selection:
+                selection = load_yaml(args.hub_selection)
+                registry.validate("HubSampleQuery", selection)
+                print(
+                    "warning: --hub-selection is deprecated; put dataset in --run",
+                    file=sys.stderr,
+                )
+                prepared = client.prepare_hub(run, hub=hub, **selection)
+            else:
+                prepared = client.prepare_hub(run, hub=hub)
         else:
+            if args.dataset:
+                print(
+                    "warning: --dataset is deprecated; put dataset in --run",
+                    file=sys.stderr,
+                )
             prepared = (
                 client.prepare_raw(
                     run,
                     samples,
                     package_directory=args.raw_package,
-                    dataset=load_yaml(args.dataset),
+                    **(
+                        {"dataset": load_yaml(args.dataset)}
+                        if args.dataset
+                        else {}
+                    ),
                 )
                 if args.raw_package
                 else client.prepare(run, samples)

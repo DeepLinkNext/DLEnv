@@ -16,5 +16,8 @@
       "entry_point": "solve"
     }
   },
-  "input_digest": "sha256:b42e90c749c9ba37d787fad8ec36702d6f6c1949ac9ce8fb75f9d866ecc0ea53"
+  "input_digest": "sha256:b42e90c749c9ba37d787fad8ec36702d6f6c1949ac9ce8fb75f9d866ecc0ea53",
+  "runtime": {
+    "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  }
 }

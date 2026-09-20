@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, fields
 from typing import Callable
 import json
 import hashlib
+import warnings
 from .modeling import (
     ArtifactRef,
     ContentPart,
@@ -232,8 +233,13 @@ class AgentContext(ABC):
         """Request one generation through Rust; denied operations raise AgentRuntimeError."""
 
     @abstractmethod
-    async def call_tool(self, call: dict) -> Observation:
-        """Return public feedback; transport envelopes stay inside the SDK."""
+    async def call_tool(self, call: dict, *, execute: Callable | None = None) -> Observation:
+        """Return public feedback after Worker admission.
+
+        Framework-native tools may supply execute(arguments, context), returning
+        Observation (or an awaitable). It runs locally only after admission;
+        omitting it uses the selected tool definition. Native objects stay local.
+        """
 
 
 class AgentRunner(ABC):
@@ -242,12 +248,52 @@ class AgentRunner(ABC):
             raise TypeError("AgentRunner config must be an object")
         self.config = deepcopy(config)
 
+    def prepare(
+        self, context: AgentContext, bindings: list[dict], native_factories: dict,
+        python_definitions: dict[str, ToolDefinition], workspace: str, model_id: str,
+    ) -> dict[str, ToolDefinition]:
+        """Synchronously prepare once per attempt, returning selected native tools.
+
+        Worker supplies the resolved tool bindings, selected native factories,
+        Python definitions keyed by selected name, workspace and model identity.
+        No task is bound to context yet; do not generate or execute tools here.
+        Return exactly the selected native ToolDefinitions keyed by public binding
+        name, never implementation ID. Python definitions stay Worker-owned.
+        The default returns no native tools (for example PlainAgent). Publishing
+        checks signatures only; it never calls prepare. On failure, close must
+        still release any resources acquired by this Agent.
+        """
+        return {}
+
+    def close(self):
+        """Release Agent-owned framework resources, including partial setup.
+
+        Called after tool freeze, even when setup/run fails. Must tolerate an
+        unprepared or already closed Agent. Worker still owns backend resources.
+        """
+
     @abstractmethod
     async def run(self, context: AgentContext) -> list[dict]:
         """Own the interaction loop; receive only visible capabilities."""
 
 
 class ToolExecutor(ABC):
+    """Deprecated SDK base; removed in uenv-sdk 0.2.0.
+
+    Use @tool returning Observation, or ToolDefinition for native integration.
+    The package loader does not discover ToolExecutor subclasses. This is not
+    openhands.sdk.tool.ToolExecutor, which remains the framework's own interface.
+    """
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        warnings.warn(
+            "uenv.sdk.ToolExecutor is deprecated and will be removed in 0.2.0; "
+            "use @tool returning Observation or ToolDefinition instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
     def __init__(self, config: dict):
         if not isinstance(config, dict):
             raise TypeError("ToolExecutor config must be an object")
@@ -378,4 +424,4 @@ def read_reference_text(request: ScoreInput) -> tuple[str, dict]:
 
 
 # User-defined tools use the same authoring API in independent and dataset packages.
-from .tools import tool
+from .tools import SandboxToolContext, ToolContext, ToolDefinition, tool

@@ -16,10 +16,10 @@ fn resources(memory: u64) -> Value {
     json!({"cpu_cores":1,"memory_bytes":memory,"disk_bytes":1,"process_limit":1})
 }
 fn registration() -> Value {
-    json!({"worker_id":"template","endpoint":"http://127.0.0.1:1","capacity":4,"capabilities":[],"components":[{"id":"dataset"},{"id":"agent"},{"id":"backend"}],"resource_capacity":resources(16)})
+    json!({"worker_id":"template","endpoint":"http://127.0.0.1:1","capacity":4,"capabilities":[],"datasets":["test-release"],"components":[{"id":"dataset"},{"id":"agent"},{"id":"backend"}],"resource_capacity":resources(16)})
 }
 fn plan(memory: u64) -> Value {
-    json!({"deadline_at_ms":1000000,"required_capabilities":[],"dataset_package":{"id":"dataset"},"agent":{"implementation":{"id":"agent"}},"backend":{"implementation":{"id":"backend"},"resources":resources(memory)},"tools":[]})
+    json!({"deadline_at_ms":1000000,"resolved_dataset":"test-release","required_capabilities":[],"dataset_package":{"id":"dataset"},"agent":{"implementation":{"id":"agent"}},"backend":{"implementation":{"id":"backend"},"resources":resources(memory)},"tools":[]})
 }
 fn settings() -> AutoscalingSettings {
     AutoscalingSettings {
@@ -128,7 +128,7 @@ fn pending_workers_count_as_capacity_but_do_not_double_count_when_registered() {
         additional_workers(&tasks, &[], std::slice::from_ref(&i), &registration(), now).unwrap(),
         1
     );
-    let snapshot = json!({"registration":i.registration,"heartbeat":{"active_leases":[],"available_slots":4,"draining":false},"draining":false,"seen_at_ms":now,"reservations":[],"known_leases":[]});
+    let snapshot = json!({"registration":i.registration,"heartbeat":{"preparation_ready":true,"active_leases":[],"available_slots":4,"draining":false},"draining":false,"seen_at_ms":now,"reservations":[],"known_leases":[]});
     assert_eq!(
         additional_workers(&tasks, &[snapshot], &[i], &registration(), now).unwrap(),
         1
@@ -416,7 +416,7 @@ async fn scale_down_waits_for_worker_outbox_and_does_not_adopt_manual_workers() 
     {
         let mut repo = episodes.lock().unwrap();
         repo.register_worker(&i.registration).unwrap();
-        repo.heartbeat_worker(&json!({"worker_id":i.worker_id,"available_slots":4,"active_leases":[],"draining":false,"timestamp_ms":100}),100).unwrap();
+        repo.heartbeat_worker(&json!({"worker_id":i.worker_id,"available_slots":4,"preparation_ready":true,"active_leases":[],"draining":false,"timestamp_ms":100}),100).unwrap();
         let mut manual = registration();
         manual["worker_id"] = json!("manual");
         repo.register_worker(&manual).unwrap();

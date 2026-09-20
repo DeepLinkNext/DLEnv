@@ -1,0 +1,1 @@
+{"id": "format-demo", "QUESTION": "Did treatment improve the reported outcome in this fictional study?", "CONTEXTS": ["This is fictional format-only data. The treatment group improved and the control group did not."], "final_decision": "yes"}

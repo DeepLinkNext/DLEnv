@@ -19,3 +19,5 @@ pub mod event_spool;
 #[cfg(target_os = "linux")]
 pub mod process;
 mod tool_validation;
+
+pub mod trajectory_writer;

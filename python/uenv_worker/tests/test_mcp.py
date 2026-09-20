@@ -254,7 +254,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         self.context.mcp_config
         server = self.host.mcp_server
         closed = Mock()
-        self.host.integration = SimpleNamespace(close=closed)
+        self.host.agent.close = closed
 
         async def failed_freeze():
             raise RuntimeError("freeze failed")

@@ -123,11 +123,13 @@ def model_from_envelope(model: type[UEnvModel], value: dict[str, Any]) -> UEnvMo
     return model(**deepcopy(value["data"]))
 
 
-def model_json_schema(model: type[UEnvModel], schema_id: str) -> dict[str, Any]:
-    bind_schema(model, schema_id)
+def model_json_schema(model: type[UEnvModel], schema_id: str | None = None) -> dict[str, Any]:
+    """Generate a schema; only publication with an explicit ID binds the model."""
+    if schema_id is not None:
+        bind_schema(model, schema_id)
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": schema_id,
+        **({"$id": schema_id} if schema_id is not None else {}),
         **_model_schema(model, ()),
     }
 

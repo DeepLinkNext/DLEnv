@@ -1,0 +1,166 @@
+"""Exercise small regression fixtures against real package builders and public schemas.
+
+Set UENV_WORKER_BIN to a matching built Worker for backend/config coverage.
+No service, model, network publication or production configuration is changed.
+"""
+from argparse import Namespace
+from copy import deepcopy
+import hashlib
+import importlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from uenv.sdk.data_publication import build_dataset_release, dataset_catalog
+from uenv.sdk.data_preparation import validate_bound_sample, validate_dataset_releases
+from uenv.sdk.package_loader import load_yaml
+from uenv.sdk.package_release import build_release, package_catalog, merge_catalogs
+from uenv.sdk.run_config import prepare_run
+from uenv.bridge.client import bind_installed_dataset
+
+ROOT=Path(__file__).resolve().parents[1]
+EXAMPLES=ROOT/'tests/fixtures/manual_examples'
+
+
+def module(path):
+    spec=importlib.util.spec_from_file_location(path.stem,path)
+    value=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+class ManualExamplesTests(unittest.TestCase):
+    def test_every_fixture_covers_three_contract_purposes(self):
+        packages={p.parent.name for p in (ROOT/'packages/datasets').glob('*/dataset.yaml')}
+        examples={p.parent.name for p in (EXAMPLES/'datasets').glob('*/dataset.yaml')}
+        self.assertEqual(examples,packages|{'tutorial_qa'})
+        for name in examples:
+            example=EXAMPLES/'datasets'/name
+            identity=load_yaml(example/'dataset.yaml')
+            for config,purpose in [('run','evaluation'),('collect','trajectory_collection'),('train','training')]:
+                with self.subTest(name=name,config=config):
+                    configured=load_yaml(example/(config+'.yaml'))
+                    self.assertEqual(configured['purpose'],purpose)
+                    self.assertEqual(configured['dataset'],identity)
+                    self.assertNotIn('dataset_package',configured)
+            self.assertFalse((example/'selection.yaml').exists())
+
+    def test_publication_samples_configs_and_training_contract(self):
+        worker=Path(os.environ.get('UENV_WORKER_BIN',ROOT/'target/debug/uenv-worker'))
+        if not worker.is_file():
+            self.skipTest('Build uenv-worker or set UENV_WORKER_BIN to validate backend configurations')
+        backends=json.loads(subprocess.check_output([str(worker),'--backend-index','process','docker','podman']))
+        configure=module(ROOT/'examples/scripts/configure_dataset.py').configure
+        swe=module(EXAMPLES/'scripts/make_swe_demo.py').create
+        validate_training=module(ROOT/'examples/verl/train.py').validate_example
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            agent=build_release(ROOT/'packages/agents/plain_agent',root/'agent')
+            agent_index=package_catalog(root/'agent',agent)
+            for example in sorted((EXAMPLES/'datasets').iterdir()):
+                if not example.is_dir():continue
+                with self.subTest(dataset=example.name):
+                    name=example.name
+                    package=ROOT/'examples/tutorial_qa' if name=='tutorial_qa' else ROOT/'packages/datasets'/name
+                    source=ROOT/'examples/tutorial_qa/source.jsonl' if name=='tutorial_qa' else example/'source.jsonl'
+                    artifacts=()
+                    if name.startswith('swe_'):
+                        generated=root/(name+'-source')
+                        row=swe(generated,name[4:]);source=generated/'source.jsonl'
+                        artifacts=(generated/'repository.tar',)
+                        self.assertEqual(row['base_commit'],subprocess.check_output(['git','rev-parse','HEAD'],cwd=generated/'repository',text=True).strip())
+                        self.assertEqual(row['runtime_assets'][0]['digest'],'sha256:'+hashlib.sha256(artifacts[0].read_bytes()).hexdigest())
+                        hidden=generated/'hidden.patch';hidden.write_text(row['test_patch'])
+                        subprocess.run(['git','apply',str(hidden)],cwd=generated/'repository',check=True)
+                        failed=subprocess.run([sys.executable,'-B','-c','from test_calc import test_add; test_add()'],cwd=generated/'repository',capture_output=True)
+                        self.assertNotEqual(failed.returncode,0)
+                        subprocess.run(['git','apply',str(generated/'expected.patch')],cwd=generated/'repository',check=True)
+                        # Run the exact assertion independently of pytest installation.
+                        subprocess.run([sys.executable,'-B','-c','from test_calc import test_add; test_add()'],cwd=generated/'repository',check=True)
+                    identity=load_yaml(example/'dataset.yaml')
+                    release=build_dataset_release(package,identity,source,root/name,artifact_files=artifacts)
+                    index=merge_catalogs(backends,agent_index,dataset_catalog(root/name))
+                    samples=[json.loads(line) for line in (root/name/'samples.jsonl').read_text().splitlines()]
+                    source_count=sum(bool(line.strip()) for line in source.read_text().splitlines())
+                    self.assertEqual(len(samples),source_count)
+                    snapshots=validate_dataset_releases([release])
+                    for sample in samples:
+                        validate_bound_sample(sample,release['manifest']['dataset_package'],snapshots)
+                        self.assertIn('private_data',sample)
+                    if name in ('gsm8k','olymmath','pubmedqa','scitab'):
+                        answers={'gsm8k':['#### 5','#### 3'],'olymmath':[r'\boxed{5}'],'pubmedqa':['yes'],'scitab':['supports']}
+                        score=getattr(importlib.import_module(name+'.scorer'),'score_'+name)
+                        for answer,sample in zip(answers[name],samples,strict=True):
+                            self.assertEqual(score(answer,sample['private_data']['data']).reward,1)
+                    # Build and publish use the same deterministic package identity.
+                    again=build_dataset_release(package,identity,source,root/(name+'-again'),artifact_files=artifacts)
+                    self.assertEqual(release,again)
+                    index_path=root/(name+'-index.json');index_path.write_text(json.dumps(index))
+                    args=Namespace(example=example,index=index_path,output=root/(name+'-experiment'),model_endpoint='http://127.0.0.1:9000/v1',model_id='example-model',credential_ref='',training_endpoint='http://127.0.0.1:9001/v1',training_credential_ref='training-model',backend='process',runtime_profile='tutorial',image=None)
+                    configure(args)
+                    for purpose in ('run','collect','train'):
+                        configured=load_yaml(args.output/'config'/(purpose+'.yaml'))
+                        self.assertIn('dataset',configured)
+                        self.assertNotIn('dataset_package',configured)
+                        bound,_,_=bind_installed_dataset(configured,index)
+                        resolved=prepare_run(bound,index)
+                        if purpose=='train':validate_training(resolved)
+                    self.assertFalse((args.output/'config/selection.yaml').exists())
+                    with self.assertRaises(FileExistsError):configure(args)
+                    args.output=root/(name+'-docker');args.backend='docker';args.image='unfixed:latest'
+                    with self.assertRaisesRegex(ValueError,'actual repository'):configure(args)
+                    self.assertFalse(args.output.exists())
+
+                    # Synthetic image digest is confined to this offline schema test.
+                    args.image='example.invalid/task@sha256:'+'a'*64
+                    configure(args)
+                    missing=deepcopy(index);missing['components']=[c for c in missing['components'] if 'environment' not in c['roles']]
+                    index_path.write_text(json.dumps(missing));args.output=root/(name+'-missing')
+                    with self.assertRaisesRegex(ValueError,'installed environment'):configure(args)
+                    self.assertFalse(args.output.exists())
+
+    def test_dscodebench_example_scores_the_declared_reference(self):
+        from tests.test_dscodebench_scoring import DscodebenchScoringTests
+        row=json.loads((EXAMPLES/'datasets/dscodebench/source.jsonl').read_text())
+        result=DscodebenchScoringTests().evaluate(row['ground_truth_code'],row['test_script'],row['ground_truth_code'])
+        self.assertTrue(result['passed'],result)
+        self.assertEqual(result['tests_passed'],3)
+
+    def test_swe_generator_preserves_existing_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp);(path/'keep').write_text('original')
+            with self.assertRaises(FileExistsError):module(EXAMPLES/'scripts/make_swe_demo.py').create(path,'lite')
+            self.assertEqual((path/'keep').read_text(),'original')
+
+    def test_configure_rejects_stale_template_dataset_sources(self):
+        configure=module(ROOT/'examples/scripts/configure_dataset.py').configure
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            index=root/'index.yaml';index.write_text('{}')
+            for problem in ('dataset_package','different_dataset'):
+                with self.subTest(problem=problem):
+                    example=root/problem
+                    shutil.copytree(EXAMPLES/'datasets/gsm8k',example)
+                    run=load_yaml(example/'run.yaml')
+                    if problem=='dataset_package':
+                        run['dataset_package']={'id':'datasets/gsm8k','version':'old'}
+                    else:
+                        run['dataset']={**run['dataset'],'revision':'different'}
+                    import yaml
+                    (example/'run.yaml').write_text(yaml.safe_dump(run,sort_keys=False))
+                    args=Namespace(example=example,index=index,output=root/(problem+'-out'),
+                        model_endpoint='http://127.0.0.1:9000/v1',model_id='model',credential_ref='',
+                        training_endpoint='http://127.0.0.1:9001/v1',training_credential_ref='training-model',
+                        backend='process',runtime_profile='tutorial',image=None)
+                    with self.assertRaisesRegex(ValueError,'dataset'):
+                        configure(args)
+                    self.assertFalse(args.output.exists())
+
+
+if __name__=='__main__':unittest.main()

@@ -504,37 +504,13 @@ pub fn additional_workers(
     }
     let mut bins = Vec::new();
     for s in snapshots {
-        let reg = &s["registration"];
-        let hb = &s["heartbeat"];
-        if s["draining"] == true
-            || hb.is_null()
-            || hb["draining"] == true
-            || now.saturating_sub(s["seen_at_ms"].as_u64().unwrap_or(0)) > 15000
-        {
-            continue;
+        if let Some(capacity) = super::worker_capacity::current_capacity(s, now)? {
+            bins.push(Bin {
+                registration: capacity.registration.clone(),
+                load: capacity.effective_load,
+                allocations: capacity.allocations,
+            });
         }
-        let reservations = s["reservations"].as_array().unwrap();
-        if hb["active_leases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|l| !s["known_leases"].as_array().unwrap().contains(l))
-        {
-            continue;
-        }
-        bins.push(Bin {
-            registration: reg.clone(),
-            load: (reservations.len() as u64).max(
-                reg["capacity"]
-                    .as_u64()
-                    .unwrap()
-                    .saturating_sub(hb["available_slots"].as_u64().unwrap()),
-            ),
-            allocations: reservations
-                .iter()
-                .map(|d| d["plan"]["backend"]["resources"].clone())
-                .collect(),
-        });
     }
     for i in instances
         .iter()

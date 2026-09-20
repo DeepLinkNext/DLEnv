@@ -49,6 +49,10 @@ message HubDataManifest {
   repeated ArtifactRef schemas = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 数据集版本发布】本数据使用的业务 schema；与代码发布使用同一模型生成结果\"}"];
   repeated ArtifactRef artifacts = 4 [(field_rule) = "{\"description\":\"【功能：Hub 数据集版本发布】作者上传并声明的样本附件；Hub 校验每条样本中的文件引用都属于该数据版本，按数据权限读取\"}"];
 
+  optional ResolvedComponent dataset_package = 5 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】dataset_package\"}"];
+  optional ArtifactRef execution_index = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】execution_index\"}"];
+  optional string release_format = 7 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】release_format\",\"const\":\"dataset.v1\"}"];
+
 }
 message HubSampleQuery {
   option (message_rule) = "{\"description\":\"【功能：Hub 样本读取】Bridge 指定数据集版本和样本范围；Hub 按固定顺序返回标准样本\",\"additionalProperties\":false,\"not\":{\"required\":[\"sample_ids\",\"offset\"]}}";
@@ -62,4 +66,17 @@ message HubFileQuery {
   optional ResolvedComponent package = 1 [(field_rule) = "{\"description\":\"【功能：Hub 受控文件读取】读取组件代码或 schema 时由系统填写已锁定组件；Hub 校验文件属于该组件版本\"}"];
   optional DatasetRef dataset = 2 [(field_rule) = "{\"description\":\"【功能：Hub 受控文件读取】读取样本附件时由系统填写数据集身份；Hub 校验文件属于该数据版本\"}"];
   optional ArtifactRef artifact = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 受控文件读取】调用方填写 manifest 中已有文件引用；Hub 校验摘要和归属后返回相同字节\"}"];
+}
+
+message DatasetSampleEntry {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：数据执行索引】发布时自动生成并验证\"}";
+  optional string sample_id = 1 [(required) = true, (field_rule) = "{\"description\": \"【功能：数据执行索引】sample_id\", \"minLength\": 1}"];
+  optional string task_digest = 2 [(required) = true, (field_rule) = "{\"description\": \"【功能：数据执行索引】task_digest\", \"pattern\": \"^sha256:[0-9a-f]{64}$\"}"];
+  optional string private_digest = 3 [(field_rule) = "{\"description\": \"【功能：数据执行索引】private_digest\", \"pattern\": \"^sha256:[0-9a-f]{64}$\"}"];
+  optional RuntimeSpec runtime = 4 [(field_rule) = "{\"description\": \"【功能：数据执行索引】runtime\"}"];
+}
+
+message DatasetExecutionIndex {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：数据执行索引】发布时自动生成并验证\"}";
+  repeated DatasetSampleEntry samples = 1 [(required) = true, (field_rule) = "{\"description\": \"【功能：数据执行索引】samples\", \"minItems\": 1}"];
 }

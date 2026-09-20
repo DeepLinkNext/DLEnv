@@ -89,6 +89,7 @@ impl DeploymentManager {
             let ready = snapshot.is_some_and(|s| {
                 now.saturating_sub(s["seen_at_ms"].as_u64().unwrap_or(0)) <= 15000
                     && !s["heartbeat"].is_null()
+                    && s["heartbeat"]["preparation_ready"] == true
             });
             if let Some(s) = snapshot
                 && !same_json(&s["registration"], &i.registration)?

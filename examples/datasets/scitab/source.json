@@ -1,0 +1,25 @@
+{
+  "name": "scitab",
+  "upstream": "https://github.com/XinyuanLu00/SciTab",
+  "files": [
+    {
+      "sha256": "883843572567e6e2457870c349be83dfc2392fe4d13d89317d06ccf908d21573",
+      "size_bytes": 2292807,
+      "records": 1224,
+      "path": "sci_tab.json",
+      "partition": "test"
+    }
+  ],
+  "partitions": {
+    "test": 1224
+  },
+  "selections": {
+    "test": {
+      "purpose": "evaluation",
+      "count": 1224
+    }
+  },
+  "raw_count": 1224,
+  "accepted_count": 1224,
+  "companions": []
+}

@@ -31,6 +31,27 @@ def official_tools_available():
     official_tools_available(), "Requires pinned official OpenHands tools"
 )
 class OpenHandsLocalTools(unittest.TestCase):
+    def test_partial_initialization_closes_unregistered_native_executors(self):
+        from uenv_openhands_agent.agent import OpenHandsAgent
+        from uenv.sdk.errors import RpcError
+        closed = []
+        identity = {"id":"agents/openhands", "version":"1.0.1", "digest":"sha256:" + "1" * 64}
+        binding = {"name":"bad", "implementation":{**identity,"id":"agents/openhands/tools/bad"},
+                   "native_agent":identity, "config":{"data":{}}}
+        class Factory:
+            @staticmethod
+            def create(state, **config):
+                return [SimpleNamespace(executor=SimpleNamespace(close=lambda i=i: closed.append(i)))
+                        for i in range(2)]
+        agent = OpenHandsAgent({"system_prompt":""})
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RpcError, "NATIVE_TOOL_EXPORT_MUST_BE_SINGLE"):
+                agent.prepare(SimpleNamespace(), [binding], {binding["implementation"]["id"]:Factory},
+                              {}, directory, "test-model")
+        agent.close()
+        agent.close()
+        self.assertCountEqual(closed, [0, 1])
+
     def test_native_and_python_tools_share_process_workspace_and_step(self):
         from uenv.sdk import SchemaRegistry, Observation, text_part, tool
         from uenv.worker.tool_host import ToolHost

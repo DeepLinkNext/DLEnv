@@ -73,10 +73,10 @@ fn enqueue(repo: &mut EpisodeRepository, n: usize) -> Vec<Value> {
     plans
 }
 fn worker(plan: &Value, id: &str, capacity: u64) -> Value {
-    json!({"worker_id":id,"endpoint":"http://127.0.0.1:19100","capacity":capacity,"capabilities":plan["required_capabilities"],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":resources(16.0,16)})
+    json!({"worker_id":id,"endpoint":"http://127.0.0.1:19100","capacity":capacity,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":resources(16.0,16)})
 }
 fn hb(id: &str, slots: u64) -> Value {
-    json!({"worker_id":id,"timestamp_ms":0,"available_slots":slots,"active_leases":[],"draining":false})
+    json!({"worker_id":id,"timestamp_ms":0,"available_slots":slots,"preparation_ready":true,"active_leases":[],"draining":false})
 }
 fn register(repo: &mut EpisodeRepository, plan: &Value, id: &str, capacity: u64, now: u64) {
     repo.register_worker(&worker(plan, id, capacity)).unwrap();

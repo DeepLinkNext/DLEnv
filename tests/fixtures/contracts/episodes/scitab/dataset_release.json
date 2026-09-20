@@ -1,0 +1,41 @@
+{
+  "manifest": {
+    "release_format": "dataset.v1",
+    "dataset": {
+      "id": "scitab",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "dataset_package": {
+      "id": "datasets/scitab",
+      "version": "1.0.1",
+      "digest": "sha256:e51a0a7257f0f98540ab208a969d8163f561368e22d0e704e8a4d4db503c36ab"
+    },
+    "files": [
+      {
+        "uri": "fixture.json",
+        "digest": "sha256:1548e1dc7866a8d13de3f527f2f7566c78cc6cd9a638aa8744b837e18a82bab2",
+        "size_bytes": 504,
+        "media_type": "application/json"
+      }
+    ],
+    "schemas": [],
+    "artifacts": [],
+    "execution_index": {
+      "uri": "fixture.json",
+      "digest": "sha256:938953b22260350394507bc61ffe3015e5e97c999c9635a16009ef1a074f0593",
+      "size_bytes": 220,
+      "media_type": "application/json"
+    }
+  },
+  "execution_index": {
+    "samples": [
+      {
+        "sample_id": "demo-scitab",
+        "task_digest": "sha256:1548e1dc7866a8d13de3f527f2f7566c78cc6cd9a638aa8744b837e18a82bab2",
+        "private_digest": "sha256:e1c93ff15d5c6d350d0f99fd151224e96cbc42cfc9a1c25633f77a26242a21c0"
+      }
+    ]
+  }
+}

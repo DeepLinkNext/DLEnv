@@ -8,15 +8,39 @@ from __future__ import annotations
 import inspect
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Awaitable, Callable, get_type_hints
+from typing import Awaitable, Callable, Protocol, get_type_hints
 
 from jsonschema import Draft202012Validator
 
 from . import (
     Observation,
+    Environment,
+    Session,
     UEnvModel,
     model_json_schema,
 )
+
+
+class ToolContext(Protocol):
+    """Worker's default public capabilities, with no private scoring materials.
+
+    This structural annotation does not enforce runtime authorization. Custom
+    test contexts may provide only the attributes a particular tool consumes.
+    Session and freeze are deliberately absent outside the sandbox scope.
+    """
+
+    config: dict
+    service_endpoint: str | None
+    artifacts: object
+    environment: Environment | None
+    remaining_timeout_ms: Callable[[], int]
+
+
+class SandboxToolContext(ToolContext, Protocol):
+    """Additional capabilities injected only with a sandbox Environment host."""
+
+    session: Session
+    freeze: Callable[[], None | Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -102,7 +126,7 @@ def tool(
     if hints.get("return") is not Observation:
         raise TypeError("Tool return type must be Observation")
 
-    async def execute(arguments, context) -> Observation:
+    async def execute(arguments, context: ToolContext) -> Observation:
         values = model(**arguments)
         kwargs = {name: getattr(values, name) for name in annotations}
         if "context" in signature.parameters:

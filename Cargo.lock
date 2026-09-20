@@ -3413,6 +3413,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "uenv-common",
  "uenv-contracts",
  "uuid",
 ]

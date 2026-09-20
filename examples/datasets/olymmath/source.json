@@ -1,0 +1,61 @@
+{
+  "name": "olymmath",
+  "upstream": "https://github.com/RUCAIBox/OlymMATH",
+  "files": [
+    {
+      "sha256": "1d96903b3017abd80388005ca9ad68c8074540ad6f41ee7cd92ac79cbcf5bc0a",
+      "size_bytes": 35122,
+      "records": 100,
+      "path": "OlymMATH-EN-EASY.jsonl",
+      "partition": "OlymMATH-EN-EASY"
+    },
+    {
+      "sha256": "f43b48f5569a5e6d3068e110f8ce6c5ec641ba4d6ba06d9a91a1c944526b7be4",
+      "size_bytes": 39284,
+      "records": 100,
+      "path": "OlymMATH-EN-HARD.jsonl",
+      "partition": "OlymMATH-EN-HARD"
+    },
+    {
+      "sha256": "133bf074b16702bfe938dfd1736373b0e093f460f232fb25f4c064ed948c52bc",
+      "size_bytes": 29917,
+      "records": 100,
+      "path": "OlymMATH-ZH-EASY.jsonl",
+      "partition": "OlymMATH-ZH-EASY"
+    },
+    {
+      "sha256": "f56746b739a20b3abf0c3daa3209cd2f48fc0663352bf7bdff34ae18b01fef58",
+      "size_bytes": 33859,
+      "records": 100,
+      "path": "OlymMATH-ZH-HARD.jsonl",
+      "partition": "OlymMATH-ZH-HARD"
+    }
+  ],
+  "partitions": {
+    "OlymMATH-EN-EASY": 100,
+    "OlymMATH-EN-HARD": 100,
+    "OlymMATH-ZH-EASY": 100,
+    "OlymMATH-ZH-HARD": 100
+  },
+  "selections": {
+    "OlymMATH-EN-EASY": {
+      "purpose": "evaluation",
+      "count": 100
+    },
+    "OlymMATH-EN-HARD": {
+      "purpose": "evaluation",
+      "count": 100
+    },
+    "OlymMATH-ZH-EASY": {
+      "purpose": "evaluation",
+      "count": 100
+    },
+    "OlymMATH-ZH-HARD": {
+      "purpose": "evaluation",
+      "count": 100
+    }
+  },
+  "raw_count": 400,
+  "accepted_count": 400,
+  "companions": []
+}

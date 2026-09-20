@@ -160,7 +160,10 @@
             ]
           }
         },
-        "input_digest": "sha256:8f8ccb0eb4b6f328ad5414db0344dc8b6937814054a370c0805ee1e43d936a04"
+        "input_digest": "sha256:8f8ccb0eb4b6f328ad5414db0344dc8b6937814054a370c0805ee1e43d936a04",
+        "runtime": {
+          "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }
       },
       "seed": 0,
       "sample_index": 0,
@@ -188,6 +191,15 @@
             "timeout_ms": 120000
           }
         }
+      },
+      "resolved_dataset": {
+        "dataset": {
+          "id": "swe-pro",
+          "revision": "synthetic-design-fixture-v1",
+          "split": "example",
+          "subset": ""
+        },
+        "manifest_digest": "sha256:43a361e1955aa67df951975cd75da61b7142d5f5200b40273a3db6c8cf528f62"
       }
     }
   ]

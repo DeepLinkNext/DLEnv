@@ -19,6 +19,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="uenv")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("run", help="Submit using the same Bridge CLI and RunSpec")
+    config = commands.add_parser("config", help="Validate or export public YAML/full RunSpec without submission")
+    config_ops = config.add_subparsers(dest="operation", required=True)
+    for operation in ("validate", "export"):
+        command = config_ops.add_parser(operation)
+        command.add_argument("--run", required=True, type=Path)
+        command.add_argument("--index", type=Path)
+        if operation == "export":
+            command.add_argument("--output", required=True, type=Path)
+    export = commands.add_parser("export", help="Export result JSONL, verified trajectories and authorized attachments")
+    export.add_argument("--results", required=True, type=Path)
+    export.add_argument("--endpoint", required=True)
+    export.add_argument("--index", type=Path)
+    export.add_argument("--output", required=True, type=Path)
+    export.add_argument("--attachments", action="store_true")
     package = commands.add_parser(
         "package", help="Validate, build and install immutable Python component code"
     )
@@ -88,12 +102,24 @@ def main(argv=None):
     preview.add_argument(
         "--json", action="store_true", help="输出 JSONL；默认不包含评分材料"
     )
+    data_build = data_operations.add_parser("build", help="Build a fixed code/data bundle offline")
+    data_build.add_argument("--package", required=True, type=Path)
+    data_build.add_argument("--dataset", required=True, type=Path)
+    data_build.add_argument("--source", required=True, action="append", type=Path)
+    data_build.add_argument("--normalized", action="store_true")
+    data_build.add_argument("--artifact", action="append", default=[], type=Path)
+    data_build.add_argument("--output", required=True, type=Path)
+    data_index = data_operations.add_parser("index", help="Verify an offline data bundle and export installation metadata")
+    data_index.add_argument("directory", type=Path)
+    data_resolve = data_operations.add_parser("resolve", help="Export an authorized fixed data snapshot for installation")
+    data_resolve.add_argument("--dataset", required=True, type=Path)
     data_publish = data_operations.add_parser("publish")
     data_publish.add_argument("--dataset", required=True, type=Path)
     data_publish.add_argument("--samples", action="append", type=Path)
     data_publish.add_argument("--schema", action="append", default=[], type=Path)
     data_publish.add_argument(
         "--package",
+        required=True,
         type=Path,
         help="Author dataset package; builds code and generates schemas",
     )
@@ -133,7 +159,7 @@ def main(argv=None):
         command.add_argument("--offset", type=int, default=0)
         command.add_argument("--limit", type=int, default=100)
         command.add_argument("--json", action="store_true", help="输出结构化 JSON")
-    for command in (browse, info, preview, data_publish, data_fetch, prefetch):
+    for command in (browse, info, preview, data_publish, data_fetch, prefetch, data_resolve):
         command.add_argument(
             "--hub",
             default=os.environ.get("UENV_HUB_URL"),
@@ -141,7 +167,41 @@ def main(argv=None):
             help="Hub 地址；也可用 UENV_HUB_URL 统一设置",
         )
     args = parser.parse_args(argv)
+    if args.command == "config":
+        from uenv.sdk.package_loader import load_yaml
+        from uenv.sdk.run_config import prepare_run
+        from .client import bind_installed_dataset
+
+        index = load_yaml(args.index) if args.index else None
+        run, _, _ = bind_installed_dataset(load_yaml(args.run), index)
+        resolved = prepare_run(run, index)
+        if args.operation == "export":
+            with args.output.open("x", encoding="utf-8") as stream:
+                json.dump(resolved, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                stream.write("\n")
+        print(json.dumps({"valid": True, "run_id": resolved["run_id"]}))
+        return
+    if args.command == "export":
+        from uenv.sdk.package_loader import load_yaml
+        from .client import UEnvClient
+        from .result_export import export_results
+        with UEnvClient(args.endpoint, token=os.environ.get("UENV_TOKEN"),
+                        index=load_yaml(args.index) if args.index else None) as client:
+            with args.results.open(encoding="utf-8") as source:
+                report = export_results(client, (json.loads(line) for line in source if line.strip()),
+                                        args.output, attachments=args.attachments)
+        print(json.dumps(report, ensure_ascii=False))
+        return report["exit_code"]
     if args.command == "data":
+        from uenv.sdk.package_loader import load_yaml
+        from uenv.sdk.data_publication import build_dataset_release, dataset_catalog
+        if args.operation == "build":
+            print(json.dumps(build_dataset_release(args.package, load_yaml(args.dataset), args.source, args.output,
+                normalized=args.normalized, artifact_files=args.artifact), ensure_ascii=False))
+            return
+        if args.operation == "index":
+            print(json.dumps(dataset_catalog(args.directory), ensure_ascii=False))
+            return
         from uenv.sdk.hub import HubClient
         from uenv.sdk.package_loader import load_yaml
 
@@ -204,6 +264,9 @@ def main(argv=None):
                 if not args.include_private:
                     print("评分材料默认隐藏；需要时使用 --include-private。")
             return
+        if args.operation == "resolve":
+            print(json.dumps(hub.dataset_release(load_yaml(args.dataset)), ensure_ascii=False))
+            return
         if args.operation == "publish":
             if bool(args.samples) == bool(args.source):
                 parser.error("Choose --source or --samples")
@@ -223,17 +286,6 @@ def main(argv=None):
                 )
                 print(json.dumps(result, ensure_ascii=False))
                 return
-            artifacts = [hub.upload(path) for path in args.artifact]
-            print(
-                json.dumps(
-                    hub.publish_data(
-                        load_yaml(args.dataset),
-                        args.samples,
-                        schemas=args.schema,
-                        artifacts=artifacts,
-                    )
-                )
-            )
         elif args.operation == "prefetch":
             print(
                 json.dumps(
@@ -255,7 +307,8 @@ def main(argv=None):
                 print(json.dumps(row, ensure_ascii=False))
         return
     if args.operation in {"publish", "fetch", "index", "location"}:
-        from uenv.sdk.hub import HubClient, package_catalog, package_installation
+        from uenv.sdk.hub import HubClient
+        from uenv.sdk.package_release import package_catalog, package_installation
 
         component = json.loads(args.component.read_text(encoding="utf-8"))
         if args.operation == "location":
@@ -288,4 +341,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

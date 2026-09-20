@@ -1,7 +1,7 @@
 id: agents/plain
-version: 1.0.0
+version: 1.0.1
 entrypoints:
   agent: uenv_plain_agent.agent:PlainAgent
 models:
-  agent_config: uenv://schemas/vnext/PlainAgentConfig
+  agent_config: uenv_plain_agent.models:PlainAgentConfig
 required_tool_names: []

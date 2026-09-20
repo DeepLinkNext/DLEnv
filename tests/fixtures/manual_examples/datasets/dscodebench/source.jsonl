@@ -1,0 +1,1 @@
+{"problem_id": "sum-list", "library": "python", "code_problem": "Implement solve(values) returning the sum of a list of integers.", "test_script": "def test_case_input_generator(n):\n    for i in range(n):\n        yield [i, 2, -1]\n", "ground_truth_code": "def solve(values):\n    return sum(values)\n", "num_tests": 4, "test_seed": 0, "entry_point": "solve"}

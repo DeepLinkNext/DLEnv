@@ -104,5 +104,14 @@
   "required_capabilities": [],
   "internet_access": false,
   "deadline_at_ms": 1800000300000,
-  "plan_digest": "sha256:3eb2907d1df690ca4eb90de726666529bed25860024bb21ae5c93fe76a2f832a"
+  "resolved_dataset": {
+    "dataset": {
+      "id": "pubmedqa",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "manifest_digest": "sha256:02c42f1a2e6dac5e4dca116af0b853929de73e7fff19d7270b97cc1296348cf1"
+  },
+  "plan_digest": "sha256:a89688eccc597d8ee0281df1fdd59820759007f1f96aa0211845d66464a0037a"
 }

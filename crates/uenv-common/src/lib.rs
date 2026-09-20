@@ -13,3 +13,5 @@ pub mod termination_signal;
 pub mod test_support;
 pub mod trajectory;
 pub mod validation;
+
+pub mod dataset_catalog;

@@ -57,6 +57,12 @@ impl WorkerEpisodeService {
     ) -> Result<Option<Value>> {
         self.schema.validate("DispatchRequest", dispatch)?;
         let plan = &dispatch["plan"];
+        if !self.registration["datasets"]
+            .as_array()
+            .is_some_and(|ds| ds.contains(&plan["resolved_dataset"]))
+        {
+            return Err(ControlError::new("WORKER_DATASET_UNAVAILABLE"));
+        }
         let components = self.registration["components"]
             .as_array()
             .ok_or_else(|| ControlError::new("WORKER_COMPONENTS_INVALID"))?;
@@ -158,6 +164,12 @@ impl WorkerEpisodeService {
                 continue;
             }
             let plan = &dispatch["plan"];
+            if !self.registration["datasets"]
+                .as_array()
+                .is_some_and(|ds| ds.contains(&plan["resolved_dataset"]))
+            {
+                return Err(ControlError::new("WORKER_DATASET_UNAVAILABLE"));
+            }
             self.ledger
                 .lock()
                 .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
@@ -272,7 +284,7 @@ impl WorkerEpisodeService {
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
             .unfinished()?;
         Ok(
-            serde_json::json!({"worker_id":self.registration["worker_id"],"timestamp_ms":SystemClock.unix_time_ms(),"active_leases":unfinished.iter().map(|d|d["lease"]["lease_id"].clone()).collect::<Vec<_>>(),"available_slots":u64_field(&self.registration,"capacity")?.saturating_sub(unfinished.len() as u64),"draining":false}),
+            serde_json::json!({"worker_id":self.registration["worker_id"],"timestamp_ms":SystemClock.unix_time_ms(),"active_leases":unfinished.iter().map(|d|d["lease"]["lease_id"].clone()).collect::<Vec<_>>(),"available_slots":u64_field(&self.registration,"capacity")?.saturating_sub(unfinished.len() as u64),"draining":false,"preparation_ready":true}),
         )
     }
 }
