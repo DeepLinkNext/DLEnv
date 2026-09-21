@@ -2,7 +2,7 @@
 
 - [全部已集成数据集的完整示例](datasets/README.md)：按原始训练/评测划分使用完整数据。
 - [VeRL 训练入口](verl/README.md)：真实模型采样、UEnv 评分与参数更新，默认完整 epoch。
-- `quickstart/`：部署后的两条原创题连通性检查，不是完整 GSM8K benchmark。
+- `quickstart/`：评测、轨迹采集和训练的配置模板，数据身份需填写实际准备结果。
 - `tutorial_qa/`、`tutorial_agent/`、`tutorial_tools/`：自定义环境、智能体、工具的开发模板。
 - `scripts/`：快速入门与手动部署辅助脚本。
 

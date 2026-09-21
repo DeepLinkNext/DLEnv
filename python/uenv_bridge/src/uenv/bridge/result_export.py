@@ -10,7 +10,7 @@ def export_results(client, results, output, *, attachments=False):
     """Create a new archive directory. Record partial/failed episodes independently.
 
     O(events + references) work per episode; digest sets only deduplicate within
-    that episode, never bypass another episode's authorization check.
+    that episode, preserve each episode's file-reference checks.
     """
     root = Path(output).absolute()
     root.mkdir(mode=0o700, parents=True, exist_ok=False)

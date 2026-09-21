@@ -1,8 +1,6 @@
-//! Authentication and audit integration tests using the real SQLite migrations.
-use uenv_contracts::hub_http::Role;
+//! Audit integration tests using the real SQLite migrations.
 use uenv_hub::SqliteStore;
 use uenv_hub::domain::models::NewAuditEntry;
-use uenv_hub::domain::models::NewToken;
 use uenv_hub::infrastructure::db::DbConfig;
 use uenv_hub::infrastructure::db::connect;
 async fn store() -> SqliteStore {
@@ -12,29 +10,6 @@ async fn store() -> SqliteStore {
         create_if_missing: true,
     };
     SqliteStore::new(connect(&cfg).await.unwrap())
-}
-
-#[tokio::test]
-async fn token_lifecycle() {
-    let s = store().await;
-    let created = s
-        .create_token(NewToken {
-            name: "ci".into(),
-            owner: Some("alice".into()),
-            role: Role::Publisher,
-            namespaces: vec!["default".into()],
-            expires_at: None,
-        })
-        .await
-        .unwrap();
-
-    let principal = s.authenticate(&created.token).await.unwrap();
-    assert!(principal.is_some());
-    let principal = principal.unwrap();
-    assert_eq!(principal.role, Role::Publisher);
-
-    s.revoke_token(created.id).await.unwrap();
-    assert!(s.authenticate(&created.token).await.unwrap().is_none());
 }
 
 #[tokio::test]

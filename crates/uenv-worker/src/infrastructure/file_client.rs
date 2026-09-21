@@ -8,18 +8,16 @@ type Client = pb::control_plane_service_client::ControlPlaneServiceClient<Channe
 fn status(error: ControlError) -> Status {
     Status::failed_precondition(error.code)
 }
-fn request<T>(value: T, token: &str) -> Result<Request<T>, Status> {
+fn request<T>(value: T, worker_id: &str) -> Request<T> {
     let mut request = Request::new(value);
-    request.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {token}")
-            .parse()
-            .map_err(|_| Status::internal("INVALID_WORKER_TOKEN"))?,
+    request.metadata_mut().insert_bin(
+        "x-uenv-worker-id-bin",
+        tonic::metadata::MetadataValue::from_bytes(worker_id.as_bytes()),
     );
-    Ok(request)
+    request
 }
 pub async fn connect(endpoint: &str) -> Result<Client, Status> {
-    let channel = tonic::transport::Endpoint::from_shared(endpoint.to_owned())
+    let channel = uenv_common::configuration::grpc_endpoint(endpoint.to_owned())
         .map_err(|_| Status::invalid_argument("INVALID_SERVER_ENDPOINT"))?
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(300))
@@ -39,7 +37,7 @@ fn file_request(
 
 pub async fn download_inputs(
     endpoint: &str,
-    token: &str,
+    worker_id: &str,
     root: PathBuf,
     dispatch: &Value,
     schema: &ContractSchema,
@@ -71,7 +69,7 @@ pub async fn download_inputs(
         }
         let message = file_request(&dispatch["plan"], &dispatch["lease"], &reference, schema)?;
         let mut stream = client
-            .read_input_file(request(message, token)?)
+            .read_input_file(request(message, worker_id))
             .await?
             .into_inner();
         let path = root.clone();
@@ -103,7 +101,7 @@ pub async fn download_inputs(
 
 pub async fn upload_result_files(
     client: &mut Client,
-    token: &str,
+    worker_id: &str,
     root: PathBuf,
     report: &Value,
     schema: Arc<ContractSchema>,
@@ -151,8 +149,8 @@ pub async fn upload_result_files(
             Duration::from_secs(300),
             client.upload_result_file(request(
                 tokio_stream::wrappers::ReceiverStream::new(receiver),
-                token,
-            )?),
+                worker_id,
+            )),
         )
         .await
         .map_err(|_| Status::deadline_exceeded("FILE_UPLOAD_TIMEOUT"))??

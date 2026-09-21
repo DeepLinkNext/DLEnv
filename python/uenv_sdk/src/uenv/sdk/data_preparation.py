@@ -161,7 +161,7 @@ def validate_dataset_releases(releases, registry=None):
 def validate_bound_sample(sample, component, releases, runtime=None, *, scoring=True):
     release = releases.get(canonical_bytes(sample["task"]["dataset"]))
     if release is None:
-        raise ValueError("DATASET_RELEASE_NOT_INSTALLED: install the fixed publication first")
+        raise ValueError("DATASET_RELEASE_NOT_INSTALLED: resolve the selected publication metadata first")
     if any(release["manifest"]["dataset_package"].get(k) != v for k, v in component.items()):
         raise ValueError("DATASET_PACKAGE_MISMATCH")
     actual = sample_entry(sample)

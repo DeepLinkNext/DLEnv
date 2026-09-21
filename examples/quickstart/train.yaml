@@ -1,8 +1,8 @@
 purpose: training
 dataset:
-  id: tutorial-gsm8k
-  revision: demo-v1
-  split: test
+  id: REPLACE_WITH_DATASET_ID
+  revision: REPLACE_WITH_DATA_REVISION
+  split: train
   subset: ''
 environment: {}
 agent:
@@ -30,7 +30,7 @@ backend:
 model:
   endpoint: http://127.0.0.1:9001/v1
   model_id: REPLACE_WITH_YOUR_MODEL
-  credential_ref: training-model
+  credential_ref: ""
   source: real
   generation:
     temperature: 1

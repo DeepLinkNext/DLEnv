@@ -19,7 +19,7 @@ pub struct WorkerEpisodeService {
     schema: Arc<ContractSchema>,
     registration: Value,
     epoch: u64,
-    key: Vec<u8>,
+
     ledger: Mutex<WorkerLedger>,
     files: PathBuf,
     cleanup_gate: Mutex<()>,
@@ -29,19 +29,16 @@ impl WorkerEpisodeService {
         schema: Arc<ContractSchema>,
         registration: Value,
         epoch: u64,
-        key: Vec<u8>,
+
         ledger: WorkerLedger,
         files: PathBuf,
     ) -> Result<Self> {
         schema.validate("WorkerRegistration", &registration)?;
-        if key.len() < 32 {
-            return Err(ControlError::new("DISPATCH_KEY_TOO_SHORT"));
-        }
         Ok(Self {
             schema,
             registration,
             epoch,
-            key,
+
             ledger: Mutex::new(ledger),
             files,
             cleanup_gate: Mutex::new(()),
@@ -100,7 +97,6 @@ impl WorkerEpisodeService {
         if !ledger.claim(
             dispatch,
             &self.schema,
-            &self.key,
             string(&self.registration, "worker_id")?,
             self.epoch,
             SystemClock.unix_time_ms(),
@@ -135,7 +131,6 @@ impl WorkerEpisodeService {
             .abort_unclaimed(
                 dispatch,
                 &self.schema,
-                &self.key,
                 string(&self.registration, "worker_id")?,
                 self.epoch,
                 SystemClock.unix_time_ms(),

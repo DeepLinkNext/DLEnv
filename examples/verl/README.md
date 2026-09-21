@@ -11,21 +11,21 @@
 输入：
 
 - `run.yaml`：公共配置或完整 RunSpec；`purpose: training`，`model.source: real`，真实 `model_id` 与可达 `/v1` 端点、明确端口、credential_ref；`training.parallel_mode: sync`、`version_policy: fixed_episode`、`require_token_trace: true`。初始 `requested_policy_version: policy-0`；每轮训练器从真实已加载模型版本生成新的 run_id 和策略版本。
-- `catalog.json`：实际安装的包与数据索引，含 schema。不能用未发布演示身份替代实际包。
+- `UENV_HUB_URL`：已发布组件与数据的 Hub 地址，Bridge 据此获取 Schema。
 - `samples.jsonl`：用现有 Hub `data fetch` 或 `prepare_hub()` 获取的标准 `{task, private_data?}` 行，保留原列，不重新拼接数据集 prompt 或奖励。含附件的数据先经过 `prepare_hub()` 上传授权输入材料。
 - 模型目录：本地文本因果模型与带 chat_template/EOS 的 tokenizer；tokenizer 身份按实际词表、特殊 token 与模板计算。
 
 ```bash
 python -m pip install -r examples/verl/requirements.txt
 # 再安装本次构建的 uenv_sdk / uenv_bridge wheel。
-uenv config validate --run run.yaml --index catalog.json
+uenv config validate --run run.yaml
 python examples/verl/train.py --endpoint https://server.example:19000 \
-  --run run.yaml --index catalog.json --samples samples.jsonl \
+  --run run.yaml --samples samples.jsonl \
   --model /models/local-instruct --output training-run-1 --epochs 1 --batch-size 2 \
   --bind 0.0.0.0 --tls-certificate /private/model.crt --tls-key /private/model.key
 ```
 
-`UENV_TOKEN` 是 Server 客户端凭据；`UENV_MODEL_TOKEN` 是网关凭据，须与 Worker 按 RunSpec 的 credential_ref 解析出的值一致。Worker 必须能访问 RunSpec 中的模型地址，远程网关强制 TLS；不要将这些凭据写入示例文件。模型地址不被示例偷偷覆盖，`--bind` 只选择本地监听网卡。
+训练网关无需访问令牌，`credential_ref` 留空。Worker 必须能访问 RunSpec 中的模型地址，远程网关强制 TLS。模型地址不被示例偷偷覆盖，`--bind` 只选择本地监听网卡。
 
 模型生成和更新共用锁：生成结束前不切换权重，版本在成功优化器步骤后递增。取消传播到 UEnv 本批 episode，Torch 在途计算完成后再关闭网关。日志 `steps.jsonl` 记录实际采样版本、奖励、损失、梯度范数及更新版本；末尾保存模型和 tokenizer。至少运行两轮，确认第二轮使用新版本；梯度为零不能用作权重实际改变的证据。
 

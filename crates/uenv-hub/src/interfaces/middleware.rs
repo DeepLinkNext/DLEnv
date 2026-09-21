@@ -1,21 +1,17 @@
-//! HTTP middleware: request-id + metrics + tracing (S9) and auth/RBAC (S3).
+//! HTTP middleware: request IDs, metrics, tracing and per-IP rate limits.
 
 use crate::application::state::AppState;
 use crate::interfaces::errors::ApiError;
 use crate::interfaces::errors::ApiResult;
 use crate::interfaces::errors::REQUEST_ID;
 use axum::extract::ConnectInfo;
-use axum::extract::FromRequestParts;
 use axum::extract::State;
 use axum::http::HeaderValue;
 use axum::http::Request;
-use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::Response;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
-use uenv_contracts::hub_http::Role;
-use uenv_contracts::hub_http::TokenInfo;
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
 
@@ -75,108 +71,86 @@ pub async fn request_context(mut req: Request<axum::body::Body>, next: Next) -> 
     response
 }
 
-fn extract_token(parts: &axum::http::HeaderMap) -> Option<String> {
-    if let Some(auth) = parts.get(axum::http::header::AUTHORIZATION)
-        && let Ok(s) = auth.to_str()
-        && let Some(rest) = s.strip_prefix("Bearer ")
-    {
-        return Some(rest.trim().to_string());
-    }
-    if let Some(t) = parts.get("x-api-token")
-        && let Ok(s) = t.to_str()
-    {
-        return Some(s.trim().to_string());
-    }
-    None
-}
-
-/// Authentication + per-token rate limiting. Runs only on the protected API
-/// router. On success a [`TokenInfo`] principal is injected into the request
-/// extensions for handlers / the [`Principal`] extractor to read.
-pub async fn auth(
+/// Keep request throttling independent of caller credentials.
+pub async fn rate_limit(
     State(state): State<AppState>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
-    mut req: Request<axum::body::Body>,
+    req: Request<axum::body::Body>,
     next: Next,
 ) -> ApiResult<Response> {
-    let token = extract_token(req.headers());
-
-    let principal: Option<TokenInfo> = match &token {
-        Some(t) => state.store.authenticate(t).await?,
-        None => None,
-    };
-
-    let principal = match principal {
-        Some(p) => p,
-        None => {
-            if state.config.auth.require_token {
-                return Err(ApiError::unauthorized(
-                    "missing or invalid API token (use 'Authorization: Bearer <token>')",
-                ));
-            }
-            // Open mode: synthesize an admin principal so RBAC passes.
-            TokenInfo {
-                id: 0,
-                name: "anonymous".into(),
-                owner: None,
-                role: Role::Admin,
-                namespaces: vec!["*".into()],
-            }
-        }
-    };
-
-    // Rate-limit key: token id when known, else client IP.
-    let key = if principal.id != 0 {
-        format!("tok:{}", principal.id)
-    } else {
-        connect_info
-            .map(|ci| format!("ip:{}", ci.0.ip()))
-            .unwrap_or_else(|| "anon".to_string())
-    };
+    let key = connect_info
+        .map(|ci| {
+            client_ip(
+                ci.0.ip(),
+                req.headers(),
+                &state.config.rate_limit.trusted_proxies,
+            )
+            .to_string()
+        })
+        .unwrap_or_else(|| "local".into());
     if !state.rate_limiter.check(&key) {
         return Err(ApiError::rate_limited());
     }
-
-    req.extensions_mut().insert(principal);
     Ok(next.run(req).await)
 }
 
-/// Extractor exposing the authenticated principal to handlers.
-pub struct Principal(pub TokenInfo);
-
-#[axum::async_trait]
-impl<S> FromRequestParts<S> for Principal
-where
-    S: Send + Sync,
-{
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        parts
-            .extensions
-            .get::<TokenInfo>()
-            .cloned()
-            .map(Principal)
-            .ok_or_else(|| ApiError::unauthorized("authentication required"))
+/// Walk from the verified peer towards the client, stopping at the first
+/// untrusted hop. Invalid forwarding data falls back to the actual peer.
+fn client_ip(peer: IpAddr, headers: &axum::http::HeaderMap, trusted: &[IpAddr]) -> IpAddr {
+    if !trusted.contains(&peer) {
+        return peer;
     }
+    let mut forwarded = Vec::new();
+    for header in headers.get_all("x-forwarded-for") {
+        let Ok(value) = header.to_str() else {
+            return peer;
+        };
+        for address in value.split(',') {
+            let Ok(address) = address.trim().parse::<IpAddr>() else {
+                return peer;
+            };
+            forwarded.push(address);
+        }
+    }
+    let mut address = peer;
+    for hop in forwarded.into_iter().rev() {
+        if !trusted.contains(&address) {
+            break;
+        }
+        address = hop;
+    }
+    address
 }
 
-fn role_rank(role: Role) -> u8 {
-    match role {
-        Role::Reader => 1,
-        Role::Publisher => 2,
-        Role::Admin => 3,
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Ensure the principal has at least `min` role.
-pub fn ensure_role(principal: &TokenInfo, min: Role) -> ApiResult<()> {
-    if role_rank(principal.role) >= role_rank(min) {
-        Ok(())
-    } else {
-        Err(ApiError::forbidden(format!(
-            "requires role '{:?}' or higher",
-            min
-        )))
+    #[test]
+    fn forwarded_addresses_require_a_trusted_chain() {
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let proxy: IpAddr = "127.0.0.2".parse().unwrap();
+        let client: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        assert_eq!(client_ip(peer, &headers, &[peer]), peer);
+        headers.insert(
+            "x-forwarded-for",
+            "198.51.100.9, 192.0.2.1, 127.0.0.2".parse().unwrap(),
+        );
+        assert_eq!(client_ip(peer, &headers, &[]), peer);
+        assert_eq!(client_ip(peer, &headers, &[peer]), proxy);
+        assert_eq!(client_ip(peer, &headers, &[peer, proxy]), client);
+        headers.insert("x-forwarded-for", "invalid, 192.0.2.1".parse().unwrap());
+        assert_eq!(client_ip(peer, &headers, &[peer]), peer);
+        headers.insert("x-forwarded-for", "2001:db8::1".parse().unwrap());
+        assert_eq!(
+            client_ip(peer, &headers, &[peer]),
+            "2001:db8::1".parse::<IpAddr>().unwrap()
+        );
+        headers.append("x-forwarded-for", "127.0.0.2".parse().unwrap());
+        assert_eq!(
+            client_ip(peer, &headers, &[peer, proxy]),
+            "2001:db8::1".parse::<IpAddr>().unwrap()
+        );
     }
 }

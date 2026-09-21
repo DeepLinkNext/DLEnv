@@ -27,13 +27,13 @@ class FullDatasetExamplesTests(unittest.TestCase):
         cls.trainer = module(ROOT / "examples/verl/train.py")
 
     def test_configure_output_executes_evaluation_and_training_with_fixed_identity(self):
-        from uenv.sdk.data_publication import build_dataset_release, dataset_catalog
-        from uenv.sdk.package_release import build_release, package_catalog, merge_catalogs
+        from uenv.sdk.data_publication import build_dataset_release, publish_dataset_release
+        from uenv.sdk.package_release import build_release
         from uenv.sdk.package_loader import load_yaml
-        worker = Path(os.environ.get("UENV_WORKER_BIN", ROOT / "target/debug/uenv-worker"))
-        if not worker.is_file():
-            self.skipTest("Requires matching Worker backend index")
-        backends = json.loads(subprocess.check_output([str(worker), "--backend-index", "process"]))
+        from tests.dataset_fixtures import publication_hub
+        hub_binary = Path(os.environ.get("UENV_SERVICE_BIN_DIR", ROOT / "target/debug")) / "uenv-hub"
+        if not hub_binary.is_file():
+            self.skipTest("Requires actual Hub binary")
         example = self.example
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -41,46 +41,47 @@ class FullDatasetExamplesTests(unittest.TestCase):
             identity = load_yaml(fixture / "dataset.yaml")
             snapshot = build_dataset_release(ROOT / "packages/datasets/gsm8k", identity, fixture / "source.jsonl", root / "bundle")
             agent = build_release(ROOT / "packages/agents/plain_agent", root / "agent")
-            index = merge_catalogs(backends, package_catalog(root / "agent", agent), dataset_catalog(root / "bundle"))
             rows = [json.loads(line) for line in (root / "bundle/samples.jsonl").read_bytes().splitlines()]
             ids = [row["task"]["sample_id"] for row in rows]
-            example.write(root / "report.json", {"name": "gsm8k", "package_version": snapshot["manifest"]["dataset_package"]["version"]})
+            example.write(root / "report.json", {"name":"gsm8k", "package_version":snapshot["manifest"]["dataset_package"]["version"]})
             example.write(root / "dataset.json", identity)
-            example.write(root / "index.json", index)
-            hub = Mock()
-            hub.dataset_release.return_value = snapshot
-            client = Mock()
-            client.prepare_hub.return_value = {"episodes": rows}
-            client.evaluate_prepared.return_value = {"execution_status_counts": {"completed": len(rows)}, "scored_episodes": len(rows), "mean_reward": 1, "score_errors": 0, "episodes": len(rows)}
-            manager = Mock()
-            manager.__enter__ = Mock(return_value=client)
-            manager.__exit__ = Mock(return_value=False)
-            for purpose, command in (("evaluation", "evaluate"), ("training", "training-input")):
-                with self.subTest(purpose=purpose):
-                    example.write(root / "selections.json", {"selected": {"purpose": purpose, "count": len(ids), "sample_ids": ids}})
-                    run_path = root / (purpose + ".yaml")
-                    example.configure(Namespace(prepared=root, split="selected", backend="process", runtime_profile="test",
-                        index=root / "index.json", model_endpoint="http://127.0.0.1:9000/v1", model_id="test", credential_ref="", image=None, output=run_path))
-                    configured = load_yaml(run_path)
-                    self.assertNotIn("dataset_package", configured)
-                    self.assertEqual(configured["dataset"]["sample_ids"], ids)
-                    args = Namespace(command=command, prepared=root, split="selected", run=run_path, index=root / "index.json", output=root / purpose, page_size=100, batch_size=10, timeout=600, seed=0)
-                    with patch.dict("os.environ", {"UENV_HUB_URL": "unused", "UENV_HUB_TOKEN": "unused", "UENV_ENDPOINT": "unused", "UENV_TOKEN": "unused"}), patch("uenv.sdk.hub.HubClient", return_value=hub), patch("uenv.bridge.UEnvClient", return_value=manager):
-                        example.execute(args)
-                    submitted = client.prepare_hub.call_args.args[0]
-                    self.assertNotIn("dataset_package", submitted)
-                    self.assertEqual(submitted["dataset"]["sample_ids"], ids)
-                    self.assertEqual(example.read(args.output / "summary.json")["samples"], len(ids))
-                    if purpose == "training":
-                        self.assertEqual([json.loads(line) for line in (args.output / "samples.jsonl").read_text().splitlines()], rows)
-                    bad = load_yaml(run_path)
-                    bad["dataset"]["revision"] = "changed"
-                    example.write(run_path, bad)
-                    args.output = root / (purpose + "-bad")
-                    with patch("uenv.sdk.hub.HubClient") as network, self.assertRaises(ValueError):
-                        example.execute(args)
-                    network.assert_not_called()
-                    self.assertFalse(args.output.exists())
+            with publication_hub(root, hub_binary) as hub, patch.dict("os.environ", {
+                    "UENV_HUB_URL":hub.origin.geturl(),
+                    "UENV_ENDPOINT":"http://localhost:1"}):
+                publish_dataset_release(hub, root / "bundle")
+                hub.publish_package(root / "agent", agent)
+                client = Mock()
+                client.prepare_hub.return_value = {"episodes":rows}
+                client.evaluate_prepared.return_value = {"execution_status_counts":{"completed":len(rows)},
+                    "scored_episodes":len(rows), "mean_reward":1, "score_errors":0, "episodes":len(rows)}
+                manager = Mock()
+                manager.__enter__ = Mock(return_value=client)
+                manager.__exit__ = Mock(return_value=False)
+                for purpose, command in (("evaluation", "evaluate"), ("training", "training-input")):
+                    with self.subTest(purpose=purpose):
+                        example.write(root / "selections.json", {"selected":{"purpose":purpose, "count":len(ids), "sample_ids":ids}})
+                        run_path = root / (purpose + ".yaml")
+                        example.configure(Namespace(prepared=root, split="selected", backend="process", runtime_profile="test",
+                            model_endpoint="http://127.0.0.1:9000/v1", model_id="test", credential_ref="", image=None, output=run_path))
+                        configured = load_yaml(run_path)
+                        self.assertNotIn("dataset_package", configured)
+                        self.assertEqual(configured["dataset"]["sample_ids"], ids)
+                        args = Namespace(command=command, prepared=root, split="selected", run=run_path, output=root / purpose, page_size=100, batch_size=10, timeout=600, seed=0)
+                        with patch("uenv.bridge.UEnvClient", return_value=manager):
+                            example.execute(args)
+                        submitted = client.prepare_hub.call_args.args[0]
+                        self.assertNotIn("dataset_package", submitted)
+                        self.assertEqual(submitted["dataset"]["sample_ids"], ids)
+                        self.assertEqual(example.read(args.output / "summary.json")["samples"], len(ids))
+                        if purpose == "training":
+                            self.assertEqual([json.loads(line) for line in (args.output / "samples.jsonl").read_text().splitlines()], rows)
+                        configured["dataset"]["revision"] = "changed"
+                        example.write(run_path, configured)
+                        args.output = root / (purpose + "-bad")
+                        with patch("uenv.sdk.hub.HubClient") as network, self.assertRaises(ValueError):
+                            example.execute(args)
+                        network.assert_not_called()
+                        self.assertFalse(args.output.exists())
 
     def test_every_integrated_dataset_and_only_real_training_partitions(self):
         names = {p.parent.name for p in (ROOT / "packages/datasets").glob("*/dataset.yaml")}
@@ -197,14 +198,13 @@ class FullDatasetExamplesTests(unittest.TestCase):
             example.write(root / "dataset.json", identity)
             run["dataset"] = {**identity, "sample_ids": ids}
             example.write(root / "run.json", run)
-            example.write(root / "catalog.json", {})
-            args = Namespace(command="evaluate", prepared=root, split="test", run=root / "run.json", index=root / "catalog.json", output=root / "output", page_size=1000, batch_size=10, timeout=600, seed=0)
-            def bind(config, index):
+            args = Namespace(command="evaluate", prepared=root, split="test", run=root / "run.json", output=root / "output", page_size=1000, batch_size=10, timeout=600, seed=0)
+            def resolve(config, hub):
                 value = dict(config)
                 selected = value.pop("dataset")
                 value["dataset_package"] = snapshot["manifest"]["dataset_package"]
-                return value, {k: selected[k] for k in ("id", "revision", "split", "subset")}, selected.get("sample_ids")
-            with patch.dict("os.environ", {"UENV_HUB_URL": "unused", "UENV_HUB_TOKEN": "unused", "UENV_ENDPOINT": "unused", "UENV_TOKEN": "unused"}), patch("uenv.sdk.hub.HubClient", Hub), patch("uenv.bridge.UEnvClient", Client), patch("uenv.sdk.run_config.prepare_run", lambda config, index: config), patch("uenv.bridge.client.bind_installed_dataset", bind):
+                return value, {}
+            with patch.dict("os.environ", {"UENV_HUB_URL": "unused", "UENV_ENDPOINT": "unused"}), patch("uenv.sdk.hub.HubClient", Hub), patch("uenv.bridge.UEnvClient", Client), patch("uenv.bridge.client.resolve_hub_run", resolve):
                 example.execute(args)
             self.assertEqual(calls, ids)
             result = example.read(root / "output/summary.json")

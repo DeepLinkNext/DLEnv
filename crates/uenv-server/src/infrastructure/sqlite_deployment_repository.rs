@@ -228,11 +228,6 @@ impl DeploymentRepository for SqliteDeploymentRepository {
                 location,
                 template: config.worker().clone(),
                 registration: reg,
-                token: format!(
-                    "{}{}",
-                    uuid::Uuid::new_v4().simple(),
-                    uuid::Uuid::new_v4().simple()
-                ),
                 state: InstanceState::Starting,
                 created_at_ms: now,
                 idle_since_ms: None,

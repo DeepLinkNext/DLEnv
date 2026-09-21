@@ -4,29 +4,14 @@ use crate::infrastructure::sqlite_repository::SqliteEpisodeRepository;
 use crate::interfaces::control_grpc::ControlGrpc;
 use crate::interfaces::control_grpc::ControlPlane;
 use crate::interfaces::episode_grpc::EpisodeGrpc;
-use crate::interfaces::episode_grpc::PrincipalResolver;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
-use tonic::Status;
-use tonic::metadata::MetadataMap;
 use tonic::transport::Identity;
 use tonic::transport::Server;
 use tonic::transport::ServerTlsConfig;
 use uenv_common::catalog_loader::InstalledCatalog;
-use uenv_contracts::auth;
 use uenv_contracts::protocol as pb;
 
-struct Clients(BTreeMap<String, String>);
-impl PrincipalResolver for Clients {
-    fn resolve(&self, metadata: &MetadataMap) -> Result<String, Status> {
-        self.0
-            .iter()
-            .find_map(|(id, token)| auth::authenticate(metadata, token).ok().map(|_| id.clone()))
-            .ok_or_else(|| Status::unauthenticated("CLIENT_IDENTITY_REQUIRED"))
-    }
-}
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     let maintenance = args
@@ -35,18 +20,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let apply = args.get(4).is_some_and(|s| s == "--apply");
     let check = args.len() == 4 && args[3] == "--check-config";
     if args.get(1).is_none_or(|s| s != "--config")
-        || !(args.len() == 3 || check || (maintenance && (args.len() == 4 || (apply && args.len() == 5))))
+        || !(args.len() == 3
+            || check
+            || (maintenance && (args.len() == 4 || (apply && args.len() == 5))))
     {
         eprintln!(
-            "Usage: uenv-server --config <deployment.json> [--check-config | --prune-expired-trajectories [--apply]]\nThis executable serves only the unified uenv.v1 protocol."
+            "Usage: uenv-server --config <deployment.yaml> [--check-config | --prune-expired-trajectories [--apply]]\nThis executable serves only the unified uenv.v1 protocol."
         );
         std::process::exit(2);
     }
-    let config: crate::config::DeploymentSettings =
-        serde_json::from_slice(&std::fs::read(&args[2])?)?;
+    let mut config: crate::config::DeploymentSettings =
+        serde_yaml::from_slice(&std::fs::read(&args[2])?)?;
+    if let Some(root) = uenv_common::configuration::installation_root()? {
+        config.resolve_paths(&root);
+    }
     config.validate_unified()?;
     if check {
-        println!("Configuration types and deployment constraints valid; files, credentials, runtime and cluster readiness not checked");
+        println!(
+            "Configuration types and deployment constraints valid; files, credentials, runtime and cluster readiness not checked"
+        );
         return Ok(());
     }
     let repository = SqliteEpisodeRepository::open(&config.database, config.queue_capacity)?;
@@ -68,43 +60,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         &repository.storage_identity()?,
     )?;
     let termination = uenv_common::termination_signal::signal()?;
-    let tokens: Vec<_> = config
-        .clients
-        .values()
-        .chain(config.workers.values())
-        .collect();
-    if tokens.iter().any(|t| t.len() < 32)
-        || tokens.iter().collect::<BTreeSet<_>>().len() != tokens.len()
-    {
-        return Err("Tokens must be distinct and at least 32 bytes".into());
-    }
-    let metrics_token = if let Some(settings) = &config.metrics {
-        let token = std::fs::read_to_string(&settings.token_file)?
-            .trim()
-            .to_owned();
-        if token.len() < 32 || tokens.contains(&&token) {
-            return Err("Metrics token must be distinct and at least 32 bytes".into());
-        }
-        Some(token)
-    } else {
-        None
-    };
     if config.queue_capacity == 0 {
         return Err("queue_capacity must be positive".into());
     }
     if !config.listen.ip().is_loopback() && config.tls.is_none() {
         return Err("Non-loopback listeners require TLS".into());
     }
-    let installed = InstalledCatalog::load(&config.catalog)?;
+    let installed = InstalledCatalog::default();
     let (schema, catalog) = installed.resolve()?;
-    let app = Arc::new(EpisodeApplication::new(
-        Arc::new(schema),
-        catalog,
-        installed.dataset_catalog()?,
-        installed.agent_profiles,
-        repository,
-        config.files,
-    )?);
+    let app = Arc::new(
+        EpisodeApplication::new(
+            Arc::new(schema),
+            catalog,
+            installed.dataset_catalog()?,
+            installed.agent_profiles,
+            repository,
+            config.files,
+        )?
+        .with_metadata(config.metadata.clone()),
+    );
     let deployments: crate::domain::ports::SharedDeploymentRepository =
         Arc::new(std::sync::Mutex::new(Box::new(
             crate::infrastructure::sqlite_deployment_repository::SqliteDeploymentRepository::open(
@@ -112,14 +86,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             )?,
         )));
     let control = Arc::new(
-        ControlPlane::new(
-            app.clone(),
-            config.workers,
-            std::fs::read(&config.dispatch_key_file)?,
-            config.epoch,
-            config.scheduler.strategy,
-        )?
-        .with_managed(deployments.clone()),
+        ControlPlane::new(app.clone(), config.epoch, config.scheduler.strategy)?
+            .with_managed(deployments.clone()),
     );
     let autoscaler = if config.autoscaling.enabled {
         let deployment = config.deployment.clone().ok_or("deployment required")?;
@@ -136,11 +104,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err("active managed Workers use another deployment provider".into());
         }
         let worker = deployment.worker();
-        let worker_catalog = InstalledCatalog::load(std::path::Path::new(
-            worker.config["catalog"]
-                .as_str()
-                .ok_or("Worker catalog required")?,
-        ))?;
+        let worker_catalog =
+            crate::application::episode_service::worker_metadata(&config.metadata, &worker.config)?;
         worker_catalog.resolve()?;
         let registration = serde_json::json!({"worker_id":"managed-template","endpoint":"http://127.0.0.1:1",
             "capacity":worker.config["capacity"],"capabilities":worker.config["capabilities"],
@@ -179,7 +144,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let metrics = if let Some(settings) = config.metrics {
         Some((
             tokio::net::TcpListener::bind(settings.listen).await?,
-            crate::interfaces::metrics_http::router(app.repository.clone(), metrics_token.unwrap()),
+            crate::interfaces::metrics_http::router(app.repository.clone()),
         ))
     } else {
         None
@@ -246,7 +211,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             server
                 .add_service(health_service)
                 .add_service(pb::episode_service_server::EpisodeServiceServer::new(
-                    EpisodeGrpc::new(app, Arc::new(Clients(config.clients))),
+                    EpisodeGrpc::new(app),
                 ))
                 .add_service(
                     pb::control_plane_service_server::ControlPlaneServiceServer::new(ControlGrpc(

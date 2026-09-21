@@ -3,10 +3,13 @@ import hashlib
 from contextlib import ExitStack
 from copy import deepcopy
 import json
+import yaml
 import os
+import shutil
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -44,13 +47,140 @@ class CatalogMergeTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "Linux deployment filesystem semantics")
 class DeploymentBoundaries(unittest.TestCase):
+    def test_generated_service_yaml_is_private_and_matches_units(self):
+        # Exercise the real interpreter reader and preserve authored YAML bytes.
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            release, generation = home / "release", home / "generation"
+            release.mkdir()
+            (release / "venv").symlink_to(sys.prefix, target_is_directory=True)
+            (release / "scripts").mkdir()
+            shutil.copy2(ROOT / "scripts/deployment_content.py", release / "scripts")
+            shutil.copytree(ROOT / "deploy/systemd", release / "deploy/systemd")
+            shutil.copytree(ROOT / "deploy/config", release / "deploy/config")
+            settings = {"name": "yaml", "hub_endpoint": None, "bubblewrap": "/usr/bin/bwrap",
+                "ports": {"server": 19100, "worker": 19110, "hub": 19120, "metrics": 19130}}
+            original = deploy.content
+            def content(release, operation, request):
+                if operation == "assemble":
+                    return {"packages_installed": "passed"}
+                return original(release, operation, request)
+            identities = {role: (os.getuid(), os.getgid()) for role in ("server", "worker", "hub")}
+            with patch.object(deploy, "content", content):
+                self.assertEqual(deploy.build_configuration(home, release, generation, settings, identities),
+                                 {"packages_installed": "passed"})
+            values = {}
+            for role in identities:
+                path = generation / "config" / (role + ".yaml")
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertFalse(path.read_text().lstrip().startswith("{"))
+                self.assertEqual(path.read_bytes(), (release / "deploy/config" / path.name).read_bytes())
+                values[role] = yaml.safe_load(path.read_text())
+            self.assertEqual(values["worker"]["epoch"], 1)
+            self.assertEqual(values["worker"]["resource_capacity"]["memory_bytes"], 4 * 2**30)
+            self.assertIsNone(values["server"]["tls"])
+            self.assertEqual(values["hub"]["server"]["port"], 19120)
+            for role, unit in deploy.render_units(home, release, generation, settings, identities).items():
+                service = role.removeprefix("uenv-yaml-").removesuffix(".service")
+                self.assertIn(str(home / "config" / (service + ".yaml")), unit)
+
+    def test_yaml_is_the_only_source_of_ports_resources_and_changed_config_detection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copytree(ROOT / "deploy/config", root / "configs")
+            worker_path = root / "configs/worker.yaml"
+            worker = yaml.safe_load(worker_path.read_text())
+            worker["listen"], worker["endpoint"] = "127.0.0.1:19210", "http://127.0.0.1:19210"
+            worker["resource_capacity"]["cpu_cores"] = 3
+            worker_path.write_text(yaml.safe_dump(worker))
+            settings = {"mode": "local", "config_dir": str(root / "configs"),
+                        "cpu": 99, "memory_gib": 1, "disk_gib": 1, "process_limit": 10}
+            deploy.configuration_settings(ROOT, root / "install", settings)
+            self.assertEqual(settings["ports"]["worker"], 19210)
+            self.assertEqual(settings["resource_capacity"], worker["resource_capacity"])
+            self.assertTrue({"cpu", "memory_gib", "disk_gib", "process_limit"}.isdisjoint(settings))
+            worker_path.write_text(worker_path.read_text() + "# changed after plan\n")
+            with self.assertRaisesRegex(ValueError, "YAML changed"):
+                deploy.load_configurations(ROOT, settings)
+            worker["resource_capacity"]["cpu_cores"] = True
+            worker_path.write_text(yaml.safe_dump(worker))
+            with self.assertRaisesRegex(ValueError, "resource_capacity"):
+                deploy.configuration_settings(ROOT, root / "install", settings)
+
+    def test_prepared_paths_cannot_escape_through_symlink_ancestors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            (home / "outside").mkdir()
+            (home / "credentials").symlink_to(home / "outside", target_is_directory=True)
+            with self.assertRaises(ValueError):
+                deploy.owned_path(home, "credentials/worker/tls.key", "credentials/worker")
+            with self.assertRaises(ValueError):
+                deploy.owned_path(home, "state/worker/../../outside/file", "state/worker")
+
+    def test_backup_uses_database_paths_from_active_yaml(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            (home / "config").mkdir()
+            (home / "state/worker").mkdir(parents=True)
+            (home / "config/worker.yaml").write_text("database: state/worker/custom.db\n")
+            with sqlite3.connect(home / "state/worker/custom.db") as db:
+                db.execute("create table marker (value text)")
+                db.execute("insert into marker values ('retained')")
+            backup = Path(deploy.backup_state(home, {"units": {"worker": "test"}}))
+            with sqlite3.connect(backup / "worker.db") as db:
+                self.assertEqual(db.execute("select value from marker").fetchone()[0], "retained")
+
+    def test_health_check_uses_current_yaml(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            state = {"settings": {"mode":"worker"}, "units":{"worker":"test"},
+                     "active":{"release":"/release", "generation":str(home)}}
+            deploy.write_json(home / "probe.json", {"registration_components":[]})
+            configs = {"worker":{"worker_id":"worker-1", "endpoint":"http://127.0.0.1:19110"}}
+            with patch.object(deploy, "active", return_value=True), patch.object(deploy, "content", return_value=configs), patch.object(deploy, "run") as run:
+                deploy.check_services(home, state)
+            self.assertEqual(run.call_args.args[0][2], home / "config/worker.yaml")
+
+    def test_both_entrypoints_use_the_same_registration_verifier(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            component = {"id":"agents/plain", "version":"1.0.1", "digest":"sha256:" + "a"*64}
+            deploy.write_json(home / "probe.json", {"registration_components":[component]})
+            configs = {"server":{"metrics":{"listen":"127.0.0.1:19130"}},
+                       "worker":{"worker_id":"worker-1", "endpoint":"http://127.0.0.1:19110"}}
+            for settings in ({"mode":"local"}, {"roles":["server","worker"], "cluster":True}):
+                state = {"settings":settings, "units":{"worker":"test","server":"test-server"},
+                         "active":{"release":"/release","generation":str(home)}}
+                checks = []
+                def content(release, operation, request, **kw):
+                    if operation == "workers":
+                        checks.append(request)
+                        raise ValueError("Registered Worker component identities differ from verified installation")
+                    return configs
+                with patch.object(deploy, "active", return_value=True), patch.object(deploy,"content",content), patch.object(deploy,"run",return_value=SimpleNamespace(stdout='{}')):
+                    with self.assertRaisesRegex(ValueError, "identities differ"):
+                        deploy.check_services(home, state)
+                self.assertEqual(checks[0]["expected"]["worker-1"]["components"], [component])
+
+    def test_external_hub_never_receives_reconciliation_or_publication(self):
+        import deployment_content
+        from unittest.mock import Mock
+        reader = Mock()
+        with patch("uenv.sdk.hub.HubClient", return_value=reader) as client, \
+             patch("uenv.sdk.component_registry.selection_catalog", return_value={"datasets":[]}):
+            deployment_content.initialize_hub(ROOT, "https://shared.invalid",
+                publish=False, components={"datasets":[], "agents":[], "tools":[]})
+        client.assert_called_once_with("https://shared.invalid")
+        reader.publish_package.assert_not_called()
+
     def upgrade_fixture(self, root):
         source, home, units = root / "source", root / "home", root / "units"
         source.mkdir(); home.mkdir(); units.mkdir()
         (source / "SHA256SUMS").write_text("new bundle")
         identity = deploy.file_digest(source / "SHA256SUMS")
         settings = {"name": "test", "mode": "worker", "hub_endpoint": "https://hub.invalid", "ports": {}}
-        extra = hashlib.sha256(json.dumps({"additions": [], "optional_components": []}, sort_keys=True).encode()).hexdigest()[:12]
+        extra = hashlib.sha256(json.dumps({"config_hashes": {}}, sort_keys=True).encode()).hexdigest()[:12]
         release = home / "releases" / identity[:20]
         generation = home / "generations" / (identity[:20] + "-" + extra)
         old_release, old_generation = home / "releases/old", home / "generations/old"
@@ -65,7 +195,7 @@ class DeploymentBoundaries(unittest.TestCase):
             (directory / "rootfs").mkdir()
             (directory / "components.json").write_text("[]")
         deploy.switch_link(home / "current", old_release)
-        deploy.switch_link(home / "configuration", old_generation / "config")
+        deploy.switch_link(home / "config", old_generation / "config")
         unit = "uenv-test-worker.service"
         (units / unit).write_text("old service")
         state = {"settings": settings, "active": {"release": str(old_release), "generation": str(old_generation), "settings": deepcopy(settings)},
@@ -91,10 +221,12 @@ class DeploymentBoundaries(unittest.TestCase):
             install.assert_not_called(); run.assert_not_called()
 
     def test_maintenance_failures_restore_old_units_links_and_services(self):
-        for failure in ("drain", "backup", "unit", "current", "configuration", "services", "registration", "disk-full", "external-edit"):
+        for failure in ("drain", "backup", "unit", "current", "config", "services", "registration", "disk-full", "external-edit", "schema-migrated"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
                 source, home, units, settings, state, release = self.upgrade_fixture(Path(temporary))
                 old = deepcopy(state)
+                if failure == "schema-migrated":
+                    (release / "deployment.json").write_text(json.dumps({"data_schema": 2, "compatible_data_schemas": [1, 2]}))
                 state["previous"] = {"release": "older retained release"}
                 old["previous"] = deepcopy(state["previous"])
                 stopped, restarted = [], []
@@ -126,11 +258,15 @@ class DeploymentBoundaries(unittest.TestCase):
                     else:
                         self.assertEqual((units / "uenv-test-worker.service").read_text(), "old service")
                         self.assertEqual((home / "current").resolve(), Path(old["active"]["release"]))
-                        self.assertEqual((home / "configuration").resolve(), Path(old["active"]["generation"]) / "config")
+                        self.assertEqual((home / "config").resolve(), Path(old["active"]["generation"]) / "config")
                         self.assertEqual(current["unit_hashes"], old["unit_hashes"])
                         restarted.append(True)
+                def activate(home, current, role):
+                    if role == "complete":
+                        return check(home, current)
+                    start(current)
                 def check(*args):
-                    if failure == "registration": fail()
+                    if failure in {"registration", "schema-migrated"}: fail()
                     return {}
                 def render(*args):
                     if failure == "external-edit":
@@ -138,9 +274,19 @@ class DeploymentBoundaries(unittest.TestCase):
                     return {"uenv-test-worker.service": "new service"}
                 for name, replacement in {"UNIT_DIRECTORY": units, "quiesce": stop, "backup_state": backup,
                         "atomic": atomic, "switch_link": switch, "write_json": write, "start_services": start,
-                        "check_services": check, "wait_for": lambda function: function(), "run": lambda *a, **k: None,
-                        "content": lambda *a, **k: {}, "render_units": render}.items():
+                        "check_services": check, "activate_role": activate, "wait_for": lambda function: function(), "run": lambda *a, **k: SimpleNamespace(stdout='{}'),
+                        "content": lambda *a, **k: {}, "render_units": render,
+                        "load_configurations": lambda *a: ({"worker": {"components": {}, "runtime": {"session_directory": "state/worker/sessions"}}}, {}),
+                        "probe_configuration": lambda *a: "{}"}.items():
                     stack.enter_context(patch.object(deploy, name, replacement))
+                if failure == "schema-migrated":
+                    with self.assertRaisesRegex(RuntimeError, "Upgrade requires recovery"):
+                        deploy.deploy(source, home, settings, state, "upgrade")
+                    self.assertEqual(restarted, [])
+                    self.assertEqual(state["active"]["release"], str(release))
+                    self.assertEqual(state["last_backup"], "test-backup")
+                    self.assertEqual(len(stopped), 2)
+                    continue
                 if failure == "external-edit":
                     with self.assertRaisesRegex(ValueError, "modified during maintenance"):
                         deploy.deploy(source, home, settings, state, "upgrade")
@@ -154,16 +300,6 @@ class DeploymentBoundaries(unittest.TestCase):
                 self.assertEqual(state["active"], old["active"])
                 self.assertEqual(state["previous"], old["previous"])
 
-    def test_credentials_reused_and_private(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "token"
-            first = deploy.secret(path)
-            self.assertEqual(first, deploy.secret(path))
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            path.chmod(0o644)
-            with self.assertRaisesRegex(ValueError, "0600"):
-                deploy.secret(path)
-            self.assertEqual(path.read_text().strip(), first)
 
     def test_symlinks_cannot_redirect_writes_or_credentials(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -175,7 +311,7 @@ class DeploymentBoundaries(unittest.TestCase):
             with self.assertRaises(ValueError):
                 deploy.atomic(link, "replace")
             with self.assertRaises(ValueError):
-                deploy.secret(link)
+                deploy.copy_secret(b"replace", link)
             self.assertEqual(target.read_text(), "original")
 
     def test_plan_does_not_create_prefix_or_services(self):
@@ -184,15 +320,19 @@ class DeploymentBoundaries(unittest.TestCase):
             bundle = root / "bundle"
             bundle.mkdir()
             prefix = root / "installation"
-            with patch.object(deploy, "preflight") as preflight, patch.object(deploy, "run") as run:
-                deploy.main(["--mode", "local", "--bundle", str(bundle), "--prefix", str(prefix), "--plan"])
+            config = root / "config"
+            config.mkdir()
+            (config / "node.json").write_text(json.dumps({"endpoints": {}}))
+            with patch.object(deploy, "preflight") as preflight, patch.object(deploy, "validate_release"), patch.object(deploy, "configuration_settings"), patch.object(deploy, "run") as run:
+                deploy.main(["--cluster-node", "--roles", "hub,server,worker", "--config-dir", str(config),
+                             "--bundle", str(bundle), "--prefix", str(prefix), "--plan"])
             preflight.assert_called_once()
             run.assert_not_called()
             self.assertFalse(prefix.exists())
 
-    def test_legacy_entrypoint_stays_program_only(self):
+    def test_program_only_requires_an_explicit_mode(self):
         with patch.object(deploy, "install_program") as install:
-            deploy.main(["--bundle", "/tmp/archive", "--prefix", "/tmp/programs"])
+            deploy.main(["--mode", "program-only", "--bundle", "/tmp/archive", "--prefix", "/tmp/programs"])
         install.assert_called_once_with(["--bundle", "/tmp/archive", "--prefix", "/tmp/programs"])
 
     def test_unknown_nonempty_prefix_is_preserved(self):
@@ -200,7 +340,7 @@ class DeploymentBoundaries(unittest.TestCase):
             root = Path(temporary)
             (root / "keep").write_text("data")
             with self.assertRaisesRegex(ValueError, "nonempty"):
-                deploy.main(["--mode", "local", "--prefix", str(root), "--yes"])
+                deploy.main(["--prefix", str(root), "--action", "check"])
             self.assertEqual((root / "keep").read_text(), "data")
 
     def test_replacing_real_current_directory_is_rejected(self):
@@ -226,35 +366,57 @@ class DeploymentBoundaries(unittest.TestCase):
             self.assertEqual(path.read_text(), "user changed")
 
     def test_worker_only_has_no_server_or_hub_unit(self):
-        self.assertEqual(deploy.unit_names("second", True, True), {"worker": "uenv-second-worker.service"})
+        self.assertEqual(deploy.unit_names("second", roles=["worker"]), {"worker": "uenv-second-worker.service"})
 
     def test_changed_addon_cannot_reuse_a_live_generation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             publication = root / "manifest.json"
             publication.write_text("original publication")
-            settings = {"additions": [str(root)]}
-            deploy.check_additions(settings)
-            deploy.check_additions(settings)
+            settings = {}
+            components = {"agents": [{"source": str(root)}]}
+            deploy.check_component_sources(components, root, settings)
+            deploy.check_component_sources(components, root, settings)
             publication.write_text("changed publication")
             with self.assertRaisesRegex(ValueError, "publication changed"):
-                deploy.check_additions(settings)
+                deploy.check_component_sources(components, root, settings)
 
-    def test_worker_join_preserves_binary_dispatch_key(self):
+    def test_worker_install_needs_no_server_credentials(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            key = root / "dispatch.key"
-            key.write_bytes(b"\x00" * 31 + b" ")
-            token = root / "token"
-            token.write_text("a" * 32)
-            join = {"worker_id": "worker-1", "server_endpoint": "http://127.0.0.1:19281",
-                "endpoint": "http://127.0.0.1:19282", "listen": "127.0.0.1:19282", "tls": None,
-                "token_file": str(token), "dispatch_key_file": str(key)}
-            settings = {"join": join, "hub_token_file": str(token)}
-            assembled = {"catalog": {}, "locations": [], "components": []}
-            with patch.object(deploy, "content", return_value=assembled), patch.object(deploy, "worker_configuration", return_value={}):
-                deploy.build_join_configuration(root / "owned", root / "release", root / "owned/generation", settings)
-            self.assertEqual((root / "owned/credentials/worker/dispatch.key").read_bytes(), key.read_bytes())
+            settings = {"mode": "worker", "hub_endpoint": "https://hub.invalid",
+                        "config_dir": str(ROOT / "deploy/config")}
+            assembled = {"components": []}
+            original = deploy.content
+            def content(release, operation, request):
+                return assembled if operation == "assemble" else original(ROOT, operation, request)
+            with patch.object(deploy, "content", side_effect=content):
+                deploy.build_configuration(root / "owned", ROOT, root / "owned/generation", settings, {})
+            self.assertFalse((root / "owned/credentials").exists())
+
+    def test_worker_install_copies_tls_without_server_credentials(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config_dir = root / "selected"
+            config_dir.mkdir()
+            worker = yaml.safe_load((ROOT / "deploy/config/worker.yaml").read_text())
+            worker["tls"] = {"certificate": "credentials/worker/tls.crt", "private_key": "credentials/worker/tls.key"}
+            (config_dir / "worker.yaml").write_text(yaml.safe_dump(worker))
+            certificate, private_key = root / "source.crt", root / "source.key"
+            certificate.write_bytes(b"certificate fixture")
+            private_key.write_bytes(b"private key fixture")
+            settings = {"mode": "worker", "hub_endpoint": "https://hub.invalid",
+                        "config_dir": str(config_dir), "tls_files": {"certificate": str(certificate), "private_key": str(private_key)}}
+            original = deploy.content
+            def content(release, operation, request):
+                return {"components": []} if operation == "assemble" else original(ROOT, operation, request)
+            with patch.object(deploy, "content", side_effect=content):
+                deploy.build_configuration(root / "owned", ROOT, root / "owned/generation", settings, {})
+            credentials = root / "owned/credentials/worker"
+            self.assertEqual({p.name for p in credentials.iterdir()}, {"tls.crt", "tls.key"})
+            self.assertEqual((credentials / "tls.crt").read_bytes(), certificate.read_bytes())
+            self.assertEqual((credentials / "tls.key").read_bytes(), private_key.read_bytes())
+            self.assertEqual((credentials / "tls.key").stat().st_mode & 0o777, 0o600)
 
     def test_modified_configuration_blocks_maintenance(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -266,23 +428,6 @@ class DeploymentBoundaries(unittest.TestCase):
                 deploy.check_configuration(state)
             self.assertEqual(config.read_text(), "user configuration")
 
-    def test_user_settings_are_preserved_on_regeneration(self):
-        from deployment_content import write_user_files
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            request = {"directory": str(root), "home": str(root / "owned"),
-                "server": "http://127.0.0.1:19100", "hub": "http://127.0.0.1:19120",
-                "generated": {name: {"version": 1} for name in ("run", "collect", "train")},
-                "catalog": {}, "evaluate": "# script\n"}
-            write_user_files(request)
-            run = root / "config/run.yaml"
-            run.write_text("my model configuration")
-            (root / "results/task.json").write_text("result")
-            write_user_files(request)
-            self.assertEqual(run.read_text(), "my model configuration")
-            self.assertEqual((root / "results/task.json").read_text(), "result")
-            self.assertEqual(json.loads((root / "config/run.generated.yaml").read_text()), {"version": 1})
-            self.assertFalse((root / "config/selection.yaml").exists())
 
     def test_uninstall_rejects_non_owned_directory(self):
         with tempfile.TemporaryDirectory() as temporary:

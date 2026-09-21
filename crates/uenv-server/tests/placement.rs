@@ -62,7 +62,7 @@ fn enqueue(repo: &mut EpisodeRepository, n: usize) -> Vec<Value> {
             p
         })
         .collect::<Vec<_>>();
-    repo.submit("alice", &batch, &schema(), &|e, _| {
+    repo.submit(&batch, &schema(), &|e, _| {
         Ok(plans
             .iter()
             .find(|p| p["episode_id"] == e["episode_id"])
@@ -83,7 +83,7 @@ fn register(repo: &mut EpisodeRepository, plan: &Value, id: &str, capacity: u64,
     repo.heartbeat_worker(&hb(id, capacity), now).unwrap();
 }
 fn reserve(repo: &mut EpisodeRepository, id: &str, now: u64) -> Option<Value> {
-    repo.reserve(id, Strategy::LeastLoaded, &[1u8; 32], 1, now, 1000)
+    repo.reserve(id, Strategy::LeastLoaded, 1, now, 1000)
         .unwrap()
 }
 
@@ -180,7 +180,7 @@ fn failed_cleanup_retains_reservation_across_restart_and_reregistration() {
     let c = json!({"episode_id":"e-0","attempt_id":1,"lease":first["lease"]});
     assert!(repo.confirm_cleanup("wrong", &c, now + 4).is_err());
     let mut forged = c.clone();
-    forged["lease"]["token"] = json!("wrong");
+    forged["lease"]["worker_id"] = json!("wrong");
     assert!(repo.confirm_cleanup("w1", &forged, now + 4).is_err());
     assert!(repo.confirm_cleanup("w1", &c, now + 4).unwrap());
     assert!(!repo.confirm_cleanup("w1", &c, now + 4).unwrap());
@@ -370,7 +370,7 @@ fn readiness_keys_never_admit_unavailable_workers() {
         plan["preparation_key"] = json!(key);
         plan.as_object_mut().unwrap().remove("plan_digest");
         plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
-        repo.submit("alice", &batch, &schema(), &|_, _| Ok(plan.clone()))
+        repo.submit(&batch, &schema(), &|_, _| Ok(plan.clone()))
             .unwrap();
         let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
         register(&mut repo, &plan, "a-cold", 4, now);

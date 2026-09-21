@@ -1,6 +1,6 @@
 //! Simple per-key token-bucket rate limiter (S6).
 //!
-//! Keyed by token id when authenticated, otherwise by client identity (IP).
+//! Keyed by the connecting client IP.
 //! This is intentionally lightweight in-process state — good enough for a
 //! single-node registry; a multi-node deployment would move this to Redis.
 

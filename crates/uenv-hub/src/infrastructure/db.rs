@@ -157,7 +157,6 @@ mod tests {
         assert_eq!(
             tables(&pool).await,
             [
-                "api_tokens",
                 "audit_log",
                 "unified_releases",
                 "unified_samples",
@@ -169,7 +168,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, [6, 7]);
+        assert_eq!(versions, [6, 7, 8]);
         pool.close().await;
         let reopened = connect(&cfg).await.unwrap();
         health_check(&reopened).await.unwrap();
@@ -214,9 +213,8 @@ mod tests {
             "#).execute(&pool).await.unwrap();
             record_retired(&pool, count).await;
             let queries = [
-                "SELECT token_hash FROM api_tokens WHERE id=7",
                 "SELECT details FROM audit_log WHERE id=9",
-                "SELECT digest FROM unified_uploads WHERE token_id=7",
+                "SELECT digest FROM unified_uploads WHERE digest='sha256:example'",
                 "SELECT body FROM unified_releases WHERE id='datasets/test'",
                 "SELECT blob FROM unified_samples WHERE sample_id='sample1'",
             ];
@@ -226,7 +224,7 @@ mod tests {
             }
             migrate(&pool).await.unwrap();
             migrate(&pool).await.unwrap();
-            assert_eq!(tables(&pool).await.len(), 5);
+            assert_eq!(tables(&pool).await.len(), 4);
             for (query, expected) in queries.into_iter().zip(before) {
                 let actual: String = sqlx::query_scalar(query).fetch_one(&pool).await.unwrap();
                 assert_eq!(actual, expected);

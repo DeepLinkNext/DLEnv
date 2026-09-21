@@ -134,7 +134,6 @@ def prepare(args):
         raise ValueError("runtime-map must match the full publication exactly")
     selected = selectors(spec, partitions)
     build_dataset_release(package_path, identity, args.output / "normalized.jsonl", args.output / "bundle", normalized=True, artifact_files=sorted(artifacts.iterdir()))
-    write(args.output / "catalog.json", dataset_catalog(args.output / "bundle"))
     write(args.output / "dataset.json", identity)
     write(args.output / "selections.json", selected)
     write(args.output / "runtime-required.json", missing_runtime)
@@ -157,7 +156,7 @@ def publish(args):
     from uenv.sdk.hub import HubClient
     bundle = args.prepared / "bundle"
     expected = read(bundle / "dataset-release.json")
-    hub = HubClient(os.environ["UENV_HUB_URL"], token=os.environ["UENV_HUB_PUBLISH_TOKEN"])
+    hub = HubClient(os.environ["UENV_HUB_URL"])
     result = publish_dataset_release(hub, bundle)
     if hub.dataset_release(expected["manifest"]["dataset"]) != expected:
         raise ValueError("Published snapshot differs from the verified bundle")
@@ -173,7 +172,6 @@ def pages(ids, size):
 
 def configure(args):
     import yaml
-    from uenv.bridge.client import bind_installed_dataset
     from uenv.sdk.package_loader import load_yaml
     from uenv.sdk.run_config import prepare_run
     chosen = selection(args.prepared, args.split)
@@ -196,16 +194,15 @@ def configure(args):
         raise ValueError("Select an administrator-verified Process runtime profile")
     if args.image:
         run["runtime"] = {"image": args.image}
-    index = load_yaml(args.index)
-    bound, _, _ = bind_installed_dataset(run, index)
-    prepare_run(bound, index)
+    from uenv.bridge.client import resolve_hub_run
+    from uenv.sdk.hub import HubClient
+    resolve_hub_run(run, HubClient(os.environ["UENV_HUB_URL"]))
     with args.output.open("x", encoding="utf-8") as stream:
         stream.write(yaml.safe_dump(run, allow_unicode=True, sort_keys=False))
 
 
 def execute(args):
     from uenv.bridge import UEnvClient
-    from uenv.bridge.client import bind_installed_dataset
     from uenv.sdk.hub import HubClient
     from uenv.sdk.package_loader import load_yaml
     from uenv.sdk.run_config import prepare_run
@@ -213,28 +210,30 @@ def execute(args):
     if not 1 <= args.page_size <= 1000 or args.batch_size < 1 or args.timeout <= 0:
         raise ValueError("Positive batch size/timeout and page-size between 1 and 1000 required")
     chosen = selection(args.prepared, args.split, purpose)
-    run, index = load_yaml(args.run), load_yaml(args.index)
+    run = load_yaml(args.run)
     if run["purpose"] != purpose:
         raise ValueError("RunSpec purpose does not match the selected split")
     # Validate before any remote upload; the installed data release owns the
     # component binding while the user config keeps one dataset selection.
-    bound, configured_dataset, configured_ids = bind_installed_dataset(run, index)
-    resolved = prepare_run(bound, index)
+    from uenv.bridge.client import _inline_dataset, resolve_hub_run
+    from uenv.sdk import SchemaRegistry
+    _, configured_dataset, configured_ids = _inline_dataset(run, SchemaRegistry.bundled())
+    identity = read(args.prepared / "dataset.json")
+    if configured_dataset != identity or configured_ids != chosen["sample_ids"]:
+        raise ValueError("Run dataset does not match the selected full partition")
+    hub = HubClient(os.environ["UENV_HUB_URL"])
+    resolved, _ = resolve_hub_run(run, hub)
     expected = read(args.prepared / "bundle/dataset-release.json")
     component = expected["manifest"]["dataset_package"]
     if any(component.get(k) != v for k, v in resolved["dataset_package"].items()):
         raise ValueError("RunSpec does not select this full dataset publication")
     resolved["dataset_package"] = deepcopy(component)
-    identity = read(args.prepared / "dataset.json")
-    if configured_dataset != identity or configured_ids != chosen["sample_ids"]:
-        raise ValueError("Run dataset does not match the selected full partition")
-    hub = HubClient(os.environ["UENV_HUB_URL"], token=os.environ["UENV_HUB_TOKEN"])
     if hub.dataset_release(identity) != expected:
         raise ValueError("Hub publication differs from the locally verified full data")
     args.output.mkdir(parents=True, exist_ok=False, mode=0o700)
     counts, scored, reward_sum, errors, processed = Counter(), 0, 0.0, 0, 0
     run_id = resolved["run_id"]
-    with UEnvClient(os.environ["UENV_ENDPOINT"], token=os.environ["UENV_TOKEN"], index=index) as client:
+    with UEnvClient(os.environ["UENV_ENDPOINT"]) as client:
         stream = (args.output / "samples.jsonl").open("x", encoding="utf-8") if purpose == "training" else None
         try:
             for number, ids in enumerate(pages(chosen["sample_ids"], args.page_size)):
@@ -263,7 +262,6 @@ def execute(args):
     result = {"run_id": run_id, "split": args.split, "purpose": purpose, "samples": processed, "execution_status_counts": dict(counts), "scored_episodes": scored, "score_errors": errors, "mean_reward": reward_sum / scored if scored else None}
     if purpose == "training":
         write(args.output / "train.json", resolved)
-        write(args.output / "catalog.json", index)
     write(args.output / "summary.json", result)
     if purpose == "evaluation" and (counts["completed"] != processed or scored != processed or errors):
         raise SystemExit(1)
@@ -279,11 +277,11 @@ def main():
     p.add_argument("--runtime-map", type=Path, help="All prefixed sample IDs mapped to fixed {image: repository@sha256:...} objects")
     p.add_argument("--output", type=Path, required=True)
     p.set_defaults(function=prepare)
-    p = sub.add_parser("publish", help="Publish the verified full data using an authorized Hub publishing credential")
+    p = sub.add_parser("publish", help="Publish the verified full data to Hub")
     p.add_argument("--prepared", type=Path, required=True)
     p.set_defaults(function=publish)
     p = sub.add_parser("configure")
-    for key in ("prepared", "index", "output"):
+    for key in ("prepared", "output"):
         p.add_argument("--" + key, type=Path, required=True)
     for key in ("split", "model-endpoint", "model-id"):
         p.add_argument("--" + key, required=True)
@@ -294,7 +292,7 @@ def main():
     p.set_defaults(function=configure)
     for command in ("evaluate", "training-input"):
         p = sub.add_parser(command)
-        for key in ("prepared", "run", "index", "output"):
+        for key in ("prepared", "run", "output"):
             p.add_argument("--" + key, type=Path, required=True)
         p.add_argument("--split", required=True)
         p.add_argument("--page-size", type=int, default=100)

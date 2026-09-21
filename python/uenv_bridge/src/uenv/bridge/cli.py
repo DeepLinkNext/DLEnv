@@ -41,12 +41,7 @@ def main(argv=None):
         help="Deprecated: HubSampleQuery file; put dataset in --run instead",
     )
     parser.add_argument(
-        "--hub-endpoint", help="Authenticated Hub origin; token from UENV_HUB_TOKEN"
-    )
-    parser.add_argument(
-        "--index",
-        type=Path,
-        help="Installed package index exported by package preparation",
+        "--hub-endpoint", help="Hub origin"
     )
     parser.add_argument(
         "--raw-package",
@@ -72,7 +67,6 @@ def main(argv=None):
                 args.samples,
                 args.hub_selection,
                 args.hub_endpoint,
-                args.index,
                 args.raw_package,
                 args.dataset,
                 args.wait,
@@ -82,7 +76,7 @@ def main(argv=None):
             parser.error(
                 "Run management cannot be combined with submission or upload arguments"
             )
-        with UEnvClient(args.endpoint, token=os.environ.get("UENV_TOKEN")) as client:
+        with UEnvClient(args.endpoint) as client:
             result = (
                 client.run_status(args.status)
                 if args.status is not None
@@ -96,7 +90,6 @@ def main(argv=None):
                 args.samples,
                 args.hub_selection,
                 args.hub_endpoint,
-                args.index,
                 args.raw_package,
                 args.dataset,
                 args.wait,
@@ -105,7 +98,7 @@ def main(argv=None):
             parser.error(
                 "--upload-file cannot be combined with task submission arguments"
             )
-        with UEnvClient(args.endpoint, token=os.environ.get("UENV_TOKEN")) as client:
+        with UEnvClient(args.endpoint) as client:
             print(
                 json.dumps(
                     client.upload_file(
@@ -133,14 +126,14 @@ def main(argv=None):
     embedded_hub = inline_dataset and not args.raw_package
     if embedded_hub and args.samples:
         parser.error("dataset in --run cannot be combined with --samples unless --raw-package is used")
-    if bool(args.hub_selection or embedded_hub) != bool(args.hub_endpoint):
-        parser.error("Hub dataset selection and --hub-endpoint are required together")
+    hub_endpoint = args.hub_endpoint or os.environ.get("UENV_HUB_URL")
+    if not hub_endpoint:
+        parser.error("Task preparation requires --hub-endpoint or UENV_HUB_URL")
     if not (args.samples or args.hub_selection or embedded_hub):
         parser.error("--run requires an inline Hub dataset or --samples")
     registry = SchemaRegistry.bundled()
-    index = json.loads(args.index.read_text(encoding="utf-8")) if args.index else {}
-    for schema in index.get("schemas", []):
-        registry.register(schema)
+    from uenv.sdk.hub import HubClient
+    hub = HubClient(hub_endpoint)
     samples = (
         args.samples
         if args.raw_package
@@ -154,14 +147,11 @@ def main(argv=None):
     )
     with UEnvClient(
         args.endpoint,
-        token=os.environ.get("UENV_TOKEN"),
+
         registry=registry,
-        index=index,
+        hub=hub if not (args.hub_selection or embedded_hub) else None,
     ) as client:
         if args.hub_selection or embedded_hub:
-            from uenv.sdk.hub import HubClient
-
-            hub = HubClient(args.hub_endpoint, token=os.environ.get("UENV_HUB_TOKEN"))
             if args.hub_selection:
                 selection = load_yaml(args.hub_selection)
                 registry.validate("HubSampleQuery", selection)

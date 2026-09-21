@@ -8,7 +8,7 @@ import "uenv/v1/task.proto";
 
 // HTTP request bodies use the same generated JSON contracts as all other edges.
 message HubDatasetQuery {
-  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 数据浏览】调用方浏览有权访问的数据版本；Hub 先过滤权限再分页，不选择运行配置\"}";
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 数据浏览】调用方浏览已发布的数据版本；Hub 按查询条件过滤并分页，不选择运行配置\"}";
   optional string id = 1 [(field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：Hub 数据浏览】调用方可指定精确数据集 ID；Hub 筛选该数据集\"}"];
   optional string search = 2 [(field_rule) = "{\"maxLength\":256,\"description\":\"【功能：Hub 数据浏览】调用方填写 ID 搜索词；Hub 按字面子串搜索，不解释 SQL 通配符\"}"];
   optional int64 offset = 3 [(required) = true, (field_rule) = "{\"minimum\":0,\"maximum\":9223372036854775807,\"description\":\"【功能：Hub 数据浏览】调用方指定分页起点，Hub 跳过对应数量的可见记录\"}"];
@@ -20,7 +20,7 @@ message HubDatasetSummary {
   optional int64 sample_count = 2 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Hub 数据浏览】Hub 从当前数据版本的样本索引统计，客户端显示真实样本数量\"}"];
 }
 message HubDatasetPage {
-  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 数据浏览】Hub 返回权限过滤后的数据版本页，客户端浏览目录\"}";
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 数据浏览】Hub 返回查询匹配的数据版本页，客户端浏览目录\"}";
   repeated HubDatasetSummary datasets = 1 [(required) = true, (field_rule) = "{\"maxItems\":100,\"description\":\"【功能：Hub 数据浏览】Hub 返回数据版本摘要，每项对应确定的版本、划分和子集\"}"];
   optional int64 next_offset = 2 [(field_rule) = "{\"minimum\":0,\"description\":\"【功能：Hub 数据浏览】Hub 仅在有后续记录时填写，客户端继续分页\"}"];
 }
@@ -28,7 +28,7 @@ message HubDatasetPage {
 message HubReleaseQuery {
   option (message_rule) = "{\"description\":\"【功能：Hub 版本浏览】查询一个代码包或数据集的已发布版本；不改变运行配置\",\"additionalProperties\":false}";
   optional string kind = 1 [(required) = true, (field_rule) = "{\"enum\":[\"package\",\"data\"],\"description\":\"【功能：Hub 版本浏览】调用方选择查询代码包或样本数据；Hub 选择对应记录\"}"];
-  optional string id = 2 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：Hub 版本浏览】调用方填写既有包或数据集 id；Hub 据此鉴权和查询，不根据名称推断二者关联\"}"];
+  optional string id = 2 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：Hub 版本浏览】调用方填写既有包或数据集 id；Hub 据此查询，不根据名称推断二者关联\"}"];
   optional int64 offset = 3 [(required) = true, (field_rule) = "{\"minimum\":0,\"maximum\":9223372036854775807,\"description\":\"【功能：Hub 版本浏览】调用方填写分页起点；首次为 0\"}"];
   optional int64 limit = 4 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":100,\"description\":\"【功能：Hub 版本浏览】调用方限制每页条数；Hub 限制查询和响应大小\"}"];
 }
@@ -45,9 +45,9 @@ message HubPackageQuery {
 message HubDataManifest {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 数据集版本发布】固定数据版本；行内仍使用 TaskSpec 和 private_data，不复制业务字段\"}";
   optional DatasetRef dataset = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 数据集版本发布】数据集作者填写不可变数据身份；Hub 用它组织样本文件、schema 和附件\"}"];
-  repeated ArtifactRef files = 2 [(required) = true, (field_rule) = "{\"minItems\":1,\"description\":\"【功能：Hub 数据集版本发布】有序标准 JSONL 文件；整个文件按数据权限保护\"}"];
+  repeated ArtifactRef files = 2 [(required) = true, (field_rule) = "{\"minItems\":1,\"description\":\"【功能：Hub 数据集版本发布】有序标准 JSONL 文件；按发布清单验证文件引用与内容\"}"];
   repeated ArtifactRef schemas = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 数据集版本发布】本数据使用的业务 schema；与代码发布使用同一模型生成结果\"}"];
-  repeated ArtifactRef artifacts = 4 [(field_rule) = "{\"description\":\"【功能：Hub 数据集版本发布】作者上传并声明的样本附件；Hub 校验每条样本中的文件引用都属于该数据版本，按数据权限读取\"}"];
+  repeated ArtifactRef artifacts = 4 [(field_rule) = "{\"description\":\"【功能：Hub 数据集版本发布】作者上传并声明的样本附件；Hub 校验每条样本中的文件引用都属于该数据版本，按发布清单读取\"}"];
 
   optional ResolvedComponent dataset_package = 5 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】dataset_package\"}"];
   optional ArtifactRef execution_index = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】execution_index\"}"];

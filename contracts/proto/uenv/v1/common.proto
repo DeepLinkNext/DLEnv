@@ -110,7 +110,9 @@ message Lease {
   optional string lease_id = 1 [json_name = "lease_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 到 Worker 的任务租约】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional int64 epoch = 2 [json_name = "epoch", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Server 到 Worker 的任务租约】服务实例任期\"}"];
   optional int64 expires_at_ms = 3 [json_name = "expires_at_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Server 到 Worker 的任务租约】UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟\"}"];
-  optional string token = 4 [json_name = "token", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 到 Worker 的任务租约】租约授权值；不得写入用户轨迹\"}"];
+  reserved 4;
+  reserved "token";
+  optional string worker_id = 5 [json_name = "worker_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 到 Worker 的任务租约】获派任务的 Worker ID；普通节点标识，不是访问凭据\",\"minLength\":1,\"maxLength\":256}"];
 }
 
 message SessionRef {

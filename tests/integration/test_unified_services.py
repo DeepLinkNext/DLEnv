@@ -14,7 +14,6 @@ from contextlib import ExitStack, nullcontext
 import os
 import shlex
 import re
-import secrets
 import signal
 import shutil
 import socket
@@ -166,6 +165,9 @@ class UnifiedServices(unittest.TestCase):
 
     def test_bridge_server_worker_scoring_and_legacy_rejection(self):
         self.run_case(cancel=False)
+
+    def test_yaml_service_configs_complete_scored_episode(self):
+        self.run_case(cancel=False, yaml_config=True)
 
     def test_cancel_during_openhands_mcp_tool_cleans_task(self):
         entered, release = threading.Event(), threading.Event()
@@ -509,6 +511,8 @@ class UnifiedServices(unittest.TestCase):
         browser_interactions=False,
         expire_episode=False,
         tool_entered=None,
+        yaml_config=False,
+        timeout_ms=None,
     ):
         openhands_generations = (
             10 if browser_interactions else 4 if native_workspace or browser else 2
@@ -643,13 +647,13 @@ class UnifiedServices(unittest.TestCase):
             if hub is None:
                 installed = install_release(
                     Path(publication) / "release",
-                    test_root / "rootfs-python/packages/releases",
+                    test_root / "rootfs-python/packages",
                     component,
                 )
             else:
                 hub.publish_package(Path(publication) / "release", component)
                 installed, component = hub.install_package(
-                    component, test_root / "rootfs-python/packages/hub-releases"
+                    component, test_root / "rootfs-python/packages"
                 )
         package_directory = (
             "/" + installed.relative_to(test_root / "rootfs-python").as_posix()
@@ -706,7 +710,7 @@ class UnifiedServices(unittest.TestCase):
                 "setup_argv": [],
                 "test_argv": ["python3", "-c", "print(2+3)"],
                 "cwd": "/workspace",
-                "timeout_ms": 12000,
+                "timeout_ms": timeout_ms or 12000,
             }
             if portable and docker:
                 evaluation_plan["test_argv"] = [
@@ -860,7 +864,7 @@ class UnifiedServices(unittest.TestCase):
             )
         component_packages = []
         extra_catalogs = []
-        from uenv.sdk.package_release import package_catalog, package_installation
+        from uenv.sdk.package_release import package_catalog
 
         for role, source_name in (
             (
@@ -956,16 +960,16 @@ class UnifiedServices(unittest.TestCase):
                 identity = json.loads(built.stdout.splitlines()[-1])
                 if hub is None:
                     path = install_release(
-                        release, test_root / "rootfs-python/packages/releases", identity
+                        release, test_root / "rootfs-python/packages", identity
                     )
                 else:
                     hub.publish_package(release, identity)
                     path, identity = hub.install_package(
-                        identity, test_root / "rootfs-python/packages/hub-releases"
+                        identity, test_root / "rootfs-python/packages"
                     )
             relative = "/" + path.relative_to(test_root / "rootfs-python").as_posix()
             component_packages.append(
-                package_installation(path, identity, runtime_directory=relative)
+                {"component": identity, "directory": relative}
             )
             generated = package_catalog(path, identity)
             extra_catalogs.append(generated)
@@ -1104,27 +1108,8 @@ class UnifiedServices(unittest.TestCase):
             )
         component_packages.insert(
             0,
-            package_installation(
-                installed,
-                component,
-                runtime_directory=package_directory,
-                native_profiles=["example-only"],
-            ),
+            {"component": component, "directory": package_directory, "native_profiles": ["example-only"]},
         )
-        if auto_sync:
-            cache_name = "startup-" + secrets.token_hex(8)
-            for location in component_packages:
-                location["directory"] = (
-                    "/packages/"
-                    + cache_name
-                    + "/"
-                    + location["component"]["digest"].removeprefix("sha256:")
-                )
-                self.assertFalse(
-                    (
-                        test_root / "rootfs-python" / location["directory"].lstrip("/")
-                    ).exists()
-                )
         tool_arguments = (
             {
                 "argv": ["/bin/sh", "-c", "printf 5 > answer.txt; cat answer.txt"],
@@ -1375,15 +1360,10 @@ class UnifiedServices(unittest.TestCase):
                 listener.getsockname()[1]
                 for listener in (server_socket, worker_socket, metrics_socket)
             ]
-            metrics_token = secrets.token_hex(32)
-            metrics_key = write("metrics.key", metrics_token, raw=True)
             server_endpoint, worker_endpoint = (
                 f"http://127.0.0.1:{server_port}",
                 f"http://127.0.0.1:{worker_port}",
             )
-            client_token, worker_token = secrets.token_hex(32), secrets.token_hex(32)
-            key = write("dispatch.key", secrets.token_hex(32), raw=True)
-            token = write("worker.token", worker_token, raw=True)
             components = []
             for reference, roles, kind in [
                 (plan["dataset_package"], ["environment", "scorer"], None),
@@ -1431,34 +1411,52 @@ class UnifiedServices(unittest.TestCase):
             from tests.dataset_fixtures import release_for
             release = hub.dataset_release(hub_dataset) if hub is not None and hub_dataset is not None else release_for(
                 component, [{k: batch["episodes"][0][k] for k in ("task","private_data") if k in batch["episodes"][0]}])
-            catalog = write(
-                "catalog.json",
-                {
-                    "datasets": [release],
-                    "components": components,
-                    "agent_profiles": [
-                        {"agent": plan["agent"]["implementation"], "required_names": []}
-                    ],
-                    "schemas": schemas,
-                },
-            )
+            from tests.dataset_fixtures import publication_hub
+            metadata_hub = hub or port_reservations.enter_context(publication_hub(directory, BINARIES / "uenv-hub"))
+            for item in component_packages:
+                metadata_hub.publish_package(test_root / "rootfs-python" / item["directory"].lstrip("/"), item["component"])
+            if hub is None or hub_dataset is None:
+                from uenv.sdk.schema_registry import canonical_bytes
+                row = {k: batch["episodes"][0][k] for k in ("task", "private_data") if k in batch["episodes"][0]}
+                source_rows = directory / "published-rows.jsonl"
+                source_rows.write_bytes(canonical_bytes(row) + b"\n")
+                index_file = directory / "execution-index.json"
+                index_file.write_bytes(canonical_bytes(release["execution_index"]))
+                assets = list(code_assets)
+                if repository:
+                    assets.extend([(repository_case["public_ref"], repository_case["public"]),
+                                   (repository_case["private_ref"], repository_case["hidden"])])
+                for number, (reference, payload) in enumerate(assets):
+                    asset = directory / f"published-asset-{number}"
+                    asset.write_bytes(payload)
+                    uploaded = metadata_hub.upload(asset, media_type=reference["media_type"])
+                    self.assertEqual(uploaded["digest"], reference["digest"])
+                metadata_hub.publish_data(row["task"]["dataset"], [source_rows],
+                    dataset_package=component, execution_index=index_file,
+                    schemas=[installed / ref["uri"] for ref in manifest["schemas"]],
+                    artifacts=[reference for reference, _ in assets])
+                release = metadata_hub.dataset_release(row["task"]["dataset"])
+            declarations = {"agents":[], "tools":[], "datasets":[{**release["manifest"]["dataset"], "process_profiles":["example-only"]}]}
+            for item in component_packages[1:]:
+                declaration = json.loads((test_root / "rootfs-python" / item["directory"].lstrip("/") / "manifest.json").read_text())
+                declarations["agents" if "agent" in declaration["entrypoints"] else "tools"].append(item["component"])
+            from uenv.sdk.component_registry import _atomic
+            from uenv.sdk.schema_registry import canonical_bytes
+            release_key = hashlib.sha256(canonical_bytes(release["manifest"]["dataset"])).hexdigest()
+            _atomic(test_root / "rootfs-python/datasets" / release_key / "dataset-release.json", release)
+            catalog = {"datasets":[release], "components":components,
+                       "agent_profiles":[{"agent":plan["agent"]["implementation"], "required_names":[]}], "schemas":schemas}
             config = write(
                 "server.json",
                 {
                     "listen": f"127.0.0.1:{server_port}",
                     "metrics": {
                         "listen": f"127.0.0.1:{metrics_port}",
-                        "token_file": metrics_key,
                     },
                     "database": str(directory / "server.db"),
                     "files": str(directory / "files"),
-                    "catalog": catalog,
-                    "clients": {
-                        "test-client": client_token,
-                        "other-client": "other-" + client_token,
-                    },
-                    "workers": {"test-worker": worker_token},
-                    "dispatch_key_file": key,
+                    "metadata": {"python":sys.executable, "worker_program":str(BINARIES / "uenv-worker"),
+                        "hub":{"endpoint":metadata_hub.origin.geturl(), "cache":str(directory / "metadata-cache")}},
                     "epoch": 1,
                     "queue_capacity": 100,
                     "tls": None,
@@ -1479,9 +1477,7 @@ class UnifiedServices(unittest.TestCase):
                     "server_endpoint": server_endpoint,
                     "database": str(directory / "worker.db"),
                     "files": str(directory / "worker-files"),
-                    "catalog": catalog,
-                    "token_file": token,
-                    "dispatch_key_file": key,
+                    "components": declarations,
                     "epoch": 1,
                     "capacity": 1,
                     "capabilities": [
@@ -1504,17 +1500,14 @@ class UnifiedServices(unittest.TestCase):
                                 "cgroup_parent": "/sys/fs/cgroup",
                             }
                         },
-                        "component_packages": component_packages,
                         "model_credentials_file": None,
                     },
                 },
             )
             if auto_sync:
                 settings = json.loads(Path(worker_config).read_text())
-                hub_token = write("hub.token", hub.token, raw=True)
-                settings["runtime"]["hub"] = {
+                settings["hub"] = {
                     "endpoint": hub.origin.geturl(),
-                    "token_file": hub_token,
                 }
                 Path(worker_config).write_text(json.dumps(settings))
             if docker:
@@ -1562,7 +1555,6 @@ class UnifiedServices(unittest.TestCase):
                     "endpoint",
                     "database",
                     "files",
-                    "token_file",
                 ):
                     template.pop(field)
                 template["runtime"].pop("session_directory")
@@ -1627,6 +1619,14 @@ class UnifiedServices(unittest.TestCase):
                     },
                 }
                 Path(config).write_text(json.dumps(server_settings))
+            if yaml_config:
+                yaml_paths = []
+                for path in (config, worker_config):
+                    target = Path(path).with_suffix(".yaml")
+                    target.write_text("# Service configuration\n" + yaml.safe_dump(json.loads(Path(path).read_text()), sort_keys=False))
+                    target.chmod(0o600)
+                    yaml_paths.append(str(target))
+                config, worker_config = yaml_paths
             try:
                 binaries = (
                     [("uenv-server", config)]
@@ -1705,7 +1705,7 @@ class UnifiedServices(unittest.TestCase):
                 run = deepcopy(batch["run_spec"])
                 run["model"]["endpoint"] = f"http://127.0.0.1:{model.server_port}/v1"
                 run["limits"]["total_timeout_ms"] = (
-                    120000 if cold_image else 60000 if openhands or managed else 20000
+                    120000 if cold_image or yaml_config else 60000 if openhands or managed else 20000
                 )
                 if openhands:
                     run["model"]["model_id"] = "openai/gpt-4o-mini"
@@ -1715,6 +1715,10 @@ class UnifiedServices(unittest.TestCase):
                     run["limits"]["max_tool_calls"] = openhands_generations
                 if expire_episode:
                     run["limits"]["total_timeout_ms"] = 50000
+                elif timeout_ms is not None:
+                    # Explicit budget for slow integration hosts; deadline tests
+                    # retain their intentionally short production constraints.
+                    run["limits"]["total_timeout_ms"] = timeout_ms
                 run["retry"]["max_attempts"] = 1
                 run["limits"]["finalize_reserve_ms"] = 15000 if expire_episode else 5000
                 samples = [
@@ -1777,17 +1781,12 @@ class UnifiedServices(unittest.TestCase):
                             "--run",
                             str(run_path),
                             *source_arguments,
-                            "--index",
-                            catalog,
                             "--wait",
                             *raw_arguments,
                         ],
                         env={
                             **os.environ,
-                            "UENV_TOKEN": client_token,
-                            **(
-                                {"UENV_HUB_TOKEN": hub.token} if hub is not None else {}
-                            ),
+                            "UENV_HUB_URL": metadata_hub.origin.geturl(),
                         },
                         capture_output=True,
                         text=True,
@@ -1797,7 +1796,7 @@ class UnifiedServices(unittest.TestCase):
                     result = json.loads(response.stdout.splitlines()[-1])
                 else:
                     with UEnvClient(
-                        server_endpoint, token=client_token, registry=registry, index=json.loads(Path(catalog).read_text())
+                        server_endpoint,  registry=registry, index=catalog
                     ) as bridge:
                         upload_assets = list(code_assets)
                         if repository and hub is None:
@@ -1827,7 +1826,6 @@ class UnifiedServices(unittest.TestCase):
                                         "--media-type",
                                         reference["media_type"],
                                     ],
-                                    env={**os.environ, "UENV_TOKEN": client_token},
                                     capture_output=True,
                                     text=True,
                                     timeout=30,
@@ -1845,24 +1843,9 @@ class UnifiedServices(unittest.TestCase):
                             else bridge.prepare(run, samples)
                         )
                         if upload_assets or repository:
-                            with UEnvClient(
-                                server_endpoint,
-                                token="other-" + client_token,
-                                registry=registry,
-                            ) as other:
-                                with self.assertRaises(grpc.RpcError) as forbidden:
-                                    other.submit_prepared(prepared)
-                                self.assertEqual(
-                                    forbidden.exception.code(),
-                                    grpc.StatusCode.PERMISSION_DENIED,
-                                )
-                            with sqlite3.connect(directory / "server.db") as db:
-                                self.assertEqual(
-                                    db.execute(
-                                        "SELECT count(*) FROM episodes"
-                                    ).fetchone()[0],
-                                    0,
-                                )
+                            with UEnvClient(server_endpoint, registry=registry) as other:
+                                shared_receipt = other.submit_prepared(prepared)
+                            self.assertEqual(shared_receipt, bridge.submit_prepared(prepared))
                         receipt = bridge.submit_prepared(prepared)
                         self.assertEqual(receipt, bridge.submit_prepared(prepared))
                         listed = bridge.list_runs(limit=1)
@@ -1930,7 +1913,7 @@ class UnifiedServices(unittest.TestCase):
                             release_model.set()
                         if cancel:
                             self.assertTrue(
-                                model_entered.wait(45 if browser else 10),
+                                model_entered.wait(run["limits"]["total_timeout_ms"] / 1000),
                                 "Agent did not reach model",
                             )
                             if tool_entered is not None:
@@ -1947,17 +1930,10 @@ class UnifiedServices(unittest.TestCase):
                                     ),
                                     1,
                                 )
-                                with UEnvClient(
-                                    server_endpoint, token="other-" + client_token
-                                ) as other:
-                                    with self.assertRaises(grpc.RpcError) as forbidden:
-                                        other.run_status(run_id)
-                                    self.assertEqual(
-                                        forbidden.exception.code(),
-                                        grpc.StatusCode.PERMISSION_DENIED,
-                                    )
-                                    with self.assertRaises(grpc.RpcError):
-                                        other.cancel_run(run_id)
+                                with UEnvClient(server_endpoint) as other:
+                                    self.assertEqual(other.run_status(run_id)["run_id"], run_id)
+                                    other.cancel_run(run_id)
+                                    self.assertTrue(bridge.run_status(run_id)["cancellation_requested"])
                                 command = subprocess.run(
                                     [
                                         sys.executable,
@@ -1968,7 +1944,6 @@ class UnifiedServices(unittest.TestCase):
                                         "--status",
                                         run_id,
                                     ],
-                                    env={**os.environ, "UENV_TOKEN": client_token},
                                     capture_output=True,
                                     text=True,
                                     timeout=10,
@@ -1987,7 +1962,6 @@ class UnifiedServices(unittest.TestCase):
                                         "--cancel-run",
                                         run_id,
                                     ],
-                                    env={**os.environ, "UENV_TOKEN": client_token},
                                     capture_output=True,
                                     text=True,
                                     timeout=10,
@@ -2005,7 +1979,7 @@ class UnifiedServices(unittest.TestCase):
                                 bridge.cancel(prepared["episodes"][0]["episode_id"])
                         if restart or shutdown:
                             self.assertTrue(
-                                model_entered.wait(45 if browser else 10),
+                                model_entered.wait(run["limits"]["total_timeout_ms"] / 1000),
                                 "Agent did not reach model",
                             )
                             if restart:
@@ -2045,11 +2019,13 @@ class UnifiedServices(unittest.TestCase):
                         result = bridge.wait(
                             prepared,
                             timeout=(
-                                210
+                                timeout_ms / 1000 + 30
+                                if timeout_ms is not None
+                                else 210
                                 if browser and podman
                                 else (
                                     150
-                                    if cold_image
+                                    if cold_image or yaml_config
                                     else 75 if openhands or managed else 30
                                 )
                             ),
@@ -2069,20 +2045,9 @@ class UnifiedServices(unittest.TestCase):
                     result,
                 )
                 metrics_url = f"http://127.0.0.1:{metrics_port}/metrics"
-                for token in (client_token, worker_token):
-                    with self.assertRaises(urllib.error.HTTPError) as denied:
-                        urllib.request.urlopen(
-                            urllib.request.Request(
-                                metrics_url,
-                                headers={"Authorization": "Bearer " + token},
-                            ),
-                            timeout=5,
-                        )
-                    self.assertEqual(denied.exception.code, 401)
                 with urllib.request.urlopen(
                     urllib.request.Request(
                         metrics_url,
-                        headers={"Authorization": "Bearer " + metrics_token},
                     ),
                     timeout=5,
                 ) as response:
@@ -2093,7 +2058,6 @@ class UnifiedServices(unittest.TestCase):
                 )
                 self.assertIn("uenv_reserved_attempts 0", metrics)
                 self.assertIn("uenv_pending_cleanup 0", metrics)
-                self.assertNotIn(client_token, metrics)
                 self.assertNotIn(result["episode_id"], metrics)
                 self.assertEqual(result["cleanup_status"], "completed", result)
                 if cancel or restart or shutdown or expire_episode:
@@ -2224,13 +2188,13 @@ class UnifiedServices(unittest.TestCase):
                             ).fetchone()[0],
                             0,
                         )
-                # Reads go through authenticated Server even after Worker exits.
+                # Reads go through Server even after Worker exits.
                 for process in [] if managed else processes[1:]:
                     if process.poll() is None:
                         process.send_signal(signal.SIGINT)
                         process.wait(timeout=20)
                 with UEnvClient(
-                    server_endpoint, token=client_token, registry=registry, index=json.loads(Path(catalog).read_text())
+                    server_endpoint,  registry=registry, index=catalog
                 ) as reader:
                     if test_execution:
                         self.assertEqual(
@@ -2334,23 +2298,19 @@ class UnifiedServices(unittest.TestCase):
                             ),
                             report,
                         )
-                with UEnvClient(
-                    server_endpoint, token="other-" + client_token, registry=registry
-                ) as reader:
+                # A new client shares published results; expiry and file association still apply.
+                with UEnvClient(server_endpoint, registry=registry) as reader:
                     if test_execution:
-                        with self.assertRaises(grpc.RpcError) as denied_evidence:
-                            reader.read_result_file(
-                                result, result["score"]["evidence"][0]
-                            )
                         self.assertEqual(
-                            denied_evidence.exception.code(),
-                            grpc.StatusCode.PERMISSION_DENIED,
+                            json.loads(reader.read_result_file(result, result["score"]["evidence"][0])),
+                            report,
                         )
-                    with self.assertRaises(grpc.RpcError) as forbidden:
-                        reader.load_trajectory(result)
-                    self.assertEqual(
-                        forbidden.exception.code(), grpc.StatusCode.PERMISSION_DENIED
-                    )
+                    if expire_trajectory:
+                        with self.assertRaises(grpc.RpcError) as expired:
+                            reader.load_trajectory(result)
+                        self.assertEqual(expired.exception.code(), grpc.StatusCode.NOT_FOUND)
+                    else:
+                        self.assertEqual(reader.load_trajectory(result), (manifest, events))
 
                 if expire_trajectory:
                     command = [
@@ -2423,12 +2383,12 @@ class UnifiedServices(unittest.TestCase):
                             channel
                         ).ReportResult(
                             encoded,
-                            metadata=(("authorization", "Bearer " + worker_token),),
+                            metadata=(("x-uenv-worker-id-bin", b"test-worker"),),
                             timeout=5,
                         )
                         self.assertTrue(ack.accepted)
                     with UEnvClient(
-                        server_endpoint, token=client_token, registry=registry, index=json.loads(Path(catalog).read_text())
+                        server_endpoint,  registry=registry, index=catalog
                     ) as reader:
                         with self.assertRaises(grpc.RpcError) as expired:
                             reader.load_trajectory(result)

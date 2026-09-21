@@ -172,10 +172,11 @@ message ResultEvent {
 }
 
 message WorkerStatus {
+  optional bool ready = 6 [json_name = "ready", (field_rule) = "{\"description\":\"【功能：Server 观察 Worker 状态】按调度使用的心跳、准备、排空与租约规则计算是否就绪；不表示存在空闲槽位\"}"];
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Server 观察 Worker 状态】管理员读取现有 Worker 及预约状态的投影，不建立第二份状态源\"}";
   optional WorkerRegistration registration = 1 [json_name = "registration", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 观察 Worker 状态】Server 返回 Worker 最近一次有效注册信息；运维端据此查看地址、容量和能力\"}"];
   optional Heartbeat heartbeat = 2 [json_name = "heartbeat", (field_rule) = "{\"description\":\"【功能：Server 观察 Worker 状态】Server 返回 Worker 最近一次心跳；调度和运维端据此查看当前负载与健康状态\"}"];
   optional int64 seen_at_ms = 3 [json_name = "seen_at_ms", (required) = true, (field_rule) = "{\"minimum\": 0, \"description\": \"【功能：Server 观察 Worker 状态】Server 最后收到心跳的 UTC 毫秒\"}"];
   optional bool draining = 4 [json_name = "draining", (required) = true, (field_rule) = "{\"description\": \"【功能：Server 观察 Worker 状态】Server 或 Worker 已进入排空状态\"}"];
-  optional bytes reservations = 5 [json_name = "reservations", (required) = true, (json_value) = true, (field_rule) = "{\"description\": \"【功能：Server 观察 Worker 状态】Server 尚未释放的任务预约，仅展示身份和截止时间；不暴露任务输入、评分材料或租约密钥\", \"type\": \"array\", \"items\": {\"type\": \"object\", \"additionalProperties\": false, \"properties\": {\"episode_id\": {\"type\": \"string\"}, \"attempt_id\": {\"type\": \"integer\", \"minimum\": 1}, \"run_id\": {\"type\": \"string\"}, \"deadline_at_ms\": {\"type\": \"integer\", \"minimum\": 0}}, \"required\": [\"episode_id\", \"attempt_id\", \"run_id\", \"deadline_at_ms\"]}}"];
+  optional bytes reservations = 5 [json_name = "reservations", (required) = true, (json_value) = true, (field_rule) = "{\"description\": \"【功能：Server 观察 Worker 状态】Server 尚未释放的任务预约，仅展示身份和截止时间；不暴露任务输入、评分材料或完整租约\", \"type\": \"array\", \"items\": {\"type\": \"object\", \"additionalProperties\": false, \"properties\": {\"episode_id\": {\"type\": \"string\"}, \"attempt_id\": {\"type\": \"integer\", \"minimum\": 1}, \"run_id\": {\"type\": \"string\"}, \"deadline_at_ms\": {\"type\": \"integer\", \"minimum\": 0}}, \"required\": [\"episode_id\", \"attempt_id\", \"run_id\", \"deadline_at_ms\"]}}"];
 }

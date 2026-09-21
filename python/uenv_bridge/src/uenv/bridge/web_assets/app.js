@@ -2,10 +2,8 @@
 const el = id => document.getElementById(id);
 let nextOffset = 0, currentRun = null, resultCursor = 0, trace = null;
 async function api(path, body) {
-  const token = el('token').value.trim();
-  if (!token) throw new Error('请填写访问令牌');
   const response = await fetch(path, {method: body === undefined ? 'GET' : 'POST',
-    headers: {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
+    headers: {'Content-Type': 'application/json'},
     body: body === undefined ? undefined : JSON.stringify(body)});
   const text = await response.text();
   if (!response.ok) throw new Error('请求失败（' + response.status + '）：' + text);
@@ -79,4 +77,3 @@ action('download', async () => {
   const link=document.createElement('a'); link.href=url; link.download='trajectory.json'; link.click();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
-el('token').oninput=()=>{currentRun=null;trace=null;el('runs').replaceChildren();el('detail').hidden=true;el('trace-section').hidden=true;el('message').textContent='';};

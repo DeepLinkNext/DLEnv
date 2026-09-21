@@ -39,4 +39,4 @@ cargo build/test 使用唯一根 Workspace。发布使用 make release VERSION=<
 
 详细说明见 [文档入口](docs/README.md) 和 [部署说明](deploy/README.md)。
 
-浏览器页面随 Bridge 安装：uenv-web --endpoint <Server 地址> --index <组件索引>，默认监听本机 8090 端口。
+浏览器页面随 Bridge 安装：uenv-web --endpoint <Server 地址>，默认监听本机 8090 端口。

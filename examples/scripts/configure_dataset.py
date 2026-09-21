@@ -8,13 +8,11 @@ import yaml
 
 from uenv.sdk.package_loader import load_yaml
 from uenv.sdk.run_config import prepare_run
-from uenv.bridge.client import bind_installed_dataset
 
 
 def configure(args):
     if args.output.exists():
         raise FileExistsError("Choose a new experiment directory")
-    index = load_yaml(args.index)
     dataset = load_yaml(args.example / "dataset.yaml")
     if not isinstance(dataset, dict):
         raise ValueError("dataset.yaml must declare a dataset object")
@@ -40,28 +38,29 @@ def configure(args):
         else:
             run["runtime"] = {"image": args.image}
         # The SDK owns schema expansion and immutable component/data identities.
-        bound, _, _ = bind_installed_dataset(run, index)
-        prepare_run(bound, index)
+        from uenv.bridge.client import resolve_hub_run
+        from uenv.sdk.hub import HubClient
+        import os
+        resolve_hub_run(run, HubClient(os.environ["UENV_HUB_URL"]))
         generated[name] = run
     args.output.mkdir(parents=True, mode=0o700)
     config = args.output / "config"
     config.mkdir(mode=0o700)
     for name, value in generated.items():
         (config / (name + ".yaml")).write_text(yaml.safe_dump(value, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    (config/"catalog.json").write_text(json.dumps(index, ensure_ascii=False, indent=2)+"\n", encoding="utf-8")
     (args.output/"results").mkdir(mode=0o700)
     return args.output
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ("example", "index", "output"):
+    for name in ("example", "output"):
         p.add_argument("--"+name, required=True, type=Path)
     p.add_argument("--model-endpoint", required=True)
     p.add_argument("--model-id", required=True)
     p.add_argument("--credential-ref", default="")
     p.add_argument("--training-endpoint", default="http://127.0.0.1:9001/v1")
-    p.add_argument("--training-credential-ref", default="training-model")
+    p.add_argument("--training-credential-ref", default="")
     p.add_argument("--backend", choices=("process", "docker", "podman"), default="process")
     p.add_argument("--runtime-profile", default="tutorial", help="An administrator-verified Process profile for this dataset")
     p.add_argument("--image", help="Already prepared immutable task image")

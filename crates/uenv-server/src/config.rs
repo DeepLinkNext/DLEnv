@@ -7,10 +7,7 @@ pub struct DeploymentSettings {
     pub listen: std::net::SocketAddr,
     pub database: std::path::PathBuf,
     pub files: std::path::PathBuf,
-    pub catalog: std::path::PathBuf,
-    pub clients: std::collections::BTreeMap<String, String>,
-    pub workers: std::collections::BTreeMap<String, String>,
-    pub dispatch_key_file: std::path::PathBuf,
+    pub metadata: uenv_common::catalog_loader::MetadataSource,
     pub epoch: u64,
     pub queue_capacity: usize,
     pub tls: Option<DeploymentTls>,
@@ -47,6 +44,18 @@ impl Default for PlacementSettings {
     }
 }
 impl DeploymentSettings {
+    pub fn resolve_paths(&mut self, root: &std::path::Path) {
+        use uenv_common::configuration::resolve;
+        for path in [&mut self.database, &mut self.files] {
+            resolve(root, path);
+        }
+        self.metadata.resolve_paths(root);
+        if let Some(tls) = &mut self.tls {
+            resolve(root, &mut tls.certificate);
+            resolve(root, &mut tls.private_key);
+        }
+    }
+
     pub fn validate_unified(&self) -> Result<(), String> {
         if let Some(metrics) = &self.metrics
             && (!metrics.listen.ip().is_loopback() || metrics.listen == self.listen)
@@ -67,5 +76,33 @@ impl DeploymentSettings {
 #[serde(deny_unknown_fields)]
 pub struct MetricsSettings {
     pub listen: std::net::SocketAddr,
-    pub token_file: std::path::PathBuf,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const YAML: &str = "# Local deployment\nlisten: '127.0.0.1:19100'\ndatabase: /tmp/server.db\nfiles: /tmp/files\nmetadata: {python: /usr/bin/python3, worker_program: /tmp/uenv-worker, hub: {endpoint: http://127.0.0.1:19120, cache: /tmp/metadata}}\nepoch: 1\nqueue_capacity: 100\ntls: null\nscheduler:\n  schedule_retry_interval_ms: 250\n";
+
+    #[test]
+    fn yaml_and_legacy_json_preserve_types_and_validation() {
+        let value: serde_json::Value = serde_yaml::from_str(YAML).unwrap();
+        let json = serde_json::to_string(&value).unwrap();
+        for input in [YAML, json.as_str()] {
+            let config: DeploymentSettings = serde_yaml::from_str(input).unwrap();
+            config.validate_unified().unwrap();
+            assert_eq!(config.scheduler.schedule_retry_interval_ms, 250);
+            assert!(config.tls.is_none());
+        }
+        for input in [
+            format!("{YAML}typo: true\n"),
+            format!("{YAML}clients: {{}}\n"),
+            YAML.replace("epoch: 1", "epoch: invalid"),
+        ] {
+            assert!(serde_yaml::from_str::<DeploymentSettings>(&input).is_err());
+        }
+        let config: DeploymentSettings =
+            serde_yaml::from_str(&YAML.replace("interval_ms: 250", "interval_ms: 0")).unwrap();
+        assert!(config.validate_unified().is_err());
+    }
 }

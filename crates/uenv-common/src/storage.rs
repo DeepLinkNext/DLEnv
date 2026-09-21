@@ -1,4 +1,4 @@
-//! Durable internal storage. Authorization remains at Server/Hub/Worker ports.
+//! Durable internal storage. File association and lease checks remain at Server/Hub/Worker ports.
 mod access;
 pub use access::StorageAccess;
 mod readers;

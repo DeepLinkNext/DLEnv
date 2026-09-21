@@ -61,6 +61,10 @@ pub fn backend_index(binary: &Path, names: &[&str]) -> Result<Value> {
 pub fn probe_runtime(
     settings: &crate::application::managed_executor::RuntimeSettings,
 ) -> Result<()> {
+    crate::application::package_installation::verified_packages(
+        &settings.platform_rootfs,
+        &settings.component_packages,
+    )?;
     use uenv_runtime::backends::{Engine, LinuxBackend};
     use uenv_runtime::ports::Backend;
     let profile = settings
@@ -94,6 +98,25 @@ pub fn probe_runtime(
         if output.exit_code != 0 {
             eprintln!("Runtime probe: {}", String::from_utf8_lossy(&output.stderr));
             return Err(ControlError::new("RUNTIME_PROBE_FAILED"));
+        }
+        // Each release gets its own interpreter, as in production role loading.
+        // This also prevents one wheel's imports from masking another wheel.
+        for package in &settings.component_packages {
+            let output = backend.execute(&[
+                "/usr/bin/env".into(), "PYTHONPATH=/opt/uenv/python".into(),
+                settings.role_python.clone(), "-S".into(), "-c".into(),
+                "import json,sys; from uenv.sdk.package_release import load_release; load_release(sys.argv[1],json.loads(sys.argv[2]))".into(),
+                package.directory.to_string_lossy().into_owned(),
+                package.component.to_string(),
+            ], 90000)?;
+            if output.exit_code != 0 {
+                eprintln!(
+                    "Component probe {}: {}",
+                    package.component,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return Err(ControlError::new("COMPONENT_ROLE_LOAD_FAILED"));
+            }
         }
         backend.freeze(10000)?;
         Ok(())

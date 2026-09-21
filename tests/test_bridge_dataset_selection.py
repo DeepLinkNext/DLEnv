@@ -69,7 +69,7 @@ class FakeHub:
 
 class BridgeDatasetSelectionTests(unittest.TestCase):
     def client(self):
-        client = UEnvClient("http://localhost:1")
+        client = UEnvClient("http://localhost:1", index={})
         self.addCleanup(client.close)
         client._prepare_run = lambda value: deepcopy(value)
 
@@ -226,6 +226,7 @@ class BridgeDatasetSelectionTests(unittest.TestCase):
             error = io.StringIO()
             with (
                 patch("uenv.bridge.cli.UEnvClient", return_value=manager),
+                patch.dict("os.environ", {}),
                 redirect_stderr(error),
             ):
                 main(
@@ -236,6 +237,8 @@ class BridgeDatasetSelectionTests(unittest.TestCase):
                         str(run),
                         "--samples",
                         str(samples),
+                        "--hub-endpoint",
+                        "http://localhost:2",
                         "--raw-package",
                         str(directory),
                         "--dataset",
@@ -271,6 +274,7 @@ class BridgeDatasetSelectionTests(unittest.TestCase):
             error = io.StringIO()
             with (
                 patch("uenv.bridge.cli.UEnvClient", return_value=manager),
+                patch.dict("os.environ", {}),
                 patch("uenv.sdk.hub.HubClient", return_value=hub),
                 redirect_stderr(error),
             ):

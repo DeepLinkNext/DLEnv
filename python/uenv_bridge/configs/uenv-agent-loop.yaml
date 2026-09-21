@@ -4,9 +4,8 @@ _target_: uenv.bridge.verl_agent_loop.UEnvAgentLoop
 _partial_: true
 endpoint: ???
 run_spec_path: ???
-# Server credential and the same package index used by UEnvClient.
-token: ${oc.env:UENV_TOKEN}
-index: ???
+# Server and Hub credentials are supplied by the training process.
+hub_endpoint: ${oc.env:UENV_HUB_URL}
 tokenizer_identity:
   id: ???
   version: ???

@@ -152,7 +152,10 @@ impl TrajectoryWriter {
             if event_validator.is_none() {
                 event_validator = Some(schema.validator("TrajectoryEvent")?);
             }
-            event_validator.as_ref().unwrap().validate(event)
+            event_validator
+                .as_ref()
+                .unwrap()
+                .validate(event)
                 .map_err(|_| ControlError::new("INVALID_CONTRACT:TrajectoryEvent"))?;
         }
         writer.events = events;

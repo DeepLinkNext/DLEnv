@@ -1,218 +1,183 @@
 """Deployment content operations executed by the installed platform interpreter.
 
-Package identities, loading, data normalization and authorization remain owned
+Package identities, loading, data normalization and integrity checks remain owned
 by the SDK/Hub. This script only assembles their existing outputs.
 """
 
 import argparse
 from copy import deepcopy
 import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 import time
+
+# Preflight runs before the platform venv exists. Reuse the verified release's
+# PyYAML wheel; its pure-Python SafeLoader does not require an extension module.
+try:
+    import yaml
+except ImportError:
+    wheels = list((Path(__file__).resolve().parents[1] / "wheels").glob("[Pp]y[Yy][Aa][Mm][Ll]-*.whl"))
+    if len(wheels) != 1:
+        raise RuntimeError("Release must contain exactly one PyYAML wheel")
+    sys.path.insert(0, str(wheels[0]))
+    import yaml
 
 
 def read(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def assemble(release, rootfs, additions=(), optional_components=()):
-    from uenv.sdk.package_release import install_release, package_installation, package_catalog, merge_catalogs
-    from uenv.sdk.data_publication import dataset_catalog
-    defaults = read(release / "defaults/manifest.json")
-    catalog = read(release / "defaults/catalog.json")
-    locations, status = [], []
-    entries = [(release / item["directory"], item["component"], item["name"] == "gsm8k") for item in defaults["packages"]]
-    for name in optional_components:
-        matches = [item for item in defaults.get("optional_packages", []) if item["name"] == name]
-        if len(matches) != 1:
-            raise ValueError(f"This release lacks the optional {name} component/runtime; obtain the matching complete release")
-        item = matches[0]
-        directory = release / item["directory"]
-        catalog = merge_catalogs(catalog, package_catalog(directory, item["component"]))
-        entries.append((directory, item["component"], False))
-    for addition in additions:
-        directory = Path(addition)
-        if (directory / "dataset-release.json").is_file():
-            extra = dataset_catalog(directory)
-            component = extra["datasets"][0]["manifest"]["dataset_package"]
-            directory = directory / "release"
-        else:
-            from uenv.sdk.schema_registry import canonical_bytes
-            import hashlib
-            manifest = read(directory / "manifest.json")
-            component = {"id": manifest["id"], "version": manifest["version"],
-                         "digest": "sha256:" + hashlib.sha256(canonical_bytes(manifest)).hexdigest()}
-            extra = package_catalog(directory, component)
-        catalog = merge_catalogs(catalog, extra)
-        entries.append((directory, component, False))
-    seen = set()
-    for directory, component, tutorial in entries:
-        if component["digest"] in seen:
-            continue
-        seen.add(component["digest"])
-        installed = install_release(directory, rootfs / "packages", component)
-        runtime_path = "/" + installed.relative_to(rootfs).as_posix()
-        locations.append(package_installation(installed, component, runtime_directory=runtime_path,
-                                             native_profiles=["tutorial"] if tutorial else []))
-        # Independent processes prevent module caches from concealing imports
-        # of a different package version. The real role environment is probed by Worker.
-        environment = {key: value for key, value in os.environ.items() if key not in {"PYTHONPATH", "PYTHONHOME"}}
-        environment["PYTHONPATH"] = str(rootfs / "opt/uenv/python")
-        subprocess.run([str(rootfs / "opt/uenv/runtime/bin/python3"), "-S", "-c",
-            "import json,sys; from uenv.sdk.package_release import load_release; load_release(sys.argv[1],json.loads(sys.argv[2]))",
-            str(installed), json.dumps(component)], check=True, capture_output=True, text=True, env=environment)
-        status.append({"component": component, "package_installed": True,
-                       "role_load_checked": True, "task_combination": "pending"})
-    return {"catalog": catalog, "locations": locations, "components": status}
+def selected_components(release, components, installation_root=None):
+    """Resolve installer source paths without changing the user's YAML."""
+    result = deepcopy(components)
+    for entries in result.values():
+        for entry in entries:
+            if entry.get("source"):
+                path = Path(entry["source"])
+                if not path.is_absolute():
+                    if path.parts[0] == "current":
+                        path = release.joinpath(*path.parts[1:])
+                    elif installation_root is not None:
+                        path = Path(installation_root) / path
+                    else:
+                        raise ValueError("Relative component source requires installation root")
+                entry["source"] = str(path.resolve(strict=True))
+    return result
 
 
-def initialize_hub(release, endpoint, admin_token, reader_token, *, publish):
+def assemble(release, rootfs, components, installation_root=None, hub=None):
+    from uenv.sdk.component_registry import install_components
     from uenv.sdk.hub import HubClient
-    from uenv.sdk.data_publication import dataset_catalog
-    defaults = read(release / "defaults/manifest.json")
-    snapshot = dataset_catalog(release / "defaults/gsm8k")["datasets"][0]
+    selected = selected_components(release, components, installation_root)
+    client = HubClient(hub["endpoint"]) if hub else None
+    install_components(selected, rootfs, client)
+    return {"packages_installed": "passed"}
+
+
+def initialize_hub(release, endpoint, *, publish, components, installation_root=None):
+    from uenv.sdk.hub import HubClient
+    from uenv.sdk.component_registry import identity, Publications, selection_catalog
+    from uenv.sdk.data_publication import publish_dataset_release
+    selected = selected_components(release, components, installation_root)
+    hub = HubClient(endpoint)
     if publish:
-        hub = HubClient(endpoint, token=admin_token)
-        for item in defaults["packages"]:
-            hub.publish_package(release / item["directory"], item["component"])
-        manifest = snapshot["manifest"]
-        for ref in manifest["files"] + manifest["schemas"] + manifest["artifacts"] + [manifest["execution_index"]]:
-            source = release / "defaults/gsm8k/blobs" / ref["digest"].removeprefix("sha256:")
-            result = hub.upload(source, media_type=ref["media_type"])
-            if any(result[k] != ref[k] for k in ("digest", "size_bytes", "media_type")):
-                raise ValueError("Default dataset upload changed identity")
-        hub.publish_data_manifest(manifest)
-        namespaces = sorted({item["component"]["id"].split('/')[0] for item in defaults["packages"]}
-                            | {defaults["dataset"]["id"].split('/')[0]})
-        hub.ensure_reader_token(name="local-tutorial-reader", secret=reader_token, namespaces=namespaces)
-    reader = HubClient(endpoint, token=reader_token)
-    for item in defaults["packages"]:
-        reader.package(item["component"])
-    if reader.dataset_release(defaults["dataset"]) != snapshot:
-        raise ValueError("Hub demo identity conflicts with this release")
-    # Exercise authorized reading of the actual JSONL/private scoring material.
-    import tempfile
-    with tempfile.TemporaryDirectory(prefix="uenv-demo-check-") as temporary:
-        for index, ref in enumerate(snapshot["manifest"]["files"]):
-            path = Path(temporary) / str(index)
-            reader.download_data_file(defaults["dataset"], ref, path)
-            rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-            if not rows or not all("private_data" in row for row in rows):
-                raise ValueError("Default scoring materials are incomplete")
-    return {"hub_content": "passed", "reader_permissions": "passed"}
+        for role, entries in selected.items():
+            for entry in entries:
+                if role == "datasets":
+                    if entry.get("source"):
+                        publish_dataset_release(hub, entry["source"])
+                elif entry.get("source"):
+                    source = Path(entry["source"])
+                    hub.publish_package(source, identity(read(source / "manifest.json")))
+    # External Hub access remains read-only, including data visibility checks.
+    metadata = selection_catalog(Publications(hub), selected, {})
+    for snapshot in metadata["datasets"]:
+        hub.samples(snapshot["manifest"]["dataset"], limit=1)
+    return {"hub_content": "passed", "selected_components": "passed"}
 
 
 def drain(config, timeout):
     import grpc
+    from uenv.sdk.tls import grpc_roots
     from urllib.parse import urlsplit
     from uenv.v1 import services_pb2 as pb, services_pb2_grpc as rpc
     endpoint = urlsplit(config["endpoint"])
     if endpoint.scheme not in {"http", "https"} or (endpoint.scheme == "http" and endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}):
         raise ValueError("Remote Worker maintenance requires TLS")
-    token = Path(config["token_file"]).read_text().strip()
-    channel = grpc.secure_channel(endpoint.netloc, grpc.ssl_channel_credentials()) if endpoint.scheme == "https" else grpc.insecure_channel(endpoint.netloc)
+    channel = grpc.secure_channel(endpoint.netloc, grpc.ssl_channel_credentials(root_certificates=grpc_roots())) if endpoint.scheme == "https" else grpc.insecure_channel(endpoint.netloc)
     with channel:
         worker = rpc.WorkerServiceStub(channel)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             ack = worker.DrainWorker(pb.WorkerDrainRequest(worker_id=config["worker_id"]),
-                metadata=(("authorization", "Bearer " + token),), timeout=5)
+                timeout=5)
             if ack.accepted and ack.code == "DRAINED":
                 return {"drain": "passed"}
             time.sleep(1)
     raise TimeoutError("Worker drain not confirmed; services and data retained")
 
 
-def examples(release, catalog):
-    import yaml
-    from uenv.bridge.client import bind_installed_dataset
-    from uenv.sdk.run_config import prepare_run
-    run = yaml.safe_load((release / "deploy/local/run.yaml").read_text())
-    defaults = read(release / "defaults/manifest.json")
-    by_name = {item["name"]: item["component"] for item in defaults["packages"]}
-    if "dataset_package" in run:
-        raise ValueError("deploy/local/run.yaml must use dataset instead of dataset_package")
-    if run.get("dataset") != defaults["dataset"]:
-        raise ValueError("deploy/local/run.yaml dataset must match the release default")
-    run["agent"]["implementation"] = by_name["plain"]
-    run["backend"]["implementation"] = {key: defaults["backend"][key] for key in ("id", "version")}
-    # The Bridge resolves dataset -> package from Hub. Validate the remaining
-    # public RunSpec here with the same component identity fixed by this release.
-    def validate(value):
-        expanded, _, _ = bind_installed_dataset(value, catalog)
-        prepare_run(expanded, catalog)
+def health(role, config):
+    from uenv.sdk.tls import context, grpc_roots
+    if role == "hub":
+        import urllib.request
+        # Match the certificate's advertised name, supplied by the coordinator.
+        endpoint = config.get("health_endpoint") or ("https" if config.get("tls") else "http") + "://127.0.0.1:" + str(config["server"]["port"])
+        with urllib.request.urlopen(endpoint + "/healthz", context=context(), timeout=10) as response:
+            if json.load(response).get("status") != "ok": raise ValueError("Hub not ready")
+    else:
+        import grpc
+        from uenv.v1 import services_pb2 as pb, services_pb2_grpc as rpc
+        endpoint = config.get("health_endpoint") or ("https" if config.get("tls") else "http") + "://127.0.0.1:" + config["listen"].rsplit(":",1)[1]
+        from urllib.parse import urlsplit
+        parsed = urlsplit(endpoint)
+        channel = grpc.secure_channel(parsed.netloc, grpc.ssl_channel_credentials(root_certificates=grpc_roots())) if parsed.scheme == "https" else grpc.insecure_channel(parsed.netloc)
+        with channel:
+            grpc.channel_ready_future(channel).result(timeout=10)
+            rpc.EpisodeServiceStub(channel).ListRuns(pb.RunListRequest(limit=1, offset=0), timeout=10)
+        from uenv.sdk.hub import HubClient
+        HubClient(config['metadata']['hub']['endpoint'], timeout=10).list_datasets(limit=1)
+    return {"health": "passed"}
 
-    validate(run)
-    collection = deepcopy(run)
-    collection["purpose"] = "trajectory_collection"
-    collection["scoring"] = {"enabled": False}
-    training = deepcopy(run)
-    training["purpose"] = "training"
-    training["training"] = {"parallel_mode": "sync", "require_token_trace": True,
-        "version_policy": "per_generation", "requested_policy_version": "", "max_policy_lag": 0}
-    for variant in (collection, training):
-        validate(variant)
-    return {"run": run, "collect": collection, "train": training}
+def verify_workers(metrics, expected):
+    """Check verified installation identities against Server, then reach each Worker."""
+    import urllib.request
+    import grpc
+    from urllib.parse import urlsplit
+    from uenv.sdk.tls import grpc_roots
+
+    if not metrics.startswith(("127.0.0.1:", "[::1]:")):
+        raise ValueError("Worker verification requires loopback Server metrics")
+    with urllib.request.urlopen("http://" + metrics + "/workers", timeout=10) as response:
+        rows = json.load(response)
+    ready = {row["registration"]["worker_id"]: row["registration"]
+             for row in rows if row.get("ready") is True}
+    for worker_id, verified in expected.items():
+        if worker_id not in ready:
+            raise ValueError("Server has no ready registration for Worker " + worker_id)
+        registered = ready[worker_id]
+        if registered["endpoint"] != verified["endpoint"]:
+            raise ValueError("Registered Worker address differs from verified installation")
+        actual = {json.dumps(item, sort_keys=True) for item in registered["components"]}
+        wanted = {json.dumps(item, sort_keys=True) for item in verified["components"]}
+        if actual != wanted:
+            raise ValueError("Registered Worker component identities differ from verified installation")
+        endpoint = urlsplit(registered["endpoint"])
+        channel = (grpc.secure_channel(endpoint.netloc, grpc.ssl_channel_credentials(root_certificates=grpc_roots()))
+                   if endpoint.scheme == "https" else grpc.insecure_channel(endpoint.netloc))
+        with channel:
+            grpc.channel_ready_future(channel).result(timeout=10)
+    return {"expected": sorted(expected), "ready": sorted(ready)}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("assemble", "hub", "examples", "drain", "user-files"))
+    parser.add_argument("operation", choices=("assemble", "hub", "drain", "configurations", "read-yaml", "health", "workers"))
     args = parser.parse_args()
     request = json.load(sys.stdin)
-    if args.operation == "assemble":
-        result = assemble(Path(request["release"]), Path(request["rootfs"]), request.get("additions", []), request.get("optional_components", []))
+    if args.operation == "workers":
+        result = verify_workers(request["metrics"], request["expected"])
+    elif args.operation == "health":
+        result = health(request["role"], request["config"])
+    elif args.operation == "configurations":
+        directory = Path(request["directory"])
+        result = {}
+        for role in request["roles"]:
+            path = directory / (role + ".yaml")
+            result[role] = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if any(not isinstance(value, dict) for value in result.values()):
+            raise ValueError("Each service configuration must be a YAML mapping")
+    elif args.operation == "read-yaml":
+        result = yaml.safe_load(Path(request["path"]).read_text(encoding="utf-8"))
+    elif args.operation == "assemble":
+        result = assemble(Path(request["release"]), Path(request["rootfs"]), request["components"], request.get("installation_root"), request.get("hub"))
     elif args.operation == "hub":
         result = initialize_hub(Path(request["release"]), request["endpoint"],
-            Path(request["admin_token_file"]).read_text().strip() if request.get("publish") else None,
-            Path(request["reader_token_file"]).read_text().strip(), publish=request.get("publish", False))
+            publish=request.get("publish", False), components=request["components"], installation_root=request.get("installation_root"))
     elif args.operation == "drain":
-        result = drain(read(request["config"]), request.get("timeout", 120))
-    elif args.operation == "user-files":
-        result = write_user_files(request)
-    else:
-        result = examples(Path(request["release"]), read(request["catalog"]))
+        config = yaml.safe_load(Path(request["config"]).read_text())
+        result = drain(config, request.get("timeout", 120))
     print(json.dumps(result, ensure_ascii=False))
-
-
-def write_user_files(request):
-    """Runs as the chosen client uid, never as the privileged service installer."""
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from deploy_local import atomic, write_json
-    directory, home = Path(request["directory"]), Path(request["home"])
-    for name in ("config", "results", "secrets"):
-        path = directory / name
-        if path.is_symlink():
-            raise ValueError("User directory was replaced by a symlink; retained")
-        path.mkdir(mode=0o700, exist_ok=True)
-    for name in ("run", "collect", "train"):
-        path = directory / "config" / (name + ".yaml")
-        if path.exists() or path.is_symlink():
-            path = directory / "config" / (name + ".generated.yaml")
-        write_json(path, request["generated"][name])
-    write_json(directory / "config/catalog.json", request["catalog"])
-    import shlex
-    values = {"UENV_HOME": str(directory),
-        "UENV_ENDPOINT": request["server"], "UENV_HUB_URL": request["hub"], "UENV_HUB_ENDPOINT": request["hub"]}
-    env = 'export PATH=' + shlex.quote(str(home / "current/bin")) + ':"$PATH"\n'
-    env += ''.join(f'export {key}={shlex.quote(value)}\n' for key, value in values.items())
-    env += f"export UENV_TOKEN=\"$(cat '{home}/credentials/client/server.token')\"\n"
-    env += f"export UENV_HUB_TOKEN=\"$(cat '{home}/credentials/client/hub.token')\"\n"
-    for name, data in (("env.sh", env), ("evaluate.py", request["evaluate"])):
-        path = directory / name
-        if not path.exists() and not path.is_symlink():
-            atomic(path, data)
-    for name, target in (("client.token", "server.token"), ("hub-reader.token", "hub.token")):
-        path = directory / "secrets" / name
-        expected = home / "credentials/client" / target
-        if not path.exists() and not path.is_symlink():
-            path.symlink_to(expected)
-        elif not path.is_symlink() or path.readlink() != expected:
-            raise ValueError("User credential link was modified; retained")
-    return {"user_files": "written", "existing_run_settings": "preserved"}
 
 
 if __name__ == "__main__":

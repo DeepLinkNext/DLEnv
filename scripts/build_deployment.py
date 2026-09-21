@@ -5,11 +5,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import subprocess
 import tarfile
 import tempfile
 
-from prepare_runtime import prepare
+from prepare_runtime import prepare, checked_archive
 from release_files import file_digest
 
 DEFAULT_PACKAGES = {
@@ -17,7 +18,6 @@ DEFAULT_PACKAGES = {
     "arithmetic": "packages/tools/arithmetic",
     "workspace": "packages/tools/workspace",
 }
-DATASET = {"id": "tutorial-gsm8k", "revision": "demo-v1", "split": "test", "subset": ""}
 
 
 def copy_system_program(rootfs, program, provenance, *, libraries_only=False):
@@ -42,9 +42,44 @@ def copy_system_program(rootfs, program, provenance, *, libraries_only=False):
         provenance[str(destination)] = {"source": str(src), "sha256": file_digest(src)}
 
 
-def build_defaults(source, stage, python_archive, python_sha256, manual, openhands=False):
+def build_host_runtime(stage, python_archive, python_sha256, bubblewrap):
+    """Bundle installation Python and the Process launcher at release-build time."""
+    runtime = stage / "runtime"
+    runtime.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="uenv-install-python-") as temporary:
+        python = checked_archive(python_archive, python_sha256, Path(temporary))
+        # Release payloads deliberately contain no links; the interpreter must
+        # remain usable after the download directory is removed.
+        # Interpreter imports may rewrite bytecode after relocation. Only source
+        # and native runtime files belong to the immutable release manifest.
+        shutil.copytree(python, runtime / "python", symlinks=False,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    subprocess.run([str(runtime / "python/bin/python3"), "-I", "-B", "-m", "pip", "install", "--no-index", "--no-compile",
+        "--find-links", str(stage / "controller-wheels"), "--target", str(runtime / "controller-deps"),
+        "-r", str(stage / "scripts/requirements-deployment.txt")], check=True)
+    provenance = {}
+    dependencies = runtime / "bubblewrap"
+    copy_system_program(dependencies, bubblewrap, provenance)
+    loaders = [name for name in provenance if Path(name).name.startswith("ld-linux")]
+    if len(loaders) != 1:
+        raise ValueError("Expected one glibc loader for the bundled bubblewrap")
+    libraries = sorted({str(Path(name).parent) for name in provenance if name != str(bubblewrap)})
+    # Invoke the bundled loader without changing LD_LIBRARY_PATH in task processes.
+    launcher = runtime / "bin/bwrap"
+    launcher.parent.mkdir()
+    def relative(name):
+        return '"$base"/' + shlex.quote(name.lstrip('/'))
+    library_path = ':'.join(relative(name) for name in libraries)
+    launcher.write_text('#!/bin/sh\nbase="$(CDPATH= cd -- "$(dirname -- "$0")/../bubblewrap" && pwd)"\n'
+        + 'exec ' + relative(loaders[0]) + ' --library-path ' + library_path + ' '
+        + relative(str(bubblewrap)) + ' "$@"\n')
+    launcher.chmod(0o755)
+    subprocess.run([str(launcher), "--version"], check=True, timeout=15)
+    return {"python_archive_sha256": python_sha256, "bubblewrap": provenance}
+
+
+def build_defaults(source, stage, python_archive, python_sha256, manual, openhands=False, bubblewrap=None):
     from uenv.sdk.package_release import build_release, package_catalog, merge_catalogs
-    from uenv.sdk.data_publication import build_dataset_release, dataset_catalog
 
     if not manual.is_dir() or not (manual / "README.md").is_file():
         raise ValueError("A complete user manual directory is required for deployment releases")
@@ -52,29 +87,22 @@ def build_defaults(source, stage, python_archive, python_sha256, manual, openhan
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "build", "*.egg-info"))
     defaults = stage / "defaults"
     defaults.mkdir()
-    entries, indexes = [], []
+    indexes = []
     for name, directory in DEFAULT_PACKAGES.items():
         output = defaults / name
         component = build_release(source / directory, output)
         indexes.append(package_catalog(output, component))
-        entries.append({"name": name, "directory": "defaults/" + name, "component": component})
-    snapshot = build_dataset_release(source / "packages/datasets/gsm8k", DATASET,
-                                     source / "deploy/local/questions.jsonl", defaults / "gsm8k")
-    entries.append({"name": "gsm8k", "directory": "defaults/gsm8k/release", "component": snapshot["manifest"]["dataset_package"]})
-    indexes.append(dataset_catalog(defaults / "gsm8k"))
     backend = json.loads(subprocess.check_output([str(stage / "bin/uenv-worker"), "--backend-index", "process"], text=True))
     indexes.append(backend)
-    catalog = merge_catalogs(*indexes)
-    (defaults / "catalog.json").write_text(json.dumps(catalog, indent=2), encoding="utf-8")
-    optional = []
+    merge_catalogs(*indexes)  # Verify publication conflicts during release construction.
     if openhands:
         directory = defaults / "optional/openhands"
-        component = build_release(source / "packages/agents/openhands", directory)
-        optional.append({"name": "openhands", "directory": "defaults/optional/openhands", "component": component})
-    (defaults / "manifest.json").write_text(json.dumps({"packages": entries, "optional_packages": optional, "dataset": DATASET,
-        "profile": "tutorial", "backend": backend["components"][0]["component"]}, indent=2), encoding="utf-8")
+        build_release(source / "packages/agents/openhands", directory)
     runtime = stage / "runtime"
     runtime.mkdir()
+    bubblewrap = Path(bubblewrap or shutil.which("bwrap") or "/usr/bin/bwrap").absolute()
+    host_runtime = build_host_runtime(stage, python_archive, python_sha256, bubblewrap)
+    (runtime / "host-provenance.json").write_text(json.dumps(host_runtime, indent=2))
     with tempfile.TemporaryDirectory(prefix="uenv-rootfs-") as temporary:
         rootfs = Path(temporary) / "rootfs"
         for directory in ("etc", "tmp", "proc", "dev", "workspace", "packages", "opt/uenv", "usr/bin", "bin"):
@@ -119,5 +147,5 @@ def build_defaults(source, stage, python_archive, python_sha256, manual, openhan
     (stage / "deployment.json").write_text(json.dumps({"format": 1, "default_backend": "process",
         "offline_scope": "platform-wheels-and-default-runtime", "python": [3, 12],
         "os_id": "ubuntu", "os_version": "24.04", "libc_minimum": list(__import__('platform').libc_ver()),
-        "kernel_minimum": [5, 15], "requires": ["systemd", "cgroup-v2:cpu,memory,pids", "bubblewrap"],
-        "data_schema": 1, "compatible_data_schemas": [1], "rootfs_sha256": file_digest(runtime / "rootfs.tar.gz")}, indent=2))
+        "kernel_minimum": [5, 15], "requires": ["systemd", "cgroup-v2:cpu,memory,pids"], "bundled": ["cpython", "bubblewrap"],
+        "data_schema": 2, "compatible_data_schemas": [1, 2], "rootfs_sha256": file_digest(runtime / "rootfs.tar.gz")}, indent=2))

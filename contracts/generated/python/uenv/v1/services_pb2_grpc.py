@@ -419,6 +419,8 @@ class EpisodeService(object):
 
 class ControlPlaneServiceStub(object):
     """Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
+    请求以 x-uenv-worker-id-bin metadata 声明节点 ID，不使用通信令牌或调用方鉴权。
+    节点 ID 用于匹配注册、派发、文件和结果；不是秘密凭据。
     """
 
     def __init__(self, channel):
@@ -461,6 +463,8 @@ class ControlPlaneServiceStub(object):
 
 class ControlPlaneServiceServicer(object):
     """Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
+    请求以 x-uenv-worker-id-bin metadata 声明节点 ID，不使用通信令牌或调用方鉴权。
+    节点 ID 用于匹配注册、派发、文件和结果；不是秘密凭据。
     """
 
     def ReadInputFile(self, request, context):
@@ -548,6 +552,8 @@ def add_ControlPlaneServiceServicer_to_server(servicer, server):
  # This class is part of an EXPERIMENTAL API.
 class ControlPlaneService(object):
     """Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
+    请求以 x-uenv-worker-id-bin metadata 声明节点 ID，不使用通信令牌或调用方鉴权。
+    节点 ID 用于匹配注册、派发、文件和结果；不是秘密凭据。
     """
 
     @staticmethod

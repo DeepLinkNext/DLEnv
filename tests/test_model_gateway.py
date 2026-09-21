@@ -13,7 +13,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.token = "isolated-model-gateway-test-token"
         self.calls = []
         self.command = dict(
             model=json.loads(
@@ -34,7 +33,7 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
                 max_policy_lag=0,
             ),
         )
-        self.command["model"]["credential_ref"] = "test-gateway-token"
+        self.command["model"]["credential_ref"] = ""
         self.response = dict(
             model=self.command["model"]["model_id"],
             choices=[
@@ -56,9 +55,9 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.calls.append(deepcopy(request))
             return deepcopy(self.response)
 
-        self.gateway = ModelGateway(generate, token=self.token, max_concurrent=1)
+        self.gateway = ModelGateway(generate,  max_concurrent=1)
         self.command["model"]["endpoint"] = await self.gateway.start()
-        self.provider = OpenAIModelProvider({}, lambda ref: self.token)
+        self.provider = OpenAIModelProvider({})
 
     async def asyncTearDown(self):
         await self.gateway.close()
@@ -99,23 +98,24 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.calls), before + 1)
             self.response = original
 
-    async def test_authentication_and_strict_fields_before_callback(self):
+    async def test_no_credentials_and_strict_fields_before_callback(self):
         await self.invoke()
         body = deepcopy(self.calls[-1])
         self.calls.clear()
         async with ClientSession() as session:
             url = self.gateway.endpoint + "/chat/completions"
             async with session.post(url, json=body) as response:
-                self.assertEqual(response.status, 401)
+                self.assertEqual(response.status, 200)
+            self.calls.clear()
             body["override_temperature"] = 0.2
             async with session.post(
-                url, json=body, headers={"Authorization": "Bearer " + self.token}
+                url, json=body
             ) as response:
                 self.assertEqual(response.status, 400)
             del body["override_temperature"]
             body["training"]["max_policy_lag"] = -1
             async with session.post(
-                url, json=body, headers={"Authorization": "Bearer " + self.token}
+                url, json=body
             ) as response:
                 self.assertEqual(response.status, 400)
         self.assertEqual(self.calls, [])
@@ -133,9 +133,7 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
                 cancelled.set()
 
         self.gateway.generate = blocked
-        async with ClientSession(
-            headers={"Authorization": "Bearer " + self.token}
-        ) as session:
+        async with ClientSession() as session:
             url = self.gateway.endpoint + "/chat/completions"
             first = asyncio.create_task(session.post(url, json=body))
             await asyncio.wait_for(entered.wait(), 2)

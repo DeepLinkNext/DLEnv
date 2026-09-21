@@ -1,0 +1,15 @@
+# Host paths are relative to UENV_INSTALL_ROOT (the installation prefix).
+listen: 127.0.0.1:19100
+metrics:
+  listen: 127.0.0.1:19130
+database: state/server/server.db
+files: state/server/files
+metadata:
+  python: current/venv/bin/python
+  worker_program: current/bin/uenv-worker
+  hub:
+    endpoint: http://127.0.0.1:19120
+    cache: state/server/metadata
+epoch: 1
+queue_capacity: 1000
+tls: null

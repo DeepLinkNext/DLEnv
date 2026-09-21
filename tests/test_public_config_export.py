@@ -33,9 +33,9 @@ class PublicConfigExportTests(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     main(['config', 'export', '--run', str(source), '--output', str(output)])
 
-    def test_public_run_reuses_existing_expansion_and_requires_index(self):
+    def test_public_run_reuses_existing_expansion_and_requires_metadata(self):
         run = {'run_id': 'selected'}
-        with self.assertRaisesRegex(ValueError, 'installed package index'):
+        with self.assertRaisesRegex(ValueError, 'resolved package metadata'):
             prepare_run(run)
         full = deepcopy(self.fixture.run)
         with patch('uenv.sdk.run_config.expand_run', return_value=full) as expand:
@@ -43,46 +43,17 @@ class PublicConfigExportTests(unittest.TestCase):
             self.assertEqual(expand.call_args.args[:2], (run, {}))
         self.assertEqual(run, {'run_id': 'selected'})
 
-    def test_config_export_binds_inline_dataset_from_installed_catalog(self):
-        release = json.loads(
-            (
-                ROOT
-                / "tests/fixtures/contracts/episodes/gsm8k/dataset_release.json"
-            ).read_text()
-        )
-        dataset = deepcopy(release["manifest"]["dataset"])
-        public = {"dataset": dataset, "purpose": "evaluation"}
-        resolved = {
-            "run_id": "bound",
-            "dataset_package": release["manifest"]["dataset_package"],
-        }
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            run, index, output = root / "run.json", root / "index.json", root / "resolved.json"
-            run.write_text(json.dumps(public))
-            index.write_text(json.dumps({"datasets": [release]}))
-            with (
-                patch("uenv.sdk.run_config.prepare_run", return_value=resolved) as prepare,
-                patch("sys.stdout", new_callable=io.StringIO),
-            ):
-                main(
-                    [
-                        "config",
-                        "export",
-                        "--run",
-                        str(run),
-                        "--index",
-                        str(index),
-                        "--output",
-                        str(output),
-                    ]
-                )
-            submitted = prepare.call_args.args[0]
-            self.assertNotIn("dataset", submitted)
-            self.assertEqual(
-                submitted["dataset_package"],
-                release["manifest"]["dataset_package"],
-            )
+    def test_config_export_resolves_inline_dataset_through_hub(self):
+        public = {"dataset":{"id":"test", "revision":"v1", "split":"test", "subset":""}}
+        resolved = {"run_id":"bound"}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, output = root / "run.json", root / "resolved.json"
+            source.write_text(json.dumps(public))
+            with patch.dict("os.environ", {}), patch("uenv.bridge.client.resolve_hub_run", return_value=(resolved, {})) as resolve, patch("sys.stdout", new_callable=io.StringIO):
+                main(["config", "export", "--run", str(source), "--hub", "http://localhost:1234", "--output", str(output)])
+            self.assertEqual(resolve.call_args.args[0], public)
+            self.assertEqual(resolve.call_args.args[1].origin.geturl(), "http://localhost:1234")
             self.assertEqual(json.loads(output.read_text()), resolved)
 
     def test_retry_limit_rejected_before_network(self):

@@ -1,0 +1,44 @@
+# Host paths are relative to UENV_INSTALL_ROOT. OS and sandbox paths stay absolute.
+worker_id: worker-1
+listen: 127.0.0.1:19110
+endpoint: http://127.0.0.1:19110
+server_endpoint: http://127.0.0.1:19100
+database: state/worker/worker.db
+files: state/worker/files
+epoch: 1
+capacity: 1
+capabilities: [internet_access.v1, exec.v1, filesystem.v1]
+resource_capacity:
+  cpu_cores: 2
+  memory_bytes: 4294967296
+  process_limit: 256
+  disk_bytes: 4294967296
+# Installation reads these declarations; Worker enables only verified selections.
+components:
+  # Add datasets when preparing evaluation or training tasks.
+  datasets: []
+  agents:
+    - id: agents/plain
+      version: 1.0.1
+      source: current/defaults/plain
+  tools:
+    - id: tools/arithmetic
+      version: 1.0.0
+      source: current/defaults/arithmetic
+    - id: tools/workspace
+      version: 1.0.0
+      source: current/defaults/workspace
+runtime:
+  python: current/venv/bin/python
+  # This path belongs to the isolated environment.
+  role_python: /opt/uenv/runtime/bin/python3
+  # config points to the active deployment configuration.
+  platform_rootfs: config/../rootfs
+  session_directory: state/worker/sessions
+  process_profiles:
+    tutorial:
+      rootfs: config/../rootfs
+      bubblewrap: current/runtime/bin/bwrap
+      # The launcher replaces this with its delegated task cgroup.
+      cgroup_parent: /sys/fs/cgroup/unused-until-delegated
+tls: null

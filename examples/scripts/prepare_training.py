@@ -15,14 +15,13 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     home = args.directory.expanduser().resolve(strict=True)
-    index = json.loads((home / "config/catalog.json").read_text(encoding="utf-8"))
     run = yaml.safe_load((home / "config/train.yaml").read_text(encoding="utf-8"))
     output = args.output or home / "training-input"
     if output.exists():
         raise FileExistsError(f"保留已有数据，请更换输出目录：{output}")
-    hub = HubClient(os.environ["UENV_HUB_URL"], token=os.environ["UENV_HUB_TOKEN"])
+    hub = HubClient(os.environ["UENV_HUB_URL"])
     with UEnvClient(
-        os.environ["UENV_ENDPOINT"], token=os.environ["UENV_TOKEN"], index=index
+        os.environ["UENV_ENDPOINT"]
     ) as client:
         prepared = client.prepare_hub(run, hub=hub, seed=0)
     output.mkdir(mode=0o700, parents=False, exist_ok=False)

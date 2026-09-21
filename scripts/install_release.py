@@ -20,7 +20,7 @@ from release_files import verify_checksums, file_digest
 
 def validate_release(source):
     """Read-only validation shared by program-only and full deployment entrypoints."""
-    verify_checksums(source)
+    verify_checksums(source, allow_config_edits=True)
     expected = json.loads((source / "platform.json").read_text(encoding="utf-8"))
     actual = {"system": platform.system(), "machine": platform.machine(),
               "python": list(sys.version_info[:2]), "implementation": sys.implementation.name}
@@ -154,7 +154,7 @@ def main(argv=None):
             copy_tree(name)
         if (source / "role-wheels").is_dir():
             copy_tree("role-wheels")
-        for name in ("deploy", "examples", "defaults", "runtime"):
+        for name in ("deploy", "examples", "defaults", "runtime", "controller-wheels"):
             if (source / name).is_dir():
                 copy_tree(name)
         for name in ("deployment.json", "SHA256SUMS", "install.sh", "build-environment.json", "BUILD_INFO", "platform.json"):
@@ -162,7 +162,12 @@ def main(argv=None):
                 if (prefix / name).is_symlink() or ((prefix / name).exists() and file_digest(source / name) != file_digest(prefix / name)):
                     raise ValueError(f"Modified installation file: {prefix / name}")
                 shutil.copy2(source / name, prefix / name)
-        venv.EnvBuilder(with_pip=True).create(prefix / "venv")
+        bundled_python = prefix / "runtime/python/bin/python3"
+        if bundled_python.is_file():
+            # Bind the venv to the installed copy, never the downloaded package.
+            subprocess.run([str(bundled_python), "-I", "-B", "-m", "venv", str(prefix / "venv")], check=True)
+        else:
+            venv.EnvBuilder(with_pip=True).create(prefix / "venv")
         python = prefix / "venv/bin/python"
         subprocess.run(
             [

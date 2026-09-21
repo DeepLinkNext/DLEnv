@@ -51,8 +51,17 @@ fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
         .mode(0o600)
         .open(&temp)
         .map_err(|_| error())?;
-    file.write_all(&serde_json::to_vec(value).map_err(|_| error())?)
-        .map_err(|_| error())?;
+    let bytes = if path
+        .extension()
+        .is_some_and(|extension| extension == "yaml")
+    {
+        serde_yaml::to_string(value)
+            .map_err(|_| error())?
+            .into_bytes()
+    } else {
+        serde_json::to_vec(value).map_err(|_| error())?
+    };
+    file.write_all(&bytes).map_err(|_| error())?;
     file.sync_all().map_err(|_| error())?;
     fs::rename(temp, path).map_err(|_| error())?;
     fs::File::open(path.parent().unwrap())
@@ -61,7 +70,7 @@ fn save(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 }
 fn identity(i: &ManagedWorker) -> Result<String> {
     digest(
-        &json!({"worker_id":i.worker_id,"location":i.location,"template":i.template,"registration":i.registration,"token":i.token,"created_at_ms":i.created_at_ms}),
+        &json!({"worker_id":i.worker_id,"location":i.location,"template":i.template,"registration":i.registration,"created_at_ms":i.created_at_ms}),
     )
 }
 fn systemd_location(i: &ManagedWorker) -> Result<(&SystemdMachine, u16, &Path, &str)> {
@@ -381,23 +390,12 @@ pub fn run_worker(marker: &Path) -> Result<()> {
     config["listen"] = json!(address);
     config["database"] = json!(dir.join("worker.db"));
     config["files"] = json!(dir.join("files"));
-    config["token_file"] = json!(dir.join("token"));
     config["runtime"]["session_directory"] = json!(dir.join("sessions"));
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut token = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(dir.join("token"))
-        .map_err(|_| error())?;
-    token.write_all(i.token.as_bytes()).map_err(|_| error())?;
-    token.sync_all().map_err(|_| error())?;
-    save(&dir.join("worker.json"), &config)?;
+    save(&dir.join("worker.yaml"), &config)?;
     let _ = Command::new(systemd_location(&i)?.2)
         .args([
             "--config",
-            dir.join("worker.json").to_str().ok_or_else(error)?,
+            dir.join("worker.yaml").to_str().ok_or_else(error)?,
             "--delegate-cgroup",
             &serde_json::to_string(&i.template.control_resources).map_err(|_| error())?,
         ])

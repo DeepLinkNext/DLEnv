@@ -7,11 +7,10 @@ home = Path(os.environ["UENV_HOME"])
 source = Path(os.environ.get("RESULTS_FILE", str(home / "results/evaluation.jsonl")))
 output = Path(os.environ.get("TRACE_DIR", str(home / "results/trajectories")))
 output.mkdir(parents=True, exist_ok=False)
-index = json.loads((home / "config/catalog.json").read_text(encoding="utf-8"))
 
 with UEnvClient(
     os.environ.get("UENV_ENDPOINT", "http://127.0.0.1:19100"),
-    token=os.environ["UENV_TOKEN"],
+
     index=index,
 ) as client:
     with source.open(encoding="utf-8") as stream:

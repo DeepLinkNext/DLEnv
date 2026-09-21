@@ -19,7 +19,7 @@ def prepare_run(run: dict, index=None, registry=None) -> dict:
         registry.validate("RunSpec", run)
     else:
         if index is None:
-            raise ValueError("Public run configuration requires an installed package index; full RunSpec requires schema_version")
+            raise ValueError("Public run configuration requires resolved package metadata; full RunSpec requires schema_version")
         run = expand_run(run, index, registry)
     if run["model"]["max_transport_retries"] != 0:
         raise ValueError("UNSUPPORTED_MODEL_TRANSPORT_RETRIES: max_transport_retries must be 0")
@@ -29,7 +29,7 @@ def prepare_run(run: dict, index=None, registry=None) -> dict:
 def expand_run(public_run: dict, index: dict, registry=None) -> dict:
     """Normalize public settings using the same installed metadata as Server.
 
-    The index is an installation output. It never supplies a second RunSpec or
+    The index contains verified publication metadata. It never supplies a second RunSpec or
     changes the user's selected component. Defaults are filled only here.
     """
     if "schema_version" in public_run:
@@ -77,7 +77,17 @@ def expand_run(public_run: dict, index: dict, registry=None) -> dict:
     elif "config" in scoring:
         raise ValueError("scoring.config is forbidden when scoring is disabled")
     for role in ("agent", "backend"):
-        component = select(run[role]["implementation"], role)
+        reference = run[role]["implementation"]
+        if role == "backend" and not any("backend" in c["roles"] for c in index["components"]):
+            # Built-in driver config schemas ship with the protocol. Server resolves
+            # the executable digest; clients never fabricate an installed identity.
+            schemas = {"backends/process": "ProcessBackendConfig",
+                       "backends/docker": "ContainerBackendConfig", "backends/podman": "ContainerBackendConfig"}
+            if reference["id"] not in schemas or reference["version"] != "1.0.0":
+                raise ValueError("Unsupported backend configuration")
+            component = {"role_config_schemas": {"backend": "uenv://schemas/vnext/" + schemas[reference["id"]]}}
+        else:
+            component = select(reference, role)
         run[role]["config"] = config(
             component["role_config_schemas"][role], run[role].get("config", {})
         )

@@ -164,7 +164,7 @@ class DatasetPublicationTests(unittest.TestCase):
                     (prepared / "artifacts/extra.txt").write_text("unverified")
                 hub = RecordingHub()
                 with patch("uenv.sdk.hub.HubClient", return_value=hub), patch.dict(
-                    "os.environ", {"UENV_HUB_URL": "https://unused.invalid", "UENV_HUB_PUBLISH_TOKEN": "unused"}
+                    "os.environ", {"UENV_HUB_URL": "https://unused.invalid"}
                 ), patch("sys.stdout", new_callable=io.StringIO) as output:
                     example.publish(Namespace(prepared=prepared))
                 self.assertEqual(json.loads(output.getvalue())["data"], self.snapshot["manifest"])

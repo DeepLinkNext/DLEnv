@@ -71,67 +71,51 @@ fn submit_is_atomic_and_worker_claim_is_durable_and_fenced() {
     let plan = fixture("execution_plan");
     let mut server = EpisodeRepository::open(&path, 10).unwrap();
     let receipt = server
-        .submit("alice", &batch, &schema, &|_, _| Ok(plan.clone()))
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
         .unwrap();
     drop(server);
     let mut server = EpisodeRepository::open(&path, 10).unwrap();
     assert_eq!(
         server
-            .submit("alice", &batch, &schema, &|_, _| panic!(
+            .submit(&batch, &schema, &|_, _| panic!(
                 "must not re-resolve a replay"
             ))
             .unwrap(),
         receipt
     );
-    assert!(
-        server
-            .submit("bob", &batch, &schema, &|_, _| Ok(plan.clone()))
-            .is_err()
-    );
     let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],
         "datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],
         "resource_capacity":plan["backend"]["resources"]});
     let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
-    let key = [7_u8; 32];
+
     let dispatch = server
-        .dispatch(
-            plan["episode_id"].as_str().unwrap(),
-            &worker,
-            &key,
-            1,
-            now,
-            1000,
-        )
+        .dispatch(plan["episode_id"].as_str().unwrap(), &worker, 1, now, 1000)
         .unwrap();
     let ledger_path = temp.path().join("worker.db");
     let mut ledger = WorkerLedger::open(&ledger_path).unwrap();
     assert!(
         ledger
-            .claim(&dispatch, &schema, &key, "w1", 1, now + 1, 1)
+            .claim(&dispatch, &schema, "w1", 1, now + 1, 1)
             .unwrap()
     );
     drop(ledger);
     let mut ledger = WorkerLedger::open(&ledger_path).unwrap();
     assert!(
         !ledger
-            .claim(&dispatch, &schema, &key, "w1", 1, now + 2, 1)
+            .claim(&dispatch, &schema, "w1", 1, now + 2, 1)
             .unwrap()
     );
     let mut forged = dispatch.clone();
     forged["remaining_timeout_ms"] = json!(999);
+    assert!(ledger.claim(&forged, &schema, "w1", 1, now + 2, 1).is_err());
     assert!(
         ledger
-            .claim(&forged, &schema, &key, "w1", 1, now + 2, 1)
+            .claim(&dispatch, &schema, "another-worker", 1, now + 2, 1)
             .is_err()
     );
     assert!(
         ledger
-            .claim(&dispatch, &schema, &key, "another-worker", 1, now + 2, 1)
-            .is_err()
-    );
-    assert!(
-        ledger
-            .claim(&dispatch, &schema, &key, "w1", 2, now + 2, 1)
+            .claim(&dispatch, &schema, "w1", 2, now + 2, 1)
             .is_err()
     );
 }
@@ -142,19 +126,15 @@ fn restart_recovers_partial_evidence_then_replays_outbox_without_model_calls() {
     let temp = tempfile::tempdir().unwrap();
     let schema = schema();
     let plan = fixture("execution_plan");
-    let key = [9u8; 32];
+
     let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
     let usage = json!({"generation_count":0,"tool_call_count":0,"output_token_count":0});
-    let lease =
-        uenv_server::application::lease::issue(&key, "w1", &plan, 1, now + 1000, 1000, &usage)
-            .unwrap();
+    let lease = uenv_server::application::lease::issue("w1", 1, now + 1000).unwrap();
     let dispatch =
         json!({"plan":plan,"lease":lease,"remaining_timeout_ms":1000,"consumed_usage":usage});
     let path = temp.path().join("worker.db");
     let mut ledger = WorkerLedger::open(&path).unwrap();
-    ledger
-        .claim(&dispatch, &schema, &key, "w1", 1, now, 1)
-        .unwrap();
+    ledger.claim(&dispatch, &schema, "w1", 1, now, 1).unwrap();
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
     let root =
         uenv_worker::application::recovery::spool_directory(&temp.path().join("files")).unwrap();
@@ -194,7 +174,7 @@ fn restart_recovers_partial_evidence_then_replays_outbox_without_model_calls() {
             .unwrap();
     assert_eq!(manifest["trajectory_status"], "final_partial");
     let mut forged = reports[0].clone();
-    forged["lease"]["token"] = json!("wrong");
+    forged["lease"]["worker_id"] = json!("wrong");
     assert!(ledger.acknowledge(&forged).is_err());
     // No acknowledgement after a disconnected send: restart must retain the report.
     drop(ledger);
@@ -218,13 +198,13 @@ fn failure_recovery_does_not_finish_another_active_episode() {
     second["plan_digest"] = json!(digest(&second).unwrap());
     let now = first["deadline_at_ms"].as_u64().unwrap() - 1000;
     let usage = json!({"generation_count":0,"tool_call_count":0,"output_token_count":0});
-    let key = [11u8; 32];
-    let dispatch = |plan: &Value| json!({"plan":plan,"lease":uenv_server::application::lease::issue(&key,"w1",plan,1,now+1000,1000,&usage).unwrap(),"remaining_timeout_ms":1000,"consumed_usage":usage});
+
+    let dispatch = |plan: &Value| json!({"plan":plan,"lease":uenv_server::application::lease::issue("w1", 1, now+1000).unwrap(),"remaining_timeout_ms":1000,"consumed_usage":usage});
     let a = dispatch(&first);
     let b = dispatch(&second);
     let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
     for d in [&a, &b] {
-        assert!(ledger.claim(d, &schema, &key, "w1", 1, now, 2).unwrap());
+        assert!(ledger.claim(d, &schema, "w1", 1, now, 2).unwrap());
     }
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
     let result = recover_claimed_attempt(
@@ -256,24 +236,19 @@ fn late_owned_report_survives_cancel_race_and_outbox_replay() {
     let run = plan["run_id"].as_str().unwrap();
     let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
     server
-        .submit("alice", &batch, &schema, &|_, _| Ok(plan.clone()))
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
         .unwrap();
     let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
     let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
-    let key = [1u8; 32];
-    let dispatch = server.dispatch(id, &worker, &key, 1, now, 100).unwrap();
+
+    let dispatch = server.dispatch(id, &worker, 1, now, 100).unwrap();
     let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
-    assert!(
-        ledger
-            .claim(&dispatch, &schema, &key, "w1", 1, now, 1)
-            .unwrap()
-    );
+    assert!(ledger.claim(&dispatch, &schema, "w1", 1, now, 1).unwrap());
     let result = json!({"run_id":run,"episode_id":id,"attempt_id":1,"task_id":plan["task"]["task_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now+200,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":5}});
     ledger.finish(&result, &schema).unwrap();
     let report = ledger.pending_reports().unwrap().remove(0);
     server
         .cancel_episode(
-            "alice",
             &json!({"episode_id":id,"request_id":"cancel-race","reason":"stop"}),
             now + 150,
         )
@@ -290,13 +265,13 @@ fn late_owned_report_survives_cancel_race_and_outbox_replay() {
     ledger.acknowledge(&report).unwrap();
     assert!(ledger.pending_reports().unwrap().is_empty());
     let rows = server
-        .result_events("alice", &json!({"run_id":run,"limit":10}))
+        .result_events(&json!({"run_id":run,"limit":10}))
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["result"]["execution_status"], "cancelled");
     assert_eq!(rows[0]["result"]["usage"], result["usage"]);
     let mut forged = report;
-    forged["lease"]["token"] = json!("forged");
+    forged["lease"]["worker_id"] = json!("forged");
     assert!(server.accept_result(&forged, &schema, now + 301).is_err());
 }
 
@@ -309,25 +284,14 @@ fn prepared_completion_survives_crash_on_either_side_of_terminal_write() {
         let schema = schema();
         let plan = fixture("execution_plan");
         let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
-        let key = [1u8; 32];
+
         let usage = json!({"generation_count":1,"tool_call_count":0,"output_token_count":1});
         let initial = json!({"generation_count":0,"tool_call_count":0,"output_token_count":0});
-        let lease = uenv_server::application::lease::issue(
-            &key,
-            "w1",
-            &plan,
-            1,
-            now + 1000,
-            1000,
-            &initial,
-        )
-        .unwrap();
+        let lease = uenv_server::application::lease::issue("w1", 1, now + 1000).unwrap();
         let dispatch =
             json!({"plan":plan,"lease":lease,"remaining_timeout_ms":1000,"consumed_usage":initial});
         let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
-        ledger
-            .claim(&dispatch, &schema, &key, "w1", 1, now, 1)
-            .unwrap();
+        ledger.claim(&dispatch, &schema, "w1", 1, now, 1).unwrap();
         let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
         let root = uenv_worker::application::recovery::spool_directory(&temp.path().join("files"))
             .unwrap();
@@ -372,14 +336,14 @@ fn cleanup_retry_is_durable_bounded_and_never_rewrites_result() {
     let temp = tempfile::tempdir().unwrap();
     let schema = schema();
     let plan = fixture("execution_plan");
-    let key = [9u8; 32];
+
     let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
     let usage = json!({"generation_count":0,"tool_call_count":0,"output_token_count":0});
-    let make = |plan: &Value| json!({"plan":plan,"lease":uenv_server::application::lease::issue(&key,"w1",plan,1,now+1000,1000,&usage).unwrap(),"remaining_timeout_ms":1000,"consumed_usage":usage});
+    let make = |plan: &Value| json!({"plan":plan,"lease":uenv_server::application::lease::issue("w1", 1, now+1000).unwrap(),"remaining_timeout_ms":1000,"consumed_usage":usage});
     let path = temp.path().join("worker.db");
     let mut ledger = WorkerLedger::open(&path).unwrap();
     ledger
-        .claim(&make(&plan), &schema, &key, "w1", 1, now, 1)
+        .claim(&make(&plan), &schema, "w1", 1, now, 1)
         .unwrap();
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
     recover_interrupted(
@@ -400,7 +364,7 @@ fn cleanup_retry_is_durable_bounded_and_never_rewrites_result() {
     next["plan_digest"] = json!(uenv_contracts::digest(&unsigned).unwrap());
     assert_eq!(
         ledger
-            .claim(&make(&next), &schema, &key, "w1", 1, now + 11, 1)
+            .claim(&make(&next), &schema, "w1", 1, now + 11, 1)
             .unwrap_err()
             .code,
         "WORKER_CLEANUP_PENDING"
@@ -419,7 +383,7 @@ fn cleanup_retry_is_durable_bounded_and_never_rewrites_result() {
     assert_eq!(ledger.pending_reports().unwrap(), vec![report]);
     assert!(
         ledger
-            .claim(&make(&next), &schema, &key, "w1", 1, now + 12, 1)
+            .claim(&make(&next), &schema, "w1", 1, now + 12, 1)
             .unwrap()
     );
 }
@@ -430,40 +394,31 @@ fn abort_before_claim_reports_once_and_releases_only_after_server_acceptance() {
     let schema = schema();
     let p = fixture("execution_plan");
     let now = p["deadline_at_ms"].as_u64().unwrap() - 1000;
-    let key = [4u8; 32];
+
     let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
     server
-        .submit("alice", &fixture("batch_request"), &schema, &|_, _| {
-            Ok(p.clone())
-        })
+        .submit(&fixture("batch_request"), &schema, &|_, _| Ok(p.clone()))
         .unwrap();
     let worker = json!({"worker_id":"w1","capacity":1,"capabilities":p["required_capabilities"],"datasets":[p["resolved_dataset"]],"components":[p["dataset_package"],p["agent"]["implementation"],p["backend"]["implementation"]],"resource_capacity":p["backend"]["resources"]});
     let dispatch = server
-        .dispatch(
-            p["episode_id"].as_str().unwrap(),
-            &worker,
-            &key,
-            1,
-            now,
-            100,
-        )
+        .dispatch(p["episode_id"].as_str().unwrap(), &worker, 1, now, 100)
         .unwrap();
     let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
     let mut forged = dispatch.clone();
-    forged["lease"]["token"] = json!("a".repeat(64));
+    forged["lease"]["worker_id"] = json!("a".repeat(64));
     assert!(
         ledger
-            .abort_unclaimed(&forged, &schema, &key, "w1", 1, now + 200)
+            .abort_unclaimed(&forged, &schema, "w1", 1, now + 200)
             .is_err()
     );
     assert!(
         ledger
-            .abort_unclaimed(&dispatch, &schema, &key, "w1", 1, now + 200)
+            .abort_unclaimed(&dispatch, &schema, "w1", 1, now + 200)
             .unwrap()
     );
     assert!(
         !ledger
-            .abort_unclaimed(&dispatch, &schema, &key, "w1", 1, now + 201)
+            .abort_unclaimed(&dispatch, &schema, "w1", 1, now + 201)
             .unwrap()
     );
     assert!(ledger.unfinished().unwrap().is_empty());
@@ -483,16 +438,15 @@ fn late_attempt_abort_does_not_cancel_another_attempt() {
     let schema = schema();
     let p = fixture("execution_plan");
     let now = p["deadline_at_ms"].as_u64().unwrap() - 1000;
-    let key = [7u8; 32];
+
     let usage = json!({"generation_count":0,"tool_call_count":0,"output_token_count":0});
-    let lease = uenv_server::application::lease::issue(&key, "w1", &p, 1, now + 1000, 1000, &usage)
-        .unwrap();
+    let lease = uenv_server::application::lease::issue("w1", 1, now + 1000).unwrap();
     let d = json!({"plan":p,"lease":lease,"remaining_timeout_ms":1000,"consumed_usage":usage});
     let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
-    ledger.claim(&d, &schema, &key, "w1", 1, now, 1).unwrap();
+    ledger.claim(&d, &schema, "w1", 1, now, 1).unwrap();
     assert!(
         !ledger
-            .abort_unclaimed(&d, &schema, &key, "w1", 1, now + 1)
+            .abort_unclaimed(&d, &schema, "w1", 1, now + 1)
             .unwrap()
     );
     let id = p["episode_id"].as_str().unwrap();
@@ -511,21 +465,18 @@ fn dispatched_deadline_is_terminal_but_retains_cleanup_and_accepts_late_evidence
         let path = temp.path().join("server.db");
         let mut server = EpisodeRepository::open(&path, 10).unwrap();
         server
-            .submit("alice", &fixture("batch_request"), &schema, &|_, _| {
-                Ok(plan.clone())
-            })
+            .submit(&fixture("batch_request"), &schema, &|_, _| Ok(plan.clone()))
             .unwrap();
         let worker = json!({"worker_id":"w1","endpoint":"http://127.0.0.1:1","capacity":1,
             "capabilities":plan["required_capabilities"],
             "datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],
             "resource_capacity":plan["backend"]["resources"]});
         server.register_worker(&worker).unwrap();
-        let key = [7u8; 32];
+
         let dispatch = server
             .dispatch(
                 plan["episode_id"].as_str().unwrap(),
                 &worker,
-                &key,
                 1,
                 deadline - 1000,
                 1000,
@@ -533,7 +484,7 @@ fn dispatched_deadline_is_terminal_but_retains_cleanup_and_accepts_late_evidence
             .unwrap();
         if cancel {
             server
-                .cancel_run("alice", plan["run_id"].as_str().unwrap(), deadline - 500)
+                .cancel_run(plan["run_id"].as_str().unwrap(), deadline - 500)
                 .unwrap();
         }
         assert_eq!(
@@ -543,7 +494,7 @@ fn dispatched_deadline_is_terminal_but_retains_cleanup_and_accepts_late_evidence
         assert_eq!(server.expire_deadlines(deadline).unwrap(), 1);
         assert_eq!(server.expire_deadlines(deadline + 1).unwrap(), 0);
         let terminal = server
-            .results("alice", plan["run_id"].as_str().unwrap())
+            .results(plan["run_id"].as_str().unwrap())
             .unwrap()
             .remove(0);
         schema.validate("EpisodeResult", &terminal).unwrap();
@@ -564,7 +515,7 @@ fn dispatched_deadline_is_terminal_but_retains_cleanup_and_accepts_late_evidence
         assert!(server.assigned("w1").unwrap()[0].1); // replay abort, never execute again
         let mut worker = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
         worker
-            .abort_unclaimed(&dispatch, &schema, &key, "w1", 1, deadline + 10)
+            .abort_unclaimed(&dispatch, &schema, "w1", 1, deadline + 10)
             .unwrap();
         let report = worker.pending_reports().unwrap().remove(0);
         server
@@ -582,21 +533,19 @@ fn dispatched_deadline_is_terminal_but_retains_cleanup_and_accepts_late_evidence
                 .is_empty()
         );
         assert_eq!(
-            server
-                .results("alice", plan["run_id"].as_str().unwrap())
-                .unwrap(),
+            server.results(plan["run_id"].as_str().unwrap()).unwrap(),
             vec![terminal]
         );
         assert_eq!(
             server
-                .result_events("alice", &json!({"run_id":plan["run_id"],"limit":10}))
+                .result_events(&json!({"run_id":plan["run_id"],"limit":10}))
                 .unwrap()
                 .len(),
             1
         );
         assert_eq!(
             server
-                .attempt_result("alice", plan["episode_id"].as_str().unwrap(), 1)
+                .attempt_result(plan["episode_id"].as_str().unwrap(), 1)
                 .unwrap(),
             report["result"]
         );
@@ -610,18 +559,14 @@ fn drain_waits_for_execution_result_cleanup_and_spool_acknowledgements() {
     let schema = schema();
     let plan = fixture("execution_plan");
     let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
-    let key = [19_u8; 32];
+
     let usage = json!({"generation_count":0,"tool_call_count":0,"output_token_count":0});
-    let lease =
-        uenv_server::application::lease::issue(&key, "w1", &plan, 1, now + 1000, 1000, &usage)
-            .unwrap();
+    let lease = uenv_server::application::lease::issue("w1", 1, now + 1000).unwrap();
     let dispatch =
         json!({"plan":plan,"lease":lease,"remaining_timeout_ms":1000,"consumed_usage":usage});
     let path = temp.path().join("worker.db");
     let mut ledger = WorkerLedger::open(&path).unwrap();
-    ledger
-        .claim(&dispatch, &schema, &key, "w1", 1, now, 1)
-        .unwrap();
+    ledger.claim(&dispatch, &schema, "w1", 1, now, 1).unwrap();
     assert!(!ledger.ready_to_stop().unwrap());
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
     let recovered = recover_claimed_attempt(

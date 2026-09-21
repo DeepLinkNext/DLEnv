@@ -3,7 +3,6 @@
 use crate::SqliteStore;
 use crate::application::state::AppState;
 use crate::config::Config;
-use crate::domain::models::NewToken;
 use crate::infrastructure::db::DbConfig;
 use crate::infrastructure::db::connect;
 use crate::interfaces::ratelimit::RateLimiter;
@@ -11,7 +10,6 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use metrics_exporter_prometheus::PrometheusHandle;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use uenv_contracts::hub_http::Role;
 
 static METRICS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
 
@@ -31,13 +29,8 @@ fn metrics_handle() -> PrometheusHandle {
         .clone()
 }
 
-/// Build the single authenticated registry, preserving its database and audit history.
+/// Build the shared registry, preserving publications and audit history.
 pub async fn build_unified_state(config: Config) -> Result<AppState, Box<dyn std::error::Error>> {
-    if !config.auth.require_token {
-        return Err("Unified Hub requires token authentication".into());
-    }
-    // Resolve and validate secret files before opening/mutating the Hub store.
-    let bootstrap_secret = config.auth.bootstrap_secret()?;
     let store = SqliteStore::new(
         connect(&DbConfig {
             url: config.database.url.clone(),
@@ -46,25 +39,6 @@ pub async fn build_unified_state(config: Config) -> Result<AppState, Box<dyn std
         })
         .await?,
     );
-
-    // Bootstrap: if requested and no tokens exist, create the admin token.
-    if let Some(secret) = bootstrap_secret
-        && store.token_count().await? == 0
-    {
-        store
-            .create_token_with_secret(
-                NewToken {
-                    name: "bootstrap-admin".into(),
-                    owner: Some("bootstrap".into()),
-                    role: Role::Admin,
-                    namespaces: vec!["*".into()],
-                    expires_at: None,
-                },
-                &secret,
-            )
-            .await?;
-        tracing::info!("bootstrapped admin token from configured secret source");
-    }
 
     let rate_limiter = RateLimiter::new(
         config.rate_limit.enabled,

@@ -1,0 +1,259 @@
+"""Resolve selected publications, not a separately maintained installation index.
+
+Installers and Workers read package-owned manifests. Clients and Server resolve
+the same immutable publications through Hub. The JSON on stdin/stdout is an
+internal process boundary; no aggregate catalog or location file is persisted.
+"""
+
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+from .data_preparation import validate_dataset_releases
+from .package_release import (install_release, manifest_catalog, merge_catalogs,
+                              package_catalog, verify_release, _relative)
+from .schema_registry import SchemaRegistry, canonical_bytes
+
+
+def identity(manifest):
+    return {"id": manifest["id"], "version": manifest["version"],
+            "digest": "sha256:" + hashlib.sha256(canonical_bytes(manifest)).hexdigest()}
+
+
+def matches(actual, selected):
+    return all(actual.get(key) == selected[key] for key in ("id", "version", "digest") if key in selected)
+
+
+def package_owner(selected):
+    # PackageManifest publishing validates this exact provided-tool identity rule.
+    value = {key: selected[key] for key in ("id", "version", "digest") if key in selected}
+    if "/tools/" in value["id"]:
+        value["id"] = value["id"].rsplit("/tools/", 1)[0]
+    return value
+
+
+def _read(path):
+    return json.loads(Path(path).read_bytes())
+
+
+def _atomic(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write(canonical_bytes(value))
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class Publications:
+    """Hub metadata plus cached copies of immutable original records.
+
+    Cache hits refer only to immutable exact versions at the same Hub. No installation paths or executable code are
+    supplied by a submitted task.
+    """
+
+    def __init__(self, hub, cache=None):
+        self.hub = hub
+        self.cache = Path(cache) if cache else None
+
+    def package(self, selected):
+        key = hashlib.sha256(canonical_bytes({k: selected[k] for k in ("id", "version")})).hexdigest()
+        directory = self.cache / "packages" / key if self.cache else None
+        if directory and (directory / "manifest.json").is_file():
+            manifest = _read(directory / "manifest.json")
+            component = identity(manifest)
+            SchemaRegistry.bundled().validate("PackageManifest", manifest)
+            if not matches(component, selected):
+                raise ValueError("PACKAGE_IDENTITY_MISMATCH")
+            schemas = []
+            for ref in manifest["schemas"]:
+                payload = (directory / _relative(ref["uri"])).read_bytes()
+                if len(payload) != ref["size_bytes"] or "sha256:" + hashlib.sha256(payload).hexdigest() != ref["digest"]:
+                    raise ValueError("PACKAGE_SCHEMA_INTEGRITY_MISMATCH")
+                schemas.append(json.loads(payload))
+            return manifest_catalog(manifest, component, schemas)
+        manifest, component = self.hub.package(selected)
+        schemas = []
+        # Preserve original published bytes; canonical re-encoding may change a digest.
+        with tempfile.TemporaryDirectory() as temporary:
+            stage = Path(temporary)
+            for ref in manifest["schemas"]:
+                path = stage / _relative(ref["uri"])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self.hub._download({"package": component, "artifact": ref}, path)
+                schemas.append(_read(path))
+                if directory:
+                    target = directory / _relative(ref["uri"])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+                        staged = Path(stream.name)
+                        stream.write(path.read_bytes())
+                    staged.replace(target)
+        if directory:
+            _atomic(directory / "manifest.json", manifest)
+        return manifest_catalog(manifest, component, schemas)
+
+    def dataset(self, selected):
+        key = hashlib.sha256(canonical_bytes(selected)).hexdigest()
+        path = self.cache / "datasets" / key / "dataset-release.json" if self.cache else None
+        release = _read(path) if path and path.is_file() else self.hub.dataset_release(selected)
+        validate_dataset_releases([release])
+        if release["manifest"]["dataset"] != selected:
+            raise ValueError("DATASET_IDENTITY_MISMATCH")
+        if path and not path.is_file():
+            _atomic(path, release)
+        return release
+
+
+def hub_publications(settings):
+    from .hub import HubClient
+    hub = HubClient(settings["endpoint"])
+    scope = hashlib.sha256(canonical_bytes(settings["endpoint"])).hexdigest()
+    return Publications(hub, Path(settings["cache"]) / scope if settings.get("cache") else None)
+
+
+def run_catalog(publications, run, datasets, backend):
+    fragments = [backend]
+    releases = [publications.dataset(dataset) for dataset in datasets]
+    selected = [run["agent"]["implementation"], *[package_owner(t["implementation"]) for t in run.get("tools", [])]]
+    selected.extend(release["manifest"]["dataset_package"] for release in releases)
+    if run.get("dataset_package"):
+        selected.append(run["dataset_package"])
+    seen = set()
+    for component in selected:
+        key = canonical_bytes(component)
+        if key not in seen:
+            fragments.append(publications.package(component))
+            seen.add(key)
+    fragments.append({"datasets": releases})
+    return merge_catalogs(*fragments)
+
+
+def _dataset_ref(entry):
+    return {key: entry[key] for key in ("id", "revision", "split", "subset")}
+
+
+def installed_components(components, rootfs, backend):
+    """Read only explicitly selected packages from the standard digest layout."""
+    rootfs = Path(rootfs).resolve(strict=True)
+    available = {}
+    for path in (rootfs / "packages").glob("*/manifest.json"):
+        manifest = _read(path)
+        component = identity(manifest)
+        if path.parent.name != component["digest"].removeprefix("sha256:"):
+            continue
+        available.setdefault((component["id"], component["version"]), []).append((path.parent, component))
+    fragments, locations, seen = [backend], [], set()
+
+    def add(selected, role, profiles=()):
+        candidates = [(directory, component) for directory, component in available.get((selected["id"], selected["version"]), []) if matches(component, selected)]
+        if len(candidates) != 1:
+            raise ValueError(f"Expected one installed {role} package: {selected['id']} {selected['version']}")
+        directory, component = candidates[0]
+        if directory.is_symlink() or not directory.resolve().is_relative_to(rootfs / "packages"):
+            raise ValueError("PACKAGE_PATH_ESCAPE")
+        metadata = package_catalog(directory, component)
+        if not any(role in item["roles"] for item in metadata["components"]):
+            raise ValueError("PACKAGE_ROLE_MISMATCH")
+        fragments.append(metadata)
+        if component["digest"] in seen:
+            location = next(item for item in locations if item["component"] == component)
+            location["native_profiles"] = sorted(set(location["native_profiles"]) | set(profiles))
+            return
+        seen.add(component["digest"])
+        locations.append({"component": component, "directory": "/packages/" + directory.name,
+                          "native_profiles": list(profiles)})
+
+    for role, entries in (("agent", components.get("agents", [])), ("tool", components.get("tools", []))):
+        for entry in entries:
+            add(entry, role)
+    for entry in components.get("datasets", []):
+        dataset = _dataset_ref(entry)
+        key = hashlib.sha256(canonical_bytes(dataset)).hexdigest()
+        release = _read(rootfs / "datasets" / key / "dataset-release.json")
+        validate_dataset_releases([release])
+        if release["manifest"]["dataset"] != dataset:
+            raise ValueError("DATASET_IDENTITY_MISMATCH")
+        add(release["manifest"]["dataset_package"], "environment", entry.get("process_profiles", []))
+        fragments.append({"datasets": [release]})
+    return {"metadata": merge_catalogs(*fragments), "packages": locations}
+
+
+def selection_catalog(publications, components, backend):
+    fragments = [backend]
+    for role in ("agents", "tools"):
+        for entry in components.get(role, []):
+            fragments.append(publications.package({k: entry[k] for k in ("id", "version", "digest") if k in entry}))
+    for entry in components.get("datasets", []):
+        release = publications.dataset(_dataset_ref(entry))
+        fragments.extend([publications.package(release["manifest"]["dataset_package"]), {"datasets": [release]}])
+    return merge_catalogs(*fragments)
+
+
+def install_components(components, rootfs, hub=None):
+    """Install declared publications atomically using existing package verification."""
+    from .data_publication import dataset_catalog
+    rootfs = Path(rootfs)
+    for role in ("agents", "tools", "datasets"):
+        for entry in components.get(role, []):
+            source = Path(entry["source"]) if entry.get("source") else None
+            if role == "datasets":
+                dataset = _dataset_ref(entry)
+                if source:
+                    release = dataset_catalog(source)["datasets"][0]
+                    if release["manifest"]["dataset"] != dataset:
+                        raise ValueError("DATASET_IDENTITY_MISMATCH")
+                    selected = release["manifest"]["dataset_package"]
+                    install_release(source / "release", rootfs / "packages", selected)
+                else:
+                    if hub is None:
+                        raise ValueError("Component needs a source bundle or Hub")
+                    release = hub.dataset_release(dataset)
+                    hub.install_package(release["manifest"]["dataset_package"], rootfs / "packages")
+                key = hashlib.sha256(canonical_bytes(dataset)).hexdigest()
+                _atomic(rootfs / "datasets" / key / "dataset-release.json", release)
+            elif source:
+                selected = identity(_read(source / "manifest.json"))
+                if not matches(selected, entry):
+                    raise ValueError("PACKAGE_IDENTITY_MISMATCH")
+                install_release(source, rootfs / "packages", selected)
+            else:
+                if hub is None:
+                    raise ValueError("Component needs a source bundle or Hub")
+                hub.install_package({k: entry[k] for k in ("id", "version", "digest") if k in entry}, rootfs / "packages")
+
+
+def main():
+    import sys
+    request = json.load(sys.stdin)
+    backend = request.get("backend")
+    if backend is None and request.get("backends") == []:
+        backend = {}
+    if backend is None:
+        backend = json.loads(subprocess.check_output([request["worker_program"], "--backend-index", *request.get("backends", [])], timeout=60))
+    if request["operation"] == "installed":
+        try:
+            result = installed_components(request["components"], request["rootfs"], backend)
+        except (ValueError, FileNotFoundError):
+            if not request.get("hub"):
+                raise
+            selected = deepcopy(request["components"])
+            for entries in selected.values():
+                for entry in entries:
+                    entry.pop("source", None)
+            install_components(selected, request["rootfs"], hub_publications(request["hub"]).hub)
+            result = installed_components(selected, request["rootfs"], backend)
+    elif request["operation"] == "selection":
+        result = selection_catalog(hub_publications(request["hub"]), request["components"], backend)
+    else:
+        result = run_catalog(hub_publications(request["hub"]), request["run"], request["datasets"], backend)
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

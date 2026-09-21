@@ -10,7 +10,7 @@ import unittest
 from uenv.sdk import AgentRunner, SchemaRegistry, ToolExecutor
 from uenv.sdk.package_release import build_release, install_release
 from uenv.sdk.package_loader import load_package, validate_declaration, validate_author_package
-from uenv.sdk.package_release import package_catalog, package_installation
+from uenv.sdk.package_release import package_catalog
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -104,10 +104,6 @@ else:
                 timeout=30,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(
-                package_installation(installed, identity),
-                {"component": identity, "directory": str(installed)},
-            )
             catalog = package_catalog(installed, identity)
             for entry in catalog["components"]:
                 self.assertFalse({"native_profiles", "default_runtime", "runtime_kind"} & entry.keys())
@@ -131,14 +127,6 @@ else:
         manifest["entrypoints"]["environment"] = "wrong:Environment"
         with self.assertRaises(Exception):
             SchemaRegistry.bundled().validate("PackageManifest", manifest)
-
-    def test_native_profiles_are_worker_dataset_installation_settings(self):
-        directory, identity = self.releases["agent"]
-        for invalid in ("native", ["native", "native"], [""], [" native"]):
-            with self.assertRaises(ValueError):
-                package_installation(directory, identity, native_profiles=invalid)
-        with self.assertRaisesRegex(ValueError, "dataset installation"):
-            package_installation(directory, identity, native_profiles=["native"])
 
     def test_generated_tool_schema_matches_executable_definition(self):
         directory, identity = self.releases["tools"]

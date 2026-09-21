@@ -101,7 +101,7 @@ class VerlAgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(kwargs["current_parameter_version"], self.version)
         client.close.assert_called_once()
 
-    async def test_real_client_receives_authentication_and_dataset_schemas(self):
+    async def test_real_client_needs_no_credentials_and_receives_dataset_schemas(self):
         index = {"schemas": [
             json.loads(path.read_text()) for path in
             (ROOT / "tests/fixtures/contracts/packages/gsm8k/schemas").glob("*.json")
@@ -111,11 +111,11 @@ class VerlAgentLoopTests(unittest.IsolatedAsyncioTestCase):
         agent = self.module.UEnvAgentLoop(
             endpoint="http://127.0.0.1:9999", run_spec_path=self.path,
             tokenizer_identity=self.identity, current_parameter_version=self.version,
-            token="test-client-token", index=index,
+             index=index,
         )
 
         async def consume(client, run, samples, **kwargs):
-            self.assertEqual(client.metadata, (("authorization", "Bearer test-client-token"),))
+            self.assertFalse(hasattr(client, "metadata"))
             prepared = client.prepare(run, samples)
             self.assertEqual(prepared["episodes"][0]["task"], self.task)
             return ["prepared"]

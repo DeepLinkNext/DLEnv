@@ -24,13 +24,12 @@ def main(argv=None):
     for operation in ("validate", "export"):
         command = config_ops.add_parser(operation)
         command.add_argument("--run", required=True, type=Path)
-        command.add_argument("--index", type=Path)
+        command.add_argument("--hub", default=os.environ.get("UENV_HUB_URL"))
         if operation == "export":
             command.add_argument("--output", required=True, type=Path)
-    export = commands.add_parser("export", help="Export result JSONL, verified trajectories and authorized attachments")
+    export = commands.add_parser("export", help="Export result JSONL, verified trajectories and referenced attachments")
     export.add_argument("--results", required=True, type=Path)
     export.add_argument("--endpoint", required=True)
-    export.add_argument("--index", type=Path)
     export.add_argument("--output", required=True, type=Path)
     export.add_argument("--attachments", action="store_true")
     package = commands.add_parser(
@@ -63,23 +62,6 @@ def main(argv=None):
     fetch.add_argument("--component", required=True, type=Path)
     fetch.add_argument("--hub", required=True)
     fetch.add_argument("--cache", required=True, type=Path)
-    index = operations.add_parser(
-        "index", help="Export package metadata for an administrator's installed catalog"
-    )
-    index.add_argument("directory", type=Path)
-    index.add_argument("--component", required=True, type=Path)
-    location = operations.add_parser(
-        "location", help="Export verified Worker package identity and runtime path"
-    )
-    location.add_argument("directory", type=Path)
-    location.add_argument("--component", required=True, type=Path)
-    location.add_argument("--runtime-directory", required=True, type=Path)
-    location.add_argument(
-        "--native-profile",
-        action="append",
-        default=[],
-        help="Process profile already verified by the administrator",
-    )
     data = commands.add_parser(
         "data", help="Publish normalized JSONL or fetch a fixed sample selection"
     )
@@ -109,9 +91,8 @@ def main(argv=None):
     data_build.add_argument("--normalized", action="store_true")
     data_build.add_argument("--artifact", action="append", default=[], type=Path)
     data_build.add_argument("--output", required=True, type=Path)
-    data_index = data_operations.add_parser("index", help="Verify an offline data bundle and export installation metadata")
-    data_index.add_argument("directory", type=Path)
-    data_resolve = data_operations.add_parser("resolve", help="Export an authorized fixed data snapshot for installation")
+
+    data_resolve = data_operations.add_parser("resolve", help="Export a fixed data snapshot for installation")
     data_resolve.add_argument("--dataset", required=True, type=Path)
     data_publish = data_operations.add_parser("publish")
     data_publish.add_argument("--dataset", required=True, type=Path)
@@ -170,11 +151,14 @@ def main(argv=None):
     if args.command == "config":
         from uenv.sdk.package_loader import load_yaml
         from uenv.sdk.run_config import prepare_run
-        from .client import bind_installed_dataset
 
-        index = load_yaml(args.index) if args.index else None
-        run, _, _ = bind_installed_dataset(load_yaml(args.run), index)
-        resolved = prepare_run(run, index)
+        from uenv.sdk.hub import HubClient
+        from .client import resolve_hub_run
+        source = load_yaml(args.run)
+        if args.hub:
+            resolved, _ = resolve_hub_run(source, HubClient(args.hub))
+        else:
+            resolved = prepare_run(source)
         if args.operation == "export":
             with args.output.open("x", encoding="utf-8") as stream:
                 json.dump(resolved, stream, ensure_ascii=False, indent=2, allow_nan=False)
@@ -185,8 +169,7 @@ def main(argv=None):
         from uenv.sdk.package_loader import load_yaml
         from .client import UEnvClient
         from .result_export import export_results
-        with UEnvClient(args.endpoint, token=os.environ.get("UENV_TOKEN"),
-                        index=load_yaml(args.index) if args.index else None) as client:
+        with UEnvClient(args.endpoint) as client:
             with args.results.open(encoding="utf-8") as source:
                 report = export_results(client, (json.loads(line) for line in source if line.strip()),
                                         args.output, attachments=args.attachments)
@@ -199,15 +182,12 @@ def main(argv=None):
             print(json.dumps(build_dataset_release(args.package, load_yaml(args.dataset), args.source, args.output,
                 normalized=args.normalized, artifact_files=args.artifact), ensure_ascii=False))
             return
-        if args.operation == "index":
-            print(json.dumps(dataset_catalog(args.directory), ensure_ascii=False))
-            return
         from uenv.sdk.hub import HubClient
         from uenv.sdk.package_loader import load_yaml
 
         hub = HubClient(
             args.hub,
-            token=os.environ.get("UENV_HUB_TOKEN"),
+
             cache=getattr(args, "cache", None),
         )
         if args.operation in {"list", "info"}:
@@ -306,27 +286,15 @@ def main(argv=None):
             for row in hub.samples(**selection):
                 print(json.dumps(row, ensure_ascii=False))
         return
-    if args.operation in {"publish", "fetch", "index", "location"}:
+    if args.operation in {"publish", "fetch"}:
         from uenv.sdk.hub import HubClient
-        from uenv.sdk.package_release import package_catalog, package_installation
-
         component = json.loads(args.component.read_text(encoding="utf-8"))
-        if args.operation == "location":
-            result = package_installation(
-                args.directory,
-                component,
-                runtime_directory=args.runtime_directory,
-                native_profiles=args.native_profile,
-            )
-        elif args.operation == "index":
-            result = package_catalog(args.directory, component)
+        hub = HubClient(args.hub)
+        if args.operation == "publish":
+            result = hub.publish_package(args.directory, component)
         else:
-            hub = HubClient(args.hub, token=os.environ.get("UENV_HUB_TOKEN"))
-            if args.operation == "publish":
-                result = hub.publish_package(args.directory, component)
-            else:
-                directory, component = hub.install_package(component, args.cache)
-                result = {"directory": str(directory), "component": component}
+            directory, component = hub.install_package(component, args.cache)
+            result = {"directory": str(directory), "component": component}
         print(json.dumps(result, ensure_ascii=False))
         return
     if args.operation == "validate":

@@ -178,16 +178,18 @@
           "minimum": 0,
           "description": "【功能：Server 到 Worker 的任务租约】UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟"
         },
-        "token": {
+        "worker_id": {
           "type": "string",
-          "description": "【功能：Server 到 Worker 的任务租约】租约授权值；不得写入用户轨迹"
+          "description": "【功能：Server 到 Worker 的任务租约】获派任务的 Worker ID；普通节点标识，不是访问凭据",
+          "minLength": 1,
+          "maxLength": 256
         }
       },
       "required": [
         "lease_id",
         "epoch",
         "expires_at_ms",
-        "token"
+        "worker_id"
       ]
     },
     "SessionRef": {
@@ -1006,7 +1008,7 @@
         },
         "artifact": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
-          "description": "【功能：交互内容表达】发送方在内容存于文件时填写引用；接收方按权限读取并校验摘要，不把大文件塞入消息正文"
+          "description": "【功能：交互内容表达】发送方在内容存于文件时填写引用；接收方校验文件归属并读取、校验摘要，不把大文件塞入消息正文"
         },
         "structured": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
@@ -2621,6 +2623,10 @@
       "additionalProperties": false,
       "description": "【功能：Server 观察 Worker 状态】管理员读取现有 Worker 及预约状态的投影，不建立第二份状态源",
       "properties": {
+        "ready": {
+          "type": "boolean",
+          "description": "【功能：Server 观察 Worker 状态】按调度使用的心跳、准备、排空与租约规则计算是否就绪；不表示存在空闲槽位"
+        },
         "registration": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/WorkerRegistration",
           "description": "【功能：Server 观察 Worker 状态】Server 返回 Worker 最近一次有效注册信息；运维端据此查看地址、容量和能力"
@@ -2639,7 +2645,7 @@
           "description": "【功能：Server 观察 Worker 状态】Server 或 Worker 已进入排空状态"
         },
         "reservations": {
-          "description": "【功能：Server 观察 Worker 状态】Server 尚未释放的任务预约，仅展示身份和截止时间；不暴露任务输入、评分材料或租约密钥",
+          "description": "【功能：Server 观察 Worker 状态】Server 尚未释放的任务预约，仅展示身份和截止时间；不暴露任务输入、评分材料或完整租约",
           "type": "array",
           "items": {
             "type": "object",
@@ -2679,7 +2685,7 @@
     "HubDatasetQuery": {
       "type": "object",
       "additionalProperties": false,
-      "description": "【功能：Hub 数据浏览】调用方浏览有权访问的数据版本；Hub 先过滤权限再分页，不选择运行配置",
+      "description": "【功能：Hub 数据浏览】调用方浏览已发布的数据版本；Hub 按查询条件过滤并分页，不选择运行配置",
       "properties": {
         "id": {
           "type": "string",
@@ -2733,7 +2739,7 @@
     "HubDatasetPage": {
       "type": "object",
       "additionalProperties": false,
-      "description": "【功能：Hub 数据浏览】Hub 返回权限过滤后的数据版本页，客户端浏览目录",
+      "description": "【功能：Hub 数据浏览】Hub 返回查询匹配的数据版本页，客户端浏览目录",
       "properties": {
         "datasets": {
           "type": "array",
@@ -2770,7 +2776,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256,
-          "description": "【功能：Hub 版本浏览】调用方填写既有包或数据集 id；Hub 据此鉴权和查询，不根据名称推断二者关联"
+          "description": "【功能：Hub 版本浏览】调用方填写既有包或数据集 id；Hub 据此查询，不根据名称推断二者关联"
         },
         "offset": {
           "type": "integer",
@@ -2851,7 +2857,7 @@
             "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
           },
           "minItems": 1,
-          "description": "【功能：Hub 数据集版本发布】有序标准 JSONL 文件；整个文件按数据权限保护"
+          "description": "【功能：Hub 数据集版本发布】有序标准 JSONL 文件；按发布清单验证文件引用与内容"
         },
         "schemas": {
           "type": "array",
@@ -2865,7 +2871,7 @@
           "items": {
             "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
           },
-          "description": "【功能：Hub 数据集版本发布】作者上传并声明的样本附件；Hub 校验每条样本中的文件引用都属于该数据版本，按数据权限读取"
+          "description": "【功能：Hub 数据集版本发布】作者上传并声明的样本附件；Hub 校验每条样本中的文件引用都属于该数据版本，按发布清单读取"
         },
         "dataset_package": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent",
@@ -3496,7 +3502,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256,
-          "description": "【功能：客户端读取结果附件】调用方从 EpisodeResult 取得；Server 定位任务并校验所有者"
+          "description": "【功能：客户端读取结果附件】调用方从 EpisodeResult 取得；Server 定位任务及其执行记录"
         },
         "attempt_id": {
           "type": "integer",
@@ -3522,7 +3528,7 @@
         "data": {
           "type": "string",
           "contentEncoding": "base64",
-          "description": "【功能：结果附件分块传输】Server 从已授权文件读取的原始字节；Bridge 拼接后按 ArtifactRef 验证长度与摘要"
+          "description": "【功能：结果附件分块传输】Server 从已验证归属的文件读取的原始字节；Bridge 拼接后按 ArtifactRef 验证长度与摘要"
         }
       },
       "required": [
@@ -3599,7 +3605,7 @@
       "properties": {
         "artifact_ref": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
-          "description": "【功能：客户端上传任务输入文件】Bridge 填写原文件引用；Server 校验完整内容后登记调用方读取与提交权限"
+          "description": "【功能：客户端上传任务输入文件】Bridge 填写原文件引用；Server 校验完整内容后登记为可提交的输入文件"
         },
         "data": {
           "type": "string",
@@ -3612,7 +3618,7 @@
     "RunQuery": {
       "type": "object",
       "additionalProperties": false,
-      "description": "【功能：运行状态查询与整批取消】调用方指定已有 run；Server 校验所属用户，用于状态查询和整批取消",
+      "description": "【功能：运行状态查询与整批取消】调用方指定已有 run；Server 校验运行记录，用于状态查询和整批取消",
       "properties": {
         "run_id": {
           "type": "string",
@@ -3708,14 +3714,14 @@
     "RunListResponse": {
       "type": "object",
       "additionalProperties": false,
-      "description": "【功能：运行列表返回】Server 返回当前用户可访问的运行状态；单个状态与 GetRunStatus 使用同一查询",
+      "description": "【功能：运行列表返回】Server 返回已有运行状态；单个状态与 GetRunStatus 使用同一查询",
       "properties": {
         "runs": {
           "type": "array",
           "items": {
             "$ref": "urn:uenv:vnext:contracts#/$defs/RunStatus"
           },
-          "description": "【功能：运行列表返回】Server 从当前用户的运行记录生成；页面直接展示同名字段"
+          "description": "【功能：运行列表返回】Server 从已保存的运行记录生成；页面直接展示同名字段"
         },
         "next_offset": {
           "type": "integer",

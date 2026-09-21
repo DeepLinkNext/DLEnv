@@ -9,18 +9,16 @@ pub trait EpisodeRepository: Send {
     fn storage_identity(&self) -> Result<String>;
     fn retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot>;
     fn scheduling_metrics(&self) -> Result<crate::domain::monitoring::SchedulingMetrics>;
-    fn grant_input_file(&mut self, owner: &str, reference: &Value) -> Result<()>;
-    fn owns_input_file(&self, owner: &str, reference: &Value) -> Result<bool>;
+    fn record_input_file(&mut self, reference: &Value) -> Result<()>;
+    fn has_input_file(&self, reference: &Value) -> Result<bool>;
     /// Read-only preflight. The final submission transaction repeats validation.
     fn submission_snapshot(
         &self,
-        owner: &str,
         batch: &Value,
         schema: &ContractSchema,
     ) -> Result<(Option<Value>, std::collections::BTreeMap<String, Value>)>;
     fn submit(
         &mut self,
-        owner: &str,
         batch: &Value,
         schema: &ContractSchema,
         resolve: &dyn Fn(&Value, &Value) -> Result<Value>,
@@ -29,7 +27,6 @@ pub trait EpisodeRepository: Send {
         &mut self,
         episode_id: &str,
         worker: &Value,
-        key: &[u8],
         epoch: u64,
         now: u64,
         lease_ms: u64,
@@ -46,21 +43,20 @@ pub trait EpisodeRepository: Send {
         attempt_id: u64,
     ) -> Result<std::collections::BTreeSet<Vec<u8>>>;
     fn verify_report_worker(&self, worker_id: &str, report: &Value) -> Result<()>;
-    fn attempt_result(&self, owner: &str, episode_id: &str, attempt_id: u64) -> Result<Value>;
-    fn trajectory_expires_at(&self, owner: &str, episode_id: &str, attempt_id: u64) -> Result<u64>;
+    fn attempt_result(&self, episode_id: &str, attempt_id: u64) -> Result<Value>;
+    fn trajectory_expires_at(&self, episode_id: &str, attempt_id: u64) -> Result<u64>;
     fn is_report_accepted(&self, report: &Value) -> Result<bool>;
-    fn result_events(&self, owner: &str, query: &Value) -> Result<Vec<Value>>;
-    fn cancel_episode(&mut self, owner: &str, request: &Value, now: u64) -> Result<()>;
-    fn cancel_run(&mut self, owner: &str, run_id: &str, now: u64) -> Result<()>;
-    fn run_ids(&self, owner: &str, limit: usize, offset: usize) -> Result<Vec<String>>;
-    fn run_status(&self, owner: &str, run_id: &str) -> Result<Value>;
-    fn statuses(&self, owner: &str, run_id: &str) -> Result<Vec<(String, String)>>;
-    fn results(&self, owner: &str, run_id: &str) -> Result<Vec<Value>>;
+    fn result_events(&self, query: &Value) -> Result<Vec<Value>>;
+    fn cancel_episode(&mut self, request: &Value, now: u64) -> Result<()>;
+    fn cancel_run(&mut self, run_id: &str, now: u64) -> Result<()>;
+    fn run_ids(&self, limit: usize, offset: usize) -> Result<Vec<String>>;
+    fn run_status(&self, run_id: &str) -> Result<Value>;
+    fn statuses(&self, run_id: &str) -> Result<Vec<(String, String)>>;
+    fn results(&self, run_id: &str) -> Result<Vec<Value>>;
     fn reserve(
         &mut self,
         episode_id: &str,
         strategy: crate::domain::placement_policy::PlacementStrategy,
-        key: &[u8],
         epoch: u64,
         now: u64,
         lease_ms: u64,
@@ -113,5 +109,5 @@ pub trait WorkerProvisioner: Send + Sync {
 
 #[tonic::async_trait]
 pub trait WorkerControl: Send + Sync {
-    async fn drain(&self, worker_id: &str, endpoint: &str, token: &str) -> Result<bool>;
+    async fn drain(&self, worker_id: &str, endpoint: &str) -> Result<bool>;
 }

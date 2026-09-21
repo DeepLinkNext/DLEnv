@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use tonic::Request;
-use tonic::Status;
 use uenv_common::catalog::AgentToolProfile;
 use uenv_common::catalog::ComponentCatalog;
 use uenv_common::catalog::ComponentMetadata;
@@ -15,26 +14,7 @@ use uenv_contracts::wire;
 use uenv_server::application::episode_service::EpisodeApplication;
 use uenv_server::infrastructure::sqlite_repository::SqliteEpisodeRepository as EpisodeRepository;
 use uenv_server::interfaces::episode_grpc::EpisodeGrpc;
-use uenv_server::interfaces::episode_grpc::PrincipalResolver;
 
-struct TestIdentity;
-impl PrincipalResolver for TestIdentity {
-    fn resolve(&self, m: &tonic::metadata::MetadataMap) -> Result<String, Status> {
-        match m.get("authorization").and_then(|v| v.to_str().ok()) {
-            Some("Bearer test-alice") => Ok("alice".into()),
-            Some("Bearer test-bob") => Ok("bob".into()),
-            _ => Err(Status::unauthenticated("AUTHENTICATION_REQUIRED")),
-        }
-    }
-}
-fn request<T>(message: T, who: &str) -> Request<T> {
-    let mut r = Request::new(message);
-    r.metadata_mut().insert(
-        "authorization",
-        format!("Bearer test-{who}").parse().unwrap(),
-    );
-    r
-}
 fn fixture(name: &str) -> Value {
     serde_json::from_slice(
         &std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -116,14 +96,14 @@ fn application(db: &Path) -> Arc<EpisodeApplication> {
 }
 
 #[tokio::test]
-async fn grpc_batch_is_authenticated_idempotent_and_cancellation_is_durable() {
+async fn grpc_without_credentials_is_idempotent_and_cancellation_is_durable() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("episodes.db");
     let app = application(&db);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, wait) = tokio::sync::oneshot::channel();
-    let service = EpisodeGrpc::new(app.clone(), Arc::new(TestIdentity));
+    let service = EpisodeGrpc::new(app.clone());
     let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(pb::episode_service_server::EpisodeServiceServer::new(
@@ -144,21 +124,13 @@ async fn grpc_batch_is_authenticated_idempotent_and_cancellation_is_durable() {
             .unwrap();
     let batch = fixture("batch_request");
     let encoded: pb::BatchRequest = wire::from_json("BatchRequest", &batch, &app.schema).unwrap();
-    assert_eq!(
-        client
-            .submit_batch(Request::new(encoded.clone()))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::Unauthenticated
-    );
     let a = client
-        .submit_batch(request(encoded.clone(), "alice"))
+        .submit_batch(Request::new(encoded.clone()))
         .await
         .unwrap()
         .into_inner();
     let b = client
-        .submit_batch(request(encoded, "alice"))
+        .submit_batch(Request::new(encoded))
         .await
         .unwrap()
         .into_inner();
@@ -167,16 +139,8 @@ async fn grpc_batch_is_authenticated_idempotent_and_cancellation_is_durable() {
         limit: Some(1),
         offset: Some(0),
     };
-    assert_eq!(
-        client
-            .list_runs(Request::new(page))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::Unauthenticated
-    );
     let first = client
-        .list_runs(request(page, "alice"))
+        .list_runs(Request::new(page))
         .await
         .unwrap()
         .into_inner();
@@ -188,22 +152,10 @@ async fn grpc_batch_is_authenticated_idempotent_and_cancellation_is_durable() {
     assert_eq!(first.next_offset, None);
     assert!(
         client
-            .list_runs(request(page, "bob"))
-            .await
-            .unwrap()
-            .into_inner()
-            .runs
-            .is_empty()
-    );
-    assert!(
-        client
-            .list_runs(request(
-                pb::RunListRequest {
-                    offset: Some(1),
-                    ..page
-                },
-                "alice"
-            ))
+            .list_runs(Request::new(pb::RunListRequest {
+                offset: Some(1),
+                ..page
+            }))
             .await
             .unwrap()
             .into_inner()
@@ -212,13 +164,10 @@ async fn grpc_batch_is_authenticated_idempotent_and_cancellation_is_durable() {
     );
     assert_eq!(
         client
-            .list_runs(request(
-                pb::RunListRequest {
-                    limit: Some(0),
-                    ..page
-                },
-                "alice"
-            ))
+            .list_runs(Request::new(pb::RunListRequest {
+                limit: Some(0),
+                ..page
+            }))
             .await
             .unwrap_err()
             .code(),
@@ -229,7 +178,7 @@ async fn grpc_batch_is_authenticated_idempotent_and_cancellation_is_durable() {
     let conflict = wire::from_json("BatchRequest", &conflict, &app.schema).unwrap();
     assert_eq!(
         client
-            .submit_batch(request(conflict, "alice"))
+            .submit_batch(Request::new(conflict))
             .await
             .unwrap_err()
             .code(),
@@ -240,18 +189,10 @@ async fn grpc_batch_is_authenticated_idempotent_and_cancellation_is_durable() {
         episode_id: Some(a.episode_ids[0].clone()),
         reason: Some("test".into()),
     };
-    assert_eq!(
-        client
-            .cancel_episode(request(cancel.clone(), "bob"))
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::PermissionDenied
-    );
     for _ in 0..2 {
         assert_eq!(
             client
-                .cancel_episode(request(cancel.clone(), "alice"))
+                .cancel_episode(Request::new(cancel.clone()))
                 .await
                 .unwrap()
                 .into_inner()
@@ -265,7 +206,7 @@ async fn grpc_batch_is_authenticated_idempotent_and_cancellation_is_durable() {
         ..Default::default()
     };
     let mut results = client
-        .read_results(request(query, "alice"))
+        .read_results(Request::new(query))
         .await
         .unwrap()
         .into_inner();
@@ -281,13 +222,10 @@ async fn grpc_batch_is_authenticated_idempotent_and_cancellation_is_durable() {
     drop(app);
     let reopened = application(&db);
     let rows = reopened
-        .read_results(
-            "alice",
-            &json!({"run_id":batch["run_spec"]["run_id"],"limit":10}),
-        )
+        .read_results(&json!({"run_id":batch["run_spec"]["run_id"],"limit":10}))
         .unwrap();
     assert_eq!(rows.len(), 1);
-    assert!(reopened.read_results("alice",&json!({"run_id":batch["run_spec"]["run_id"],"after_sequence":rows[0]["sequence"],"limit":10})).unwrap().is_empty());
+    assert!(reopened.read_results(&json!({"run_id":batch["run_spec"]["run_id"],"after_sequence":rows[0]["sequence"],"limit":10})).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -300,7 +238,7 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
     let dir = tempfile::tempdir().unwrap();
     let app = application(&dir.path().join("server.db"));
     let batch = fixture("batch_request");
-    app.submit("alice", &batch, 1000).unwrap();
+    app.submit(&batch, 1000).unwrap();
     let plan = fixture("execution_plan");
     let worker = json!({"worker_id":"worker-a","endpoint":"http://127.0.0.1:19100","capacity":1,
         "capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
@@ -308,7 +246,6 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
         .dispatch(
             batch["episodes"][0]["episode_id"].as_str().unwrap(),
             &worker,
-            &[1; 32],
             1,
             1000,
             10000,
@@ -322,7 +259,7 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
     let query = json!({"episode_id":dispatch["plan"]["episode_id"],"attempt_id":1,"lease":dispatch["lease"],"artifact_ref":reference});
     assert!(app.begin_attempt_upload("worker-b", &query).is_err());
     let mut stale = query.clone();
-    stale["lease"]["token"] = json!("wrong");
+    stale["lease"]["worker_id"] = json!("wrong");
     assert!(app.begin_attempt_upload("worker-a", &stale).is_err());
     assert!(app.open_attempt_input("worker-a", &query, 1001).is_err());
     assert!(app.open_attempt_input("worker-a", &query, 11000).is_err());
@@ -333,14 +270,7 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
         "final_answer":[{"kind":"artifact","artifact":reference}]});
     let report = json!({"lease":dispatch["lease"],"result":result});
     assert!(app.accept_worker_result("worker-a", &report, 1002).is_err());
-    let plane = ControlPlane::new(
-        app.clone(),
-        BTreeMap::from([("worker-a".to_owned(), "t".repeat(32))]),
-        vec![1; 32],
-        1,
-        PlacementStrategy::LeastLoaded,
-    )
-    .unwrap();
+    let plane = ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, wait) = tokio::sync::oneshot::channel();
@@ -377,7 +307,7 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
             .await
             .unwrap_err()
             .code(),
-        tonic::Code::Unauthenticated
+        tonic::Code::InvalidArgument
     );
     let mut corrupted = vec![header_chunk.clone()];
     corrupted.extend(bytes.chunks(256 * 1024).map(|part| pb::AttemptFileChunk {
@@ -412,9 +342,9 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
         ),
     ] {
         let mut req = Request::new(tokio_stream::iter(chunks));
-        req.metadata_mut().insert(
-            "authorization",
-            format!("Bearer {}", "t".repeat(32)).parse().unwrap(),
+        req.metadata_mut().insert_bin(
+            "x-uenv-worker-id-bin",
+            tonic::metadata::MetadataValue::from_bytes(b"worker-a"),
         );
         assert!(client.upload_result_file(req).await.is_err(), "{label}");
         assert!(app.accept_worker_result("worker-a", &report, 1002).is_err());
@@ -427,9 +357,9 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
             data: Some(part.to_vec()),
         }));
         let mut req = Request::new(tokio_stream::iter(chunks));
-        req.metadata_mut().insert(
-            "authorization",
-            format!("Bearer {}", "t".repeat(32)).parse().unwrap(),
+        req.metadata_mut().insert_bin(
+            "x-uenv-worker-id-bin",
+            tonic::metadata::MetadataValue::from_bytes(b"worker-a"),
         );
         assert_eq!(
             client
@@ -446,13 +376,15 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
     let file_query =
         json!({"episode_id":query["episode_id"],"attempt_id":1,"artifact_ref":reference});
     let mut returned = vec![];
-    app.open_result_file_at("alice", &file_query, 1003)
+    app.open_result_file_at(&file_query, 1003)
         .unwrap()
         .read_to_end(&mut returned)
         .unwrap();
     assert_eq!(returned, bytes);
-    assert!(app.open_result_file_at("bob", &file_query, 1003).is_err());
-    // Uploading a result never grants input-file ownership to an unrelated caller.
+    let mut missing_attempt = file_query.clone();
+    missing_attempt["attempt_id"] = json!(99);
+    assert!(app.open_result_file_at(&missing_attempt, 1003).is_err());
+    // Result uploads do not become valid submitted inputs without an input upload.
     let db = rusqlite::Connection::open(dir.path().join("server.db")).unwrap();
     assert_eq!(
         db.query_row("SELECT count(*) FROM input_files", [], |r| r
@@ -462,4 +394,56 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
     );
     stop.send(()).unwrap();
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_registers_without_preprovisioned_credentials() {
+    use uenv_server::application::control_plane::ControlPlane;
+    use uenv_server::domain::placement_policy::PlacementStrategy;
+    use uenv_server::interfaces::control_grpc::ControlGrpc;
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(&dir.path().join("server.db"));
+    let plane =
+        Arc::new(ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let rpc = ControlGrpc(plane.clone());
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(pb::control_plane_service_server::ControlPlaneServiceServer::new(rpc))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let mut client = pb::control_plane_service_client::ControlPlaneServiceClient::connect(format!(
+        "http://{address}"
+    ))
+    .await
+    .unwrap();
+    let plan = fixture("execution_plan");
+    let registration = json!({"worker_id":"新节点-worker","endpoint":"http://127.0.0.1:19110","capacity":1,
+        "capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],
+        "components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],
+        "resource_capacity":plan["backend"]["resources"]});
+    for (id, expected) in [
+        ("different-worker", Some(tonic::Code::PermissionDenied)),
+        ("新节点-worker", None),
+    ] {
+        let message = wire::from_json("WorkerRegistration", &registration, &app.schema).unwrap();
+        let mut request = Request::new(message);
+        request.metadata_mut().insert_bin(
+            "x-uenv-worker-id-bin",
+            tonic::metadata::MetadataValue::from_bytes(id.as_bytes()),
+        );
+        let result = client.register_worker(request).await;
+        match expected {
+            Some(code) => assert_eq!(result.unwrap_err().code(), code),
+            None => assert_eq!(result.unwrap().into_inner().accepted, Some(true)),
+        }
+    }
+    assert_eq!(
+        plane.registry.snapshots().unwrap()[0]["registration"]["worker_id"],
+        "新节点-worker"
+    );
+    server.abort();
 }

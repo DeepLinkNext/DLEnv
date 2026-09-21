@@ -68,9 +68,9 @@ pub struct SqliteEpisodeRepository {
 impl SqliteEpisodeRepository {
     pub fn open(path: &Path, capacity: usize) -> Result<Self> {
         let db = open(path)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS input_files(owner TEXT NOT NULL,reference TEXT NOT NULL,PRIMARY KEY(owner,reference));
-          CREATE TABLE IF NOT EXISTS runs(run_id TEXT PRIMARY KEY,owner TEXT NOT NULL,spec TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS batches(batch_id TEXT PRIMARY KEY,owner TEXT NOT NULL,digest TEXT NOT NULL,receipt TEXT NOT NULL);
+        db.execute_batch("CREATE TABLE IF NOT EXISTS input_files(reference TEXT PRIMARY KEY NOT NULL);
+          CREATE TABLE IF NOT EXISTS runs(run_id TEXT PRIMARY KEY,spec TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS batches(batch_id TEXT PRIMARY KEY,digest TEXT NOT NULL,receipt TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS episodes(episode_id TEXT PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,run_id TEXT NOT NULL REFERENCES runs(run_id),request TEXT NOT NULL,plan TEXT NOT NULL,state TEXT NOT NULL,lease TEXT,worker_id TEXT,result TEXT);
           CREATE TABLE IF NOT EXISTS attempts(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,result TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));
           CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY AUTOINCREMENT,episode_id TEXT NOT NULL,payload TEXT NOT NULL,acked INTEGER NOT NULL DEFAULT 0);
@@ -80,6 +80,29 @@ impl SqliteEpisodeRepository {
         db.execute_batch("CREATE TABLE IF NOT EXISTS attempt_files(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,reference TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id,reference),FOREIGN KEY(episode_id,attempt_id) REFERENCES dispatches(episode_id,attempt_id));").map_err(db_error)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS workers(worker_id TEXT PRIMARY KEY,registration TEXT NOT NULL,heartbeat TEXT,seen_at_ms INTEGER NOT NULL DEFAULT 0,draining INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS placement_cursor(id INTEGER PRIMARY KEY,last_worker TEXT);").map_err(db_error)?;
+        // Remove retired user ownership while preserving runs and verified uploads.
+        // This transaction is idempotent and also handles pre-cancellation databases.
+        let tx = db.unchecked_transaction().map_err(db_error)?;
+        for table in ["input_files", "runs", "batches"] {
+            let has_owner: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='owner')",
+                    [table],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
+            if has_owner {
+                if table == "input_files" {
+                    tx.execute_batch("CREATE TABLE input_files_shared(reference TEXT PRIMARY KEY NOT NULL);
+                        INSERT INTO input_files_shared SELECT DISTINCT reference FROM input_files;
+                        DROP TABLE input_files; ALTER TABLE input_files_shared RENAME TO input_files;").map_err(db_error)?;
+                } else {
+                    tx.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN owner;"))
+                        .map_err(db_error)?;
+                }
+            }
+        }
+        tx.commit().map_err(db_error)?;
         let run_columns: Vec<String> = db
             .prepare("PRAGMA table_info(runs)")
             .map_err(db_error)?
@@ -257,59 +280,53 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         })
     }
 
-    fn grant_input_file(&mut self, owner: &str, reference: &Value) -> Result<()> {
+    fn record_input_file(&mut self, reference: &Value) -> Result<()> {
         self.db
             .execute(
-                "INSERT INTO input_files VALUES(?,?) ON CONFLICT DO NOTHING",
-                params![owner, encode(reference)?],
+                "INSERT INTO input_files VALUES(?) ON CONFLICT DO NOTHING",
+                params![encode(reference)?],
             )
             .map_err(db_error)?;
         Ok(())
     }
-    fn owns_input_file(&self, owner: &str, reference: &Value) -> Result<bool> {
+    fn has_input_file(&self, reference: &Value) -> Result<bool> {
         self.db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM input_files WHERE owner=? AND reference=?)",
-                params![owner, encode(reference)?],
+                "SELECT EXISTS(SELECT 1 FROM input_files WHERE reference=?)",
+                params![encode(reference)?],
                 |r| r.get(0),
             )
             .map_err(db_error)
     }
     fn submission_snapshot(
         &self,
-        owner: &str,
         batch: &Value,
         schema: &ContractSchema,
     ) -> Result<(Option<Value>, std::collections::BTreeMap<String, Value>)> {
         schema.validate("BatchRequest", batch)?;
-        let previous: Option<(String, String, String)> = self
+        let previous: Option<(String, String)> = self
             .db
             .query_row(
-                "SELECT owner,digest,receipt FROM batches WHERE batch_id=?",
+                "SELECT digest,receipt FROM batches WHERE batch_id=?",
                 [string(batch, "batch_id")?],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(db_error)?;
-        if let Some((who, stored, receipt)) = previous {
-            if who != owner || stored != digest(batch)? {
+        if let Some((stored, receipt)) = previous {
+            if stored != digest(batch)? {
                 return Err(ControlError::new("BATCH_IDEMPOTENCY_CONFLICT"));
             }
             return Ok((Some(decode(receipt)?), Default::default()));
         }
         let run_id = string(&batch["run_spec"], "run_id")?;
-        let old: Option<(String, String)> = self
+        let old: Option<String> = self
             .db
-            .query_row(
-                "SELECT owner,spec FROM runs WHERE run_id=?",
-                [run_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .query_row("SELECT spec FROM runs WHERE run_id=?", [run_id], |r| {
+                r.get(0)
+            })
             .optional()
             .map_err(db_error)?;
-        if old.as_ref().is_some_and(|(who, _)| who != owner) {
-            return Err(ControlError::new("RUN_ACCESS_DENIED"));
-        }
         if old.is_some()
             && self
                 .db
@@ -322,7 +339,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         {
             return Err(ControlError::new("RUN_CANCELLED"));
         }
-        let old_spec = old.map(|(_, spec)| decode(spec)).transpose()?;
+        let old_spec = old.map(decode).transpose()?;
         validate_batch_submission(batch, old_spec.as_ref(), schema)?;
         let mut plans = std::collections::BTreeMap::new();
         for episode in uenv_contracts::array(batch, "episodes")? {
@@ -357,7 +374,6 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
     }
     fn submit(
         &mut self,
-        owner: &str,
         batch: &Value,
         schema: &ContractSchema,
         resolve: &dyn Fn(&Value, &Value) -> Result<Value>,
@@ -371,32 +387,27 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        let previous: Option<(String, String, String)> = tx
+        let previous: Option<(String, String)> = tx
             .query_row(
-                "SELECT owner,digest,receipt FROM batches WHERE batch_id=?",
+                "SELECT digest,receipt FROM batches WHERE batch_id=?",
                 [batch_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(db_error)?;
-        if let Some((who, stored, receipt)) = previous {
-            if who != owner || stored != hash {
-                return Err(ControlError::new("BATCH_IDEMPOTENCY_CONFLICT"));
-            }
-            return decode(receipt);
-        }
-        let old: Option<(String, String)> = tx
-            .query_row(
-                "SELECT owner,spec FROM runs WHERE run_id=?",
-                [run_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(db_error)?;
-        let old_spec = old.as_ref().map(|(_, s)| decode(s.clone())).transpose()?;
-        if old.as_ref().is_some_and(|(who, _)| who != owner) {
-            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        if let Some((stored, receipt)) = previous {
+            if stored != hash {
+                return Err(ControlError::new("BATCH_IDEMPOTENCY_CONFLICT"));
+            }
+            return decode(receipt);
         }
+        let old: Option<String> = tx
+            .query_row("SELECT spec FROM runs WHERE run_id=?", [run_id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(db_error)?;
+        let old_spec = old.as_ref().map(|s| decode(s.clone())).transpose()?;
         if old.is_some()
             && tx
                 .query_row(
@@ -414,8 +425,8 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         let mut added = 0;
         if old.is_none() {
             tx.execute(
-                "INSERT INTO runs(run_id,owner,spec) VALUES(?,?,?)",
-                params![run_id, owner, encode(run)?],
+                "INSERT INTO runs(run_id,spec) VALUES(?,?)",
+                params![run_id, encode(run)?],
             )
             .map_err(db_error)?;
         }
@@ -450,8 +461,8 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         }
         let receipt = json!({"batch_id":batch_id,"episode_ids":ids});
         tx.execute(
-            "INSERT INTO batches VALUES(?,?,?,?)",
-            params![batch_id, owner, hash, encode(&receipt)?],
+            "INSERT INTO batches VALUES(?,?,?)",
+            params![batch_id, hash, encode(&receipt)?],
         )
         .map_err(db_error)?;
         tx.commit().map_err(db_error)?;
@@ -463,7 +474,6 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         &mut self,
         episode_id: &str,
         worker: &Value,
-        key: &[u8],
         epoch: u64,
         now: u64,
         lease_ms: u64,
@@ -472,7 +482,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        let dispatch = dispatch_in(&tx, episode_id, worker, key, epoch, now, lease_ms)?;
+        let dispatch = dispatch_in(&tx, episode_id, worker, epoch, now, lease_ms)?;
         tx.commit().map_err(db_error)?;
         Ok(dispatch)
     }
@@ -481,7 +491,6 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         &mut self,
         episode_id: &str,
         strategy: crate::domain::placement_policy::PlacementStrategy,
-        key: &[u8],
         epoch: u64,
         now: u64,
         lease_ms: u64,
@@ -557,7 +566,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .find(|c| c.registration["worker_id"] == *id)
             .unwrap()
             .registration;
-        let dispatch = dispatch_in(&tx, episode_id, worker, key, epoch, now, lease_ms)?;
+        let dispatch = dispatch_in(&tx, episode_id, worker, epoch, now, lease_ms)?;
         tx.execute("INSERT INTO placement_cursor VALUES(1,?) ON CONFLICT(id) DO UPDATE SET last_worker=excluded.last_worker",[id]).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
         Ok(Some(dispatch))
@@ -987,13 +996,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         Ok(())
     }
 
-    fn attempt_result(&self, owner: &str, episode_id: &str, attempt_id: u64) -> Result<Value> {
-        let who:Option<String>=self.db.query_row(
-            "SELECT r.owner FROM episodes e JOIN runs r ON r.run_id=e.run_id WHERE e.episode_id=?",
-            [episode_id],|r|r.get(0)).optional().map_err(db_error)?;
-        if who.as_deref() != Some(owner) {
-            return Err(ControlError::new("RUN_ACCESS_DENIED"));
-        }
+    fn attempt_result(&self, episode_id: &str, attempt_id: u64) -> Result<Value> {
         let raw: Option<String> = self
             .db
             .query_row(
@@ -1006,9 +1009,9 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         decode(raw.ok_or_else(|| ControlError::new("ATTEMPT_RESULT_UNAVAILABLE"))?)
     }
 
-    fn trajectory_expires_at(&self, owner: &str, episode_id: &str, attempt_id: u64) -> Result<u64> {
-        // Ownership is checked even when called without a preceding result read.
-        let _ = self.attempt_result(owner, episode_id, attempt_id)?;
+    fn trajectory_expires_at(&self, episode_id: &str, attempt_id: u64) -> Result<u64> {
+        // Require an accepted attempt before computing trajectory expiry.
+        let _ = self.attempt_result(episode_id, attempt_id)?;
         let (accepted, raw): (u64, String) = self.db.query_row(
             "SELECT a.accepted_at_ms,r.spec FROM attempts a JOIN episodes e ON e.episode_id=a.episode_id JOIN runs r ON r.run_id=e.run_id WHERE a.episode_id=? AND a.attempt_id=?",
             params![episode_id, attempt_id], |row| Ok((row.get(0)?,row.get(1)?))
@@ -1021,9 +1024,9 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         accepted_report(&self.db, report)
     }
 
-    fn result_events(&self, owner: &str, query: &Value) -> Result<Vec<Value>> {
+    fn result_events(&self, query: &Value) -> Result<Vec<Value>> {
         let run_id = string(query, "run_id")?;
-        let _ = self.statuses(owner, run_id)?;
+        let _ = self.statuses(run_id)?;
         let after = query
             .get("after_sequence")
             .and_then(Value::as_u64)
@@ -1047,35 +1050,36 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
 
     /// A queued cancellation creates no model output or invented trajectory.
     /// Running work must terminate through the Worker cleanup/result path.
-    fn cancel_episode(&mut self, owner: &str, request: &Value, now: u64) -> Result<()> {
+    fn cancel_episode(&mut self, request: &Value, now: u64) -> Result<()> {
         let episode_id = string(request, "episode_id")?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        let (who, state, raw): (String, String, String) = tx.query_row(
-            "SELECT r.owner,e.state,e.plan FROM episodes e JOIN runs r ON r.run_id=e.run_id WHERE e.episode_id=?",
-            [episode_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ).map_err(db_error)?;
-        if who != owner {
-            return Err(ControlError::new("RUN_ACCESS_DENIED"));
-        }
+        let (state, raw): (String, String) = tx
+            .query_row(
+                "SELECT state,plan FROM episodes WHERE episode_id=?",
+                [episode_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(db_error)?;
         cancel_in_transaction(&tx, episode_id, &state, raw, now)?;
         tx.commit().map_err(db_error)
     }
-    fn cancel_run(&mut self, owner: &str, run_id: &str, now: u64) -> Result<()> {
+    fn cancel_run(&mut self, run_id: &str, now: u64) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        let who: Option<String> = tx
-            .query_row("SELECT owner FROM runs WHERE run_id=?", [run_id], |r| {
-                r.get(0)
-            })
-            .optional()
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id=?)",
+                [run_id],
+                |r| r.get(0),
+            )
             .map_err(db_error)?;
-        if who.as_deref() != Some(owner) {
-            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        if !exists {
+            return Err(ControlError::new("RUN_NOT_FOUND"));
         }
         tx.execute(
             "UPDATE runs SET cancellation_requested=1 WHERE run_id=?",
@@ -1095,18 +1099,17 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         tx.commit().map_err(db_error)
     }
 
-    fn run_ids(&self, owner: &str, limit: usize, offset: usize) -> Result<Vec<String>> {
+    fn run_ids(&self, limit: usize, offset: usize) -> Result<Vec<String>> {
         if limit == 0 || limit > 101 {
             return Err(ControlError::new("INVALID_RUN_PAGE_SIZE"));
         }
         let mut query = self
             .db
-            .prepare("SELECT run_id FROM runs WHERE owner=? ORDER BY run_id LIMIT ? OFFSET ?")
+            .prepare("SELECT run_id FROM runs ORDER BY run_id LIMIT ? OFFSET ?")
             .map_err(db_error)?;
         query
             .query_map(
                 params![
-                    owner,
                     limit as i64,
                     i64::try_from(offset).map_err(|_| ControlError::new("INVALID_RUN_OFFSET"))?
                 ],
@@ -1117,22 +1120,19 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .map_err(db_error)
     }
 
-    fn run_status(&self, owner: &str, run_id: &str) -> Result<Value> {
+    fn run_status(&self, run_id: &str) -> Result<Value> {
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
-        let record: Option<(String, bool)> = tx
+        let record: Option<bool> = tx
             .query_row(
-                "SELECT owner,cancellation_requested FROM runs WHERE run_id=?",
+                "SELECT cancellation_requested FROM runs WHERE run_id=?",
                 [run_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()
             .map_err(db_error)?;
-        let Some((who, cancellation_requested)) = record else {
-            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        let Some(cancellation_requested) = record else {
+            return Err(ControlError::new("RUN_NOT_FOUND"));
         };
-        if who != owner {
-            return Err(ControlError::new("RUN_ACCESS_DENIED"));
-        }
         let mut query = tx
             .prepare(
                 "SELECT state,count(*) FROM episodes WHERE run_id=? GROUP BY state ORDER BY state",
@@ -1150,15 +1150,17 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         )
     }
 
-    fn statuses(&self, owner: &str, run_id: &str) -> Result<Vec<(String, String)>> {
-        let who: String = self
+    fn statuses(&self, run_id: &str) -> Result<Vec<(String, String)>> {
+        let exists: bool = self
             .db
-            .query_row("SELECT owner FROM runs WHERE run_id=?", [run_id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id=?)",
+                [run_id],
+                |r| r.get(0),
+            )
             .map_err(db_error)?;
-        if who != owner {
-            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        if !exists {
+            return Err(ControlError::new("RUN_NOT_FOUND"));
         }
         let mut q = self
             .db
@@ -1170,15 +1172,17 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .collect()
     }
 
-    fn results(&self, owner: &str, run_id: &str) -> Result<Vec<Value>> {
-        let who: String = self
+    fn results(&self, run_id: &str) -> Result<Vec<Value>> {
+        let exists: bool = self
             .db
-            .query_row("SELECT owner FROM runs WHERE run_id=?", [run_id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id=?)",
+                [run_id],
+                |r| r.get(0),
+            )
             .map_err(db_error)?;
-        if who != owner {
-            return Err(ControlError::new("RUN_ACCESS_DENIED"));
+        if !exists {
+            return Err(ControlError::new("RUN_NOT_FOUND"));
         }
         let mut query=self.db.prepare("SELECT result FROM episodes WHERE run_id=? AND result IS NOT NULL ORDER BY episode_id").map_err(db_error)?;
         query
@@ -1231,7 +1235,6 @@ fn dispatch_in(
     tx: &rusqlite::Transaction<'_>,
     episode_id: &str,
     worker: &Value,
-    key: &[u8],
     epoch: u64,
     now: u64,
     lease_ms: u64,
@@ -1315,14 +1318,10 @@ fn dispatch_in(
         None => json!({"generation_count":0,"tool_call_count":0,"output_token_count":0}),
     };
     let lease = crate::application::lease::issue(
-        key,
         worker_id,
-        &plan,
         epoch,
         now.saturating_add(lease_ms)
             .min(u64_field(&plan, "deadline_at_ms")?),
-        remaining,
-        &usage,
     )?;
     tx.execute(
         "UPDATE episodes SET state='dispatched',lease=?,worker_id=? WHERE episode_id=?",

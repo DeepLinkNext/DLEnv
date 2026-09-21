@@ -1,0 +1,6 @@
+enabled: true
+min_workers: 0
+max_workers: 2
+scale_up_delay_ms: 5000
+scale_down_idle_ms: 60000
+max_starting_workers: 1

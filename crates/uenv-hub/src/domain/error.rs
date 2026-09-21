@@ -18,7 +18,7 @@ pub enum HubError {
     #[error("invalid manifest: {0}")]
     InvalidManifest(String),
 
-    /// Caller is not allowed to operate on a namespace (domain-level check).
+    /// The requested file is not declared by the selected publication.
     #[error("forbidden: {0}")]
     Forbidden(String),
 

@@ -9,7 +9,7 @@ from uenv.sdk.hub import HubClient, _SampleResponseTooLarge
 
 class HubPagingTests(unittest.TestCase):
     def setUp(self):
-        self.hub = HubClient("http://127.0.0.1", token="test")
+        self.hub = HubClient("http://127.0.0.1")
         self.dataset = {"id": "test", "revision": "fixed", "split": "train", "subset": ""}
         self.rows = [{"task": {"dataset": self.dataset, "sample_id": str(i)}} for i in range(9)]
 
@@ -76,7 +76,7 @@ class HubPagingTests(unittest.TestCase):
     def test_publication_wait_budget_does_not_change_read_timeouts(self):
         for publication_timeout in (None, 900):
             kwargs = {} if publication_timeout is None else {"publication_timeout": publication_timeout}
-            hub = HubClient("http://127.0.0.1", token="test", **kwargs)
+            hub = HubClient("http://127.0.0.1",  **kwargs)
             response = Mock(status=200)
             response.read.return_value = b"{}"
             connection = Mock()
@@ -87,7 +87,7 @@ class HubPagingTests(unittest.TestCase):
                 hub._json("/data/resolve", {})
                 self.assertEqual(transport.call_args.kwargs["timeout"], 60)
         with self.assertRaises(ValueError):
-            HubClient("http://127.0.0.1", token="test", publication_timeout=0)
+            HubClient("http://127.0.0.1",  publication_timeout=0)
 
 
 if __name__ == "__main__":

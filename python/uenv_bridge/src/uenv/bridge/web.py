@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import ipaddress
 import json
+import os
 from importlib.resources import files
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -14,7 +15,7 @@ from aiohttp import web
 from .client import UEnvClient
 
 
-def create_app(endpoint, *, index=None, client_factory=UEnvClient):
+def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient):
     slots = asyncio.Semaphore(8)
 
     @web.middleware
@@ -29,7 +30,6 @@ def create_app(endpoint, *, index=None, client_factory=UEnvClient):
             return response
         except grpc.RpcError as error:
             status = {
-                grpc.StatusCode.UNAUTHENTICATED: 401,
                 grpc.StatusCode.PERMISSION_DENIED: 403,
                 grpc.StatusCode.NOT_FOUND: 404,
                 grpc.StatusCode.INVALID_ARGUMENT: 400,
@@ -41,13 +41,9 @@ def create_app(endpoint, *, index=None, client_factory=UEnvClient):
     app = web.Application(middlewares=[errors], client_max_size=16 * 1024 * 1024)
 
     async def invoke(request, callback):
-        authorization = request.headers.get("Authorization", "")
-        if not authorization.startswith("Bearer ") or not authorization[7:]:
-            raise web.HTTPUnauthorized(text="CLIENT_TOKEN_REQUIRED")
-        token = authorization[7:]
 
         def call():
-            with client_factory(endpoint, token=token, index=index) as client:
+            with client_factory(endpoint, index=index, **({"hub": hub} if hub is not None else {})) as client:
                 return callback(client)
 
         async with slots:
@@ -145,19 +141,18 @@ def main(argv=None):
     parser.add_argument(
         "--endpoint", required=True, help="UEnv Server origin, same as UEnvClient"
     )
-    parser.add_argument(
-        "--index", type=Path, help="Installed package index used by the ordinary Bridge"
-    )
+    parser.add_argument("--hub", default=os.environ.get("UENV_HUB_URL"), required=not bool(os.environ.get("UENV_HUB_URL")), help="Hub used to resolve task component publications")
     parser.add_argument("--listen", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8090)
     args = parser.parse_args(argv)
     if not ipaddress.ip_address(args.listen).is_loopback:
         parser.error(
-            "Bind a loopback address; expose remotely through your authenticated TLS proxy"
+            "Bind a loopback address; expose remotely through your TLS proxy"
         )
-    index = json.loads(args.index.read_text()) if args.index else None
+    from uenv.sdk.hub import HubClient
+    hub = HubClient(args.hub) if args.hub else None
     web.run_app(
-        create_app(args.endpoint, index=index),
+        create_app(args.endpoint, hub=hub),
         host=args.listen,
         port=args.port,
         access_log=None,

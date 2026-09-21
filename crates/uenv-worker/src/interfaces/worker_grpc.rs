@@ -2,30 +2,21 @@
 use crate::application::coordinator::WorkerCoordinator;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
-use uenv_contracts::{ContractSchema, ControlError, Result, auth, protocol as pb, wire};
+use uenv_contracts::{ContractSchema, ControlError, Result, protocol as pb, wire};
 
 #[derive(Clone)]
 pub struct WorkerGrpc {
     coordinator: Arc<WorkerCoordinator>,
     schema: Arc<ContractSchema>,
-    token: String,
     health: Option<tonic_health::server::HealthReporter>,
 }
 impl WorkerGrpc {
-    pub fn new(
-        coordinator: Arc<WorkerCoordinator>,
-        schema: Arc<ContractSchema>,
-        token: String,
-    ) -> Result<Self> {
-        if token.len() < 32 {
-            return Err(ControlError::new("WORKER_TOKEN_TOO_SHORT"));
-        }
-        Ok(Self {
+    pub fn new(coordinator: Arc<WorkerCoordinator>, schema: Arc<ContractSchema>) -> Self {
+        Self {
             coordinator,
             schema,
-            token,
             health: None,
-        })
+        }
     }
     pub fn with_health(mut self, health: tonic_health::server::HealthReporter) -> Self {
         self.health = Some(health);
@@ -68,7 +59,6 @@ impl pb::worker_service_server::WorkerService for WorkerGrpc {
         &self,
         request: Request<pb::DispatchRequest>,
     ) -> std::result::Result<Response<pb::Ack>, Status> {
-        auth::authenticate(request.metadata(), &self.token)?;
         let dispatch =
             wire::to_json("DispatchRequest", request.get_ref(), &self.schema).map_err(status)?;
         self.coordinator.abort_dispatch(&dispatch).map_err(status)?;
@@ -78,7 +68,6 @@ impl pb::worker_service_server::WorkerService for WorkerGrpc {
         &self,
         request: Request<pb::WorkerDrainRequest>,
     ) -> std::result::Result<Response<pb::Ack>, Status> {
-        auth::authenticate(request.metadata(), &self.token)?;
         let value =
             wire::to_json("WorkerDrainRequest", request.get_ref(), &self.schema).map_err(status)?;
         let ready = self
@@ -96,7 +85,6 @@ impl pb::worker_service_server::WorkerService for WorkerGrpc {
         &self,
         request: Request<pb::DispatchRequest>,
     ) -> std::result::Result<Response<pb::Ack>, Status> {
-        auth::authenticate(request.metadata(), &self.token)?;
         let dispatch =
             wire::to_json("DispatchRequest", request.get_ref(), &self.schema).map_err(status)?;
         self.coordinator.dispatch(dispatch).await.map_err(status)?;
@@ -106,7 +94,6 @@ impl pb::worker_service_server::WorkerService for WorkerGrpc {
         &self,
         request: Request<pb::CancelRequest>,
     ) -> std::result::Result<Response<pb::Ack>, Status> {
-        auth::authenticate(request.metadata(), &self.token)?;
         let value =
             wire::to_json("CancelRequest", request.get_ref(), &self.schema).map_err(status)?;
         self.coordinator

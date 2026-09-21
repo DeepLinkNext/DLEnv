@@ -197,8 +197,9 @@ async def train(args):
     from verl.experimental.agent_loop.agent_loop import DictConfigWrap
     from verl.utils.dataset.rl_dataset import RLHFDataset
     from uenv.bridge.verl_agent_loop import UEnvAgentLoop
-    index = load_yaml(args.index)
-    run = prepare_run(load_yaml(args.run), index)
+    from uenv.bridge.client import resolve_hub_run
+    from uenv.sdk.hub import HubClient
+    run, index = resolve_hub_run(load_yaml(args.run), HubClient(os.environ['UENV_HUB_URL']))
     validate_example(run)
     if args.learning_rate <= 0:
         raise ValueError('Positive learning rate required')
@@ -215,7 +216,7 @@ async def train(args):
     model = AutoModelForCausalLM.from_pretrained(args.model, local_files_only=True, trust_remote_code=False,
                                                torch_dtype=torch.float32, attn_implementation='eager').to(args.device)
     policy = LocalPolicy(model, tokenizer, run['model']['model_id'], identity, args.learning_rate)
-    gateway = ModelGateway(policy.generate_async, token=os.environ['UENV_MODEL_TOKEN'], max_concurrent=args.batch_size)
+    gateway = ModelGateway(policy.generate_async,  max_concurrent=args.batch_size)
     tls = None
     if bool(args.tls_certificate) != bool(args.tls_key):
         raise ValueError('Provide both TLS certificate and key')
@@ -245,7 +246,7 @@ async def train(args):
                     dataset_cls=RLHFDataset, data_config=DictConfigWrap(OmegaConf.create({})),
                     endpoint=args.endpoint, run_spec_path=run_file, tokenizer_identity=identity,
                     current_parameter_version=policy.current_version, timeout=args.timeout,
-                    token=os.environ.get('UENV_TOKEN'), index=index,
+                     index=index,
                 )
                 sampling = {'temperature': current['model']['generation']['temperature'],
                             'top_p': 1, 'top_k': -1, 'repetition_penalty': 1.0, 'logprobs': True}
@@ -273,7 +274,7 @@ async def train(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('run', 'index', 'samples', 'model', 'output'):
+    for name in ('run', 'samples', 'model', 'output'):
         parser.add_argument('--'+name, required=True, type=Path)
     parser.add_argument('--endpoint', required=True, help='UEnv Server origin')
     parser.add_argument('--bind', default='127.0.0.1', help='Gateway listen address reachable from Worker')

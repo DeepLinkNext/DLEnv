@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import grpc
 from uenv.sdk import SchemaRegistry
+from uenv.sdk.tls import grpc_roots
 from uenv.sdk.package_loader import load_package
 from uenv.sdk.run_config import prepare_run
 from uenv.sdk.data_preparation import (
@@ -87,25 +88,15 @@ def _bind_dataset_package(run, component):
     return run
 
 
-def bind_installed_dataset(run, index, registry=None):
-    """Resolve an inline dataset through an installed catalog for config tooling."""
+def resolve_hub_run(run, hub, registry=None):
+    """Resolve metadata and validate settings without downloading task samples."""
+    from uenv.sdk.component_registry import Publications, run_catalog
     registry = registry or SchemaRegistry.bundled()
-    run, dataset, sample_ids = _inline_dataset(run, registry)
-    if dataset is None:
-        return run, None, None
-    from uenv.sdk.schema_registry import canonical_bytes
-
-    releases = validate_dataset_releases((index or {}).get("datasets", []), registry)
-    release = releases.get(canonical_bytes(dataset))
-    if release is None:
-        raise ValueError(
-            "DATASET_RELEASE_NOT_INSTALLED: config validation needs the selected dataset in --index"
-        )
-    return (
-        _bind_dataset_package(run, release["manifest"]["dataset_package"]),
-        dataset,
-        sample_ids,
-    )
+    run, dataset, _ = _inline_dataset(run, registry)
+    metadata = run_catalog(Publications(hub), run, [dataset] if dataset else [], {})
+    if dataset:
+        run = _bind_dataset_package(run, metadata["datasets"][0]["manifest"]["dataset_package"])
+    return prepare_run(run, metadata, registry), metadata
 
 
 class UEnvClient:
@@ -113,14 +104,16 @@ class UEnvClient:
         self,
         endpoint=None,
         *,
-        token=None,
         registry=None,
         index=None,
+        hub=None,
         channel=None,
         rpc_timeout=30,
     ):
         self.registry = registry or SchemaRegistry.bundled()
+        self._provided_index = index is not None
         self.index = deepcopy(index)
+        self.hub = hub
         self._dataset_contracts = {}
         self._dataset_releases = validate_dataset_releases((index or {}).get("datasets", []))
         for schema in (index or {}).get("schemas", []):
@@ -128,7 +121,6 @@ class UEnvClient:
         if rpc_timeout <= 0:
             raise ValueError("rpc_timeout must be positive")
         self.rpc_timeout = rpc_timeout
-        self.metadata = (("authorization", "Bearer " + token),) if token else ()
         self._owns_channel = channel is None
         if channel is None:
             parsed = urlparse(endpoint or "")
@@ -148,7 +140,7 @@ class UEnvClient:
             }:
                 raise ValueError("Remote connections require HTTPS")
             channel = (
-                grpc.secure_channel(parsed.netloc, grpc.ssl_channel_credentials())
+                grpc.secure_channel(parsed.netloc, grpc.ssl_channel_credentials(root_certificates=grpc_roots()))
                 if parsed.scheme == "https"
                 else grpc.insecure_channel(parsed.netloc)
             )
@@ -192,7 +184,7 @@ class UEnvClient:
 
         actual = decode(
             self.stub.UploadInputFile(
-                chunks(), metadata=self.metadata, timeout=self.rpc_timeout
+                chunks(), timeout=self.rpc_timeout
             ),
             self.registry,
         )
@@ -211,7 +203,7 @@ class UEnvClient:
         limit=_DEFAULT_HUB_LIMIT,
         **options,
     ):
-        """Fetch authorized immutable rows before the same prepare/submit boundary."""
+        """Fetch immutable rows before the same prepare/submit boundary."""
         run, inline_dataset, inline_sample_ids = _inline_dataset(run, self.registry)
         has_inline_dataset = inline_dataset is not None
         if has_inline_dataset:
@@ -235,6 +227,13 @@ class UEnvClient:
         component = release["manifest"]["dataset_package"]
         run = _bind_dataset_package(run, component)
         self._dataset_releases = validate_dataset_releases([*self._dataset_releases.values(), release])
+        from uenv.sdk.component_registry import Publications, run_catalog
+        from uenv.sdk.package_release import merge_catalogs
+        metadata = ({"datasets": [release], "schemas": []} if self._provided_index
+                    else run_catalog(Publications(hub), run, [dataset], {}))
+        self.index = merge_catalogs(self.index or {}, metadata)
+        for extension in metadata["schemas"]:
+            self.registry.register(extension)
         run = self._prepare_run(run)
         manifest, component = hub.package(component)
         if "environment" not in manifest["entrypoints"]:
@@ -342,6 +341,8 @@ class UEnvClient:
         run = _bind_dataset_package(
             run, {key: declaration[key] for key in ("id", "version")}
         )
+        if self.hub is not None:
+            self._load_metadata(run, [dataset])
         # Adapter 与后续提交使用同一份已展开配置，不能各自解释 run.yaml。
         run = self._prepare_run(run)
         if isinstance(rows, (str, Path)):
@@ -360,12 +361,26 @@ class UEnvClient:
         """Resolve public settings once; validate already expanded RunSpec values."""
         return prepare_run(run, self.index, self.registry)
 
+    def _load_metadata(self, run, datasets):
+        from uenv.sdk.component_registry import Publications, run_catalog
+        from uenv.sdk.package_release import merge_catalogs
+        metadata = run_catalog(Publications(self.hub), run, datasets, {})
+        self.index = merge_catalogs(self.index or {}, metadata)
+        self._dataset_releases = validate_dataset_releases([*self._dataset_releases.values(), *metadata["datasets"]])
+        for extension in metadata["schemas"]:
+            self.registry.register(extension)
+
     def prepare(self, run, samples, *, seed=0, batch_id=None):
         """samples are standardized {task, private_data?} records from prepare.
 
         DatasetAdapter normalizes raw samples before this boundary. No adapter,
         dataset name, or purpose can select a different submission transport.
         """
+        from uenv.sdk.schema_registry import canonical_bytes
+        if self.hub is not None:
+            samples = list(samples)
+            datasets = {canonical_bytes(row["task"]["dataset"]): row["task"]["dataset"] for row in samples}
+            self._load_metadata(run, list(datasets.values()))
         run = self._prepare_run(run)
         batch_id = batch_id or str(uuid4())
         from uenv.sdk.schema_registry import canonical_bytes
@@ -440,7 +455,7 @@ class UEnvClient:
         request = encode(deepcopy(prepared), pb.BatchRequest, self.registry)
         return decode(
             self.stub.SubmitBatch(
-                request, metadata=self.metadata, timeout=self.rpc_timeout
+                request, timeout=self.rpc_timeout
             ),
             self.registry,
         )
@@ -451,7 +466,6 @@ class UEnvClient:
             query["episode_id"] = episode_id
         response = self.stub.ReadResults(
             encode(query, pb.CursorRequest, self.registry),
-            metadata=self.metadata,
             timeout=self.rpc_timeout,
         )
         return [decode(event, self.registry) for event in response]
@@ -468,7 +482,7 @@ class UEnvClient:
         request = encode(query, services_pb2.ResultFileRequest, self.registry)
         data = bytearray()
         for chunk in self.stub.ReadResultFile(
-            request, metadata=self.metadata, timeout=self.rpc_timeout
+            request, timeout=self.rpc_timeout
         ):
             if (
                 not chunk.HasField("data")
@@ -495,7 +509,7 @@ class UEnvClient:
         )
 
     def list_runs(self, *, limit=50, offset=0):
-        """List this caller's runs using the same authoritative RunStatus."""
+        """List runs using the persisted RunStatus."""
         return decode(
             self.stub.ListRuns(
                 encode(
@@ -503,7 +517,6 @@ class UEnvClient:
                     services_pb2.RunListRequest,
                     self.registry,
                 ),
-                metadata=self.metadata,
                 timeout=self.rpc_timeout,
             ),
             self.registry,
@@ -514,7 +527,6 @@ class UEnvClient:
         return decode(
             self.stub.GetRunStatus(
                 encode({"run_id": run_id}, services_pb2.RunQuery, self.registry),
-                metadata=self.metadata,
                 timeout=self.rpc_timeout,
             ),
             self.registry,
@@ -525,7 +537,6 @@ class UEnvClient:
         return decode(
             self.stub.CancelRun(
                 encode({"run_id": run_id}, services_pb2.RunQuery, self.registry),
-                metadata=self.metadata,
                 timeout=self.rpc_timeout,
             ),
             self.registry,
@@ -540,7 +551,6 @@ class UEnvClient:
         return decode(
             self.stub.CancelEpisode(
                 encode(request, pb.CancelRequest, self.registry),
-                metadata=self.metadata,
                 timeout=self.rpc_timeout,
             ),
             self.registry,

@@ -93,7 +93,6 @@ impl WorkerLedger {
         &mut self,
         dispatch: &Value,
         schema: &ContractSchema,
-        key: &[u8],
         worker_id: &str,
         epoch: u64,
         now: u64,
@@ -101,7 +100,7 @@ impl WorkerLedger {
     ) -> Result<bool> {
         schema.validate("DispatchRequest", dispatch)?;
         validate_execution_plan(&dispatch["plan"], schema)?;
-        uenv_common::lease::verify(key, worker_id, dispatch, epoch, now)?;
+        uenv_common::lease::verify(worker_id, dispatch, epoch, now)?;
         let plan = &dispatch["plan"];
         let id = string(plan, "episode_id")?;
         let attempt = u64_field(plan, "attempt_id")?;
@@ -119,8 +118,8 @@ impl WorkerLedger {
             .map_err(db_error)?;
         if let Some(old) = old {
             let old = decode(old)?;
-            if !uenv_contracts::same_json(&old["plan"], plan)? || old["lease"] != dispatch["lease"]
-            {
+            // Replays must retain the complete accepted command, including budget/usage.
+            if !uenv_contracts::same_json(&old, dispatch)? {
                 return Err(ControlError::new("DISPATCH_IDENTITY_CONFLICT"));
             }
             return Ok(false);
@@ -153,14 +152,13 @@ impl WorkerLedger {
         &mut self,
         dispatch: &Value,
         schema: &ContractSchema,
-        key: &[u8],
         worker_id: &str,
         epoch: u64,
         now: u64,
     ) -> Result<bool> {
         schema.validate("DispatchRequest", dispatch)?;
         validate_execution_plan(&dispatch["plan"], schema)?;
-        uenv_common::lease::verify_ownership(key, worker_id, dispatch, epoch)?;
+        uenv_common::lease::verify_ownership(worker_id, dispatch, epoch)?;
         let p = &dispatch["plan"];
         let id = string(p, "episode_id")?;
         let attempt = u64_field(p, "attempt_id")?;

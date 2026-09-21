@@ -58,16 +58,18 @@ Lite、Verified、Pro 的原始表格不包含完整固定镜像映射。第一�
 
 提交完整数据清单时，Hub 会校验所有分片并建立样本索引。SDK 默认为这一操作等待最多 600 秒，普通读取仍使用 60 秒超时；Python 调用方可通过 `HubClient(..., publication_timeout=...)` 指定数据清单提交的等待时间，单位为秒。
 
-在有 Hub 发布权限的终端设置 `UENV_HUB_URL` 和 `UENV_HUB_PUBLISH_TOKEN`，发布完整包和数据：
+在发布终端设置 `UENV_HUB_URL`，发布完整包和数据：
 
 ```bash
 python "$ENTRY" publish --prepared "$WORK"
 # 管理员在维护窗口将同一个发布安装到目标部署。
+# 先在自己维护的 worker.yaml 的 components.datasets 中加入发布身份，
+# source 填写 WORK/bundle 的实际绝对路径；UENV_CONFIG_DIR 指向该 YAML 目录。
 sudo bash "$UENV_PROGRAM/install.sh" --mode local --prefix "$UENV_PREFIX" \
-  --action add-components --component-bundle "$WORK/bundle"
+  --action apply-config --config-dir "$UENV_CONFIG_DIR"
 ```
 
-管理员给日常 Hub reader 授予新数据和组件的读取权限。后续运行使用 `UENV_HUB_TOKEN`、`UENV_ENDPOINT` 和 `UENV_TOKEN`，以及补装后的实际 catalog。多 Worker 部署需同步组件及运行环境。新组件的 Process profile 需要实际验证并登记 `native_profiles`；容器后端需要已配置的 Docker/Podman 及不可变任务镜像。运行资源准备完成后，评测与训练直接复用已部署服务，不重复打包。
+后续运行使用 `UENV_HUB_URL` 和 `UENV_ENDPOINT` 指定 Hub 与 Server 地址。多 Worker 部署需同步组件及运行环境。新组件的 Process profile 需要实际验证并登记 数据集条目的 `process_profiles`；容器后端需要已配置的 Docker/Podman 及不可变任务镜像。运行资源准备完成后，评测与训练直接复用已部署服务，不重复打包。
 
 ## 3. 全量评测
 
@@ -75,13 +77,12 @@ sudo bash "$UENV_PROGRAM/install.sh" --mode local --prefix "$UENV_PREFIX" \
 
 ```bash
 export SPLIT=test
-export INDEX=/absolute/path/to/installed/catalog.json
-python "$ENTRY" configure --prepared "$WORK" --split "$SPLIT" --index "$INDEX" \
+python "$ENTRY" configure --prepared "$WORK" --split "$SPLIT" \
   --model-endpoint "$MODEL_ENDPOINT" --model-id "$MODEL_ID" \
   --credential-ref "$MODEL_CREDENTIAL_REF" \
   --backend process --runtime-profile "$VERIFIED_PROFILE" --output "$WORK/evaluate.yaml"
 python "$ENTRY" evaluate --prepared "$WORK" --split "$SPLIT" \
-  --run "$WORK/evaluate.yaml" --index "$INDEX" --output "$WORK/evaluation-test"
+  --run "$WORK/evaluate.yaml" --output "$WORK/evaluation-test"
 ```
 
 `configure` 生成的 `evaluate.yaml` 已在顶层 `dataset` 中写入所选数据集和划分；运行脚本直接读取这份配置，不需要额外的数据选择文件。
@@ -96,21 +97,20 @@ python "$ENTRY" evaluate --prepared "$WORK" --split "$SPLIT" \
 
 ```bash
 export SPLIT=train # PubMedQA 使用 fold0-train 等官方训练划分
-python "$ENTRY" configure --prepared "$WORK" --split "$SPLIT" --index "$INDEX" \
+python "$ENTRY" configure --prepared "$WORK" --split "$SPLIT" \
   --model-endpoint "$TRAINING_GATEWAY_ENDPOINT" --model-id "$MODEL_ID" \
-  --credential-ref training-model \
   --backend process --runtime-profile "$VERIFIED_PROFILE" --output "$WORK/train.yaml"
 python "$ENTRY" training-input --prepared "$WORK" --split "$SPLIT" \
-  --run "$WORK/train.yaml" --index "$INDEX" --output "$WORK/training-input"
+  --run "$WORK/train.yaml" --output "$WORK/training-input"
 python "$UENV_SRC/examples/verl/train.py" --endpoint "$UENV_ENDPOINT" \
-  --run "$WORK/training-input/train.json" --index "$WORK/training-input/catalog.json" \
+  --run "$WORK/training-input/train.json" \
   --samples "$WORK/training-input/samples.jsonl" --model "$MODEL_DIRECTORY" \
   --output "$WORK/training-epoch1" --epochs 1 --batch-size 2 --timeout 7200 --bind 0.0.0.0
 ```
 
 `configure` 生成的 `train.yaml` 同样包含训练数据集；`training-input` 从该配置读取完整训练划分并在内部自动分页。
 
-同样按实际运行环境替换后端参数。训练网关由此训练进程启动；Worker 的 training-model 凭据与 `UENV_MODEL_TOKEN` 一致。远程 Worker 的网关需 HTTPS，并在训练命令加 `--tls-certificate` 和 `--tls-key`。完整环境、模型和证书准备见 [verl 说明](../verl/README.md)。
+同样按实际运行环境替换后端参数。训练网关由此训练进程启动；模型配置的 `credential_ref` 留空。远程 Worker 的网关需 HTTPS，并在训练命令加 `--tls-certificate` 和 `--tls-key`。完整环境、模型和证书准备见 [verl 说明](../verl/README.md)。
 
 `--epochs 1` 每条训练样本恰好访问一次，保留最后不足整批的数据；不存在默认两步或自动截断。`--steps` 只用于明确的冒烟检查。当前训练器是单设备、单轮文本的真实 VeRL 策略损失示例；SWE-Smith 使用一次生成补丁的基线，不宣称多轮工具或异步分布式训练已由本例实现。测试划分通过准备入口传入训练会被拒绝。
 

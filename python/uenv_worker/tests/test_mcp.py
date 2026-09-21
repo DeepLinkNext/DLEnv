@@ -125,13 +125,14 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.executions, [None])
         self.assertEqual(self.methods, ["generate", "step.begin", "step.complete"])
 
-    async def test_discovery_calls_identity_replay_auth_and_close(self):
+    async def test_discovery_calls_identity_replay_and_close_without_credentials(self):
         config = self.context.mcp_config["mcpServers"]["uenv"]
         self.assertEqual(self.context.mcp_config["mcpServers"]["uenv"], config)
-        async with httpx.AsyncClient() as client:
-            self.assertEqual(
-                (await client.post(config["url"], json={})).status_code, 401
-            )
+        self.assertEqual(set(config), {"url"})
+        async with httpx.AsyncClient(headers={"Accept": "application/json, text/event-stream"}) as client:
+            response = await client.post(config["url"], json={})
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.json()["error"]["code"], -32602)
         async with streamablehttp_client(**config) as (read, write, _):
             async with ClientSession(read, write) as client:
                 await client.initialize()

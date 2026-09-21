@@ -27,8 +27,8 @@ class UEnvAgentLoop(AgentLoopBase):
         tokenizer_identity,
         current_parameter_version,
         timeout=600,
-        token=None,
         index=None,
+        hub_endpoint=None,
         registry=None,
         **kwargs,
     ):
@@ -41,8 +41,15 @@ class UEnvAgentLoop(AgentLoopBase):
         self.index = deepcopy(index)
         for schema in (index or {}).get("schemas", []):
             self.registry.register(schema)
-        self.token = token
-        self.run_spec = prepare_run(load_yaml(Path(run_spec_path)), self.index, self.registry)
+        import os
+        from uenv.sdk.hub import HubClient
+        endpoint_hub = hub_endpoint or os.environ.get("UENV_HUB_URL")
+        self.hub = HubClient(endpoint_hub) if endpoint_hub else None
+        if self.index is None and self.hub is not None:
+            from .client import resolve_hub_run
+            self.run_spec, self.index = resolve_hub_run(load_yaml(Path(run_spec_path)), self.hub, self.registry)
+        else:
+            self.run_spec = prepare_run(load_yaml(Path(run_spec_path)), self.index, self.registry)
         if self.run_spec["purpose"] != "training":
             raise ValueError("TRAINING_PURPOSE_REQUIRED")
         if not callable(current_parameter_version):
@@ -100,7 +107,8 @@ class UEnvAgentLoop(AgentLoopBase):
         if private_data is not None:
             sample["private_data"] = deepcopy(private_data)
         client = UEnvClient(
-            self.endpoint, token=self.token, registry=self.registry, index=self.index
+            self.endpoint, registry=self.registry, index=self.index,
+            **({"hub":self.hub} if self.hub is not None else {})
         )
         try:
             outputs = await VerlAdapter.run_batch(

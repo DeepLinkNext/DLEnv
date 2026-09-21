@@ -27,6 +27,7 @@ futures = "0.3"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 
 # HTTP server
 axum = "0.7"
@@ -40,7 +41,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 
 # Config
-figment = { version = "0.10", features = ["toml", "env"] }
+figment = { version = "0.10", features = ["toml", "yaml", "env"] }
 
 # Observability
 tracing = "0.1"
@@ -50,8 +51,6 @@ metrics-exporter-prometheus = { version = "0.15", default-features = false }
 
 # Domain
 semver = "1"
-argon2 = "0.5"
-password-hash = "0.5"
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }

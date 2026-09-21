@@ -42,10 +42,8 @@ async fn acknowledged_spool_cleanup_error_does_not_prevent_server_connection() {
     .unwrap();
     let deadline = plan["deadline_at_ms"].as_u64().unwrap();
     let usage = json!({"generation_count":0,"tool_call_count":0,"output_token_count":0});
-    let key = vec![7u8; 32];
-    let lease =
-        uenv_server::application::lease::issue(&key, "w1", &plan, 1, deadline, 1000, &usage)
-            .unwrap();
+
+    let lease = uenv_server::application::lease::issue("w1", 1, deadline).unwrap();
     let dispatch =
         json!({"plan":plan,"lease":lease,"remaining_timeout_ms":1000,"consumed_usage":usage});
     let registration = json!({"worker_id":"w1","endpoint":"http://127.0.0.1:1","capacity":1,"capabilities":plan["required_capabilities"],
@@ -53,7 +51,7 @@ async fn acknowledged_spool_cleanup_error_does_not_prevent_server_connection() {
     let tmp = tempfile::tempdir().unwrap();
     let mut ledger = WorkerLedger::open(&tmp.path().join("worker.db")).unwrap();
     ledger
-        .abort_unclaimed(&dispatch, &schema, &key, "w1", 1, deadline + 1)
+        .abort_unclaimed(&dispatch, &schema, "w1", 1, deadline + 1)
         .unwrap();
     ledger
         .acknowledge(&ledger.pending_reports().unwrap()[0])
@@ -70,15 +68,14 @@ async fn acknowledged_spool_cleanup_error_does_not_prevent_server_connection() {
         .path();
     std::fs::write(directory.join("unexpected-entry"), b"keep for diagnosis").unwrap();
     let schema = Arc::new(schema);
-    let service = Arc::new(
-        WorkerEpisodeService::new(schema.clone(), registration, 1, key, ledger, path).unwrap(),
-    );
+    let service =
+        Arc::new(WorkerEpisodeService::new(schema.clone(), registration, 1, ledger, path).unwrap());
     let grpc = WorkerCoordinator::new(
         service,
         Arc::new(NoExecution),
         Arc::new(ControlPlaneClient::new(
             "http://[".into(),
-            "t".repeat(32),
+            "w1".into(),
             schema,
         )),
         support::preparation(),

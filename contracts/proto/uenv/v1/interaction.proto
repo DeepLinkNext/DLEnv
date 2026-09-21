@@ -9,7 +9,7 @@ message ContentPart {
   option (message_rule) = "{\"description\":\"【功能：交互内容表达】有序内容项；文本、文件引用、已登记模型的结构化内容三选一\",\"additionalProperties\":false,\"oneOf\":[{\"properties\":{\"kind\":{\"const\":\"text\"}},\"required\":[\"text\"],\"not\":{\"anyOf\":[{\"required\":[\"artifact\"]},{\"required\":[\"structured\"]}]}},{\"properties\":{\"kind\":{\"const\":\"artifact\"}},\"required\":[\"artifact\"],\"not\":{\"anyOf\":[{\"required\":[\"text\"]},{\"required\":[\"structured\"]}]}},{\"properties\":{\"kind\":{\"const\":\"structured\"}},\"required\":[\"structured\"],\"not\":{\"anyOf\":[{\"required\":[\"text\"]},{\"required\":[\"artifact\"]}]}}]}";
   optional string kind = 1 [json_name = "kind", (required) = true, (field_rule) = "{\"description\":\"【功能：交互内容表达】内容种类\",\"enum\":[\"text\",\"artifact\",\"structured\"]}"];
   optional string text = 2 [json_name = "text", (field_rule) = "{\"description\":\"【功能：交互内容表达】原始文本，不截断\"}"];
-  optional ArtifactRef artifact = 3 [json_name = "artifact", (field_rule) = "{\"description\":\"【功能：交互内容表达】发送方在内容存于文件时填写引用；接收方按权限读取并校验摘要，不把大文件塞入消息正文\"}"];
+  optional ArtifactRef artifact = 3 [json_name = "artifact", (field_rule) = "{\"description\":\"【功能：交互内容表达】发送方在内容存于文件时填写引用；接收方校验文件归属并读取、校验摘要，不把大文件塞入消息正文\"}"];
   optional TypedConfig structured = 4 [json_name = "structured", (field_rule) = "{\"description\":\"【功能：交互内容表达】公开结构化内容；作者传入 UEnvModel，SDK 生成信封，按已登记 schema 校验内部字段\"}"];
 }
 

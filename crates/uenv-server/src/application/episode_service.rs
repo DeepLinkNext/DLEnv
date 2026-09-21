@@ -20,6 +20,7 @@ use uenv_contracts::string;
 pub struct EpisodeApplication {
     pub schema: Arc<ContractSchema>,
     catalog: ComponentCatalog,
+    metadata: Option<uenv_common::catalog_loader::MetadataSource>,
     datasets: uenv_common::dataset_catalog::DatasetCatalog,
     profiles: BTreeMap<(String, String), AgentToolProfile>,
     pub(crate) repository: SharedEpisodeRepository,
@@ -48,6 +49,7 @@ impl EpisodeApplication {
         }
         Ok(Self {
             schema,
+            metadata: None,
             catalog,
             datasets,
             profiles: indexed,
@@ -56,31 +58,71 @@ impl EpisodeApplication {
             files,
         })
     }
+    pub fn with_metadata(mut self, source: uenv_common::catalog_loader::MetadataSource) -> Self {
+        self.metadata = Some(source);
+        self
+    }
+    pub fn dispatch_schema(&self, commands: &[(Value, bool)]) -> Result<ContractSchema> {
+        let mut schema = (*self.schema).clone();
+        if let Some(source) = &self.metadata {
+            for (dispatch, _) in commands {
+                let plan = &dispatch["plan"];
+                let metadata = source.selected(plan, &[plan["task"]["dataset"].clone()])?;
+                for extension in metadata.schemas {
+                    schema.register_extension(extension)?;
+                }
+            }
+        }
+        Ok(schema)
+    }
     pub fn begin_input_upload(
         &self,
         reference: &Value,
     ) -> Result<uenv_common::storage::FileUpload> {
         LocalFileStore::open(&self.files)?.begin_upload(reference)
     }
-    pub fn finish_input_upload(
-        &self,
-        owner: &str,
-        upload: uenv_common::storage::FileUpload,
-    ) -> Result<Value> {
+    pub fn finish_input_upload(&self, upload: uenv_common::storage::FileUpload) -> Result<Value> {
         let reference = upload.finish()?;
         self.repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .grant_input_file(owner, &reference)?;
+            .record_input_file(&reference)?;
         Ok(reference)
     }
-    pub fn submit(&self, owner: &str, batch: &Value, now: u64) -> Result<Value> {
-        self.schema.validate("BatchRequest", batch)?;
+    pub fn submit(&self, batch: &Value, now: u64) -> Result<Value> {
+        self.schema.validate_shape("BatchRequest", batch)?;
+        self.schema.validate_shape("RunSpec", &batch["run_spec"])?;
+        let selected = if let Some(source) = &self.metadata {
+            let mut datasets = BTreeMap::new();
+            for episode in batch["episodes"]
+                .as_array()
+                .ok_or_else(|| ControlError::new("INVALID_BATCH"))?
+            {
+                let dataset = &episode["task"]["dataset"];
+                self.schema.validate("DatasetRef", dataset)?;
+                datasets.insert(uenv_contracts::digest(dataset)?, dataset.clone());
+            }
+            Some(source.selected(
+                &batch["run_spec"],
+                &datasets.into_values().collect::<Vec<_>>(),
+            )?)
+        } else {
+            None
+        };
+        let resolved = selected.as_ref().map(|m| m.resolve()).transpose()?;
+        let schema = resolved
+            .as_ref()
+            .map_or(self.schema.as_ref(), |(schema, _)| schema);
+        let catalog = resolved
+            .as_ref()
+            .map_or(&self.catalog, |(_, catalog)| catalog);
+        let datasets = selected.as_ref().map(|m| m.dataset_catalog()).transpose()?;
+        schema.validate("BatchRequest", batch)?;
         let (receipt, mut plans) = self
             .repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .submission_snapshot(owner, batch, &self.schema)?;
+            .submission_snapshot(batch, schema)?;
         if let Some(receipt) = receipt {
             return Ok(receipt);
         }
@@ -104,8 +146,8 @@ impl EpisodeApplication {
                 for bytes in references {
                     let reference: Value = serde_json::from_slice(&bytes)
                         .map_err(|_| ControlError::new("INVALID_INPUT_FILE"))?;
-                    if !repository.owns_input_file(owner, &reference)? {
-                        return Err(ControlError::new("INPUT_FILE_ACCESS_DENIED"));
+                    if !repository.has_input_file(&reference)? {
+                        return Err(ControlError::new("INPUT_FILE_NOT_UPLOADED"));
                     }
                 }
             }
@@ -115,14 +157,19 @@ impl EpisodeApplication {
             string(agent, "id")?.to_owned(),
             string(agent, "version")?.to_owned(),
         );
-        let profile = self
-            .profiles
-            .get(&key)
-            .ok_or_else(|| ControlError::new("AGENT_PROFILE_NOT_INSTALLED"))?;
+        let profile = if let Some(metadata) = &selected {
+            metadata
+                .agent_profiles
+                .iter()
+                .find(|p| p.agent["id"] == key.0 && p.agent["version"] == key.1)
+        } else {
+            self.profiles.get(&key)
+        }
+        .ok_or_else(|| ControlError::new("AGENT_PROFILE_NOT_INSTALLED"))?;
         let resolver = PlanResolver {
-            schema: &self.schema,
-            catalog: &self.catalog,
-            datasets: &self.datasets,
+            schema: schema,
+            catalog,
+            datasets: datasets.as_ref().unwrap_or(&self.datasets),
             agent_profile: profile,
         };
         // Plan construction performs no external resource preparation.
@@ -138,7 +185,7 @@ impl EpisodeApplication {
             .repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .submit(owner, batch, &self.schema, &|episode, _| {
+            .submit(batch, schema, &|episode, _| {
                 plans
                     .get(string(episode, "episode_id")?)
                     .cloned()
@@ -147,23 +194,23 @@ impl EpisodeApplication {
         self.changed.notify_one();
         Ok(result)
     }
-    pub fn read_results(&self, owner: &str, query: &Value) -> Result<Vec<Value>> {
+    pub fn read_results(&self, query: &Value) -> Result<Vec<Value>> {
         self.schema.validate("CursorRequest", query)?;
         self.repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .result_events(owner, query)
+            .result_events(query)
     }
-    pub fn cancel(&self, owner: &str, request: &Value, now: u64) -> Result<()> {
+    pub fn cancel(&self, request: &Value, now: u64) -> Result<()> {
         self.schema.validate("CancelRequest", request)?;
         self.repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .cancel_episode(owner, request, now)?;
+            .cancel_episode(request, now)?;
         self.changed.notify_one();
         Ok(())
     }
-    pub fn list_runs(&self, owner: &str, request: &Value) -> Result<Value> {
+    pub fn list_runs(&self, request: &Value) -> Result<Value> {
         self.schema.validate("RunListRequest", request)?;
         let limit = uenv_contracts::u64_field(request, "limit")? as usize;
         let offset = usize::try_from(uenv_contracts::u64_field(request, "offset")?)
@@ -172,11 +219,11 @@ impl EpisodeApplication {
             .repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?;
-        let ids = repository.run_ids(owner, limit + 1, offset)?;
+        let ids = repository.run_ids(limit + 1, offset)?;
         let runs = ids
             .iter()
             .take(limit)
-            .map(|id| repository.run_status(owner, id))
+            .map(|id| repository.run_status(id))
             .collect::<Result<Vec<_>>>()?;
         let mut response = serde_json::json!({"runs": runs});
         if ids.len() > limit {
@@ -190,22 +237,22 @@ impl EpisodeApplication {
         Ok(response)
     }
 
-    pub fn run_status(&self, owner: &str, request: &Value) -> Result<Value> {
+    pub fn run_status(&self, request: &Value) -> Result<Value> {
         self.schema.validate("RunQuery", request)?;
         let result = self
             .repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .run_status(owner, string(request, "run_id")?)?;
+            .run_status(string(request, "run_id")?)?;
         self.schema.validate("RunStatus", &result)?;
         Ok(result)
     }
-    pub fn cancel_run(&self, owner: &str, request: &Value, now: u64) -> Result<()> {
+    pub fn cancel_run(&self, request: &Value, now: u64) -> Result<()> {
         self.schema.validate("RunQuery", request)?;
         self.repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .cancel_run(owner, string(request, "run_id")?, now)?;
+            .cancel_run(string(request, "run_id")?, now)?;
         self.changed.notify_one();
         Ok(())
     }
@@ -213,7 +260,6 @@ impl EpisodeApplication {
         &self,
         episode_id: &str,
         worker: &Value,
-        key: &[u8],
         epoch: u64,
         now: u64,
         lease_ms: u64,
@@ -222,7 +268,7 @@ impl EpisodeApplication {
         self.repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .dispatch(episode_id, worker, key, epoch, now, lease_ms)
+            .dispatch(episode_id, worker, epoch, now, lease_ms)
     }
     pub fn accept_result(&self, report: &Value, now: u64) -> Result<()> {
         self.repository
@@ -260,24 +306,18 @@ impl EpisodeApplication {
         }
         Ok(())
     }
-    pub fn open_result_file(&self, owner: &str, query: &Value) -> Result<Box<dyn std::io::Read>> {
+    pub fn open_result_file(&self, query: &Value) -> Result<Box<dyn std::io::Read>> {
         use uenv_common::ports::Clock;
-        self.open_result_file_at(owner, query, uenv_common::ports::SystemClock.unix_time_ms())
+        self.open_result_file_at(query, uenv_common::ports::SystemClock.unix_time_ms())
     }
 
-    pub fn open_result_file_at(
-        &self,
-        owner: &str,
-        query: &Value,
-        now: u64,
-    ) -> Result<Box<dyn std::io::Read>> {
+    pub fn open_result_file_at(&self, query: &Value, now: u64) -> Result<Box<dyn std::io::Read>> {
         self.schema.validate("ResultFileRequest", query)?;
         let result = self
             .repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
             .attempt_result(
-                owner,
                 string(query, "episode_id")?,
                 uenv_contracts::u64_field(query, "attempt_id")?,
             )?;
@@ -304,7 +344,6 @@ impl EpisodeApplication {
                 .lock()
                 .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
                 .trajectory_expires_at(
-                    owner,
                     string(query, "episode_id")?,
                     uenv_contracts::u64_field(query, "attempt_id")?,
                 )?;
@@ -360,4 +399,36 @@ impl EpisodeApplication {
         self.changed.notify_one();
         Ok(())
     }
+}
+
+/// Resolve the managed template before any Worker exists (including scale-to-zero).
+pub fn worker_metadata(
+    source: &uenv_common::catalog_loader::MetadataSource,
+    worker: &Value,
+) -> Result<uenv_common::catalog_loader::InstalledCatalog> {
+    let components: uenv_common::catalog_loader::ComponentSelection =
+        serde_json::from_value(worker["components"].clone())
+            .map_err(|_| ControlError::new("INVALID_WORKER_COMPONENTS"))?;
+    let mut request = serde_json::json!({"operation":"selection", "components":components,
+        "hub":source.hub,"worker_program":source.worker_program});
+    let runtime = &worker["runtime"];
+    let mut backends = vec![];
+    if runtime["process_profiles"]
+        .as_object()
+        .is_some_and(|m| !m.is_empty())
+    {
+        backends.push("process");
+    }
+    if runtime.get("docker").is_some_and(|v| !v.is_null()) {
+        backends.push("docker");
+    }
+    if runtime.get("podman").is_some_and(|v| !v.is_null()) {
+        backends.push("podman");
+    }
+    request["backends"] = serde_json::json!(backends);
+    serde_json::from_value(uenv_common::catalog_loader::metadata_request(
+        &source.python,
+        &request,
+    )?)
+    .map_err(|_| ControlError::new("INVALID_COMPONENT_METADATA"))
 }

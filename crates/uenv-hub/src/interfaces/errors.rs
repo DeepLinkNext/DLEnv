@@ -1,7 +1,7 @@
 //! Unified API error type and its mapping to HTTP responses (S5).
 //!
 //! Every fallible handler returns `Result<_, ApiError>`. `ApiError` wraps the
-//! core `HubError` plus a few transport-only variants (auth) and implements
+//! core `HubError` plus transport-only errors and implements
 //! `IntoResponse`, producing the documented JSON envelope:
 //!
 //! ```json
@@ -48,10 +48,6 @@ impl ApiError {
     pub fn with_details(mut self, details: serde_json::Value) -> Self {
         self.details = Some(details);
         self
-    }
-
-    pub fn unauthorized(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized, message)
     }
 
     pub fn forbidden(message: impl Into<String>) -> Self {

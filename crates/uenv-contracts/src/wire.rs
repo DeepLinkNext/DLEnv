@@ -84,6 +84,13 @@ pub fn from_json<M: Message + Default>(
         .map_err(|_| ControlError::new("PROTOBUF_ENCODING_FAILED"))
 }
 pub fn to_json<M: Message>(name: &str, message: &M, schema: &ContractSchema) -> Result<Value> {
+    let value = decode_json(name, message)?;
+    schema.validate(name, &value)?;
+    Ok(value)
+}
+/// Decode only. A caller resolving package schemas must fully validate the result
+/// after resolution and before accepting a request or performing task side effects.
+pub fn decode_json<M: Message>(name: &str, message: &M) -> Result<Value> {
     let desc = pool()
         .get_message_by_name(&format!("uenv.v1.{name}"))
         .ok_or_else(|| ControlError::new("UNKNOWN_MESSAGE_TYPE"))?;
@@ -102,6 +109,5 @@ pub fn to_json<M: Message>(name: &str, message: &M, schema: &ContractSchema) -> 
     transform(&desc, &mut value, false)?;
     let value = serde_json::from_slice(&canonical_bytes(&value)?)
         .map_err(|_| ControlError::new("CANONICAL_JSON_FAILED"))?;
-    schema.validate(name, &value)?;
     Ok(value)
 }

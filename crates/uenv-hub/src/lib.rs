@@ -8,4 +8,4 @@ pub mod interfaces;
 pub use bootstrap::build_unified_state;
 pub use domain::error::HubError;
 pub use domain::error::Result;
-pub use infrastructure::token_repository::SqliteStore;
+pub use infrastructure::audit_repository::SqliteStore;

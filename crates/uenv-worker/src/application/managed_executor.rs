@@ -1,5 +1,4 @@
 //! Assembly of installed role processes around the single EpisodeSupervisor.
-pub use super::package_installation::HubSettings;
 use super::package_installation::InstalledPackage;
 use super::package_installation::verified_packages;
 use crate::application::ports::AttemptExecutor;
@@ -9,6 +8,7 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -56,9 +56,9 @@ pub struct RuntimeSettings {
     pub process_profiles: BTreeMap<String, ProcessProfile>,
     pub docker: Option<DockerSettings>,
     pub podman: Option<PodmanSettings>,
-    #[serde(default)]
+    /// Derived from selected, verified package manifests at startup.
+    #[serde(skip)]
     pub component_packages: Vec<InstalledPackage>,
-    pub hub: Option<HubSettings>,
     pub model_credentials_file: Option<PathBuf>,
     #[serde(default)]
     pub prepared_images: Vec<uenv_runtime::images::PreparedImage>,
@@ -561,6 +561,54 @@ impl ManagedExecutor {
 }
 
 impl RuntimeSettings {
+    pub fn resolve_paths(&mut self, root: &Path) {
+        use uenv_common::configuration::resolve;
+        for path in [
+            &mut self.python,
+            &mut self.platform_rootfs,
+            &mut self.session_directory,
+        ] {
+            resolve(root, path);
+        }
+        for profile in self.process_profiles.values_mut() {
+            for path in [
+                &mut profile.rootfs,
+                &mut profile.bubblewrap,
+                &mut profile.cgroup_parent,
+            ] {
+                resolve(root, path);
+            }
+        }
+        if let Some(engine) = &mut self.docker {
+            for path in [
+                &mut engine.executable,
+                &mut engine.socket,
+                &mut engine.bubblewrap,
+                &mut engine.cgroup_parent,
+            ] {
+                resolve(root, path);
+            }
+        }
+        if let Some(engine) = &mut self.podman {
+            for path in [
+                &mut engine.executable,
+                &mut engine.bubblewrap,
+                &mut engine.cgroup_parent,
+            ] {
+                resolve(root, path);
+            }
+        }
+        for path in [&mut self.model_credentials_file].into_iter().flatten() {
+            resolve(root, path);
+        }
+        for image in &mut self.prepared_images {
+            if let Some(archive) = &mut image.archive {
+                resolve(root, &mut archive.path);
+            }
+        }
+        // role_python and InstalledPackage.directory belong to the isolated rootfs.
+    }
+
     fn role_arguments(&self, factory: &str) -> Result<Vec<String>> {
         if self.role_python.is_empty() {
             return Err(ControlError::new("ROLE_PYTHON_REQUIRED"));

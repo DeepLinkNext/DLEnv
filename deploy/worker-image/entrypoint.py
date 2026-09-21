@@ -1,5 +1,5 @@
 """Worker image entrypoint; optional engine is private to this Worker container."""
-import json
+import yaml
 import os
 from pathlib import Path
 import signal
@@ -23,7 +23,7 @@ def main():
     args = sys.argv[1:]
     if len(args) != 4 or args[0] != '--config' or args[2] != '--delegate-cgroup':
         raise ValueError('Expected managed Worker --config PATH --delegate-cgroup RESOURCES')
-    config = json.loads(Path(args[1]).read_text())
+    config = yaml.safe_load(Path(args[1]).read_text())
     relative = next(line[3:] for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::'))
     if '..' in Path(relative).parts:
         raise ValueError('Invalid delegated cgroup')

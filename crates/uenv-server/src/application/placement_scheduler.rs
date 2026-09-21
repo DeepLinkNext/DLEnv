@@ -8,20 +8,20 @@ use uenv_contracts::string;
 pub struct PlacementScheduler {
     repository: SharedEpisodeRepository,
     strategy: PlacementStrategy,
-    key: Vec<u8>,
+
     epoch: u64,
 }
 impl PlacementScheduler {
     pub fn new(
         repository: SharedEpisodeRepository,
         strategy: PlacementStrategy,
-        key: Vec<u8>,
+
         epoch: u64,
     ) -> Self {
         Self {
             repository,
             strategy,
-            key,
+
             epoch,
         }
     }
@@ -29,14 +29,7 @@ impl PlacementScheduler {
         self.repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .reserve(
-                episode_id,
-                self.strategy,
-                &self.key,
-                self.epoch,
-                now,
-                u64::MAX,
-            )
+            .reserve(episode_id, self.strategy, self.epoch, now, u64::MAX)
     }
     pub fn schedule_waiting(&self, now: u64) -> Result<()> {
         let plans = self

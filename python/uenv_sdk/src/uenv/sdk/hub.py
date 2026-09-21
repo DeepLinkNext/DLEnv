@@ -1,4 +1,4 @@
-"""Authenticated Hub preparation. Runtime execution still uses one BatchRequest."""
+"""Hub preparation. Runtime execution still uses one BatchRequest."""
 
 from copy import deepcopy
 from contextlib import contextmanager
@@ -15,7 +15,7 @@ from . import SchemaRegistry
 from .data_preparation import validate_sample
 from .package_release import verify_release, install_release, _relative, _file_digest
 # Compatibility for the former offline metadata import paths.
-from .package_release import package_catalog as package_catalog, package_installation as package_installation
+from .package_release import package_catalog as package_catalog
 from .schema_registry import canonical_bytes
 
 
@@ -33,7 +33,7 @@ class _SampleResponseTooLarge(ValueError):
 
 
 class HubClient:
-    def __init__(self, endpoint, *, token, timeout=60, publication_timeout=600, cache=None):
+    def __init__(self, endpoint, *, timeout=60, publication_timeout=600, cache=None):
         parsed = urlsplit(endpoint)
         if (
             parsed.scheme not in {"http", "https"}
@@ -51,14 +51,13 @@ class HubClient:
             "::1",
         }:
             raise ValueError("Remote Hub connections require HTTPS")
-        if not token or timeout <= 0 or publication_timeout <= 0:
-            raise ValueError("Hub token and positive timeouts required")
-        self.origin, self.token, self.timeout = parsed, token, timeout
+        if timeout <= 0 or publication_timeout <= 0:
+            raise ValueError("Positive timeouts required")
+        self.origin, self.timeout = parsed, timeout
         # Committing a dataset validates all shards and builds its sample index.
         # Keep ordinary reads bounded independently of this full-publication work.
         self.publication_timeout = publication_timeout
-        # Cache bytes, not credentials or authorization decisions. Every new
-        # dataset read still resolves the manifest using the current token.
+        # Cache immutable bytes; each dataset read resolves its manifest.
         self.cache = Path(cache) if cache is not None else None
 
     def _open(self, method, path, body=None, headers=None, *, timeout=None):
@@ -67,13 +66,15 @@ class HubClient:
             if self.origin.scheme == "https"
             else http.client.HTTPConnection
         )
-        conn = cls(self.origin.hostname, self.origin.port, timeout=self.timeout if timeout is None else timeout)
+        from .tls import context
+        options = {"context": context()} if self.origin.scheme == "https" else {}
+        conn = cls(self.origin.hostname, self.origin.port, timeout=self.timeout if timeout is None else timeout, **options)
         try:
             conn.request(
                 method,
                 "/api/v1" + path,
                 body=body,
-                headers={"Authorization": "Bearer " + self.token, **(headers or {})},
+                headers=headers or {},
             )
             response = conn.getresponse()
             if not 200 <= response.status < 300:
@@ -128,12 +129,7 @@ class HubClient:
             raise ValueError("Hub upload identity mismatch")
         return result
 
-    def ensure_reader_token(self, *, name, secret, namespaces):
-        """Admin-only, resumable provisioning; never upgrades an existing token."""
-        return self._json("/admin/tokens", {
-            "name": name, "role": "reader", "secret": secret,
-            "namespaces": list(namespaces),
-        })
+
 
     def publish_package(self, directory, component):
         directory = Path(directory)
@@ -239,7 +235,7 @@ class HubClient:
         return result
 
     def download_data_file(self, dataset, reference, destination):
-        """Read an explicitly declared attachment under the dataset's ACL."""
+        """Read an explicitly declared attachment declared in the dataset manifest."""
         manifest = self.data(dataset)
         with self._cached_data_file(manifest, reference) as path:
             with Path(destination).open("xb") as output, path.open("rb") as source:
@@ -251,7 +247,7 @@ class HubClient:
         return publish_dataset(self, directory, dataset, source, **options)
 
     def data(self, dataset):
-        """Resolve an authorized immutable data manifest, without running code."""
+        """Resolve an immutable data manifest, without running code."""
         SchemaRegistry.bundled().validate("DatasetRef", dataset)
         manifest = self._json("/data/resolve", dataset)
         SchemaRegistry.bundled().validate("HubDataManifest", manifest)
@@ -260,7 +256,7 @@ class HubClient:
         return manifest
 
     def dataset_release(self, dataset):
-        """Authorized, digest-verified installation snapshot; no component code runs."""
+        """Digest-verified installation snapshot; no component code runs."""
         from .data_preparation import validate_dataset_releases
         manifest = self.data(dataset)
         with self._cached_data_file(manifest, manifest["execution_index"]) as path:
@@ -270,7 +266,7 @@ class HubClient:
         return release
 
     def list_datasets(self, *, id=None, search="", offset=0, limit=100):
-        """Browse authorized data versions and indexed counts without downloads."""
+        """Browse data versions and indexed counts without downloads."""
         query = dict(search=search, offset=offset, limit=limit)
         if id is not None:
             query["id"] = id
@@ -322,7 +318,7 @@ class HubClient:
 
     @contextmanager
     def _cached_data_file(self, manifest, reference):
-        """Only an authorized manifest can grant access to cached bytes."""
+        """Cached bytes must belong to the selected manifest."""
         allowed = [
             r
             for key in ("files", "schemas", "artifacts")

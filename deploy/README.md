@@ -1,12 +1,14 @@
 # 部署入口
 
-完整单机发行包的自动安装、默认内容及维护命令见 [local/README.md](local/README.md)。以下手动模板与托管 Worker 部署入口继续保留。
+单机和多机使用相同的集群安装入口，必须通过 `--cluster` 指定配置文件：单机使用 `deploy/config/cluster-local.yaml`，多机使用 `deploy/config/cluster-multihost.yaml`。安装脚本按配置安装 Server、Worker、Hub，以及 YAML 声明的组件和 Process 运行环境。安装和维护命令见[单机部署](../docs/user/02-安装部署与环境准备/2.2-单机部署.md)，构建与验收细节见[自动部署实现与验收](../docs/user/维护者说明/自动部署实现与验收.md)。默认不安装数据集或创建任务工作目录；任务准备使用仓库 [examples/](../examples/README.md)。以下保留独立服务模板与托管 Worker 部署入口。
+
+三个服务的集中 YAML 位于 [config/](config/README.md)。集群安装沿用其中的端口和资源设置，根据拓扑生成各节点配置；相对主机路径按安装目录解析。配置格式与维护范围见配置目录中的说明。
 
 平台构建与安装使用根目录 Makefile 和 scripts/build_release.py、scripts/install_release.py。
 只启动 uenv-server、uenv-worker、uenv-hub；需要自动扩缩容时，配置 Server 的 deployment，并在受管机器运行 uenv-deploy-agent。
 
-Server 和 Worker 的服务启动均使用 --config <deployment.json>。systemd/ 中的服务文件直接启动这两个入口。
-Hub 使用 --config /etc/uenv/hub.toml。这些文件是部署模板；安装服务前必须填写本机地址、私有令牌文件、证书和存储路径。
+Server 和 Worker 的服务启动均使用 --config <deployment.yaml>。systemd/ 中的服务文件直接启动这两个入口。
+Hub 使用 --config /etc/uenv/hub.yaml。这些文件是部署模板；安装服务前必须填写本机地址、证书和存储路径。
 任务的 Agent、Backend、Model、Tools、Limits 仍只由 RunSpec 指定，部署文件不覆盖任务配置。
 
 Worker 的 Python Host 随 uenv-worker-python wheel 安装，隔离运行库由 scripts/prepare_runtime.py 准备；
@@ -16,18 +18,10 @@ Worker 的 Python Host 随 uenv-worker-python wheel 安装，隔离运行库由 
 
 Server 与每个 Worker 使用各自的 `files` 目录，通过原有控制面交付文件，不要求共享磁盘或相同路径。Worker 接纳派发后，先通过 `ReadInputFile` 下载固定计划引用的输入；已有缓存也必须校验。执行结束后，通过 `UploadResultFile` 上传回答附件、评分证据、轨迹及其引用的文件，再调用 `ReportResult`。Server 确认所有文件完整保存后才返回结果 ACK。
 
-文件请求使用原 `episode_id`、`attempt_id`、`lease` 和 `ArtifactRef`。Server 校验 Worker 与原派发租约，并仅允许读取该计划引用的输入；上传结果文件不会授予客户端输入文件权限。传输按 256 KiB 分块，沿用文件存储的 1 GiB 单文件上限，验证摘要与长度后原子保存；中断或重复上传不产生新任务。文件传输与心跳分别运行，未确认的结果保留在 Worker 本地账本，重启后继续交付。收到 ACK 前不能删除执行日志或完成缩容。用户的 `run.yaml` 无需新增参数。部署时 Server 与 Worker 使用包含这些控制面 RPC 的同一版发布程序。
+文件请求使用原 `episode_id`、`attempt_id`、`lease` 和 `ArtifactRef`。Server 校验 Worker 与原派发租约，并仅允许读取该计划引用的输入；结果上传不替代提交任务前的输入文件上传。传输按 256 KiB 分块，沿用文件存储的 1 GiB 单文件上限，验证摘要与长度后原子保存；中断或重复上传不产生新任务。文件传输与心跳分别运行，未确认的结果保留在 Worker 本地账本，重启后继续交付。收到 ACK 前不能删除执行日志或完成缩容。用户的 `run.yaml` 无需新增参数。部署时 Server 与 Worker 使用包含这些控制面 RPC 的同一版发布程序。
 
-Worker 的 component_packages 保存已发布包的精确身份、安装位置，以及可选的本机原生运行兼容性记录。数据集、Agent 和工具入口均从包清单读取，不再配置 Python 类名或手写工具表。
+Worker 的 `components` 声明数据集、智能体与工具包。包清单提供入口和 Schema，安装位置按摘要推导，Process 兼容性由数据集条目的 `process_profiles` 指定。详细字段见 [组件配置](config/README.md)。预安装与 Hub 启动安装共用 SDK 包验证和 Worker 加载入口。
 
-| 字段 | 谁填写 | 谁读取及作用 |
-|---|---|---|
-| component | 安装工具从已发布包生成 | Worker 校验精确包身份，拒绝加载其他版本 |
-| directory | 管理员通过安装工具指定 | Worker 定位平台运行目录内的包并校验文件 |
-| native_profiles | 管理员填写已验证能运行该数据集的本机进程配置名，可省略 | Worker 在选择 ProcessBackend 时检查兼容性；不选择后端，不覆盖 RunSpec |
-
-`uenv package index` 生成共享组件目录；`uenv package location --native-profile <配置名>` 生成 Worker 安装记录。原生运行兼容性只写在后者，共享目录不包含 native_profiles、包默认镜像或安装路径。
-可先离线安装，或填写 Hub 地址让 Worker 启动时准备所列包；准备完成后使用同一个校验和加载入口。
 process_profiles、docker、podman 只声明该机器安装的后端驱动，不能根据数据集选择后端。
 
 Worker 模板以 root 运行，因为目前 Linux 隔离驱动需要创建 cgroup、挂载沙箱和调用本机容器运行时。
@@ -46,14 +40,13 @@ UEnv 负责调用选定 Agent、执行工具、评分和返回统一轨迹。训
 该文件是 Hydra partial，训练器创建实例时必须传入 current_parameter_version 回调以及 VeRL 的构造参数；
 它不启动本地模型，不生成假奖励，不提供第二套采样参数。
 
-浏览器服务由同一平台包提供 uenv-web，默认绑定回环地址，页面请求逐次携带用户的 Server 令牌。
+浏览器服务由同一平台包提供 uenv-web，默认绑定回环地址，页面通过 Bridge 访问 Server。
 它通过 UEnvClient 提交、查询、取消和读取轨迹；对外访问由 TLS 反向代理提供。
-凭据文件放在管理员私有配置目录，例如 /etc/uenv，权限设为 0600，不放入源码。
+外部模型凭据和 TLS 私钥放在私有配置目录，权限设为 0600，不放入源码。
 
 
-训练入口必须传入 Server 的客户端 token，以及与普通 UEnvClient 相同的包 index（包括当前数据集 schema）。
-Hydra 模板从 UENV_TOKEN 读取 token；index 使用准备阶段得到的组件目录对象，不能只传任务样本而省略它。
-Python 调用示例：UEnvAgentLoop(..., token=server_token, index=package_index)。
+训练入口传入 Server 和 Hub 地址。Hydra 模板通过环境变量读取连接信息，Bridge 按任务选择获取包清单和 Schema。
+Python 调用示例：`UEnvAgentLoop(..., endpoint=server_url, hub_endpoint=hub_url)`。
 这些是连接与校验输入，模型、Agent、Backend、Tools 和 Limits 的执行配置仍只来自 RunSpec。
 
 ## 镜像预先准备与调度缓存
@@ -84,7 +77,7 @@ load 成功之后还会 inspect 完整 image 并检查架构。失败不能自�
 
 Worker 将实际可用的固定镜像或进程运行配置转换为不透明标识；使用包默认镜像时，还根据已验证 manifest 上报该精确包的就绪标识。Bridge 对这种任务只需根据精确包身份生成标识，不需要读取默认镜像。所有标识通过 ready_preparations 上报，最多 512 项；Server 只比较标识，不读取镜像信息。这是调度提示，Worker 执行前仍检查资源。
 缓存条目消失时，普通任务准备仍走同一个检查/导入/拉取函数。
-GET /workers 使用 Server metrics_http 的管理员令牌，返回同一注册表中的配置、心跳、预约和排空状态。
+GET /workers 返回同一注册表中的配置、心跳、预约和排空状态。
 
 ## Kubernetes Worker 容器模板
 

@@ -54,18 +54,18 @@ fn result_transaction_uses_stored_retry_and_fences_delayed_first_attempt() {
     let run = plan["run_id"].as_str().unwrap();
     let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
     server
-        .submit("alice", &batch, &schema, &|_, _| Ok(plan.clone()))
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
         .unwrap();
     let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
     let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
-    let key = [1u8; 32];
-    let first = server.dispatch(id, &worker, &key, 1, now, 5000).unwrap();
+
+    let first = server.dispatch(id, &worker, 1, now, 5000).unwrap();
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
     let trace = files.put_json(&json!({"fixture":"partial"})).unwrap();
     let result = json!({"run_id":run,"episode_id":id,"task_id":plan["task"]["task_id"],"attempt_id":1,"execution_status":"failed", "cleanup_status":"completed","trajectory_ref":trace,"started_at_ms":now,"finished_at_ms":now+1,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":1},"error":{"code":"MODEL_DISCONNECTED","phase":"model","message":"disconnected","retryable":true}});
     let report = json!({"lease":first["lease"],"result":result});
     server.accept_result(&report, &schema, now + 2).unwrap();
-    let expiry = server.trajectory_expires_at("alice", id, 1).unwrap();
+    let expiry = server.trajectory_expires_at(id, 1).unwrap();
     assert_eq!(
         expiry,
         now + 2
@@ -74,37 +74,32 @@ fn result_transaction_uses_stored_retry_and_fences_delayed_first_attempt() {
                 .unwrap()
                 * 86_400_000
     );
-    assert!(server.trajectory_expires_at("bob", id, 1).is_err());
+    assert!(server.trajectory_expires_at(id, 99).is_err());
     assert!(server.is_report_accepted(&report).unwrap());
-    assert!(server.results("alice", run).unwrap().is_empty());
+    assert!(server.results(run).unwrap().is_empty());
     assert_eq!(
-        server.statuses("alice", run).unwrap(),
+        server.statuses(run).unwrap(),
         vec![(id.to_string(), "queued".to_string())]
     );
     assert_eq!(
         server
-            .dispatch(id, &worker, &key, 1, now + 100, 5000)
+            .dispatch(id, &worker, 1, now + 100, 5000)
             .unwrap_err()
             .code,
         "RETRY_BACKOFF_ACTIVE"
     );
-    let second = server
-        .dispatch(id, &worker, &key, 1, now + 502, 5000)
-        .unwrap();
+    let second = server.dispatch(id, &worker, 1, now + 502, 5000).unwrap();
     assert_eq!(second["plan"]["attempt_id"], 2);
     assert_eq!(second["plan"]["deadline_at_ms"], plan["deadline_at_ms"]);
     assert_eq!(second["consumed_usage"], report["result"]["usage"]);
     // A lost first ACK can be recovered even after its lease expired.
     server.accept_result(&report, &schema, now + 9000).unwrap();
-    assert_eq!(
-        server.trajectory_expires_at("alice", id, 1).unwrap(),
-        expiry
-    );
+    assert_eq!(server.trajectory_expires_at(id, 1).unwrap(), expiry);
     let mut changed = report;
     changed["result"]["error"]["code"] = json!("different");
     assert!(server.accept_result(&changed, &schema, now + 9000).is_err());
     assert!(server.is_report_accepted(&changed).is_err());
-    assert!(server.results("alice", run).unwrap().is_empty());
+    assert!(server.results(run).unwrap().is_empty());
 }
 
 #[test]
@@ -118,13 +113,11 @@ fn cancelling_a_queued_retry_preserves_consumed_usage_and_emits_once() {
     let run = plan["run_id"].as_str().unwrap();
     let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
     server
-        .submit("alice", &batch, &schema, &|_, _| Ok(plan.clone()))
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
         .unwrap();
     let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
     let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
-    let dispatch = server
-        .dispatch(id, &worker, &[1u8; 32], 1, now, 5000)
-        .unwrap();
+    let dispatch = server.dispatch(id, &worker, 1, now, 5000).unwrap();
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
     let trace = files.put_json(&json!({"fixture":"partial"})).unwrap();
     let usage = json!({"generation_count":1,"tool_call_count":0,"output_token_count":7});
@@ -137,10 +130,10 @@ fn cancelling_a_queued_retry_preserves_consumed_usage_and_emits_once() {
         )
         .unwrap();
     let request = json!({"episode_id":id,"request_id":"cancel-1","reason":"test"});
-    server.cancel_episode("alice", &request, now + 3).unwrap();
-    server.cancel_run("alice", run, now + 4).unwrap();
+    server.cancel_episode(&request, now + 3).unwrap();
+    server.cancel_run(run, now + 4).unwrap();
     let rows = server
-        .result_events("alice", &json!({"run_id":run,"limit":10}))
+        .result_events(&json!({"run_id":run,"limit":10}))
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["result"]["usage"], usage);
@@ -157,20 +150,20 @@ fn queued_timeout_is_terminal_once_without_fake_execution() {
     let plan = fixture("execution_plan");
     let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
     server
-        .submit("alice", &batch, &schema, &|_, _| Ok(plan.clone()))
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
         .unwrap();
     let deadline = plan["deadline_at_ms"].as_u64().unwrap();
     server.expire_deadlines(deadline - 1).unwrap();
     assert!(
         server
-            .results("alice", plan["run_id"].as_str().unwrap())
+            .results(plan["run_id"].as_str().unwrap())
             .unwrap()
             .is_empty()
     );
     server.expire_deadlines(deadline).unwrap();
     server.expire_deadlines(deadline + 100).unwrap();
     let rows = server
-        .result_events("alice", &json!({"run_id":plan["run_id"],"limit":10}))
+        .result_events(&json!({"run_id":plan["run_id"],"limit":10}))
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["result"]["execution_status"], "timeout");
@@ -187,7 +180,7 @@ fn queued_deadline_has_its_own_wakeup_independent_of_fallback() {
     let deadline = plan["deadline_at_ms"].as_u64().unwrap();
     assert_eq!(server.next_scheduling_wakeup(deadline - 100).unwrap(), None);
     server
-        .submit("alice", &fixture("batch_request"), &schema(), &|_, _| {
+        .submit(&fixture("batch_request"), &schema(), &|_, _| {
             Ok(plan.clone())
         })
         .unwrap();
@@ -206,31 +199,22 @@ fn submission_preflight_is_read_only_and_preserves_prior_plans() {
     let schema = schema();
     let batch = fixture("batch_request");
     let plan = fixture("execution_plan");
-    let (receipt, plans) = repository
-        .submission_snapshot("alice", &batch, &schema)
-        .unwrap();
+    let (receipt, plans) = repository.submission_snapshot(&batch, &schema).unwrap();
     assert!(receipt.is_none() && plans.is_empty());
     assert!(repository.queued(0, 10).unwrap().is_empty());
     let receipt = repository
-        .submit("alice", &batch, &schema, &|_, _| Ok(plan.clone()))
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
         .unwrap();
     assert_eq!(
-        repository
-            .submission_snapshot("alice", &batch, &schema)
-            .unwrap()
-            .0,
+        repository.submission_snapshot(&batch, &schema).unwrap().0,
         Some(receipt)
     );
-    assert!(
-        repository
-            .submission_snapshot("bob", &batch, &schema)
-            .is_err()
-    );
+    assert!(repository.submission_snapshot(&batch, &schema).is_ok());
     let mut next = batch.clone();
     next["batch_id"] = json!("next-batch");
     assert_eq!(
         repository
-            .submission_snapshot("alice", &next, &schema)
+            .submission_snapshot(&next, &schema)
             .unwrap_err()
             .code,
         "BATCH_ID_MISMATCH"
@@ -247,46 +231,44 @@ fn run_cancellation_is_durable_fences_new_batches_and_keeps_replay() {
     let plan = fixture("execution_plan");
     let run_id = batch["run_spec"]["run_id"].as_str().unwrap();
     let receipt = repository
-        .submit("alice", &batch, &schema, &|_, _| Ok(plan.clone()))
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
         .unwrap();
     assert_eq!(
-        repository.run_status("alice", run_id).unwrap()["counts"],
+        repository.run_status(run_id).unwrap()["counts"],
         json!([{"state":"queued","episode_count":1}])
     );
-    assert!(repository.run_status("bob", run_id).is_err());
-    assert!(repository.cancel_run("bob", run_id, 1).is_err());
+    assert!(repository.run_status("absent-run").is_err());
+    assert!(repository.cancel_run("absent-run", 1).is_err());
     let mut next = batch.clone();
     next["batch_id"] = json!("next-batch");
     next["episodes"][0]["batch_id"] = json!("next-batch");
     next["episodes"][0]["episode_id"] = json!("next-episode");
     next["episodes"][0]["request_id"] = json!("next-request");
-    repository
-        .submission_snapshot("alice", &next, &schema)
-        .unwrap();
-    repository.cancel_run("alice", run_id, 2).unwrap();
-    repository.cancel_run("alice", run_id, 3).unwrap();
+    repository.submission_snapshot(&next, &schema).unwrap();
+    repository.cancel_run(run_id, 2).unwrap();
+    repository.cancel_run(run_id, 3).unwrap();
     // Cancellation wins even if preflight completed before the command.
     assert_eq!(
         repository
-            .submit("alice", &next, &schema, &|_, _| panic!("must not resolve"))
+            .submit(&next, &schema, &|_, _| panic!("must not resolve"))
             .unwrap_err()
             .code,
         "RUN_CANCELLED"
     );
     assert_eq!(
         repository
-            .submission_snapshot("alice", &next, &schema)
+            .submission_snapshot(&next, &schema)
             .unwrap_err()
             .code,
         "RUN_CANCELLED"
     );
     assert_eq!(
         repository
-            .submit("alice", &batch, &schema, &|_, _| panic!("must not resolve"))
+            .submit(&batch, &schema, &|_, _| panic!("must not resolve"))
             .unwrap(),
         receipt
     );
-    let status = repository.run_status("alice", run_id).unwrap();
+    let status = repository.run_status(run_id).unwrap();
     schema.validate("RunStatus", &status).unwrap();
     assert_eq!(status["cancellation_requested"], true);
     assert_eq!(
@@ -295,5 +277,74 @@ fn run_cancellation_is_durable_fences_new_batches_and_keeps_replay() {
     );
     drop(repository);
     let repository = EpisodeRepository::open(&path, 10).unwrap();
-    assert_eq!(repository.run_status("alice", run_id).unwrap(), status);
+    assert_eq!(repository.run_status(run_id).unwrap(), status);
+}
+
+#[test]
+fn legacy_user_ownership_migrates_without_losing_tasks_or_verified_uploads() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("legacy.db");
+    let schema = schema();
+    let batch = fixture("batch_request");
+    let plan = fixture("execution_plan");
+    let mut repository = EpisodeRepository::open(&path, 10).unwrap();
+    let receipt = repository
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    drop(repository);
+    let reference = json!({"uri":"uenv-file://fixture", "digest":"sha256:test", "size_bytes":1,"media_type":"text/plain"});
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE runs ADD COLUMN owner TEXT NOT NULL DEFAULT 'alice';
+        ALTER TABLE batches ADD COLUMN owner TEXT NOT NULL DEFAULT 'alice';
+        DROP TABLE input_files;
+        CREATE TABLE input_files(owner TEXT NOT NULL, reference TEXT NOT NULL, PRIMARY KEY(owner,reference));").unwrap();
+    for owner in ["alice", "bob"] {
+        db.execute(
+            "INSERT INTO input_files VALUES(?,?)",
+            rusqlite::params![
+                owner,
+                String::from_utf8(uenv_contracts::canonical_bytes(&reference).unwrap()).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    drop(db);
+    for _ in 0..2 {
+        let mut repository = EpisodeRepository::open(&path, 10).unwrap();
+        assert!(repository.has_input_file(&reference).unwrap());
+        assert_eq!(
+            repository
+                .submit(&batch, &schema, &|_, _| panic!("must reuse original task"))
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(
+            repository.run_ids(10, 0).unwrap(),
+            vec![plan["run_id"].as_str().unwrap()]
+        );
+        assert_eq!(
+            repository
+                .run_status(plan["run_id"].as_str().unwrap())
+                .unwrap()["counts"],
+            json!([{"state":"queued","episode_count":1}])
+        );
+    }
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM input_files", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    for table in ["runs", "batches", "input_files"] {
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name='owner'",
+                [table],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
 }

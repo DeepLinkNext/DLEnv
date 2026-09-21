@@ -1,4 +1,4 @@
-//! Internal attempt file transport. Authentication is supplied by ControlGrpc.
+//! Internal attempt file transport. Worker identity is supplied by ControlGrpc; task/lease checks stay in the application.
 use crate::application::episode_service::EpisodeApplication;
 use futures::Stream;
 use std::{pin::Pin, sync::Arc, time::Duration};

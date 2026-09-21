@@ -8,7 +8,6 @@ or labels a response with the requested policy version.
 
 import asyncio
 from copy import deepcopy
-import hmac
 import json
 from aiohttp import web
 from jsonschema import ValidationError
@@ -16,15 +15,14 @@ from uenv.sdk import SchemaRegistry
 
 
 class ModelGateway:
-    def __init__(self, generate, *, token, max_concurrent=64, registry=None):
-        if not callable(generate) or not isinstance(token, str) or len(token) < 16:
+    def __init__(self, generate, *, max_concurrent=64, registry=None):
+        if not callable(generate):
             raise ValueError(
-                "Async generation callback and nontrivial access token required"
+                "Async generation callback required"
             )
         if type(max_concurrent) is not int or max_concurrent < 1:
             raise ValueError("max_concurrent must be positive")
         self.generate = generate
-        self.token = token
         self.max_concurrent = max_concurrent
         self.registry = registry or SchemaRegistry.bundled()
         self.active = 0
@@ -32,11 +30,6 @@ class ModelGateway:
         self.endpoint = None
 
     async def _complete(self, request):
-        if not hmac.compare_digest(
-            request.headers.get("Authorization", "").encode(),
-            ("Bearer " + self.token).encode(),
-        ):
-            raise web.HTTPUnauthorized(text="MODEL_GATEWAY_UNAUTHORIZED")
         if self.active >= self.max_concurrent:
             raise web.HTTPServiceUnavailable(text="MODEL_GATEWAY_CAPACITY")
         self.active += 1

@@ -1,8 +1,7 @@
-//! Publication and authorized reads. No dataset branches or Python execution.
+//! Publication and shared reads. No dataset branches or Python execution.
 use crate::HubError;
 use crate::Result;
 use crate::SqliteStore;
-use crate::domain::registry::authorize;
 use crate::domain::registry::canonical;
 use crate::domain::registry::contract;
 use crate::domain::registry::digest;
@@ -20,8 +19,6 @@ use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
 use uenv_contracts::ContractSchema;
-use uenv_contracts::hub_http::Role;
-use uenv_contracts::hub_http::TokenInfo;
 
 #[derive(Clone)]
 pub struct Registry {
@@ -29,17 +26,9 @@ pub struct Registry {
     pub files: BlobStore,
 }
 impl Registry {
-    pub async fn list_datasets(&self, p: &TokenInfo, query: &Value) -> Result<Value> {
+    pub async fn list_datasets(&self, query: &Value) -> Result<Value> {
         contract("HubDatasetQuery", query)?;
-        if let Some(id) = query["id"].as_str() {
-            authorize(p, id, false)?;
-        }
-        let mut rows = repository::list_datasets(
-            &self.pool,
-            query,
-            crate::domain::registry::readable_namespaces(p),
-        )
-        .await?;
+        let mut rows = repository::list_datasets(&self.pool, query).await?;
         let limit = query["limit"].as_u64().unwrap() as usize;
         let more = rows.len() > limit;
         rows.truncate(limit);
@@ -55,10 +44,10 @@ impl Registry {
         }
         Ok(page)
     }
-    pub async fn list_releases(&self, p: &TokenInfo, query: &Value) -> Result<Value> {
+    pub async fn list_releases(&self, query: &Value) -> Result<Value> {
         contract("HubReleaseQuery", query)?;
         let id = query["id"].as_str().unwrap();
-        authorize(p, id, false)?;
+
         let offset = query["offset"].as_i64().unwrap();
         let limit = query["limit"].as_i64().unwrap();
         let mut releases = repository::list(
@@ -87,30 +76,24 @@ impl Registry {
             files: BlobStore::open(root)?,
         })
     }
-    pub async fn record_upload(&self, p: &TokenInfo, hash: &str, size: u64) -> Result<()> {
-        if p.role == Role::Reader {
-            return Err(HubError::Forbidden("publisher role required".into()));
-        }
-        sqlx::query("INSERT INTO unified_uploads VALUES(?,?,?) ON CONFLICT DO NOTHING")
-            .bind(p.id)
+    pub async fn record_upload(&self, hash: &str, size: u64) -> Result<()> {
+        sqlx::query("INSERT INTO unified_uploads VALUES(?,?) ON CONFLICT DO NOTHING")
             .bind(hash)
             .bind(size as i64)
             .execute(&self.pool)
             .await?;
         Ok(())
     }
-    async fn verify_uploads(&self, p: &TokenInfo, refs: &[Value]) -> Result<()> {
+    async fn verify_uploads(&self, refs: &[Value]) -> Result<()> {
         for r in refs {
             contract("ArtifactRef", r)?;
-            let size: Option<i64> = sqlx::query_scalar(
-                "SELECT size FROM unified_uploads WHERE token_id=? AND digest=?",
-            )
-            .bind(p.id)
-            .bind(r["digest"].as_str().unwrap())
-            .fetch_optional(&self.pool)
-            .await?;
+            let size: Option<i64> =
+                sqlx::query_scalar("SELECT size FROM unified_uploads WHERE digest=?")
+                    .bind(r["digest"].as_str().unwrap())
+                    .fetch_optional(&self.pool)
+                    .await?;
             if size != r["size_bytes"].as_i64() {
-                return Err(HubError::Forbidden("UPLOAD_NOT_OWNED".into()));
+                return Err(invalid("UPLOAD_NOT_RECORDED"));
             }
             self.files.verify(
                 r["digest"].as_str().unwrap(),
@@ -137,12 +120,12 @@ impl Registry {
         }
         Ok(registry)
     }
-    pub async fn publish_package(&self, p: &TokenInfo, manifest: Value) -> Result<Value> {
+    pub async fn publish_package(&self, manifest: Value) -> Result<Value> {
         contract("PackageManifest", &manifest)?;
         let id = manifest["id"].as_str().unwrap();
         semver::Version::parse(manifest["version"].as_str().unwrap())
             .map_err(|_| invalid("PACKAGE_VERSION_MUST_BE_EXACT"))?;
-        authorize(p, id, true)?;
+
         let mut tool_ids = BTreeSet::new();
         for tool in manifest["provided_tools"].as_array().unwrap() {
             let name = tool["entrypoint"]
@@ -160,7 +143,7 @@ impl Registry {
             }
         }
         let refs = package_refs(&manifest)?;
-        self.verify_uploads(p, &refs).await?;
+        self.verify_uploads(&refs).await?;
         let schemas = self.schemas(manifest["schemas"].as_array().unwrap())?;
         for id in manifest
             .get("task_schema")
@@ -190,7 +173,6 @@ impl Registry {
         }
         repository::publish(
             &self.pool,
-            &p.name,
             "package",
             id,
             manifest["version"].as_str().unwrap(),
@@ -200,10 +182,10 @@ impl Registry {
         .await?;
         Ok(json!({"id":id,"version":manifest["version"],"digest":digest(&manifest)?}))
     }
-    pub async fn package(&self, p: &TokenInfo, query: &Value) -> Result<Value> {
+    pub async fn package(&self, query: &Value) -> Result<Value> {
         contract("HubPackageQuery", query)?;
         let key = &query["implementation"];
-        authorize(p, key["id"].as_str().unwrap(), false)?;
+
         repository::get(
             &self.pool,
             "package",
@@ -212,19 +194,15 @@ impl Registry {
         )
         .await
     }
-    pub async fn publish_data(&self, p: &TokenInfo, manifest: Value) -> Result<Value> {
+    pub async fn publish_data(&self, manifest: Value) -> Result<Value> {
         contract("HubDataManifest", &manifest)?;
         let dataset = &manifest["dataset"];
         if dataset["revision"].as_str().unwrap().trim().is_empty() {
             return Err(invalid("FIXED_DATA_REVISION_REQUIRED"));
         }
-        authorize(p, dataset["id"].as_str().unwrap(), true)?;
-        authorize(p, manifest["dataset_package"]["id"].as_str().unwrap(), true)?;
+
         let package = self
-            .package(
-                p,
-                &serde_json::json!({"implementation":manifest["dataset_package"]}),
-            )
+            .package(&serde_json::json!({"implementation":manifest["dataset_package"]}))
             .await?;
         if package["id"] != manifest["dataset_package"]["id"]
             || package["version"] != manifest["dataset_package"]["version"]
@@ -236,7 +214,7 @@ impl Registry {
             return Err(invalid("DATASET_PACKAGE_ROLE_MISMATCH"));
         }
         let refs = data_refs(&manifest);
-        self.verify_uploads(p, &refs).await?;
+        self.verify_uploads(&refs).await?;
         let schema = self.schemas(manifest["schemas"].as_array().unwrap())?;
         let declared: BTreeSet<String> = manifest
             .get("artifacts")
@@ -331,7 +309,6 @@ impl Registry {
         }
         repository::publish(
             &self.pool,
-            &p.name,
             "data",
             dataset["id"].as_str().unwrap(),
             &digest(dataset)?,
@@ -341,12 +318,12 @@ impl Registry {
         .await?;
         Ok(manifest)
     }
-    pub async fn data(&self, p: &TokenInfo, dataset: &Value) -> Result<Value> {
+    pub async fn data(&self, dataset: &Value) -> Result<Value> {
         contract("DatasetRef", dataset)?;
         if dataset["revision"].as_str().unwrap().trim().is_empty() {
             return Err(invalid("FIXED_DATA_REVISION_REQUIRED"));
         }
-        authorize(p, dataset["id"].as_str().unwrap(), false)?;
+
         repository::get(
             &self.pool,
             "data",
@@ -355,10 +332,10 @@ impl Registry {
         )
         .await
     }
-    pub async fn samples(&self, p: &TokenInfo, query: &Value) -> Result<Value> {
+    pub async fn samples(&self, query: &Value) -> Result<Value> {
         contract("HubSampleQuery", query)?;
         let dataset = &query["dataset"];
-        let manifest = self.data(p, dataset).await?;
+        let manifest = self.data(dataset).await?;
         let schema = self.schemas(manifest["schemas"].as_array().unwrap())?;
         let task_validator = schema.validator("TaskSpec").map_err(|e| invalid(e.code))?;
         let private_validator = schema
@@ -405,12 +382,11 @@ impl Registry {
         }
         Ok(Value::Array(output))
     }
-    pub async fn file(&self, p: &TokenInfo, query: &Value) -> Result<PathBuf> {
+    pub async fn file(&self, query: &Value) -> Result<PathBuf> {
         contract("HubFileQuery", query)?;
         let refs = if let Some(package) = query.get("package") {
             let manifest = self
                 .package(
-                    p,
                     &json!({"implementation":{"id":package["id"],"version":package["version"]}}),
                 )
                 .await?;
@@ -419,7 +395,7 @@ impl Registry {
             }
             package_refs(&manifest)?
         } else {
-            data_refs(&self.data(p, &query["dataset"]).await?)
+            data_refs(&self.data(&query["dataset"]).await?)
         };
         let requested = &query["artifact"];
         if !refs.iter().any(|r| r == requested) {

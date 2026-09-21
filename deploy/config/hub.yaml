@@ -1,0 +1,20 @@
+# Host paths are relative to UENV_INSTALL_ROOT (the installation prefix).
+server:
+  host: 127.0.0.1
+  port: 19120
+# The cluster installer supplies certificate paths for non-loopback deployment.
+tls: null
+database:
+  url: sqlite://state/hub/hub.db
+  max_connections: 16
+rate_limit:
+  enabled: true
+  requests_per_second: 100
+  burst: 200
+  # Direct connections use their peer IP. Add only controlled proxy IPs here.
+  trusted_proxies: []
+cors:
+  allow_origins:
+  - '*'
+packages:
+  artifact_dir: state/hub/artifacts

@@ -23,3 +23,47 @@ def release_for(component, samples):
 def install_samples(client, component, samples):
     from uenv.sdk.data_preparation import validate_dataset_releases
     client._dataset_releases = validate_dataset_releases([release_for(component, samples)])
+
+
+from contextlib import contextmanager
+
+@contextmanager
+def publication_hub(directory, binary):
+    """A real empty Hub for service tests publishing their own component versions."""
+    import http.client
+    import socket
+    import subprocess
+    import time
+    import yaml
+    from uenv.sdk.hub import HubClient
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    config = directory / "metadata-hub.yaml"
+    config.write_text(yaml.safe_dump({"server":{"host":"127.0.0.1", "port":port},
+        "database":{"url":f"sqlite://{directory}/metadata-hub.db"},
+        "packages":{"artifact_dir":str(directory / "metadata-files")}, "rate_limit":{"enabled":False}}))
+    with (directory / "metadata-hub.log").open("w+") as log:
+        process = subprocess.Popen([str(binary), "--config", str(config)], stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 20
+            while True:
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                    conn.request("GET", "/healthz")
+                    if conn.getresponse().status == 200:
+                        break
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+                if process.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError((directory / "metadata-hub.log").read_text())
+                time.sleep(.05)
+            yield HubClient(f"http://127.0.0.1:{port}")
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill(); process.wait()

@@ -28,9 +28,8 @@ struct Config {
     server_endpoint: String,
     database: PathBuf,
     files: PathBuf,
-    catalog: PathBuf,
-    token_file: PathBuf,
-    dispatch_key_file: PathBuf,
+    components: uenv_common::catalog_loader::ComponentSelection,
+    hub: Option<uenv_common::catalog_loader::HubSource>,
     epoch: u64,
     capacity: u64,
     capabilities: BTreeSet<String>,
@@ -69,11 +68,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         || (args.len() == 5 && args[3] != "--delegate-cgroup")
     {
         eprintln!(
-            "Usage: uenv-worker --backend-index [process docker podman] | --config <deployment.json> [--delegate-cgroup <control-resources-json>] [--probe-runtime]"
+            "Usage: uenv-worker --backend-index [process docker podman] | --config <deployment.yaml|-> [--delegate-cgroup <control-resources-json>] [--probe-runtime | --check-health]"
         );
         std::process::exit(2);
     }
-    let mut raw_config: Value = serde_json::from_slice(&std::fs::read(&args[2])?)?;
+    let bytes = if args[2] == "-" {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .take(16 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err("Worker configuration exceeds 16 MiB".into());
+        }
+        bytes
+    } else {
+        std::fs::read(&args[2])?
+    };
+    let mut raw_config: Value = serde_yaml::from_slice(&bytes)?;
     if args.len() == 5 {
         // Only the deployment launcher provides this bootstrap argument.
         // All execution thereafter uses the ordinary validated Worker config.
@@ -84,14 +96,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         uenv_worker::bootstrap::bind_runtime(&mut raw_config, &tasks)?;
     }
     let mut config: Config = serde_json::from_value(raw_config)?;
+    if let Some(root) = uenv_common::configuration::installation_root()? {
+        use uenv_common::configuration::resolve;
+        for path in [&mut config.database, &mut config.files] {
+            resolve(&root, path);
+        }
+        if let Some(tls) = &mut config.tls {
+            resolve(&root, &mut tls.certificate);
+            resolve(&root, &mut tls.private_key);
+        }
+        config.runtime.resolve_paths(&root);
+    }
     if health_check {
-        let mut endpoint = tonic::transport::Endpoint::from_shared(config.endpoint.clone())?
+        let endpoint = uenv_common::configuration::grpc_endpoint(config.endpoint.clone())
+            .map_err(|e| std::io::Error::other(e.to_string()))?
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(5));
-        if config.endpoint.starts_with("https://") {
-            endpoint = endpoint
-                .tls_config(tonic::transport::ClientTlsConfig::new().with_native_roots())?;
-        }
         let mut client =
             tonic_health::pb::health_client::HealthClient::new(endpoint.connect().await?);
         let status = client
@@ -106,10 +126,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{{\"worker_health\":\"serving\"}}");
         return Ok(());
     }
+    let mut names = vec![];
+    if !config.runtime.process_profiles.is_empty() {
+        names.push("process");
+    }
+    if config.runtime.docker.is_some() {
+        names.push("docker");
+    }
+    if config.runtime.podman.is_some() {
+        names.push("podman");
+    }
+    for dataset in &config.components.datasets {
+        if !dataset
+            .process_profiles
+            .iter()
+            .all(|id| config.runtime.process_profiles.contains_key(id))
+        {
+            return Err("Dataset selects an undefined Process profile".into());
+        }
+    }
+    let backend = if names.is_empty() {
+        json!({"components":[],"schemas":[],"agent_profiles":[],"datasets":[]})
+    } else {
+        uenv_worker::bootstrap::backend_index(&std::env::current_exe()?, &names)?
+    };
+    let metadata = uenv_common::catalog_loader::metadata_request(
+        &config.runtime.python,
+        &json!({
+            "operation":"installed", "components":config.components,
+            "rootfs":config.runtime.platform_rootfs, "backend":backend, "hub":config.hub,
+        }),
+    )?;
+    let installation: InstalledCatalog = serde_json::from_value(metadata["metadata"].clone())?;
+    config.runtime.component_packages = serde_json::from_value(metadata["packages"].clone())?;
     if probe {
         uenv_worker::bootstrap::probe_runtime(&config.runtime)?;
         println!(
-            "{{\"backend_isolation\":\"passed\",\"role_imports\":\"passed\",\"network\":\"passed\"}}"
+            "{}",
+            json!({
+                "backend_isolation":"passed", "role_imports":"passed", "network":"passed",
+                "components": config.runtime.component_packages.iter().map(|package| json!({
+                    "component":package.component, "package_installed":true, "role_load_checked":true,
+                })).collect::<Vec<_>>(),
+                "registration_components":installation.components.iter().map(|item| &item.component).collect::<Vec<_>>(),
+            })
         );
         return Ok(());
     }
@@ -118,52 +178,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !config.listen.ip().is_loopback() && config.tls.is_none() {
         return Err("Non-loopback Worker listeners require TLS".into());
     }
-    let installation = InstalledCatalog::load(&config.catalog)?;
     let (schema, _) = installation.resolve()?;
     let datasets = installation.dataset_catalog()?;
-    for release in datasets.releases() {
-        let component = &release.manifest["dataset_package"];
-        if !config
-            .runtime
-            .component_packages
-            .iter()
-            .any(|p| &p.component == component)
-        {
-            config.runtime.component_packages.push(
-                uenv_worker::application::package_installation::InstalledPackage {
-                    component: component.clone(),
-                    directory: PathBuf::from(format!(
-                        "/opt/uenv/packages/{}",
-                        component["digest"]
-                            .as_str()
-                            .unwrap()
-                            .trim_start_matches("sha256:")
-                    )),
-                    native_profiles: Default::default(),
-                },
-            );
-        }
-    }
-    for component in installation
-        .components
-        .iter()
-        .filter(|c| c.roles.contains("environment"))
-    {
-        if !datasets
-            .releases()
-            .any(|d| d.manifest["dataset_package"] == component.component)
-        {
-            return Err("Dataset package requires its one-to-one data publication".into());
-        }
-    }
     let schema = Arc::new(schema);
-    uenv_worker::application::package_installation::prepare_packages(
-        &config.runtime.python,
-        &config.runtime.platform_rootfs,
-        &config.runtime.component_packages,
-        config.runtime.hub.as_ref(),
-    )
-    .await?;
     let packages = uenv_worker::application::package_installation::verified_packages(
         &config.runtime.platform_rootfs,
         &config.runtime.component_packages,
@@ -268,18 +285,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         schema.clone(),
         registration,
         config.epoch,
-        std::fs::read(config.dispatch_key_file)?,
         ledger,
         config.files.clone(),
     )?);
 
     let (health, health_service) = tonic_health::server::health_reporter();
-    let token = std::fs::read_to_string(config.token_file)?
-        .trim()
-        .to_owned();
     let control_plane = Arc::new(ControlPlaneClient::new(
         config.server_endpoint.clone(),
-        token.clone(),
+        config.worker_id.clone(),
         schema.clone(),
     ));
     let coordinator = Arc::new(WorkerCoordinator::new(
@@ -288,11 +301,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         control_plane,
         preparation.clone(),
     ));
-    let rpc = WorkerGrpc::new(coordinator.clone(), schema, token)?.with_health(health.clone());
+    let rpc = WorkerGrpc::new(coordinator.clone(), schema).with_health(health.clone());
     health
         .set_service_status(
             "uenv.v1.WorkerService",
-            tonic_health::ServingStatus::Serving,
+            tonic_health::ServingStatus::NotServing,
         )
         .await;
     let (shutdown, mut stop) = tokio::sync::watch::channel(false);
@@ -427,11 +440,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     #[test]
+    fn deployment_paths_do_not_rewrite_sandbox_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config: Config =
+            serde_yaml::from_str(include_str!("../../../deploy/config/worker.yaml")).unwrap();
+        config.runtime.resolve_paths(root.path());
+        assert_eq!(
+            config.runtime.python,
+            root.path().join("current/venv/bin/python")
+        );
+        assert_eq!(config.runtime.role_python, "/opt/uenv/runtime/bin/python3");
+        assert_eq!(config.components.agents[0].id, "agents/plain");
+        assert!(config.runtime.component_packages.is_empty());
+    }
+    #[test]
+    fn yaml_and_legacy_json_use_the_same_typed_config() {
+        let yaml = "# Worker deployment\nworker_id: '001'\nlisten: '127.0.0.1:19110'\nendpoint: http://127.0.0.1:19110\nserver_endpoint: http://127.0.0.1:19100\ndatabase: /tmp/worker.db\nfiles: /tmp/files\ncomponents: {}\nepoch: 1\ncapacity: 2\ncapabilities: [exec.v1]\nresource_capacity: {cpu_cores: 2}\ntls: null\nruntime:\n  python: /usr/bin/python3\n  role_python: /usr/bin/python3\n  platform_rootfs: /rootfs\n  session_directory: /sessions\n  process_profiles: {}\n";
+        let value: Value = serde_yaml::from_str(yaml).unwrap();
+        let json = serde_json::to_string(&value).unwrap();
+        for input in [yaml, json.as_str()] {
+            let raw: Value = serde_yaml::from_str(input).unwrap();
+            let config: Config = serde_json::from_value(raw).unwrap();
+            assert_eq!(config.worker_id, "001");
+            assert_eq!(config.capacity, 2);
+            assert!(config.tls.is_none());
+        }
+        for input in [
+            format!("{yaml}typo: true\n"),
+            yaml.replace("capacity: 2", "capacity: -1"),
+        ] {
+            let raw: Value = serde_yaml::from_str(&input).unwrap();
+            assert!(serde_json::from_value::<Config>(raw).is_err());
+        }
+    }
+    #[test]
     fn delegated_template_becomes_a_valid_worker_config() {
         let mut config = json!({
             "worker_id":"managed-test", "listen":"0.0.0.0:19100", "endpoint":"https://worker:19100",
             "server_endpoint":"https://server:19100", "database":"/data/worker.db", "files":"/data/files",
-            "catalog":"/etc/catalog.json", "token_file":"/secret/token", "dispatch_key_file":"/secret/dispatch",
+            "components":{},
             "epoch":1,"capacity":1,"capabilities":[],"resource_capacity":{},
             "runtime":{"python":"/usr/bin/python3", "role_python":"/usr/bin/python3", "platform_rootfs":"/runtime",
                 "session_directory":"/data/sessions", "process_profiles":{"default":{"rootfs":"/task","bubblewrap":"/usr/bin/bwrap"}},

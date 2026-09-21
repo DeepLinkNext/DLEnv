@@ -1,7 +1,7 @@
 purpose: trajectory_collection
 dataset:
-  id: tutorial-gsm8k
-  revision: demo-v1
+  id: REPLACE_WITH_DATASET_ID
+  revision: REPLACE_WITH_DATA_REVISION
   split: test
   subset: ''
 environment: {}

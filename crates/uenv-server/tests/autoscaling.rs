@@ -90,7 +90,6 @@ fn kubernetes_configuration(root: &Path) -> DeploymentConfiguration {
                 "capacity":4,
                 "resource_capacity":resources(16),
                 "runtime":{},
-                "dispatch_key_file":root.join("dispatch.key"),
                 "tls":{"certificate":root.join("worker.crt"),"private_key":root.join("worker.key")}
             }),
             control_resources: resources(4),
@@ -381,7 +380,7 @@ impl WorkerProvisioner for External {
 }
 #[tonic::async_trait]
 impl WorkerControl for External {
-    async fn drain(&self, _: &str, _: &str, _: &str) -> Result<bool> {
+    async fn drain(&self, _: &str, _: &str) -> Result<bool> {
         Ok(self.allow_drain.load(Ordering::SeqCst))
     }
 }

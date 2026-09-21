@@ -11,7 +11,7 @@ use uenv_hub::interfaces::registry_http;
 #[derive(Parser, Debug)]
 #[command(name = "uenv-hub", version, about = "UEnvHub HTTP registry server")]
 struct Cli {
-    /// Path to a TOML config file (env vars with prefix UENV_HUB_ override it).
+    /// Path to a YAML config file (env vars with prefix UENV_HUB_ override it).
     #[arg(short, long, env = "UENV_HUB_CONFIG")]
     config: Option<String>,
 
@@ -40,15 +40,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let addr: SocketAddr = config.bind_addr().parse()?;
-    if !addr.ip().is_loopback() {
-        return Err("Bind the Hub to loopback behind an authenticated TLS reverse proxy".into());
+    if !addr.ip().is_loopback() && config.tls.is_none() {
+        return Err("Non-loopback Hub requires TLS".into());
     }
-    if !config.auth.require_token {
-        return Err("Unified Hub requires token authentication".into());
-    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let tls = if let Some(files) = &config.tls {
+        Some(
+            axum_server::tls_rustls::RustlsConfig::from_pem_file(
+                &files.certificate,
+                &files.private_key,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let state = build_unified_state(config).await?;
     let app = registry_http::router(state);
 
+    if let Some(tls) = tls {
+        let handle = axum_server::Handle::new();
+        let shutdown = handle.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            shutdown.graceful_shutdown(Some(std::time::Duration::from_secs(30)));
+        });
+        tracing::info!(%addr, "uenv-hub HTTPS listening");
+        axum_server::bind_rustls(addr, tls)
+            .handle(handle)
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+            .await?;
+        return Ok(());
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "uenv-hub listening");
 

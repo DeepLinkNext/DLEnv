@@ -13,8 +13,6 @@ use std::collections::BTreeMap;
 /// The wire representation is the SCREAMING_SNAKE string (e.g. `NOT_FOUND`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorCode {
-    #[serde(rename = "UNAUTHORIZED")]
-    Unauthorized,
     #[serde(rename = "FORBIDDEN")]
     Forbidden,
     #[serde(rename = "NOT_FOUND")]
@@ -44,53 +42,6 @@ pub struct ErrorResponse {
     pub error: ErrorBody,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
-}
-
-// ---------------------------------------------------------------------------
-// Token identities and administration
-/// RBAC role for an API token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    Admin,
-    Publisher,
-    Reader,
-}
-
-/// Request body for `POST /api/v1/admin/tokens`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateTokenRequest {
-    pub name: String,
-    #[serde(default)]
-    pub owner: Option<String>,
-    pub role: Role,
-    #[serde(default)]
-    pub namespaces: Vec<String>,
-    #[serde(default)]
-    pub expires_at: Option<i64>,
-    /// Administrator-supplied reader secret for resumable local provisioning.
-    /// Never accepted for publisher/admin roles or returned by read APIs.
-    #[serde(default)]
-    pub secret: Option<String>,
-}
-
-/// Response for token creation. The plaintext token is shown exactly once.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateTokenResponse {
-    pub id: i64,
-    pub name: String,
-    pub role: Role,
-    pub token: String,
-}
-
-/// Information about the authenticated principal (injected by middleware).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TokenInfo {
-    pub id: i64,
-    pub name: String,
-    pub owner: Option<String>,
-    pub role: Role,
-    pub namespaces: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------

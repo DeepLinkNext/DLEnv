@@ -126,17 +126,13 @@ fn run_episode(with_tools: bool, scope: &str) {
             )
             .unwrap();
     }
-    let mut dispatch = json!({"plan":plan,"lease":{"lease_id":"test","epoch":1,"expires_at_ms":plan["deadline_at_ms"],"token":"test"},
+    let mut dispatch = json!({"plan":plan,"lease":{"lease_id":"test","epoch":1,"expires_at_ms":plan["deadline_at_ms"],"worker_id":"w1"},
         "remaining_timeout_ms":60000,"consumed_usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
-    let key = vec![7u8; 32];
+
     dispatch["lease"] = uenv_server::application::lease::issue(
-        &key,
         "worker-test",
-        &plan,
         1,
         plan["deadline_at_ms"].as_u64().unwrap(),
-        60000,
-        &dispatch["consumed_usage"],
     )
     .unwrap();
     let store_path = workspace.path().join("files");
@@ -161,7 +157,6 @@ fn run_episode(with_tools: bool, scope: &str) {
         Arc::new(schema.clone()),
         registration,
         1,
-        key,
         WorkerLedger::open(&workspace.path().join("worker.db")).unwrap(),
         store_path.clone(),
     )

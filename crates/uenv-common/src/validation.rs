@@ -95,7 +95,11 @@ pub fn validate_execution_plan(plan: &Value, schema: &ContractSchema) -> Result<
 
 /// Shared semantic check for the submission and resolved plan boundaries.
 pub fn validate_run_purpose(config: &Value) -> Result<()> {
-    if config.pointer("/model/max_transport_retries").and_then(Value::as_u64) != Some(0) {
+    if config
+        .pointer("/model/max_transport_retries")
+        .and_then(Value::as_u64)
+        != Some(0)
+    {
         return Err(ControlError::new("UNSUPPORTED_MODEL_TRANSPORT_RETRIES"));
     }
     let purpose = string(config, "purpose")?;

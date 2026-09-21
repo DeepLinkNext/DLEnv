@@ -1,53 +1,38 @@
-//! Administrator-only Prometheus projection; exposes no task or credential data.
+//! Management projections; expose no task content or credentials.
 use crate::domain::monitoring::SchedulingMetrics;
 use crate::domain::ports::SharedEpisodeRepository;
 use axum::Router;
 use axum::extract::State;
-use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
-use std::sync::Arc;
-use uenv_contracts::auth;
 
 #[derive(Clone)]
 struct MetricsState {
     repository: SharedEpisodeRepository,
-    token: Arc<String>,
 }
-pub fn router(repository: SharedEpisodeRepository, token: String) -> Router {
+pub fn router(repository: SharedEpisodeRepository) -> Router {
     Router::new()
         .route("/metrics", get(metrics))
         .route("/workers", get(workers))
-        .with_state(MetricsState {
-            repository,
-            token: Arc::new(token),
-        })
+        .with_state(MetricsState { repository })
 }
 
-async fn workers(
-    State(state): State<MetricsState>,
-    headers: HeaderMap,
-) -> axum::response::Response {
-    if auth::authenticate(
-        &tonic::metadata::MetadataMap::from_headers(headers),
-        &state.token,
-    )
-    .is_err()
-    {
-        return (StatusCode::UNAUTHORIZED, "METRICS_IDENTITY_REQUIRED").into_response();
-    }
+async fn workers(State(state): State<MetricsState>) -> axum::response::Response {
     let snapshot = tokio::task::spawn_blocking(move || {
         let repository = state.repository.lock()
             .map_err(|_| uenv_contracts::ControlError::new("DATABASE_LOCK_POISONED"))?;
+        use uenv_common::ports::{Clock, SystemClock};
+        let now = SystemClock.unix_time_ms();
         repository.workers()?.into_iter().map(|worker| {
+            let ready = crate::domain::worker_capacity::current_capacity(&worker, now)?.is_some();
             let reservations: Vec<_> = worker["reservations"].as_array().into_iter().flatten().map(|dispatch| {
                 let plan = &dispatch["plan"];
                 serde_json::json!({"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],
                                   "run_id":plan["run_id"],"deadline_at_ms":plan["deadline_at_ms"]})
             }).collect();
             let mut value = serde_json::json!({"registration":worker["registration"],
-                "seen_at_ms":worker["seen_at_ms"],
+                "seen_at_ms":worker["seen_at_ms"], "ready":ready,
                 "draining":worker["draining"] == true || worker["heartbeat"]["draining"] == true,
                 "reservations":reservations});
             if !worker["heartbeat"].is_null() { value["heartbeat"] = worker["heartbeat"].clone(); }
@@ -65,14 +50,7 @@ async fn workers(
     }
 }
 
-async fn metrics(
-    State(state): State<MetricsState>,
-    headers: HeaderMap,
-) -> axum::response::Response {
-    let metadata = tonic::metadata::MetadataMap::from_headers(headers);
-    if auth::authenticate(&metadata, &state.token).is_err() {
-        return (StatusCode::UNAUTHORIZED, "METRICS_IDENTITY_REQUIRED").into_response();
-    }
+async fn metrics(State(state): State<MetricsState>) -> axum::response::Response {
     let snapshot = tokio::task::spawn_blocking(move || {
         state
             .repository
@@ -135,8 +113,9 @@ fn render(snapshot: SchedulingMetrics) -> String {
 mod tests {
     use super::*;
     use crate::infrastructure::sqlite_repository::SqliteEpisodeRepository;
+    use std::sync::Arc;
     #[tokio::test]
-    async fn actual_http_requires_admin_token_and_exposes_no_records() {
+    async fn actual_http_without_credentials_preserves_management_projections() {
         let temp = tempfile::tempdir().unwrap();
         let repository = Arc::new(std::sync::Mutex::new(Box::new(
             SqliteEpisodeRepository::open(&temp.path().join("state.db"), 10).unwrap(),
@@ -144,26 +123,13 @@ mod tests {
             as Box<dyn crate::domain::ports::EpisodeRepository>));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let token = "metrics-test-private-token-at-least-32-bytes";
+        let test_repository = repository.clone();
         let server = tokio::spawn(async move {
-            axum::serve(listener, router(repository, token.into()))
-                .await
-                .unwrap();
+            axum::serve(listener, router(repository)).await.unwrap();
         });
         let client = reqwest::Client::new();
-        for provided in [None, Some("wrong")] {
-            let mut request = client.get(format!("http://{address}/metrics"));
-            if let Some(value) = provided {
-                request = request.bearer_auth(value);
-            }
-            assert_eq!(
-                request.send().await.unwrap().status(),
-                StatusCode::UNAUTHORIZED
-            );
-        }
         let response = client
             .get(format!("http://{address}/metrics"))
-            .bearer_auth(token)
             .send()
             .await
             .unwrap();
@@ -172,25 +138,51 @@ mod tests {
         assert!(body.contains("uenv_registered_workers 0"));
         assert!(body.contains("uenv_reserved_attempts 0"));
         assert!(body.contains("uenv_pending_cleanup 0"));
-        assert!(!body.contains(token));
-        for provided in [None, Some("wrong")] {
-            let mut request = client.get(format!("http://{address}/workers"));
-            if let Some(value) = provided {
-                request = request.bearer_auth(value);
-            }
-            assert_eq!(
-                request.send().await.unwrap().status(),
-                StatusCode::UNAUTHORIZED
-            );
-        }
         let response = client
             .get(format!("http://{address}/workers"))
-            .bearer_auth(token)
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.text().await.unwrap(), "[]");
+        use serde_json::json;
+        use uenv_common::ports::{Clock, SystemClock};
+        let registration = json!({"worker_id":"ready-test", "endpoint":"http://127.0.0.1:1",
+            "capacity":1, "capabilities":[], "components":[], "datasets":[],
+            "resource_capacity":{"cpu_cores":1,"memory_bytes":1024,"process_limit":16,"disk_bytes":1024}});
+        test_repository
+            .lock()
+            .unwrap()
+            .register_worker(&registration)
+            .unwrap();
+        for (age, prepared, draining, expected) in [
+            (0, true, false, true),
+            (20_000, true, false, false),
+            (0, false, false, false),
+            (0, true, true, false),
+        ] {
+            let now = SystemClock.unix_time_ms();
+            test_repository
+                .lock()
+                .unwrap()
+                .heartbeat_worker(
+                    &json!({
+                        "worker_id":"ready-test", "available_slots":0, "preparation_ready":prepared,
+                        "active_leases":[], "draining":draining, "timestamp_ms":now,
+                    }),
+                    now - age,
+                )
+                .unwrap();
+            let response: serde_json::Value = client
+                .get(format!("http://{address}/workers"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(response[0]["ready"], expected, "{response}");
+        }
         server.abort();
         let _ = server.await;
     }

@@ -26,6 +26,32 @@ class ReleaseVerification(unittest.TestCase):
         self.assertEqual(info['cargo'], 'cargo actual')
         self.assertEqual(info['os_release'], {'ID': 'test'})
 
+    def test_host_runtime_excludes_mutable_bytecode_but_checks_source(self):
+        from build_deployment import build_host_runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            python, stage = root / 'python', root / 'release'
+            (python / 'lib/__pycache__').mkdir(parents=True)
+            (python / 'lib/module.py').write_text('VALUE = 1')
+            (python / 'lib/__pycache__/module.cpython-312.pyc').write_bytes(b'cache')
+            (python / 'lib/legacy.pyc').write_bytes(b'cache')
+            stage.mkdir()
+            def system_program(rootfs, program, provenance):
+                provenance.update({'/lib/ld-linux-test.so': {}, '/usr/bin/bwrap': {}})
+            with patch('build_deployment.checked_archive', return_value=python), \
+                 patch('build_deployment.copy_system_program', side_effect=system_program), \
+                 patch('build_deployment.subprocess.run'):
+                build_host_runtime(stage, root / 'python.tar.gz', 'verified', Path('/usr/bin/bwrap'))
+            source = stage / 'runtime/python/lib/module.py'
+            self.assertEqual(source.read_text(), 'VALUE = 1')
+            self.assertFalse(list(stage.rglob('*.pyc')))
+            self.assertFalse(list(stage.rglob('__pycache__')))
+            write_checksums(stage)
+            verify_checksums(stage)
+            source.write_text('VALUE = 2')
+            with self.assertRaisesRegex(ValueError, 'Release integrity mismatch'):
+                verify_checksums(stage)
+
     def test_checksum_rejects_changed_missing_and_undeclared_files(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -63,6 +89,62 @@ class ReleaseVerification(unittest.TestCase):
                     with release_directory(path):
                         pass
             self.assertFalse((Path(temp).parent / "escape").exists())
+
+    def test_installation_accepts_edited_and_additional_deployment_yaml(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "deploy/config"
+            config.mkdir(parents=True)
+            worker = config / "worker.yaml"
+            worker.write_text("capacity: 1\n")
+            (root / "install.sh").write_text("original program")
+            write_checksums(root)
+            manifest = (root / "SHA256SUMS").read_bytes()
+            worker.write_text("capacity: 2\n")
+            verify_checksums(root, allow_config_edits=True)
+            # Build-time verification still rejects edits after checksumming.
+            with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+                verify_checksums(root)
+            (config / "worker-large.yaml").write_text("capacity: 4\n")
+            actual = verify_checksums(root, allow_config_edits=True)
+            self.assertIn("deploy/config/worker-large.yaml", actual)
+            self.assertEqual((root / "SHA256SUMS").read_bytes(), manifest)
+            with self.assertRaisesRegex(ValueError, "file set"):
+                verify_checksums(root)
+            worker.unlink()
+            with self.assertRaisesRegex(ValueError, "file set"):
+                verify_checksums(root, allow_config_edits=True)
+
+    def test_editable_yaml_does_not_exempt_programs_or_other_directories(self):
+        names = ["install.sh", "scripts/deploy_local.py", "bin/uenv-worker",
+                 "wheels/sdk.whl", "runtime/rootfs.tar.gz", "defaults/plain/manifest.json",
+                 "deploy/config/helper.py", "deploy/config/nested/worker.yaml",
+                 "deploy/managed/worker.yaml", "platform.json"]
+        for name in names:
+            for change in ("modified", "added"):
+                with self.subTest(name=name, change=change), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    target = root / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if change == "modified":
+                        target.write_text("original")
+                    write_checksums(root)
+                    target.write_text("changed")
+                    with self.assertRaises(ValueError):
+                        verify_checksums(root, allow_config_edits=True)
+
+    def test_editable_yaml_still_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "deploy/config"
+            config.mkdir(parents=True)
+            target = config / "worker.yaml"
+            target.write_text("capacity: 1\n")
+            write_checksums(root)
+            target.unlink()
+            target.symlink_to(root / "SHA256SUMS")
+            with self.assertRaisesRegex(ValueError, "regular files"):
+                verify_checksums(root, allow_config_edits=True)
 
     def test_platform_mismatch_rejected_before_creating_prefix(self):
         with tempfile.TemporaryDirectory() as temp:

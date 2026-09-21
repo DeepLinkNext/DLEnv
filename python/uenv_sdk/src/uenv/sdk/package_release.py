@@ -455,13 +455,16 @@ def package_catalog(directory, component):
     """Generate catalog metadata from verified files without importing code."""
     directory = Path(directory)
     manifest, _, _, _ = verify_release(directory, component)
-    roles = [
-        r for r in ("environment", "scorer", "agent") if r in manifest["entrypoints"]
-    ]
     schemas = [
         json.loads((directory / _relative(r["uri"])).read_bytes())
         for r in manifest["schemas"]
     ]
+    return manifest_catalog(manifest, component, schemas)
+
+
+def manifest_catalog(manifest, component, schemas):
+    """Describe a verified publication without importing its executable code."""
+    roles = [r for r in ("environment", "scorer", "agent") if r in manifest["entrypoints"]]
 
     def entry(identity, roles, configs, capabilities):
         return {
@@ -517,33 +520,6 @@ def package_catalog(directory, component):
         else []
     )
     return {"components": components, "schemas": schemas, "agent_profiles": profiles}
-
-
-def package_installation(
-    directory, component, *, runtime_directory=None, native_profiles=()
-):
-    """Generate Worker installation identity, path and verified native profiles.
-
-    runtime_directory is its read-only path inside the platform rootfs; it does
-    not select a component or override any RunSpec field.
-    """
-    directory = Path(directory)
-    manifest, _, _, _ = verify_release(directory, component)
-    if isinstance(native_profiles, (str, bytes)):
-        raise ValueError("Native profiles must be a sequence of names")
-    profiles = list(native_profiles)
-    if any(
-        not isinstance(profile, str) or not profile or profile != profile.strip()
-        for profile in profiles
-    ) or len(set(profiles)) != len(profiles):
-        raise ValueError("Native profiles must have unique nonempty names")
-    if profiles and "environment" not in manifest["entrypoints"]:
-        raise ValueError("Native profiles belong to a dataset installation")
-    return {
-        "component": deepcopy(component),
-        "directory": str(runtime_directory or directory),
-        **({"native_profiles": profiles} if profiles else {}),
-    }
 
 
 def merge_catalogs(*catalogs):

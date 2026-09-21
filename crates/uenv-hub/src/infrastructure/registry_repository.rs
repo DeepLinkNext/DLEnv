@@ -14,26 +14,18 @@ pub(crate) struct SampleIndex {
     pub offset: i64,
     pub length: i64,
 }
-pub(crate) async fn list_datasets(
-    pool: &SqlitePool,
-    query: &Value,
-    namespaces: Option<&[String]>,
-) -> Result<Vec<Value>> {
-    let scope = namespaces.map(serde_json::to_string).transpose()?;
+pub(crate) async fn list_datasets(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
     let id = query["id"].as_str();
-    // Filter permissions BEFORE LIMIT/OFFSET: neither rows nor pagination reveal
-    // inaccessible namespaces. Bound parameters make search terms literal.
+    // Bound parameters make search terms literal; pagination spans all publications.
     let rows = sqlx::query(
         "SELECT r.body, (SELECT COUNT(*) FROM unified_samples s WHERE s.id=r.id AND s.revision=r.revision) AS sample_count
          FROM unified_releases r WHERE r.kind='data'
          AND (? IS NULL OR r.id=?)
          AND instr(lower(r.id), lower(?))>0
-         AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(?) n WHERE n.value=substr(r.id,1,instr(r.id || '/', '/')-1)))
          ORDER BY r.id, json_extract(r.body,'$.dataset.revision'), json_extract(r.body,'$.dataset.split'), json_extract(r.body,'$.dataset.subset'), r.revision
          LIMIT ? OFFSET ?",
     )
     .bind(id).bind(id).bind(query["search"].as_str().unwrap_or(""))
-    .bind(&scope).bind(&scope)
     .bind(query["limit"].as_i64().unwrap() + 1)
     .bind(query["offset"].as_i64().unwrap())
     .fetch_all(pool).await?;
@@ -76,7 +68,6 @@ pub(crate) async fn get(pool: &SqlitePool, kind: &str, id: &str, revision: &str)
 }
 pub(crate) async fn publish(
     pool: &SqlitePool,
-    actor: &str,
     kind: &str,
     id: &str,
     revision: &str,
@@ -102,8 +93,8 @@ pub(crate) async fn publish(
             return Err(HubError::Conflict("IMMUTABLE_REVISION_CONFLICT".into()));
         }
     } else {
-        sqlx::query("INSERT INTO audit_log(timestamp,actor,action,resource_type,resource_id,details) VALUES(?,?,'PUBLISH',?,?,?)")
-            .bind(crate::domain::models::now()).bind(actor).bind(kind).bind(id)
+        sqlx::query("INSERT INTO audit_log(timestamp,actor,action,resource_type,resource_id,details) VALUES(?,NULL,'PUBLISH',?,?,?)")
+            .bind(crate::domain::models::now()).bind(kind).bind(id)
             .bind(canonical(&serde_json::json!({"revision":revision,"digest":crate::domain::registry::digest(body)?}))?)
             .execute(&mut *tx).await?;
         for row in rows {
@@ -174,8 +165,8 @@ mod binding_tests {
         let mut b = a.clone();
         b["dataset"]["revision"] = json!("b");
         let (first, second) = tokio::join!(
-            publish(&pool, "author", "data", "a", "a", &a, &[]),
-            publish(&pool, "author", "data", "b", "b", &b, &[])
+            publish(&pool, "data", "a", "a", &a, &[]),
+            publish(&pool, "data", "b", "b", &b, &[])
         );
         assert_ne!(first.is_ok(), second.is_ok());
         let (id, body, error) = if first.is_ok() {
@@ -184,9 +175,7 @@ mod binding_tests {
             ("b", &b, first.unwrap_err())
         };
         assert!(error.to_string().contains("DATASET_PACKAGE_ALREADY_BOUND"));
-        publish(&pool, "author", "data", id, id, body, &[])
-            .await
-            .unwrap();
+        publish(&pool, "data", id, id, body, &[]).await.unwrap();
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM unified_releases WHERE kind='data'")
                 .fetch_one(&pool)

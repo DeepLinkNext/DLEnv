@@ -107,13 +107,12 @@ fn server_requires_attempt_file_provenance() {
     let app = application(&db);
     let now = 1_800_000_000_100;
     let batch = fixture("batch_request");
-    app.submit("alice", &batch, now).unwrap();
+    app.submit(&batch, now).unwrap();
     let registration = worker(&fixture("execution_plan"));
     let d = app
         .dispatch(
             batch["episodes"][0]["episode_id"].as_str().unwrap(),
             &registration,
-            &[7; 32],
             1,
             now,
             300000,
@@ -164,7 +163,7 @@ fn server_requires_attempt_file_provenance() {
     )
     .unwrap();
     let query = json!({"episode_id":result["episode_id"],"attempt_id":1,"artifact_ref":foreign});
-    assert!(app.open_result_file_at("alice", &query, now + 1).is_err());
+    assert!(app.open_result_file_at(&query, now + 1).is_err());
 }
 
 #[tokio::test]
@@ -198,7 +197,7 @@ async fn missing_result_file_does_not_block_other_reports() {
     second["request_id"] = json!("review-second-request");
     second["sample_index"] = json!(1);
     batch["episodes"].as_array_mut().unwrap().push(second);
-    app.submit("alice", &batch, now).unwrap();
+    app.submit(&batch, now).unwrap();
     let registration = worker(&fixture("execution_plan"));
     let mut ledger = WorkerLedger::open(&tmp.path().join("worker.db")).unwrap();
     let worker_files = tmp.path().join("worker-files");
@@ -209,14 +208,13 @@ async fn missing_result_file_does_not_block_other_reports() {
             .dispatch(
                 episode["episode_id"].as_str().unwrap(),
                 &registration,
-                &[7; 32],
                 1,
                 now,
                 300000,
             )
             .unwrap();
         ledger
-            .claim(&d, &app.schema, &[7; 32], "review-w1", 1, now, 2)
+            .claim(&d, &app.schema, "review-w1", 1, now, 2)
             .unwrap();
         let mut result = failed(&d["plan"], now);
         if index == 0 {
@@ -230,11 +228,8 @@ async fn missing_result_file_does_not_block_other_reports() {
         .strip_prefix("sha256:")
         .unwrap();
     std::fs::remove_file(worker_files.join("objects").join(&hex[..2]).join(hex)).unwrap();
-    let token = "t".repeat(32);
     let control = uenv_server::application::control_plane::ControlPlane::new(
         app.clone(),
-        [("review-w1".into(), token.clone())].into(),
-        vec![7; 32],
         1,
         uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
     )
@@ -251,22 +246,15 @@ async fn missing_result_file_does_not_block_other_reports() {
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
     let service = Arc::new(
-        WorkerEpisodeService::new(
-            app.schema.clone(),
-            registration,
-            1,
-            vec![7; 32],
-            ledger,
-            worker_files,
-        )
-        .unwrap(),
+        WorkerEpisodeService::new(app.schema.clone(), registration, 1, ledger, worker_files)
+            .unwrap(),
     );
     let grpc = WorkerCoordinator::new(
         service.clone(),
         Arc::new(Never),
         Arc::new(ControlPlaneClient::new(
             format!("http://{addr}"),
-            token,
+            "review-w1".into(),
             app.schema.clone(),
         )),
         support::preparation(),
@@ -276,10 +264,7 @@ async fn missing_result_file_does_not_block_other_reports() {
     }
     assert_eq!(service.pending_reports().unwrap().len(), 1);
     let results = app
-        .read_results(
-            "alice",
-            &json!({"run_id":batch["run_spec"]["run_id"],"after_sequence":0,"limit":100}),
-        )
+        .read_results(&json!({"run_id":batch["run_spec"]["run_id"],"after_sequence":0,"limit":100}))
         .unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0]["result"]["episode_id"], "review-second");
@@ -301,23 +286,13 @@ fn failure_cleanup_keeps_heartbeat_and_cancellation_responsive() {
     p = uenv_common::validation::seal_plan(&p).unwrap();
     let registration = worker(&p);
     let usage = json!({"generation_count":0,"tool_call_count":0,"output_token_count":0});
-    let lease = uenv_server::application::lease::issue(
-        &[7; 32],
-        "review-w1",
-        &p,
-        1,
-        now + 300000,
-        300000,
-        &usage,
-    )
-    .unwrap();
+    let lease = uenv_server::application::lease::issue("review-w1", 1, now + 300000).unwrap();
     let d = json!({"plan":p,"lease":lease,"remaining_timeout_ms":300000,"consumed_usage":usage});
     let service = Arc::new(
         WorkerEpisodeService::new(
             app.schema.clone(),
             registration,
             1,
-            vec![7; 32],
             WorkerLedger::open(&tmp.path().join("worker.db")).unwrap(),
             tmp.path().join("files"),
         )

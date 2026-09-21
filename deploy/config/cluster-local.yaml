@@ -1,0 +1,19 @@
+# Select explicitly: bash install.sh --cluster deploy/config/cluster-local.yaml
+# Paths inside this YAML are relative to this file.
+name: local
+install_dir: /opt/uenv
+# Without release, use the installation package containing install.sh.
+# 本机节点使用 connection: local，无需填写 SSH 设置。
+# The default single-machine profile needs no SSH or network certificates.
+# For remote hosts, change mode to managed and set each service address.
+tls:
+  mode: disabled
+hosts:
+  local:
+    connection: local
+    address: 127.0.0.1
+    roles: [server, worker, hub]
+    configs:                  # 为该节点的每个角色显式指定配置文件
+      server: server.yaml
+      worker: worker.yaml
+      hub: hub.yaml

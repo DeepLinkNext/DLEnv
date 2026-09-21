@@ -9,7 +9,7 @@ CLI、Python 客户端和浏览器共用 UEnvClient；不存在任务专用启�
 - model_gateway.py：连接训练器提供的模型服务，保留真实 token 与策略版本信息。
 
 安装：python -m pip install -e 'python/uenv_bridge[training,web]'。
-浏览器：uenv-web --endpoint http://127.0.0.1:SERVER_PORT --index /absolute/path/index.json。
+浏览器：uenv-web --endpoint http://127.0.0.1:SERVER_PORT。
 默认只监听 127.0.0.1:8090。需要远程访问时使用 TLS 反向代理；用户令牌由页面逐请求提交，不写入文件。
 
 run.yaml 和 SDK 传入的 RunSpec 是同一份配置。标准化样本每行包含 task 和可选 private_data。
@@ -18,7 +18,7 @@ run.yaml 和 SDK 传入的 RunSpec 是同一份配置。标准化样本每行包
 
 评测批量输出仍使用同一客户端：
 
-    uenv run --run run.yaml --samples samples.jsonl --index index.json --endpoint http://127.0.0.1:SERVER_PORT --wait --batch-size 100 --output results.jsonl
+    uenv run --run run.yaml --samples samples.jsonl --endpoint http://127.0.0.1:SERVER_PORT --wait --batch-size 100 --output results.jsonl
 
 --output 必须搭配 --wait，文件已存在时拒绝覆盖。
 未指定 --output 时，stdout 每行仍是一条 EpisodeResult；运行汇总写 stderr。

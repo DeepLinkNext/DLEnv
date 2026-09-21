@@ -115,7 +115,7 @@ class DataPreparation(unittest.TestCase):
             self.assertNotIn("private_data", public["episodes"][0])
             mismatched = deepcopy(run)
             mismatched["dataset_package"]["version"] = "another-version"
-            with self.assertRaisesRegex(ValueError, "must match"):
+            with self.assertRaisesRegex(ValueError, "DATASET_PACKAGE_MISMATCH"):
                 client.prepare_raw(
                     mismatched,
                     [self.row],

@@ -123,11 +123,7 @@ impl DeploymentManager {
                 if idle && ready && observed == WorkerDeploymentObservation::Running {
                     match self
                         .workers
-                        .drain(
-                            &i.worker_id,
-                            i.registration["endpoint"].as_str().unwrap(),
-                            &i.token,
-                        )
+                        .drain(&i.worker_id, i.registration["endpoint"].as_str().unwrap())
                         .await
                     {
                         Ok(true) => {

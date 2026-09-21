@@ -48,7 +48,10 @@ pub fn load(
             if event_validator.is_none() {
                 event_validator = Some(schema.validator("TrajectoryEvent")?);
             }
-            event_validator.as_ref().unwrap().validate(&event)
+            event_validator
+                .as_ref()
+                .unwrap()
+                .validate(&event)
                 .map_err(|_| ControlError::new("INVALID_CONTRACT:TrajectoryEvent"))?;
             for key in ["run_id", "episode_id", "attempt_id", "task_id"] {
                 if event[key] != manifest[key] {

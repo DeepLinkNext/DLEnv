@@ -49,6 +49,7 @@ def main(argv=None):
         help="Include the pinned optional OpenHands/MCP wheelhouse",
     )
     parser.add_argument("--deployment", action="store_true", help="Include complete offline single-host deployment resources")
+    parser.add_argument("--bubblewrap", type=Path, help="Build-host bubblewrap executable to bundle with deployment releases")
     parser.add_argument("--python-archive", type=Path)
     parser.add_argument("--python-sha256")
     parser.add_argument("--user-manual", type=Path)
@@ -146,6 +147,9 @@ def main(argv=None):
             projects["python/uenv_worker"],
             projects["python/uenv_bridge"] + "[training,web]",
         )
+        if args.deployment:
+            run(sys.executable, "-m", "pip", "wheel", "--wheel-dir", str(stage / "controller-wheels"),
+                "-r", str(ROOT / "scripts/requirements-deployment.txt"))
         if args.with_openhands:
             # Agent processes do not use Bridge gRPC. Resolve their dependencies
             # independently, including LiteLLM's own gRPC version requirement.
@@ -171,6 +175,11 @@ def main(argv=None):
             "prepare_runtime.py",
             "deploy_local.py",
             "deployment_content.py",
+            "deploy_cluster.py",
+            "deployment_cluster_config.py",
+            "deployment_ssh.py",
+            "deployment_tls.py",
+            "requirements-deployment.txt",
         ):
             shutil.copy2(ROOT / "scripts" / filename, stage / "scripts" / filename)
         shutil.copy2(ROOT / "install.sh", stage / "install.sh")
@@ -186,7 +195,7 @@ def main(argv=None):
         if args.deployment:
             from build_deployment import build_defaults
             build_defaults(ROOT, stage, args.python_archive, args.python_sha256,
-                           args.user_manual, args.with_openhands)
+                           args.user_manual, args.with_openhands, args.bubblewrap)
         revision = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
         ).strip()

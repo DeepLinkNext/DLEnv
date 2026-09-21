@@ -1,4 +1,4 @@
-//! Authentication and protobuf conversion live at the service boundary.
+//! Protobuf conversion and request limits live at the service boundary.
 use crate::application::episode_service::EpisodeApplication;
 use futures::Stream;
 use std::pin::Pin;
@@ -12,34 +12,24 @@ use uenv_contracts::ControlError;
 use uenv_contracts::protocol as pb;
 use uenv_contracts::wire;
 
-pub trait PrincipalResolver: Send + Sync + 'static {
-    fn resolve(&self, metadata: &tonic::metadata::MetadataMap) -> Result<String, Status>;
-}
 #[derive(Clone)]
 pub struct EpisodeGrpc {
     application: Arc<EpisodeApplication>,
-    principals: Arc<dyn PrincipalResolver>,
 }
 impl EpisodeGrpc {
-    pub fn new(
-        application: Arc<EpisodeApplication>,
-        principals: Arc<dyn PrincipalResolver>,
-    ) -> Self {
-        Self {
-            application,
-            principals,
-        }
+    pub fn new(application: Arc<EpisodeApplication>) -> Self {
+        Self { application }
     }
 }
 fn status(e: ControlError) -> Status {
-    if matches!(
-        e.code.as_str(),
-        "RUN_ACCESS_DENIED" | "RESULT_FILE_ACCESS_DENIED" | "INPUT_FILE_ACCESS_DENIED"
-    ) {
+    if matches!(e.code.as_str(), "RESULT_FILE_ACCESS_DENIED") {
         Status::permission_denied(e.code)
     } else if e.code == "RUN_CANCELLED" {
         Status::failed_precondition(e.code)
-    } else if e.code == "TRAJECTORY_EXPIRED" {
+    } else if matches!(
+        e.code.as_str(),
+        "TRAJECTORY_EXPIRED" | "RUN_NOT_FOUND" | "ATTEMPT_RESULT_UNAVAILABLE"
+    ) {
         Status::not_found(e.code)
     } else if e.code.starts_with("DATABASE_") {
         Status::internal(e.code)
@@ -53,13 +43,12 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         &self,
         request: Request<pb::RunListRequest>,
     ) -> Result<Response<pb::RunListResponse>, Status> {
-        let owner = self.principals.resolve(request.metadata())?;
         let application = self.application.clone();
         let message = request.into_inner();
         tokio::task::spawn_blocking(move || {
             let query =
                 wire::to_json("RunListRequest", &message, &application.schema).map_err(status)?;
-            let response = application.list_runs(&owner, &query).map_err(status)?;
+            let response = application.list_runs(&query).map_err(status)?;
             wire::from_json("RunListResponse", &response, &application.schema)
                 .map(Response::new)
                 .map_err(status)
@@ -72,13 +61,12 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         &self,
         request: Request<pb::RunQuery>,
     ) -> Result<Response<pb::RunStatus>, Status> {
-        let owner = self.principals.resolve(request.metadata())?;
         let application = self.application.clone();
         let message = request.into_inner();
         tokio::task::spawn_blocking(move || {
             let request =
                 wire::to_json("RunQuery", &message, &application.schema).map_err(status)?;
-            let result = application.run_status(&owner, &request).map_err(status)?;
+            let result = application.run_status(&request).map_err(status)?;
             wire::from_json("RunStatus", &result, &application.schema)
                 .map(Response::new)
                 .map_err(status)
@@ -90,14 +78,13 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         &self,
         request: Request<pb::RunQuery>,
     ) -> Result<Response<pb::Ack>, Status> {
-        let owner = self.principals.resolve(request.metadata())?;
         let application = self.application.clone();
         let message = request.into_inner();
         tokio::task::spawn_blocking(move || {
             let request =
                 wire::to_json("RunQuery", &message, &application.schema).map_err(status)?;
             application
-                .cancel_run(&owner, &request, SystemClock.unix_time_ms())
+                .cancel_run(&request, SystemClock.unix_time_ms())
                 .map_err(status)?;
             Ok(Response::new(pb::Ack {
                 accepted: Some(true),
@@ -114,7 +101,6 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         request: Request<tonic::Streaming<pb::InputFileChunk>>,
     ) -> Result<Response<pb::ArtifactRef>, Status> {
         static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-        let owner = self.principals.resolve(request.metadata())?;
         let _permit = UPLOADS
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("INPUT_UPLOAD_CAPACITY"))?;
@@ -155,11 +141,10 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
                 .map_err(status)?;
             }
             let schema = app.schema.clone();
-            let reference =
-                tokio::task::spawn_blocking(move || app.finish_input_upload(&owner, upload))
-                    .await
-                    .map_err(|_| Status::internal("INPUT_UPLOAD_FAILED"))?
-                    .map_err(status)?;
+            let reference = tokio::task::spawn_blocking(move || app.finish_input_upload(upload))
+                .await
+                .map_err(|_| Status::internal("INPUT_UPLOAD_FAILED"))?
+                .map_err(status)?;
             wire::from_json("ArtifactRef", &reference, &schema)
                 .map(Response::new)
                 .map_err(status)
@@ -171,7 +156,6 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         &self,
         request: Request<pb::BatchRequest>,
     ) -> Result<Response<pb::BatchReceipt>, Status> {
-        let owner = self.principals.resolve(request.metadata())?;
         static SUBMISSIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
         let permit = SUBMISSIONS
             .try_acquire()
@@ -180,10 +164,9 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         let message = request.into_inner();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let batch =
-                wire::to_json("BatchRequest", &message, &application.schema).map_err(status)?;
+            let batch = wire::decode_json("BatchRequest", &message).map_err(status)?;
             let receipt = application
-                .submit(&owner, &batch, SystemClock.unix_time_ms())
+                .submit(&batch, SystemClock.unix_time_ms())
                 .map_err(status)?;
             wire::from_json("BatchReceipt", &receipt, &application.schema)
                 .map(Response::new)
@@ -197,14 +180,13 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         &self,
         request: Request<pb::CursorRequest>,
     ) -> Result<Response<Self::ReadResultsStream>, Status> {
-        let owner = self.principals.resolve(request.metadata())?;
         let application = self.application.clone();
         let message = request.into_inner();
         let records = tokio::task::spawn_blocking(move || {
             let query =
                 wire::to_json("CursorRequest", &message, &application.schema).map_err(status)?;
             application
-                .read_results(&owner, &query)
+                .read_results(&query)
                 .map_err(status)?
                 .into_iter()
                 .map(|v| wire::from_json("ResultEvent", &v, &application.schema).map_err(status))
@@ -221,7 +203,6 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         &self,
         request: Request<pb::ResultFileRequest>,
     ) -> Result<Response<Self::ReadResultFileStream>, Status> {
-        let owner = self.principals.resolve(request.metadata())?;
         let app = self.application.clone();
         let message = request.into_inner();
         static DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
@@ -235,7 +216,7 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
             let output = (|| -> Result<(), Status> {
                 let query =
                     wire::to_json("ResultFileRequest", &message, &app.schema).map_err(status)?;
-                let mut reader = app.open_result_file(&owner, &query).map_err(status)?;
+                let mut reader = app.open_result_file(&query).map_err(status)?;
                 let mut buffer = vec![0u8; 256 * 1024];
                 while !sender.is_closed() {
                     let count = reader
@@ -268,14 +249,13 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         &self,
         request: Request<pb::CancelRequest>,
     ) -> Result<Response<pb::Ack>, Status> {
-        let owner = self.principals.resolve(request.metadata())?;
         let application = self.application.clone();
         let message = request.into_inner();
         tokio::task::spawn_blocking(move || {
             let request =
                 wire::to_json("CancelRequest", &message, &application.schema).map_err(status)?;
             application
-                .cancel(&owner, &request, SystemClock.unix_time_ms())
+                .cancel(&request, SystemClock.unix_time_ms())
                 .map_err(status)?;
             Ok(Response::new(pb::Ack {
                 accepted: Some(true),

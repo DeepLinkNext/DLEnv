@@ -28,6 +28,7 @@ pub struct WorkerCoordinator {
     server: Arc<dyn WorkerServer>,
     active: Arc<Mutex<BTreeMap<String, Active>>>,
     draining: Arc<AtomicBool>,
+    synchronized: Arc<AtomicBool>,
     admission: Arc<Mutex<()>>,
     inflight: Arc<AtomicUsize>,
 }
@@ -46,12 +47,14 @@ impl WorkerCoordinator {
             reporting: Default::default(),
             active: Default::default(),
             draining: Default::default(),
+            synchronized: Default::default(),
             admission: Default::default(),
             inflight: Default::default(),
         }
     }
     pub fn is_serving(&self) -> Result<bool> {
-        Ok(self.preparation.is_ready()
+        Ok(self.synchronized.load(Ordering::SeqCst)
+            && self.preparation.is_ready()
             && !self.draining.load(Ordering::SeqCst)
             && !self.service.has_pending_cleanup()?)
     }
@@ -111,6 +114,11 @@ impl WorkerCoordinator {
         first_error.map_or(Ok(()), Err)
     }
     pub async fn synchronize(&self) -> Result<()> {
+        let result = self.synchronize_once().await;
+        self.synchronized.store(result.is_ok(), Ordering::SeqCst);
+        result
+    }
+    async fn synchronize_once(&self) -> Result<()> {
         let service = self.service.clone();
         let executor = self.executor.clone();
         tokio::task::spawn_blocking(move || service.retry_cleanup(|plan| executor.recover(plan)))

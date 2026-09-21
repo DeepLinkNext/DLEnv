@@ -1,7 +1,7 @@
 """Plan, install and maintain an owned single-host UEnv deployment.
 
 Run without --yes to review/confirm changes; --plan never modifies the host.
-Legacy --bundle/--prefix remains program-only unless --mode local is explicit.
+Service installation requires --cluster; program-only installation is explicit.
 """
 
 import argparse
@@ -18,9 +18,9 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
-import urllib.request
 
 sys.dont_write_bytecode = True
 from install_release import release_directory, validate_release, main as install_program
@@ -69,7 +69,7 @@ def run(command, **kwargs):
 
 def safe_home(value):
     path = Path(value).absolute()
-    # These paths enter systemd syntax, SQL URLs and generated shell examples.
+    # These paths enter systemd syntax and SQL URLs.
     # Reject ambiguous syntax rather than partially quoting it in multiple layers.
     if not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(path)) or '..' in path.parts:
         raise ValueError("Deployment prefix must be an absolute path without whitespace or shell/systemd metacharacters")
@@ -90,8 +90,13 @@ def deployment_lock(home):
         os.close(fd)
 
 
-def unit_names(name, external_hub=False, worker_only=False):
-    roles = ["worker"] if worker_only else (["server", "worker"] if external_hub else ["hub", "server", "worker"])
+def roles_for(settings):
+    if "roles" in settings:
+        return settings["roles"]
+    return ["worker"] if settings.get("mode") == "worker" else (["server", "worker"] if settings.get("hub_endpoint") else ["hub", "server", "worker"])
+
+
+def unit_names(name, *, roles):
     return {role: f"uenv-{name}-{role}.service" for role in roles}
 
 
@@ -107,61 +112,105 @@ def check_unit_origin(unit):
         raise ValueError(f"Service has an external unit or override: {unit}; retained")
 
 
-def preflight(source, home, settings, state=None):
+def deployment_paths(source, home, settings):
+    identity = file_digest(source / "SHA256SUMS")
+    release = home / "releases" / identity[:20]
+    extra = hashlib.sha256(json.dumps({"config_hashes": settings.get("config_hashes", {})}, sort_keys=True).encode()).hexdigest()[:12]
+    generation = home / "generations" / (identity[:20] + "-" + extra)
+    return identity, release, generation
+
+
+def completed_install(release, settings, state, action):
+    """Share install identity checks between planning and execution."""
+    previous = state.get("active")
+    if action != "install" or not previous:
+        return False
+    if previous["release"] != str(release) or previous.get("settings", state["settings"]) != settings:
+        raise ValueError("Existing deployment differs; use an explicit upgrade/maintenance action")
+    return state.get("current_step") == "complete"
+
+
+def preflight(source, home, settings, state=None, action="install"):
     validate_release(source)
     spec = read(source / "deployment.json")
     if spec.get("format") != 1 or spec.get("default_backend") != "process":
         raise ValueError("Unsupported deployment resource format")
     if not Path("/run/systemd/system").is_dir():
         raise ValueError("Full deployment requires systemd as the host service manager")
-    controllers = Path("/sys/fs/cgroup/cgroup.controllers").read_text().split()
-    if not {"cpu", "memory", "pids"}.issubset(controllers):
-        raise ValueError("cgroup v2 cpu,memory,pids controllers are required")
-    if not Path(settings["bubblewrap"]).is_file():
-        raise ValueError("Install bubblewrap or supply --bubblewrap; isolation is never disabled")
-    if settings.get("mode") != "worker" and len(set(settings["ports"].values())) != len(settings["ports"]):
+    worker_enabled = "worker" in roles_for(settings)
+    if worker_enabled:
+        controllers = Path("/sys/fs/cgroup/cgroup.controllers").read_text().split()
+        if not {"cpu", "memory", "pids"}.issubset(controllers):
+            raise ValueError("cgroup v2 cpu,memory,pids controllers are required")
+        launcher = Path(settings["bubblewrap"])
+        if launcher.is_relative_to(home / "current"):
+            launcher = source / launcher.relative_to(home / "current")
+        if not launcher.is_file() or not os.access(launcher, os.X_OK):
+            raise ValueError("Process launcher is missing or not executable; use the complete deployment release or check worker.yaml")
+        run([launcher, "--version"], capture_output=True)
+    if len(set(settings["ports"].values())) != len(settings["ports"]):
         raise ValueError("Deployment ports must be distinct")
     for role, port in settings["ports"].items():
-        if settings.get("mode") == "worker" and role != "worker":
-            continue
-        if role == "hub" and settings["hub_endpoint"]:
-            continue
         if not 1024 <= port <= 65535:
             raise ValueError("Use unprivileged ports in 1024..65535")
         if state and state.get("active") and (role == "metrics" or role in state["units"]):
             continue  # Existing owned listeners are verified by the report below.
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", port))
-    for role, unit in unit_names(settings["name"], bool(settings["hub_endpoint"]), settings.get("mode") == "worker").items():
+    for role, unit in unit_names(settings["name"], roles=roles_for(settings)).items():
         check_unit_origin(unit)
         path = UNIT_DIRECTORY / unit
         if path.exists() or path.is_symlink():
             expected = (state or {}).get("unit_hashes", {}).get(unit)
             if path.is_symlink() or not expected or file_digest(path) != expected:
                 raise ValueError(f"Service name belongs to an existing or modified unit: {unit}")
-    for key in ("cpu", "memory_gib", "disk_gib", "process_limit"):
-        if not math.isfinite(settings[key]) or settings[key] <= 0:
-            raise ValueError(f"Resource must be positive: {key}")
-    if settings["cpu"] > (os.cpu_count() or 1):
+    if settings.get("resource_capacity", CONTROL)["cpu_cores"] > (os.cpu_count() or 1):
         raise ValueError("Requested CPU exceeds host capacity")
-    if file_digest(source / "runtime/rootfs.tar.gz") != spec["rootfs_sha256"]:
+    _, release, _ = deployment_paths(source, home, settings)
+    if completed_install(release, settings, state or {}, action):
+        # No new program, runtime or task allocation is created on this path.
+        # Existing immutable configuration and service health still apply.
+        check_configuration(state)
+    else:
+        memory = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
+                          if line.startswith("MemAvailable:"))) * 1024
+        if memory < settings.get("resource_capacity", CONTROL)["memory_bytes"] + CONTROL["memory_bytes"]:
+            raise ValueError("Available memory cannot cover Worker capacity plus 1 GiB for control services; free memory or reduce worker.yaml resource_capacity.memory_bytes")
+        target = home
+        while not target.exists():
+            target = target.parent
+        rootfs_bytes = 0
+        if worker_enabled:
+            with tarfile.open(source / "runtime/rootfs.tar.gz") as archive:
+                rootfs_bytes = sum(member.size for member in archive if member.isfile())
+        payload_bytes = sum(path.stat().st_size for path in payload_files(source).values())
+        # Account for program installation, venv wheels, temporary/extracted rootfs
+        # and the declared task disk allocation on the target filesystem.
+        required_disk = payload_bytes * 2 + rootfs_bytes * 2 + settings.get("resource_capacity", {}).get("disk_bytes", 0)
+        if shutil.disk_usage(target).free < required_disk:
+            raise ValueError(f"Insufficient free space at {target}: need at least {required_disk / 2**30:.1f} GiB for installation and configured task capacity")
+    if worker_enabled and file_digest(source / "runtime/rootfs.tar.gz") != spec["rootfs_sha256"]:
         raise ValueError("Default runtime digest mismatch")
-    check_additions(settings)
     return spec
 
 
-def check_additions(settings):
-    # A saved path denotes immutable publication bytes. Reusing a generation
-    # after changing those bytes would modify the running Worker's rootfs.
-    for directory in settings.get("additions", []):
-        files = payload_files(directory)
-        if not files:
-            raise ValueError("Component publication directory is empty or missing")
-        fingerprint = hashlib.sha256(json.dumps({name: file_digest(path) for name, path in sorted(files.items())}, sort_keys=True).encode()).hexdigest()
-        saved = settings.setdefault("addition_digests", {})
-        if directory in saved and saved[directory] != fingerprint:
-            raise ValueError("Previously installed component publication changed; use a new immutable directory")
-        saved[directory] = fingerprint
+
+def check_component_sources(components, home, settings):
+    # External publication paths are immutable inputs, just like release bytes.
+    for entries in components.values():
+        for entry in entries:
+            source = entry.get("source")
+            if not source or (not Path(source).is_absolute() and Path(source).parts[0] == "current"):
+                continue
+            directory = str((home / source).resolve(strict=True))
+            files = payload_files(directory)
+            if not files:
+                raise ValueError("Component publication directory is empty or missing")
+            fingerprint = hashlib.sha256(json.dumps({name: file_digest(path) for name, path in sorted(files.items())}, sort_keys=True).encode()).hexdigest()
+            saved = settings.setdefault("component_source_digests", {})
+            if directory in saved and saved[directory] != fingerprint:
+                raise ValueError("Previously installed component publication changed; use a new immutable directory")
+            saved[directory] = fingerprint
 
 
 def ensure_identity(name):
@@ -184,171 +233,175 @@ def own(path, identity, mode):
     path.chmod(mode)
 
 
-def secret(path, size=32, binary=False):
-    path = Path(path)
-    if path.is_symlink():
-        raise ValueError("Credential path is a symlink")
-    if not path.exists():
-        atomic(path, secrets.token_bytes(size) if binary else (secrets.token_hex(size) + "\n"))
-    if path.stat().st_mode & 0o077:
-        raise ValueError(f"Credential permissions must be 0600: {path}")
-    data = path.read_bytes()
-    if len(data) < size:
-        raise ValueError("Existing credential is invalid; refusing automatic replacement")
-    return data if binary else data.decode().strip()
 
 
-def content(release, operation, request):
-    completed = run([release / "venv/bin/python", "-I", release / "scripts/deployment_content.py", operation],
-                    input=json.dumps(request), capture_output=True, text=True, timeout=600)
+def content(release, operation, request, *, env=None):
+    python = release / "venv/bin/python"
+    completed = run([python if python.is_file() else sys.executable, "-I", "-B", release / "scripts/deployment_content.py", operation],
+                    input=json.dumps(request), capture_output=True, text=True, timeout=600, env=env)
     return json.loads(completed.stdout)
 
 
-def worker_configuration(home, release, generation, settings, locations):
-    ports = settings["ports"]
-    cfg = generation / "config"
-    credentials = home / "credentials"
-    worker_dispatch = credentials / "worker/dispatch.key"
-    server_endpoint = f"http://127.0.0.1:{ports['server']}"
-    return {"worker_id": "worker-1", "listen": f"127.0.0.1:{ports['worker']}",
-        "endpoint": f"http://127.0.0.1:{ports['worker']}", "server_endpoint": server_endpoint,
-        "database": str(home / "state/worker/worker.db"), "files": str(home / "state/worker/files"),
-        "catalog": str(cfg / "catalog.json"), "token_file": str(credentials / "worker/worker.token"),
-        "dispatch_key_file": str(worker_dispatch), "epoch": 1, "capacity": 1,
-        "capabilities": ["internet_access.v1", "exec.v1", "filesystem.v1"],
-        "resource_capacity": {"cpu_cores": settings["cpu"], "memory_bytes": int(settings["memory_gib"] * 2**30),
-            "process_limit": settings["process_limit"], "disk_bytes": int(settings["disk_gib"] * 2**30)},
-        "runtime": {"python": str(release / "venv/bin/python"), "role_python": "/opt/uenv/runtime/bin/python3",
-            "platform_rootfs": str(generation / "rootfs"), "session_directory": str(home / "state/worker/sessions"),
-            "process_profiles": {"tutorial": {"rootfs": str(generation / "rootfs"), "bubblewrap": settings["bubblewrap"],
-                "cgroup_parent": "/sys/fs/cgroup/unused-until-delegated"}}, "component_packages": locations}, "tls": None}
+def configuration_directory(release, settings):
+    return Path(settings["config_dir"]) if settings.get("config_dir") else release / "deploy/config"
 
 
-def build_configuration(home, release, generation, settings, identities):
-    if settings.get("mode") == "worker":
-        return build_join_configuration(home, release, generation, settings)
-    cfg = generation / "config"
-    cfg.mkdir(parents=True, exist_ok=True)
-    ports = settings["ports"]
-    server_endpoint = f"http://127.0.0.1:{ports['server']}"
-    credentials = home / "credentials"
-    credentials.mkdir(mode=0o711, exist_ok=True)
-    for role in ("server", "worker", "hub", "client"):
-        (credentials / role).mkdir(mode=0o700, exist_ok=True)
-    client = secret(credentials / "server/client.token")
-    worker_token = secret(credentials / "worker/worker.token")
-    dispatch = secret(credentials / "server/dispatch.key", binary=True)
-    worker_dispatch = credentials / "worker/dispatch.key"
-    if not worker_dispatch.exists():
-        atomic(worker_dispatch, dispatch)
-    elif worker_dispatch.read_bytes() != dispatch:
-        raise ValueError("Existing dispatch keys disagree")
-    metrics = secret(credentials / "server/metrics.token")
-    secret(credentials / "hub/admin.token")
-    if settings["hub_endpoint"]:
-        external_token = Path(settings["hub_token_file"]).read_bytes()
-        target = credentials / "client/hub.token"
-        if target.exists() and target.read_bytes() != external_token:
-            raise ValueError("External Hub credential differs from the existing installation")
-        if not target.exists():
-            atomic(target, external_token)
-        settings["hub_token_file"] = str(target)
+def load_configurations(release, settings):
+    directory = configuration_directory(release, settings)
+    roles = roles_for(settings)
+    values = content(release, "configurations", {"directory": str(directory), "roles": roles})
+    hashes = {role + ".yaml": file_digest(directory / (role + ".yaml")) for role in roles}
+    if settings.get("cluster"):
+        for path in sorted((directory / "tls").rglob("*")):
+            if path.is_file(): hashes[path.relative_to(directory).as_posix()] = file_digest(path)
+    if settings.get("config_hashes") and settings["config_hashes"] != hashes:
+        raise ValueError("YAML changed after deployment planning; repeat the command to review it")
+    return values, hashes
+
+
+def configuration_settings(release, home, settings):
+    values, hashes = load_configurations(release, {**settings, "config_hashes": {}})
+    roles = roles_for(settings)
+    ports = {}
+    settings["config_hashes"] = hashes
+    if "worker" in roles:
+        worker = values["worker"]
+        check_component_sources(worker["components"], home, settings)
+        capacity = worker["resource_capacity"]
+        for key in ("cpu_cores", "memory_bytes", "disk_bytes", "process_limit"):
+            value = capacity[key]
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0 or (key != "cpu_cores" and type(value) is not int):
+                raise ValueError(f"Invalid worker.yaml resource_capacity.{key}")
+        if "components" not in worker or any(key in worker for key in ("catalog",)):
+            raise ValueError("worker.yaml must declare components, not an installation index")
+        profile = worker["runtime"]["process_profiles"]["tutorial"]
+        # Discard old command-line-derived journal fields during maintenance.
+        for key in ("cpu", "memory_gib", "disk_gib", "process_limit"):
+            settings.pop(key, None)
+        settings.update(resource_capacity=dict(capacity),
+                        bubblewrap=str(home / profile["bubblewrap"]), config_hashes=hashes)
+        ports["worker"] = int(worker["listen"].rsplit(":", 1)[1])
+    if "server" in roles:
+        server = values["server"]
+        ports["server"] = int(server["listen"].rsplit(":", 1)[1])
+        if server.get("metrics"):
+            ports["metrics"] = int(server["metrics"]["listen"].rsplit(":", 1)[1])
+        if settings.get("hub_endpoint") and server["metadata"]["hub"]["endpoint"].rstrip("/") != settings["hub_endpoint"].rstrip("/"):
+            raise ValueError("server.yaml metadata.hub.endpoint must match the selected Hub")
+    if "hub" in roles:
+        hub = values["hub"]
+        if not hub["database"]["url"].startswith("sqlite://") or "?" in hub["database"]["url"]:
+            raise ValueError("Managed Hub requires a sqlite:// file URL without query parameters")
+        ports["hub"] = hub["server"]["port"]
+    if "worker" in roles and "server" in roles and values["worker"]["epoch"] != values["server"]["epoch"]:
+        raise ValueError("Worker epoch must match Server epoch")
+    if "roles" not in settings and settings.get("mode") != "worker":
+        server, worker, hub = values["server"], values["worker"], values.get("hub")
+        expected = settings.get("hub_endpoint") or f"http://127.0.0.1:{hub['server']['port']}"
+        if server["metadata"]["hub"]["endpoint"].rstrip("/") != expected.rstrip("/"):
+            raise ValueError("server.yaml metadata.hub.endpoint must match the selected Hub")
+        if worker["server_endpoint"] != f"http://127.0.0.1:{ports['server']}" or worker["endpoint"] != f"http://127.0.0.1:{ports['worker']}":
+            raise ValueError("Local deployment endpoints must match loopback listeners")
+        if server["listen"] != f"127.0.0.1:{ports['server']}" or worker["listen"] != f"127.0.0.1:{ports['worker']}" or (hub and hub["server"]["host"] != "127.0.0.1"):
+            raise ValueError("The automatic local profile uses loopback listeners")
+    settings["ports"] = ports
+    return values
+
+
+def owned_path(home, value, directory):
+    path = home / value
+    base = home / directory
+    if path.resolve() != path or base.resolve() != base or not path.is_relative_to(base) or path == base:
+        raise ValueError(f"Automatic deployment can only prepare files under {directory}")
+    return path
+
+
+def copy_secret(source, destination):
+    if destination.is_symlink():
+        raise ValueError("Credential path is a symlink")
+    if destination.exists():
+        if destination.read_bytes() != source or destination.stat().st_mode & 0o077:
+            raise ValueError("Existing credential differs or is not private; retained")
     else:
-        secret(credentials / "client/hub.token")
-    user_token = credentials / "client/server.token"
-    if not user_token.exists():
-        atomic(user_token, client + "\n")
-    elif user_token.read_text().strip() != client:
-        raise ValueError("Existing client credential differs")
-    for role in ("server", "hub"):
-        for path in (credentials / role).iterdir():
-            own(path, identities[role], 0o600)
-        own(credentials / role, identities[role], 0o700)
-    assembled = content(release, "assemble", {"release": str(release), "rootfs": str(generation / "rootfs"),
-                                             "additions": settings.get("additions", []), "optional_components": settings.get("optional_components", [])})
-    write_json(cfg / "catalog.json", assembled["catalog"], 0o644)
-    write_json(cfg / "locations.json", assembled["locations"], 0o644)
-    for role in ("server", "hub", "worker"):
-        directory = home / "state" / role
-        directory.mkdir(parents=True, exist_ok=True)
-        own(directory, identities.get(role, (0, 0)), 0o700)
-    server = {"listen": f"127.0.0.1:{ports['server']}", "database": str(home / "state/server/server.db"),
-        "files": str(home / "state/server/files"), "catalog": str(cfg / "catalog.json"),
-        "clients": {"local-user": client}, "workers": {"worker-1": worker_token},
-        "dispatch_key_file": str(credentials / "server/dispatch.key"), "epoch": 1, "queue_capacity": 1000, "tls": None,
-        "metrics": {"listen": f"127.0.0.1:{ports['metrics']}", "token_file": str(credentials / "server/metrics.token")}}
-    worker = worker_configuration(home, release, generation, settings, assembled["locations"])
-    for role, value in (("server", server), ("worker", worker)):
-        write_json(cfg / (role + ".json"), value)
-        own(cfg / (role + ".json"), identities.get(role, (0, 0)), 0o600)
-    hub = f'''[server]
-host = "127.0.0.1"
-port = {ports['hub']}
-[database]
-url = "sqlite://{home}/state/hub/hub.db"
-[auth]
-require_token = true
-bootstrap_admin_token_file = "{credentials}/hub/admin.token"
-[packages]
-artifact_dir = "{home}/state/hub/artifacts"
-[rate_limit]
-enabled = true
-requests_per_second = 100
-burst = 200
-'''
-    atomic(cfg / "hub.toml", hub)
-    own(cfg / "hub.toml", identities["hub"], 0o600)
-    return assembled["components"]
+        atomic(destination, source)
 
 
-def build_join_configuration(home, release, generation, settings):
-    """Only install the new Worker's identity/storage; never mutate its Server/Hub."""
-    join = settings["join"]
+def build_configuration(home, release, generation, settings, identities, *, prepare_only=False):
+    configs, hashes = load_configurations(release, settings)
     cfg = generation / "config"
     cfg.mkdir(parents=True, exist_ok=True)
-    credentials = home / "credentials/worker"
-    credentials.mkdir(parents=True, mode=0o700, exist_ok=True)
-    for key, name in (("token_file", "worker.token"), ("dispatch_key_file", "dispatch.key")):
-        data = Path(join[key]).read_bytes()
-        if (key == "dispatch_key_file" and len(data) != 32) or (key == "token_file" and len(data.strip()) < 32):
-            raise ValueError("Join credentials must come from the existing Server administrator")
-        destination = credentials / name
-        if destination.exists() and destination.read_bytes() != data:
-            raise ValueError("Existing Worker identity must not be replaced")
-        if not destination.exists():
-            atomic(destination, data)
-        join[key] = str(destination)
-    assembled = content(release, "assemble", {"release": str(release), "rootfs": str(generation / "rootfs"),
-                                             "additions": settings.get("additions", []), "optional_components": settings.get("optional_components", [])})
-    write_json(cfg / "catalog.json", assembled["catalog"], 0o644)
-    write_json(cfg / "locations.json", assembled["locations"], 0o644)
-    worker = worker_configuration(home, release, generation, settings, assembled["locations"])
-    for key in ("worker_id", "server_endpoint", "listen", "endpoint", "tls"):
-        worker[key] = join[key]
-    worker["epoch"] = join.get("epoch", 1)
-    if join["tls"]:
-        worker["tls"] = {}
+    # Install the selected files byte-for-byte, preserving comments and values.
+    for role in configs:
+        source = configuration_directory(release, settings) / (role + ".yaml")
+        payload = source.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != hashes[role + ".yaml"]:
+            raise ValueError("YAML changed during installation")
+        atomic(cfg / source.name, payload)
+        own(cfg / source.name, identities.get(role, (0, 0)), 0o600)
+    worker = configs.get("worker")
+    if worker and settings.get("mode") == "worker" and worker.get("tls"):
+        credentials = home / "credentials"
+        if credentials.resolve() != credentials:
+            raise ValueError("Credential directory has a symlink ancestor")
+        credentials.mkdir(mode=0o711, exist_ok=True)
+        directory = credentials / "worker"
+        if directory.resolve() != directory:
+            raise ValueError("Credential directory is a symlink")
+        directory.mkdir(mode=0o700, exist_ok=True)
+        tls_files = settings.get("tls_files", {})
         for key in ("certificate", "private_key"):
-            destination = credentials / key
-            data = Path(join["tls"][key]).read_bytes()
-            if destination.exists() and destination.read_bytes() != data:
-                raise ValueError("TLS credentials changed; explicit rotation is required")
-            if not destination.exists():
-                atomic(destination, data)
-            worker["tls"][key] = str(destination)
-        join["tls"] = dict(worker["tls"])
-    (home / "state/worker").mkdir(parents=True, mode=0o700, exist_ok=True)
-    write_json(cfg / "worker.json", worker)
-    # Hub package/data reads use the caller's existing scoped credential.
-    (home / "credentials/client").mkdir(mode=0o700, exist_ok=True)
-    target = home / "credentials/client/hub.token"
-    data = Path(settings["hub_token_file"]).read_bytes()
-    if target.exists() and target.read_bytes() != data:
-        raise ValueError("Existing Hub credential differs")
-    if not target.exists():
-        atomic(target, data)
-    settings["hub_token_file"] = str(target)
-    return assembled["components"]
+            destination = owned_path(home, worker["tls"][key], "credentials/worker")
+            copy_secret(Path(tls_files[key]).read_bytes(), destination)
+            tls_files[key] = str(destination)
+    if "server" in configs:
+        metadata = configs["server"]["metadata"]
+        cache = owned_path(home, metadata["hub"]["cache"], "state/server")
+        cache.mkdir(parents=True, exist_ok=True)
+        own(cache, identities["server"], 0o700)
+    assembled = {}
+    if worker and not prepare_only:
+        assembled = content(release, "assemble", {"release": str(release), "rootfs": str(generation / "rootfs"),
+            "components": worker["components"], "installation_root": str(home),
+            "hub": {"endpoint": settings["hub_endpoint"]} if settings.get("hub_endpoint") else None})
+    if settings.get("cluster"):
+        for role in configs:
+            for name in ("ca.crt", "certificate.pem", "private-key.pem"):
+                source = configuration_directory(release, settings) / "tls" / role / name
+                if source.is_file():
+                    target = generation / "tls" / role / name
+                    atomic(target, source.read_bytes())
+                    own(target.parent, identities.get(role, (0, 0)), 0o700)
+                    own(target, identities.get(role, (0, 0)), 0o600)
+        # Installed Bridge and SDK clients use the same public trust root.
+        ca = configuration_directory(release, settings) / 'tls' / next(iter(configs)) / 'ca.crt'
+        if ca.is_file():
+            atomic(release / 'venv/uenv-ca.crt', ca.read_bytes(), 0o644)
+    for role, config in configs.items():
+        paths = [config["database"], config["files"]] if role != "hub" else [config["database"]["url"].removeprefix("sqlite://"), config["packages"]["artifact_dir"]]
+        for value in paths:
+            path = owned_path(home, value, "state/" + role)
+            directory = path.parent if value == paths[0] else path
+            directory.mkdir(parents=True, exist_ok=True)
+            own(directory, identities.get(role, (0, 0)), 0o700)
+    return assembled
+
+
+def probe_configuration(home, release, generation, settings):
+    config = load_configurations(release, settings)[0]["worker"]
+    def candidate(value):
+        # Probe the staged generation before moving the active installation links.
+        path = Path(value)
+        if not path.is_absolute() and path.parts[0] in {"current", "config"}:
+            base = release if path.parts[0] == "current" else generation / "config"
+            return str(base.joinpath(*path.parts[1:]))
+        return str(home / path)
+    runtime = config["runtime"]
+    for key in ("python", "platform_rootfs"):
+        if runtime.get(key): runtime[key] = candidate(runtime[key])
+    for profile in runtime.get("process_profiles", {}).values():
+        profile["rootfs"] = candidate(profile["rootfs"])
+        profile["bubblewrap"] = candidate(profile["bubblewrap"])
+    return json.dumps(config)
 
 
 CONTROL = {"cpu_cores": 1, "memory_bytes": 1073741824, "process_limit": 256}
@@ -356,20 +409,23 @@ CONTROL = {"cpu_cores": 1, "memory_bytes": 1073741824, "process_limit": 256}
 
 def render_units(home, release, generation, settings, identities):
     units = {}
-    for role, name in unit_names(settings["name"], bool(settings["hub_endpoint"]), settings.get("mode") == "worker").items():
+    for role, name in unit_names(settings["name"], roles=roles_for(settings)).items():
         text = (release / "deploy/systemd" / f"uenv-{role}.service").read_text()
         text = re.sub(r"(?m)^StateDirectory=.*\n", "", text)
         text = re.sub(r"(?m)^EnvironmentFile=.*\n", "", text)
         text = text.replace("/opt/uenv/current", str(home / "current"))
-        text = text.replace("/etc/uenv", str(home / "configuration"))
+        text = text.replace("/etc/uenv", str(home / "config"))
         text = text.replace(f"/var/lib/uenv/{role}", str(home / "state" / role))
         if role != "worker":
             user = f"uenv-{settings['name']}-{role}"
             text = text.replace("User=uenv", "User=" + user).replace("Group=uenv", "Group=" + user)
         else:
-            text = text.replace("--config " + str(home / "configuration/worker.json"),
-                "--config " + str(home / "configuration/worker.json") + " --delegate-cgroup '" + json.dumps(CONTROL, separators=(',', ':')) + "'")
+            text = text.replace("--config " + str(home / "config/worker.yaml"),
+                "--config " + str(home / "config/worker.yaml") + " --delegate-cgroup '" + json.dumps(CONTROL, separators=(',', ':')) + "'")
             text = text.replace("[Service]", "[Service]\nDelegate=cpu memory pids")
+        text = text.replace("[Service]", "[Service]\nEnvironment=UENV_INSTALL_ROOT=" + str(home))
+        if settings.get("cluster") and (generation / "tls" / role / "ca.crt").is_file():
+            text = text.replace("[Service]", "[Service]\nEnvironment=UENV_CA_CERT=" + str(generation / "tls" / role / "ca.crt"))
         units[name] = text
     return units
 
@@ -380,12 +436,6 @@ def switch_link(path, target):
     temporary = path.parent / (".link-" + secrets.token_hex(8))
     temporary.symlink_to(target)
     os.replace(temporary, path)
-
-
-def http_json(url, token=None):
-    request = urllib.request.Request(url, headers={"Authorization": "Bearer " + token} if token else {})
-    with urllib.request.urlopen(request, timeout=5) as response:
-        return json.load(response)
 
 
 def wait_for(check, timeout=90):
@@ -402,25 +452,33 @@ def wait_for(check, timeout=90):
     raise TimeoutError(f"Deployment health check timed out ({last}); inspect owned service logs")
 
 
+def worker_config_path(home):
+    return home / "config/worker.yaml"
+
+
 def check_services(home, state):
-    settings = state["settings"]
-    if settings.get("mode") == "worker":
-        if not active(state["units"]["worker"]):
-            raise ValueError("Owned Worker service is not active")
+    check_configuration(state)
+    report = check_roles(home, state)
+    if {"server", "worker"}.issubset(state["units"]):
         release = Path(state["active"]["release"])
-        run([release / "bin/uenv-worker", "--config", home / "configuration/worker.json", "--check-health"], capture_output=True)
-        return {"services": "passed", "worker_registration": "passed"}
-    token = (home / "credentials/server/metrics.token").read_text().strip()
-    workers = wait_for(lambda: http_json(f"http://127.0.0.1:{settings['ports']['metrics']}/workers", token))
-    matching = [row for row in workers if row["registration"]["worker_id"] == "worker-1"
-                and row.get("heartbeat") and not row["draining"] and time.time()*1000 - row["seen_at_ms"] < 30000]
-    if not matching or not all(active(unit) for unit in state["units"].values()):
-        raise ValueError("Owned services or fresh Worker registration are not ready")
-    expected = {json.dumps(row['component'], sort_keys=True) for row in read(home / "configuration/catalog.json")["components"]}
-    actual = {json.dumps(row, sort_keys=True) for row in matching[0]["registration"]["components"]}
-    if actual != expected:
-        raise ValueError("Registered Worker component identities differ from the installed catalog")
-    return {"services": "passed", "worker_registration": "passed"}
+        server = content(release, "configurations", {"directory": str(home / "config"), "roles": ["server"]})["server"]
+        verified = report["verified_worker"]
+        content(release, "workers", {"metrics": server["metrics"]["listen"],
+                "expected": {verified["worker_id"]: verified}}, env=role_environment(home, state, "server"))
+    return report
+
+
+def reconcile_local_hub(home, state):
+    """Publish this node's selections only when it owns both Hub and Worker."""
+    if not {"hub", "worker"}.issubset(state["units"]):
+        return
+    release = Path(state["active"]["release"])
+    configs = content(release, "configurations", {"directory": str(home / "config"), "roles": ["worker", "hub"]})
+    endpoint = state["settings"].get("hub_endpoint") or f"http://127.0.0.1:{configs['hub']['server']['port']}"
+    wait_for(lambda: check_roles(home, state, ["hub"]))
+    content(release, "hub", {"release": str(release), "endpoint": endpoint,
+        "publish": True, "components": configs["worker"]["components"], "installation_root": str(home)},
+        env=role_environment(home, state, "hub"))
 
 
 def check_units(state):
@@ -438,11 +496,19 @@ def check_configuration(state):
             raise ValueError(f"User-modified configuration retained: {filename}. Reconcile it before automated maintenance.")
 
 
+def configuration_hashes(generation):
+    return {str(p): file_digest(p) for directory in ('config', 'tls')
+            for p in (generation / directory).rglob('*') if p.is_file()}
+
+
 def quiesce(home, state):
     check_units(state)
-    worker = state["units"]["worker"]
-    if active(worker):
-        content(Path(state["active"]["release"]), "drain", {"config": str(home / "configuration/worker.json"), "timeout": 180})
+    worker = state["units"].get("worker")
+    if worker and active(worker):
+        release = Path(state["active"]["release"])
+        run([release / 'venv/bin/python', '-I', '-B', release / 'scripts/deployment_content.py', 'drain'],
+            input=json.dumps({"config": str(worker_config_path(home)), "timeout": 180, "installation_root": str(home)}),
+            capture_output=True, text=True, timeout=200, env=role_environment(home, state, 'worker'))
     for role in ("worker", "server", "hub"):
         if role in state["units"] and state["units"][role] in state["unit_hashes"]:
             run(["systemctl", "stop", state["units"][role]])
@@ -452,9 +518,12 @@ def backup_state(home, state):
     destination = home / "backups" / (time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(4))
     destination.mkdir(parents=True, mode=0o700)
     write_json(destination / "deployment.json", state)
-    shutil.copytree(home / "configuration", destination / "config")
-    for role in ("hub", "server", "worker"):
-        source = home / "state" / role / (role + ".db")
+    shutil.copytree(home / "config", destination / "config")
+    release = Path(state["active"]["release"]) if state.get("active") else ROOT
+    configs = content(release, "configurations", {"directory": str(home / "config"), "roles": list(state["units"])})
+    for role, config in configs.items():
+        value = config["database"]["url"].removeprefix("sqlite://").split("?", 1)[0] if role == "hub" else config["database"]
+        source = home / value
         if source.exists():
             with sqlite3.connect(f"file:{source}?mode=ro", uri=True) as db, sqlite3.connect(destination / (role + ".db")) as output:
                 db.backup(output)
@@ -521,34 +590,23 @@ def start_services(state):
             run(["systemctl", "enable", "--now", state["units"][role]])
 
 
-def user_files(home, release, settings):
-    import pwd
-    user = pwd.getpwnam(settings["client_user"])
-    experiments = home / "experiments"
-    if experiments.is_symlink():
-        raise ValueError("User experiment directory is a symlink; retained")
-    experiments.mkdir(mode=0o700, exist_ok=True)
-    own(experiments, (user.pw_uid, user.pw_gid), 0o700)
-    for p in (home / "credentials/client").iterdir():
-        own(p, (user.pw_uid, user.pw_gid), 0o600)
-    own(home / "credentials/client", (user.pw_uid, user.pw_gid), 0o700)
-    generated = content(release, "examples", {"release": str(release), "catalog": str(home / "configuration/catalog.json")})
-    hub = settings["hub_endpoint"] or f"http://127.0.0.1:{settings['ports']['hub']}"
-    request = {"directory": str(experiments), "home": str(home), "hub": hub,
-        "server": f"http://127.0.0.1:{settings['ports']['server']}", "generated": generated,
-        "catalog": read(home / "configuration/catalog.json"),
-        "evaluate": (release / "deploy/local/evaluate.py").read_text()}
-    # Never perform root writes through directories controlled by the client user.
-    run([release / "venv/bin/python", "-I", release / "scripts/deployment_content.py", "user-files"],
-        input=json.dumps(request), text=True, capture_output=True,
-        user=user.pw_uid, group=user.pw_gid, extra_groups=[])
 
 
-def deploy(source, home, settings, state, action):
-    identity = file_digest(source / "SHA256SUMS")
-    release = home / "releases" / identity[:20]
-    extra = hashlib.sha256(json.dumps({"additions": settings.get("additions", []), "optional_components": settings.get("optional_components", [])}, sort_keys=True).encode()).hexdigest()[:12]
-    generation = home / "generations" / (identity[:20] + "-" + extra)
+def prepare_worker(home, release, generation, settings):
+    worker_settings = load_configurations(release, settings)[0]["worker"]
+    owned_path(home, worker_settings["runtime"]["session_directory"], "state/worker").mkdir(mode=0o700, parents=True, exist_ok=True)
+    probe_unit = f"uenv-{settings['name']}-probe-{secrets.token_hex(4)}"
+    probe = run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit", probe_unit,
+        "--property=Delegate=cpu memory pids", "--setenv=UENV_INSTALL_ROOT=" + str(home), release / "bin/uenv-worker", "--config", "-",
+        "--delegate-cgroup", json.dumps(CONTROL), "--probe-runtime"], input=probe_configuration(home, release, generation, settings), text=True, capture_output=True, timeout=240)
+    probe_report = json.loads(probe.stdout)
+    write_json(generation / "probe.json", probe_report, 0o644)
+    return probe_report
+
+
+def deploy(source, home, settings, state, action, *, prepare_only=False):
+    deferred_worker = prepare_only or settings.get('cluster', False)
+    identity, release, generation = deployment_paths(source, home, settings)
     previous = json.loads(json.dumps(state.get("active")))
     if previous:
         previous.setdefault("settings", json.loads(json.dumps(state["settings"])))
@@ -556,16 +614,19 @@ def deploy(source, home, settings, state, action):
         check_configuration(state)
     state_path = home / "deployment-state.json"
 
-    if action == "install" and previous:
-        if previous["release"] != str(release) or previous["settings"] != settings:
-            raise ValueError("Existing deployment differs; use an explicit upgrade/maintenance action")
-        if state.get("current_step") == "complete":
-            report = read(home / "report.json") if (home / "report.json").is_file() else {}
-            report.update(check_services(home, state))
-            write_json(home / "report.json", report, 0o644)
-            state["current_step"] = "complete"
-            write_json(state_path, state)
-            return
+    if prepare_only and state.get("current_step") in {"prepared", "complete"} and state.get("active", {}).get("release") == str(release):
+        if state["active"]["settings"] != settings:
+            raise ValueError("Prepared node configuration changed; explicit maintenance required")
+        check_configuration(state)
+        check_units(state)
+        return
+    if completed_install(release, settings, state, action):
+        report = read(home / "report.json") if (home / "report.json").is_file() else {}
+        report.update(check_services(home, state))
+        write_json(home / "report.json", report, 0o644)
+        state["current_step"] = "complete"
+        write_json(state_path, state)
+        return
 
     def step(name, function):
         state["current_step"] = name
@@ -586,7 +647,7 @@ def deploy(source, home, settings, state, action):
     state["owned_releases"] = sorted(set(state.get("owned_releases", [])) | {str(release)})
     state["owned_generations"] = sorted(set(state.get("owned_generations", [])) | {str(generation)})
     write_json(state_path, state)
-    identities = {} if settings.get("mode") == "worker" else {role: ensure_identity(f"uenv-{settings['name']}-{role}") for role in ("server", "hub")}
+    identities = {role: ensure_identity(f"uenv-{settings['name']}-{role}") for role in roles_for(settings) if role != "worker"}
     generation.mkdir(parents=True, exist_ok=True)
     def runtime():
         if not (generation / "rootfs").exists():
@@ -595,24 +656,26 @@ def deploy(source, home, settings, state, action):
                 temporary = generation / (".rootfs-" + secrets.token_hex(8))
                 shutil.copytree(rootfs, temporary)
                 os.rename(temporary, generation / "rootfs")
-    step("runtime", runtime)
+    if "worker" in roles_for(settings):
+        step("runtime", runtime)
     def configuration():
         marker = generation / "components.json"
-        if marker.exists():
+        if marker.exists() and "worker" in roles_for(settings) and not deferred_worker:
             content(release, "assemble", {"release": str(release), "rootfs": str(generation / "rootfs"),
-                    "additions": settings.get("additions", []), "optional_components": settings.get("optional_components", [])})
+                    "components": load_configurations(release, settings)[0]["worker"]["components"], "installation_root": str(home),
+                    "hub": {"endpoint": settings["hub_endpoint"]} if settings.get("hub_endpoint") else None})
             return read(marker)
-        result = build_configuration(home, release, generation, settings, identities)
+        result = build_configuration(home, release, generation, settings, identities, **({"prepare_only": True} if deferred_worker else {}))
         write_json(marker, result, 0o644)
         return result
-    components = step("configuration", configuration)
-    (home / "state/worker/sessions").mkdir(mode=0o700, parents=True, exist_ok=True)
-    if settings.get("mode") != "worker":
-        run([release / "bin/uenv-server", "--config", generation / "config/server.json", "--check-config"])
-    probe_unit = f"uenv-{settings['name']}-probe-{secrets.token_hex(4)}"
-    step("runtime_probe", lambda: run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit", probe_unit,
-        "--property=Delegate=cpu memory pids", release / "bin/uenv-worker", "--config", generation / "config/worker.json",
-        "--delegate-cgroup", json.dumps(CONTROL), "--probe-runtime"], timeout=240))
+    step("configuration", configuration)
+    worker_settings = load_configurations(release, settings)[0].get("worker")
+    probe_report = {}
+    if "server" in roles_for(settings):
+        run([release / "bin/uenv-server", "--config", generation / "config/server.yaml", "--check-config"], env={**os.environ, "UENV_INSTALL_ROOT": str(home)})
+    if worker_settings and not deferred_worker:
+        probe_report = prepare_worker(home, release, generation, settings)
+    write_json(generation / "probe.json", probe_report, 0o644)
     if previous:
         old_spec = read(Path(previous["release"]) / "deployment.json")
         new_spec = read(release / "deployment.json")
@@ -629,7 +692,7 @@ def deploy(source, home, settings, state, action):
             step("drain", lambda: quiesce(home, state))
             state["last_backup"] = step("backup", lambda: backup_state(home, state))
         units = render_units(home, release, generation, settings, identities)
-        state["units"] = unit_names(settings["name"], bool(settings["hub_endpoint"]), settings.get("mode") == "worker")
+        state["units"] = unit_names(settings["name"], roles=roles_for(settings))
         for unit, text in units.items():
             path = UNIT_DIRECTORY / unit
             if path.exists() and file_digest(path) != state.get("unit_hashes", {}).get(unit):
@@ -639,33 +702,27 @@ def deploy(source, home, settings, state, action):
             state.setdefault("unit_hashes", {})[unit] = file_digest(path)
             write_json(state_path, state)
         switch_link(home / "current", release)
-        switch_link(home / "configuration", generation / "config")
+        switch_link(home / "config", generation / "config")
         state["settings"] = settings
         state["previous"] = previous
         state["active"] = {"release": str(release), "generation": str(generation),
                            "settings": json.loads(json.dumps(settings))}
-        state["configuration_hashes"] = {str(p): file_digest(p) for p in (generation / "config").iterdir() if p.is_file()}
+        state["configuration_hashes"] = configuration_hashes(generation)
         write_json(state_path, state)
-        new_services_started = True
-        # Import only into this deployment's newly created local Hub. External Hub stays read-only.
-        if "hub" in state["units"]:
+        if prepare_only:
             run(["systemctl", "daemon-reload"])
-            run(["systemctl", "enable", "--now", state["units"]["hub"]])
-            wait_for(lambda: http_json(f"http://127.0.0.1:{settings['ports']['hub']}/healthz"))
-        hub = settings["hub_endpoint"] or f"http://127.0.0.1:{settings['ports']['hub']}"
-        hub_report = step("hub_contents", lambda: content(release, "hub", {"release": str(release), "endpoint": hub,
-            "admin_token_file": str(home / "credentials/hub/admin.token"), "reader_token_file": str(home / "credentials/client/hub.token"),
-            "publish": not bool(settings["hub_endpoint"])}))
-        step("services", lambda: start_services(state))
-        report = step("registration", lambda: wait_for(lambda: check_services(home, state)))
-        if settings.get("mode") != "worker":
-            step("user_files", lambda: user_files(home, release, settings))
-        report.update(hub_report)
-        report.update({"programs": "passed", "backend_isolation": "passed", "role_imports": "passed", "network": "passed",
-            "components": components, "model_task": "pending: configure model and explicitly run experiments/evaluate.py",
-            "default_tools": "pending: representative task/tool acceptance is separate from package loading"})
-        write_json(home / "report.json", report, 0o644)
-        state["current_step"] = "complete"
+            state["current_step"] = "prepared"
+            write_json(state_path, state)
+            return
+        new_services_started = True
+        state["worker_prepared"] = bool(worker_settings and not deferred_worker)
+        run(["systemctl", "daemon-reload"])
+        for role in ("hub", "server", "worker"):
+            if role in state["units"]:
+                activate_role(home, state, role)
+                if role == "hub":
+                    reconcile_local_hub(home, state)
+        activate_role(home, state, "complete")
         state.pop("failure", None)
         state.pop("uninstalled", None)
         write_json(state_path, state)
@@ -673,6 +730,15 @@ def deploy(source, home, settings, state, action):
         if previous:
             if new_services_started:
                 quiesce(home, state)
+                # Startup can migrate persisted data before a later health check fails.
+                # Never start an older binary against a schema it cannot read.
+                if new_spec["data_schema"] not in old_spec["compatible_data_schemas"]:
+                    write_json(state_path, state)
+                    raise RuntimeError(
+                        "Upgrade requires recovery: services stopped; keep the new release "
+                        "and retry after fixing the failure, or explicitly restore database "
+                        "backup " + str(state.get("last_backup")) + " before restoring old programs"
+                    )
             # Restore unit contents as well as links: units contain release paths.
             for unit, payload in old_unit_files.items():
                 current = (UNIT_DIRECTORY / unit).read_bytes()
@@ -687,7 +753,7 @@ def deploy(source, home, settings, state, action):
                 path.unlink(missing_ok=True)
             state["units"], state["unit_hashes"] = old_units, old_hashes
             for link, target in ((home / "current", Path(previous["release"])),
-                                 (home / "configuration", Path(previous["generation"]) / "config")):
+                                 (home / "config", Path(previous["generation"]) / "config")):
                 if not link.is_symlink() or link.resolve() != target.resolve():
                     switch_link(link, target)
             state["active"] = previous
@@ -696,38 +762,145 @@ def deploy(source, home, settings, state, action):
             else:
                 state["previous"] = old_previous
             state["settings"] = previous["settings"]
-            state["configuration_hashes"] = {str(p): file_digest(p) for p in (Path(previous["generation"]) / "config").iterdir() if p.is_file()}
+            state["configuration_hashes"] = configuration_hashes(Path(previous["generation"]))
             start_services(state)
+            if new_services_started:
+                reconcile_local_hub(home, state)
             write_json(state_path, state)
         raise
 
 
+def relocate_uninstaller(home, config_dir=None):
+    """Leave owned program paths before applying the existing in-use guard."""
+    if not Path(sys.executable).resolve().is_relative_to(home / "releases"):
+        return
+    # Uninstall reads the active deployment journal. Carry only its maintenance
+    # inputs, resolved before chdir; raw argv can contain relative paths.
+    argv = ["--action", "uninstall", "--prefix", str(home), "--yes"]
+    if config_dir is not None:
+        argv += ["--config-dir", str(config_dir.resolve(strict=True))]
+    temporary = Path(tempfile.mkdtemp(prefix="uenv-uninstall-"))
+    try:
+        shutil.copytree(Path(sys.base_prefix), temporary / "python", symlinks=False)
+        scripts = temporary / "scripts"
+        scripts.mkdir()
+        for name in ("deploy_local.py", "install_release.py", "release_files.py"):
+            shutil.copy2(ROOT / "scripts" / name, scripts / name)
+        # Replace this process so it no longer maps the owned interpreter. The
+        # shell cleans the temporary interpreter only after its child exits.
+        os.chdir(temporary.parent)
+        os.execv("/bin/sh", ["sh", "-c",
+            'runtime=$1; shift; trap \'rm -rf -- "$runtime"\' EXIT; '
+            '"$runtime/python/bin/python3" -E -s -B "$runtime/scripts/deploy_local.py" "$@"',
+            "uenv-uninstall", str(temporary), *argv])
+    except BaseException:
+        shutil.rmtree(temporary)
+        raise
+
+
+def role_environment(home, state, role):
+    env = {**os.environ, "UENV_INSTALL_ROOT": str(home)}
+    ca = Path(state["active"]["generation"]) / "tls" / role / "ca.crt"
+    if ca.exists():
+        env["UENV_CA_CERT"] = str(ca)
+    return env
+
+
+def check_roles(home, state, selected=None):
+    roles = selected or list(state["units"])
+    release = Path(state["active"]["release"])
+    configs = content(release, "configurations", {"directory": str(home / "config"), "roles": roles})
+    for role in roles:
+        if not active(state["units"][role]):
+            raise ValueError(f"Service is not active: {role}")
+        env = role_environment(home, state, role)
+        if role == "worker":
+            run([release / "bin/uenv-worker", "--config", worker_config_path(home), "--check-health"], capture_output=True, env=env)
+        else:
+            # SDK helper owns protocol-specific probes, including CA verification.
+            request = {"role": role, "config": {**configs[role], "health_endpoint": state["settings"].get("endpoints", {}).get(role)}}
+            result = run([release / "venv/bin/python", "-I", "-B", release / "scripts/deployment_content.py", "health"], input=json.dumps(request), capture_output=True, text=True, env=env)
+            json.loads(result.stdout)
+    report = {"services": "passed", "roles": roles}
+    if 'worker' in roles:
+        report['worker_registration'] = 'passed'
+        probe = read(Path(state["active"]["generation"]) / "probe.json")
+        report["verified_worker"] = {"worker_id": configs["worker"]["worker_id"],
+            "endpoint": configs["worker"]["endpoint"], "components": probe["registration_components"]}
+    return report
+
+
+def activate_role(home, state, role):
+    check_units(state)
+    check_configuration(state)
+    if state.get("current_step") == "complete":
+        # A retry must never reactivate a service deliberately stopped by its owner.
+        return check_services(home, state) if role == "complete" else check_roles(home, state, [role])
+    if role == "complete":
+        report = check_services(home, state)
+        if 'worker' in state['units']:
+            report.update(read(Path(state['active']['generation']) / 'probe.json'))
+        state["current_step"] = "complete"
+        write_json(home / "report.json", report, 0o644)
+    else:
+        if role not in state["units"]:
+            raise ValueError("Role does not belong to this node")
+        if role == "worker" and not state.get("worker_prepared"):
+            release = Path(state["active"]["release"])
+            generation = Path(state["active"]["generation"])
+            cfg = load_configurations(release, state["settings"])[0]["worker"]
+            env = role_environment(home, state, "worker")
+            run([release / "venv/bin/python", "-I", "-B", release / "scripts/deployment_content.py", "assemble"],
+                input=json.dumps({"release":str(release),"rootfs":str(generation/"rootfs"),"components":cfg["components"],"installation_root":str(home),"hub":{"endpoint":state["settings"]["hub_endpoint"]} if state["settings"].get("hub_endpoint") else None}),
+                text=True,capture_output=True,env=env,timeout=600)
+            prepare_worker(home,release,generation,state["settings"])
+            state["worker_prepared"] = True
+            write_json(home / "deployment-state.json", state)
+        if role == "worker":
+            release = Path(state["active"]["release"])
+            cfg = content(release, "configurations", {"directory": str(home / "config"), "roles": ["worker"]})["worker"]
+            endpoint = state["settings"].get("hub_endpoint") or f"http://127.0.0.1:{state['settings']['ports']['hub']}"
+            content(release, "hub", {"release": str(release), "endpoint": endpoint, "publish": False,
+                    "components": cfg["components"], "installation_root": str(home)}, env=role_environment(home, state, "worker"))
+        run(["systemctl", "enable", "--now", state["units"][role]])
+        wait_for(lambda: check_roles(home, state, [role]))
+    write_json(home / "deployment-state.json", state)
+    if role == "complete":
+        return report
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(description="Install UEnv on one machine or a cluster; maintain an existing node.")
+    parser.add_argument("--cluster", type=Path, help="Required for service installation: deploy/config/cluster-local.yaml or your multi-host YAML")
     parser.add_argument("--bundle", type=Path)
+    parser.add_argument("--roles", help=argparse.SUPPRESS)
+    parser.add_argument("--cluster-node", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--phase", choices=("prepare", "hub", "server", "worker", "complete"), help=argparse.SUPPRESS)
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--mode", choices=("program-only", "local", "worker"))
-    parser.add_argument("--join-config", type=Path, help="Existing Server administrator's Worker identity, addresses and TLS files")
-    parser.add_argument("--action", choices=("install", "check", "upgrade", "rollback", "add-components", "uninstall"), default="install")
+    parser.add_argument("--config-dir", type=Path, help="Directory containing existing server.yaml, worker.yaml and hub.yaml")
+    parser.add_argument("--tls-config", type=Path, help="Worker TLS certificate and private_key source files; only needed for an HTTPS Worker")
+    parser.add_argument("--action", choices=("install", "check", "upgrade", "rollback", "apply-config", "uninstall"), default="install")
+    parser.add_argument("--json", action="store_true", help="Print machine-readable output for --action check")
     parser.add_argument("--plan", action="store_true")
     parser.add_argument("--yes", action="store_true")
     parser.add_argument("--name", default="local")
-    parser.add_argument("--cpu", type=float, default=2)
-    parser.add_argument("--memory-gib", type=float, default=4)
-    parser.add_argument("--disk-gib", type=float, default=4)
-    parser.add_argument("--process-limit", type=int, default=256)
-    parser.add_argument("--server-port", type=int, default=19100)
-    parser.add_argument("--worker-port", type=int, default=19110)
-    parser.add_argument("--hub-port", type=int, default=19120)
-    parser.add_argument("--metrics-port", type=int, default=19130)
-    parser.add_argument("--bubblewrap", default=shutil.which("bwrap") or "/usr/bin/bwrap")
-    parser.add_argument("--client-user", default=os.environ.get("SUDO_USER", "root"))
     parser.add_argument("--hub-endpoint", default="")
-    parser.add_argument("--hub-token-file", default="")
-    parser.add_argument("--component-bundle", type=Path, action="append", default=[])
-    parser.add_argument("--with-openhands", action="store_true", help="Enable the matching optional component and runtime shipped by this release")
     args = parser.parse_args(argv)
-    mode = args.mode or ("program-only" if args.bundle and args.prefix and args.action == "install" else "local")
+    node_options = any((args.bundle, args.prefix, args.mode, args.config_dir, args.tls_config,
+                        args.roles, args.cluster_node, args.phase, args.hub_endpoint, args.json, args.name != "local"))
+    if args.cluster:
+        if node_options:
+            parser.error("--cluster owns node settings; use its YAML instead of node installation options")
+        from deploy_cluster import main as cluster_main
+        return cluster_main(["--cluster", str(args.cluster),
+                             "--action", args.action, *(["--yes"] if args.yes else []), *(["--plan"] if args.plan else [])])
+    if args.action == "install" and not args.cluster_node and args.mode != "program-only":
+        parser.error("--cluster is required for service installation; use --cluster deploy/config/cluster-local.yaml or --cluster deploy/config/cluster-multihost.yaml")
+    if args.cluster_node and (not args.roles or not args.config_dir):
+        parser.error("Cluster node operations require explicit --roles and --config-dir from the coordinator")
+    mode = args.mode or "local"
     source_bundle = args.bundle or ROOT
     if mode == "program-only":
         if args.action != "install":
@@ -752,46 +925,49 @@ def main(argv=None):
         raise ValueError("Deployment journal identity/version does not match this prefix")
     if home.exists() and not state and any(home.iterdir()):
         raise ValueError("Prefix is nonempty and is not an owned deployment")
-    settings = state.get("settings") or {"name": args.name, "cpu": args.cpu, "memory_gib": args.memory_gib,
-        "disk_gib": args.disk_gib, "process_limit": args.process_limit, "bubblewrap": str(Path(args.bubblewrap).resolve()),
-        "mode": mode, "client_user": args.client_user, "hub_endpoint": args.hub_endpoint, "hub_token_file": args.hub_token_file,
-        "ports": {"server": args.server_port, "worker": args.worker_port, "hub": args.hub_port, "metrics": args.metrics_port}, "additions": []}
+    settings = state.get("settings") or {"name": args.name, "mode": mode,
+        "hub_endpoint": args.hub_endpoint,
+        "config_dir": None}
     settings = json.loads(json.dumps(settings))
-    if args.with_openhands:
-        settings["optional_components"] = ["openhands"]
-    if settings.get("mode") == "worker" and "join" not in settings:
-        if not args.join_config or not settings["hub_endpoint"]:
-            parser.error("Worker-only installation requires --join-config, --hub-endpoint and --hub-token-file")
-        join = read(args.join_config)
-        required = {"worker_id", "server_endpoint", "listen", "endpoint", "token_file", "dispatch_key_file", "tls"}
-        if not required.issubset(join) or set(join) - required - {"epoch"}:
-            raise ValueError("Join configuration must contain only the documented Worker connection fields")
-        if not isinstance(join["worker_id"], str) or not join["worker_id"] or type(join.get("epoch", 1)) is not int or join.get("epoch", 1) < 1:
-            raise ValueError("Worker join requires a nonempty identity and positive Server epoch")
-        from urllib.parse import urlsplit
-        for key in ("server_endpoint", "endpoint"):
-            endpoint = urlsplit(join[key])
-            if endpoint.scheme not in {"http", "https"} or not endpoint.hostname or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment or endpoint.path not in {"", "/"}:
-                raise ValueError("Join endpoints must be HTTP(S) origins")
-            if endpoint.scheme == "http" and endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
-                raise ValueError("Remote Worker/Server connections require TLS")
-        if urlsplit(join["endpoint"]).scheme == "https" and not join["tls"]:
-            raise ValueError("HTTPS Worker endpoint requires certificate/private_key")
-        settings["ports"]["worker"] = int(join["listen"].rsplit(':', 1)[1])
-        settings["join"] = join
+    if args.roles and not args.cluster_node:
+        parser.error("Role selection is managed by --cluster")
+    if args.roles:
+        roles = args.roles.split(",")
+        if not roles or len(set(roles)) != len(roles) or set(roles) - {"server", "worker", "hub"}:
+            parser.error("Invalid deployment roles")
+        if state and roles_for(settings) != roles:
+            parser.error("Changing installed roles requires explicit migration")
+        settings["roles"] = roles
+    if args.cluster_node:
+        settings["cluster"] = True
+    if settings.get('cluster') and not args.cluster_node and args.action in {'upgrade', 'rollback', 'apply-config'}:
+        if set(roles_for(settings)) != {'server', 'hub', 'worker'} or Path(state['active']['generation'], 'tls').exists():
+            parser.error('Cluster-wide maintenance is not supported; this node has shared dependencies')
+    if args.phase and not args.cluster_node:
+        parser.error("Deployment phases belong to the cluster coordinator")
+    if args.phase and args.phase != "prepare":
+        if not state.get("active"):
+            raise ValueError("Node has not been prepared")
+        with deployment_lock(home):
+            report = activate_role(home, state, args.phase)
+            if report is not None:
+                print(json.dumps(report))
+        return
+    if args.config_dir:
+        settings["config_dir"] = str(args.config_dir.resolve(strict=True))
+        if args.cluster_node:
+            settings["endpoints"] = read(args.config_dir / "node.json")["endpoints"]
+    if "hub" not in roles_for(settings) and not settings["hub_endpoint"]:
+        parser.error("Worker-only installation requires --hub-endpoint")
+    if args.tls_config:
+        settings["tls_path"] = str(args.tls_config.resolve(strict=True))
     if settings["hub_endpoint"]:
         from urllib.parse import urlsplit
         endpoint = urlsplit(settings["hub_endpoint"])
         local_http = endpoint.scheme == "http" and endpoint.hostname in {"127.0.0.1", "localhost", "::1"}
         if (endpoint.scheme != "https" and not local_http) or not endpoint.hostname or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment or endpoint.path not in {"", "/"}:
-            raise ValueError("External Hub requires a plain HTTPS origin and a token file")
-        if not Path(settings["hub_token_file"]).is_file():
-            raise ValueError("External Hub reader credential file is required")
-    if args.component_bundle:
-        if args.action != "add-components":
-            parser.error("--component-bundle requires --action add-components")
-        settings["additions"] += [str(p.resolve(strict=True)) for p in args.component_bundle]
-    if args.action in {"check", "rollback", "uninstall", "add-components"}:
+            raise ValueError("External Hub requires a plain HTTPS origin")
+    if args.action in {"check", "rollback", "uninstall", "apply-config"}:
         if args.action == "uninstall" and state.get("uninstalled"):
             print("Already uninstalled; retained configuration, credentials and data were not changed")
             return
@@ -799,19 +975,33 @@ def main(argv=None):
             raise ValueError("No active owned deployment")
         source_bundle = Path(state["active"]["release"])
     if args.action == "check":
-        print(json.dumps(check_services(home, state), indent=2))
+        report = check_services(home, state)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print("UEnv 部署检查通过")
+            if 'server' in state['units']:
+                print("Server：正常")
+            print("Hub：正常" if "hub" in state["units"] else "Hub：使用共享服务")
+            if 'worker' in state['units']:
+                print("Worker：就绪，已注册并完成资源准备")
+            print("Bridge：已安装，可通过 uenv run 提交任务")
+            if 'worker' in state['units']:
+                print("执行环境：安装时已通过隔离、组件加载与资源检查")
         return
     if args.action in {"rollback", "uninstall"}:
         check_units(state)
         print(json.dumps({"action": args.action, "owned_services": state["units"],
             "remove_programs": state.get("owned_releases", []) if args.action == "uninstall" else [],
-            "retain": ["data", "credentials", "experiments", "configuration", "database backups"]}, indent=2))
+            "retain": ["data", "credentials", "experiments", "config", "database backups"]}, indent=2))
         if args.plan:
             return
         if not args.yes and input("Confirm this maintenance window [y/N]: ").lower() != "y":
             return
         if os.geteuid() != 0:
             raise PermissionError("Service maintenance requires root")
+        if args.action == "uninstall":
+            relocate_uninstaller(home, args.config_dir)
         with deployment_lock(home):
             if args.action == "rollback":
                 previous = state.get("previous")
@@ -840,16 +1030,15 @@ def main(argv=None):
             else:
                 state["active"], state["previous"] = state["previous"], state["active"]
                 state["settings"] = state["active"].get("settings", state["settings"])
-                state["configuration_hashes"] = {str(p): file_digest(p) for p in (Path(state["active"]["generation"]) / "config").iterdir() if p.is_file()}
+                state["configuration_hashes"] = configuration_hashes(Path(state["active"]["generation"]))
                 switch_link(home / "current", Path(state["active"]["release"]))
-                switch_link(home / "configuration", Path(state["active"]["generation"]) / "config")
+                switch_link(home / "config", Path(state["active"]["generation"]) / "config")
                 write_json(state_path, state)
                 start_services(state)
+                reconcile_local_hub(home, state)
                 report = wait_for(lambda: check_services(home, state))
-                if state["settings"].get("mode") != "worker":
-                    user_files(home, Path(state["active"]["release"]), state["settings"])
-                report.update({"maintenance": "rollback", "components": read(Path(state["active"]["generation"]) / "components.json"),
-                    "model_task": "pending: validate tasks after rollback", "backend_isolation": "not rechecked after rollback"})
+                report.update({"maintenance": "rollback", "components": read(Path(state["active"]["generation"]) / "probe.json")["components"],
+                    "backend_isolation": "not rechecked after rollback"})
                 write_json(home / "report.json", report, 0o644)
             write_json(state_path, state)
         return
@@ -869,11 +1058,31 @@ def main(argv=None):
                 shutil.copy2(source / relative, target)
             shutil.copy2(source / "SHA256SUMS", original / "SHA256SUMS")
             source = original
-        preflight(source, home, settings, state)
+        validate_release(source)
+        values = configuration_settings(source, home, settings)
+        if settings.get('cluster') and not args.cluster_node:
+            settings['endpoints'] = {'server': f"http://127.0.0.1:{settings['ports']['server']}",
+                                     'hub': f"http://127.0.0.1:{settings['ports']['hub']}"}
+        if settings.get("mode") == "worker":
+            if "tls_path" in settings:
+                settings["tls_files"] = content(source, "read-yaml", {"path": settings.pop("tls_path")})
+            tls_files, worker = settings.get("tls_files", {}), values["worker"]
+            if not isinstance(tls_files, dict) or (tls_files and set(tls_files) != {"certificate", "private_key"}):
+                raise ValueError("TLS input requires certificate and private_key source files")
+            from urllib.parse import urlsplit
+            for key in ("server_endpoint", "endpoint"):
+                endpoint = urlsplit(worker[key])
+                if endpoint.scheme not in {"http", "https"} or not endpoint.hostname or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment or endpoint.path not in {"", "/"}:
+                    raise ValueError("Worker endpoints must be HTTP(S) origins")
+                if endpoint.scheme == "http" and endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}:
+                    raise ValueError("Remote Worker/Server connections require TLS")
+            if urlsplit(worker["endpoint"]).scheme == "https" and (not worker.get("tls") or not tls_files):
+                raise ValueError("HTTPS Worker requires TLS paths in YAML and TLS input files")
+        preflight(source, home, settings, state, args.action)
         print(json.dumps({"mode": settings["mode"], "action": args.action, "prefix": str(home), "settings": settings,
-            "services": unit_names(settings["name"], bool(settings["hub_endpoint"]), settings.get("mode") == "worker"),
-            "changes": ["install verified programs and default runtime", "create private credentials and service identities",
-                        "initialize only the new local Hub", "install and start owned systemd units"],
+            "services": unit_names(settings["name"], roles=roles_for(settings)),
+            "changes": ["install verified programs and default runtime", "create service identities",
+                        "synchronize local Hub content", "install and start owned systemd units"],
             "model_task": "not executed by the installer"}, indent=2))
         if args.plan:
             return
@@ -887,7 +1096,7 @@ def main(argv=None):
                 state = {"format": 1, "home": str(home), "settings": settings, "completed": {}, "unit_hashes": {}}
                 write_json(state_path, state)
             try:
-                deploy(source, home, settings, state, args.action)
+                deploy(source, home, settings, state, args.action, **({"prepare_only": True} if args.phase == "prepare" else {}))
             except BaseException as error:
                 # Never include subprocess output/request bodies: they may contain secrets.
                 state["failure"] = {"step": state.get("current_step"), "type": type(error).__name__,
@@ -895,9 +1104,7 @@ def main(argv=None):
                 write_json(state_path, state)
                 print(json.dumps(state["failure"]), file=sys.stderr)
                 raise
-    print(f"Deployment report: {home}/report.json")
-    if settings.get("mode") != "worker":
-        print(f"User files: {home}/experiments")
+    print("UEnv 部署完成。")
 
 
 if __name__ == "__main__":

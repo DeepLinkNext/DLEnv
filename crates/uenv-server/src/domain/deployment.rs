@@ -163,7 +163,6 @@ pub struct ManagedWorker {
     pub location: WorkerLocation,
     pub template: WorkerTemplate,
     pub registration: Value,
-    pub token: String,
     pub state: InstanceState,
     pub created_at_ms: u64,
     pub idle_since_ms: Option<u64>,
@@ -177,7 +176,6 @@ struct CurrentManagedWorker {
     location: WorkerLocation,
     template: WorkerTemplate,
     registration: Value,
-    token: String,
     state: InstanceState,
     created_at_ms: u64,
     idle_since_ms: Option<u64>,
@@ -200,7 +198,6 @@ struct LegacyManagedWorker {
     port: u16,
     template: LegacyWorkerTemplate,
     registration: Value,
-    token: String,
     state: InstanceState,
     created_at_ms: u64,
     idle_since_ms: Option<u64>,
@@ -226,7 +223,6 @@ impl<'de> Deserialize<'de> for ManagedWorker {
                 location: worker.location,
                 template: worker.template,
                 registration: worker.registration,
-                token: worker.token,
                 state: worker.state,
                 created_at_ms: worker.created_at_ms,
                 idle_since_ms: worker.idle_since_ms,
@@ -246,7 +242,6 @@ impl<'de> Deserialize<'de> for ManagedWorker {
                     control_resources: worker.template.control_resources,
                 },
                 registration: worker.registration,
-                token: worker.token,
                 state: worker.state,
                 created_at_ms: worker.created_at_ms,
                 idle_since_ms: worker.idle_since_ms,
@@ -419,9 +414,6 @@ pub fn validate(
             && t.config["tls"].is_null()
         || matches!(config, DeploymentConfiguration::Kubernetes { .. })
             && (t.config["tls"].is_null()
-                || t.config["dispatch_key_file"]
-                    .as_str()
-                    .is_none_or(|path| !absolute_clean(std::path::Path::new(path)))
                 || ["certificate", "private_key"].iter().any(|field| {
                     t.config["tls"][*field]
                         .as_str()
@@ -430,14 +422,7 @@ pub fn validate(
     {
         return Err(ControlError::new("INVALID_WORKER_TEMPLATE"));
     }
-    for generated in [
-        "worker_id",
-        "listen",
-        "endpoint",
-        "database",
-        "files",
-        "token_file",
-    ] {
+    for generated in ["worker_id", "listen", "endpoint", "database", "files"] {
         if t.config.get(generated).is_some() {
             return Err(ControlError::new("GENERATED_WORKER_FIELD_IN_TEMPLATE"));
         }

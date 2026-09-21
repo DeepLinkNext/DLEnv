@@ -1,11 +1,10 @@
-"""Real unified Hub process, original authentication, actual wheels and JSONL data."""
+"""Real unified Hub process, shared access, actual wheels and JSONL data."""
 
 from copy import deepcopy
 import http.client
 import json
 import os
 from pathlib import Path
-import secrets
 import socket
 import subprocess
 import sys
@@ -44,11 +43,11 @@ from uenv.sdk import data_publication as publication
 from uenv.sdk.hub import HubClient
 publication.SHARD_BYTES = 12 * 1024 * 1024
 snapshot = publication.build_dataset_release(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3], sys.argv[4])
-publication.publish_dataset_release(HubClient(sys.argv[5], token=os.environ['UENV_HUB_TOKEN']), sys.argv[4])
+publication.publish_dataset_release(HubClient(sys.argv[5]), sys.argv[4])
 print(json.dumps(snapshot))
 """
         result = subprocess.run([sys.executable, "-c", script, str(author), json.dumps(dataset), str(source), str(bundle), self.hub.origin.geturl()],
-            env={**os.environ, "UENV_HUB_TOKEN": self.hub.token}, check=True, capture_output=True, text=True, timeout=180)
+            env={**os.environ}, check=True, capture_output=True, text=True, timeout=180)
         snapshot = json.loads(result.stdout.splitlines()[-1])
         self.assertEqual(len(snapshot["manifest"]["files"]), 4)
         self.assertEqual(self.hub.dataset_release(dataset), snapshot)
@@ -62,30 +61,7 @@ print(json.dumps(snapshot))
         self.assertEqual([row["task"]["sample_id"] for row in ordered], [str(i) for i in range(7)])
         self.assertEqual(self.hub.samples(dataset, offset=3, limit=9), ordered[3:])
 
-    def test_resumable_scoped_reader_provisioning_and_authorization(self):
-        token = secrets.token_hex(32)
-        request = dict(name="deployment-reader", secret=token, namespaces=["datasets"])
-        first = self.hub.ensure_reader_token(**request)
-        second = self.hub.ensure_reader_token(**request)
-        self.assertEqual(first, second)
-        reader = HubClient(f"http://127.0.0.1:{self.port}", token=token)
-        self.assertEqual(reader.dataset_release(self.dataset)["manifest"], self.data_manifest)
-        self.assertEqual(reader.package(self.component)[1], self.component)
-        with self.assertRaisesRegex(ValueError, "403"):
-            reader.ensure_reader_token(name="forbidden", secret=secrets.token_hex(32), namespaces=["datasets"])
-        with self.assertRaisesRegex(ValueError, "403"):
-            reader.publish_package(self.bundle, self.component)
-        with self.assertRaisesRegex(ValueError, "409"):
-            self.hub.ensure_reader_token(**{**request, "namespaces": ["agents"]})
-        with self.assertRaises(ValueError):
-            self.hub.ensure_reader_token(**{**request, "secret": "weak"})
-        with self.assertRaises(ValueError):
-            self.hub.ensure_reader_token(**{**request, "secret": secrets.token_hex(32), "namespaces": ["*"]})
-        with self.assertRaises(ValueError):
-            self.hub._json("/admin/tokens", {"name": "bad-admin", "role": "admin", "secret": secrets.token_hex(32), "namespaces": ["datasets"]})
-        outside = self.hub.ensure_reader_token(name="other-namespace", secret=secrets.token_hex(32), namespaces=["agents"])
-        with self.assertRaisesRegex(ValueError, "403"):
-            HubClient(f"http://127.0.0.1:{self.port}", token=outside["token"]).data(self.dataset)
+
 
     @classmethod
     def setUpClass(cls):
@@ -93,26 +69,21 @@ print(json.dumps(snapshot))
         cls.directory = Path(cls.temp.name)
         cls.process = None
         try:
-            secret = cls.directory / "admin.token"
-            secret.write_text(secrets.token_hex(32))
-            secret.chmod(0o600)
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 cls.port = sock.getsockname()[1]
-            cfg = cls.directory / "hub.toml"
+            cfg = cls.directory / "hub.yaml"
             cls.config_path = cfg
-            cfg.write_text(f'''[server]
-host = "127.0.0.1"
-port = {cls.port}
-[database]
-url = "sqlite://{cls.directory}/hub.db"
-[auth]
-require_token = true
-bootstrap_admin_token_file = "{secret}"
-[packages]
-artifact_dir = "{cls.directory}/files"
-[rate_limit]
-enabled = false
+            cfg.write_text(f'''# Isolated Hub integration configuration
+server:
+  host: 127.0.0.1
+  port: {cls.port}
+database:
+  url: sqlite://{cls.directory}/hub.db
+packages:
+  artifact_dir: {cls.directory}/files
+rate_limit:
+  enabled: false
 ''')
             cls.log = (cls.directory / "hub.log").open("w+")
             cls.process = subprocess.Popen(
@@ -129,7 +100,7 @@ enabled = false
                 },
             )
             cls.hub = HubClient(
-                f"http://127.0.0.1:{cls.port}", token=secret.read_text(), timeout=30
+                f"http://127.0.0.1:{cls.port}",  timeout=30
             )
             deadline = time.monotonic() + 20
             while True:
@@ -249,9 +220,9 @@ enabled = false
             paths=rewritten
         options["artifact_files"]=[str(p) for p in options.get("artifact_files",[])]
         result=subprocess.run([sys.executable,"-c",
-            "import json,os,sys; from uenv.sdk.hub import HubClient; h=HubClient(sys.argv[1],token=os.environ['UENV_HUB_TOKEN']); print(json.dumps(h.publish_dataset(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]),**json.loads(sys.argv[5]))))",
+            "import json,os,sys; from uenv.sdk.hub import HubClient; h=HubClient(sys.argv[1]); print(json.dumps(h.publish_dataset(sys.argv[2],json.loads(sys.argv[3]),json.loads(sys.argv[4]),**json.loads(sys.argv[5]))))",
             self.hub.origin.geturl(),str(author),json.dumps(dataset),json.dumps([str(p) for p in paths]),json.dumps(options)],
-            env={**os.environ,"UENV_HUB_TOKEN":self.hub.token},capture_output=True,text=True,timeout=120)
+            env={**os.environ},capture_output=True,text=True,timeout=120)
         if result.returncode: raise ValueError(result.stderr)
         return json.loads(result.stdout.splitlines()[-1])
 
@@ -292,35 +263,16 @@ enabled = false
     def test_worker_startup_installer_downloads_pinned_wheel_and_reuses_verified_cache(
         self,
     ):
-        # The same CLI is invoked by RuntimeSettings.prepare_packages for both
-        # systemd and Kubernetes Workers. No test-specific package loader.
+        # Exercise the same manifest resolver invoked by ordinary Worker startup.
         with tempfile.TemporaryDirectory(dir=self.directory) as temporary:
             rootfs = Path(temporary)
             digest = self.component["digest"].removeprefix("sha256:")
-            locations = [
-                {"component": self.component, "directory": f"/packages/{digest}"}
-            ]
-            secret = self.directory / "admin.token"
-
             def start(endpoint):
-                return subprocess.run(
-                    [
-                        sys.executable,
-                        "-I",
-                        "-m",
-                        "uenv.sdk.installation",
-                        "--rootfs",
-                        str(rootfs),
-                        "--hub",
-                        endpoint,
-                        "--token-file",
-                        str(secret),
-                    ],
-                    input=json.dumps(locations),
-                    text=True,
-                    capture_output=True,
-                    timeout=60,
-                )
+                return subprocess.run([sys.executable, "-m", "uenv.sdk.component_registry"],
+                    input=json.dumps({"operation":"installed", "rootfs":str(rootfs), "backend":{},
+                        "components":{"datasets":[self.dataset]},
+                        "hub":{"endpoint":endpoint}}),
+                    text=True, capture_output=True, timeout=60)
 
             first = start(f"http://127.0.0.1:{self.port}")
             self.assertEqual(first.returncode, 0, first.stderr)
@@ -340,6 +292,9 @@ enabled = false
             self.assertNotEqual(corrupt.returncode, 0)
 
     def test_data_selection_order_pagination_and_bridge_preparation(self):
+        agent_bundle = self.directory / "plain-agent-release"
+        agent = build_release(ROOT / "packages/agents/plain_agent", agent_bundle)
+        self.hub.publish_package(agent_bundle, agent)
         registry = SchemaRegistry.bundled()
         self.assertEqual(
             self.hub.samples(self.dataset, sample_ids=["b", "a"], registry=registry),
@@ -356,6 +311,7 @@ enabled = false
                 ROOT / "tests/fixtures/contracts/episodes/gsm8k/batch_request.json"
             ).read_bytes()
         )["run_spec"]
+        run["agent"]["implementation"] = agent
         with UEnvClient(
             registry=registry, channel=grpc.insecure_channel("127.0.0.1:1")
         ) as bridge:
@@ -445,7 +401,7 @@ enabled = false
         self.assertEqual(second["releases"][0]["dataset"]["revision"], "2")
         self.assertNotIn("next_offset", second)
 
-    def test_dataset_discovery_filters_permissions_before_pagination_and_counts_rows(
+    def test_shared_dataset_discovery_paginates_all_namespaces_and_counts_rows(
         self,
     ):
         for identity in ("browse/a", "browse/b", "hidden/browse-secret"):
@@ -464,40 +420,31 @@ enabled = false
             path.write_bytes(b"".join(canonical_bytes(row) + b"\n" for row in rows))
             for _ in range(2):
                 self.publish_rows(dataset, [path], schemas=self.schemas)
-        token = self.hub._json(
-            "/admin/tokens",
-            dict(
-                name="browse-reader",
-                owner="test",
-                role="reader",
-                namespaces=["browse"],
-                expires_at=None,
-            ),
-        )
-        reader = HubClient(self.hub.origin.geturl(), token=token["token"])
-        first = reader.list_datasets(limit=1)
+        reader = HubClient(self.hub.origin.geturl())
+        first = reader.list_datasets(search="browse", limit=1)
         self.assertEqual(first["datasets"][0]["dataset"]["id"], "browse/a")
         self.assertEqual(first["datasets"][0]["sample_count"], 2)
-        second = reader.list_datasets(offset=first["next_offset"], limit=1)
+        second = reader.list_datasets(search="browse", offset=first["next_offset"], limit=1)
         self.assertEqual(second["datasets"][0]["dataset"]["id"], "browse/b")
-        self.assertNotIn("next_offset", second)
+        third = reader.list_datasets(search="browse", offset=second["next_offset"], limit=1)
+        self.assertEqual(third["datasets"][0]["dataset"]["id"], "hidden/browse-secret")
+        self.assertNotIn("next_offset", third)
         self.assertEqual(reader.list_datasets(search="%")["datasets"], [])
-        self.assertEqual(reader.list_datasets(search="SECRET")["datasets"], [])
+        self.assertEqual(len(reader.list_datasets(search="SECRET")["datasets"]), 1)
         self.assertEqual(
             reader.list_datasets(search="BROWSE/A")["datasets"], first["datasets"]
         )
-        with self.assertRaisesRegex(ValueError, "HUB_HTTP_403"):
-            reader.list_datasets(id="hidden/browse-secret")
+        self.assertEqual(len(reader.list_datasets(id="hidden/browse-secret")["datasets"]), 1)
         with self.assertRaisesRegex(ValueError, "HUB_HTTP_422"):
             reader._json("/data/list", dict(offset=-1, limit=1))
 
-    def test_training_cache_reuses_verified_files_repairs_damage_and_checks_authorization(
+    def test_training_cache_reuses_verified_files_repairs_damage_and_preserves_integrity(
         self,
     ):
         from unittest.mock import patch
 
         cache = self.directory / "training-cache"
-        hub = HubClient(self.hub.origin.geturl(), token=self.hub.token, cache=cache)
+        hub = HubClient(self.hub.origin.geturl(),  cache=cache)
         with patch.object(hub, "_download", wraps=hub._download) as download:
             hub.prefetch_data(self.dataset)
             initial = download.call_count
@@ -509,22 +456,8 @@ enabled = false
             (cache / reference["digest"].removeprefix("sha256:")).write_bytes(b"broken")
             self.assertEqual(list(hub.iter_samples(self.dataset)), self.rows)
             self.assertEqual(download.call_count, initial + 1)
-        # Cached private bytes do not grant a new token permission to read them.
-        info = self.hub._json(
-            "/admin/tokens",
-            dict(
-                name="cache-reader",
-                owner="test",
-                role="reader",
-                namespaces=["elsewhere"],
-                expires_at=None,
-            ),
-        )
-        reader = HubClient(self.hub.origin.geturl(), token=info["token"], cache=cache)
-        with self.assertRaisesRegex(ValueError, "HUB_HTTP_403"):
-            list(reader.iter_samples(self.dataset))
-        with self.assertRaisesRegex(ValueError, "HUB_HTTP_403"):
-            reader.list_releases("data", self.dataset["id"])
+        reader = HubClient(self.hub.origin.geturl(), cache=cache)
+        self.assertEqual(list(reader.iter_samples(self.dataset)), self.rows)
 
     def test_author_cli_publishes_raw_data_then_prefetches_and_streams_it(self):
         dataset = {**self.dataset, "id": "datasets/cli-author"}
@@ -546,7 +479,7 @@ enabled = false
                     "--hub",
                     self.hub.origin.geturl(),
                 ],
-                env={**os.environ, "UENV_HUB_TOKEN": self.hub.token},
+                env={**os.environ},
                 text=True,
                 capture_output=True,
                 timeout=120,
@@ -711,7 +644,7 @@ enabled = false
         ]
         result = subprocess.run(
             args,
-            env={**os.environ, "UENV_HUB_TOKEN": self.hub.token},
+            env={**os.environ},
             capture_output=True,
             text=True,
             timeout=120,
@@ -837,7 +770,7 @@ enabled = false
         with self.assertRaisesRegex(ValueError,"HUB_HTTP_422"):
             self.hub.publish_data(self.dataset,[self.samples_path],dataset_package=self.component,execution_index=index,schemas=self.schemas)
 
-    def test_restart_keeps_fixed_versions_indices_and_token_permissions(self):
+    def test_restart_keeps_fixed_versions_indices_without_credentials(self):
         cls = type(self)
         cls.process.terminate()
         cls.process.wait(10)
@@ -877,7 +810,6 @@ enabled = false
             self.assertEqual(
                 tables,
                 {
-                    "api_tokens",
                     "audit_log",
                     "unified_uploads",
                     "unified_releases",
@@ -886,24 +818,6 @@ enabled = false
             )
         self.assertFalse((self.directory / "import").exists())
 
-    def test_scoped_tokens_cannot_read_other_namespace_or_publish(self):
-        info = self.hub._json(
-            "/admin/tokens",
-            {
-                "name": "reader",
-                "owner": "test",
-                "role": "reader",
-                "namespaces": ["other"],
-                "expires_at": None,
-            },
-        )
-        reader = HubClient(f"http://127.0.0.1:{self.port}", token=info["token"])
-        with self.assertRaisesRegex(ValueError, "HUB_HTTP_403"):
-            reader.samples(self.dataset)
-        with self.assertRaisesRegex(ValueError, "HUB_HTTP_403"):
-            reader.package(self.component)
-        with self.assertRaisesRegex(ValueError, "HUB_HTTP_403"):
-            reader.upload(self.samples_path)
 
     def test_missing_selection_tampering_and_legacy_route_rejected(self):
         with self.assertRaisesRegex(ValueError, "HUB_HTTP_404"):
@@ -1033,7 +947,7 @@ enabled = false
                 "--cache",
                 str(self.directory / "cli-cache"),
             ],
-            env={**os.environ, "UENV_HUB_TOKEN": self.hub.token},
+            env={**os.environ},
             capture_output=True,
             text=True,
             check=True,
@@ -1056,7 +970,7 @@ enabled = false
                 "--hub",
                 self.hub.origin.geturl(),
             ],
-            env={**os.environ, "UENV_HUB_TOKEN": self.hub.token},
+            env={**os.environ},
             capture_output=True,
             text=True,
             check=True,

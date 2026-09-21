@@ -4,6 +4,7 @@ pub use uenv_contracts::ControlError;
 pub use uenv_contracts::Result;
 pub mod catalog;
 pub mod catalog_loader;
+pub mod configuration;
 pub mod lease;
 pub mod ports;
 pub mod references;

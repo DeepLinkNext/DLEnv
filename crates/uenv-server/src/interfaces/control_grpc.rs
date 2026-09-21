@@ -1,4 +1,4 @@
-//! Authentication/decoding only; application modules own state transitions.
+//! Worker identity/decoding only; application modules own state transitions.
 pub use crate::application::control_plane::ControlPlane;
 use std::sync::Arc;
 use tonic::Request;
@@ -28,14 +28,14 @@ impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
         &self,
         request: Request<pb::AttemptFileRequest>,
     ) -> Result<Response<Self::ReadInputFileStream>, Status> {
-        let worker = self.0.identify(request.metadata())?;
+        let worker = self.0.worker_id(request.metadata())?;
         super::file_grpc::read_input(self.0.application.clone(), worker, request.into_inner())
     }
     async fn upload_result_file(
         &self,
         request: Request<tonic::Streaming<pb::AttemptFileChunk>>,
     ) -> Result<Response<pb::Ack>, Status> {
-        let worker = self.0.identify(request.metadata())?;
+        let worker = self.0.worker_id(request.metadata())?;
         super::file_grpc::upload_result(self.0.application.clone(), worker, request.into_inner())
             .await
     }
@@ -43,7 +43,7 @@ impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
         &self,
         request: Request<pb::WorkerRegistration>,
     ) -> Result<Response<pb::Ack>, Status> {
-        let id = self.0.identify(request.metadata())?;
+        let id = self.0.worker_id(request.metadata())?;
         let registration = wire::to_json(
             "WorkerRegistration",
             request.get_ref(),
@@ -60,7 +60,7 @@ impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
         &self,
         request: Request<pb::Heartbeat>,
     ) -> Result<Response<pb::Ack>, Status> {
-        let id = self.0.identify(request.metadata())?;
+        let id = self.0.worker_id(request.metadata())?;
         let value = wire::to_json("Heartbeat", request.get_ref(), &self.0.application.schema)
             .map_err(status)?;
         if value["worker_id"] != id {
@@ -76,7 +76,7 @@ impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
         &self,
         request: Request<pb::CleanupConfirmation>,
     ) -> Result<Response<pb::Ack>, Status> {
-        let id = self.0.identify(request.metadata())?;
+        let id = self.0.worker_id(request.metadata())?;
         let value = wire::to_json(
             "CleanupConfirmation",
             request.get_ref(),
@@ -93,7 +93,7 @@ impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
         &self,
         request: Request<pb::ResultReport>,
     ) -> Result<Response<pb::Ack>, Status> {
-        let id = self.0.identify(request.metadata())?;
+        let id = self.0.worker_id(request.metadata())?;
         let app = self.0.application.clone();
         let message = request.into_inner();
         tokio::task::spawn_blocking(move || {

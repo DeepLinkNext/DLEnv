@@ -310,8 +310,6 @@ pub mod protocol {
 
 pub mod wire;
 
-pub mod auth;
-
 mod canonical_json;
 
 pub fn same_json(a: &Value, b: &Value) -> Result<bool> {

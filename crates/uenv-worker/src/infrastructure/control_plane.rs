@@ -8,33 +8,31 @@ use uenv_contracts::{ContractSchema, ControlError, Result, protocol as pb, wire}
 
 pub struct ControlPlaneClient {
     endpoint: String,
-    token: String,
+    worker_id: String,
     schema: Arc<ContractSchema>,
 }
 impl ControlPlaneClient {
-    pub fn new(endpoint: String, token: String, schema: Arc<ContractSchema>) -> Self {
+    pub fn new(endpoint: String, worker_id: String, schema: Arc<ContractSchema>) -> Self {
         Self {
             endpoint,
-            token,
+            worker_id,
             schema,
         }
     }
-    fn request<T>(&self, message: T) -> Result<Request<T>> {
+    fn request<T>(&self, message: T) -> Request<T> {
         let mut request = Request::new(message);
-        request.metadata_mut().insert(
-            "authorization",
-            format!("Bearer {}", self.token)
-                .parse()
-                .map_err(|_| ControlError::new("INVALID_WORKER_TOKEN"))?,
+        request.metadata_mut().insert_bin(
+            "x-uenv-worker-id-bin",
+            tonic::metadata::MetadataValue::from_bytes(self.worker_id.as_bytes()),
         );
-        Ok(request)
+        request
     }
     async fn connect(
         &self,
     ) -> Result<
         pb::control_plane_service_client::ControlPlaneServiceClient<tonic::transport::Channel>,
     > {
-        let channel = tonic::transport::Endpoint::from_shared(self.endpoint.clone())
+        let channel = uenv_common::configuration::grpc_endpoint(self.endpoint.clone())
             .map_err(|_| ControlError::new("INVALID_SERVER_ENDPOINT"))?
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(5))
@@ -57,7 +55,7 @@ impl WorkerServer for ControlPlaneClient {
     async fn download_inputs(&self, dispatch: &Value, files: &Path) -> Result<()> {
         file_client::download_inputs(
             &self.endpoint,
-            &self.token,
+            &self.worker_id,
             files.to_path_buf(),
             dispatch,
             &self.schema,
@@ -83,15 +81,11 @@ impl WorkerServer for ControlPlaneClient {
                 "WorkerRegistration",
                 registration,
                 &self.schema,
-            )?)?)
+            )?))
             .await
             .map_err(transport_error)?;
         client
-            .worker_heartbeat(self.request(wire::from_json(
-                "Heartbeat",
-                heartbeat,
-                &self.schema,
-            )?)?)
+            .worker_heartbeat(self.request(wire::from_json("Heartbeat", heartbeat, &self.schema)?))
             .await
             .map_err(transport_error)?;
         Ok(())
@@ -103,7 +97,7 @@ impl WorkerServer for ControlPlaneClient {
                 "CleanupConfirmation",
                 confirmation,
                 &self.schema,
-            )?)?)
+            )?))
             .await
             .map_err(transport_error)?
             .into_inner()
@@ -116,7 +110,7 @@ impl WorkerServer for ControlPlaneClient {
             .map_err(transport_error)?;
         file_client::upload_result_files(
             &mut client,
-            &self.token,
+            &self.worker_id,
             files.to_path_buf(),
             report,
             self.schema.clone(),
@@ -124,7 +118,7 @@ impl WorkerServer for ControlPlaneClient {
         .await
         .map_err(transport_error)?;
         Ok(client
-            .report_result(self.request(wire::from_json("ResultReport", report, &self.schema)?)?)
+            .report_result(self.request(wire::from_json("ResultReport", report, &self.schema)?))
             .await
             .map_err(transport_error)?
             .into_inner()

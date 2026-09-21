@@ -32,7 +32,8 @@ fn read(path: impl AsRef<Path>) -> Value {
 #[test]
 fn unsupported_model_transport_retries_fail_at_submission() {
     let schema = ContractSchema::bundled();
-    let mut batch = read(design_root().join("tests/fixtures/contracts/episodes/gsm8k/batch_request.json"));
+    let mut batch =
+        read(design_root().join("tests/fixtures/contracts/episodes/gsm8k/batch_request.json"));
     batch["run_spec"]["model"]["max_transport_retries"] = json!(1);
     let error = validate_batch_submission(&batch, None, &schema).unwrap_err();
     assert_eq!(error.code, "UNSUPPORTED_MODEL_TRANSPORT_RETRIES");
