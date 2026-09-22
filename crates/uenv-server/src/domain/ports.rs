@@ -43,6 +43,8 @@ pub trait EpisodeRepository: Send {
         attempt_id: u64,
     ) -> Result<std::collections::BTreeSet<Vec<u8>>>;
     fn verify_report_worker(&self, worker_id: &str, report: &Value) -> Result<()>;
+    /// Original dispatch supplies the pinned component schemas for result validation.
+    fn attempt_dispatch(&self, episode_id: &str, attempt_id: u64) -> Result<Value>;
     fn attempt_result(&self, episode_id: &str, attempt_id: u64) -> Result<Value>;
     fn trajectory_expires_at(&self, episode_id: &str, attempt_id: u64) -> Result<u64>;
     fn is_report_accepted(&self, report: &Value) -> Result<bool>;
@@ -64,50 +66,7 @@ pub trait EpisodeRepository: Send {
     fn register_worker(&mut self, worker: &Value) -> Result<bool>;
     fn heartbeat_worker(&mut self, heartbeat: &Value, now: u64) -> Result<bool>;
     fn workers(&self) -> Result<Vec<Value>>;
-    fn set_worker_draining(&mut self, id: &str, draining: bool) -> Result<bool>;
     fn queued_plans(&self, now: u64) -> Result<Vec<Value>>;
     fn next_scheduling_wakeup(&self, now: u64) -> Result<Option<u64>>;
     fn confirm_cleanup(&mut self, worker_id: &str, confirmation: &Value, now: u64) -> Result<bool>;
-}
-
-use crate::domain::deployment::*;
-pub type SharedDeploymentRepository = Arc<Mutex<Box<dyn DeploymentRepository>>>;
-pub trait DeploymentRepository: Send {
-    fn acquire(&mut self, owner: &str, now: u64) -> Result<bool>;
-    fn release(&mut self, owner: &str) -> Result<()>;
-    fn instances(&self) -> Result<Vec<ManagedWorker>>;
-    fn demand_since(&mut self, owner: &str, needed: bool, now: u64) -> Result<Option<u64>>;
-    fn reserve_launch(
-        &mut self,
-        owner: &str,
-        settings: &AutoscalingSettings,
-        configuration: &DeploymentConfiguration,
-        capacity: &[ProvisioningCapacity],
-        registration: &Value,
-        now: u64,
-    ) -> Result<Option<ManagedWorker>>;
-    fn update(&mut self, owner: &str, instance: &ManagedWorker, now: u64) -> Result<()>;
-    fn begin_drain(
-        &mut self,
-        owner: &str,
-        worker_id: &str,
-        min_workers: usize,
-        now: u64,
-    ) -> Result<bool>;
-}
-#[tonic::async_trait]
-pub trait WorkerProvisioner: Send + Sync {
-    /// Provider-specific capacity observations. Kubernetes returns an empty list
-    /// because node placement and admission belong to Kubernetes Scheduler.
-    async fn provisioning_capacity(&self) -> Result<Vec<ProvisioningCapacity>>;
-    async fn observe(&self, instance: &ManagedWorker) -> Result<WorkerDeploymentObservation>;
-    async fn ensure_running(&self, instance: &ManagedWorker)
-    -> Result<WorkerDeploymentObservation>;
-    async fn ensure_stopped(&self, instance: &ManagedWorker)
-    -> Result<WorkerDeploymentObservation>;
-}
-
-#[tonic::async_trait]
-pub trait WorkerControl: Send + Sync {
-    async fn drain(&self, worker_id: &str, endpoint: &str) -> Result<bool>;
 }

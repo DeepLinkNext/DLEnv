@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 import math
 from uuid import NAMESPACE_URL, uuid5
+from pathlib import Path
 
 
 def evaluate_prepared(client, prepared, *, batch_size=100, output=None, timeout=600):
@@ -16,6 +17,8 @@ def evaluate_prepared(client, prepared, *, batch_size=100, output=None, timeout=
         raise ValueError("batch_size must be a positive integer")
     client.registry.validate("BatchRequest", prepared)
     counts, rewards, score_errors = Counter(), [], 0
+    if output is not None:
+        Path(output).parent.mkdir(parents=True, exist_ok=True)
     stream = open(output, "x", encoding="utf-8") if output is not None else None
     try:
         episodes = prepared["episodes"]

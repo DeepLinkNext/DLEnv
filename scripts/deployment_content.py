@@ -45,15 +45,6 @@ def selected_components(release, components, installation_root=None):
     return result
 
 
-def assemble(release, rootfs, components, installation_root=None, hub=None):
-    from uenv.sdk.component_registry import install_components
-    from uenv.sdk.hub import HubClient
-    selected = selected_components(release, components, installation_root)
-    client = HubClient(hub["endpoint"]) if hub else None
-    install_components(selected, rootfs, client)
-    return {"packages_installed": "passed"}
-
-
 def initialize_hub(release, endpoint, *, publish, components, installation_root=None):
     from uenv.sdk.hub import HubClient
     from uenv.sdk.component_registry import identity, Publications, selection_catalog
@@ -82,8 +73,8 @@ def drain(config, timeout):
     from urllib.parse import urlsplit
     from uenv.v1 import services_pb2 as pb, services_pb2_grpc as rpc
     endpoint = urlsplit(config["endpoint"])
-    if endpoint.scheme not in {"http", "https"} or (endpoint.scheme == "http" and endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}):
-        raise ValueError("Remote Worker maintenance requires TLS")
+    if endpoint.scheme not in {"http", "https"} or not endpoint.hostname or endpoint.username or endpoint.password or endpoint.path not in {"", "/"} or endpoint.query or endpoint.fragment:
+        raise ValueError("Worker endpoint must be an HTTP(S) origin")
     channel = grpc.secure_channel(endpoint.netloc, grpc.ssl_channel_credentials(root_certificates=grpc_roots())) if endpoint.scheme == "https" else grpc.insecure_channel(endpoint.netloc)
     with channel:
         worker = rpc.WorkerServiceStub(channel)
@@ -152,7 +143,7 @@ def verify_workers(metrics, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("assemble", "hub", "drain", "configurations", "read-yaml", "health", "workers"))
+    parser.add_argument("operation", choices=("components", "hub", "drain", "configurations", "read-yaml", "health", "workers"))
     args = parser.parse_args()
     request = json.load(sys.stdin)
     if args.operation == "workers":
@@ -169,8 +160,15 @@ def main():
             raise ValueError("Each service configuration must be a YAML mapping")
     elif args.operation == "read-yaml":
         result = yaml.safe_load(Path(request["path"]).read_text(encoding="utf-8"))
-    elif args.operation == "assemble":
-        result = assemble(Path(request["release"]), Path(request["rootfs"]), request["components"], request.get("installation_root"), request.get("hub"))
+    elif args.operation == "components":
+        # Inspect the current declaration without downloads or stale probe reports.
+        config = request["config"]
+        runtime = config["runtime"]
+        root = Path(request["installation_root"])
+        names = (["process"] if runtime.get("process_profiles") else []) + [name for name in ("docker", "podman") if runtime.get(name)]
+        from uenv.sdk.component_registry import builtin_backends, installed_components
+        backend = builtin_backends(names)
+        result = installed_components(config["components"], root / runtime["platform_rootfs"], backend)["metadata"]
     elif args.operation == "hub":
         result = initialize_hub(Path(request["release"]), request["endpoint"],
             publish=request.get("publish", False), components=request["components"], installation_root=request.get("installation_root"))

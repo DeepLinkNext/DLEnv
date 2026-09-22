@@ -3,17 +3,18 @@
 import argparse
 import json
 import sys
-import os
 from pathlib import Path
 
 from uenv.sdk import SchemaRegistry
 from uenv.sdk.package_loader import load_yaml
 from .client import UEnvClient
+from .client_settings import load_client_settings
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Submit and manage unified UEnv runs")
-    parser.add_argument("--endpoint", required=True)
+    parser.add_argument("--config", type=Path, help="Client connection YAML")
+    parser.add_argument("--endpoint")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--run", type=Path)
     action.add_argument(
@@ -61,6 +62,12 @@ def main(argv=None):
         parser.error("--output and --batch-size require --run and --wait")
     if args.batch_size is not None and args.batch_size < 1:
         parser.error("--batch-size must be positive")
+    try:
+        connection = load_client_settings(args.config, server=args.endpoint, hub=args.hub_endpoint,
+            require_hub=bool(args.run))
+    except ValueError as error:
+        parser.error(str(error))
+    args.endpoint = connection.server
     if args.status is not None or args.cancel_run is not None:
         if any(
             (
@@ -126,9 +133,9 @@ def main(argv=None):
     embedded_hub = inline_dataset and not args.raw_package
     if embedded_hub and args.samples:
         parser.error("dataset in --run cannot be combined with --samples unless --raw-package is used")
-    hub_endpoint = args.hub_endpoint or os.environ.get("UENV_HUB_URL")
+    hub_endpoint = connection.hub
     if not hub_endpoint:
-        parser.error("Task preparation requires --hub-endpoint or UENV_HUB_URL")
+        parser.error("Task preparation requires a Hub address")
     if not (args.samples or args.hub_selection or embedded_hub):
         parser.error("--run requires an inline Hub dataset or --samples")
     registry = SchemaRegistry.bundled()

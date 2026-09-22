@@ -10,7 +10,6 @@ pub struct WorkerRegistry {
     repository: SharedEpisodeRepository,
     schema: Arc<ContractSchema>,
     changed: Arc<Notify>,
-    managed: Option<crate::domain::ports::SharedDeploymentRepository>,
 }
 impl WorkerRegistry {
     pub fn new(
@@ -22,30 +21,10 @@ impl WorkerRegistry {
             repository,
             schema,
             changed,
-            managed: None,
         }
-    }
-    pub fn with_managed(
-        mut self,
-        repository: crate::domain::ports::SharedDeploymentRepository,
-    ) -> Self {
-        self.managed = Some(repository);
-        self
     }
     pub fn register(&self, value: &Value) -> Result<()> {
         self.schema.validate("WorkerRegistration", value)?;
-        if let Some(repo) = &self.managed {
-            let instances = repo
-                .lock()
-                .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-                .instances()?;
-            if let Some(i) = instances.iter().find(|i| i.worker_id == value["worker_id"])
-                && (i.state == crate::domain::deployment::InstanceState::Stopped
-                    || !uenv_contracts::same_json(value, &i.registration)?)
-            {
-                return Err(ControlError::new("MANAGED_WORKER_REGISTRATION_MISMATCH"));
-            }
-        }
         let changed = self
             .repository
             .lock()
@@ -73,16 +52,5 @@ impl WorkerRegistry {
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
             .workers()
-    }
-    pub fn set_draining(&self, id: &str, value: bool) -> Result<()> {
-        if self
-            .repository
-            .lock()
-            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .set_worker_draining(id, value)?
-        {
-            self.changed.notify_one();
-        }
-        Ok(())
     }
 }

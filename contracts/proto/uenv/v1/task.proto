@@ -9,7 +9,7 @@ message DatasetRef {
   option (message_rule) = "{\"description\":\"【功能：数据集版本定位】数据来源身份\",\"additionalProperties\":false}";
   optional string id = 1 [json_name = "id", (required) = true, (field_rule) = "{\"description\":\"【功能：数据集版本定位】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string revision = 2 [json_name = "revision", (required) = true, (field_rule) = "{\"description\":\"【功能：数据集版本定位】不可变数据版本或内容 digest\"}"];
-  optional string split = 3 [json_name = "split", (required) = true, (field_rule) = "{\"description\":\"【功能：数据集版本定位】数据划分名\"}"];
+  optional string split = 3 [json_name = "split", (required) = true, (field_rule) = "{\"description\":\"【功能：数据集版本定位】实际数据划分名，如 train、test；不接受 all\",\"minLength\":1,\"not\":{\"const\":\"all\"}}"];
   optional string subset = 4 [json_name = "subset", (required) = true, (field_rule) = "{\"description\":\"【功能：数据集版本定位】数据子集名；无子集为空\"}"];
 }
 

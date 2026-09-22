@@ -15,7 +15,7 @@ if (ROOT / "runtime/controller-deps").is_dir():
     sys.path.insert(0, str(ROOT / "runtime/controller-deps"))
 from deployment_cluster_config import load_cluster, effective_configs, check_host_layout
 from deployment_content import yaml
-from deploy_local import atomic, write_json, deployment_lock
+from deploy_local import atomic, write_json, deployment_lock, configuration_changes
 from install_release import release_directory, validate_release
 from release_files import file_digest, payload_files
 from deployment_ssh import connection
@@ -107,7 +107,8 @@ def upload_node(client, node, stage, cluster, archive, folder):
         {
             "endpoints": {
                 role: cluster.endpoint(role) for role in node.roles if role != "worker"
-            }
+            },
+            "client": {role: cluster.endpoint(role) for role in ("server", "hub")}
         },
     )
     files["node.json"] = info
@@ -181,10 +182,14 @@ sys.path.insert(0,str(release/'scripts'))
 from deploy_local import read,check_units,check_configuration,content,check_services
 from release_files import file_digest
 state=read(home/'deployment-state.json')
+if state.get('configuration_update'):
+ print(json.dumps({'configuration_update':state['configuration_update']}));sys.exit(0)
 check_units(state); check_configuration(state)
 result={'step':state.get('current_step'), 'release':file_digest(release/'SHA256SUMS'),
         'configs':content(release,'configurations',{'directory':str(home/'config'),'roles':list(state['units'])})}
-if result['step']=='complete':result['report']=check_services(home,state)
+if result['step']=='complete':
+ try:result['report']=check_services(home,state)
+ except Exception as error:result['health_error']=str(error)
 print(json.dumps(result))
 """
     output = client.run([
@@ -193,6 +198,41 @@ print(json.dumps(result))
         "uenv-inspect", node.install_dir, code,
     ], root=True)
     return json.loads(output)
+
+
+def recover_node_configuration(client, node):
+    code = """import sys
+from pathlib import Path
+home=Path(sys.argv[1]);sys.path.insert(0,str(home/'current/scripts'))
+from deploy_local import read,recover_configuration,deployment_lock
+with deployment_lock(home):
+ state=read(home/'deployment-state.json')
+ if state.get('configuration_update'):recover_configuration(home,state)
+"""
+    client.run([node.install_dir + "/current/venv/bin/python", "-I", "-B", "-c", code, node.install_dir], root=True, timeout=None)
+
+
+def update_node_configuration(client, node, expected, desired, *, check_only=False, worker_paused=False):
+    code = """import json,sys
+from pathlib import Path
+home=Path(sys.argv[1]);sys.path.insert(0,str(home/'current/scripts'))
+from deploy_local import update_configuration
+print(json.dumps(update_configuration(home,**json.load(sys.stdin))))
+"""
+    return json.loads(client.run([node.install_dir + "/current/venv/bin/python", "-I", "-B", "-c", code, node.install_dir],
+        input=json.dumps({"expected": expected, "desired": desired, "check_only": check_only, "worker_paused": worker_paused}),
+        root=True, timeout=None))
+
+
+def maintain_worker_node(client, node, *, resume=False):
+    code = """import json,sys
+from pathlib import Path
+home=Path(sys.argv[1]);sys.path.insert(0,str(home/'current/scripts'))
+from deploy_local import worker_maintenance
+print(json.dumps(worker_maintenance(home,**json.load(sys.stdin))))
+"""
+    return json.loads(client.run([node.install_dir + "/current/venv/bin/python", "-I", "-B", "-c", code, node.install_dir],
+        input=json.dumps({"resume": resume}), root=True, timeout=None))
 
 
 def host_inventory(client, node):
@@ -234,6 +274,7 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
     if old.exists():
         previous = json.loads(old.read_text())
         report["nodes"] = previous.get("nodes", {}).copy()
+        report["paused_workers"] = previous.get("paused_workers", []).copy()
         if set(previous.get("nodes", {})) - set(n.name for n in cluster.nodes):
             raise ValueError("Removing nodes requires explicit maintenance; retained")
         for node in cluster.nodes:
@@ -255,26 +296,57 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
                         known_hosts=state_dir / "known_hosts",
                     )
                 )
+            observed = {n.name: installed_node(clients[n.name], n) for n in cluster.nodes}
+            for node in cluster.nodes:
+                if observed[node.name] and observed[node.name].get("configuration_update"):
+                    if check:
+                        raise ValueError("Configuration update was interrupted; repeat the install command to recover")
+                    recover_node_configuration(clients[node.name], node)
+                    observed[node.name] = installed_node(clients[node.name], node)
+            # A previous controller interruption can leave intentionally paused
+            # Workers. The journal records only Workers that were ready before it.
+            if check and report.get("paused_workers"):
+                raise ValueError("An interrupted update left Workers paused; repeat the install command to recover")
+            for name in list(report.get("paused_workers", [])):
+                node = next(n for n in cluster.nodes if n.name == name)
+                maintain_worker_node(clients[name], node, resume=True)
+                observed[name] = installed_node(clients[name], node)
+                report["paused_workers"].remove(name)
+                write_json(old, report)
             pending = []
+            changed_nodes = []
+            installed_configs = {}
             verified_nodes = {}
             inventories = {n.name: host_inventory(clients[n.name], n) for n in cluster.nodes}
             check_hosts(cluster, inventories)
             for node in cluster.nodes:
-                installed = installed_node(clients[node.name], node)
+                installed = observed[node.name]
                 if installed:
-                    if installed['configs'] != effective_configs(cluster, node):
-                        raise ValueError(f"Changing installed node {node.name}/configuration requires explicit maintenance")
+                    desired = effective_configs(cluster, node)
+                    installed_configs[node.name] = installed['configs']
+                    changes = configuration_changes(installed['configs'], desired)
+                    if changes:
+                        if check or installed['step'] != 'complete':
+                            raise ValueError(f"Node {node.name}/configuration differs from the installed configuration")
+                        changed_nodes.append(node)
+                    if installed.get('health_error'):
+                        raise ValueError(installed['health_error'])
                     if not check and installed['release'] != file_digest(source / 'SHA256SUMS'):
                         raise ValueError(f"Changing installed node {node.name}/release requires explicit maintenance")
                     if installed['step'] == 'complete':
-                        verified_nodes[node.name] = installed['report']
-                        print(f"UNCHANGED {node.name}", flush=True)
+                        if node not in changed_nodes:
+                            verified_nodes[node.name] = installed['report']
+                            print(f"UNCHANGED {node.name}", flush=True)
                         continue
                 if check:
                     raise ValueError(f"Node {node.name} installation is incomplete")
                 if report['nodes'].get(node.name, {}).get('state') == 'ready':
                     raise ValueError(f"Completed node {node.name} has lost its installation; explicit maintenance required")
                 pending.append(node)
+            # Validate every proposed update before any service is stopped.
+            for node in changed_nodes:
+                update_node_configuration(clients[node.name], node, installed_configs[node.name],
+                                          effective_configs(cluster, node), check_only=True)
             if pending:
                 certificates(cluster, state_dir / "certificates")
                 for node in pending:
@@ -340,6 +412,31 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
                                 input=json.dumps(components),
                                 timeout=1800,
                             )
+            server_changes = any("server" in configuration_changes(installed_configs[n.name], effective_configs(cluster, n))
+                                 for n in changed_nodes)
+            try:
+                if server_changes:
+                    for node in [n for n in cluster.nodes if "worker" in n.roles]:
+                        report.setdefault("paused_workers", []).append(node.name)
+                        write_json(old, report)
+                        print(f"DRAIN {node.name}/worker", flush=True)
+                        maintain_worker_node(clients[node.name], node)
+                for node in sorted(changed_nodes, key=lambda n: min(("hub", "server", "worker").index(r) for r in n.roles)):
+                    print(f"UPDATE {node.name}", flush=True)
+                    update_node_configuration(clients[node.name], node, installed_configs[node.name],
+                                              effective_configs(cluster, node), worker_paused=server_changes and "worker" in node.roles)
+            finally:
+                # Keep unfinished entries in the journal if a restart fails.
+                for name in list(report.get("paused_workers", [])):
+                    node = next(n for n in cluster.nodes if n.name == name)
+                    maintain_worker_node(clients[name], node, resume=True)
+                    report["paused_workers"].remove(name)
+                    write_json(old, report)
+            for node in changed_nodes:
+                verified = installed_node(clients[node.name], node)
+                if verified.get("health_error"):
+                    raise ValueError(verified["health_error"])
+                verified_nodes[node.name] = verified["report"]
             for node in cluster.nodes:
                 if node.name in verified_nodes:
                     output = verified_nodes[node.name]

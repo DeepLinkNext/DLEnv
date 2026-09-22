@@ -1,4 +1,4 @@
-//! Trusted current capacity shared by placement and autoscaling.
+//! Trusted current capacity used by task placement.
 use serde_json::Value;
 use uenv_contracts::{Result, u64_field};
 
@@ -8,7 +8,6 @@ pub struct WorkerCapacity<'a> {
     pub allocations: Vec<Value>,
 }
 
-/// A full worker is still represented so autoscaling cannot count it again as starting.
 /// Unknown leases make resource usage unknowable and exclude the snapshot.
 pub fn current_capacity(snapshot: &Value, now: u64) -> Result<Option<WorkerCapacity<'_>>> {
     let heartbeat = &snapshot["heartbeat"];

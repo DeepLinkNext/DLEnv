@@ -6,6 +6,25 @@ from pathlib import Path
 from uenv.sdk.data_preparation import artifact_references
 
 
+def iter_run_results(client, run_id):
+    """Read saved results through the existing cursor API; never wait or cancel.
+
+    Archive after submissions stop and the run finishes for a complete record.
+    A live run can acquire further results after this snapshot.
+    """
+    client.run_status(run_id)  # Preserve RUN_NOT_FOUND instead of a successful empty archive.
+    cursor = 0
+    while True:
+        page = client.results(run_id, after_sequence=cursor)
+        if not page:
+            return
+        for event in page:
+            if event["sequence"] <= cursor or event["result"]["run_id"] != run_id:
+                raise ValueError("Result cursor or run identity mismatch")
+            cursor = event["sequence"]
+            yield event["result"]
+
+
 def export_results(client, results, output, *, attachments=False):
     """Create a new archive directory. Record partial/failed episodes independently.
 

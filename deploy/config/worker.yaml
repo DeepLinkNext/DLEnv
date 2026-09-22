@@ -1,8 +1,5 @@
 # Host paths are relative to UENV_INSTALL_ROOT. OS and sandbox paths stay absolute.
-worker_id: worker-1
 listen: 127.0.0.1:19110
-endpoint: http://127.0.0.1:19110
-server_endpoint: http://127.0.0.1:19100
 database: state/worker/worker.db
 files: state/worker/files
 epoch: 1
@@ -13,7 +10,8 @@ resource_capacity:
   memory_bytes: 4294967296
   process_limit: 256
   disk_bytes: 4294967296
-# Installation reads these declarations; Worker enables only verified selections.
+# Worker reads these declarations and prepares verified components before registration.
+# Hub 连接由集群拓扑确定；Worker 启动时获取缺失组件，校验并复用已有缓存。
 components:
   # Add datasets when preparing evaluation or training tasks.
   datasets: []
@@ -30,6 +28,8 @@ components:
       source: current/defaults/workspace
 runtime:
   python: current/venv/bin/python
+  # 安装器创建空凭据文件并设置权限；后续编辑密钥无需重启 Worker。
+  model_credentials_file: credentials/model-credentials.json
   # This path belongs to the isolated environment.
   role_python: /opt/uenv/runtime/bin/python3
   # config points to the active deployment configuration.

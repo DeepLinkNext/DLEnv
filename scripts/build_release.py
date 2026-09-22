@@ -125,7 +125,6 @@ def main(argv=None):
         for binary in (
             "uenv-server",
             "uenv-worker",
-            "uenv-deploy-agent",
             "uenv-hub",
         ):
             source = target_directory / profile / binary
@@ -230,6 +229,7 @@ def main(argv=None):
         with checksum.open("x", encoding="utf-8") as target:
             target.write(f"{file_digest(archive)}  {archive.name}\n")
     print(archive)
+    return archive
 
 
 if __name__ == "__main__":

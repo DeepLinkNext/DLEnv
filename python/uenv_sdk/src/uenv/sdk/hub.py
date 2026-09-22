@@ -45,12 +45,6 @@ class HubClient:
             or parsed.fragment
         ):
             raise ValueError("Hub endpoint must be an HTTP(S) origin")
-        if parsed.scheme == "http" and parsed.hostname not in {
-            "localhost",
-            "127.0.0.1",
-            "::1",
-        }:
-            raise ValueError("Remote Hub connections require HTTPS")
         if timeout <= 0 or publication_timeout <= 0:
             raise ValueError("Positive timeouts required")
         self.origin, self.timeout = parsed, timeout
@@ -196,7 +190,7 @@ class HubClient:
 
     def install_package(self, component, cache):
         manifest, component = self.package(component)
-        cache = Path(cache)
+        cache = Path(cache).resolve()
         cache.mkdir(parents=True, exist_ok=True)
         destination = cache / component["digest"].removeprefix("sha256:")
         if destination.exists():
@@ -237,7 +231,7 @@ class HubClient:
     def download_data_file(self, dataset, reference, destination):
         """Read an explicitly declared attachment declared in the dataset manifest."""
         manifest = self.data(dataset)
-        with self._cached_data_file(manifest, reference) as path:
+        with self.cached_data_file(manifest, reference) as path:
             with Path(destination).open("xb") as output, path.open("rb") as source:
                 shutil.copyfileobj(source, output)
 
@@ -259,7 +253,7 @@ class HubClient:
         """Digest-verified installation snapshot; no component code runs."""
         from .data_preparation import validate_dataset_releases
         manifest = self.data(dataset)
-        with self._cached_data_file(manifest, manifest["execution_index"]) as path:
+        with self.cached_data_file(manifest, manifest["execution_index"]) as path:
             index = json.loads(path.read_bytes())
         release = {"manifest":manifest, "execution_index":index}
         validate_dataset_releases([release])
@@ -317,7 +311,7 @@ class HubClient:
         }
 
     @contextmanager
-    def _cached_data_file(self, manifest, reference):
+    def cached_data_file(self, manifest, reference):
         """Cached bytes must belong to the selected manifest."""
         allowed = [
             r
@@ -336,7 +330,7 @@ class HubClient:
             return
         self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = self.cache / reference["digest"].removeprefix("sha256:")
-        if path.is_file():
+        if path.is_file() and not path.is_symlink():
             hasher, size = _file_digest(path)
             if (hasher, size) == (reference["digest"], reference["size_bytes"]):
                 yield path
@@ -354,7 +348,7 @@ class HubClient:
 
     def _register_data_schemas(self, manifest, registry):
         for reference in manifest["schemas"]:
-            with self._cached_data_file(manifest, reference) as path:
+            with self.cached_data_file(manifest, reference) as path:
                 registry.register(json.loads(path.read_bytes()))
 
     def iter_samples(self, dataset, *, registry=None):
@@ -369,7 +363,7 @@ class HubClient:
         self._register_data_schemas(manifest, registry)
         for reference in manifest["files"]:
             with (
-                self._cached_data_file(manifest, reference) as path,
+                self.cached_data_file(manifest, reference) as path,
                 path.open("rb") as stream,
             ):
                 while line := stream.readline(8 * 1024 * 1024 + 1):
@@ -390,7 +384,7 @@ class HubClient:
         )
         for key in keys:
             for reference in manifest.get(key, []):
-                with self._cached_data_file(manifest, reference):
+                with self.cached_data_file(manifest, reference):
                     pass
         return manifest
 

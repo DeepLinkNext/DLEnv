@@ -7,19 +7,22 @@
       "size_bytes": 5383031,
       "records": 1000,
       "path": "DSCodeBench.json",
-      "partition": "test"
+      "partition": "test",
+      "source_url": "https://raw.githubusercontent.com/ShuyinOuyang/DSCodeBench/e75ef26fedea7415bdffd3e1cbff95ddad89e7e2/benchmark/DSCodeBench.json"
     }
   ],
   "partitions": {
     "test": 1000
   },
-  "selections": {
-    "test": {
-      "purpose": "evaluation",
-      "count": 1000
-    }
-  },
   "raw_count": 1000,
   "accepted_count": 1000,
-  "companions": []
+  "companions": [],
+  "splits": {
+    "test": {
+      "purpose": "evaluation",
+      "count": 1000,
+      "split": "test",
+      "subset": ""
+    }
+  }
 }

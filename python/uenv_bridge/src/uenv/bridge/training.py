@@ -4,6 +4,7 @@ No rewards, token IDs, probabilities or policy versions are reconstructed here.
 The Trainer supplies its current parameter version at the moment of consumption.
 """
 
+import asyncio
 from copy import deepcopy
 import math
 
@@ -129,3 +130,73 @@ class TrainingSampleBuilder:
         if not generations or not any(any(g["loss_mask"]) for g in generations):
             raise ValueError("TRAINING_HAS_NO_LOSS_TOKENS")
         return generations
+
+
+async def iter_training_batch(
+    client, run, samples, *, current_parameter_version, tokenizer,
+    timeout=600, seed=0,
+):
+    """Yield validated (result, generations) pairs with bounded async consumption.
+
+    The caller closes with contextlib.aclosing. Early close/cancellation stops
+    the reader and cancels only this batch, including uncertain submissions.
+    Weight updates and framework conversion remain owned by the caller.
+    """
+    import threading
+    prepared = await asyncio.to_thread(client.prepare, run, samples, seed=seed)
+    if prepared["run_spec"]["purpose"] != "training":
+        raise ValueError("TRAINING_PURPOSE_REQUIRED")
+    submission = asyncio.create_task(asyncio.to_thread(client.submit_prepared, prepared))
+    stop = threading.Event()
+    reader = pending = None
+    complete = False
+    failure = None
+    sentinel = object()
+    try:
+        await asyncio.shield(submission)
+        reader = iter(client.training_results(
+            prepared, current_parameter_version=current_parameter_version,
+            tokenizer=tokenizer, timeout=timeout, stop_event=stop,
+        ))
+        while True:
+            pending = asyncio.create_task(asyncio.to_thread(next, reader, sentinel))
+            item = await asyncio.shield(pending)
+            pending = None
+            if item is sentinel:
+                complete = True
+                return
+            yield item
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        stop.set()
+        # Finish thread access before its caller closes the client channel.
+        if pending is not None:
+            try:
+                await asyncio.shield(pending)
+            except Exception:
+                pass
+        if reader is not None and hasattr(reader, "close"):
+            reader.close()
+        if not complete:
+            try:
+                await asyncio.shield(submission)
+            except Exception as error:
+                if failure is not None:
+                    failure.add_note("Submission outcome uncertain: " + type(error).__name__)
+            def cancel_batch():
+                errors = []
+                for episode in prepared["episodes"]:
+                    try:
+                        client.cancel(episode["episode_id"], reason="Trainer cancelled its rollout")
+                    except Exception as error:
+                        errors.append(type(error).__name__)
+                if errors:
+                    raise RuntimeError("Episode cancellation not confirmed: " + ", ".join(errors))
+            try:
+                await asyncio.to_thread(cancel_batch)
+            except Exception as error:
+                if failure is None or isinstance(failure, GeneratorExit):
+                    raise
+                failure.add_note(str(error))

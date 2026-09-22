@@ -61,6 +61,62 @@ class DatasetPublicationTests(unittest.TestCase):
         cls.source = fixture / "source.jsonl"
         cls.snapshot = build_dataset_release(cls.package, cls.dataset, cls.source, cls.bundle)
 
+    def test_images_share_blob_publication_and_offline_worker_cache(self):
+        from uenv.sdk.component_registry import prepare_components, builtin_backends
+        from uenv.sdk.data_preparation import validate_dataset_releases
+        image = "example/task@sha256:" + "a" * 64
+        image_id = "sha256:" + "b" * 64
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "rows.jsonl"
+            rows = [json.loads(line) for line in (self.bundle / "samples.jsonl").read_text().splitlines()]
+            for row in rows:
+                row["task"]["runtime"] = {"image": image}
+            source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            def export(engine, selected, path):
+                self.assertEqual((engine, selected), ("docker", image))
+                path.write_bytes(b"test archive")
+                return image_id
+            with patch("uenv.sdk.runtime_resources.export_image", side_effect=export) as exporter:
+                bundle = root / "bundle"
+                snapshot = build_dataset_release(self.package, self.dataset, source, bundle,
+                                                 normalized=True, image_engine="docker")
+            exporter.assert_called_once()
+            manifest = snapshot["manifest"]
+            self.assertEqual(len(manifest["images"]), 1)
+            resource = manifest["images"][0]
+            self.assertEqual(resource["image_id"], image_id)
+            self.assertIn(resource["archive"], manifest["artifacts"])
+            self.assertTrue(all(row["runtime"] == {"image": image} for row in snapshot["execution_index"]["samples"]))
+            hub = RecordingHub()
+            publish_dataset_release(hub, bundle)
+            self.assertEqual(hub.blobs[resource["archive"]["digest"]], b"test archive")
+            selection = {"datasets": [{**self.dataset, "source": str(bundle)}]}
+            backend = builtin_backends(["docker"])
+            (root / "rootfs").mkdir()
+            ready = prepare_components(selection, root / "rootfs", backend)
+            self.assertEqual(ready["images"][0]["archive"]["image_id"], image_id)
+            self.assertEqual(ready["files"], [])  # Images are not task input files.
+            cached = Path(ready["images"][0]["archive"]["path"])
+            shutil.rmtree(bundle)
+            selection["datasets"][0]["source"] = "removed-bundle"
+            with patch("uenv.sdk.hub.HubClient", side_effect=AssertionError("cached resources must remain usable offline")):
+                again = prepare_components(selection, root / "rootfs", backend, {"endpoint": "https://unused"})
+            self.assertEqual(again, ready)
+            self.assertEqual(cached.read_bytes(), b"test archive")
+            cached.unlink()
+            with patch("uenv.sdk.hub.HubClient", side_effect=AssertionError("Process does not use container archives")):
+                process = prepare_components(selection, root / "rootfs", builtin_backends(["process"]))
+            self.assertEqual(process["images"], [])
+            self.assertEqual(process["files"], [])
+            for damage in ("duplicate", "undeclared", "unused"):
+                bad = deepcopy(snapshot)
+                if damage == "duplicate": bad["manifest"]["images"].append(resource)
+                elif damage == "undeclared": bad["manifest"]["artifacts"] = []
+                else: bad["manifest"]["images"][0]["image"] = "example/other@sha256:" + "c" * 64
+                with self.subTest(damage=damage), self.assertRaises(ValueError):
+                    validate_dataset_releases([bad])
+
     def test_existing_bundle_publishes_exact_code_data_and_identity(self):
         hub = RecordingHub()
         result = publish_dataset_release(hub, self.bundle)
@@ -72,6 +128,50 @@ class DatasetPublicationTests(unittest.TestCase):
         for digest, data in hub.blobs.items():
             self.assertEqual(data, (self.bundle / "blobs" / digest.removeprefix("sha256:")).read_bytes())
         self.assertEqual((hub.events[0], hub.events[-1]), ("package", "manifest"))
+
+    def test_real_hub_shares_code_between_splits_and_rejects_all(self):
+        import os
+        from tests.dataset_fixtures import publication_hub
+        binary = Path(os.environ.get("UENV_SERVICE_BIN_DIR", ROOT / "target/debug")) / "uenv-hub"
+        if not binary.is_file():
+            self.skipTest("Requires actual Hub binary")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            train = {**self.dataset, "split": "train"}
+            second = build_dataset_release(self.package, train, self.source, root / "splits/train/bundle",
+                implementation_release=self.bundle / "release")
+            shutil.copytree(self.bundle, root / "splits/test/bundle")
+            spec = importlib.util.spec_from_file_location("full_dataset_publication", ROOT / "examples/datasets/full_dataset.py")
+            example = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(example)
+            example.write(root / "report.json", {"publications": {
+                "train": {"purpose": "training", "count": len(second["execution_index"]["samples"]), "dataset": train},
+                "test": {"purpose": "evaluation", "count": len(self.snapshot["execution_index"]["samples"]), "dataset": self.dataset},
+            }})
+            with publication_hub(root, binary) as hub:
+                with patch("uenv.bridge.client_settings.load_client_settings", return_value=Namespace(hub=hub.origin.geturl())), patch("sys.stdout", new_callable=io.StringIO):
+                    example.publish(Namespace(prepared=root))
+                publish_dataset_release(hub, self.bundle)
+                self.assertEqual(hub.dataset_release(train), second)
+                self.assertEqual(hub.dataset_release(self.dataset), self.snapshot)
+                self.assertEqual(second["manifest"]["dataset_package"], self.snapshot["manifest"]["dataset_package"])
+                for dataset in [self.dataset, train]:
+                    rows = hub.samples(dataset)
+                    self.assertTrue(rows)
+                    self.assertTrue(all(row["task"]["dataset"] == dataset for row in rows))
+                invalid = deepcopy(self.snapshot["manifest"])
+                invalid["dataset"]["split"] = "all"
+                # Bypass client validation here to exercise the actual Hub boundary.
+                import http.client
+                connection = http.client.HTTPConnection(hub.origin.hostname, hub.origin.port, timeout=10)
+                try:
+                    for route, payload in [("/data/publish", invalid), ("/data/resolve", invalid["dataset"])]:
+                        connection.request("POST", "/api/v1" + route, json.dumps(payload), {"Content-Type":"application/json"})
+                        response = connection.getresponse()
+                        response.read()
+                        self.assertIn(response.status, [400, 422])
+                finally:
+                    connection.close()
 
     def test_invalid_bundle_is_rejected_before_any_hub_write(self):
         for damage in ("samples", "index", "schema", "wheel", "snapshot"):
@@ -125,9 +225,9 @@ class DatasetPublicationTests(unittest.TestCase):
             self.assertEqual(hub.dataset_release(self.dataset), result)
 
     def test_size_limits_reject_before_hub_writes(self):
-        with patch("uenv.sdk.data_publication.MAX_FILE_BYTES", 1):
+        with patch("uenv.sdk.data_publication.MAX_JSON_BYTES", 1):
             hub = RecordingHub()
-            with self.assertRaisesRegex(ValueError, "BLOB_TOO_LARGE"):
+            with self.assertRaisesRegex(ValueError, "JSON_FILE_TOO_LARGE"):
                 publish_dataset_release(hub, self.bundle)
             self.assertEqual(hub.events, [])
         with tempfile.TemporaryDirectory() as temp, patch("uenv.sdk.data_publication.MAX_SAMPLE_BYTES", 1):
@@ -153,7 +253,9 @@ class DatasetPublicationTests(unittest.TestCase):
         for staging in ("changed", "missing"):
             with self.subTest(staging=staging), tempfile.TemporaryDirectory() as temp:
                 prepared = Path(temp)
-                shutil.copytree(self.bundle, prepared / "bundle")
+                shutil.copytree(self.bundle, prepared / "splits/test/bundle")
+                example.write(prepared / "report.json", {"publications": {"test": {
+                    "purpose": "evaluation", "count": len(self.snapshot["execution_index"]["samples"]), "dataset": self.dataset}}})
                 if staging == "changed":
                     rows = [json.loads(line) for line in (self.bundle / "samples.jsonl").read_bytes().splitlines()]
                     rows[0]["private_data"]["data"]["answer"] = "999"
@@ -163,14 +265,24 @@ class DatasetPublicationTests(unittest.TestCase):
                     (prepared / "artifacts").mkdir()
                     (prepared / "artifacts/extra.txt").write_text("unverified")
                 hub = RecordingHub()
-                with patch("uenv.sdk.hub.HubClient", return_value=hub), patch.dict(
-                    "os.environ", {"UENV_HUB_URL": "https://unused.invalid"}
-                ), patch("sys.stdout", new_callable=io.StringIO) as output:
+                with patch("uenv.sdk.hub.HubClient", return_value=hub), patch("uenv.bridge.client_settings.load_client_settings", return_value=Namespace(hub="https://unused.invalid", server="https://unused.invalid")), patch("sys.stdout", new_callable=io.StringIO) as output:
                     example.publish(Namespace(prepared=prepared))
                 self.assertEqual(json.loads(output.getvalue())["data"], self.snapshot["manifest"])
                 self.assertEqual(hub.dataset_release(self.dataset), self.snapshot)
                 published = hub.blobs[self.snapshot["manifest"]["files"][0]["digest"]]
                 self.assertEqual(json.loads(published.splitlines()[0])["private_data"]["data"]["answer"], "5")
+
+    def test_empty_full_preparation_is_rejected_before_hub_writes(self):
+        spec = importlib.util.spec_from_file_location("full_dataset_publication", ROOT / "examples/datasets/full_dataset.py")
+        example = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(example)
+        with tempfile.TemporaryDirectory() as temp:
+            prepared = Path(temp)
+            example.write(prepared / "report.json", {"publications": {}})
+            with patch("uenv.sdk.hub.HubClient") as hub, patch("uenv.bridge.client_settings.load_client_settings", return_value=Namespace(hub="http://localhost:1")):
+                with self.assertRaisesRegex(ValueError, "No prepared data splits"):
+                    example.publish(Namespace(prepared=prepared))
+            hub.assert_not_called()
 
 
 class DatasetAttachmentTests(unittest.TestCase):

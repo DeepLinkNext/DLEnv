@@ -135,7 +135,7 @@ def sample_entry(sample):
 
 
 def validate_dataset_releases(releases, registry=None):
-    """Verify administrator-installed snapshots and reject either binding conflict."""
+    """Verify immutable data identities and consistent shared implementation versions."""
     registry = registry or SchemaRegistry.bundled()
     datasets, packages = {}, {}
     for release in releases:
@@ -145,16 +145,25 @@ def validate_dataset_releases(releases, registry=None):
         ref = manifest["execution_index"]
         if ref["digest"] != _digest(index) or ref["size_bytes"] != len(canonical_bytes(index)):
             raise ValueError("DATASET_INDEX_DIGEST_MISMATCH")
+        declared = {canonical_bytes(ref) for ref in manifest.get("artifacts", [])}
+        images = {}
+        used = {entry["runtime"]["image"] for entry in index["samples"] if "runtime" in entry}
+        for image in manifest.get("images", []):
+            if image["image"] in images or image["image"] not in used:
+                raise ValueError("INVALID_DATASET_IMAGE_ASSOCIATION")
+            if canonical_bytes(image["archive"]) not in declared:
+                raise ValueError("UNDECLARED_IMAGE_ARCHIVE")
+            images[image["image"]] = image
         key = canonical_bytes(manifest["dataset"])
         component = manifest["dataset_package"]
         code = (component["id"], component["version"])
-        if code in packages and packages[code] != key:
-            raise ValueError("DATASET_PACKAGE_ALREADY_BOUND")
+        if code in packages and packages[code] != component["digest"]:
+            raise ValueError("IMMUTABLE_PACKAGE_CONFLICT")
         if key in datasets and datasets[key] != release:
             raise ValueError("IMMUTABLE_DATASET_CONFLICT")
         if len({s["sample_id"] for s in index["samples"]}) != len(index["samples"]):
             raise ValueError("DUPLICATE_SAMPLE_ID")
-        datasets[key], packages[code] = release, key
+        datasets[key], packages[code] = release, component["digest"]
     return datasets
 
 

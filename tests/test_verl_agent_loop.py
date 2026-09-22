@@ -80,6 +80,17 @@ class VerlAgentLoopTests(unittest.IsolatedAsyncioTestCase):
             "logprobs": True,
         }
 
+    async def test_explicit_client_yaml_resolves_connections_without_environment(self):
+        config = Path(self.directory.name) / "client.yaml"
+        config.write_text("server: http://other:19100\nhub: http://hub:19120\n")
+        with patch.object(self.module, "prepare_run", return_value=self.run):
+            agent = self.module.UEnvAgentLoop(
+                client_config=config, index={}, run_spec_path=self.path,
+                tokenizer_identity=self.identity, current_parameter_version=self.version,
+            )
+        self.assertEqual(agent.endpoint, "http://other:19100")
+        self.assertEqual(agent.hub.origin.geturl(), "http://hub:19120")
+
     async def test_canonical_sample_and_run_use_existing_batch_entry(self):
         client = Mock()
         batch_call = AsyncMock(return_value=["framework-output"])

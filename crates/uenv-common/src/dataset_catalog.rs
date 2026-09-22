@@ -1,4 +1,4 @@
-//! Trusted immutable data publications. One package version owns one data version.
+//! Trusted immutable data publications. Data splits may share one immutable implementation version.
 use crate::{ControlError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,18 +47,34 @@ impl DatasetCatalog {
         {
             return Err(ControlError::new("DATASET_INDEX_DIGEST_MISMATCH"));
         }
+        let used_images: std::collections::BTreeSet<_> = release.execution_index["samples"]
+            .as_array().unwrap().iter().filter_map(|entry| entry["runtime"]["image"].as_str()).collect();
+        let declared_archives: std::collections::BTreeSet<_> = release.manifest["artifacts"]
+            .as_array().into_iter().flatten().map(canonical_bytes).collect::<Result<_>>()?;
+        let mut images = std::collections::BTreeSet::new();
+        for image in release.manifest["images"].as_array().into_iter().flatten() {
+            if !images.insert(string(image, "image")?) || !used_images.contains(string(image, "image")?)
+            {
+                return Err(ControlError::new("INVALID_DATASET_IMAGE_ASSOCIATION"));
+            }
+            if !declared_archives.contains(&canonical_bytes(&image["archive"])?)
+            {
+                return Err(ControlError::new("UNDECLARED_IMAGE_ARCHIVE"));
+            }
+        }
         let key = digest(&release.manifest["dataset"])?;
         let package = &release.manifest["dataset_package"];
         let package_key = (
             string(package, "id")?.to_owned(),
             string(package, "version")?.to_owned(),
         );
+        let package_digest = string(package, "digest")?;
         if self
             .packages
             .get(&package_key)
-            .is_some_and(|old| old != &key)
+            .is_some_and(|old| old != package_digest)
         {
-            return Err(ControlError::new("DATASET_PACKAGE_ALREADY_BOUND"));
+            return Err(ControlError::new("IMMUTABLE_PACKAGE_CONFLICT"));
         }
         if let Some(old) = self.releases.get(&key) {
             return if old.manifest == release.manifest {
@@ -75,7 +91,7 @@ impl DatasetCatalog {
             }
         }
         self.samples.extend(samples);
-        self.packages.insert(package_key, key.clone());
+        self.packages.insert(package_key, package_digest.to_owned());
         self.releases.insert(key, release);
         Ok(())
     }

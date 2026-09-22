@@ -38,7 +38,7 @@ service ControlPlaneService {
   rpc RegisterWorker(WorkerRegistration) returns (Ack);
   // Worker 携带原租约上报一个 attempt 的最终结果。
   rpc ReportResult(ResultReport) returns (Ack);
-  // Worker 定期上报当前槽位和资源占用，供 Server 调度与扩缩容计算。
+  // Worker 定期上报当前槽位和资源占用，供 Server 计算任务调度的可用容量。
   rpc WorkerHeartbeat(Heartbeat) returns (Ack);
   // Worker 完成后端和会话清理后通知 Server 释放对应预占资源。
   rpc ConfirmCleanup(CleanupConfirmation) returns (Ack);

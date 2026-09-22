@@ -300,7 +300,7 @@ impl PrewarmManager {
                                             std::thread::sleep(Duration::from_millis(100));
                                         }
                                     }
-                                    result => return result,
+                                    result => return result.map(|_| ()),
                                 }
                             }
                             unreachable!()
@@ -340,7 +340,7 @@ impl PrewarmManager {
                     &self.settings,
                     &json!({"backend":{"implementation":{"id":target.backend_id}}}),
                 )?;
-                uenv_runtime::images::verify(&engine, &target.image, 1000)?;
+                uenv_runtime::images::verify(&engine, &target.image, target.archive.as_ref(), 1000)?;
             }
             Ok(())
         })();

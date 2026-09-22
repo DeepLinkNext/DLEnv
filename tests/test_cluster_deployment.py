@@ -11,7 +11,7 @@ import shutil
 import io
 import unittest
 from unittest.mock import patch, Mock
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -35,10 +35,10 @@ class ClusterTests(unittest.TestCase):
             "name": "test",
             "tls": {"mode": "managed"},
             "hosts": {
-                "server": {"ssh": self.ssh, "address": "192.0.2.10", "roles": ["server"], "configs": {"server": self.configs["server"]}},
-                "hub": {"ssh": self.ssh, "address": "192.0.2.20", "roles": ["hub"], "configs": {"hub": self.configs["hub"]}},
+                "server": {"ssh": self.ssh, "address": "192.0.2.10", "configs": {"server": self.configs["server"]}},
+                "hub": {"ssh": self.ssh, "address": "192.0.2.20", "configs": {"hub": self.configs["hub"]}},
                 **{
-                    f"worker-{i}": {"ssh": self.ssh, "address": f"192.0.2.{30+i}", "roles": ["worker"], "configs": {"worker": self.configs["worker"]}}
+                    f"worker-{i}": {"ssh": self.ssh, "address": f"192.0.2.{30+i}", "configs": {"worker": self.configs["worker"]}}
                     for i in range(1, 6)
                 },
             },
@@ -74,7 +74,7 @@ class ClusterTests(unittest.TestCase):
     def test_single_host_needs_neither_ssh_nor_tls(self):
         raw = {
             "hosts": {
-                "local": {"connection": "local", "roles": ["hub", "server", "worker"], "configs": self.configs}
+                "local": {"connection": "local", "configs": self.configs}
             },
             "tls": {"mode": "disabled"},
         }
@@ -97,7 +97,6 @@ class ClusterTests(unittest.TestCase):
                     "local": {
                         "connection": "local",
                         "address": "::1",
-                        "roles": ["hub", "server", "worker"],
                         "configs": self.configs,
                     }
                 },
@@ -110,16 +109,111 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual(configs["worker"]["listen"], "[::1]:19110")
         self.assertEqual(cluster.endpoint("server"), "http://[::1]:19100")
 
+    def test_http_multihost_has_reachable_listeners_and_no_certificates(self):
+        for ipv6 in (False, True):
+            raw = deepcopy(self.raw)
+            raw["tls"]["mode"] = "disabled"
+            if ipv6:
+                for i, node in enumerate(raw["hosts"].values()):
+                    node["address"] = f"fd00::{i+1}"
+            cluster = self.load(raw)
+            again = self.load(raw)
+            for node, repeated in zip(cluster.nodes, again.nodes):
+                configs = effective_configs(cluster, node)
+                self.assertEqual(configs, effective_configs(again, repeated))
+                for role, cfg in configs.items():
+                    self.assertIsNone(cfg["tls"])
+                    if role == "hub":
+                        self.assertEqual(cfg["server"]["host"], "::" if ipv6 else "0.0.0.0")
+                    else:
+                        self.assertTrue(cfg["listen"].startswith("[::]:" if ipv6 else "0.0.0.0:"))
+                    if role == "server":
+                        self.assertEqual(cfg["metrics"]["listen"], "127.0.0.1:19130")
+                        self.assertEqual(cfg["metadata"]["hub"]["endpoint"], cluster.endpoint("hub"))
+                    if role == "worker":
+                        self.assertEqual(cfg["server_endpoint"], cluster.endpoint("server"))
+                        self.assertEqual(cfg["hub"]["endpoint"], cluster.endpoint("hub"))
+                        address = f"[{node.address}]" if ipv6 else node.address
+                        self.assertEqual(cfg["endpoint"], f"http://{address}:19110")
+                command = cluster_entry.node_command(node, "/stage", cluster)
+                self.assertNotIn("env", command)
+                self.assertEqual(command[command.index("--hub-endpoint") + 1], cluster.endpoint("hub"))
+            directory = self.folder / "no-certificates"
+            certificates(cluster, directory)
+            self.assertFalse(directory.exists())
+
+    def test_local_address_keeps_listeners_private_in_both_modes(self):
+        for mode in ("disabled", "managed"):
+            for address, host in (("127.0.0.1", "127.0.0.1"), ("127.0.0.2", "127.0.0.2"),
+                                  ("localhost", "127.0.0.1"), ("::1", "::1")):
+                with self.subTest(mode=mode, address=address):
+                    raw = {"tls": {"mode": mode}, "hosts": {"local": {
+                        "connection": "local", "address": address, "configs": self.configs}}}
+                    cluster = self.load(raw)
+                    configs = effective_configs(cluster, cluster.nodes[0])
+                    listener = f"[{host}]" if ":" in host else host
+                    self.assertEqual(configs["server"]["listen"], f"{listener}:19100")
+                    self.assertEqual(configs["hub"]["server"]["host"], host)
+                    self.assertEqual(configs["worker"]["tls"] is None, mode == "disabled")
+
+    def test_plaintext_external_hub_requires_explicit_disabled_mode(self):
+        raw = deepcopy(self.raw)
+        raw["hosts"].pop("hub")
+        raw["external_hub"] = {"endpoint": "http://hub.internal:19120"}
+        with self.assertRaisesRegex(ValueError, "tls.mode: disabled"):
+            self.load(raw)
+        raw["tls"]["mode"] = "disabled"
+        self.assertEqual(self.load(raw).endpoint("hub"), "http://hub.internal:19120")
+        raw["external_hub"]["endpoint"] = "https://hub.internal:19120"
+        self.assertEqual(self.load(raw).endpoint("hub"), "https://hub.internal:19120")
+        for endpoint in ("ftp://hub", "http://user:secret@hub", "http://hub/path", "http://hub?x=1"):
+            raw["external_hub"]["endpoint"] = endpoint
+            with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
+                self.load(raw)
+
+    def test_http_multihost_install_retry_and_check_do_not_restart_ready_nodes(self):
+        raw = deepcopy(self.raw)
+        raw["tls"]["mode"] = "disabled"
+        first = self.execute_fixture(raw=raw)
+        self.assertTrue(any(phase == "worker" for _, phase in first))
+        before = json.loads((self.folder / "report.json").read_text())["nodes"]
+        for check in (False, True):
+            events = self.execute_fixture(raw=raw, check=check)
+            self.assertTrue(all(phase == "check" for _, phase in events))
+            self.assertEqual(json.loads((self.folder / "report.json").read_text())["nodes"], before)
+
+    def test_node_installer_accepts_coordinator_http_hub_before_preflight(self):
+        raw = deepcopy(self.raw)
+        raw["tls"]["mode"] = "disabled"
+        cluster = self.load(raw)
+        node = cluster.nodes[0]
+        directory = self.folder / "node-config"
+        directory.mkdir()
+        (directory / "node.json").write_text(json.dumps({"endpoints": {"server": cluster.endpoint("server")}, "client": {role: cluster.endpoint(role) for role in ("server", "hub")}}))
+        command = cluster_entry.node_command(node, "/stage", cluster, plan=True)
+        args = command[2:]
+        args[args.index("--prefix") + 1] = str(self.folder / "installed")
+        args[args.index("--config-dir") + 1] = str(directory)
+        class ReachedPreflight(Exception):
+            pass
+        with patch.object(deploy, "release_directory", return_value=nullcontext(ROOT)), \
+             patch.object(deploy, "validate_release"), \
+             patch.object(deploy, "configuration_settings", return_value=effective_configs(cluster, node)), \
+             patch.object(deploy, "preflight", side_effect=ReachedPreflight) as preflight, \
+             self.assertRaises(ReachedPreflight):
+            deploy.main(args)
+        preflight.assert_called_once()
+
     def test_invalid_topologies_fail_before_remote_operations(self):
         bad = []
         value = deepcopy(self.raw)
-        value["hosts"]["server2"] = {"ssh": self.ssh, "address": "192.0.2.11", "roles": ["server"], "configs": {"server": self.configs["server"]}}
+        value["hosts"]["server2"] = {"ssh": self.ssh, "address": "192.0.2.11", "configs": {"server": self.configs["server"]}}
         bad.append(value)
         value = deepcopy(self.raw)
         value["hosts"]["hub"]["roles"] = ["typo"]
         bad.append(value)
         value = deepcopy(self.raw)
-        value["tls"]["mode"] = "disabled"
+        value["tls"]["mode"] = "invalid"
         bad.append(value)
         value = deepcopy(self.raw)
         value["ssh"] = {"password": "must-not-be-stored"}
@@ -215,8 +309,8 @@ class ClusterTests(unittest.TestCase):
         raw = raw or {
             "name": "test",
             "hosts": {
-                "compute": {"ssh": self.ssh, "address": "192.0.2.1", "roles": ["hub", "worker"], "configs": {role: self.configs[role] for role in ("hub", "worker")}},
-                "server": {"ssh": self.ssh, "address": "192.0.2.2", "roles": ["server"], "configs": {"server": self.configs["server"]}},
+                "compute": {"ssh": self.ssh, "address": "192.0.2.1", "configs": {role: self.configs[role] for role in ("hub", "worker")}},
+                "server": {"ssh": self.ssh, "address": "192.0.2.2", "configs": {"server": self.configs["server"]}},
             },
         }
         cluster = self.load(raw)
@@ -356,14 +450,13 @@ class ClusterTests(unittest.TestCase):
     def test_partial_prepare_retains_node_guards_when_adding_worker(self):
         self.execute_fixture()
         raw = yaml.safe_load((self.folder / "custom-topology.yaml").read_text())
-        raw["hosts"]["extra"] = {"ssh": self.ssh, "address":"192.0.2.3", "roles":["worker"], "configs":{"worker":self.configs["worker"]}}
+        raw["hosts"]["extra"] = {"ssh": self.ssh, "address":"192.0.2.3", "configs":{"worker":self.configs["worker"]}}
         self.execute_fixture(raw=raw, failure=("extra", "prepare"))
         saved = json.loads((self.folder / "report.json").read_text())["nodes"]
         self.assertIn("compute", saved)
         self.assertIn("server", saved)
         changed = deepcopy(raw)
         changed["hosts"].pop("server")
-        changed["hosts"]["extra"]["roles"].append("server")
         changed["hosts"]["extra"]["configs"]["server"] = self.configs["server"]
         with self.assertRaisesRegex(ValueError, "Removing nodes"):
             self.execute_fixture(raw=changed)
@@ -381,7 +474,7 @@ class ClusterTests(unittest.TestCase):
     def test_added_worker_only_prepares_and_starts_new_node(self):
         self.execute_fixture()
         raw = yaml.safe_load((self.folder / 'custom-topology.yaml').read_text())
-        raw['hosts']['extra'] = {'ssh': self.ssh, 'address': '192.0.2.3', 'roles': ['worker'], 'configs': {'worker': self.configs['worker']}}
+        raw['hosts']['extra'] = {'ssh': self.ssh, 'address': '192.0.2.3', 'configs': {'worker': self.configs['worker']}}
         events = self.execute_fixture(raw=raw)
         self.assertEqual([item for item in events if item[1] in ('preflight', 'prepare', 'worker', 'complete')],
                          [('extra', 'preflight'), ('extra', 'prepare'), ('extra', 'worker'), ('extra', 'complete')])
@@ -474,8 +567,7 @@ class ClusterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cluster"):
             self.load(raw)
         raw = {"tls": {"mode": "disabled"}, "hosts": {"local": {
-            "connection": "local", "roles": ["server", "worker", "hub"],
-            "configs": self.configs, "ssh": self.ssh}}}
+            "connection": "local", "configs": self.configs, "ssh": self.ssh}}}
         with self.assertRaisesRegex(ValueError, "local connections do not use ssh"):
             self.load(raw)
 
@@ -489,7 +581,7 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual(len(set(values)), 7)
         self.assertEqual([n.ssh["credential_group"] for n in cluster.nodes], [n.name for n in cluster.nodes])
 
-    def test_node_configs_are_required_and_exactly_match_roles_before_execution(self):
+    def test_node_configs_are_required_and_validate_selected_services_before_execution(self):
         invalid = [None, {}, {"hub": self.configs["hub"]},
                    {"server": self.configs["server"], "hub": self.configs["hub"]},
                    *[{"server": path} for path in (None, "", "  ", 123, [], "missing.yaml")]]
@@ -512,12 +604,11 @@ class ClusterTests(unittest.TestCase):
 
     def test_colocated_roles_require_each_configuration(self):
         raw = {"tls": {"mode": "disabled"}, "hosts": {
-            "local": {"connection": "local", "roles": ["server", "hub", "worker"],
-                      "configs": self.configs.copy()}}}
+            "local": {"connection": "local", "configs": self.configs.copy()}}}
         for role in self.configs:
             missing = deepcopy(raw)
             missing["hosts"]["local"]["configs"].pop(role)
-            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "must specify YAML for: " + role):
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "Require exactly one Server"):
                 self.load(missing)
 
     def test_workers_can_share_a_file_or_select_independent_files(self):
@@ -572,7 +663,7 @@ class ClusterTests(unittest.TestCase):
                 entry.assert_called_once_with(["--cluster", selected, "--action", action, "--yes", "--plan"])
 
     def test_public_check_uses_same_coordinator_for_both_profiles(self):
-        for filename, count in (("cluster-local.yaml", 1), ("cluster-multihost.yaml", 7)):
+        for filename, count in (("cluster-local.yaml", 1), ("cluster-multihost.yaml", 5)):
             for failure in (False, True):
                 with self.subTest(filename=filename, failure=failure), \
                      patch.object(Path, "home", return_value=self.folder), \
@@ -600,7 +691,7 @@ class ClusterTests(unittest.TestCase):
         self.assertNotIn("--roles", output.getvalue())
 
     def test_shipped_profiles_drive_the_public_plan(self):
-        for filename, count in (("cluster-local.yaml", 1), ("cluster-multihost.yaml", 7)):
+        for filename, count in (("cluster-local.yaml", 1), ("cluster-multihost.yaml", 5)):
             with patch("sys.stdout", new_callable=io.StringIO) as output, \
                  patch.object(cluster_entry, "execute") as execute:
                 deploy.main(["--cluster", str(ROOT / "deploy/config" / filename), "--plan"])
@@ -645,6 +736,77 @@ class ClusterTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 verify_workers("127.0.0.1:19130", {"worker-1":verified})
 
+
+    def test_interrupted_pause_is_only_resumed_by_install_not_check(self):
+        self.execute_fixture()
+        path=self.folder / "report.json"
+        report=json.loads(path.read_text());report["paused_workers"]=["compute"]
+        path.write_text(json.dumps(report))
+        with patch.object(cluster_entry,"maintain_worker_node") as maintain:
+            with self.assertRaisesRegex(ValueError,"interrupted"):
+                self.execute_fixture(check=True)
+            maintain.assert_not_called()
+            self.execute_fixture()
+            self.assertEqual(maintain.call_count,1)
+            self.assertTrue(maintain.call_args.kwargs["resume"])
+            self.assertEqual(json.loads(path.read_text())["paused_workers"],[])
+
+    def test_configuration_updates_select_roles_and_coordinate_server_dependencies(self):
+        for role in ("worker", "server", "hub"):
+            with self.subTest(role=role):
+                cluster = self.load()
+                before = {n.name: effective_configs(cluster, n) for n in cluster.nodes}
+                target = next(n for n in cluster.nodes if role in n.roles)
+                if role == "worker":
+                    target.configs[role]["components"]["tools"] = []
+                    target.configs[role]["capacity"] = 2
+                elif role == "server":
+                    target.configs[role]["queue_capacity"] = 50
+                else:
+                    target.configs[role]["rate_limit"]["burst"] = 20
+                installed_configs = deepcopy(before)
+                clients = {n.name: Mock() for n in cluster.nodes}
+                events = []
+                @contextmanager
+                def connect(node, *args, **kw):
+                    yield clients[node.name]
+                def report(node):
+                    cfg = effective_configs(cluster, node).get("worker")
+                    return {"verified_worker": {"worker_id": cfg["worker_id"], "endpoint": cfg["endpoint"], "components": []}} if cfg else {}
+                def installed(client, node):
+                    return {"step": "complete", "release": "release", "configs": installed_configs[node.name], "report": report(node)}
+                def update(client, node, expected, desired, **kw):
+                    events.append(("validate" if kw.get("check_only") else "update", node.name))
+                    if not kw.get("check_only"):
+                        installed_configs[node.name] = deepcopy(desired)
+                def worker(client, node, **kw):
+                    events.append(("resume" if kw.get("resume") else "pause", node.name))
+                with patch.object(cluster_entry, "connection", connect), \
+                     patch.object(cluster_entry, "installed_node", installed), \
+                     patch.object(cluster_entry, "host_inventory", lambda c,n:(n.address,n.install_dir,64,128*2**30)), \
+                     patch.object(cluster_entry, "file_digest", return_value="release"), \
+                     patch.object(cluster_entry, "update_node_configuration", update), \
+                     patch.object(cluster_entry, "maintain_worker_node", worker), \
+                     patch.object(cluster_entry, "upload_node", side_effect=AssertionError("no reinstall")), \
+                     patch.object(cluster_entry, "report_workers", return_value={}):
+                    result = cluster_entry.execute(cluster, ROOT, self.folder)
+                    self.assertEqual(result["state"], "ready")
+                    self.assertEqual(events[0], ("validate", target.name))
+                    self.assertEqual([e for e in events if e[0] == "update"], [("update", target.name)])
+                    if role == "server":
+                        workers = [n.name for n in cluster.nodes if "worker" in n.roles]
+                        self.assertEqual([name for event, name in events if event == "pause"], workers)
+                        self.assertEqual([name for event, name in events if event == "resume"], workers)
+                        self.assertGreater(events.index(("update",target.name)), max(i for i,e in enumerate(events) if e[0] == "pause"))
+                    else:
+                        self.assertFalse([e for e in events if e[0] in {"pause", "resume"}])
+                    events.clear()
+                    cluster_entry.execute(cluster, ROOT, self.folder)
+                    self.assertEqual(events, [])
+                    installed_configs[target.name] = before[target.name]
+                    with self.assertRaisesRegex(ValueError, "configuration"):
+                        cluster_entry.execute(cluster, ROOT, self.folder, check=True)
+                    self.assertEqual(events, [])
 
 if __name__ == "__main__":
     unittest.main()

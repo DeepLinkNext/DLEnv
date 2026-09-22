@@ -496,7 +496,7 @@ class ControlPlaneServiceServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def WorkerHeartbeat(self, request, context):
-        """Worker 定期上报当前槽位和资源占用，供 Server 调度与扩缩容计算。
+        """Worker 定期上报当前槽位和资源占用，供 Server 计算任务调度的可用容量。
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

@@ -44,13 +44,8 @@ def _deployment_configuration(name):
     return path.parent == PurePosixPath("deploy/config") and path.suffix == ".yaml"
 
 
-def verify_checksums(root, *, allow_config_edits=False):
-    """Verify release bytes, optionally accepting editable deployment YAML.
-
-    Packaging remains strict. Installation accepts changed or additional YAML
-    directly in deploy/config; missing shipped files and unsafe paths still fail.
-    Configuration consumers remain responsible for schema and content validation.
-    """
+def read_checksums(root):
+    """Parse the same strict manifest for complete payloads and verified inputs."""
     root = Path(root)
     if (root / "SHA256SUMS").is_symlink():
         raise ValueError("Checksum manifest cannot be a symlink")
@@ -68,6 +63,18 @@ def verify_checksums(root, *, allow_config_edits=False):
         ):
             raise ValueError("Invalid release checksum manifest")
         expected[name] = digest
+    return expected
+
+
+def verify_checksums(root, *, allow_config_edits=False):
+    """Verify release bytes, optionally accepting editable deployment YAML.
+
+    Packaging remains strict. Installation accepts changed or additional YAML
+    directly in deploy/config; missing shipped files and unsafe paths still fail.
+    Configuration consumers remain responsible for schema and content validation.
+    """
+    root = Path(root)
+    expected = read_checksums(root)
     actual = payload_files(root)
     missing = expected.keys() - actual.keys()
     unexpected = actual.keys() - expected.keys()

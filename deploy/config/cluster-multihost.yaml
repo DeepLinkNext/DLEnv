@@ -1,18 +1,17 @@
 # 在一台 Linux 控制机上执行：
 # bash install.sh --cluster deploy/config/cluster-multihost.yaml
-# 每个节点必须在 configs 中指定其各个角色的 YAML，路径相对于本文件。
+# 每台机器在 configs 中指定要安装的服务 YAML，路径相对于本文件。
 name: training
 install_dir: /opt/uenv
 
 tls:
-  mode: managed
+  mode: managed  # 默认 HTTPS，安装器自动配置证书；隔离可信内网可改为 disabled（HTTP）
 
 # 每个远程节点分别填写 SSH 登录设置，运行时按节点隐藏输入密码。
 hosts:
   server-1:
     address: 10.0.0.10
-    roles: [server]
-    configs:                  # 为该节点的每个角色显式指定配置文件
+    configs:                  # 列出本机要安装的服务及其配置文件
       server: server.yaml
     ssh:
       user: root              # 该机器的登录用户；普通用户需要 sudo 权限
@@ -20,8 +19,7 @@ hosts:
       auth: password          # 运行时单独输入该节点的密码
   hub-1:
     address: 10.0.0.20
-    roles: [hub]
-    configs:                  # 为该节点的每个角色显式指定配置文件
+    configs:                  # 列出本机要安装的服务及其配置文件
       hub: hub.yaml
     ssh:
       user: root              # 该机器的登录用户；普通用户需要 sudo 权限
@@ -29,8 +27,7 @@ hosts:
       auth: password          # 运行时单独输入该节点的密码
   worker-1:
     address: 10.0.0.31
-    roles: [worker]
-    configs:                  # 为该节点的每个角色显式指定配置文件
+    configs:                  # 列出本机要安装的服务及其配置文件
       worker: worker.yaml
     ssh:
       user: root              # 该机器的登录用户；普通用户需要 sudo 权限
@@ -38,8 +35,7 @@ hosts:
       auth: password          # 运行时单独输入该节点的密码
   worker-2:
     address: 10.0.0.32
-    roles: [worker]
-    configs:                  # 为该节点的每个角色显式指定配置文件
+    configs:                  # 列出本机要安装的服务及其配置文件
       worker: worker.yaml
     ssh:
       user: root              # 该机器的登录用户；普通用户需要 sudo 权限
@@ -47,32 +43,12 @@ hosts:
       auth: password          # 运行时单独输入该节点的密码
   worker-3:
     address: 10.0.0.33
-    roles: [worker]
-    configs:                  # 为该节点的每个角色显式指定配置文件
+    configs:                  # 列出本机要安装的服务及其配置文件
       worker: worker.yaml
     ssh:
       user: root              # 该机器的登录用户；普通用户需要 sudo 权限
       port: 22                # 该机器的 SSH 端口
       auth: password          # 运行时单独输入该节点的密码
-  worker-4:
-    address: 10.0.0.34
-    roles: [worker]
-    configs:                  # 为该节点的每个角色显式指定配置文件
-      worker: worker.yaml
-    ssh:
-      user: root              # 该机器的登录用户；普通用户需要 sudo 权限
-      port: 22                # 该机器的 SSH 端口
-      auth: password          # 运行时单独输入该节点的密码
-  worker-5:
-    address: 10.0.0.35
-    roles: [worker]
-    configs:                  # 为该节点的每个角色显式指定配置文件
-      worker: worker.yaml
-    ssh:
-      user: root              # 该机器的登录用户；普通用户需要 sudo 权限
-      port: 22                # 该机器的 SSH 端口
-      auth: password          # 运行时单独输入该节点的密码
-
 # 如果部分节点需要共用密码，可在这些节点的 ssh 中显式填写相同的
 # credential_group；不填写时，各节点分别输入密码。
 # 无人值守安装可在各节点的 ssh.password_env 指定不同环境变量名。

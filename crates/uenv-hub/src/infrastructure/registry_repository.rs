@@ -88,7 +88,7 @@ pub(crate) async fn publish(
         .fetch_optional(&mut *tx)
         .await?;
         let stored =
-            stored.ok_or_else(|| HubError::Conflict("DATASET_PACKAGE_ALREADY_BOUND".into()))?;
+            stored.ok_or_else(|| HubError::Conflict("IMMUTABLE_REVISION_CONFLICT".into()))?;
         if stored != encoded {
             return Err(HubError::Conflict("IMMUTABLE_REVISION_CONFLICT".into()));
         }
@@ -152,7 +152,7 @@ mod binding_tests {
     use super::*;
     use serde_json::json;
     #[tokio::test]
-    async fn concurrent_publications_cannot_share_code_and_retry_is_idempotent() {
+    async fn concurrent_splits_share_code_and_retry_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         let pool = crate::infrastructure::db::connect(&crate::infrastructure::db::DbConfig {
             url: format!("sqlite://{}", dir.path().join("hub.db").display()),
@@ -168,25 +168,24 @@ mod binding_tests {
             publish(&pool, "data", "a", "a", &a, &[]),
             publish(&pool, "data", "b", "b", &b, &[])
         );
-        assert_ne!(first.is_ok(), second.is_ok());
-        let (id, body, error) = if first.is_ok() {
-            ("a", &a, second.unwrap_err())
-        } else {
-            ("b", &b, first.unwrap_err())
-        };
-        assert!(error.to_string().contains("DATASET_PACKAGE_ALREADY_BOUND"));
-        publish(&pool, "data", id, id, body, &[]).await.unwrap();
+        first.unwrap();
+        second.unwrap();
+        publish(&pool, "data", "a", "a", &a, &[]).await.unwrap();
+        let mut altered = a.clone();
+        altered["dataset"]["revision"] = json!("changed");
+        assert!(publish(&pool, "data", "a", "a", &altered, &[]).await.unwrap_err()
+            .to_string().contains("IMMUTABLE_REVISION_CONFLICT"));
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM unified_releases WHERE kind='data'")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='PUBLISH'")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
     }
 }

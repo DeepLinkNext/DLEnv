@@ -9,13 +9,39 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import tempfile
+from importlib.resources import files
 
 from .data_preparation import validate_dataset_releases
 from .package_release import (install_release, manifest_catalog, merge_catalogs,
                               package_catalog, verify_release, _relative)
 from .schema_registry import SchemaRegistry, canonical_bytes
+
+
+class ComponentNotInstalled(ValueError):
+    """A selected publication is absent; invalid cached content is not absence."""
+
+
+def builtin_backends(names=None):
+    """Describe versioned platform backends without an executable or connection.
+
+    Descriptor digests identify the shared contract. Distribution checksums
+    verify executable bytes; Worker startup verifies local driver readiness.
+    None selects all platform backends; an empty selection enables none.
+    """
+    definitions = json.loads(files("uenv.sdk").joinpath("resources/backends.json").read_text(encoding="utf-8"))
+    available = {entry["component"]["id"].removeprefix("backends/"): entry for entry in definitions}
+    names = list(available) if names is None else names
+    if (not isinstance(names, (list, tuple))
+            or any(not isinstance(name, str) or name not in available for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("INVALID_BACKEND_SELECTION")
+    components = []
+    for name in names:
+        metadata = available[name]
+        metadata["component"]["digest"] = "sha256:" + hashlib.sha256(canonical_bytes(metadata)).hexdigest()
+        components.append(metadata)
+    return {"components": components, "schemas": [], "agent_profiles": [], "datasets": []}
 
 
 def identity(manifest):
@@ -152,6 +178,10 @@ def installed_components(components, rootfs, backend):
 
     def add(selected, role, profiles=()):
         candidates = [(directory, component) for directory, component in available.get((selected["id"], selected["version"]), []) if matches(component, selected)]
+        if not candidates:
+            if selected.get("digest") and (rootfs / "packages" / selected["digest"].removeprefix("sha256:")).exists():
+                raise ValueError("PACKAGE_MANIFEST_MISSING_OR_CHANGED")
+            raise ComponentNotInstalled(f"Expected one installed {role} package: {selected['id']}")
         if len(candidates) != 1:
             raise ValueError(f"Expected one installed {role} package: {selected['id']} {selected['version']}")
         directory, component = candidates[0]
@@ -175,7 +205,10 @@ def installed_components(components, rootfs, backend):
     for entry in components.get("datasets", []):
         dataset = _dataset_ref(entry)
         key = hashlib.sha256(canonical_bytes(dataset)).hexdigest()
-        release = _read(rootfs / "datasets" / key / "dataset-release.json")
+        path = rootfs / "datasets" / key / "dataset-release.json"
+        if not path.exists():
+            raise ComponentNotInstalled("Dataset publication is not installed")
+        release = _read(path)
         validate_dataset_releases([release])
         if release["manifest"]["dataset"] != dataset:
             raise ValueError("DATASET_IDENTITY_MISMATCH")
@@ -198,7 +231,7 @@ def selection_catalog(publications, components, backend):
 def install_components(components, rootfs, hub=None):
     """Install declared publications atomically using existing package verification."""
     from .data_publication import dataset_catalog
-    rootfs = Path(rootfs)
+    rootfs = Path(rootfs).resolve()
     for role in ("agents", "tools", "datasets"):
         for entry in components.get(role, []):
             source = Path(entry["source"]) if entry.get("source") else None
@@ -228,26 +261,107 @@ def install_components(components, rootfs, hub=None):
                 hub.install_package({k: entry[k] for k in ("id", "version", "digest") if k in entry}, rootfs / "packages")
 
 
+def prepare_components(components, rootfs, backend, hub=None, installation_root=None):
+    """Worker startup reconciles its declaration against verified cached packages."""
+    selected = deepcopy(components)
+    try:
+        result = installed_components(selected, rootfs, backend)
+    except ComponentNotInstalled:
+        result = None
+    client = None
+    if result is None:
+        for role, entries in selected.items():
+            for entry in entries:
+                try:
+                    installed_components({role: [entry]}, rootfs, {})
+                    continue
+                except ComponentNotInstalled:
+                    pass
+                if entry.get("source"):
+                    path = Path(entry["source"])
+                    if not path.is_absolute():
+                        if not installation_root:
+                            raise ValueError("Relative component source requires installation root")
+                        path = Path(installation_root) / path
+                    entry["source"] = str(path.resolve(strict=True))
+                elif hub and client is None:
+                    from .hub import HubClient
+                    client = HubClient(hub["endpoint"])
+                install_components({role: [entry]}, rootfs, client)
+    # Resolve the complete selection together, including schema conflicts.
+    result = result or installed_components(selected, rootfs, backend)
+    result.update(prepare_dataset_resources(selected, rootfs, result["metadata"], backend, hub, installation_root))
+    return result
+
+
+def prepare_dataset_resources(components, rootfs, metadata, backend, hub, installation_root):
+    """Reuse the Hub content cache; the Rust Worker imports images and task files."""
+    import shutil
+    import tempfile
+    from .hub import HubClient
+    from .package_release import _file_digest
+    cache = Path(rootfs).resolve() / "resources"
+    cache.mkdir(parents=True, exist_ok=True)
+    client = None
+    files, images = {}, {}
+    image_backends = [driver["component"]["id"] for driver in backend.get("components", [])
+                      if driver["component"]["id"] in {"backends/docker", "backends/podman"}]
+    for release in metadata.get("datasets", []):
+        manifest = release["manifest"]
+        entry = next(e for e in components.get("datasets", []) if _dataset_ref(e) == manifest["dataset"])
+        source = Path(entry["source"]) if entry.get("source") else None
+        archives = {canonical_bytes(image["archive"]) for image in manifest.get("images", [])}
+        paths = {}
+        for ref in manifest.get("artifacts", []):
+            if canonical_bytes(ref) in archives and not image_backends:
+                continue
+            path = cache / ref["digest"].removeprefix("sha256:")
+            valid = path.is_file() and not path.is_symlink() and _file_digest(path) == (ref["digest"], ref["size_bytes"])
+            if not valid:
+                if source is not None:
+                    if not source.is_absolute():
+                        if not installation_root:
+                            raise ValueError("Relative component source requires installation root")
+                        source = Path(installation_root) / source
+                    original = source / "blobs" / path.name
+                    with tempfile.TemporaryDirectory(prefix=".resource-", dir=cache) as temporary:
+                        staged = Path(temporary) / "data"
+                        shutil.copyfile(original, staged)
+                        if _file_digest(staged) != (ref["digest"], ref["size_bytes"]):
+                            raise ValueError("DATASET_FILE_INTEGRITY_MISMATCH")
+                        staged.replace(path)
+                elif hub is not None:
+                    if client is None:
+                        client = HubClient(hub["endpoint"], cache=cache)
+                    with client.cached_data_file(manifest, ref) as downloaded:
+                        path = downloaded
+                else:
+                    raise ValueError("Dataset resource missing; configure its Hub or offline source")
+            paths[canonical_bytes(ref)] = path
+            if canonical_bytes(ref) not in archives:
+                files[canonical_bytes(ref)] = {"reference": ref, "path": str(path)}
+        for image in manifest.get("images", []):
+            for name in image_backends:
+                prepared = {"backend_id": name, "image": image["image"], "archive": {
+                    "path": str(paths[canonical_bytes(image["archive"])]),
+                    "digest": image["archive"]["digest"], "image_id": image["image_id"]}}
+                key = (name, image["image"])
+                if key in images and images[key] != prepared:
+                    raise ValueError("CONFLICTING_DATASET_IMAGE")
+                images[key] = prepared
+    return {"files": list(files.values()), "images": list(images.values())}
+
+
 def main():
     import sys
     request = json.load(sys.stdin)
     backend = request.get("backend")
-    if backend is None and request.get("backends") == []:
-        backend = {}
     if backend is None:
-        backend = json.loads(subprocess.check_output([request["worker_program"], "--backend-index", *request.get("backends", [])], timeout=60))
+        backend = builtin_backends(request.get("backends"))
     if request["operation"] == "installed":
-        try:
-            result = installed_components(request["components"], request["rootfs"], backend)
-        except (ValueError, FileNotFoundError):
-            if not request.get("hub"):
-                raise
-            selected = deepcopy(request["components"])
-            for entries in selected.values():
-                for entry in entries:
-                    entry.pop("source", None)
-            install_components(selected, request["rootfs"], hub_publications(request["hub"]).hub)
-            result = installed_components(selected, request["rootfs"], backend)
+        import os
+        result = prepare_components(request["components"], request["rootfs"], backend,
+                                    request.get("hub"), os.environ.get("UENV_INSTALL_ROOT"))
     elif request["operation"] == "selection":
         result = selection_catalog(hub_publications(request["hub"]), request["components"], backend)
     else:

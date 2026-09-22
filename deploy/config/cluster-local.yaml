@@ -5,15 +5,14 @@ install_dir: /opt/uenv
 # Without release, use the installation package containing install.sh.
 # 本机节点使用 connection: local，无需填写 SSH 设置。
 # The default single-machine profile needs no SSH or network certificates.
-# For remote hosts, change mode to managed and set each service address.
+# 隔离可信内网可使用 disabled；跨公网或不可信网络使用 managed。
 tls:
-  mode: disabled
+  mode: disabled  # HTTP；本机回环部署无需证书
 hosts:
   local:
     connection: local
     address: 127.0.0.1
-    roles: [server, worker, hub]
-    configs:                  # 为该节点的每个角色显式指定配置文件
+    configs:                  # 列出本机要安装的服务及其配置文件
       server: server.yaml
       worker: worker.yaml
       hub: hub.yaml

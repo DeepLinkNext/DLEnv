@@ -231,9 +231,12 @@ fn ineligible_workers_are_filtered_and_unchanged_heartbeats_do_not_wake() {
     let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
     register(&mut repo, &plans[0], "w1", 4, now);
     assert!(!repo.heartbeat_worker(&hb("w1", 4), now + 1).unwrap());
-    repo.set_worker_draining("w1", true).unwrap();
+    let mut draining = hb("w1", 4);
+    draining["draining"] = json!(true);
+    assert!(repo.heartbeat_worker(&draining, now + 1).unwrap());
+    assert_eq!(repo.workers().unwrap()[0]["draining"], true);
     assert!(reserve(&mut repo, "e-0", now + 1).is_none());
-    repo.set_worker_draining("w1", false).unwrap();
+    repo.heartbeat_worker(&hb("w1", 4), now + 1).unwrap();
     let mut busy = hb("w1", 4);
     busy["active_leases"] = json!(["unknown-b", "unknown-a"]);
     assert!(repo.heartbeat_worker(&busy, now + 2).unwrap());
@@ -401,4 +404,21 @@ fn readiness_keys_never_admit_unavailable_workers() {
         };
         assert_eq!(repo.assigned(expected).unwrap().len(), 1, "{scenario}");
     }
+}
+
+#[test]
+fn legacy_deployment_drain_flag_does_not_override_worker_heartbeat() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("server.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plans = enqueue(&mut repo, 1);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    register(&mut repo, &plans[0], "w1", 4, now);
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch("ALTER TABLE workers ADD COLUMN draining INTEGER NOT NULL DEFAULT 1").unwrap();
+    drop(old);
+    drop(repo);
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    assert_eq!(repo.workers().unwrap()[0]["draining"], false);
+    assert!(reserve(&mut repo, "e-0", now + 1).is_some());
 }

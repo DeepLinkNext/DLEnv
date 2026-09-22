@@ -328,15 +328,10 @@ fn real_backends_isolate_files_network_processes_and_freeze() {
         backend.execute(&shell("true"), 1000).unwrap_err().code,
         "BACKEND_FROZEN"
     );
-    let output = backend
-        .inspect_frozen(&shell("cat alias; echo changed > answer"), command_timeout)
-        .unwrap();
-    assert_eq!(output.stdout, b"candidate");
-    assert_ne!(output.exit_code, 0);
     backend.prepare_tests(5000).unwrap();
     let mut grading = backend.role_command(
         "test", &base.join("rootfs"), Path::new("/packages/test"),
-        &shell("set -e; test $(cat /tmp/uenv-candidate/answer) = candidate; ! echo changed > /tmp/uenv-candidate/answer; dd if=/dev/zero of=within-budget bs=1048576 count=2 2>/dev/null; ! dd if=/dev/zero of=exceeds-budget bs=1048576 count=2 2>/dev/null"),
+        &shell("set -e; test $(cat /tmp/uenv-candidate/answer) = candidate; test $(cat /tmp/uenv-candidate/alias) = candidate; ! echo changed > /tmp/uenv-candidate/alias; ! echo changed > /tmp/uenv-candidate/answer; dd if=/dev/zero of=within-budget bs=1048576 count=2 2>/dev/null; ! dd if=/dev/zero of=exceeds-budget bs=1048576 count=2 2>/dev/null"),
         "{}", 5000,
     ).unwrap();
     let result = run(&mut grading, 5000, 4096).unwrap();
@@ -565,14 +560,16 @@ print("tcp-udp-online-files-isolated")
     // not because the target listener has already closed.
     let isolation_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let isolation_port = isolation_listener.local_addr().unwrap().port();
-    // Agent/Scorer still use RPC for model/tool calls, even in an online task.
+    // Agent shares the online task environment with its local tools.
+    // The private Scorer process remains offline.
     for role in ["agent", "scorer"] {
+        let online = if role == "agent" { "True" } else { "False" };
         let check = format!(
             r#"
 import socket
 s=socket.socket(); s.settimeout(1)
-assert s.connect_ex(("127.0.0.1", {isolation_port})) != 0
-print("role-offline")
+assert (s.connect_ex(("127.0.0.1", {isolation_port})) == 0) == {online}
+print("role-network-checked")
 "#
         );
         let mut cmd = backend

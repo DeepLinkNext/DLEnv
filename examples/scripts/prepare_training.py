@@ -6,6 +6,7 @@ from pathlib import Path
 
 import yaml
 from uenv.bridge import UEnvClient
+from uenv.bridge.client_settings import load_client_settings
 from uenv.sdk.hub import HubClient
 
 
@@ -13,15 +14,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, default=Path(os.environ.get("UENV_HOME", ".")))
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--config", type=Path, help="Client connection YAML")
     args = parser.parse_args()
     home = args.directory.expanduser().resolve(strict=True)
     run = yaml.safe_load((home / "config/train.yaml").read_text(encoding="utf-8"))
     output = args.output or home / "training-input"
     if output.exists():
         raise FileExistsError(f"保留已有数据，请更换输出目录：{output}")
-    hub = HubClient(os.environ["UENV_HUB_URL"])
+    connection = load_client_settings(args.config)
+    hub = HubClient(connection.hub)
     with UEnvClient(
-        os.environ["UENV_ENDPOINT"]
+        connection.server
     ) as client:
         prepared = client.prepare_hub(run, hub=hub, seed=0)
     output.mkdir(mode=0o700, parents=False, exist_ok=False)

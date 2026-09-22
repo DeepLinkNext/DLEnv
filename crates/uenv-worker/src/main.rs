@@ -47,28 +47,21 @@ struct Tls {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() >= 2 && args[1] == "--backend-index" {
-        let names = args[2..].iter().map(String::as_str).collect::<Vec<_>>();
-        println!(
-            "{}",
-            uenv_worker::bootstrap::backend_index(&std::env::current_exe()?, &names)?
-        );
-        return Ok(());
-    }
+    let check_config = args.last().is_some_and(|arg| arg == "--check-config");
     let probe = args.last().is_some_and(|arg| arg == "--probe-runtime");
     let health_check = args.last().is_some_and(|arg| arg == "--check-health");
-    let args = if probe || health_check {
+    let args = if probe || health_check || check_config {
         &args[..args.len() - 1]
     } else {
         &args[..]
     };
     if !matches!(args.len(), 3 | 5)
-        || (health_check && args.len() != 3)
+        || ((health_check || check_config) && args.len() != 3)
         || args[1] != "--config"
         || (args.len() == 5 && args[3] != "--delegate-cgroup")
     {
         eprintln!(
-            "Usage: uenv-worker --backend-index [process docker podman] | --config <deployment.yaml|-> [--delegate-cgroup <control-resources-json>] [--probe-runtime | --check-health]"
+            "Usage: uenv-worker --config <deployment.yaml|-> [--delegate-cgroup <control-resources-json>] [--probe-runtime | --check-health | --check-config]"
         );
         std::process::exit(2);
     }
@@ -145,10 +138,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("Dataset selects an undefined Process profile".into());
         }
     }
-    let backend = if names.is_empty() {
-        json!({"components":[],"schemas":[],"agent_profiles":[],"datasets":[]})
+    if check_config {
+        if config.capacity == 0 {
+            return Err("Worker capacity must be positive".into());
+        }
+        println!("{{\"configuration\":\"valid\"}}");
+        return Ok(());
+    }
+    let backend = InstalledCatalog::builtin_backends(&names)?;
+    let _storage_access = if probe {
+        None
     } else {
-        uenv_worker::bootstrap::backend_index(&std::env::current_exe()?, &names)?
+        Some(uenv_common::storage::StorageAccess::service(&config.files)?)
+    };
+    // Own the node before preparing components; a second process cannot mutate
+    // this Worker's package cache while an existing process still runs tasks.
+    let _database_lock = if probe { None } else {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false)
+            .read(true).write(true).open(config.database.with_extension("lock"))?;
+        file.try_lock().map_err(|_| "Worker database is already owned by another process")?;
+        Some(file)
     };
     let metadata = uenv_common::catalog_loader::metadata_request(
         &config.runtime.python,
@@ -159,6 +168,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let installation: InstalledCatalog = serde_json::from_value(metadata["metadata"].clone())?;
     config.runtime.component_packages = serde_json::from_value(metadata["packages"].clone())?;
+    let images: Vec<uenv_runtime::images::PreparedImage> = serde_json::from_value(metadata["images"].clone())?;
+    for image in images {
+        if let Some(existing) = config.runtime.prepared_images.iter_mut().find(|entry|
+            entry.backend_id == image.backend_id && entry.image == image.image)
+        {
+            if existing.archive.is_some() && existing.archive != image.archive {
+                return Err("Conflicting configured and published image archives".into());
+            }
+            existing.archive = image.archive;
+        } else {
+            config.runtime.prepared_images.push(image);
+        }
+    }
+    let resource_files: Vec<uenv_worker::application::runtime_resources::PreparedFile> =
+        serde_json::from_value(metadata["files"].clone())?;
     if probe {
         uenv_worker::bootstrap::probe_runtime(&config.runtime)?;
         println!(
@@ -173,13 +197,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    let _storage_access = uenv_common::storage::StorageAccess::service(&config.files)?;
+    uenv_worker::application::runtime_resources::install_files(&config.files, &resource_files)?;
+    uenv_worker::bootstrap::probe_components(&config.runtime)?;
     let termination = uenv_common::termination_signal::signal()?;
-    if !config.listen.ip().is_loopback() && config.tls.is_none() {
-        return Err("Non-loopback Worker listeners require TLS".into());
-    }
-    let (schema, _) = installation.resolve()?;
-    let datasets = installation.dataset_catalog()?;
+    let (schema, components) = installation.resolve()?;
+    let datasets = installation.dataset_catalog(&schema, &components)?;
     let schema = Arc::new(schema);
     let packages = uenv_worker::application::package_installation::verified_packages(
         &config.runtime.platform_rootfs,
@@ -222,15 +244,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let registration = json!({"worker_id":config.worker_id,"endpoint":config.endpoint,"capacity":config.capacity,"capabilities":config.capabilities,"components":installation.components.iter().map(|c|c.component.clone()).collect::<Vec<_>>(),"resource_capacity":config.resource_capacity,"datasets":datasets.identities()?});
-    let database_lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(config.database.with_extension("lock"))?;
-    database_lock
-        .try_lock()
-        .map_err(|_| "Worker database is already owned by another process")?;
     let mut ledger = WorkerLedger::open(&config.database)?;
     let backends = installation
         .components
@@ -385,6 +398,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .set_service_status(name, tonic_health::ServingStatus::NotServing)
                             .await;
                     }
+                    // Keep heartbeats and result delivery alive until every task
+                    // has completed naturally. SIGTERM is a graceful restart.
+                    let mut ticks = 0u64;
+                    loop {
+                        match drain.is_drained() {
+                            Ok(true) => break,
+                            Ok(false) => {},
+                            Err(error) => eprintln!("Worker drain check: {error}"),
+                        }
+                        if ticks % 300 == 0 {
+                            eprintln!("Worker restart waiting for tasks, cleanup and result delivery");
+                        }
+                        ticks += 1;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                     let _ = grace_started.send(());
                 }),
         );
@@ -403,16 +431,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     preparation_task.await?;
     drain.begin_drain();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        drain.cancel_active()?;
-        if !drain.has_unfinished()? {
-            break;
+    if result.is_err() {
+        // Unexpected RPC failure still needs bounded cancellation and recovery.
+        while !drain.is_drained()? && tokio::time::Instant::now() < deadline {
+            drain.cancel_active()?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eprintln!("Worker drain timed out; unfinished records remain for recovery");
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     if let Err(error) = tokio::time::timeout_at(deadline, async {
         drain.report_results().await?;
@@ -442,8 +466,12 @@ mod tests {
     #[test]
     fn deployment_paths_do_not_rewrite_sandbox_paths() {
         let root = tempfile::tempdir().unwrap();
-        let mut config: Config =
-            serde_yaml::from_str(include_str!("../../../deploy/config/worker.yaml")).unwrap();
+        // Identity and addresses are supplied by the cluster installer.
+        let yaml = format!(
+            "worker_id: test-worker\nendpoint: http://127.0.0.1:19110\nserver_endpoint: http://127.0.0.1:19100\n{}",
+            include_str!("../../../deploy/config/worker.yaml")
+        );
+        let mut config: Config = serde_yaml::from_str(&yaml).unwrap();
         config.runtime.resolve_paths(root.path());
         assert_eq!(
             config.runtime.python,
@@ -476,7 +504,7 @@ mod tests {
     #[test]
     fn delegated_template_becomes_a_valid_worker_config() {
         let mut config = json!({
-            "worker_id":"managed-test", "listen":"0.0.0.0:19100", "endpoint":"https://worker:19100",
+            "worker_id":"delegated-test", "listen":"0.0.0.0:19100", "endpoint":"https://worker:19100",
             "server_endpoint":"https://server:19100", "database":"/data/worker.db", "files":"/data/files",
             "components":{},
             "epoch":1,"capacity":1,"capabilities":[],"resource_capacity":{},

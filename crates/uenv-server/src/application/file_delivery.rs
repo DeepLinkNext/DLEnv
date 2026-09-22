@@ -62,7 +62,11 @@ impl EpisodeApplication {
             )
     }
 
-    pub(super) fn verify_result_files(&self, result: &Value) -> Result<()> {
+    pub(super) fn verify_result_files(
+        &self,
+        result: &Value,
+        schema: &uenv_contracts::ContractSchema,
+    ) -> Result<()> {
         let allowed = self.result_file_grants(result)?;
         let check = |reference: &Value| -> Result<()> {
             if !allowed.contains(&canonical_bytes(reference)?) {
@@ -74,13 +78,12 @@ impl EpisodeApplication {
         // Check roots and segments before parsing any file contents.
         if let Some(root) = result.get("trajectory_ref") {
             check(root)?;
-            let manifest =
-                uenv_common::trajectory::read_manifest(root, result, &files, &self.schema)?;
+            let manifest = uenv_common::trajectory::read_manifest(root, result, &files, schema)?;
             for segment in manifest["event_segments"].as_array().unwrap() {
                 check(segment)?;
             }
         }
-        for reference in uenv_common::trajectory::result_references(result, &files, &self.schema)? {
+        for reference in uenv_common::trajectory::result_references(result, &files, schema)? {
             check(&reference)?;
             drop(files.open_reader(&reference)?);
         }

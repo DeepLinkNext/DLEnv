@@ -16,101 +16,141 @@
 
 PubMedQA 使用官方十折划分，每次选择一折。SWE-Smith 原始 59,136 条中当前 Adapter 支持 41,103 条有题目描述的训练样本；报告明确列出此限制。开发评测集不会被重新命名为训练集。所有原始文件及必要评分附件都参与完整性校验。
 
-## 1. 准备完整数据和匹配的客户端
+<a id="准备数据环境"></a>
+## 准备数据环境
 
-先部署 UEnv Server、UEnv Worker 和本地或共享 UEnv Hub，Bridge 负责接入。使用与服务匹配的源码，安装 SDK、Bridge、所选数据集的准备依赖。训练依赖在独立环境安装 `examples/verl/requirements.txt`。读取 Parquet 需要包的 `parquet` 可选依赖；SWE-Smith 还需要其固定版本的官方评分依赖。默认最小发行环境不含所有任务的运行依赖。
+已部署的客户端用于提交与读取任务。首次转换、构建和发布数据时，在数据准备机器上使用单独的环境；它不会修改服务使用的 Python 环境。客户端自动读取部署生成的连接配置；连接其他集群时，为发布、配置和执行命令传入 `--config /absolute/path/client.yaml`。
+
+从[源码仓库](https://github.com/DeepLinkNext/DLEnv)获取与所用发行版对应的源码，解压或检出后，将 `UENV_SRC` 指向含有 `packages/`、`examples/` 的仓库根目录。发行包内的 examples 可运行已准备任务；`prepare` 构建数据组件时还需要源码中的 `packages/datasets/`，不能把发行包目录当成源码目录。
 
 ```bash
-export UENV_SRC=/absolute/path/to/matching/source
-export DATA_ROOT=/absolute/path/to/datasets
+export UENV_HOME="$HOME/uenv-work"
+export UENV_SRC=/absolute/path/to/uenv_refactored
+python3 -m venv "$UENV_HOME/prepare-env"
+export PREP_PYTHON="$UENV_HOME/prepare-env/bin/python"
+"$PREP_PYTHON" -m pip install --no-index --find-links /opt/uenv/current/wheels \
+  'uenv-sdk[build]' uenv-bridge
 export NAME=gsm8k
-export RAW="$DATA_ROOT/$NAME/raw"
-export WORK=/absolute/path/to/new/full-gsm8k
+export RAW="$UENV_HOME/data/$NAME"
+export WORK="$UENV_HOME/full-$NAME"
 export ENTRY="$UENV_SRC/examples/datasets/full_dataset.py"
 ```
 
-从各数据集目录链接的官方来源取得完整原文件，按 `source.json` 的相对路径放入 RAW。SWE Parquet 文件记录固定版本下载链接；其他已有输入是当前集成的完整快照，摘要用于校验，并不冒充已知的上游提交。准备新版本时先确认来源和格式，再更新对应清单，不删除摘要检查。SWE-Pro 还需要评分脚本；SWE-Smith 需要真实提交和镜像的锁文件，详见各自 README。原始数据不打进程序发行包。
+数据准备机器使用 CPython 3.12；命令中的 `/opt/uenv` 使用实际安装目录。GSM8K 的 JSONL 输入不需要 Parquet 依赖。其他示例读取 Parquet 时，在这个环境安装 `pyarrow==24.0.0`；SWE-Smith 的评分依赖和锁文件按其[专门说明](swe_smith/README.md)准备。训练使用单独的[训练环境](../../docs/user/03-配置与运行任务/3.4-使用VeRL训练.md#准备训练环境)。
+
+各数据集的 `source.json` 记录固定版本下载地址和完整文件摘要。设置 `NAME`、`RAW` 后执行统一下载入口；已有正确文件会复用，内容不同则报错，不覆盖它们。GSM8K 同时保留官方原文件，并为 Adapter 添加稳定编号；其余下载文件保持原样。
 
 ```bash
-python "$ENTRY" prepare --name "$NAME" --raw "$RAW" \
-  --package-version 1.0.2 --output "$WORK"
+"$PREP_PYTHON" "$UENV_SRC/examples/datasets/download.py" --name "$NAME" --output "$RAW"
 ```
 
-`1.0.2` 是示例的新发布版本；已使用该版本时选择新的未发布版本。当前契约要求一个精确实现包版本绑定一个固定数据发布，因此脚本在 `WORK/package` 中准备实际新版本的包，构建真实 wheel 和 schema，不改写仓库原包、不覆盖已有 demo 绑定。每个数据集一次发布包含全部原始划分；数据准备报告中的内部清单 `selections.json` 保存各划分的完整样本 ID，避免 train/test 混淆，它不是用户运行时需要填写的配置。新数据身份由完整来源清单确定；原始样本 ID 以划分名作为前缀。
+SWE-Pro 的配套评分脚本与官方镜像命名工具一起下载；SWE-Smith 的源码锁还需按其专页生成。下载完成后进行下面的数据准备；数据校验不代表实际任务评分已经通过。
 
-成功结果：`report.json` 记录原始、可用、排除数量及来源；`bundle/` 是 SDK 验证过的数据发布；内部清单 `selections.json` 记录各划分的用途与样本 ID。若缺少文件、重复样本、哈希或数量不一致，准备直接失败，不标记完成。
+```bash
+"$PREP_PYTHON" "$ENTRY" prepare --name "$NAME" --raw "$RAW" \
+  --output "$WORK"
+```
 
-SDK 按完整样本自动将数据写为不超过 128 MiB 的 JSONL 分片。分片共用同一数据集版本和执行索引，发布、安装时仍指定整个 bundle。单条样本超过 8 MiB、附件或组件文件超过 Hub 的 512 MiB 上限时会明确报错；单条样本的大内容应通过附件引用表达。已有的超大单文件 bundle 需要使用更新后的 SDK 在新输出目录重新准备；已经发布的版本遵循不可变规则，不能覆盖。
+准备入口按官方划分分别生成数据发布，共用同一个数据集实现包。代码版本来自包内声明；仅调整数据无需增加代码版本。GSM8K 的 train 和 test 分别发布，使用相同的 Environment、Scorer 和工具。
+
+成功结果：`report.json` 记录原始、可用、排除数量及各划分的用途和发布身份；`splits/<划分>/bundle/` 保存完整数据发布，旁边的 `dataset.json` 可直接查阅。若文件、哈希或样本数量不一致，准备失败。PubMedQA 的目录名包含折次，例如 `splits/fold0-train/`。
+
+SDK 按完整样本自动将数据写为不超过 128 MiB 的 JSONL 分片。分片共用同一数据集版本和执行索引，发布、安装时仍指定整个 bundle。单条样本上限为 8 MiB，大内容通过附件引用表达。附件、代码文件和镜像归档通过同一个 Hub 文件接口流式上传、按摘要存储，不再受 512 MiB 的文件限制。已有的超大单文件 bundle 需要使用更新后的 SDK 在新输出目录重新准备；已经发布的版本遵循不可变规则，不能覆盖。
 
 ### SWE 的逐任务运行镜像
 
-Lite、Verified、Pro 的原始表格不包含完整固定镜像映射。第一次离线准备会输出 `runtime-required.json`，列出全部任务 ID、仓库和精确提交；此时数据可检查，但配置入口会拒绝全量运行。按照实际已准备的任务镜像填写 JSON 映射，键为带划分前缀的样本 ID，值为 `{"image": "真实仓库@sha256:真实摘要"}`。不同任务可使用不同镜像，必须覆盖全部条目，不能使用占位摘要、可变 tag 或单个不匹配仓库的镜像。
+Lite、Verified、Pro 首次准备后生成 `runtime-required.json`，列出全部任务 ID 与精确提交。在有 Docker 或 Podman 的 Linux x86_64 机器运行以下脚本，自动取得官方镜像、固定摘要并检查镜像仓库中存在所需提交：
 
-用新的 WORK 目录重新准备，并添加 `--runtime-map "$RUNTIME_MAP"`。脚本使用 SDK 校验全部固定镜像，把映射摘要纳入数据集 `revision`，并把每个镜像写入对应样本的标准化运行信息；覆盖不全或与源镜像冲突时拒绝。随后再发布和安装本次最终 bundle。SWE-Smith 已通过其源码锁提供逐任务固定镜像，无需另填映射。所有正式 SWE 示例选择 Docker 或 Podman；配置命令使用 `--backend docker`，不设置一个全局替代镜像。
+```bash
+export RUNTIME_MAP="$UENV_HOME/$NAME-images.json"
+"$PREP_PYTHON" "$UENV_SRC/examples/datasets/prepare_swe_images.py" prepare \
+  --prepared "$WORK" --output "$RUNTIME_MAP" --engine docker
+```
 
-模板是一次生成补丁的文本基线，不包含仓库浏览工具；需要多轮 Agent 时保留完整数据发布，按 Agent 接入说明调整运行配置。数据准备不创建 Docker 镜像，也不验证镜像内所有真实评分程序已成功运行。
+SWE-Pro 在同一命令加 `--pro-source "$RAW/official-image-helper"`；此目录由下载入口准备，脚本校验官方工具摘要后使用它计算镜像名称。Lite 和 Verified 使用官方 `swebench/sweb.eval.x86_64.*` 镜像。选择 Podman 时把 `--engine docker` 改为 `--engine podman`。镜像体积较大，应在具备足够磁盘的发布机器准备；运行容器的账户需能访问该引擎。
 
-## 2. 发布并安装一次
+脚本只有在全部镜像和提交检查通过后才写入映射；失败时保留已拉取镜像，排除网络或镜像问题后重试。成功进度为 `images: 323/323`（Lite）、`500/500`（Verified）或 `731/731`（Pro）。随后用新的输出目录生成最终发布：
 
-发布命令只读取 `WORK/bundle` 中已构建的代码包、数据和附件，先完整校验，再上传同一份内容；不会重新读取 `WORK/package`、`normalized.jsonl` 或 `artifacts/`。bundle 损坏时会在写入 Hub 前失败。发布期间请保持 bundle 不变；需要调整数据或代码时，重新准备新版本。
+```bash
+export WORK="$UENV_HOME/full-$NAME-ready"
+"$PREP_PYTHON" "$ENTRY" prepare --name "$NAME" --raw "$RAW" \
+  --runtime-map "$RUNTIME_MAP" --image-engine docker --output "$WORK"
+```
+
+后续发布与运行使用这个新的 WORK。`--image-engine docker` 将全部样本引用的固定镜像导出为归档，与样本和附件一起发布到 Hub；使用 Podman 时填 `podman`。清单关联镜像、归档文件及镜像内容 ID，多个样本共用一个镜像时只导出一次。发布机器需要足够的磁盘；Worker 声明这个数据集并重启后，会下载缺失资源并自动导入自己的引擎，无需逐台预拉取。
+
+SWE-Smith 使用其源码锁中的镜像，无需此映射步骤；在它的 `prepare` 命令加 `--image-engine docker` 即可把全部固定镜像纳入发布。所有正式 SWE 运行在配置命令中使用 `--backend docker` 或 `--backend podman`，去掉 `--runtime-profile tutorial`；每条任务沿用自己的固定镜像。模板是单轮生成补丁的基线，多轮 Agent 可以复用同一发布后调整运行配置。镜像存在与提交检查不代替真实评分程序验收。
+
+## 发布并安装一次
+
+发布命令按 `report.json` 读取 `WORK/splits/<划分>/bundle` 中已构建的代码包、样本、附件和镜像，先完整校验所有划分，再上传。bundle 损坏时会在写入 Hub 前失败。发布期间请保持 bundle 不变；需要调整内容时，在新目录重新准备发布。
 
 发布前还会检查样本引用的每个附件是否完整声明、文件是否存在且摘要一致。评测和训练读取时，SDK 保留所选样本的顺序；遇到超过 32 MiB 响应上限的页面会自动拆成更小请求，用户无需手工调整 `--page-size`。权限、缺失样本和完整性错误仍会直接报出。
 
 提交完整数据清单时，Hub 会校验所有分片并建立样本索引。SDK 默认为这一操作等待最多 600 秒，普通读取仍使用 60 秒超时；Python 调用方可通过 `HubClient(..., publication_timeout=...)` 指定数据清单提交的等待时间，单位为秒。
 
-在发布终端设置 `UENV_HUB_URL`，发布完整包和数据：
+使用客户端配置连接 Hub，发布完整包和数据：
 
 ```bash
-python "$ENTRY" publish --prepared "$WORK"
-# 管理员在维护窗口将同一个发布安装到目标部署。
-# 先在自己维护的 worker.yaml 的 components.datasets 中加入发布身份，
-# source 填写 WORK/bundle 的实际绝对路径；UENV_CONFIG_DIR 指向该 YAML 目录。
-sudo bash "$UENV_PROGRAM/install.sh" --mode local --prefix "$UENV_PREFIX" \
-  --action apply-config --config-dir "$UENV_CONFIG_DIR"
+"$PREP_PYTHON" "$ENTRY" publish --prepared "$WORK"
+# 修改集群 YAML 引用的 Worker 配置，在 components.datasets 中加入发布身份。
+# 上一步已发布到 Hub，此处省略 source；Worker 启动时获取缺失内容。
+# 在原安装包目录运行；多机使用自己的集群 YAML。
+sudo bash install.sh --cluster deploy/config/cluster-local.yaml
 ```
 
-后续运行使用 `UENV_HUB_URL` 和 `UENV_ENDPOINT` 指定 Hub 与 Server 地址。多 Worker 部署需同步组件及运行环境。新组件的 Process profile 需要实际验证并登记 数据集条目的 `process_profiles`；容器后端需要已配置的 Docker/Podman 及不可变任务镜像。运行资源准备完成后，评测与训练直接复用已部署服务，不重复打包。
+发布后填写组件的完整 YAML 示例见[部署配置](../../docs/user/02-安装部署与环境准备/2.5-部署配置.md#修改组件与服务配置)。
 
-## 3. 全量评测
+后续发布与运行使用同一份客户端 YAML 中的 Hub 与 Server 地址。多 Worker 部署需同步组件及运行环境。新组件的 Process profile 需要实际验证并登记 数据集条目的 `process_profiles`；容器后端需要已配置的 Docker/Podman 及不可变任务镜像。运行资源准备完成后，评测与训练直接复用已部署服务，不重复打包。
+
+## 全量评测
 
 选择上表的评测划分，如 GSM8K `test`、SWE-Lite `dev` 或 OlymMath 的某一语言/难度。SWE-Smith 没有此入口。
 
 ```bash
+export MODEL_ENDPOINT=http://127.0.0.1:9000/v1  # Worker 可访问的模型地址
+export MODEL_ID=your-model
+export MODEL_CREDENTIAL_REF=""  # 有鉴权时填写凭据引用
 export SPLIT=test
-python "$ENTRY" configure --prepared "$WORK" --split "$SPLIT" \
+export SUBSET=""  # PubMedQA dev 使用 fold0 等折次
+"$PREP_PYTHON" "$ENTRY" configure --prepared "$WORK" --split "$SPLIT" --subset "$SUBSET" \
   --model-endpoint "$MODEL_ENDPOINT" --model-id "$MODEL_ID" \
   --credential-ref "$MODEL_CREDENTIAL_REF" \
-  --backend process --runtime-profile "$VERIFIED_PROFILE" --output "$WORK/evaluate.yaml"
-python "$ENTRY" evaluate --prepared "$WORK" --split "$SPLIT" \
+  --backend process --runtime-profile tutorial --output "$WORK/evaluate.yaml"
+"$PREP_PYTHON" "$ENTRY" evaluate --prepared "$WORK" --split "$SPLIT" --subset "$SUBSET" \
   --run "$WORK/evaluate.yaml" --output "$WORK/evaluation-test"
 ```
 
-`configure` 生成的 `evaluate.yaml` 已在顶层 `dataset` 中写入所选数据集和划分；运行脚本直接读取这份配置，不需要额外的数据选择文件。
+`configure --split test` 生成的 YAML 直接填写 `dataset.split: test`，省略 `sample_ids` 即运行完整测试集。PubMedQA 的训练或开发评测同时传入 `--subset fold0`（或其他折次）；SWE-Smith 同时传入 `--subset with-problem-statement`。配置和执行两条命令使用相同的 split、subset。
 
-容器运行时将配置命令的后端参数改为 `--backend docker --image "$TASK_IMAGE_DIGEST"`，或 Podman。镜像必须为真实 `repository@sha256:...`；SWE-Smith 的每条标准任务已固定其镜像。模型端点由 Worker 访问，云端和本地模型均使用同一接口和凭据引用。
+使用数据集默认镜像或逐样本镜像时，容器后端只传 `--backend docker`，或 Podman。只有确实为全部任务使用同一个镜像时才额外传 `--image "$TASK_IMAGE_DIGEST"`。镜像必须为真实 `repository@sha256:...`；SWE-Smith 的每条标准任务已固定其镜像。模型端点由 Worker 访问，云端和本地模型均使用同一接口和凭据引用。
 
 脚本调用 Bridge `prepare_hub()` 和 `evaluate_prepared()`，默认每页读取 100 条、每批提交 10 条，持续覆盖所选划分，不受 Hub 默认 1,000 条上限截断。输出逐页 `results-*.jsonl`、总体 `summary.json`，记录处理总数、状态、有效评分数和均值；缺失结果或执行/评分错误返回非零。结果通过既有 `uenv export` 获取集中存储的轨迹。
 
-## 4. 完整训练划分
+## 完整训练划分
 
-仅 GSM8K `train`、PubMedQA `foldN-train`、SWE-Smith `train` 支持训练。以下准备过程只读取和上传授权材料，不调用模型。
+仅 GSM8K `train`、PubMedQA `train`（`subset: foldN`）、SWE-Smith `train` 支持训练。先完成[训练环境](../../docs/user/03-配置与运行任务/3.4-使用VeRL训练.md#准备训练环境)并设置 `TRAIN_PYTHON`。以下数据准备过程只读取和上传评分材料，不调用模型。
 
 ```bash
-export SPLIT=train # PubMedQA 使用 fold0-train 等官方训练划分
-python "$ENTRY" configure --prepared "$WORK" --split "$SPLIT" \
+export TRAINING_GATEWAY_ENDPOINT=http://127.0.0.1:9001/v1  # 由训练进程监听
+export MODEL_ID=your-model
+export MODEL_DIRECTORY=/absolute/path/to/local/model
+export SPLIT=train
+export SUBSET=""  # PubMedQA: fold0；SWE-Smith: with-problem-statement
+"$PREP_PYTHON" "$ENTRY" configure --prepared "$WORK" --split "$SPLIT" --subset "$SUBSET" \
   --model-endpoint "$TRAINING_GATEWAY_ENDPOINT" --model-id "$MODEL_ID" \
-  --backend process --runtime-profile "$VERIFIED_PROFILE" --output "$WORK/train.yaml"
-python "$ENTRY" training-input --prepared "$WORK" --split "$SPLIT" \
+  --backend process --runtime-profile tutorial --output "$WORK/train.yaml"
+"$PREP_PYTHON" "$ENTRY" training-input --prepared "$WORK" --split "$SPLIT" --subset "$SUBSET" \
   --run "$WORK/train.yaml" --output "$WORK/training-input"
-python "$UENV_SRC/examples/verl/train.py" --endpoint "$UENV_ENDPOINT" \
+"$TRAIN_PYTHON" "$UENV_SRC/examples/verl/train.py" \
   --run "$WORK/training-input/train.json" \
   --samples "$WORK/training-input/samples.jsonl" --model "$MODEL_DIRECTORY" \
-  --output "$WORK/training-epoch1" --epochs 1 --batch-size 2 --timeout 7200 --bind 0.0.0.0
+  --output "$WORK/training-epoch1" --epochs 1 --batch-size 2 --timeout 7200 --bind 127.0.0.1
 ```
 
-`configure` 生成的 `train.yaml` 同样包含训练数据集；`training-input` 从该配置读取完整训练划分并在内部自动分页。
+生成的 `train.yaml` 使用 `split: train`；`training-input` 核对数据身份和用途后，分批读取完整训练集，不需要样本编号列表。
 
-同样按实际运行环境替换后端参数。训练网关由此训练进程启动；模型配置的 `credential_ref` 留空。远程 Worker 的网关需 HTTPS，并在训练命令加 `--tls-certificate` 和 `--tls-key`。完整环境、模型和证书准备见 [verl 说明](../verl/README.md)。
+同样按实际运行环境替换后端参数。训练网关由此训练进程启动；模型配置的 `credential_ref` 留空。远程 Worker 将端点改为可访问的 HTTPS 地址，并把最后一条命令的监听参数替换为 `--bind 0.0.0.0 --tls-certificate /absolute/path/server.crt --tls-key /absolute/path/server.key`；Worker 需信任该证书。完整环境、模型和证书准备见 [verl 说明](../verl/README.md)。
 
 `--epochs 1` 每条训练样本恰好访问一次，保留最后不足整批的数据；不存在默认两步或自动截断。`--steps` 只用于明确的冒烟检查。当前训练器是单设备、单轮文本的真实 VeRL 策略损失示例；SWE-Smith 使用一次生成补丁的基线，不宣称多轮工具或异步分布式训练已由本例实现。测试划分通过准备入口传入训练会被拒绝。
 
@@ -119,3 +159,5 @@ python "$UENV_SRC/examples/verl/train.py" --endpoint "$UENV_ENDPOINT" \
 运行前准备对应的执行资源、模型和配额。运行后核对结果数量；训练时还需检查日志中的模型版本和实际权重更新。数据准备成功表示输入可用，评测指标和训练效果需从实际运行结果判断。
 
 训练入口逐批读取 JSONL，每个 epoch 重新遍历文件；内存只保留当前批次及其训练输出，不一次性载入整个完整数据集。
+
+控制机批量同步配置和单节点重启的说明见[修改组件与服务配置](../../docs/user/02-安装部署与环境准备/2.5-部署配置.md#修改组件与服务配置)。

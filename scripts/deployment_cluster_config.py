@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
+import ipaddress
 import re
 from urllib.parse import urlsplit
 from deployment_content import yaml
@@ -122,17 +123,13 @@ def load_cluster(path, release_root):
         identifier(key)
         row = mapping(
             row,
-            ["address", "roles", "connection", "ssh", "install_dir", "configs"],
+            ["address", "connection", "ssh", "install_dir", "configs"],
             key,
         )
-        roles = row.get("roles", [])
-        if (
-            not isinstance(roles, list)
-            or not roles
-            or len(set(roles)) != len(roles)
-            or set(roles) - set(ROLES)
-        ):
-            raise ValueError(f"Invalid roles for {key}")
+        selected = mapping(row.get("configs", {}), ROLES, f"hosts.{key}.configs")
+        if not selected:
+            raise ValueError(f"hosts.{key}.configs must specify at least one service YAML")
+        roles = [role for role in ROLES if role in selected]
         connection = row.get("connection", "ssh")
         if connection not in {"local", "ssh"}:
             raise ValueError("Invalid connection")
@@ -141,12 +138,6 @@ def load_cluster(path, release_root):
             r"[a-zA-Z0-9.:-]+", address
         ):
             raise ValueError("A service address or IP is required")
-        if tls["mode"] == "disabled" and not (
-            connection == "local" and address in {"127.0.0.1", "localhost", "::1"}
-        ):
-            raise ValueError(
-                "Unencrypted endpoints are limited to local loopback deployment"
-            )
         if connection == "local" and "ssh" in row:
             raise ValueError(f"hosts.{key}: local connections do not use ssh settings")
         settings = dict(mapping(row.get("ssh", {}), ssh_fields, f"hosts.{key}.ssh"))
@@ -181,10 +172,6 @@ def load_cluster(path, release_root):
         if target in targets:
             raise ValueError("Duplicate deployment target; combine roles on one node")
         targets.add(target)
-        selected = mapping(row.get("configs", {}), roles, f"hosts.{key}.configs")
-        missing = set(roles) - set(selected)
-        if missing:
-            raise ValueError(f"hosts.{key}.configs must specify YAML for: {', '.join(sorted(missing))}")
         configs = {}
         for role in roles:
             configured_path = selected[role]
@@ -231,7 +218,7 @@ def load_cluster(path, release_root):
         external = external["endpoint"]
         u = urlsplit(external)
         if (
-            u.scheme != "https"
+            u.scheme not in ({"http", "https"} if tls["mode"] == "disabled" else {"https"})
             or not u.hostname
             or u.username
             or u.password
@@ -239,7 +226,7 @@ def load_cluster(path, release_root):
             or u.query
             or u.fragment
         ):
-            raise ValueError("External Hub requires HTTPS origin")
+            raise ValueError("External Hub requires an HTTPS origin, or HTTP with tls.mode: disabled")
     if (
         counts["server"] != 1
         or counts["worker"] < 1
@@ -290,11 +277,16 @@ def effective_configs(cluster, node):
     configs = deepcopy(node.configs)
     secure = cluster.tls["mode"] != "disabled"
     server = next(n.configs["server"] for n in cluster.nodes if "server" in n.roles)
-    host = (
-        ("::" if secure else "::1")
-        if ":" in node.address
-        else ("0.0.0.0" if secure else "127.0.0.1")
-    )
+    # Reachability follows the advertised address, independently of encryption.
+    # Keep the local profile private even when it uses TLS.
+    try:
+        loopback = ipaddress.ip_address(node.address).is_loopback
+    except ValueError:
+        loopback = node.address.lower() == "localhost"
+    if loopback:
+        host = "127.0.0.1" if node.address.lower() == "localhost" else node.address
+    else:
+        host = "::" if ":" in node.address else "0.0.0.0"
     for role, cfg in configs.items():
         if role == "hub":
             cfg["server"]["host"] = host
@@ -310,6 +302,7 @@ def effective_configs(cluster, node):
                 node.address, int(cfg["listen"].rsplit(":", 1)[1]), secure
             )
             cfg["epoch"] = server["epoch"]
+            cfg["hub"] = {"endpoint": cluster.endpoint("hub")}
         cfg["tls"] = (
             {
                 "certificate": f"config/../tls/{role}/certificate.pem",

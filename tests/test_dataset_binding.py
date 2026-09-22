@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DatasetBinding(unittest.TestCase):
-    def test_offline_builder_installs_exact_sample_and_rejects_second_binding(self):
+    def test_splits_share_code_and_samples_remain_bound(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "raw.jsonl"
@@ -29,9 +29,24 @@ class DatasetBinding(unittest.TestCase):
                 validate_bound_sample(sample, wrong, snapshots)
             with self.assertRaisesRegex(ValueError,"DATASET_RUNTIME_MISMATCH"):
                 validate_bound_sample(sample,component,snapshots,{"image":"other@sha256:"+"a"*64})
-            second = deepcopy(release); second["manifest"]["dataset"]["revision"] = "two"
-            with self.assertRaisesRegex(ValueError,"DATASET_PACKAGE_ALREADY_BOUND"):
-                validate_dataset_releases([release,second])
+            second = build_dataset_release(ROOT / "packages/datasets/gsm8k",
+                {**data, "split": "train"}, source, root / "train", implementation_release=root / "bundle/release")
+            self.assertEqual(second["manifest"]["dataset_package"], component)
+            both = validate_dataset_releases([release, second])
+            train_sample = json.loads((root / "train/samples.jsonl").read_bytes())
+            validate_bound_sample(train_sample, component, both)
+            validate_bound_sample(sample, component, both)
+            crossed = deepcopy(sample); crossed["task"]["dataset"]["split"] = "train"
+            with self.assertRaisesRegex(ValueError, "DATASET_SAMPLE_MISMATCH"):
+                validate_bound_sample(crossed, component, both)
+            conflicting = deepcopy(second)
+            conflicting["manifest"]["dataset_package"]["digest"] = "sha256:" + "0" * 64
+            with self.assertRaisesRegex(ValueError, "IMMUTABLE_PACKAGE_CONFLICT"):
+                validate_dataset_releases([release, conflicting])
+            from jsonschema import ValidationError
+            with self.assertRaises(ValidationError):
+                build_dataset_release(ROOT / "packages/datasets/gsm8k",
+                    {**data, "split": "all"}, source, root / "all")
             sample["private_data"]["data"] = {}
             with self.assertRaisesRegex(ValueError,"DATASET_SAMPLE_MISMATCH"):
                 validate_bound_sample(sample,component,snapshots)

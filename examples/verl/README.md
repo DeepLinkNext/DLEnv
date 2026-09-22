@@ -11,7 +11,7 @@
 输入：
 
 - `run.yaml`：公共配置或完整 RunSpec；`purpose: training`，`model.source: real`，真实 `model_id` 与可达 `/v1` 端点、明确端口、credential_ref；`training.parallel_mode: sync`、`version_policy: fixed_episode`、`require_token_trace: true`。初始 `requested_policy_version: policy-0`；每轮训练器从真实已加载模型版本生成新的 run_id 和策略版本。
-- `UENV_HUB_URL`：已发布组件与数据的 Hub 地址，Bridge 据此获取 Schema。
+- 客户端 YAML：默认使用本机安装配置；通过 `--config` 可选择其他集群，同时提供 Server 和 Hub 地址。
 - `samples.jsonl`：用现有 Hub `data fetch` 或 `prepare_hub()` 获取的标准 `{task, private_data?}` 行，保留原列，不重新拼接数据集 prompt 或奖励。含附件的数据先经过 `prepare_hub()` 上传授权输入材料。
 - 模型目录：本地文本因果模型与带 chat_template/EOS 的 tokenizer；tokenizer 身份按实际词表、特殊 token 与模板计算。
 
@@ -19,11 +19,13 @@
 python -m pip install -r examples/verl/requirements.txt
 # 再安装本次构建的 uenv_sdk / uenv_bridge wheel。
 uenv config validate --run run.yaml
-python examples/verl/train.py --endpoint https://server.example:19000 \
+python examples/verl/train.py --config client.yaml \
   --run run.yaml --samples samples.jsonl \
   --model /models/local-instruct --output training-run-1 --epochs 1 --batch-size 2 \
   --bind 0.0.0.0 --tls-certificate /private/model.crt --tls-key /private/model.key
 ```
+
+上面的 HTTPS 示例要求运行 YAML 的 `model.endpoint` 为 Worker 可访问且与证书对应的地址，例如 `https://trainer.example.org:9001/v1`。同机 HTTP 使用 `http://127.0.0.1:9001/v1`，将监听参数换成 `--bind 127.0.0.1` 并去掉两项证书参数。
 
 训练网关无需访问令牌，`credential_ref` 留空。Worker 必须能访问 RunSpec 中的模型地址，远程网关强制 TLS。模型地址不被示例偷偷覆盖，`--bind` 只选择本地监听网卡。
 
@@ -33,7 +35,7 @@ python examples/verl/train.py --endpoint https://server.example:19000 \
 
 ## 接入 VeRL AgentLoop 与异步训练器
 
-`uenv.bridge.verl_agent_loop.UEnvAgentLoop` 继承真实 VeRL `AgentLoopBase`。现有 `python/uenv_bridge/configs/uenv-agent-loop.yaml` 由训练器传入 VeRL 的 tokenizer、server_manager 等构造参数，以及真实 `current_parameter_version` 回调；`run_spec_path` 现在也接受公共 YAML，展开逻辑与 CLI 相同。任务仍通过 `task` / `private_data` 列传入，框架 bookkeeping 字段不能替代任务。
+`uenv.bridge.verl_agent_loop.UEnvAgentLoop` 继承真实 VeRL `AgentLoopBase`。现有 `python/uenv_bridge/configs/uenv-agent-loop.yaml` 由训练器传入 VeRL 的 tokenizer、server_manager 等构造参数，以及真实 `current_parameter_version` 回调；`run_spec_path` 现在也接受公共 YAML，展开逻辑与 CLI 相同。任务仍通过 `task` / `private_data` 列传入，框架 bookkeeping 字段不能替代任务。`client_config: null` 使用安装的客户端配置；连接其他集群时填写客户端 YAML 路径，并保证创建 AgentLoop 的进程能够读取该文件。
 
 需要流式消费时使用 `VerlAdapter.iter_batch()`：
 
@@ -57,3 +59,5 @@ async def consume(client, run, samples, version_reader, tokenizer_identity, trai
 接口依据固定在 VeRL [v0.7.1 AgentLoop](https://github.com/volcengine/verl/blob/v0.7.1/verl/experimental/agent_loop/agent_loop.py) 与 [策略损失](https://github.com/volcengine/verl/blob/v0.7.1/verl/trainer/ppo/core_algos.py)。升级 VeRL 时应重新验证构造参数、sampling_params、输出字段和真实参数更新。
 
 训练入口逐批读取 JSONL，每个 epoch 重新遍历文件；内存只保留当前批次及其训练输出，不一次性载入整个完整数据集。
+
+完整操作、训练环境安装和按所有批次导出轨迹见[训练指南](../../docs/user/03-配置与运行任务/3.4-使用VeRL训练.md)。

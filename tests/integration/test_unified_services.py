@@ -1,8 +1,8 @@
 """Opt-in tests of the actual default binaries; only the LLM is simulated.
 
 Provision UENV_SERVICE_TEST_ROOT/rootfs-python with Python, the SDK and the
-GSM8K package first. Static cases use ephemeral ports; opt-in managed cases
-create and stop only their own systemd units. Server and Worker files are separate.
+GSM8K package first. Service cases use ephemeral ports and dedicated processes.
+Server and Worker files are separate.
 """
 
 from copy import deepcopy
@@ -10,10 +10,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
 import hashlib
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 import os
 import shlex
-import re
 import signal
 import shutil
 import socket
@@ -44,50 +43,36 @@ def reserve_ports(stack, count):
     return listeners
 
 
-def stop_managed_test_workers(directory, machine):
-    """Stop only instances whose unit, executable and config belong to this fixture."""
-    root = Path(machine["work_directory"]).resolve()
-    expected_program = (directory / "programs/uenv-worker").resolve()
-    if not root.is_dir():
-        return
-    for instance in root.iterdir():
-        if not re.fullmatch(r"managed-[0-9a-f]{32}", instance.name):
-            continue
-        unit = "uenv-" + instance.name + ".service"
-        state = subprocess.run(
-            ["systemctl", "show", "--property=MainPID", "--value", unit],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
-        )
-        pid = int(state.stdout.strip() or "0")
-        if not pid:
-            continue
-        process = Path("/proc") / str(pid)
-        try:
-            executable = (process / "exe").resolve(strict=True)
-            argv = (process / "cmdline").read_bytes().split(b"\0")
-            cgroup = (process / "cgroup").read_text()
-        except FileNotFoundError:
-            continue
-        if (
-            executable != expected_program
-            or len(argv) < 3
-            or argv[1] != b"--config"
-            or not Path(os.fsdecode(argv[2]))
-            .resolve()
-            .is_relative_to(instance.resolve())
-            or ("/" + unit + "/") not in cgroup
-        ):
-            raise RuntimeError("Refuse to stop a unit outside this managed test")
-        subprocess.run(["systemctl", "stop", unit], check=True, timeout=90)
-
-
 @unittest.skipUnless(
     os.environ.get("UENV_SERVICE_TEST_ROOT"), "Requires prepared isolated role rootfs"
 )
 class UnifiedServices(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("UENV_IMAGE_EXPORT_ENGINE") and os.environ.get("UENV_DOCKER_TEST_IMAGE"), "Requires independent image export and execution engines")
+    def test_published_image_download_import_and_scored_execution_docker(self):
+        self.run_with_published_image("docker")
+
+    @unittest.skipUnless(os.environ.get("UENV_IMAGE_EXPORT_ENGINE") and os.environ.get("UENV_PODMAN_TEST_IMAGE"), "Requires independent image export and execution engines")
+    def test_published_image_download_import_and_scored_execution_podman(self):
+        self.run_with_published_image("podman")
+
+    def run_with_published_image(self, backend):
+        from unittest.mock import patch
+        from uenv.sdk.runtime_resources import export_image
+        from uenv.sdk.hub import HubClient
+        image = os.environ["UENV_" + backend.upper() + "_TEST_IMAGE"]
+        with tempfile.TemporaryDirectory(prefix="published-image-") as temporary:
+            archive = Path(temporary) / "image.tar"
+            image_id = export_image(os.environ["UENV_IMAGE_EXPORT_ENGINE"], image, archive)
+            original = HubClient.publish_data_manifest
+            def publish(client, manifest):
+                manifest = deepcopy(manifest)
+                reference = client.upload(archive, media_type="application/x-tar")
+                manifest["artifacts"] = [*manifest.get("artifacts", []), reference]
+                manifest["images"] = [{"image": image, "archive": reference, "image_id": image_id}]
+                return original(client, manifest)
+            with patch.object(HubClient, "publish_data_manifest", publish):
+                self.run_case(cancel=False, **{backend: True})
+
     @unittest.skipUnless(
         os.environ.get("UENV_DOCKER_TEST_IMAGE"),
         "Requires dedicated Docker and digest-pinned Python image",
@@ -102,13 +87,6 @@ class UnifiedServices(unittest.TestCase):
     def test_docker_restart_recovers_owned_container_and_does_not_regenerate(self):
         self.run_case(cancel=False, docker=True, restart=True)
 
-    @unittest.skipUnless(
-        os.environ.get("UENV_DOCKER_TEST_IMAGE")
-        and os.environ.get("UENV_MANAGED_TEST"),
-        "Requires dedicated Docker and systemd test resources",
-    )
-    def test_managed_docker_worker_shares_capacity_and_cleanup_accounting(self):
-        self.run_case(cancel=False, docker=True, managed=True)
 
     @unittest.skipUnless(
         os.environ.get("UENV_PODMAN_TEST_IMAGE"), "Requires dedicated Podman"
@@ -131,13 +109,6 @@ class UnifiedServices(unittest.TestCase):
         # temporary HOME; framework startup must not depend on image permissions.
         self.run_case(cancel=False, podman=True, openhands=True, process_scoring=True)
 
-    @unittest.skipUnless(
-        os.environ.get("UENV_PODMAN_TEST_IMAGE")
-        and os.environ.get("UENV_MANAGED_TEST"),
-        "Requires dedicated Podman and managed-worker test resources",
-    )
-    def test_managed_podman_worker_uses_same_capacity_and_cleanup(self):
-        self.run_case(cancel=False, podman=True, managed=True)
 
     def test_external_service_tool_uses_real_isolation_and_network(self):
         class Handler(BaseHTTPRequestHandler):
@@ -284,26 +255,6 @@ class UnifiedServices(unittest.TestCase):
     def test_generation_scoring_through_real_scorer_process(self):
         self.run_case(cancel=False, openhands=True, process_scoring=True)
 
-    @unittest.skipUnless(
-        os.environ.get("UENV_MANAGED_TEST"),
-        "Requires permission for dedicated systemd test units",
-    )
-    def test_managed_worker_scales_from_zero_and_stops_after_result_ack(self):
-        self.run_case(cancel=False, managed=True)
-
-    @unittest.skipUnless(
-        os.environ.get("UENV_MANAGED_TEST") and os.environ.get("UENV_PORTABLE_TEST"),
-        "Requires dedicated systemd resources and portable runtime",
-    )
-    def test_systemd_bootstrap_uses_worker_delegate_entry(self):
-        self.run_case(cancel=False, managed=True, portable=True)
-
-    @unittest.skipUnless(
-        os.environ.get("UENV_MANAGED_TEST") and os.environ.get("UENV_PORTABLE_TEST"),
-        "Requires dedicated systemd resources and portable runtime",
-    )
-    def test_portable_managed_server_restart_preserves_file_delivery(self):
-        self.run_case(cancel=False, managed=True, portable=True, server_restart=True)
 
     @unittest.skipUnless(
         os.environ.get("UENV_PORTABLE_TEST"), "Requires portable runtime"
@@ -311,12 +262,6 @@ class UnifiedServices(unittest.TestCase):
     def test_portable_worker_restart_recovers_and_clears_acknowledged_journal(self):
         self.run_case(cancel=False, portable=True, restart=True)
 
-    @unittest.skipUnless(
-        os.environ.get("UENV_MANAGED_TEST"),
-        "Requires permission for dedicated systemd test units",
-    )
-    def test_server_restart_reuses_managed_worker_and_reservation(self):
-        self.run_case(cancel=False, managed=True, server_restart=True)
 
     @unittest.skipUnless(
         os.environ.get("UENV_DOCKER_TEST_IMAGE"), "Requires dedicated Docker"
@@ -356,16 +301,6 @@ class UnifiedServices(unittest.TestCase):
     def test_python310_task_image_runs_python312_roles_and_original_test_python(self):
         self.run_case(cancel=False, portable=True, docker=True, test_execution=True)
 
-    @unittest.skipUnless(
-        os.environ.get("UENV_SSH_DEPLOYMENT_TEST")
-        and os.environ.get("UENV_MANAGED_TEST"),
-        "Requires dedicated SSH deployment test permission",
-    )
-    def test_managed_worker_lifecycle_over_verified_ssh(self):
-        from tests.fixtures.hosts.ssh_endpoint import SSHDeploymentEndpoint
-
-        with SSHDeploymentEndpoint(Path(os.environ["UENV_SERVICE_TEST_ROOT"])) as ssh:
-            self.run_case(cancel=False, managed=True, ssh=ssh)
 
     @unittest.skipUnless(
         os.environ.get("UENV_PORTABLE_TEST")
@@ -484,8 +419,6 @@ class UnifiedServices(unittest.TestCase):
         shutdown=False,
         openhands=False,
         process_scoring=False,
-        managed=False,
-        server_restart=False,
         raw=False,
         terminate=False,
         docker=False,
@@ -503,7 +436,6 @@ class UnifiedServices(unittest.TestCase):
         forged_grade=False,
         workspace_tools=False,
         portable=False,
-        ssh=None,
         expire_trajectory=False,
         external_service_url=None,
         native_workspace=False,
@@ -679,11 +611,9 @@ class UnifiedServices(unittest.TestCase):
         if docker or podman:
             if docker and podman:
                 raise ValueError("Choose one test backend")
-            plan["backend"]["implementation"] = {
-                "id": "backends/podman" if podman else "backends/docker",
-                "version": "1.0.0",
-                "digest": "sha256:" + "d" * 64,
-            }
+            from uenv.sdk.component_registry import builtin_backends
+            backends = builtin_backends(["podman" if podman else "docker"])
+            plan["backend"]["implementation"] = backends["components"][0]["component"]
             plan["backend"]["config"] = {
                 "schema_ref": "uenv://schemas/vnext/ContainerBackendConfig",
                 "data": {},
@@ -1133,11 +1063,7 @@ class UnifiedServices(unittest.TestCase):
                 calls.append(request)
                 model_entered.set()
                 if (
-                    (cancel and tool_entered is None)
-                    or restart
-                    or shutdown
-                    or server_restart
-                    or expire_episode
+                    cancel and tool_entered is None or restart or shutdown or expire_episode
                 ):
                     release_model.wait(90 if expire_episode else 30)
                 message = {
@@ -1339,9 +1265,7 @@ class UnifiedServices(unittest.TestCase):
         processes, handles = [], []
         with (
             (
-                nullcontext(tempfile.mkdtemp(prefix="managed-services-", dir=test_root))
-                if managed
-                else tempfile.TemporaryDirectory(prefix="services-", dir=test_root)
+                tempfile.TemporaryDirectory(prefix="services-", dir=test_root)
             ) as directory,
             ExitStack() as port_reservations,
         ):
@@ -1455,7 +1379,7 @@ class UnifiedServices(unittest.TestCase):
                     },
                     "database": str(directory / "server.db"),
                     "files": str(directory / "files"),
-                    "metadata": {"python":sys.executable, "worker_program":str(BINARIES / "uenv-worker"),
+                    "metadata": {"python":sys.executable,
                         "hub":{"endpoint":metadata_hub.origin.geturl(), "cache":str(directory / "metadata-cache")}},
                     "epoch": 1,
                     "queue_capacity": 100,
@@ -1478,6 +1402,7 @@ class UnifiedServices(unittest.TestCase):
                     "database": str(directory / "worker.db"),
                     "files": str(directory / "worker-files"),
                     "components": declarations,
+                    "hub": {"endpoint": metadata_hub.origin.geturl()},
                     "epoch": 1,
                     "capacity": 1,
                     "capabilities": [
@@ -1538,87 +1463,6 @@ class UnifiedServices(unittest.TestCase):
                     test_root / "rootfs"
                 )
                 Path(worker_config).write_text(json.dumps(settings))
-            if managed:
-                # Deployment pins immutable binaries, as production versioned
-                # installations do. Concurrent cargo checks may replace target/.
-                program_directory = directory / "programs"
-                program_directory.mkdir()
-                for name in ("uenv-worker", "uenv-deploy-agent"):
-                    target = program_directory / name
-                    shutil.copyfile(BINARIES / name, target)
-                    target.chmod(0o500)
-                worker_program = program_directory / "uenv-worker"
-                template = json.loads(Path(worker_config).read_text())
-                for field in (
-                    "worker_id",
-                    "listen",
-                    "endpoint",
-                    "database",
-                    "files",
-                ):
-                    template.pop(field)
-                template["runtime"].pop("session_directory")
-                for profile in template["runtime"]["process_profiles"].values():
-                    profile.pop("cgroup_parent")
-                for engine in ("docker", "podman"):
-                    if engine in template["runtime"]:
-                        template["runtime"][engine].pop("cgroup_parent")
-                daemon_resources = {
-                    "cpu_cores": 0.5,
-                    "memory_bytes": 512 * 1024**2,
-                    "disk_bytes": 64 * 1024**2,
-                    "process_limit": 256,
-                }
-                machine_capacity = {
-                    "cpu_cores": 2,
-                    "memory_bytes": 2 * 1024**3,
-                    "disk_bytes": 2 * 1024**3,
-                    "process_limit": 512,
-                }
-                machine = {
-                    "id": "isolated-test",
-                    "ssh_target": None,
-                    "ssh_identity_file": None,
-                    "helper": str(program_directory / "uenv-deploy-agent"),
-                    "work_directory": str(
-                        test_root / "docker-sessions" / directory.name / "managed"
-                        if docker
-                        else directory / "managed"
-                    ),
-                    "worker_host": "127.0.0.1",
-                    "port_start": worker_port,
-                    "port_end": worker_port,
-                    "resource_capacity": machine_capacity,
-                }
-                if ssh is not None:
-                    machine["ssh_target"] = ssh.target
-                    machine["ssh_identity_file"] = str(ssh.identity)
-                server_settings = json.loads(Path(config).read_text())
-                server_settings["workers"] = {}
-                server_settings["scheduler"] = {
-                    "strategy": "least_loaded",
-                    "schedule_retry_interval_ms": 30000,
-                }
-                server_settings["autoscaling"] = {
-                    "enabled": True,
-                    "min_workers": 0,
-                    "max_workers": 1,
-                    "scale_up_delay_ms": 0,
-                    "scale_down_idle_ms": 1000,
-                    "max_starting_workers": 1,
-                }
-                server_settings["deployment"] = {
-                    "type": "systemd",
-                    "machines": [machine],
-                    "program": str(worker_program),
-                    "program_digest": "sha256:"
-                    + hashlib.sha256(worker_program.read_bytes()).hexdigest(),
-                    "worker": {
-                        "config": template,
-                        "control_resources": daemon_resources,
-                    },
-                }
-                Path(config).write_text(json.dumps(server_settings))
             if yaml_config:
                 yaml_paths = []
                 for path in (config, worker_config):
@@ -1628,17 +1472,11 @@ class UnifiedServices(unittest.TestCase):
                     yaml_paths.append(str(target))
                 config, worker_config = yaml_paths
             try:
-                binaries = (
-                    [("uenv-server", config)]
-                    if managed
-                    else [("uenv-server", config), ("uenv-worker", worker_config)]
-                )
+                binaries = [("uenv-server", config), ("uenv-worker", worker_config)]
                 for executable, config_path in binaries:
                     if executable == "uenv-server":
                         server_socket.close()
                         metrics_socket.close()
-                        if managed:
-                            worker_socket.close()
                     else:
                         worker_socket.close()
                     log = (directory / (executable + ".log")).open("w+")
@@ -1651,10 +1489,7 @@ class UnifiedServices(unittest.TestCase):
                         ],
                         stdout=log,
                         stderr=log,
-                        env={
-                            **os.environ,
-                            **(ssh.environment if ssh is not None else {}),
-                        },
+                        env=os.environ.copy(),
                     )
                     processes.append(process)
                     # Do not accidentally accept a health response from another
@@ -1663,7 +1498,11 @@ class UnifiedServices(unittest.TestCase):
                         server_port if executable == "uenv-server" else worker_port
                     )
                     with grpc.insecure_channel(f"127.0.0.1:{target_port}") as startup:
-                        grpc.channel_ready_future(startup).result(timeout=20)
+                        # Match installation readiness: component isolation probes
+                        # run before Worker opens its RPC listener.
+                        grpc.channel_ready_future(startup).result(
+                            timeout=600 if executable == "uenv-worker" else 20
+                        )
                     self.assertIsNone(process.poll(), log.name)
                 with grpc.insecure_channel(f"127.0.0.1:{server_port}") as channel:
                     grpc.channel_ready_future(channel).result(timeout=20)
@@ -1680,24 +1519,24 @@ class UnifiedServices(unittest.TestCase):
                     self.assertEqual(
                         legacy.exception.code(), grpc.StatusCode.UNIMPLEMENTED
                     )
-                if not managed:
-                    with grpc.insecure_channel(f"127.0.0.1:{worker_port}") as channel:
-                        grpc.channel_ready_future(channel).result(timeout=20)
-                        self.assertEqual(
-                            channel.unary_unary("/grpc.health.v1.Health/Check")(
-                                b"", timeout=2
-                            ),
-                            b"\x08\x01",
+                with grpc.insecure_channel(f"127.0.0.1:{worker_port}") as channel:
+                    # Startup verifies the selected roles before opening its listener.
+                    grpc.channel_ready_future(channel).result(timeout=600)
+                    self.assertEqual(
+                        channel.unary_unary("/grpc.health.v1.Health/Check")(
+                            b"", timeout=2
+                        ),
+                        b"\x08\x01",
+                    )
+                    with self.assertRaises(grpc.RpcError) as legacy:
+                        list(
+                            channel.unary_stream(
+                                "/uenv.worker.v1.WorkerGrpcService/DispatchEpisode"
+                            )(b"", timeout=2)
                         )
-                        with self.assertRaises(grpc.RpcError) as legacy:
-                            list(
-                                channel.unary_stream(
-                                    "/uenv.worker.v1.WorkerGrpcService/DispatchEpisode"
-                                )(b"", timeout=2)
-                            )
-                        self.assertEqual(
-                            legacy.exception.code(), grpc.StatusCode.UNIMPLEMENTED
-                        )
+                    self.assertEqual(
+                        legacy.exception.code(), grpc.StatusCode.UNIMPLEMENTED
+                    )
 
                 registry = SchemaRegistry.bundled()
                 for schema in schemas:
@@ -1705,7 +1544,7 @@ class UnifiedServices(unittest.TestCase):
                 run = deepcopy(batch["run_spec"])
                 run["model"]["endpoint"] = f"http://127.0.0.1:{model.server_port}/v1"
                 run["limits"]["total_timeout_ms"] = (
-                    120000 if cold_image or yaml_config else 60000 if openhands or managed else 20000
+                    120000 if cold_image or yaml_config else 60000 if openhands else 20000
                 )
                 if openhands:
                     run["model"]["model_id"] = "openai/gpt-4o-mini"
@@ -1778,16 +1617,15 @@ class UnifiedServices(unittest.TestCase):
                             "uenv.bridge.cli",
                             "--endpoint",
                             server_endpoint,
+                            "--hub-endpoint",
+                            metadata_hub.origin.geturl(),
                             "--run",
                             str(run_path),
                             *source_arguments,
                             "--wait",
                             *raw_arguments,
                         ],
-                        env={
-                            **os.environ,
-                            "UENV_HUB_URL": metadata_hub.origin.geturl(),
-                        },
+                        env=os.environ.copy(),
                         capture_output=True,
                         text=True,
                         timeout=30,
@@ -1874,43 +1712,6 @@ class UnifiedServices(unittest.TestCase):
                                 os.environ["UENV_DOCKER_TEST_IMAGE"],
                             )
 
-                        if server_restart:
-                            self.assertTrue(
-                                model_entered.wait(30),
-                                "Managed Agent did not reach model",
-                            )
-                            with sqlite3.connect(directory / "server.db") as db:
-                                previous_identity = json.loads(
-                                    db.execute(
-                                        "SELECT payload FROM managed_workers"
-                                    ).fetchone()[0]
-                                )["worker_id"]
-                                self.assertEqual(
-                                    db.execute(
-                                        "SELECT count(*) FROM dispatches WHERE released_at_ms IS NULL"
-                                    ).fetchone()[0],
-                                    1,
-                                )
-                            processes[0].kill()
-                            processes[0].wait(timeout=10)
-                            log = (directory / "server-restarted.log").open("w+")
-                            handles.append(log)
-                            processes.append(
-                                subprocess.Popen(
-                                    [
-                                        str(BINARIES / "uenv-server"),
-                                        "--config",
-                                        config,
-                                    ],
-                                    stdout=log,
-                                    stderr=log,
-                                )
-                            )
-                            with grpc.insecure_channel(
-                                f"127.0.0.1:{server_port}"
-                            ) as channel:
-                                grpc.channel_ready_future(channel).result(timeout=20)
-                            release_model.set()
                         if cancel:
                             self.assertTrue(
                                 model_entered.wait(run["limits"]["total_timeout_ms"] / 1000),
@@ -2009,12 +1810,17 @@ class UnifiedServices(unittest.TestCase):
                                         self.assertEqual(next(watch), b"\x08\x01")
                                         processes[1].send_signal(signal.SIGTERM)
                                         self.assertEqual(next(watch), b"\x08\x02")
+                                        # A graceful restart must preserve the active task.
+                                        self.assertIsNone(processes[1].poll())
+                                        release_model.set()
                                         # Leave Watch open: Worker must still exit and flush the result.
                                         self.assertEqual(
                                             processes[1].wait(timeout=20), 0
                                         )
                                 else:
                                     processes[1].send_signal(signal.SIGINT)
+                                    self.assertIsNone(processes[1].poll())
+                                    release_model.set()
                                     self.assertEqual(processes[1].wait(timeout=20), 0)
                         result = bridge.wait(
                             prepared,
@@ -2026,7 +1832,7 @@ class UnifiedServices(unittest.TestCase):
                                 else (
                                     150
                                     if cold_image or yaml_config
-                                    else 75 if openhands or managed else 30
+                                    else 75 if openhands else 30
                                 )
                             ),
                         )[0]
@@ -2039,7 +1845,7 @@ class UnifiedServices(unittest.TestCase):
                         else (
                             "failed"
                             if restart
-                            else "cancelled" if cancel or shutdown else "completed"
+                            else "cancelled" if cancel else "completed"
                         )
                     ),
                     result,
@@ -2060,7 +1866,7 @@ class UnifiedServices(unittest.TestCase):
                 self.assertIn("uenv_pending_cleanup 0", metrics)
                 self.assertNotIn(result["episode_id"], metrics)
                 self.assertEqual(result["cleanup_status"], "completed", result)
-                if cancel or restart or shutdown or expire_episode:
+                if cancel or restart or expire_episode:
                     self.assertNotIn("score", result)
                 else:
                     self.assertEqual(
@@ -2070,7 +1876,7 @@ class UnifiedServices(unittest.TestCase):
                     result["usage"]["generation_count"],
                     (
                         1
-                        if cancel or restart or shutdown or expire_episode
+                        if cancel or restart or expire_episode
                         else (
                             openhands_generations if openhands else 2 if packaged else 1
                         )
@@ -2080,7 +1886,7 @@ class UnifiedServices(unittest.TestCase):
                     len(calls),
                     (
                         1
-                        if cancel or restart or shutdown or expire_episode
+                        if cancel or restart or expire_episode
                         else (
                             openhands_generations if openhands else 2 if packaged else 1
                         )
@@ -2088,7 +1894,7 @@ class UnifiedServices(unittest.TestCase):
                 )
                 self.assertNotIn("private_data", json.dumps(calls))
                 if (openhands or packaged) and not (
-                    cancel or restart or shutdown or expire_episode
+                    cancel or restart or expire_episode
                 ):
                     assistant_messages = [
                         m for m in calls[1]["messages"] if m["role"] == "assistant"
@@ -2126,70 +1932,8 @@ class UnifiedServices(unittest.TestCase):
                         self.assertTrue(report["private_workspace"])
                     self.assertNotIn("scorer-only", json.dumps(calls))
                     self.assertEqual(result["score"]["status"], "ok")
-                if managed:
-                    deadline = time.monotonic() + 60
-                    while True:
-                        with sqlite3.connect(directory / "server.db") as db:
-                            instances = [
-                                json.loads(row[0])
-                                for row in db.execute(
-                                    "SELECT payload FROM managed_workers"
-                                )
-                            ]
-                        if instances and all(
-                            i["state"] == "stopped" for i in instances
-                        ):
-                            break
-                        if time.monotonic() > deadline:
-                            self.fail(
-                                "Managed Worker did not drain/stop: "
-                                + json.dumps(
-                                    [
-                                        {
-                                            k: i[k]
-                                            for k in (
-                                                "worker_id",
-                                                "state",
-                                                "last_error",
-                                            )
-                                        }
-                                        for i in instances
-                                    ]
-                                )
-                            )
-                        time.sleep(0.1)
-                    self.assertEqual(
-                        len(instances), 1, "Repeated checks created duplicate capacity"
-                    )
-                    identity = instances[0]["worker_id"]
-                    if server_restart:
-                        self.assertEqual(
-                            identity,
-                            previous_identity,
-                            "Server restart replaced its existing Worker",
-                        )
-                    unit = "uenv-" + identity + ".service"
-                    unit_state = subprocess.run(
-                        ["systemctl", "is-active", unit], capture_output=True, text=True
-                    )
-                    self.assertNotEqual(unit_state.stdout.strip(), "active")
-                    self.assertEqual(
-                        list(
-                            (
-                                Path(machine["work_directory"]) / identity / "sessions"
-                            ).iterdir()
-                        ),
-                        [],
-                    )
-                    with sqlite3.connect(directory / "server.db") as db:
-                        self.assertEqual(
-                            db.execute(
-                                "SELECT count(*) FROM dispatches WHERE released_at_ms IS NULL"
-                            ).fetchone()[0],
-                            0,
-                        )
                 # Reads go through Server even after Worker exits.
-                for process in [] if managed else processes[1:]:
+                for process in processes[1:]:
                     if process.poll() is None:
                         process.send_signal(signal.SIGINT)
                         process.wait(timeout=20)
@@ -2250,7 +1994,7 @@ class UnifiedServices(unittest.TestCase):
                         sum(e["kind"] == "generation" for e in events),
                         (
                             (1 if tool_entered is not None else 0)
-                            if cancel or restart or shutdown or expire_episode
+                            if cancel or restart or expire_episode
                             else (
                                 openhands_generations
                                 if openhands
@@ -2403,18 +2147,14 @@ class UnifiedServices(unittest.TestCase):
                         )
 
                 actual_files = (
-                    Path(machine["work_directory"]) / identity / "files"
-                    if managed
-                    else directory / "worker-files"
+                    directory / "worker-files"
                 )
                 self.assertEqual(
                     list((actual_files / "spool").glob("*/identity.json")), []
                 )
                 # Every claimed role and workspace is closed before success.
                 actual_sessions = (
-                    Path(machine["work_directory"]) / identity / "sessions"
-                    if managed
-                    else sessions
+                    sessions
                 )
                 self.assertEqual(list(actual_sessions.iterdir()), [])
                 if packaged and not openhands:
@@ -2574,12 +2314,6 @@ class UnifiedServices(unittest.TestCase):
 
             except Exception:
                 print("model calls:", len(calls))
-                if managed:
-                    print("managed test directory:", directory)
-                    for log_path in Path(machine["work_directory"]).glob(
-                        "*/worker.log"
-                    ):
-                        print(log_path, log_path.read_text()[-8000:])
                 for path in (directory / "files").rglob("*"):
                     if path.is_file() and path.stat().st_size < 200000:
                         try:
@@ -2645,8 +2379,6 @@ class UnifiedServices(unittest.TestCase):
                 model.shutdown()
                 model.server_close()
                 thread.join(timeout=3)
-                if managed and "machine" in locals():
-                    stop_managed_test_workers(directory, machine)
 
 
 if __name__ == "__main__":

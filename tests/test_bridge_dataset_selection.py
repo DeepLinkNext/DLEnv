@@ -193,6 +193,8 @@ class BridgeDatasetSelectionTests(unittest.TestCase):
                     [
                         "--endpoint",
                         "http://localhost:1",
+                        "--hub-endpoint",
+                        "http://localhost:2",
                         "--run",
                         str(run),
                         "--samples",
@@ -233,6 +235,8 @@ class BridgeDatasetSelectionTests(unittest.TestCase):
                     [
                         "--endpoint",
                         "http://localhost:1",
+                        "--hub-endpoint",
+                        "http://localhost:2",
                         "--run",
                         str(run),
                         "--samples",
@@ -282,6 +286,8 @@ class BridgeDatasetSelectionTests(unittest.TestCase):
                     [
                         "--endpoint",
                         "http://localhost:1",
+                        "--hub-endpoint",
+                        "http://localhost:2",
                         "--run",
                         str(run),
                         "--hub-selection",

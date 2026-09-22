@@ -42,6 +42,13 @@ message HubPackageQuery {
   option (message_rule) = "{\"description\":\"【功能：Hub 组件查询】客户端提交组件版本引用；Hub 返回对应的不可变包清单，供 Server 锁定执行组件\",\"additionalProperties\":false}";
   optional ComponentRef implementation = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 组件查询】调用方填写组件 id、version 和可选 digest；Hub 用它定位并校验唯一包版本\"}"];
 }
+message DatasetImage {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：数据集镜像发布】数据集固定镜像及其可导入归档；与样本文件共用 Hub 存储\"}";
+  optional string image = 1 [(required) = true, (field_rule) = "{\"pattern\": \"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$\", \"maxLength\": 1024, \"description\": \"【功能：数据集镜像发布】样本 runtime.image 引用的固定镜像\"}"];
+  optional ArtifactRef archive = 2 [(required) = true, (field_rule) = "{\"description\": \"【功能：数据集镜像发布】通过 Hub 文件接口上传的 docker-archive 文件；同时列入 artifacts\"}"];
+  optional string image_id = 3 [(required) = true, (field_rule) = "{\"pattern\": \"^sha256:[0-9a-f]{64}$\", \"description\": \"【功能：数据集镜像发布】镜像配置内容 ID；导入后按此 ID 执行，避免依赖可变标签\"}"];
+}
+
 message HubDataManifest {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 数据集版本发布】固定数据版本；行内仍使用 TaskSpec 和 private_data，不复制业务字段\"}";
   optional DatasetRef dataset = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 数据集版本发布】数据集作者填写不可变数据身份；Hub 用它组织样本文件、schema 和附件\"}"];
@@ -52,6 +59,7 @@ message HubDataManifest {
   optional ResolvedComponent dataset_package = 5 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】dataset_package\"}"];
   optional ArtifactRef execution_index = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】execution_index\"}"];
   optional string release_format = 7 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】release_format\",\"const\":\"dataset.v1\"}"];
+  repeated DatasetImage images = 8 [(field_rule) = "{\"description\": \"【功能：数据集镜像发布】数据集引用的镜像归档关联；省略时使用已有镜像仓库准备流程\"}"];
 
 }
 message HubSampleQuery {

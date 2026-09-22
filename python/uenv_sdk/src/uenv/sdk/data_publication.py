@@ -16,14 +16,14 @@ from .package_loader import load_package
 from .package_release import build_release
 from .schema_registry import SchemaRegistry, canonical_bytes
 
-# Match the Hub's bounded blob/JSONL readers; shards leave room below its limit.
-MAX_FILE_BYTES = 512 * 1024 * 1024
+# Keep individual JSON documents bounded; binary resources use streamed files.
+MAX_JSON_BYTES = 512 * 1024 * 1024
 MAX_SAMPLE_BYTES = 8 * 1024 * 1024
 SHARD_BYTES = 128 * 1024 * 1024
 
 
 def build_dataset_release(
-    directory, dataset, source, destination, *, normalized=False, artifact_files=()
+    directory, dataset, source, destination, *, normalized=False, artifact_files=(), implementation_release=None, image_engine=None
 ):
     """Build one fixed code/data publication for online upload or offline installation.
 
@@ -31,6 +31,8 @@ def build_dataset_release(
     Raw source loading is owned by DatasetAdapter.read_rows. Standardized input
     is JSONL. File paths must be supplied explicitly, never guessed from a URI.
     No Agent/Backend/model configuration is needed or inferred for publication.
+    implementation_release optionally reuses an already built, verified package
+    of the same identity when publishing multiple splits.
     """
     paths = list(source) if isinstance(source, (list, tuple)) else [source]
     if not paths:
@@ -49,7 +51,21 @@ def build_dataset_release(
     root = Path(destination)
     root.mkdir(parents=True, exist_ok=False)
     release = root / "release"
-    component = build_release(directory, release)
+    if implementation_release is None:
+        component = build_release(directory, release)
+    else:
+        # Reuse verified immutable bytes across splits without rebuilding the
+        # same implementation wheel for every data partition.
+        import shutil
+        from .package_release import package_catalog
+        from .package_release import _digest
+        supplied = Path(implementation_release)
+        built = json.loads((supplied / "manifest.json").read_bytes())
+        component = {"id": built["id"], "version": built["version"], "digest": _digest(canonical_bytes(built))}
+        package_catalog(supplied, component)
+        if any(built[key] != package["declaration"][key] for key in ("id", "version")):
+            raise ValueError("DATASET_PACKAGE_MISMATCH")
+        shutil.copytree(supplied, release)
     manifest = json.loads((release / "manifest.json").read_bytes())
     schemas = [release / reference["uri"] for reference in manifest["schemas"]]
     for path in schemas:
@@ -60,8 +76,8 @@ def build_dataset_release(
         import shutil
         from .package_release import _file_digest
         path = Path(path)
-        if path.stat().st_size > MAX_FILE_BYTES:
-            raise ValueError(f"BLOB_TOO_LARGE: {path}; each publication file must fit within {MAX_FILE_BYTES} bytes")
+        if media_type in {"application/json", "application/schema+json", "application/x-ndjson"} and path.stat().st_size > MAX_JSON_BYTES:
+            raise ValueError(f"JSON_FILE_TOO_LARGE: {path}")
         digest, size = _file_digest(path)
         name = "blobs/" + digest.removeprefix("sha256:")
         (root / "blobs").mkdir(exist_ok=True)
@@ -153,6 +169,19 @@ def build_dataset_release(
         "artifacts": list(references.values()),
         "execution_index": upload(index_path, media_type="application/json"),
     }
+    if image_engine is not None:
+        from .runtime_resources import export_image
+        images = sorted({entry["runtime"]["image"] for entry in entries if "runtime" in entry})
+        with tempfile.TemporaryDirectory(prefix=".images-", dir=root) as temporary:
+            data["images"] = []
+            for image in images:
+                archive = Path(temporary) / "image.tar"
+                image_id = export_image(image_engine, image, archive)
+                ref = upload(archive, media_type="application/x-tar")
+                archive.unlink()
+                data["images"].append({"image": image, "archive": ref, "image_id": image_id})
+                references[canonical_bytes(ref)] = ref
+        data["artifacts"] = list(references.values())
     registry.validate("HubDataManifest", data)
     snapshot = {"manifest":data, "execution_index":index}
     (root / "dataset-release.json").write_bytes(canonical_bytes(snapshot))
@@ -182,7 +211,7 @@ def _publish_dataset_release(hub, root, release):
     component = manifest["dataset_package"]
     hub.publish_package(root / "release", component)
     references = manifest["files"] + manifest["schemas"] + manifest["artifacts"] + [manifest["execution_index"]]
-    for ref in references:
+    for ref in {canonical_bytes(ref): ref for ref in references}.values():
         # Attachments can retain an original URI; local storage is content addressed.
         path = root / "blobs" / ref["digest"].removeprefix("sha256:")
         uploaded = hub.upload(path, media_type=ref["media_type"])
@@ -200,10 +229,6 @@ def dataset_catalog(directory):
     snapshot = json.loads((root / "dataset-release.json").read_bytes())
     validate_dataset_releases([snapshot])
     manifest = snapshot["manifest"]
-    package_manifest = json.loads((root / "release/manifest.json").read_bytes())
-    for ref in artifact_references(package_manifest):
-        if ref["size_bytes"] > MAX_FILE_BYTES:
-            raise ValueError("BLOB_TOO_LARGE: package file exceeds the Hub upload limit")
     metadata = package_catalog(root / "release", manifest["dataset_package"])
     package = next(c for c in metadata["components"] if "environment" in c["roles"])
     registry = SchemaRegistry.bundled()
@@ -211,8 +236,8 @@ def dataset_catalog(directory):
         registry.register(schema)
     references = manifest["files"] + manifest["schemas"] + manifest["artifacts"] + [manifest["execution_index"]]
     for ref in references:
-        if ref["size_bytes"] > MAX_FILE_BYTES:
-            raise ValueError("BLOB_TOO_LARGE: rebuild the dataset bundle with automatic sharding")
+        if ref in manifest["schemas"] + [manifest["execution_index"]] and ref["size_bytes"] > MAX_JSON_BYTES:
+            raise ValueError("JSON_FILE_TOO_LARGE")
         path = root / "blobs" / ref["digest"].removeprefix("sha256:")
         if _file_digest(path) != (ref["digest"], ref["size_bytes"]):
             raise ValueError("DATASET_FILE_INTEGRITY_MISMATCH")

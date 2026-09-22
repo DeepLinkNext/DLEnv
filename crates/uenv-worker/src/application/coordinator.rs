@@ -63,18 +63,14 @@ impl WorkerCoordinator {
             return Err(ControlError::new("WORKER_IDENTITY_MISMATCH"));
         }
         self.begin_drain();
+        self.is_drained()
+    }
+    pub fn is_drained(&self) -> Result<bool> {
         Ok(self.inflight.load(Ordering::SeqCst) == 0 && self.service.ready_to_stop()?)
     }
     pub fn begin_drain(&self) {
         let _gate = self.admission.lock().unwrap_or_else(|e| e.into_inner());
         self.draining.store(true, Ordering::SeqCst);
-    }
-    pub fn has_unfinished(&self) -> Result<bool> {
-        Ok(self.inflight.load(Ordering::SeqCst) > 0
-            || !self.service.heartbeat()?["active_leases"]
-                .as_array()
-                .unwrap()
-                .is_empty())
     }
     pub fn cancel_active(&self) -> Result<()> {
         let active = self

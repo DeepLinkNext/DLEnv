@@ -1,7 +1,9 @@
 //! Dataset-neutral submission and result transactions for the unified protocol.
+mod metadata;
 use crate::application::plan::PlanResolver;
 use crate::domain::ports::EpisodeRepository;
 use crate::domain::ports::SharedEpisodeRepository;
+use metadata::{MetadataCache, MetadataKey};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,6 +24,7 @@ pub struct EpisodeApplication {
     catalog: ComponentCatalog,
     metadata: Option<uenv_common::catalog_loader::MetadataSource>,
     datasets: uenv_common::dataset_catalog::DatasetCatalog,
+    metadata_cache: MetadataCache,
     profiles: BTreeMap<(String, String), AgentToolProfile>,
     pub(crate) repository: SharedEpisodeRepository,
     pub changed: Arc<tokio::sync::Notify>,
@@ -50,6 +53,7 @@ impl EpisodeApplication {
         Ok(Self {
             schema,
             metadata: None,
+            metadata_cache: MetadataCache::default(),
             catalog,
             datasets,
             profiles: indexed,
@@ -60,21 +64,50 @@ impl EpisodeApplication {
     }
     pub fn with_metadata(mut self, source: uenv_common::catalog_loader::MetadataSource) -> Self {
         self.metadata = Some(source);
+        self.metadata_cache = MetadataCache::default();
         self
     }
     pub fn dispatch_schema(&self, commands: &[(Value, bool)]) -> Result<ContractSchema> {
-        let mut schema = (*self.schema).clone();
-        if let Some(source) = &self.metadata {
-            for (dispatch, _) in commands {
-                let plan = &dispatch["plan"];
-                let metadata = source.selected(plan, &[plan["task"]["dataset"].clone()])?;
-                for extension in metadata.schemas {
-                    schema.register_extension(extension)?;
+        let Some(source) = &self.metadata else {
+            return Ok((*self.schema).clone());
+        };
+        let mut schema: Option<ContractSchema> = None;
+        let mut seen = std::collections::BTreeSet::new();
+        for (dispatch, _) in commands {
+            let plan = &dispatch["plan"];
+            let datasets = [plan["task"]["dataset"].clone()];
+            // Check every requested digest, but merge each publication set once.
+            let metadata = self.metadata_cache.selected(source, plan, &datasets)?;
+            if !seen.insert(MetadataKey::new(plan, &datasets)?) {
+                continue;
+            }
+            if let Some(schema) = &mut schema {
+                for extension in &metadata.extensions {
+                    schema.register_extension(extension.clone())?;
                 }
+            } else {
+                schema = Some(metadata.schema.clone());
             }
         }
-        Ok(schema)
+        Ok(schema.unwrap_or_else(|| (*self.schema).clone()))
     }
+    fn result_schema(&self, identity: &Value) -> Result<ContractSchema> {
+        if self.metadata.is_none() {
+            return Ok((*self.schema).clone());
+        }
+        let dispatch = self
+            .repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .attempt_dispatch(
+                string(identity, "episode_id")?,
+                uenv_contracts::u64_field(identity, "attempt_id")?,
+            )?;
+        // Reuse the same pinned metadata as dispatch; never infer schemas from
+        // untrusted result contents or hold the database lock during Hub I/O.
+        self.dispatch_schema(&[(dispatch, false)])
+    }
+
     pub fn begin_input_upload(
         &self,
         reference: &Value,
@@ -102,21 +135,19 @@ impl EpisodeApplication {
                 self.schema.validate("DatasetRef", dataset)?;
                 datasets.insert(uenv_contracts::digest(dataset)?, dataset.clone());
             }
-            Some(source.selected(
+            Some(self.metadata_cache.selected(
+                source,
                 &batch["run_spec"],
                 &datasets.into_values().collect::<Vec<_>>(),
             )?)
         } else {
             None
         };
-        let resolved = selected.as_ref().map(|m| m.resolve()).transpose()?;
-        let schema = resolved
+        let schema = selected
             .as_ref()
-            .map_or(self.schema.as_ref(), |(schema, _)| schema);
-        let catalog = resolved
-            .as_ref()
-            .map_or(&self.catalog, |(_, catalog)| catalog);
-        let datasets = selected.as_ref().map(|m| m.dataset_catalog()).transpose()?;
+            .map_or(self.schema.as_ref(), |m| &m.schema);
+        let catalog = selected.as_ref().map_or(&self.catalog, |m| &m.catalog);
+        let datasets = selected.as_ref().map_or(&self.datasets, |m| &m.datasets);
         schema.validate("BatchRequest", batch)?;
         let (receipt, mut plans) = self
             .repository
@@ -169,7 +200,7 @@ impl EpisodeApplication {
         let resolver = PlanResolver {
             schema: schema,
             catalog,
-            datasets: datasets.as_ref().unwrap_or(&self.datasets),
+            datasets,
             agent_profile: profile,
         };
         // Plan construction performs no external resource preparation.
@@ -366,7 +397,8 @@ impl EpisodeApplication {
                 return files.open_reader(reference);
             }
             if now < expires {
-                let dependencies = trajectory::result_references(&result, &files, &self.schema)?;
+                let schema = self.result_schema(&result)?;
+                let dependencies = trajectory::result_references(&result, &files, &schema)?;
                 if dependencies.contains(reference) {
                     return files.open_reader(reference);
                 }
@@ -375,7 +407,7 @@ impl EpisodeApplication {
         Err(ControlError::new("RESULT_FILE_ACCESS_DENIED"))
     }
     pub fn accept_worker_result(&self, worker_id: &str, report: &Value, now: u64) -> Result<()> {
-        self.schema.validate("ResultReport", report)?;
+        self.schema.validate_shape("ResultReport", report)?;
         {
             let db = self
                 .repository
@@ -388,47 +420,17 @@ impl EpisodeApplication {
         }
         // Files must already be durable and readable by Server before ACK.
         // Worker transfers dependencies through the control plane before reporting.
-        self.verify_result_files(&report["result"])?;
+        let schema = self.result_schema(&report["result"])?;
+        schema.validate("ResultReport", report)?;
+        self.verify_result_files(&report["result"], &schema)?;
         let mut db = self
             .repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?;
         db.verify_report_worker(worker_id, report)?;
-        db.accept_result(report, &self.schema, now)?;
+        db.accept_result(report, &schema, now)?;
         drop(db);
         self.changed.notify_one();
         Ok(())
     }
-}
-
-/// Resolve the managed template before any Worker exists (including scale-to-zero).
-pub fn worker_metadata(
-    source: &uenv_common::catalog_loader::MetadataSource,
-    worker: &Value,
-) -> Result<uenv_common::catalog_loader::InstalledCatalog> {
-    let components: uenv_common::catalog_loader::ComponentSelection =
-        serde_json::from_value(worker["components"].clone())
-            .map_err(|_| ControlError::new("INVALID_WORKER_COMPONENTS"))?;
-    let mut request = serde_json::json!({"operation":"selection", "components":components,
-        "hub":source.hub,"worker_program":source.worker_program});
-    let runtime = &worker["runtime"];
-    let mut backends = vec![];
-    if runtime["process_profiles"]
-        .as_object()
-        .is_some_and(|m| !m.is_empty())
-    {
-        backends.push("process");
-    }
-    if runtime.get("docker").is_some_and(|v| !v.is_null()) {
-        backends.push("docker");
-    }
-    if runtime.get("podman").is_some_and(|v| !v.is_null()) {
-        backends.push("podman");
-    }
-    request["backends"] = serde_json::json!(backends);
-    serde_json::from_value(uenv_common::catalog_loader::metadata_request(
-        &source.python,
-        &request,
-    )?)
-    .map_err(|_| ControlError::new("INVALID_COMPONENT_METADATA"))
 }

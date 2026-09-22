@@ -21,8 +21,6 @@ use std::time::Instant;
 use uenv_contracts::u64_field;
 
 const OUTPUT_LIMIT: usize = 1024 * 1024;
-/// Version of the public built-in backend contract used by RunSpec/catalogs.
-pub const BACKEND_VERSION: &str = "1.0.0";
 mod program_files;
 
 pub struct ProgramOutput {
@@ -602,7 +600,7 @@ impl LinuxBackend {
         uenv_contracts::digest(&json!({"root":self.root,"session_id":self.session_id}))
     }
 
-    fn container_command(&self, name: &str, workspace: &Path, readonly: bool) -> Result<Command> {
+    fn container_command(&self, name: &str, workspace: &Path) -> Result<Command> {
         let resources = self
             .resources
             .as_ref()
@@ -645,11 +643,7 @@ impl LinuxBackend {
                 "--network",
                 network
                     .as_deref()
-                    .unwrap_or(if self.internet_access && !readonly {
-                        "host"
-                    } else {
-                        "none"
-                    }),
+                    .unwrap_or(if self.internet_access { "host" } else { "none" }),
                 "--read-only",
                 "--cap-drop",
                 "ALL",
@@ -682,9 +676,8 @@ impl LinuxBackend {
                 "--mount",
             ])
             .arg(format!(
-                "type=bind,src={},dst=/workspace{}",
-                workspace.display(),
-                if readonly { ",readonly" } else { "" }
+                "type=bind,src={},dst=/workspace",
+                workspace.display()
             ));
         Ok(cmd)
     }
@@ -767,7 +760,6 @@ impl LinuxBackend {
             } else {
                 "workspace"
             }),
-            false,
         )?;
         if role == "test" {
             cmd.arg("--mount").arg(format!(
@@ -826,11 +818,11 @@ impl LinuxBackend {
                 .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))
         };
         let image = uenv_contracts::string(spec, "image")?;
-        self.prepare_image(image, remaining)?;
+        let image = self.prepare_image(image, remaining)?;
         let argv: Vec<String> = serde_json::from_value(spec["argv"].clone())
             .map_err(|_| ControlError::new("INVALID_COMPANION_COMMAND"))?;
         let name = format!("{}-companion", self.session_id);
-        let mut cmd = self.container_command(&name, &self.root.join("workspace"), false)?;
+        let mut cmd = self.container_command(&name, &self.root.join("workspace"))?;
         cmd.args(["--env", "HOME=/tmp", "--entrypoint", &argv[0]])
             .arg(image)
             .args(&argv[1..]);
@@ -948,7 +940,7 @@ impl LinuxBackend {
     /// Prepare the plan's immutable image on this Worker before creating task
     /// resources. Downloads use the administrator's engine independently of task
     /// internet_access. Image cache ownership belongs to the engine, not an attempt.
-    fn prepare_image(&self, image: &str, remaining: impl Fn() -> Result<u64>) -> Result<()> {
+    fn prepare_image(&self, image: &str, remaining: impl Fn() -> Result<u64>) -> Result<String> {
         let archive = self
             .image_archives
             .iter()
@@ -1016,13 +1008,14 @@ impl LinuxBackend {
         Ok(())
     }
 
-    /// Command execution for the platform's session/ToolHost integration. The
-    /// same argv interface works with process, Docker and Podman.
+    /// Run a short-lived workspace probe (mount visibility or runtime checks).
+    /// Agent tools execute inside the long-lived task role via Python SandboxSession.run;
+    /// they do not call this method. Scoring programs use run_program below.
     pub fn execute(&mut self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput> {
         if self.frozen {
             return Err(ControlError::new("BACKEND_FROZEN"));
         }
-        self.execute_in(argv, "workspace", false, timeout_ms)
+        self.execute_in(argv, "workspace", timeout_ms)
     }
 
     /// A grading program gets a fresh directory in the existing scoring quota,
@@ -1050,7 +1043,7 @@ impl LinuxBackend {
                 .checked_sub(started.elapsed().as_millis() as u64)
                 .filter(|n| *n > 0)
                 .ok_or_else(|| ControlError::new("SCORER_TIMEOUT"))?;
-            let command = self.execute_in(&program.argv, &directory, false, remaining)?;
+            let command = self.execute_in(&program.argv, &directory, remaining)?;
             let output_files = transfer.collect_outputs(&workspace, &program.output_files)?;
             if started.elapsed().as_millis() >= timeout_ms as u128 {
                 return Err(ControlError::new("SCORER_TIMEOUT"));
@@ -1066,20 +1059,10 @@ impl LinuxBackend {
         result
     }
 
-    /// Read the fixed candidate after freeze. Does not expose a scoring writer
-    /// to Agent and cannot be used to install hidden tests in its workspace.
-    pub fn inspect_frozen(&mut self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput> {
-        if !self.frozen {
-            return Err(ControlError::new("BACKEND_NOT_FROZEN"));
-        }
-        self.execute_in(argv, "workspace", true, timeout_ms)
-    }
-
     fn execute_in(
         &mut self,
         argv: &[String],
         directory: &str,
-        readonly: bool,
         timeout: u64,
     ) -> Result<CommandOutput> {
         if argv.is_empty() || argv[0].is_empty() {
@@ -1125,7 +1108,7 @@ impl LinuxBackend {
                 .args(["--ro-bind"])
                 .arg(rootfs)
                 .arg("/")
-                .arg(if readonly { "--ro-bind" } else { "--bind" })
+                .arg("--bind")
                 .arg(&workspace)
                 .arg("/workspace")
                 .args([
@@ -1145,7 +1128,7 @@ impl LinuxBackend {
                     "--gid",
                     "65534",
                 ]);
-                if self.internet_access && !readonly {
+                if self.internet_access {
                     Self::enable_process_network(&mut cmd, rootfs)?;
                 }
                 cmd.arg("--").args(argv);
@@ -1162,7 +1145,7 @@ impl LinuxBackend {
                     self.session_id,
                     SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
                 );
-                let mut cmd = self.container_command(&name, &workspace, readonly)?;
+                let mut cmd = self.container_command(&name, &workspace)?;
                 cmd.arg("--entrypoint")
                     .arg(&argv[0])
                     .arg(self.image.as_ref().unwrap())
@@ -1258,7 +1241,7 @@ impl Backend for LinuxBackend {
                 let image = runtime
                     .and_then(|v| v["image"].as_str())
                     .ok_or_else(|| ControlError::new("MISSING_IMAGE"))?;
-                self.prepare_image(image, remaining)?;
+                let image = self.prepare_image(image, remaining)?;
                 let driver_format = if matches!(self.engine, Engine::Podman { .. }) {
                     "{{.Host.CgroupManager}}"
                 } else {

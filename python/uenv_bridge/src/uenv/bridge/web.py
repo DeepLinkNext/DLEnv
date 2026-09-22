@@ -4,7 +4,6 @@ import argparse
 import asyncio
 import ipaddress
 import json
-import os
 from importlib.resources import files
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -13,6 +12,7 @@ import grpc
 import yaml
 from aiohttp import web
 from .client import UEnvClient
+from .client_settings import load_client_settings
 
 
 def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient):
@@ -139,9 +139,10 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--endpoint", required=True, help="UEnv Server origin, same as UEnvClient"
+        "--endpoint", help="UEnv Server origin, same as UEnvClient"
     )
-    parser.add_argument("--hub", default=os.environ.get("UENV_HUB_URL"), required=not bool(os.environ.get("UENV_HUB_URL")), help="Hub used to resolve task component publications")
+    parser.add_argument("--config", type=Path, help="Client connection YAML")
+    parser.add_argument("--hub", help="Hub used to resolve task component publications")
     parser.add_argument("--listen", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8090)
     args = parser.parse_args(argv)
@@ -149,6 +150,8 @@ def main(argv=None):
         parser.error(
             "Bind a loopback address; expose remotely through your TLS proxy"
         )
+    connection = load_client_settings(args.config, server=args.endpoint, hub=args.hub)
+    args.endpoint, args.hub = connection.server, connection.hub
     from uenv.sdk.hub import HubClient
     hub = HubClient(args.hub) if args.hub else None
     web.run_app(

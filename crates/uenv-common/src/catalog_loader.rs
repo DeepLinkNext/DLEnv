@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstalledCatalog {
     pub components: Vec<ComponentMetadata>,
@@ -19,15 +19,47 @@ pub struct InstalledCatalog {
     pub datasets: Vec<crate::dataset_catalog::DatasetRelease>,
 }
 impl InstalledCatalog {
-    pub fn dataset_catalog(&self) -> Result<crate::dataset_catalog::DatasetCatalog> {
-        let (schema, components) = self.resolve()?;
+    /// Versioned platform contracts, shared with the SDK's bundled resources.
+    /// The digest identifies the descriptor; release checksums verify binaries.
+    pub fn builtin_backends(names: &[&str]) -> Result<Self> {
+        let definitions: Vec<ComponentMetadata> =
+            serde_json::from_str(include_str!("../../../contracts/backends.json"))
+                .map_err(|_| ControlError::new("INVALID_BUILTIN_BACKENDS"))?;
+        let mut components = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for name in names {
+            if !seen.insert(*name) {
+                return Err(ControlError::new("INVALID_BACKEND_SELECTION"));
+            }
+            let mut metadata = definitions
+                .iter()
+                .find(|entry| entry.component["id"] == format!("backends/{name}"))
+                .cloned()
+                .ok_or_else(|| ControlError::new("INVALID_BACKEND_SELECTION"))?;
+            let descriptor = serde_json::to_value(&metadata)
+                .map_err(|_| ControlError::new("INVALID_BUILTIN_BACKENDS"))?;
+            metadata.component["digest"] = Value::String(uenv_contracts::digest(&descriptor)?);
+            components.push(metadata);
+        }
+        Ok(Self {
+            components,
+            ..Self::default()
+        })
+    }
+
+    /// Reuse the schema and component catalog already resolved by this caller.
+    pub fn dataset_catalog(
+        &self,
+        schema: &ContractSchema,
+        components: &ComponentCatalog,
+    ) -> Result<crate::dataset_catalog::DatasetCatalog> {
         let mut catalog = crate::dataset_catalog::DatasetCatalog::default();
         for release in &self.datasets {
             let component = components.get(&release.manifest["dataset_package"])?;
             if !component.roles.contains("environment") {
                 return Err(ControlError::new("DATASET_PACKAGE_ROLE_MISMATCH"));
             }
-            catalog.insert(release.clone(), &schema)?;
+            catalog.insert(release.clone(), schema)?;
         }
         Ok(catalog)
     }
@@ -59,16 +91,11 @@ pub struct HubSource {
 #[serde(deny_unknown_fields)]
 pub struct MetadataSource {
     pub python: PathBuf,
-    pub worker_program: PathBuf,
     pub hub: HubSource,
 }
 impl MetadataSource {
     pub fn resolve_paths(&mut self, root: &Path) {
-        for path in [
-            &mut self.python,
-            &mut self.worker_program,
-            &mut self.hub.cache,
-        ] {
+        for path in [&mut self.python, &mut self.hub.cache] {
             crate::configuration::resolve(root, path);
         }
     }
@@ -76,7 +103,7 @@ impl MetadataSource {
         let value = metadata_request(
             &self.python,
             &serde_json::json!({
-                "operation":"hub", "worker_program":self.worker_program,
+                "operation":"hub",
                 "hub":self.hub, "run":run, "datasets":datasets,
             }),
         )?;
@@ -144,4 +171,76 @@ pub struct DatasetSelection {
     pub source: Option<PathBuf>,
     #[serde(default)]
     pub process_profiles: std::collections::BTreeSet<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn builtin_backends_preserve_selection_and_identity_checks() {
+        let installed = InstalledCatalog::builtin_backends(&["docker", "process"]).unwrap();
+        let (_, catalog) = installed.resolve().unwrap();
+        assert_eq!(installed.components.len(), 2);
+        let component = &installed.components[0].component;
+        assert_eq!(component["id"], "backends/docker");
+        assert_eq!(
+            installed.components[0].role_config_schemas["backend"],
+            "uenv://schemas/vnext/ContainerBackendConfig"
+        );
+        assert_eq!(
+            component,
+            &InstalledCatalog::builtin_backends(&["docker"])
+                .unwrap()
+                .components[0]
+                .component
+        );
+        let mut wrong = component.clone();
+        wrong["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+        assert_eq!(
+            catalog.get(&wrong).unwrap_err().code,
+            "COMPONENT_DIGEST_MISMATCH"
+        );
+        wrong = component.clone();
+        wrong["version"] = json!("99.0.0");
+        assert_eq!(catalog.get(&wrong).unwrap_err().code, "COMPONENT_NOT_FOUND");
+        assert!(
+            InstalledCatalog::builtin_backends(&[])
+                .unwrap()
+                .components
+                .is_empty()
+        );
+        assert!(InstalledCatalog::builtin_backends(&["unknown"]).is_err());
+        assert!(InstalledCatalog::builtin_backends(&["process", "process"]).is_err());
+    }
+
+    #[test]
+    fn sdk_resource_and_rust_contract_descriptors_match() {
+        let rust: Value =
+            serde_json::from_str(include_str!("../../../contracts/backends.json")).unwrap();
+        let sdk: Value = serde_json::from_str(include_str!(
+            "../../../python/uenv_sdk/src/uenv/sdk/resources/backends.json"
+        ))
+        .unwrap();
+        assert_eq!(rust, sdk);
+        for definition in rust.as_array().unwrap() {
+            let name = definition["component"]["id"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("backends/")
+                .unwrap();
+            let installed = InstalledCatalog::builtin_backends(&[name]).unwrap();
+            assert_eq!(
+                installed.components[0].component["digest"],
+                uenv_contracts::digest(definition).unwrap()
+            );
+            let mut changed = definition.clone();
+            changed["component"]["version"] = json!("99.0.0");
+            assert_ne!(
+                uenv_contracts::digest(&changed).unwrap(),
+                uenv_contracts::digest(definition).unwrap()
+            );
+        }
+    }
 }

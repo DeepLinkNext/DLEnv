@@ -2,10 +2,9 @@
 # RunSpec is the only source for model, agent, backend, tools and sampling limits.
 _target_: uenv.bridge.verl_agent_loop.UEnvAgentLoop
 _partial_: true
-endpoint: ???
 run_spec_path: ???
-# Server and Hub credentials are supplied by the training process.
-hub_endpoint: ${oc.env:UENV_HUB_URL}
+# null uses the installed client configuration; select a YAML for another cluster.
+client_config: null
 tokenizer_identity:
   id: ???
   version: ???

@@ -62,3 +62,13 @@ class RuntimeResources(unittest.TestCase):
         run["backend"] = {"implementation": {"id": "backends/process"}, "config": {"data": {"runtime_profile": "native"}}}
         self.assertEqual(preparation_hint(run, {"runtime": PINNED}, index),
                          preparation_key("backends/process", {"runtime_profile": "native"}))
+
+
+class ImageExportTests(unittest.TestCase):
+    def test_engine_content_ids_are_normalized_before_publication(self):
+        from subprocess import CompletedProcess
+        from uenv.sdk.runtime_resources import export_image
+        for value in ["sha256:" + "b" * 64, "b" * 64]:
+            with self.subTest(value=value), patch("subprocess.run", return_value=CompletedProcess([], 0, value + "\n", "")) as run:
+                self.assertEqual(export_image("podman", PINNED["image"], Path("image.tar")), "sha256:" + "b" * 64)
+                self.assertEqual(run.call_args.args[0][1:3], ["image", "save"])

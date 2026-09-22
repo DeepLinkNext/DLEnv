@@ -49,3 +49,27 @@ def preparation_hint(run, task, index=None):
         return None
     # Worker maps a fixed package identity to its verified default image locally.
     return preparation_key(backend["implementation"]["id"], {"dataset_package": reference})
+
+
+def export_image(engine, image, destination):
+    """Export one immutable image as a Docker archive understood by both engines."""
+    import re
+    import subprocess
+    validate_runtime({"image": image})
+    def inspect():
+        return subprocess.run([str(engine), "image", "inspect", "--format", "{{.Id}}", image],
+                              capture_output=True, text=True, timeout=60)
+    result = inspect()
+    if result.returncode:
+        subprocess.run([str(engine), "image", "pull", image], check=True, timeout=1800)
+        result = inspect()
+    result.check_returncode()
+    image_id = result.stdout.strip()
+    # Podman returns the config digest without the algorithm prefix.
+    if re.fullmatch(r"[0-9a-f]{64}", image_id):
+        image_id = "sha256:" + image_id
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError("INVALID_IMAGE_CONTENT_ID")
+    subprocess.run([str(engine), "image", "save", "--output", str(destination), image],
+                   check=True, timeout=1800)
+    return image_id

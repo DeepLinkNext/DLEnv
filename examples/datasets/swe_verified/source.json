@@ -15,13 +15,15 @@
   "partitions": {
     "test": 500
   },
-  "selections": {
-    "test": {
-      "purpose": "evaluation",
-      "count": 500
-    }
-  },
   "raw_count": 500,
   "accepted_count": 500,
-  "companions": []
+  "companions": [],
+  "splits": {
+    "test": {
+      "purpose": "evaluation",
+      "count": 500,
+      "split": "test",
+      "subset": ""
+    }
+  }
 }

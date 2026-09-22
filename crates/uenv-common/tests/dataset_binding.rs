@@ -9,7 +9,7 @@ fn fixture() -> DatasetRelease {
     .unwrap()
 }
 #[test]
-fn data_and_package_keys_are_both_unique_and_sample_bytes_are_fixed() {
+fn splits_share_immutable_code_and_sample_bytes_remain_fixed() {
     let schema = ContractSchema::bundled();
     let release = fixture();
     let mut catalog = DatasetCatalog::default();
@@ -17,10 +17,15 @@ fn data_and_package_keys_are_both_unique_and_sample_bytes_are_fixed() {
     catalog.insert(release.clone(), &schema).unwrap();
     let mut second = release.clone();
     second.manifest["dataset"]["revision"] = json!("second");
-    assert_eq!(
-        catalog.insert(second, &schema).unwrap_err().code,
-        "DATASET_PACKAGE_ALREADY_BOUND"
-    );
+    second.manifest["dataset"]["split"] = json!("train");
+    catalog.insert(second.clone(), &schema).unwrap();
+    let mut invalid_package = second.clone();
+    invalid_package.manifest["dataset"]["revision"] = json!("third");
+    invalid_package.manifest["dataset_package"]["digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+    assert_eq!(catalog.insert(invalid_package, &schema).unwrap_err().code, "IMMUTABLE_PACKAGE_CONFLICT");
+    let mut invalid_split = second;
+    invalid_split.manifest["dataset"]["split"] = json!("all");
+    assert!(catalog.insert(invalid_split, &schema).is_err());
     let mut changed = release.clone();
     changed.manifest["dataset_package"]["version"] = json!("2.0.0");
     assert_eq!(

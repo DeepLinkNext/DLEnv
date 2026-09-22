@@ -5,13 +5,13 @@
 | 文件 | 主要设置 |
 | --- | --- |
 | `cluster-local.yaml` / `cluster-multihost.yaml` | 单机与多机拓扑、安装位置、SSH 与 TLS 设置 |
-| `server.yaml` | 监听地址、存储、调度，以及读取组件和数据元信息的 Hub 连接 |
-| `worker.yaml` | 连接地址、容量、后端、数据集、智能体和工具包 |
+| `server.yaml` | 服务端口、存储、调度和 Hub 元信息缓存 |
+| `worker.yaml` | 服务端口、容量、后端、数据集、智能体和工具包 |
 | `hub.yaml` | 监听地址、包与数据存储、请求限流 |
 
-默认设置可直接安装。`components.datasets` 默认为空，智能体和工具默认选择 PlainAgent、Arithmetic、Workspace。运行任务时再按[完整数据集示例](../../examples/datasets/README.md)准备数据并加入声明。首次安装前可直接修改本目录中的 YAML，再运行 `bash install.sh --cluster deploy/config/cluster-local.yaml`；多机改用 `cluster-multihost.yaml`。每个节点必须在 `hosts.<节点>.configs` 中为 `roles` 的每个角色指定 YAML，路径相对集群 YAML。多个节点可以显式引用同一份文件；没有全局 `configs` 或省略时的默认选择。`release` 可指定发行包目录或压缩包，相对路径同样以集群 YAML 为基准。安装器将解析后的角色配置写入 `<prefix>/config/`，不保留源文件注释；源 YAML 继续由用户维护。
+默认设置可直接安装。`components.datasets` 默认为空，智能体和工具默认选择 PlainAgent、Arithmetic、Workspace。运行任务时再按[完整数据集示例](../../examples/datasets/README.md)准备数据并加入声明。首次安装前可直接修改本目录中的 YAML，再运行 `bash install.sh --cluster deploy/config/cluster-local.yaml`；多机改用 `cluster-multihost.yaml`。每个节点必须在 `hosts.<节点>.configs` 中列出该机器要安装的服务及其 YAML，路径相对集群 YAML。多个节点可以显式引用同一份文件；没有全局 `configs` 或省略时的默认选择。`release` 可指定发行包目录或压缩包，相对路径同样以集群 YAML 为基准。安装器将解析后的角色配置写入 `<prefix>/config/`，不保留源文件注释；源 YAML 继续由用户维护。
 
-集群入口支持首次安装、检查、相同配置重试和新增 Worker。已部署跨机或 TLS 节点的配置变更不能直接重跑安装命令，也不支持单独 `apply-config`。节点安装阶段由集群入口传入解析后的配置。无 TLS、全部角色共置的单机实例可按[维护说明](../../docs/user/维护者说明/自动部署实现与验收.md#补装与维护)执行 `apply-config`。它先验证候选配置、排空后切换；直接编辑安装副本会触发修改保护。
+修改所引用的服务 YAML 后，重新执行原 `install.sh --cluster ...` 命令，即可更新 Worker 组件及普通服务参数；未变化的服务不重启。支持范围、任务等待和失败处理见[修改组件与服务配置](../../docs/user/02-安装部署与环境准备/2.5-部署配置.md#修改组件与服务配置)。地址、TLS、存储路径和执行后端结构变更需要迁移；安装目录中的配置副本受完整性检查保护。
 
 ## SSH 登录与不同机器的密码
 
@@ -29,7 +29,7 @@
 
 Worker 启动时只启用明确声明且校验通过的组件。包保存在平台 rootfs 的 `packages/<digest>/`，原始数据发布记录保存在 `datasets/<identity-hash>/dataset-release.json`；路径由系统推导。包清单、Schema 和发布记录都是既有制品本身，不另行维护汇总的组件索引或安装位置文件。
 
-托管 Worker 可在顶层 `hub` 填写 `endpoint`，启动时从 Hub 安装尚未就绪的声明。已经安装的内容仍先校验，损坏制品不能作为可用组件注册。无 Hub 连接的 Worker 必须预装声明的全部制品。
+集群入口根据拓扑为 Worker 设置 Hub 和 Server 地址，并根据集群名、节点名确定 Worker 身份，无需在模板中重复填写。启动时从 Hub 或本地 `source` 安装缺失组件；校验通过的已有组件直接复用。已经安装的内容仍先校验，损坏制品不能作为可用组件注册。
 
 ## 路径与凭据
 
@@ -39,13 +39,12 @@ Worker 启动时只启用明确声明且校验通过的组件。包保存在平�
 
 服务读取安装目录中的 YAML，不生成内部访问令牌。Server 通过 `metadata.hub` 读取包清单、Schema 和数据发布记录，不下载或执行组件代码；`metadata.hub.cache` 保存这些不可变原始记录的私有缓存。Server 无需等待 Worker 注册才能校验和接收任务。
 
-转为托管部署时，使用 `deploy/managed/render.py --installation-root <源安装目录>` 导出。组件声明保留，主机相对路径展开；目标主机或容器的运行资源路径仍需按实际部署核对。
 
-Server、Worker、Hub 和 Server 管理接口不使用内部访问令牌；客户端、训练网关及 MCP 也无需令牌。Worker 使用唯一 `worker_id` 注册；Server 不维护静态 Worker 凭据表。任务租约、文件关联和完整性校验保留。TLS、外部模型与 Kubernetes 等外部服务凭据仍按对应配置管理。
+Server、Worker、Hub 和 Server 管理接口不使用内部访问令牌；客户端、训练网关及 MCP 也无需令牌。Worker 使用唯一 `worker_id` 注册；Server 不维护静态 Worker 凭据表。任务租约、文件关联和完整性校验保留。TLS、外部模型等外部服务凭据仍按对应配置管理。
 
 ## Hub 环境变量
 
-`UENV_HUB_CONFIG` 指定单独启动 Hub 时读取的配置文件，`UENV_HUB_URL` 是客户端使用的 Hub 地址；二者不会作为服务字段加载。服务字段仍可用 `UENV_HUB_SERVER__PORT` 等环境变量覆盖，未知字段会报错。
+`UENV_HUB_CONFIG` 指定单独启动 Hub 时读取的配置文件；客户端连接地址使用下述 `client.yaml`。服务字段仍可用 `UENV_HUB_SERVER__PORT` 等环境变量覆盖，未知字段会报错。
 
 ## 共享 Hub 的代理与限流
 
@@ -62,3 +61,9 @@ rate_limit:
 `trusted_proxies` 只填写自己管理的代理地址。单层 Nginx 使用 `proxy_set_header X-Forwarded-For $remote_addr;` 覆盖请求中的同名转发头，Hub 据此按客户端 IP 分别限流。多层代理应正确维护转发链，并声明各层可信代理 IP；Hub 从直接连接的对端向前检查，以遇到的第一个非可信地址计数。
 
 默认 `trusted_proxies: []` 不接受转发头，按直接连接 IP 计数；通过代理访问时，来自该代理的请求会共享额度。缺失或无效转发头也按直接连接 IP 计数。`requests_per_second` 的单位为请求/秒，`burst` 是突发额度；多个用户共用出口 IP 时仍共享额度，应按实际并发量配置。限流只区分来源，不提供身份鉴权。
+
+## 客户端连接
+
+部署根据 `Cluster.endpoint()` 已确定的地址生成 `<安装目录>/config/client.yaml`，包含 `server`、`hub` 两项；无需在本目录额外填写地址。安装器交付 `/usr/local/bin/uenv` 命令链接，复用安装环境中的 Bridge 入口。
+
+默认客户端配置随当前配置版本切换和回滚，并参与部署完整性检查。连接其他集群时自行保存完整的客户端 YAML，通过 `uenv --config client.yaml ...` 选择；显式文件不与默认配置或环境变量合并。CLI、数据集示例及 VeRL 接入共用 Bridge 的连接配置读取，任务 YAML 继续描述数据、模型和任务参数。HTTPS 沿用现有证书验证。

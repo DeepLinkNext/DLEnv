@@ -133,12 +133,6 @@ class UEnvClient:
                 or parsed.username
             ):
                 raise ValueError("endpoint must be an http(s) origin")
-            if parsed.scheme == "http" and parsed.hostname not in {
-                "127.0.0.1",
-                "localhost",
-                "::1",
-            }:
-                raise ValueError("Remote connections require HTTPS")
             channel = (
                 grpc.secure_channel(parsed.netloc, grpc.ssl_channel_credentials(root_certificates=grpc_roots()))
                 if parsed.scheme == "https"

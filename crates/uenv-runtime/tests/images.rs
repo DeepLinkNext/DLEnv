@@ -29,14 +29,11 @@ fn imports_fixed_image_and_uses_same_cache_for_execution() {
     let archive = ImageArchive {
         path: PathBuf::from(value["archive"].as_str().unwrap()),
         digest: value["archive_digest"].as_str().unwrap().into(),
+        image_id: value["image_id"].as_str().map(str::to_owned),
     };
-    images::prepare(&engine, image, Some(&archive), || Ok(30000)).unwrap();
-    assert!(
-        images::ready(&engine, "backends/podman")
-            .unwrap()
-            .iter()
-            .any(|item| item["image"] == image)
-    );
-    // The task path succeeds without needing the original archive again.
-    images::prepare(&engine, image, None, || Ok(30000)).unwrap();
+    let resolved = images::prepare(&engine, image, Some(&archive), || Ok(30000)).unwrap();
+    images::verify(&engine, image, Some(&archive), 1000).unwrap();
+    // Once imported, execution does not need to reopen or download the archive.
+    let cached = ImageArchive { path: "/missing-after-import".into(), ..archive };
+    assert_eq!(images::prepare(&engine, image, Some(&cached), || Ok(30000)).unwrap(), resolved);
 }

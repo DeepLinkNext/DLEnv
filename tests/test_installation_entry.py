@@ -65,7 +65,7 @@ class InstallationEntry(unittest.TestCase):
                     self.assertIn('安装时',output.getvalue())
 
     def test_probe_resolves_candidate_launcher_before_current_link_exists(self):
-        config={'runtime':{'python':'current/venv/bin/python','platform_rootfs':'config/../rootfs',
+        config={'components': {}, 'runtime':{'python':'current/venv/bin/python','platform_rootfs':'config/../rootfs',
             'process_profiles':{'tutorial':{'rootfs':'config/../rootfs','bubblewrap':'current/runtime/bin/bwrap'}}}}
         with patch.object(deploy,'load_configurations',return_value=({'worker':config},{})):
             result=json.loads(deploy.probe_configuration(Path('/opt/uenv'),Path('/opt/uenv/releases/new'),Path('/opt/uenv/generations/new'),{}))
@@ -122,7 +122,7 @@ class InstallationEntry(unittest.TestCase):
 
     def test_new_or_incomplete_install_and_maintenance_keep_resource_checks(self):
         for memory, disk, message in ((1, 16, 'Available memory'), (8, 1, 'Insufficient free space')):
-            for kind in ('new', 'incomplete', 'upgrade', 'apply-config'):
+            for kind in ('new', 'incomplete', 'upgrade'):
                 with self.subTest(kind=kind, memory=memory, disk=disk), \
                      self.repeat_install_fixture(memory, disk) as (source, home, settings, state):
                     action = 'install'
@@ -149,12 +149,12 @@ class InstallationEntry(unittest.TestCase):
     def test_repeated_install_still_rejects_modified_configuration_and_unhealthy_services(self):
         with self.repeat_install_fixture() as (source, home, settings, state):
             config = home / 'worker.yaml'
-            config.write_text('original')
+            config.write_text('listen: 127.0.0.1:19110\ncomponents: {}\n')
             state['configuration_hashes'] = {str(config): deploy.file_digest(config)}
-            config.write_text('changed')
+            config.write_text('listen: 127.0.0.1:19111\ncomponents: {}\n')
             with self.assertRaisesRegex(ValueError, 'User-modified configuration retained'):
                 deploy.preflight(source, home, settings, state)
-            config.write_text('original')
+            config.write_text('listen: 127.0.0.1:19110\ncomponents: {}\n')
             deploy.preflight(source, home, settings, state)
             with patch.object(deploy, 'check_services', side_effect=ValueError('unhealthy')), \
                  patch.object(deploy, 'install_program') as install:

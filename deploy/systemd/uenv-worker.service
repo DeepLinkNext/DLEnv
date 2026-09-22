@@ -12,8 +12,9 @@ WorkingDirectory=/var/lib/uenv/worker
 ExecStart=/opt/uenv/current/bin/uenv-worker --config /etc/uenv/worker.yaml
 Restart=on-failure
 RestartSec=3
-KillMode=control-group
-TimeoutStopSec=90
+KillMode=mixed
+# SIGTERM reaches only Worker; it waits for tasks and acknowledged results.
+TimeoutStopSec=infinity
 LimitNOFILE=1048576
 
 [Install]

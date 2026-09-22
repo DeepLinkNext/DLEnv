@@ -78,7 +78,7 @@ impl SqliteEpisodeRepository {
           CREATE TABLE IF NOT EXISTS dispatches(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,worker_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));
           CREATE TABLE IF NOT EXISTS attempt_leases(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,lease TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));").map_err(db_error)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS attempt_files(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,reference TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id,reference),FOREIGN KEY(episode_id,attempt_id) REFERENCES dispatches(episode_id,attempt_id));").map_err(db_error)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS workers(worker_id TEXT PRIMARY KEY,registration TEXT NOT NULL,heartbeat TEXT,seen_at_ms INTEGER NOT NULL DEFAULT 0,draining INTEGER NOT NULL DEFAULT 0);
+        db.execute_batch("CREATE TABLE IF NOT EXISTS workers(worker_id TEXT PRIMARY KEY,registration TEXT NOT NULL,heartbeat TEXT,seen_at_ms INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS placement_cursor(id INTEGER PRIMARY KEY,last_worker TEXT);").map_err(db_error)?;
         // Remove retired user ownership while preserving runs and verified uploads.
         // This transaction is idempotent and also handles pre-cancellation databases.
@@ -667,16 +667,6 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
     fn workers(&self) -> Result<Vec<Value>> {
         worker_snapshots_in(&self.db)
     }
-    fn set_worker_draining(&mut self, id: &str, draining: bool) -> Result<bool> {
-        let changed = self
-            .db
-            .execute(
-                "UPDATE workers SET draining=? WHERE worker_id=? AND draining!=?",
-                params![draining, id, draining],
-            )
-            .map_err(db_error)?;
-        Ok(changed > 0)
-    }
     fn next_scheduling_wakeup(&self, now: u64) -> Result<Option<u64>> {
         self.db.query_row("SELECT MIN(CASE WHEN r.not_before_ms>? THEN MIN(r.not_before_ms,json_extract(e.plan,'$.deadline_at_ms')) ELSE json_extract(e.plan,'$.deadline_at_ms') END) FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE e.state IN ('queued','dispatched','cancel_requested')",[now],|r|r.get(0)).map_err(db_error)
     }
@@ -994,6 +984,19 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             return Err(ControlError::new("WORKER_IDENTITY_MISMATCH"));
         }
         Ok(())
+    }
+
+    fn attempt_dispatch(&self, episode_id: &str, attempt_id: u64) -> Result<Value> {
+        let raw: Option<String> = self
+            .db
+            .query_row(
+                "SELECT payload FROM dispatches WHERE episode_id=? AND attempt_id=?",
+                params![episode_id, attempt_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        decode(raw.ok_or_else(|| ControlError::new("ATTEMPT_DISPATCH_UNAVAILABLE"))?)
     }
 
     fn attempt_result(&self, episode_id: &str, attempt_id: u64) -> Result<Value> {
@@ -1344,18 +1347,17 @@ fn dispatch_in(
 }
 
 fn worker_snapshots_in(db: &Connection) -> Result<Vec<Value>> {
-    let rows: Vec<(String, Option<String>, u64, bool)> = db
-        .prepare(
-            "SELECT registration,heartbeat,seen_at_ms,draining FROM workers ORDER BY worker_id",
-        )
+    let rows: Vec<(String, Option<String>, u64)> = db
+        .prepare("SELECT registration,heartbeat,seen_at_ms FROM workers ORDER BY worker_id")
         .map_err(db_error)?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map_err(db_error)?
         .collect::<std::result::Result<_, _>>()
         .map_err(db_error)?;
-    rows.into_iter().map(|(raw, hb, seen, draining)| {
+    rows.into_iter().map(|(raw, hb, seen)| {
         let registration = decode(raw)?;
         let heartbeat = hb.map(decode).transpose()?;
+        let draining = heartbeat.as_ref().is_some_and(|h| h["draining"] == true);
         let worker_id = string(&registration, "worker_id")?;
         let mut query = db.prepare(
             "SELECT payload FROM dispatches WHERE worker_id=? AND released_at_ms IS NULL"

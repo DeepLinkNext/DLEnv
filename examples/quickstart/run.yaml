@@ -3,7 +3,7 @@ purpose: evaluation
 dataset:
   id: REPLACE_WITH_DATASET_ID
   revision: REPLACE_WITH_DATA_REVISION
-  split: test
+  split: test  # 完整测试集；训练时选择 train
   subset: ""
 environment: {}
 

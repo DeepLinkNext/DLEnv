@@ -36,13 +36,6 @@ impl ControlPlane {
             placement,
         })
     }
-    pub fn with_managed(
-        mut self,
-        repository: crate::domain::ports::SharedDeploymentRepository,
-    ) -> Self {
-        self.registry = self.registry.with_managed(repository);
-        self
-    }
     /// Node identity is declared by the caller; it is not an authentication credential.
     pub fn worker_id(&self, metadata: &tonic::metadata::MetadataMap) -> Result<String, Status> {
         metadata

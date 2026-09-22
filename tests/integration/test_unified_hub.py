@@ -30,6 +30,42 @@ HUB_BINARY = (
     os.environ.get("UENV_HUB_TEST"), "Requires built isolated Hub binary"
 )
 class HubIntegrationTests(unittest.TestCase):
+    def test_large_resource_streams_and_reuses_the_shared_file_cache(self):
+        from uenv.sdk.package_release import _file_digest
+        large = self.directory / "large-resource.bin"
+        size = 512 * 1024 * 1024 + 1
+        with large.open("wb") as stream:
+            stream.truncate(size)
+        ref = self.hub.upload(large)
+        self.assertEqual(ref["size_bytes"], size)
+        self.assertEqual(self.hub.upload(large), ref)
+        dataset = {**self.dataset, "revision": "large-resource"}
+        # Use a fixture-owned author package for this publication.
+        author = self.author_source(ROOT / "packages/datasets/gsm8k", dataset)
+        from uenv.sdk.data_publication import build_dataset_release, publish_dataset_release
+        source = self.directory / "resource-rows.jsonl"
+        source.write_text(json.dumps({"id":"a", "question":"2+3?", "answer":"#### 5"}) + "\n")
+        bundle = self.directory / "resource-bundle"
+        script = "from uenv.sdk.data_publication import build_dataset_release; import json,sys; build_dataset_release(sys.argv[1],json.loads(sys.argv[2]),sys.argv[3],sys.argv[4])"
+        subprocess.run([sys.executable, "-c", script, str(author), json.dumps(dataset), str(source), str(bundle)], check=True, timeout=120)
+        snapshot = json.loads((bundle / "dataset-release.json").read_text())
+        self.hub.publish_package(bundle / "release", snapshot["manifest"]["dataset_package"])
+        for reference in snapshot["manifest"]["files"] + snapshot["manifest"]["schemas"] + [snapshot["manifest"]["execution_index"]]:
+            self.hub.upload(bundle / "blobs" / reference["digest"].removeprefix("sha256:"), media_type=reference["media_type"])
+        snapshot["manifest"]["artifacts"] = [ref]
+        manifest = self.hub.publish_data_manifest(snapshot["manifest"])
+        client = HubClient(self.hub.origin.geturl(), cache=self.directory / "resource-cache")
+        with client.cached_data_file(manifest, ref) as path:
+            self.assertEqual(_file_digest(path), (ref["digest"], size))
+        from unittest.mock import patch
+        with patch.object(client, "_open", side_effect=AssertionError("cached resource downloaded twice")):
+            with client.cached_data_file(manifest, ref) as cached:
+                self.assertEqual(cached, path)
+        with path.open("r+b") as stream: stream.write(b"corrupt")
+        with client.cached_data_file(manifest, ref) as repaired:
+            self.assertEqual(_file_digest(repaired), (ref["digest"], size))
+        self.assertFalse(list((self.directory / "files").glob(".upload-*")))
+
     def test_sdk_sharded_publication_and_adaptive_sample_reads(self):
         dataset = {**self.dataset, "revision": "large-sharded"}
         author = self.author_source(ROOT / "packages/datasets/gsm8k", dataset)
@@ -765,8 +801,9 @@ rate_limit:
         samples.write_bytes(b"".join(canonical_bytes(row)+b"\n" for row in rows))
         index = self.directory / "second-index.json"
         index.write_bytes(canonical_bytes({"samples":[sample_entry(row) for row in rows]}))
-        with self.assertRaisesRegex(ValueError,"HUB_HTTP_409"):
-            self.hub.publish_data(second,[samples],dataset_package=self.component,execution_index=index,schemas=self.schemas)
+        published = self.hub.publish_data(second,[samples],dataset_package=self.component,execution_index=index,schemas=self.schemas)
+        self.assertEqual(published["dataset_package"], self.component)
+        self.assertEqual(self.hub.samples(second), rows)
         with self.assertRaisesRegex(ValueError,"HUB_HTTP_422"):
             self.hub.publish_data(self.dataset,[self.samples_path],dataset_package=self.component,execution_index=index,schemas=self.schemas)
 

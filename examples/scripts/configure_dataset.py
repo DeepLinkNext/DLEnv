@@ -40,8 +40,9 @@ def configure(args):
         # The SDK owns schema expansion and immutable component/data identities.
         from uenv.bridge.client import resolve_hub_run
         from uenv.sdk.hub import HubClient
-        import os
-        resolve_hub_run(run, HubClient(os.environ["UENV_HUB_URL"]))
+        from uenv.bridge.client_settings import load_client_settings
+        connection = load_client_settings(getattr(args, "config", None))
+        resolve_hub_run(run, HubClient(connection.hub))
         generated[name] = run
     args.output.mkdir(parents=True, mode=0o700)
     config = args.output / "config"
@@ -64,6 +65,7 @@ def main():
     p.add_argument("--backend", choices=("process", "docker", "podman"), default="process")
     p.add_argument("--runtime-profile", default="tutorial", help="An administrator-verified Process profile for this dataset")
     p.add_argument("--image", help="Already prepared immutable task image")
+    p.add_argument("--config", type=Path, help="Client connection YAML")
     print(configure(p.parse_args()))
 
 

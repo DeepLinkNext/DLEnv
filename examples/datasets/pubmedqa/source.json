@@ -7,106 +7,150 @@
       "size_bytes": 2584787,
       "records": 1000,
       "path": "ori_pqal.json",
-      "partition": "all"
+      "partition": "labeled",
+      "source_url": "https://raw.githubusercontent.com/pubmedqa/pubmedqa/1cbae8e92f72f20c8d3747cbb3bf5bc53554d997/data/ori_pqal.json"
     },
     {
       "sha256": "939fe566f09017d13b1ca64d2ddfee0bc2374b366048152997669cccedc44d51",
       "size_bytes": 11414,
       "records": 500,
       "path": "test_ground_truth.json",
-      "partition": null
+      "partition": null,
+      "source_url": "https://raw.githubusercontent.com/pubmedqa/pubmedqa/1cbae8e92f72f20c8d3747cbb3bf5bc53554d997/data/test_ground_truth.json"
     }
   ],
   "partitions": {
-    "all": 1000
-  },
-  "selections": {
-    "test": {
-      "purpose": "evaluation",
-      "count": 500
-    },
-    "fold0-train": {
-      "purpose": "training",
-      "count": 450
-    },
-    "fold0-dev": {
-      "purpose": "evaluation",
-      "count": 50
-    },
-    "fold1-train": {
-      "purpose": "training",
-      "count": 450
-    },
-    "fold1-dev": {
-      "purpose": "evaluation",
-      "count": 50
-    },
-    "fold2-train": {
-      "purpose": "training",
-      "count": 450
-    },
-    "fold2-dev": {
-      "purpose": "evaluation",
-      "count": 50
-    },
-    "fold3-train": {
-      "purpose": "training",
-      "count": 450
-    },
-    "fold3-dev": {
-      "purpose": "evaluation",
-      "count": 50
-    },
-    "fold4-train": {
-      "purpose": "training",
-      "count": 450
-    },
-    "fold4-dev": {
-      "purpose": "evaluation",
-      "count": 50
-    },
-    "fold5-train": {
-      "purpose": "training",
-      "count": 450
-    },
-    "fold5-dev": {
-      "purpose": "evaluation",
-      "count": 50
-    },
-    "fold6-train": {
-      "purpose": "training",
-      "count": 450
-    },
-    "fold6-dev": {
-      "purpose": "evaluation",
-      "count": 50
-    },
-    "fold7-train": {
-      "purpose": "training",
-      "count": 450
-    },
-    "fold7-dev": {
-      "purpose": "evaluation",
-      "count": 50
-    },
-    "fold8-train": {
-      "purpose": "training",
-      "count": 450
-    },
-    "fold8-dev": {
-      "purpose": "evaluation",
-      "count": 50
-    },
-    "fold9-train": {
-      "purpose": "training",
-      "count": 450
-    },
-    "fold9-dev": {
-      "purpose": "evaluation",
-      "count": 50
-    }
+    "labeled": 1000
   },
   "raw_count": 1000,
   "accepted_count": 1000,
-  "companions": []
+  "companions": [],
+  "splits": {
+    "test": {
+      "purpose": "evaluation",
+      "count": 500,
+      "split": "test",
+      "subset": ""
+    },
+    "fold0-train": {
+      "purpose": "training",
+      "count": 450,
+      "split": "train",
+      "subset": "fold0"
+    },
+    "fold0-dev": {
+      "purpose": "evaluation",
+      "count": 50,
+      "split": "dev",
+      "subset": "fold0"
+    },
+    "fold1-train": {
+      "purpose": "training",
+      "count": 450,
+      "split": "train",
+      "subset": "fold1"
+    },
+    "fold1-dev": {
+      "purpose": "evaluation",
+      "count": 50,
+      "split": "dev",
+      "subset": "fold1"
+    },
+    "fold2-train": {
+      "purpose": "training",
+      "count": 450,
+      "split": "train",
+      "subset": "fold2"
+    },
+    "fold2-dev": {
+      "purpose": "evaluation",
+      "count": 50,
+      "split": "dev",
+      "subset": "fold2"
+    },
+    "fold3-train": {
+      "purpose": "training",
+      "count": 450,
+      "split": "train",
+      "subset": "fold3"
+    },
+    "fold3-dev": {
+      "purpose": "evaluation",
+      "count": 50,
+      "split": "dev",
+      "subset": "fold3"
+    },
+    "fold4-train": {
+      "purpose": "training",
+      "count": 450,
+      "split": "train",
+      "subset": "fold4"
+    },
+    "fold4-dev": {
+      "purpose": "evaluation",
+      "count": 50,
+      "split": "dev",
+      "subset": "fold4"
+    },
+    "fold5-train": {
+      "purpose": "training",
+      "count": 450,
+      "split": "train",
+      "subset": "fold5"
+    },
+    "fold5-dev": {
+      "purpose": "evaluation",
+      "count": 50,
+      "split": "dev",
+      "subset": "fold5"
+    },
+    "fold6-train": {
+      "purpose": "training",
+      "count": 450,
+      "split": "train",
+      "subset": "fold6"
+    },
+    "fold6-dev": {
+      "purpose": "evaluation",
+      "count": 50,
+      "split": "dev",
+      "subset": "fold6"
+    },
+    "fold7-train": {
+      "purpose": "training",
+      "count": 450,
+      "split": "train",
+      "subset": "fold7"
+    },
+    "fold7-dev": {
+      "purpose": "evaluation",
+      "count": 50,
+      "split": "dev",
+      "subset": "fold7"
+    },
+    "fold8-train": {
+      "purpose": "training",
+      "count": 450,
+      "split": "train",
+      "subset": "fold8"
+    },
+    "fold8-dev": {
+      "purpose": "evaluation",
+      "count": 50,
+      "split": "dev",
+      "subset": "fold8"
+    },
+    "fold9-train": {
+      "purpose": "training",
+      "count": 450,
+      "split": "train",
+      "subset": "fold9"
+    },
+    "fold9-dev": {
+      "purpose": "evaluation",
+      "count": 50,
+      "split": "dev",
+      "subset": "fold9"
+    }
+  }
 }

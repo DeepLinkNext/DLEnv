@@ -16,11 +16,13 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ImageArchive {
     pub path: PathBuf,
     pub digest: String,
+    /// Published image config digest survives Docker/Podman archive round trips.
+    pub image_id: Option<String>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,13 +50,25 @@ fn validate(image: &str) -> Result<()> {
     }
     Ok(())
 }
+fn execution_image<'a>(image: &'a str, archive: Option<&'a ImageArchive>) -> Result<&'a str> {
+    validate(image)?;
+    if let Some(id) = archive.and_then(|archive| archive.image_id.as_deref()) {
+        let hash = id.strip_prefix("sha256:").ok_or_else(|| ControlError::new("INVALID_IMAGE_CONTENT_ID"))?;
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err(ControlError::new("INVALID_IMAGE_CONTENT_ID"));
+        }
+        return Ok(id);
+    }
+    Ok(image)
+}
+
 pub fn prepare(
     engine: &Engine,
     image: &str,
     archive: Option<&ImageArchive>,
     remaining: impl Fn() -> Result<u64>,
-) -> Result<()> {
-    validate(image)?;
+) -> Result<String> {
+    let executable_image = execution_image(image, archive)?;
     let command = engine.command()?;
     let key = format!(
         "{:?}/{:?}/{image}",
@@ -95,7 +109,7 @@ pub fn prepare(
             "inspect",
             "--format",
             "{{.Os}}/{{.Architecture}}",
-            image,
+            executable_image,
         ]))
     };
     let mut platform = inspect()?;
@@ -139,7 +153,8 @@ pub fn prepare(
             }));
         }
     }
-    crate::backends::validate_image_platform(&platform.stdout, std::env::consts::ARCH)
+    crate::backends::validate_image_platform(&platform.stdout, std::env::consts::ARCH)?;
+    Ok(executable_image.to_owned())
 }
 pub fn ready(engine: &Engine, backend_id: &str) -> Result<Vec<Value>> {
     let output = run(
@@ -209,6 +224,7 @@ esac
         let mut archive = ImageArchive {
             path,
             digest: "sha256:wrong".into(),
+            image_id: None,
         };
         let image =
             "repo/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -231,6 +247,33 @@ esac
             image
         );
     }
+    #[test]
+    fn archive_content_id_is_used_and_verified_after_import() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let id = format!("sha256:{}", "b".repeat(64));
+        let script = root.path().join("engine");
+        std::fs::write(&script, format!(r#"#!/bin/sh
+case "$2" in
+inspect) test "$5" = '{id}' && test -f '{root}/ready' || exit 1; echo linux/amd64 ;;
+load) touch '{root}/ready' ;;
+pull) exit 1 ;;
+esac
+"#, root=root.path().display())).unwrap();
+        let path = root.path().join("image.tar");
+        std::fs::write(&path, b"archive").unwrap();
+        let mut archive = ImageArchive { path, digest: format!("sha256:{:x}", Sha256::digest(b"archive")), image_id: Some(format!("sha256:{}", "c".repeat(64))) };
+        let image = format!("repo/image@sha256:{}", "a".repeat(64));
+        assert_eq!(prepare(&engine, &image, Some(&archive), || Ok(1000)).unwrap_err().code, "IMAGE_ARCHIVE_IDENTITY_MISMATCH");
+        archive.image_id = Some(id.clone());
+        assert_eq!(prepare(&engine, &image, Some(&archive), || Ok(1000)).unwrap(), id);
+        archive.path = root.path().join("missing");
+        verify(&engine, &image, Some(&archive), 1000).unwrap();
+        assert_eq!(prepare(&engine, &image, Some(&archive), || Ok(1000)).unwrap(), id);
+        archive.image_id = Some("mutable:tag".into());
+        assert_eq!(prepare(&engine, &image, Some(&archive), || Ok(1000)).unwrap_err().code, "INVALID_IMAGE_CONTENT_ID");
+    }
+
     #[test]
     fn cancellation_stops_inflight_engine_without_waiting_for_timeout() {
         let temp = tempfile::tempdir().unwrap();
@@ -263,8 +306,8 @@ esac
 }
 
 /// Verify the exact immutable image and platform without fetching or truncating inventory.
-pub fn verify(engine: &Engine, image: &str, timeout_ms: u64) -> Result<()> {
-    validate(image)?;
+pub fn verify(engine: &Engine, image: &str, archive: Option<&ImageArchive>, timeout_ms: u64) -> Result<()> {
+    let image = execution_image(image, archive)?;
     let output = run(
         engine.command()?.args([
             "image",

@@ -1,66 +1,24 @@
-//! Deployment bootstrap shared by managed systemd units and Worker containers.
+//! Bootstrap for fixed Worker services and their resource isolation.
 //! The caller supplies an exclusively delegated cgroup, never a node-wide root.
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use uenv_contracts::{ControlError, Result};
 
-/// Describe drivers compiled into this exact executable. Exporting metadata is
-/// not a readiness claim: the installer selects and probes configured drivers.
-pub fn backend_index(binary: &Path, names: &[&str]) -> Result<Value> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut file =
-        fs::File::open(binary).map_err(|_| ControlError::new("BACKEND_BINARY_UNREADABLE"))?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let size = file
-            .read(&mut buffer)
-            .map_err(|_| ControlError::new("BACKEND_BINARY_UNREADABLE"))?;
-        if size == 0 {
-            break;
-        }
-        hash.update(&buffer[..size]);
-    }
-    let digest = format!("sha256:{:x}", hash.finalize());
-    let selected = if names.is_empty() {
-        vec!["process", "docker", "podman"]
-    } else {
-        names.to_vec()
-    };
-    let mut components = Vec::new();
-    for name in selected {
-        if !["process", "docker", "podman"].contains(&name)
-            || components
-                .iter()
-                .any(|c: &uenv_common::catalog::ComponentMetadata| {
-                    c.component["id"] == format!("backends/{name}")
-                })
-        {
-            return Err(ControlError::new("INVALID_BACKEND_SELECTION"));
-        }
-        let schema = if name == "process" {
-            "ProcessBackendConfig"
-        } else {
-            "ContainerBackendConfig"
-        };
-        components.push(uenv_common::catalog::ComponentMetadata {
-            component: json!({"id":format!("backends/{name}"),"version":uenv_runtime::backends::BACKEND_VERSION,"digest":digest}),
-            roles: ["backend".into()].into(),
-            role_config_schemas: [("backend".into(), format!("uenv://schemas/vnext/{schema}"))].into(),
-            required_capabilities: Default::default(), task_schemas: Default::default(),
-            private_schemas: Default::default(), tool: None,
-            requires_internet_access: false, supports_internet_access: true,
-        });
-    }
-    Ok(json!({"components":components,"schemas":[],"agent_profiles":[],"datasets":[]}))
+/// Use the production driver, quotas and cleanup before advertising tutorial.
+pub fn probe_runtime(settings: &crate::application::managed_executor::RuntimeSettings) -> Result<()> {
+    probe(settings, true)
 }
 
-/// Use the production driver, quotas and cleanup before advertising tutorial.
-pub fn probe_runtime(
-    settings: &crate::application::managed_executor::RuntimeSettings,
-) -> Result<()> {
+/// Validate selected role imports before advertising any component on startup.
+pub fn probe_components(settings: &crate::application::managed_executor::RuntimeSettings) -> Result<()> {
+    if settings.component_packages.is_empty() {
+        return Ok(());
+    }
+    probe(settings, false)
+}
+
+fn probe(settings: &crate::application::managed_executor::RuntimeSettings, network: bool) -> Result<()> {
     crate::application::package_installation::verified_packages(
         &settings.platform_rootfs,
         &settings.component_packages,
@@ -70,11 +28,35 @@ pub fn probe_runtime(
     let profile = settings
         .process_profiles
         .get("tutorial")
-        .ok_or_else(|| ControlError::new("TUTORIAL_PROFILE_REQUIRED"))?;
+        .or_else(|| settings.process_profiles.values().next())
+        .cloned()
+        .or_else(|| {
+            settings.docker.as_ref().map(|driver| {
+                crate::application::managed_executor::ProcessProfile {
+                    rootfs: settings.platform_rootfs.clone(),
+                    bubblewrap: driver.bubblewrap.clone(),
+                    cgroup_parent: driver.cgroup_parent.clone(),
+                }
+            })
+        })
+        .or_else(|| {
+            settings.podman.as_ref().map(|driver| {
+                crate::application::managed_executor::ProcessProfile {
+                    rootfs: settings.platform_rootfs.clone(),
+                    bubblewrap: driver.bubblewrap.clone(),
+                    cgroup_parent: driver.cgroup_parent.clone(),
+                }
+            })
+        })
+        .ok_or_else(|| ControlError::new("COMPONENT_PROBE_ISOLATION_REQUIRED"))?;
     let mut backend = LinuxBackend::new(
         Engine::Process {
             profile_id: "tutorial".into(),
-            rootfs: profile.rootfs.clone(),
+            rootfs: if network {
+                profile.rootfs.clone()
+            } else {
+                settings.platform_rootfs.clone()
+            },
             bubblewrap: profile.bubblewrap.clone(),
             cgroup_parent: profile.cgroup_parent.clone(),
         },
@@ -84,14 +66,17 @@ pub fn probe_runtime(
         backend.open(&json!({"implementation":{"id":"backends/process"},
             "config":{"data":{"runtime_profile":"tutorial"}},
             "resources":{"cpu_cores":1,"memory_bytes":536870912,"process_limit":64,"disk_bytes":16777216}}), None, true, 90000)?;
-        let program = "import pathlib,socket; import uenv.worker.task_host,mcp,uvicorn; from uenv.sdk import SchemaRegistry; SchemaRegistry.bundled(); p=pathlib.Path('/workspace/deployment-probe'); p.write_text('ok'); assert p.read_text()=='ok'; p.unlink(); socket.getaddrinfo('pypi.org',443); s=socket.create_connection(('pypi.org',443),10); s.close()";
+        let mut program = "import pathlib,socket; import uenv.worker.task_host,mcp,uvicorn; from uenv.sdk import SchemaRegistry; SchemaRegistry.bundled(); p=pathlib.Path('/workspace/deployment-probe'); p.write_text('ok'); assert p.read_text()=='ok'; p.unlink()".to_owned();
+        if network {
+            program.push_str("; socket.getaddrinfo('pypi.org',443); s=socket.create_connection(('pypi.org',443),10); s.close()");
+        }
         let output = backend.execute(
             &[
                 "/usr/bin/env".into(),
                 "PYTHONPATH=/opt/uenv/python".into(),
                 settings.role_python.clone(),
                 "-c".into(),
-                program.into(),
+                program,
             ],
             90000,
         )?;
@@ -181,8 +166,7 @@ pub fn initialize(root: &Path, control: &Value, capacity: &Value) -> Result<Path
     let tasks = root.join("tasks");
     fs::create_dir_all(&daemon).map_err(|_| error())?;
     fs::create_dir_all(&tasks).map_err(|_| error())?;
-    // A container entrypoint may have started a dedicated engine. Those
-    // processes belong to the control budget, not to an episode's task budget.
+    // Worker control processes share the control budget, separate from tasks.
     for pid in processes.lines() {
         if let Err(cause) = fs::write(daemon.join("cgroup.procs"), pid)
             && cause.raw_os_error() != Some(3)
@@ -221,28 +205,6 @@ pub fn bind_runtime(config: &mut Value, tasks: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn exported_backend_identity_tracks_real_binary_bytes() {
-        let temp = tempfile::tempdir().unwrap();
-        let binary = temp.path().join("worker");
-        fs::write(&binary, b"first build").unwrap();
-        let first = backend_index(&binary, &["process"]).unwrap();
-        let installed: uenv_common::catalog_loader::InstalledCatalog =
-            serde_json::from_value(first.clone()).unwrap();
-        installed.resolve().unwrap();
-        assert_eq!(first["components"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            first["components"][0]["component"]["id"],
-            "backends/process"
-        );
-        fs::write(&binary, b"second build").unwrap();
-        assert_ne!(
-            first["components"][0]["component"]["digest"],
-            backend_index(&binary, &["process"]).unwrap()["components"][0]["component"]["digest"]
-        );
-        assert!(backend_index(&binary, &["unknown"]).is_err());
-        assert!(backend_index(&binary, &["process", "process"]).is_err());
-    }
     #[test]
     #[ignore = "requires this test process to run in an exclusively delegated Linux cgroup"]
     fn real_delegation_applies_control_and_task_quotas() {

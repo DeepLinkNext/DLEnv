@@ -199,7 +199,10 @@ async def train(args):
     from uenv.bridge.verl_agent_loop import UEnvAgentLoop
     from uenv.bridge.client import resolve_hub_run
     from uenv.sdk.hub import HubClient
-    run, index = resolve_hub_run(load_yaml(args.run), HubClient(os.environ['UENV_HUB_URL']))
+    from uenv.bridge.client_settings import load_client_settings
+    connection = load_client_settings(getattr(args, 'config', None), server=args.endpoint, hub=getattr(args, 'hub', None))
+    args.endpoint = connection.server
+    run, index = resolve_hub_run(load_yaml(args.run), HubClient(connection.hub))
     validate_example(run)
     if args.learning_rate <= 0:
         raise ValueError('Positive learning rate required')
@@ -276,7 +279,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('run', 'samples', 'model', 'output'):
         parser.add_argument('--'+name, required=True, type=Path)
-    parser.add_argument('--endpoint', required=True, help='UEnv Server origin')
+    parser.add_argument('--config', type=Path, help='Client connection YAML')
+    parser.add_argument('--endpoint', help='UEnv Server origin; requires --hub')
+    parser.add_argument('--hub', help='Hub origin; requires --endpoint')
     parser.add_argument('--bind', default='127.0.0.1', help='Gateway listen address reachable from Worker')
     parser.add_argument('--tls-certificate')
     parser.add_argument('--tls-key')

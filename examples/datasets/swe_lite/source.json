@@ -25,17 +25,21 @@
     "dev": 23,
     "test": 300
   },
-  "selections": {
+  "raw_count": 323,
+  "accepted_count": 323,
+  "companions": [],
+  "splits": {
     "dev": {
       "purpose": "evaluation",
-      "count": 23
+      "count": 23,
+      "split": "dev",
+      "subset": ""
     },
     "test": {
       "purpose": "evaluation",
-      "count": 300
+      "count": 300,
+      "split": "test",
+      "subset": ""
     }
-  },
-  "raw_count": 323,
-  "accepted_count": 323,
-  "companions": []
+  }
 }

@@ -26,7 +26,7 @@ def validate_release(source):
               "python": list(sys.version_info[:2]), "implementation": sys.implementation.name}
     if expected != actual:
         raise ValueError("Release platform/Python version does not match this interpreter")
-    for name in ("uenv-server", "uenv-worker", "uenv-deploy-agent", "uenv-hub"):
+    for name in ("uenv-server", "uenv-worker", "uenv-hub"):
         if not (source / "bin" / name).is_file():
             raise ValueError("Incomplete platform binary set")
     if (source / "deployment.json").is_file():

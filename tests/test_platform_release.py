@@ -36,7 +36,7 @@ class ReleaseVerification(unittest.TestCase):
             (python / 'lib/__pycache__/module.cpython-312.pyc').write_bytes(b'cache')
             (python / 'lib/legacy.pyc').write_bytes(b'cache')
             stage.mkdir()
-            def system_program(rootfs, program, provenance):
+            def system_program(rootfs, program, provenance, **kwargs):
                 provenance.update({'/lib/ld-linux-test.so': {}, '/usr/bin/bwrap': {}})
             with patch('build_deployment.checked_archive', return_value=python), \
                  patch('build_deployment.copy_system_program', side_effect=system_program), \
@@ -119,7 +119,7 @@ class ReleaseVerification(unittest.TestCase):
         names = ["install.sh", "scripts/deploy_local.py", "bin/uenv-worker",
                  "wheels/sdk.whl", "runtime/rootfs.tar.gz", "defaults/plain/manifest.json",
                  "deploy/config/helper.py", "deploy/config/nested/worker.yaml",
-                 "deploy/managed/worker.yaml", "platform.json"]
+                 "deploy/unsupported/worker.yaml", "platform.json"]
         for name in names:
             for change in ("modified", "added"):
                 with self.subTest(name=name, change=change), tempfile.TemporaryDirectory() as temp:

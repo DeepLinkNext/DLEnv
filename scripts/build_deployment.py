@@ -20,10 +20,10 @@ DEFAULT_PACKAGES = {
 }
 
 
-def copy_system_program(rootfs, program, provenance, *, libraries_only=False):
+def copy_system_program(rootfs, program, provenance, *, libraries_only=False, destination=None):
     """Copy a build-host program and its resolved shared libraries, never bind mount."""
     source = Path(program).resolve(strict=True)
-    paths = [] if libraries_only else [(source, Path(program))]
+    paths = [] if libraries_only else [(source, Path(destination or program))]
     result = subprocess.run(["ldd", str(source)], capture_output=True, text=True)
     if "not found" in result.stdout:
         raise ValueError(f"Unresolved system dependency: {program}")
@@ -59,11 +59,11 @@ def build_host_runtime(stage, python_archive, python_sha256, bubblewrap):
         "-r", str(stage / "scripts/requirements-deployment.txt")], check=True)
     provenance = {}
     dependencies = runtime / "bubblewrap"
-    copy_system_program(dependencies, bubblewrap, provenance)
+    copy_system_program(dependencies, bubblewrap, provenance, destination="/usr/bin/bwrap")
     loaders = [name for name in provenance if Path(name).name.startswith("ld-linux")]
     if len(loaders) != 1:
         raise ValueError("Expected one glibc loader for the bundled bubblewrap")
-    libraries = sorted({str(Path(name).parent) for name in provenance if name != str(bubblewrap)})
+    libraries = sorted({str(Path(name).parent) for name in provenance if name != "/usr/bin/bwrap"})
     # Invoke the bundled loader without changing LD_LIBRARY_PATH in task processes.
     launcher = runtime / "bin/bwrap"
     launcher.parent.mkdir()
@@ -72,7 +72,7 @@ def build_host_runtime(stage, python_archive, python_sha256, bubblewrap):
     library_path = ':'.join(relative(name) for name in libraries)
     launcher.write_text('#!/bin/sh\nbase="$(CDPATH= cd -- "$(dirname -- "$0")/../bubblewrap" && pwd)"\n'
         + 'exec ' + relative(loaders[0]) + ' --library-path ' + library_path + ' '
-        + relative(str(bubblewrap)) + ' "$@"\n')
+        + relative("/usr/bin/bwrap") + ' "$@"\n')
     launcher.chmod(0o755)
     subprocess.run([str(launcher), "--version"], check=True, timeout=15)
     return {"python_archive_sha256": python_sha256, "bubblewrap": provenance}
@@ -80,6 +80,7 @@ def build_host_runtime(stage, python_archive, python_sha256, bubblewrap):
 
 def build_defaults(source, stage, python_archive, python_sha256, manual, openhands=False, bubblewrap=None):
     from uenv.sdk.package_release import build_release, package_catalog, merge_catalogs
+    from uenv.sdk.component_registry import builtin_backends
 
     if not manual.is_dir() or not (manual / "README.md").is_file():
         raise ValueError("A complete user manual directory is required for deployment releases")
@@ -92,8 +93,7 @@ def build_defaults(source, stage, python_archive, python_sha256, manual, openhan
         output = defaults / name
         component = build_release(source / directory, output)
         indexes.append(package_catalog(output, component))
-    backend = json.loads(subprocess.check_output([str(stage / "bin/uenv-worker"), "--backend-index", "process"], text=True))
-    indexes.append(backend)
+    indexes.append(builtin_backends(["process"]))
     merge_catalogs(*indexes)  # Verify publication conflicts during release construction.
     if openhands:
         directory = defaults / "optional/openhands"

@@ -88,7 +88,7 @@ class EpisodeServiceServicer(object):
     """
 
     def ListRuns(self, request, context):
-        """分页列出当前调用方提交过的 run 及其进度。
+        """分页列出已提交的 run 及其进度。
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -130,7 +130,7 @@ class EpisodeServiceServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def ReadResultFile(self, request, context):
-        """读取 EpisodeResult 中已经登记并授权的回答附件、评分证据或轨迹文件。
+        """读取 EpisodeResult 中已经登记的回答附件、评分证据或轨迹文件。
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -496,7 +496,7 @@ class ControlPlaneServiceServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def WorkerHeartbeat(self, request, context):
-        """Worker 定期上报当前槽位和资源占用，供 Server 调度与扩缩容计算。
+        """Worker 定期上报当前槽位和资源占用，供 Server 计算任务调度的可用容量。
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

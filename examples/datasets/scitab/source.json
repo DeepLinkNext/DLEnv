@@ -7,19 +7,22 @@
       "size_bytes": 2292807,
       "records": 1224,
       "path": "sci_tab.json",
-      "partition": "test"
+      "partition": "test",
+      "source_url": "https://raw.githubusercontent.com/XinyuanLu00/SciTab/217cfbd71ebf39ba26a0938f0d87a9fce560e0fe/dataset/sci_tab.json"
     }
   ],
   "partitions": {
     "test": 1224
   },
-  "selections": {
-    "test": {
-      "purpose": "evaluation",
-      "count": 1224
-    }
-  },
   "raw_count": 1224,
   "accepted_count": 1224,
-  "companions": []
+  "companions": [],
+  "splits": {
+    "test": {
+      "purpose": "evaluation",
+      "count": 1224,
+      "split": "test",
+      "subset": ""
+    }
+  }
 }

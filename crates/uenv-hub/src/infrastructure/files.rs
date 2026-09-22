@@ -38,7 +38,7 @@ impl BlobStore {
             .ok_or_else(|| invalid("INVALID_BLOB_DIGEST"))?;
         Ok(self.root.join(hex))
     }
-    pub async fn put<R: AsyncRead + Unpin>(&self, expected: &str, mut reader: R) -> Result<u64> {
+    pub async fn put<R: AsyncRead + Unpin>(&self, expected: &str, expected_size: u64, mut reader: R) -> Result<u64> {
         let destination = self.path(expected)?;
         let temp = Staging(
             self.root
@@ -62,22 +62,24 @@ impl BlobStore {
         let mut size = 0u64;
         let mut buffer = vec![0u8; 1024 * 1024];
         loop {
-            let n = reader
-                .read(&mut buffer)
-                .await
+            let n = tokio::time::timeout(std::time::Duration::from_secs(60), reader.read(&mut buffer))
+                .await.map_err(|_| invalid("UPLOAD_IDLE_TIMEOUT"))?
                 .map_err(|e| invalid(e.to_string()))?;
             if n == 0 {
                 break;
             }
             size += n as u64;
-            if size > 512 * 1024 * 1024 {
-                return Err(invalid("BLOB_TOO_LARGE"));
+            if size > expected_size {
+                return Err(invalid("BLOB_SIZE_MISMATCH"));
             }
             hash.update(&buffer[..n]);
             output
                 .write_all(&buffer[..n])
                 .await
                 .map_err(|e| invalid(e.to_string()))?;
+        }
+        if size != expected_size {
+            return Err(invalid("BLOB_SIZE_MISMATCH"));
         }
         if format!("sha256:{:x}", hash.finalize()) != expected {
             return Err(invalid("BLOB_DIGEST_MISMATCH"));
@@ -127,4 +129,23 @@ fn sha256_hex_file(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn stream_size_and_digest_failures_leave_no_partial_blobs() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(root.path()).unwrap();
+        let digest = format!("sha256:{:x}", Sha256::digest(b"content"));
+        for (size, bytes) in [(6, b"content".as_slice()), (8, b"content".as_slice()), (7, b"changed".as_slice())] {
+            assert!(store.put(&digest, size, bytes).await.is_err());
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+        }
+        store.put(&digest, 7, b"content".as_slice()).await.unwrap();
+        store.put(&digest, 7, b"content".as_slice()).await.unwrap();
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
 }

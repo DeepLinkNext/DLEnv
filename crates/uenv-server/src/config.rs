@@ -13,9 +13,6 @@ pub struct DeploymentSettings {
     pub tls: Option<DeploymentTls>,
     #[serde(default)]
     pub scheduler: PlacementSettings,
-    #[serde(default)]
-    pub autoscaling: crate::domain::deployment::AutoscalingSettings,
-    pub deployment: Option<crate::domain::deployment::DeploymentConfiguration>,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,8 +59,6 @@ impl DeploymentSettings {
         {
             return Err("metrics.listen must be a separate loopback listener".into());
         }
-        crate::domain::deployment::validate(&self.autoscaling, self.deployment.as_ref())
-            .map_err(|e| e.code.to_string())?;
         if self.scheduler.schedule_retry_interval_ms == 0 {
             return Err("scheduler.schedule_retry_interval_ms must be positive".into());
         }
@@ -82,7 +77,7 @@ pub struct MetricsSettings {
 mod tests {
     use super::*;
 
-    const YAML: &str = "# Local deployment\nlisten: '127.0.0.1:19100'\ndatabase: /tmp/server.db\nfiles: /tmp/files\nmetadata: {python: /usr/bin/python3, worker_program: /tmp/uenv-worker, hub: {endpoint: http://127.0.0.1:19120, cache: /tmp/metadata}}\nepoch: 1\nqueue_capacity: 100\ntls: null\nscheduler:\n  schedule_retry_interval_ms: 250\n";
+    const YAML: &str = "# Local deployment\nlisten: '127.0.0.1:19100'\ndatabase: /tmp/server.db\nfiles: /tmp/files\nmetadata: {python: /usr/bin/python3, hub: {endpoint: http://127.0.0.1:19120, cache: /tmp/metadata}}\nepoch: 1\nqueue_capacity: 100\ntls: null\nscheduler:\n  schedule_retry_interval_ms: 250\n";
 
     #[test]
     fn yaml_and_legacy_json_preserve_types_and_validation() {
@@ -97,6 +92,8 @@ mod tests {
         for input in [
             format!("{YAML}typo: true\n"),
             format!("{YAML}clients: {{}}\n"),
+            format!("{YAML}autoscaling: {{enabled: false}}\n"),
+            format!("{YAML}deployment: null\n"),
             YAML.replace("epoch: 1", "epoch: invalid"),
         ] {
             assert!(serde_yaml::from_str::<DeploymentSettings>(&input).is_err());

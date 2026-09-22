@@ -16,19 +16,21 @@ from uenv.sdk.package_loader import load_yaml
 from uenv.sdk.run_config import prepare_run
 from uenv.bridge import UEnvClient
 from uenv.bridge.verl_adapter import VerlAdapter
+from uenv.bridge.client_settings import load_client_settings
 
 
 class UEnvAgentLoop(AgentLoopBase):
     def __init__(
         self,
         *args,
-        endpoint,
+        endpoint=None,
         run_spec_path,
         tokenizer_identity,
         current_parameter_version,
         timeout=600,
         index=None,
         hub_endpoint=None,
+        client_config=None,
         registry=None,
         **kwargs,
     ):
@@ -41,15 +43,16 @@ class UEnvAgentLoop(AgentLoopBase):
         self.index = deepcopy(index)
         for schema in (index or {}).get("schemas", []):
             self.registry.register(schema)
-        import os
         from uenv.sdk.hub import HubClient
-        endpoint_hub = hub_endpoint or os.environ.get("UENV_HUB_URL")
-        self.hub = HubClient(endpoint_hub) if endpoint_hub else None
+        authored_run = load_yaml(Path(run_spec_path))
+        connection = load_client_settings(client_config, server=endpoint, hub=hub_endpoint,
+            require_hub=self.index is None and "schema_version" not in authored_run)
+        self.hub = HubClient(connection.hub) if connection.hub else None
         if self.index is None and self.hub is not None:
             from .client import resolve_hub_run
-            self.run_spec, self.index = resolve_hub_run(load_yaml(Path(run_spec_path)), self.hub, self.registry)
+            self.run_spec, self.index = resolve_hub_run(authored_run, self.hub, self.registry)
         else:
-            self.run_spec = prepare_run(load_yaml(Path(run_spec_path)), self.index, self.registry)
+            self.run_spec = prepare_run(authored_run, self.index, self.registry)
         if self.run_spec["purpose"] != "training":
             raise ValueError("TRAINING_PURPOSE_REQUIRED")
         if not callable(current_parameter_version):
@@ -67,7 +70,7 @@ class UEnvAgentLoop(AgentLoopBase):
         self.registry.validate("ResolvedComponent", tokenizer_identity)
         self.tokenizer_identity = deepcopy(tokenizer_identity)
         self.current_parameter_version = current_parameter_version
-        self.endpoint = endpoint
+        self.endpoint = connection.server
         self.timeout = timeout
 
     def check_sampling(self, sampling_params):

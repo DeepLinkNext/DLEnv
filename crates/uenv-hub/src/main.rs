@@ -18,6 +18,10 @@ struct Cli {
     /// Override the listen address, e.g. 127.0.0.1:8080.
     #[arg(long)]
     bind: Option<String>,
+
+    /// Parse configuration without opening storage or starting a listener.
+    #[arg(long)]
+    check_config: bool,
 }
 
 #[tokio::main]
@@ -40,8 +44,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let addr: SocketAddr = config.bind_addr().parse()?;
-    if !addr.ip().is_loopback() && config.tls.is_none() {
-        return Err("Non-loopback Hub requires TLS".into());
+    if cli.check_config {
+        println!("{{\"configuration\":\"valid\"}}");
+        return Ok(());
     }
     let _ = rustls::crypto::ring::default_provider().install_default();
     let tls = if let Some(files) = &config.tls {

@@ -81,14 +81,16 @@ async fn upload(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<Response> {
+    use axum::body::HttpBody;
+    let expected_size = match headers.get(header::CONTENT_LENGTH) {
+        Some(value) => value.to_str().ok().and_then(|value| value.parse::<u64>().ok()),
+        None if body.is_end_stream() => Some(0),
+        None => None,
+    }
+        .ok_or_else(|| ApiError::from(crate::HubError::InvalidManifest("CONTENT_LENGTH_REQUIRED".into())))?;
     let stream = body.into_data_stream().map_err(std::io::Error::other);
     let reader = StreamReader::new(stream);
-    let size = tokio::time::timeout(
-        std::time::Duration::from_secs(300),
-        s.registry.files.put(&hash, reader),
-    )
-    .await
-    .map_err(|_| ApiError::from(crate::HubError::InvalidManifest("UPLOAD_TIMEOUT".into())))??;
+    let size = s.registry.files.put(&hash, expected_size, reader).await?;
     s.registry.record_upload(&hash, size).await?;
     let media = headers
         .get(header::CONTENT_TYPE)

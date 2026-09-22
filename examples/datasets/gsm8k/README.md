@@ -1,27 +1,26 @@
-# gsm8k 全量示例
+# GSM8K 全量示例
 
-数据来源：[官方页面](https://huggingface.co/datasets/openai/gsm8k)。完整原始输入 8,792 条，当前 Adapter 可转换 8,792 条。
+使用 [OpenAI 官方 GSM8K 数据](https://github.com/openai/grade-school-math/tree/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data)，训练集 7,473 条，测试集 1,319 条。评测使用 test，训练使用 train。
 
-| 划分 | 用途 | 数量 |
-|---|---|---:|
-| `test` | 评测 | 1319 |
-| `train` | 训练 | 7473 |
-
-输入目录中的相对文件名、完整文件大小和 SHA-256 见 [source.json](source.json)。脚本拒绝缺失分片、内容变化和样本数量不足，不使用测试 fixture 替代正式数据。
-
-```text
-test.parquet
-train.parquet
-```
-
-按[公共步骤](../README.md)准备、发布和安装一次，选择本页列出的划分运行。配置模板只提供该数据集原本支持的用途。
+完成[准备数据环境](../README.md#准备数据环境)后执行：
 
 ```bash
 export NAME=gsm8k
-export RAW=/absolute/path/to/full/raw
-export SPLIT=test
+export RAW="$UENV_HOME/data/gsm8k"
+"$PREP_PYTHON" "$UENV_SRC/examples/datasets/download.py" --name gsm8k --output "$RAW"
 ```
 
-`train` 为完整 7,473 条训练数据，`test` 为完整 1,319 条评测数据；分别运行，禁止混合。此处输入是当前集成的 VeRL Parquet 格式，内容哈希固定，原始上游提交未知；不把转换文件哈希称为官方版本号。
+脚本按 `source.json` 中的固定链接下载并校验原始文件，逐行添加从 0 开始的稳定编号。题目和答案原样保留，不抽样、不裁剪。相同目录再次运行时复用通过校验的文件；内容不匹配时拒绝覆盖。输出：
 
-[返回全部数据集](../README.md)
+```text
+raw/
+├── original/
+│   ├── train.jsonl
+│   └── test.jsonl
+├── train.jsonl
+└── test.jsonl
+```
+
+随后按[公共步骤](../README.md)准备、发布、配置和运行，或按[完整评测操作](../../../docs/user/03-配置与运行任务/3.2-运行评测.md)执行。`configure --split test` 生成 1,319 条测试样本的选择，`--split train` 生成 7,473 条训练样本的选择。生成 YAML 直接使用相应的 `split`，省略 `sample_ids` 表示运行完整划分；两种划分不能混用。
+
+新来源清单会生成新的数据版本，已发布的旧数据不会被改写。已有实验需要复现时继续使用当时保存的 bundle 和运行配置。

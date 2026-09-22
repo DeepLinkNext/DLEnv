@@ -28,6 +28,7 @@ def main():
     resources = ROOT/'python/uenv_sdk/src/uenv/sdk/resources'
     resources.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(target/'uenv.schema.json', resources/'uenv.schema.json')
+    shutil.copyfile(target/'backends.json', resources/'backends.json')
     shutil.copytree(extensions, resources/'extensions', dirs_exist_ok=True)
     for stale in (resources/'extensions').glob('*.schema.json'):
         if not (extensions/stale.name).exists():

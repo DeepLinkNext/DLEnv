@@ -63,83 +63,23 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if config.queue_capacity == 0 {
         return Err("queue_capacity must be positive".into());
     }
-    if !config.listen.ip().is_loopback() && config.tls.is_none() {
-        return Err("Non-loopback listeners require TLS".into());
-    }
     let installed = InstalledCatalog::default();
     let (schema, catalog) = installed.resolve()?;
+    let datasets = installed.dataset_catalog(&schema, &catalog)?;
     let app = Arc::new(
         EpisodeApplication::new(
             Arc::new(schema),
             catalog,
-            installed.dataset_catalog()?,
+            datasets,
             installed.agent_profiles,
             repository,
             config.files,
         )?
         .with_metadata(config.metadata.clone()),
     );
-    let deployments: crate::domain::ports::SharedDeploymentRepository =
-        Arc::new(std::sync::Mutex::new(Box::new(
-            crate::infrastructure::sqlite_deployment_repository::SqliteDeploymentRepository::open(
-                &config.database,
-            )?,
-        )));
-    let control = Arc::new(
-        ControlPlane::new(app.clone(), config.epoch, config.scheduler.strategy)?
-            .with_managed(deployments.clone()),
-    );
-    let autoscaler = if config.autoscaling.enabled {
-        let deployment = config.deployment.clone().ok_or("deployment required")?;
-        if deployments
-            .lock()
-            .map_err(|_| "deployment repository lock poisoned")?
-            .instances()?
-            .iter()
-            .any(|worker| {
-                worker.state != crate::domain::deployment::InstanceState::Stopped
-                    && !worker.matches_provider(&deployment)
-            })
-        {
-            return Err("active managed Workers use another deployment provider".into());
-        }
-        let worker = deployment.worker();
-        let worker_catalog =
-            crate::application::episode_service::worker_metadata(&config.metadata, &worker.config)?;
-        worker_catalog.resolve()?;
-        let registration = serde_json::json!({"worker_id":"managed-template","endpoint":"http://127.0.0.1:1",
-            "capacity":worker.config["capacity"],"capabilities":worker.config["capabilities"],
-            "components":worker_catalog.components.iter().map(|c|c.component.clone()).collect::<Vec<_>>(),
-            "datasets":worker_catalog.dataset_catalog()?.identities()?,
-            "resource_capacity":worker.config["resource_capacity"]});
-        app.schema.validate("WorkerRegistration", &registration)?;
-        let provisioner: Arc<dyn crate::domain::ports::WorkerProvisioner> = match &deployment {
-            crate::domain::deployment::DeploymentConfiguration::Systemd { .. } => Arc::new(
-                crate::infrastructure::deployment::systemd_provisioner::SystemdWorkerProvisioner::new(&deployment)?,
-            ),
-            crate::domain::deployment::DeploymentConfiguration::Kubernetes { .. } => Arc::new(
-                crate::infrastructure::deployment::kubernetes::KubernetesWorkerProvisioner::new(&deployment)?,
-            ),
-        };
-        let manager = Arc::new(
-            crate::application::deployment_manager::DeploymentManager::new(
-                deployments,
-                app.repository.clone(),
-                provisioner,
-                Arc::new(crate::infrastructure::worker_client::GrpcWorkerControl),
-                app.changed.clone(),
-                Arc::new(uenv_common::ports::SystemClock),
-            ),
-        );
-        Some(crate::application::autoscaler::Autoscaler::new(
-            config.autoscaling.clone(),
-            deployment,
-            registration,
-            manager,
-        ))
-    } else {
-        None
-    };
+    let control = Arc::new(ControlPlane::new(
+        app.clone(), config.epoch, config.scheduler.strategy,
+    )?);
     // Bind before starting background work so startup failures are explicit.
     let metrics = if let Some(settings) = config.metrics {
         Some((
@@ -177,18 +117,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _=stop.changed()=>break,
                 _=interval.tick()=>if let Err(error)=scheduler.tick().await{eprintln!("Scheduler: {}",error.code());},
                 _=changed.notified()=>if let Err(error)=scheduler.tick().await{eprintln!("Scheduler: {}",error.code());}
-            }
-        }
-    });
-    let mut scaling_stop = signal.clone();
-    let scaling = tokio::spawn(async move {
-        let Some(autoscaler) = autoscaler else { return };
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _=scaling_stop.changed()=>break,
-                _=interval.tick()=>if let Err(error)=autoscaler.reconcile().await{eprintln!("Autoscaler: {}",error.code);}
             }
         }
     });
@@ -243,7 +171,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let _ = shutdown.send(true);
     let _ = pump.await;
-    let _ = scaling.await;
     match tokio::time::timeout(Duration::from_secs(5), &mut metrics_task).await {
         Ok(result) => result??,
         Err(_) => {

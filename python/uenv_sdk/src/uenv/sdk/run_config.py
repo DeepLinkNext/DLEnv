@@ -37,11 +37,15 @@ def expand_run(public_run: dict, index: dict, registry=None) -> dict:
     registry = registry or SchemaRegistry.bundled()
     run = registry.apply_defaults("RunSpec", public_run)
     run["schema_version"] = "vnext.3"
+    components = index["components"]
+    if not any("backend" in entry["roles"] for entry in components):
+        from .component_registry import builtin_backends
+        components = [*components, *builtin_backends()["components"]]
 
     def select(reference, role):
         matches = [
             entry
-            for entry in index["components"]
+            for entry in components
             if role in entry["roles"]
             and all(
                 reference.get(k) == entry["component"][k] for k in ("id", "version")
@@ -78,16 +82,7 @@ def expand_run(public_run: dict, index: dict, registry=None) -> dict:
         raise ValueError("scoring.config is forbidden when scoring is disabled")
     for role in ("agent", "backend"):
         reference = run[role]["implementation"]
-        if role == "backend" and not any("backend" in c["roles"] for c in index["components"]):
-            # Built-in driver config schemas ship with the protocol. Server resolves
-            # the executable digest; clients never fabricate an installed identity.
-            schemas = {"backends/process": "ProcessBackendConfig",
-                       "backends/docker": "ContainerBackendConfig", "backends/podman": "ContainerBackendConfig"}
-            if reference["id"] not in schemas or reference["version"] != "1.0.0":
-                raise ValueError("Unsupported backend configuration")
-            component = {"role_config_schemas": {"backend": "uenv://schemas/vnext/" + schemas[reference["id"]]}}
-        else:
-            component = select(reference, role)
+        component = select(reference, role)
         run[role]["config"] = config(
             component["role_config_schemas"][role], run[role].get("config", {})
         )

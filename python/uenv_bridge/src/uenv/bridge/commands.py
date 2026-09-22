@@ -2,9 +2,9 @@
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
+from .client_settings import load_client_settings
 
 from uenv.sdk.package_loader import load_package, validate_author_package
 from uenv.sdk.package_release import build_release, install_release
@@ -12,11 +12,15 @@ from uenv.sdk.package_release import build_release, install_release
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    selection = argparse.ArgumentParser(add_help=False)
+    selection.add_argument("--config", type=Path)
+    selected, argv = selection.parse_known_args(argv)
     if argv and argv[0] == "run":
         from uenv.bridge.cli import main as run
 
-        return run(argv[1:])
+        return run(argv[1:] + (["--config", str(selected.config)] if selected.config is not None else []))
     parser = argparse.ArgumentParser(prog="uenv")
+    parser.add_argument("--config", type=Path, help="Client connection YAML; defaults to the installed configuration")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("run", help="Submit using the same Bridge CLI and RunSpec")
     config = commands.add_parser("config", help="Validate or export public YAML/full RunSpec without submission")
@@ -24,12 +28,14 @@ def main(argv=None):
     for operation in ("validate", "export"):
         command = config_ops.add_parser(operation)
         command.add_argument("--run", required=True, type=Path)
-        command.add_argument("--hub", default=os.environ.get("UENV_HUB_URL"))
+        command.add_argument("--hub", default=None)
         if operation == "export":
             command.add_argument("--output", required=True, type=Path)
     export = commands.add_parser("export", help="Export result JSONL, verified trajectories and referenced attachments")
-    export.add_argument("--results", required=True, type=Path)
-    export.add_argument("--endpoint", required=True)
+    export_source = export.add_mutually_exclusive_group(required=True)
+    export_source.add_argument("--results", type=Path)
+    export_source.add_argument("--run-id", help="Export currently saved results of a finished run")
+    export.add_argument("--endpoint")
     export.add_argument("--output", required=True, type=Path)
     export.add_argument("--attachments", action="store_true")
     package = commands.add_parser(
@@ -55,12 +61,12 @@ def main(argv=None):
     )
     publish.add_argument("directory", type=Path)
     publish.add_argument("--component", required=True, type=Path)
-    publish.add_argument("--hub", required=True)
+    publish.add_argument("--hub")
     fetch = operations.add_parser(
         "fetch", help="Download and verify a selected Hub package"
     )
     fetch.add_argument("--component", required=True, type=Path)
-    fetch.add_argument("--hub", required=True)
+    fetch.add_argument("--hub")
     fetch.add_argument("--cache", required=True, type=Path)
     data = commands.add_parser(
         "data", help="Publish normalized JSONL or fetch a fixed sample selection"
@@ -90,11 +96,13 @@ def main(argv=None):
     data_build.add_argument("--source", required=True, action="append", type=Path)
     data_build.add_argument("--normalized", action="store_true")
     data_build.add_argument("--artifact", action="append", default=[], type=Path)
+    data_build.add_argument("--image-engine", choices=["docker", "podman"], help="将固定样本镜像导出并通过 Hub 文件接口发布")
     data_build.add_argument("--output", required=True, type=Path)
 
     data_resolve = data_operations.add_parser("resolve", help="Export a fixed data snapshot for installation")
     data_resolve.add_argument("--dataset", required=True, type=Path)
     data_publish = data_operations.add_parser("publish")
+    data_publish.add_argument("--image-engine", choices=["docker", "podman"], help="将固定样本镜像导出并通过 Hub 文件接口发布")
     data_publish.add_argument("--dataset", required=True, type=Path)
     data_publish.add_argument("--samples", action="append", type=Path)
     data_publish.add_argument("--schema", action="append", default=[], type=Path)
@@ -143,11 +151,24 @@ def main(argv=None):
     for command in (browse, info, preview, data_publish, data_fetch, prefetch, data_resolve):
         command.add_argument(
             "--hub",
-            default=os.environ.get("UENV_HUB_URL"),
-            required=not bool(os.environ.get("UENV_HUB_URL")),
-            help="Hub 地址；也可用 UENV_HUB_URL 统一设置",
+            default=None,
+            help="Hub 地址；省略时读取客户端 YAML",
         )
     args = parser.parse_args(argv)
+    args.config = selected.config
+    needs_hub = (args.command == "data" and args.operation != "build") or (args.command == "package" and args.operation in {"publish", "fetch"})
+    if args.command == "config":
+        # A complete protocol RunSpec can still be validated offline.
+        from uenv.sdk.package_loader import load_yaml
+        needs_hub = "schema_version" not in load_yaml(args.run) or args.hub is not None or args.config is not None
+    if args.command == "export" or needs_hub:
+        try:
+            connection = load_client_settings(args.config, server=getattr(args, "endpoint", None),
+                hub=getattr(args, "hub", None), require_server=args.command == "export", require_hub=needs_hub)
+        except ValueError as error:
+            parser.error(str(error))
+        if args.command == "export": args.endpoint = connection.server
+        if needs_hub: args.hub = connection.hub
     if args.command == "config":
         from uenv.sdk.package_loader import load_yaml
         from uenv.sdk.run_config import prepare_run
@@ -168,11 +189,15 @@ def main(argv=None):
     if args.command == "export":
         from uenv.sdk.package_loader import load_yaml
         from .client import UEnvClient
-        from .result_export import export_results
+        from .result_export import export_results, iter_run_results
         with UEnvClient(args.endpoint) as client:
-            with args.results.open(encoding="utf-8") as source:
-                report = export_results(client, (json.loads(line) for line in source if line.strip()),
+            if args.run_id:
+                report = export_results(client, iter_run_results(client, args.run_id),
                                         args.output, attachments=args.attachments)
+            else:
+                with args.results.open(encoding="utf-8") as source:
+                    report = export_results(client, (json.loads(line) for line in source if line.strip()),
+                                            args.output, attachments=args.attachments)
         print(json.dumps(report, ensure_ascii=False))
         return report["exit_code"]
     if args.command == "data":
@@ -180,7 +205,7 @@ def main(argv=None):
         from uenv.sdk.data_publication import build_dataset_release, dataset_catalog
         if args.operation == "build":
             print(json.dumps(build_dataset_release(args.package, load_yaml(args.dataset), args.source, args.output,
-                normalized=args.normalized, artifact_files=args.artifact), ensure_ascii=False))
+                normalized=args.normalized, artifact_files=args.artifact, image_engine=args.image_engine), ensure_ascii=False))
             return
         from uenv.sdk.hub import HubClient
         from uenv.sdk.package_loader import load_yaml
@@ -263,6 +288,7 @@ def main(argv=None):
                     args.source or args.samples,
                     normalized=bool(args.samples),
                     artifact_files=args.artifact,
+                    image_engine=args.image_engine,
                 )
                 print(json.dumps(result, ensure_ascii=False))
                 return

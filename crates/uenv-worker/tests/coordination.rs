@@ -160,7 +160,7 @@ async fn durable_ack_duplicate_cancel_and_drain_share_one_application_lifecycle(
         .cancel_episode(dispatch["plan"]["episode_id"].as_str().unwrap())
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while coordinator.has_unfinished().unwrap() {
+        while !service.heartbeat().unwrap()["active_leases"].as_array().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -190,7 +190,7 @@ async fn rejected_claim_never_acknowledges_or_downloads_inputs() {
     let error = coordinator.dispatch(dispatch).await.unwrap_err();
     assert_eq!(error.code, "WORKER_IDENTITY_MISMATCH");
     assert_eq!(server.downloads.load(Ordering::SeqCst), 0);
-    assert!(!coordinator.has_unfinished().unwrap());
+    assert!(coordinator.is_drained().unwrap());
     assert!(service.pending_reports().unwrap().is_empty());
 }
 

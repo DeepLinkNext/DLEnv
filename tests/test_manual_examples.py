@@ -1,6 +1,6 @@
 """Exercise small regression fixtures against real package builders and public schemas.
 
-Set UENV_WORKER_BIN to a matching built Worker for backend/config coverage.
+Set UENV_SERVICE_BIN_DIR to matching built services for isolated Hub coverage.
 Tests publish only to their own temporary Hub; no production service or model is used.
 """
 from argparse import Namespace
@@ -53,10 +53,11 @@ class ManualExamplesTests(unittest.TestCase):
             self.assertFalse((example/'selection.yaml').exists())
 
     def test_publication_samples_configs_and_training_contract(self):
-        worker=Path(os.environ.get('UENV_WORKER_BIN',ROOT/'target/debug/uenv-worker'))
-        if not worker.is_file():
-            self.skipTest('Build uenv-worker or set UENV_WORKER_BIN to validate backend configurations')
-        backends=json.loads(subprocess.check_output([str(worker),'--backend-index','process','docker','podman']))
+        from uenv.sdk.component_registry import builtin_backends
+        hub_binary=Path(os.environ.get('UENV_SERVICE_BIN_DIR', ROOT/'target/debug'))/'uenv-hub'
+        if not hub_binary.is_file():
+            self.skipTest('Build uenv-hub or set UENV_SERVICE_BIN_DIR for publication tests')
+        backends=builtin_backends()
         configure=module(ROOT/'examples/scripts/configure_dataset.py').configure
         swe=module(EXAMPLES/'scripts/make_swe_demo.py').create
         validate_training=module(ROOT/'examples/verl/train.py').validate_example
@@ -64,8 +65,7 @@ class ManualExamplesTests(unittest.TestCase):
             root=Path(temp)
             from tests.dataset_fixtures import publication_hub
             from uenv.sdk.data_publication import publish_dataset_release
-            hub_binary=Path(os.environ.get('UENV_SERVICE_BIN_DIR', worker.parent))/'uenv-hub'
-            with publication_hub(root, hub_binary) as hub, patch.dict('os.environ', {'UENV_HUB_URL':hub.origin.geturl()}):
+            with publication_hub(root, hub_binary) as hub, patch("uenv.bridge.client_settings.load_client_settings", return_value=Namespace(hub=hub.origin.geturl(), server="http://localhost:1")):
                 agent=build_release(ROOT/'packages/agents/plain_agent',root/'agent')
                 agent_index=package_catalog(root/'agent',agent)
                 hub.publish_package(root/'agent',agent)

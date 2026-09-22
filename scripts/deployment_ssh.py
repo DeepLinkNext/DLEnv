@@ -114,7 +114,7 @@ class SshConnection:
                 channel.sendall(data)
             channel.shutdown_write()
             output, error = bytearray(), bytearray()
-            deadline = time.monotonic() + timeout
+            deadline = time.monotonic() + timeout if timeout is not None else None
             while True:
                 for ready, receive, buffer in [
                     (channel.recv_ready, channel.recv, output),
@@ -132,7 +132,7 @@ class SshConnection:
                     and not channel.recv_stderr_ready()
                 ):
                     break
-                if time.monotonic() > deadline:
+                if deadline is not None and time.monotonic() > deadline:
                     raise TimeoutError(
                         "Remote outcome unknown; inspect node journal before retry"
                     )

@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from uenv.sdk.run_config import prepare_run
 from uenv.sdk import SchemaRegistry
 from uenv.bridge.commands import main
-from uenv.bridge.result_export import export_results
+from uenv.bridge.result_export import export_results, iter_run_results
 from tests import test_training_consumer as training_fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,3 +98,62 @@ class PublicConfigExportTests(unittest.TestCase):
             self.assertEqual(report['exit_code'], 0)
             self.assertEqual((root/'episode-000000/file-000001').read_bytes(), content)
             self.assertFalse((Path(temp)/'outside').exists())
+
+
+class SavedResultsExportTests(unittest.TestCase):
+    def test_pages_and_identity_are_preserved(self):
+        client = Mock()
+        first, second = {"run_id": "training-1", "episode_id": "a"}, {"run_id": "training-1", "episode_id": "b"}
+        client.results.side_effect = [[{"sequence": 3, "result": first}], [{"sequence": 8, "result": second}], []]
+        self.assertEqual(list(iter_run_results(client, "training-1")), [first, second])
+        self.assertEqual([c.kwargs["after_sequence"] for c in client.results.call_args_list], [0, 3, 8])
+
+    def test_unknown_run_fails_before_reading_results(self):
+        client = Mock()
+        client.run_status.side_effect = ValueError("RUN_NOT_FOUND")
+        with self.assertRaisesRegex(ValueError, "RUN_NOT_FOUND"):
+            list(iter_run_results(client, "unknown"))
+        client.results.assert_not_called()
+
+    def test_wrong_run_and_nonadvancing_cursor_fail(self):
+        for event in ({"sequence": 1, "result": {"run_id": "other"}},
+                      {"sequence": 0, "result": {"run_id": "run"}}):
+            with self.subTest(event=event):
+                client = Mock()
+                client.results.return_value = [event]
+                with self.assertRaises(ValueError):
+                    list(iter_run_results(client, "run"))
+
+    def test_cli_run_export_and_python_training_share_exporter(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("export_example", ROOT / "examples/scripts/export_trajectories.py")
+        example = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(example)
+        f = training_fixtures.TrainingConsumerTests()
+        f.setUp()
+        client = Mock(registry=f.registry)
+        client.load_trajectory.return_value = (f.manifest, f.events)
+        client.__enter__ = Mock(return_value=client)
+        client.__exit__ = Mock(return_value=False)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            client.results.side_effect = [[{"sequence": 1, "result": f.result}], []]
+            with patch("uenv.bridge.client.UEnvClient", return_value=client), patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(main(["export", "--endpoint", "http://localhost:1", "--run-id", f.result["run_id"], "--output", str(root / "cli")]), 0)
+            training = root / "training"
+            training.mkdir()
+            (training / "run-000000.json").write_text(json.dumps({"run_id": f.result["run_id"]}))
+            # The next batch may have completed even if its optimizer step failed;
+            # no steps.jsonl is needed to retrieve its saved execution evidence.
+            second = dict(f.result, run_id="second")
+            (training / "run-000001.json").write_text(json.dumps({"run_id": "second"}))
+            client.results.side_effect = [[{"sequence": 1, "result": f.result}], [], [{"sequence": 2, "result": second}], []]
+            with patch.object(example, "UEnvClient", return_value=client), patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(example.main(["--endpoint", "http://localhost:1", "--training-directory", str(training), "--output", str(root / "python")]), 0)
+            report = json.loads((root / "python/index.json").read_text())
+            self.assertEqual([e["identity"]["run_id"] for e in report["episodes"]], [f.result["run_id"], "second"])
+            # Ordinary result files also use this path; no undefined metadata variable.
+            source = root / "results.jsonl"
+            source.write_text(json.dumps(f.result) + "\n")
+            with patch.object(example, "UEnvClient", return_value=client), patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(example.main(["--endpoint", "http://localhost:1", "--results", str(source), "--output", str(root / "file")]), 0)

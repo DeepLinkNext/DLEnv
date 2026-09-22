@@ -281,7 +281,11 @@
         },
         "split": {
           "type": "string",
-          "description": "【功能：数据集版本定位】数据划分名"
+          "description": "【功能：数据集版本定位】实际数据划分名，如 train、test；不接受 all",
+          "minLength": 1,
+          "not": {
+            "const": "all"
+          }
         },
         "subset": {
           "type": "string",
@@ -2842,6 +2846,33 @@
         "implementation"
       ]
     },
+    "DatasetImage": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：数据集镜像发布】数据集固定镜像及其可导入归档；与样本文件共用 Hub 存储",
+      "properties": {
+        "image": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$",
+          "maxLength": 1024,
+          "description": "【功能：数据集镜像发布】样本 runtime.image 引用的固定镜像"
+        },
+        "archive": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
+          "description": "【功能：数据集镜像发布】通过 Hub 文件接口上传的 docker-archive 文件；同时列入 artifacts"
+        },
+        "image_id": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "【功能：数据集镜像发布】镜像配置内容 ID；导入后按此 ID 执行，避免依赖可变标签"
+        }
+      },
+      "required": [
+        "image",
+        "archive",
+        "image_id"
+      ]
+    },
     "HubDataManifest": {
       "type": "object",
       "additionalProperties": false,
@@ -2885,6 +2916,13 @@
           "type": "string",
           "description": "【功能：固定数据发布与预热】release_format",
           "const": "dataset.v1"
+        },
+        "images": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetImage"
+          },
+          "description": "【功能：数据集镜像发布】数据集引用的镜像归档关联；省略时使用已有镜像仓库准备流程"
         }
       },
       "required": [

@@ -157,3 +157,35 @@ pub fn engine(settings: &super::managed_executor::RuntimeSettings, plan: &Value)
     }
 }
 use uenv_contracts::string;
+
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedFile {
+    reference: Value,
+    path: std::path::PathBuf,
+}
+
+pub fn install_files(root: &std::path::Path, prepared: &[PreparedFile]) -> Result<()> {
+    use uenv_common::{ports::FileStore, storage::LocalFileStore};
+    use std::io::Read;
+    let files = LocalFileStore::open(root)?;
+    for file in prepared {
+        if files.object_exists(&file.reference)? {
+            drop(files.open_reader(&file.reference)?);
+            continue;
+        }
+        let mut input = std::fs::File::open(&file.path)
+            .map_err(|_| ControlError::new("DATASET_RESOURCE_UNREADABLE"))?;
+        let mut upload = files.begin_upload(&file.reference)?;
+        let mut buffer = [0u8; 65536];
+        loop {
+            let size = input.read(&mut buffer)
+                .map_err(|_| ControlError::new("DATASET_RESOURCE_UNREADABLE"))?;
+            if size == 0 { break; }
+            upload.write_chunk(&buffer[..size])?;
+        }
+        upload.finish()?;
+    }
+    Ok(())
+}

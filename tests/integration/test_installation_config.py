@@ -14,7 +14,6 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
 
 import yaml
 
@@ -45,7 +44,7 @@ class InstallationConfigurationTests(unittest.TestCase):
             values = {role: yaml.safe_load((configs / (role + ".yaml")).read_text()) for role in ("server", "worker", "hub")}
             values["server"]["listen"] = f"127.0.0.1:{ports['server']}"
             values["server"]["metrics"]["listen"] = f"127.0.0.1:{ports['metrics']}"
-            values["worker"].update(listen=f"127.0.0.1:{ports['worker']}", endpoint=f"http://127.0.0.1:{ports['worker']}",
+            values["worker"].update(worker_id="configuration-test", listen=f"127.0.0.1:{ports['worker']}", endpoint=f"http://127.0.0.1:{ports['worker']}",
                                     server_endpoint=f"http://127.0.0.1:{ports['server']}")
             values["hub"]["server"]["port"] = ports["hub"]
             # This catalog advertises no execution backend; no task drivers are installed.
@@ -53,22 +52,17 @@ class InstallationConfigurationTests(unittest.TestCase):
             values["worker"]["components"] = {}
             values["worker"]["runtime"]["python"] = sys.executable
             values["server"]["metadata"]["python"] = sys.executable
-            values["server"]["metadata"]["worker_program"] = str(binaries / "uenv-worker")
             values["server"]["metadata"]["hub"]["endpoint"] = f"http://127.0.0.1:{ports['hub']}"
             for role, config in values.items():
                 (configs / (role + ".yaml")).write_text("# Preserved installation input\n" + yaml.safe_dump(config, sort_keys=False))
             settings = {"mode": "local", "hub_endpoint": "", "config_dir": str(configs)}
-            actual_content = deploy.content
-            def content(release, operation, request):
-                if operation == "assemble":
-                    return {"components": []}
-                return actual_content(release, operation, request)
             identities = {role: (os.getuid(), os.getgid()) for role in values}
-            with patch.object(deploy, "content", side_effect=content):
-                deploy.build_configuration(home, ROOT, generation, settings, identities)
+            deploy.build_configuration(home, ROOT, generation, settings, identities)
             (generation / "rootfs").mkdir()
             deploy.switch_link(home / "config", generation / "config")
             deploy.switch_link(home / "current", ROOT)
+            # Worker initializes its file store before acquiring the database lock.
+            shutil.rmtree(home / "state/worker")
             env = {k: v for k, v in os.environ.items() if not k.startswith("UENV_HUB_")}
             env["UENV_INSTALL_ROOT"] = str(home)
             processes, logs = [], []
@@ -106,7 +100,7 @@ class InstallationConfigurationTests(unittest.TestCase):
                 subprocess.run([str(binaries / "uenv-worker"), "--config", str(home / "config/worker.yaml"), "--check-health"],
                                cwd="/", env=env, check=True, timeout=10, capture_output=True)
                 self.assertTrue(http_json(f"http://127.0.0.1:{ports['hub']}/healthz"))
-                actual_content(ROOT, "drain", {"config": str(home / "config/worker.yaml"), "installation_root": str(home), "timeout": 10})
+                deploy.content(ROOT, "drain", {"config": str(home / "config/worker.yaml"), "installation_root": str(home), "timeout": 10})
                 for role in values:
                     self.assertTrue((home / "state" / role / (role + ".db")).is_file())
                 self.assertFalse((base / "server.db").exists())
