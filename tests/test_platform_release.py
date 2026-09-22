@@ -2,6 +2,7 @@
 
 import io
 import json
+import shutil
 from pathlib import Path
 import sys
 import tarfile
@@ -17,6 +18,58 @@ from install_release import release_directory, platform_wheels, main as install
 
 
 class ReleaseVerification(unittest.TestCase):
+    def test_archive_contains_usable_dataset_sources_without_build_cache(self):
+        import build_release
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "source"
+            root.mkdir()
+            for name in ("scripts", "deploy", "examples", "packages/datasets"):
+                shutil.copytree(ROOT / name, root / name,
+                                ignore=shutil.ignore_patterns("build", "dist", "*.egg-info", "__pycache__"))
+            for name in ("python/uenv_sdk", "python/uenv_worker", "python/uenv_bridge", "packages/agents/openhands"):
+                (root / name).mkdir(parents=True)
+            (root / "docs/development").mkdir(parents=True)
+            (root / "docs/development/unified_migration.md").write_text("Release documentation")
+            shutil.copy2(ROOT / "install.sh", root / "install.sh")
+            package = root / "packages/datasets/gsm8k"
+            for name in ("build/stale.py", "dist/old.whl", "gsm8k.egg-info/PKG-INFO",
+                         "src/gsm8k/__pycache__/environment.pyc", "src/gsm8k/old.pyc",
+                         ".pytest_cache/state", ".venv/bin/python"):
+                path = package / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"stale")
+            target = Path(temporary) / "target"
+            (target / "release").mkdir(parents=True)
+            for name in ("uenv-server", "uenv-worker", "uenv-hub"):
+                path = target / "release" / name
+                path.write_text("#!/bin/sh\nexit 0\n")
+                path.chmod(0o755)
+            with patch.object(build_release, "ROOT", root), \
+                 patch.object(build_release, "run"), \
+                 patch.object(build_release, "build_environment", return_value={}), \
+                 patch.object(build_release.subprocess, "check_output", side_effect=[
+                     json.dumps({"target_directory": str(target)}), "test-revision", ""]):
+                archive = build_release.main(["--version", "test-sources", "--skip-build",
+                                              "--output", str(Path(temporary) / "output")])
+            with release_directory(archive) as release:
+                files = verify_checksums(release)
+                for source in (ROOT / "packages/datasets").glob("*/src/*/environment.py"):
+                    name = source.relative_to(ROOT).as_posix()
+                    self.assertEqual(files[name].read_bytes(), source.read_bytes())
+                for name in ("pyproject.toml", "src/gsm8k/dataset_adapter.py",
+                             "src/gsm8k/models.py", "src/gsm8k/scorer.py", "tests/test_contract.py"):
+                    self.assertIn("packages/datasets/gsm8k/" + name, files)
+                shipped = release / "packages/datasets"
+                self.assertFalse(list(shipped.rglob("*.pyc")))
+                self.assertFalse(list(shipped.rglob("*.egg-info")))
+                self.assertFalse(list(shipped.rglob("build")))
+                self.assertFalse(list(shipped.rglob(".venv")))
+                source = release / "packages/datasets/gsm8k/src/gsm8k/environment.py"
+                source.write_text("modified")
+                with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+                    verify_checksums(release)
+
     def test_build_environment_records_actual_tools_without_changing_platform_contract(self):
         from build_release import build_environment
         with patch('build_release.subprocess.check_output', side_effect=['rustc actual\n', 'cargo actual\n']), \

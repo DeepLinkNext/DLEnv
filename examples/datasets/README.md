@@ -16,16 +16,35 @@
 
 PubMedQA 使用官方十折划分，每次选择一折。SWE-Smith 原始 59,136 条中当前 Adapter 支持 41,103 条有题目描述的训练样本；报告明确列出此限制。开发评测集不会被重新命名为训练集。所有原始文件及必要评分附件都参与完整性校验。
 
+
+## 安装包中的实现文件
+
+路径均相对于解压后的发行包根目录。以 GSM8K 为例：
+
+```text
+examples/datasets/gsm8k/                  # 数据来源清单与评测、训练 YAML
+packages/datasets/gsm8k/
+├── pyproject.toml                       # 数据集实现包的版本与依赖
+├── src/gsm8k/
+│   ├── dataset_adapter.py               # 将原始数据转换为任务输入与评分材料
+│   ├── environment.py                   # 任务环境的初始化和交互逻辑
+│   ├── scorer.py                        # 根据模型回答计算评分
+│   └── models.py                        # 输入、配置及评分材料的数据类型
+└── tests/test_contract.py               # 数据集接口与行为测试
+```
+
+其他数据集位于 `packages/datasets/<数据集名称>/`，辅助评分与测试执行文件也一同提供。数据集源码用于阅读、构建和发布组件；原始数据与任务镜像按各示例准备，Worker 启用哪些数据集仍由其组件配置决定。
+
 <a id="准备数据环境"></a>
 ## 准备数据环境
 
 已部署的客户端用于提交与读取任务。首次转换、构建和发布数据时，在数据准备机器上使用单独的环境；它不会修改服务使用的 Python 环境。客户端自动读取部署生成的连接配置；连接其他集群时，为发布、配置和执行命令传入 `--config /absolute/path/client.yaml`。
 
-从[源码仓库](https://github.com/DeepLinkNext/DLEnv)获取与所用发行版对应的源码，解压或检出后，将 `UENV_SRC` 指向含有 `packages/`、`examples/` 的仓库根目录。发行包内的 examples 可运行已准备任务；`prepare` 构建数据组件时还需要源码中的 `packages/datasets/`，不能把发行包目录当成源码目录。
+发行包解压后，`examples/datasets/` 提供数据下载、准备和运行示例，`packages/datasets/` 提供九个数据集的实现源码。将下面的 `UENV_SRC` 指向解压后的发行包根目录；使用源码仓库时，也可以指向仓库根目录。
 
 ```bash
 export UENV_HOME="$HOME/uenv-work"
-export UENV_SRC=/absolute/path/to/uenv_refactored
+export UENV_SRC=/absolute/path/to/extracted-uenv-release
 python3 -m venv "$UENV_HOME/prepare-env"
 export PREP_PYTHON="$UENV_HOME/prepare-env/bin/python"
 "$PREP_PYTHON" -m pip install --no-index --find-links /opt/uenv/current/wheels \
