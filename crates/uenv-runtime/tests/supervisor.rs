@@ -257,7 +257,7 @@ impl EnvironmentHost for EnvironmentProbe {
     fn can_read_artifact(&self, reference: &Value) -> Result<bool> {
         Ok(self.readable_artifacts.contains(reference))
     }
-    fn prepare(&mut self, _: &Value, _: &Value, _: &Value, timeout_ms: u64) -> Result<()> {
+    fn prepare(&mut self, _: &Value, _: &Value, timeout_ms: u64) -> Result<()> {
         mark(&self.lifecycle, "environment.prepare");
         self.prepare_timeout_ms = Some(timeout_ms);
         Ok(())
@@ -308,7 +308,6 @@ struct ScorerProbe {
 impl ScorerHost for ScorerProbe {
     fn score(
         &mut self,
-        _: &Value,
         _: &Value,
         request: &Value,
         context: &mut dyn ScoringContext,
@@ -991,13 +990,7 @@ fn accepted_model_failure_has_explicit_phase_operation_and_retryability() {
 struct ForgingScorer;
 
 impl ScorerHost for ForgingScorer {
-    fn score(
-        &mut self,
-        _: &Value,
-        _: &Value,
-        _: &Value,
-        _: &mut dyn ScoringContext,
-    ) -> Result<Value> {
+    fn score(&mut self, _: &Value, _: &Value, _: &mut dyn ScoringContext) -> Result<Value> {
         Ok(json!({
             "status": "ok",
             "success": true,
@@ -1054,7 +1047,6 @@ fn scorer_timeout_is_not_relabelled_as_generic_failure() {
         &ContractSchema::bundled(),
         &mut ScorerProbe::default(),
         &plan["dataset_package"],
-        &plan["scoring"]["config"],
         &request,
         &mut TimedOutServices,
     );
@@ -1075,7 +1067,6 @@ fn scorer_cannot_set_system_owned_fields() {
         &ContractSchema::bundled(),
         &mut ForgingScorer,
         &plan["dataset_package"],
-        &plan["scoring"]["config"],
         &request,
         &mut NoServices,
     );
@@ -1125,13 +1116,7 @@ struct FailingScorer {
 }
 
 impl ScorerHost for FailingScorer {
-    fn score(
-        &mut self,
-        _: &Value,
-        _: &Value,
-        _: &Value,
-        _: &mut dyn ScoringContext,
-    ) -> Result<Value> {
+    fn score(&mut self, _: &Value, _: &Value, _: &mut dyn ScoringContext) -> Result<Value> {
         Err(ControlError::new("SCORER_PROCESS_CRASH"))
     }
 
@@ -1179,7 +1164,7 @@ struct FailingEnvironment {
 }
 
 impl EnvironmentHost for FailingEnvironment {
-    fn prepare(&mut self, _: &Value, _: &Value, _: &Value, _: u64) -> Result<()> {
+    fn prepare(&mut self, _: &Value, _: &Value, _: u64) -> Result<()> {
         Ok(())
     }
     fn reset(&mut self, _: &Value, _: u64, _: u64) -> Result<Value> {
@@ -1307,7 +1292,7 @@ struct CancellingEnvironment {
 }
 
 impl EnvironmentHost for CancellingEnvironment {
-    fn prepare(&mut self, _: &Value, _: &Value, _: &Value, _: u64) -> Result<()> {
+    fn prepare(&mut self, _: &Value, _: &Value, _: u64) -> Result<()> {
         Ok(())
     }
     fn reset(&mut self, _: &Value, _: u64, _: u64) -> Result<Value> {
@@ -1941,13 +1926,7 @@ fn malformed_or_overlong_model_results_fail_before_scoring() {
 fn invalid_metric_values_never_become_successful_scores() {
     struct MetricScorer(Value);
     impl ScorerHost for MetricScorer {
-        fn score(
-            &mut self,
-            _: &Value,
-            _: &Value,
-            _: &Value,
-            _: &mut dyn ScoringContext,
-        ) -> Result<Value> {
+        fn score(&mut self, _: &Value, _: &Value, _: &mut dyn ScoringContext) -> Result<Value> {
             Ok(json!({"success":true,"reward":1,"metrics":[self.0],"evidence":[]}))
         }
         fn close(&mut self) -> Result<()> {
@@ -1970,7 +1949,6 @@ fn invalid_metric_values_never_become_successful_scores() {
             &ContractSchema::bundled(),
             &mut MetricScorer(metric),
             &plan["dataset_package"],
-            &plan["scoring"]["config"],
             &request,
             &mut NoServices,
         );
@@ -1982,7 +1960,6 @@ fn invalid_metric_values_never_become_successful_scores() {
         &ContractSchema::bundled(),
         &mut MetricScorer(good),
         &plan["dataset_package"],
-        &plan["scoring"]["config"],
         &request,
         &mut NoServices,
     );
@@ -2223,13 +2200,7 @@ fn scoring_evidence_must_be_readable_in_this_attempt() {
     use uenv_runtime::scoring::BackendScoringContext;
     struct EvidenceScorer(Value);
     impl ScorerHost for EvidenceScorer {
-        fn score(
-            &mut self,
-            _: &Value,
-            _: &Value,
-            _: &Value,
-            _: &mut dyn ScoringContext,
-        ) -> Result<Value> {
+        fn score(&mut self, _: &Value, _: &Value, _: &mut dyn ScoringContext) -> Result<Value> {
             Ok(json!({"success":true,"reward":1.0,"metrics":[],"evidence":[self.0]}))
         }
         fn close(&mut self) -> Result<()> {
@@ -2283,7 +2254,6 @@ fn scoring_evidence_must_be_readable_in_this_attempt() {
             &schema,
             &mut EvidenceScorer(reference),
             &plan["dataset_package"],
-            &plan["scoring"]["config"],
             &request,
             &mut context,
         );
@@ -2442,7 +2412,7 @@ fn public_files_need_attempt_grants_before_entering_the_trajectory() {
         fn can_read_artifact(&self, reference: &Value) -> Result<bool> {
             Ok(self.1 && reference == &self.0)
         }
-        fn prepare(&mut self, _: &Value, _: &Value, _: &Value, _: u64) -> Result<()> {
+        fn prepare(&mut self, _: &Value, _: &Value, _: u64) -> Result<()> {
             Ok(())
         }
         fn reset(&mut self, _: &Value, _: u64, _: u64) -> Result<Value> {

@@ -41,8 +41,6 @@ ALLOWED_DECLARATION_FIELDS = {
 MODEL_ROLES = {
     "input",
     "private_data",
-    "environment_config",
-    "scorer_config",
     "observation",
     "state",
     "agent_config",
@@ -96,7 +94,7 @@ def load_symbol(reference: str):
 
 
 def discover_packages(root: Path) -> list[Path]:
-    return sorted(path.parent for path in root.glob("*/dataset.yaml"))
+    return sorted(path.parent for path in root.glob("*/package.yaml"))
 
 
 def package_schema_id(declaration: dict, model: type[UEnvModel]) -> str:
@@ -111,12 +109,12 @@ def package_schema_id(declaration: dict, model: type[UEnvModel]) -> str:
 def declaration_path(package_dir):
     candidates = [
         Path(package_dir) / name
-        for name in ("dataset.yaml", "agent.yaml", "tools.yaml")
+        for name in ("package.yaml", "agent.yaml", "tools.yaml")
         if (Path(package_dir) / name).is_file()
     ]
     if len(candidates) != 1:
         raise ValueError(
-            "Exactly one of dataset.yaml, agent.yaml, tools.yaml is required"
+            "Exactly one of package.yaml, agent.yaml, tools.yaml is required"
         )
     return candidates[0]
 
@@ -135,7 +133,8 @@ def load_package(package_dir: Path) -> dict:
     path = declaration_path(package_dir)
     declaration = load_yaml(path)
     validate_declaration(declaration)
-    if path.name != package_role(declaration) + ".yaml":
+    role = package_role(declaration)
+    if path.name != ("package.yaml" if role == "dataset" else role + ".yaml"):
         raise ValueError("Publication filename must match its entrypoints")
     project = tomllib.loads(
         (package_dir / "pyproject.toml").read_text(encoding="utf-8")
@@ -277,9 +276,7 @@ def validate_declaration(declaration: dict) -> None:
     ):
         raise ValueError("Unknown publication model roles")
     if role == "dataset" and "input" not in models:
-        raise ValueError("dataset.yaml models.input is required")
-    if "scorer_config" in models and "scorer" not in entries:
-        raise ValueError("scorer_config requires a scorer entrypoint")
+        raise ValueError("package.yaml models.input is required")
     if role != "dataset" and set(declaration) & {"internet_access", "runtime"}:
         raise ValueError(
             "Runtime image and internet access belong to the dataset environment"
@@ -336,7 +333,7 @@ def validate_author_package(package: dict) -> list[str]:
     scorer = package.get("scorer")
     if scorer is not None:
         inspect.signature(scorer).bind(
-            {}, run_tests=object(), read_artifact=object(), read_trajectory=object()
+            run_tests=object(), read_artifact=object(), read_trajectory=object()
         )
         if (inspect.iscoroutinefunction(scorer.score)
                 or inspect.isgeneratorfunction(scorer.score)
@@ -351,7 +348,7 @@ def validate_author_package(package: dict) -> list[str]:
     environment = package.get("environment")
     if environment is not None:
         # Catch stale author APIs during package validation, before scheduling.
-        inspect.signature(environment).bind({}, session=object(), artifacts=object())
+        inspect.signature(environment).bind(session=object(), artifacts=object())
         for method, args, kwargs in (
             ("reset", (object(), object()), {"seed": 0}),
             ("state_snapshot", (object(),), {}),
@@ -451,7 +448,7 @@ def build_manifest(package: dict, output: Path) -> dict:
         "entrypoints": deepcopy(declaration["entrypoints"]),
         "config_schemas": {
             role: schema_ids.get(role + "_config", "uenv://schemas/vnext/EmptyConfig")
-            for role in ("environment", "scorer", "agent")
+            for role in ("agent",)
             if role in declaration["entrypoints"]
         },
         "required_capabilities": deepcopy(declaration.get("required_capabilities", [])),

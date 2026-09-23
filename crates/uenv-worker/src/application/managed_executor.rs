@@ -54,6 +54,7 @@ pub struct RuntimeSettings {
     pub platform_rootfs: PathBuf,
     pub session_directory: PathBuf,
     pub process_profiles: BTreeMap<String, ProcessProfile>,
+    pub default_process_profile: Option<String>,
     pub docker: Option<DockerSettings>,
     pub podman: Option<PodmanSettings>,
     /// Derived from selected, verified package manifests at startup.
@@ -142,13 +143,13 @@ impl EnvironmentHost for RoleProcess {
             .borrow()
             .contains(&uenv_contracts::canonical_bytes(reference)?))
     }
-    fn prepare(&mut self, d: &Value, c: &Value, s: &Value, ms: u64) -> Result<()> {
+    fn prepare(&mut self, d: &Value, s: &Value, ms: u64) -> Result<()> {
         RpcEnvironmentHost {
             readable_artifacts: self.readable_artifacts.clone(),
             process: self.get()?,
             files: self.files.clone(),
         }
-        .prepare(d, c, s, ms)
+        .prepare(d, s, ms)
     }
     fn reset(&mut self, t: &Value, seed: u64, ms: u64) -> Result<Value> {
         RpcEnvironmentHost {
@@ -180,14 +181,8 @@ impl EnvironmentHost for RoleProcess {
     }
 }
 impl ScorerHost for RoleProcess {
-    fn score(
-        &mut self,
-        d: &Value,
-        c: &Value,
-        r: &Value,
-        s: &mut dyn ScoringContext,
-    ) -> Result<Value> {
-        RpcScorerHost(self.get()?).score(d, c, r, s)
+    fn score(&mut self, d: &Value, r: &Value, s: &mut dyn ScoringContext) -> Result<Value> {
+        RpcScorerHost(self.get()?).score(d, r, s)
     }
     fn close(&mut self) -> Result<()> {
         if let Some(p) = self.slot.borrow().clone() {
@@ -523,6 +518,7 @@ impl AttemptExecutor for ManagedExecutor {
                 plan,
                 &dataset_package.manifest,
                 &dataset_package.location.native_profiles,
+                self.settings.default_process_profile.as_deref(),
             )?,
         };
         let mut agent = roles["agent"].clone();
@@ -561,6 +557,17 @@ impl ManagedExecutor {
 }
 
 impl RuntimeSettings {
+    pub fn default_process(&self) -> Result<(&str, &ProcessProfile)> {
+        let id = self
+            .default_process_profile
+            .as_deref()
+            .ok_or_else(|| ControlError::new("DEFAULT_PROCESS_PROFILE_REQUIRED"))?;
+        let profile = self
+            .process_profiles
+            .get(id)
+            .ok_or_else(|| ControlError::new("PROCESS_PROFILE_NOT_INSTALLED"))?;
+        Ok((id, profile))
+    }
     pub fn resolve_paths(&mut self, root: &Path) {
         use uenv_common::configuration::resolve;
         for path in [

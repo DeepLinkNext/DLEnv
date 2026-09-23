@@ -49,6 +49,7 @@ class InstallationConfigurationTests(unittest.TestCase):
             values["hub"]["server"]["port"] = ports["hub"]
             # This catalog advertises no execution backend; no task drivers are installed.
             values["worker"]["runtime"]["process_profiles"] = {}
+            values["worker"]["runtime"]["default_process_profile"] = None
             values["worker"]["components"] = {}
             values["worker"]["runtime"]["python"] = sys.executable
             values["server"]["metadata"]["python"] = sys.executable

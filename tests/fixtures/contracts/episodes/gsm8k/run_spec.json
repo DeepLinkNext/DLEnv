@@ -3,14 +3,10 @@
   "purpose": "evaluation",
   "dataset_package": {
     "id": "datasets/gsm8k",
-    "version": "1.0.1"
+    "version": "1.0.4"
   },
   "scoring": {
-    "enabled": true,
-    "config": {
-      "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-      "data": {}
-    }
+    "enabled": true
   },
   "agent": {
     "implementation": {
@@ -30,12 +26,6 @@
     "implementation": {
       "id": "backends/process",
       "version": "1.0.0"
-    },
-    "config": {
-      "schema_ref": "uenv://schemas/vnext/ProcessBackendConfig",
-      "data": {
-        "runtime_profile": "example-only"
-      }
     },
     "resources": {
       "cpu_cores": 1,
@@ -70,9 +60,5 @@
     "max_backoff_ms": 5000
   },
   "trajectory_retention_days": 7,
-  "schema_version": "vnext.3",
-  "environment": {
-    "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-    "data": {}
-  }
+  "schema_version": "vnext.3"
 }

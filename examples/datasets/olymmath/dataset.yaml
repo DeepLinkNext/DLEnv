@@ -1,0 +1,23 @@
+# 数据划分及完整样本数；代码包由发布命令指定。
+id: full-olymmath
+splits:
+- split: OlymMATH-EN-EASY
+  subset: ''
+  files:
+  - OlymMATH-EN-EASY.jsonl
+  count: 100
+- split: OlymMATH-EN-HARD
+  subset: ''
+  files:
+  - OlymMATH-EN-HARD.jsonl
+  count: 100
+- split: OlymMATH-ZH-EASY
+  subset: ''
+  files:
+  - OlymMATH-ZH-EASY.jsonl
+  count: 100
+- split: OlymMATH-ZH-HARD
+  subset: ''
+  files:
+  - OlymMATH-ZH-HARD.jsonl
+  count: 100

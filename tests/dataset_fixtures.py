@@ -31,6 +31,7 @@ from contextlib import contextmanager
 def publication_hub(directory, binary):
     """A real empty Hub for service tests publishing their own component versions."""
     import http.client
+    import os
     import socket
     import subprocess
     import time
@@ -44,7 +45,7 @@ def publication_hub(directory, binary):
         "database":{"url":f"sqlite://{directory}/metadata-hub.db"},
         "packages":{"artifact_dir":str(directory / "metadata-files")}, "rate_limit":{"enabled":False}}))
     with (directory / "metadata-hub.log").open("w+") as log:
-        process = subprocess.Popen([str(binary), "--config", str(config)], stdout=log, stderr=log)
+        process = subprocess.Popen([str(binary), "--config", str(config)], stdout=log, stderr=log, env={k:v for k,v in os.environ.items() if not k.startswith("UENV_HUB_")})
         try:
             deadline = time.monotonic() + 20
             while True:

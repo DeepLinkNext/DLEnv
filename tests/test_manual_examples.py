@@ -38,13 +38,13 @@ def module(path):
 
 class ManualExamplesTests(unittest.TestCase):
     def test_every_fixture_covers_three_contract_purposes(self):
-        packages={p.parent.name for p in (ROOT/'packages/datasets').glob('*/dataset.yaml')}
-        examples={p.parent.name for p in (EXAMPLES/'datasets').glob('*/dataset.yaml')}
+        packages={p.parent.name for p in (ROOT/'packages/datasets').glob('*/package.yaml')}
+        examples={p.parent.name for p in (EXAMPLES/'datasets').glob('*/dataset-ref.json')}
         self.assertEqual(examples,packages|{'tutorial_qa'})
         for name in examples:
             example=EXAMPLES/'datasets'/name
-            identity=load_yaml(example/'dataset.yaml')
-            for config,purpose in [('run','evaluation'),('collect','trajectory_collection'),('train','training')]:
+            identity=load_yaml(example/'dataset-ref.json')
+            for config,purpose in [('evaluation','evaluation'),('collection','trajectory_collection'),('train','training')]:
                 with self.subTest(name=name,config=config):
                     configured=load_yaml(example/(config+'.yaml'))
                     self.assertEqual(configured['purpose'],purpose)
@@ -74,7 +74,7 @@ class ManualExamplesTests(unittest.TestCase):
                     with self.subTest(dataset=example.name):
                         name=example.name
                         package=ROOT/'examples/tutorial_qa' if name=='tutorial_qa' else ROOT/'packages/datasets'/name
-                        source=ROOT/'examples/tutorial_qa/source.jsonl' if name=='tutorial_qa' else example/'source.jsonl'
+                        source=ROOT/'examples/tutorial_qa/data/source.jsonl' if name=='tutorial_qa' else example/'source.jsonl'
                         artifacts=()
                         if name.startswith('swe_'):
                             generated=root/(name+'-source')
@@ -89,7 +89,7 @@ class ManualExamplesTests(unittest.TestCase):
                             subprocess.run(['git','apply',str(generated/'expected.patch')],cwd=generated/'repository',check=True)
                             # Run the exact assertion independently of pytest installation.
                             subprocess.run([sys.executable,'-B','-c','from test_calc import test_add; test_add()'],cwd=generated/'repository',check=True)
-                        identity=load_yaml(example/'dataset.yaml')
+                        identity=load_yaml(example/'dataset-ref.json')
                         release=build_dataset_release(package,identity,source,root/name,artifact_files=artifacts)
                         index=merge_catalogs(backends,agent_index,dataset_catalog(root/name))
                         samples=[json.loads(line) for line in (root/name/'samples.jsonl').read_text().splitlines()]
@@ -108,9 +108,9 @@ class ManualExamplesTests(unittest.TestCase):
                         again=build_dataset_release(package,identity,source,root/(name+'-again'),artifact_files=artifacts)
                         self.assertEqual(release,again)
                         publish_dataset_release(hub, root/name)
-                        args=Namespace(example=example,output=root/(name+'-experiment'),model_endpoint='http://127.0.0.1:9000/v1',model_id='example-model',credential_ref='',training_endpoint='http://127.0.0.1:9001/v1',training_credential_ref='training-model',backend='process',runtime_profile='tutorial',image=None)
+                        args=Namespace(example=example,output=root/(name+'-experiment'),model_endpoint='http://127.0.0.1:9000/v1',model_id='example-model',credential_ref='',training_endpoint='http://127.0.0.1:9001/v1',training_credential_ref='training-model',backend='process',image=None)
                         configure(args)
-                        for purpose in ('run','collect','train'):
+                        for purpose in ('evaluation','collection','train'):
                             configured=load_yaml(args.output/'config'/(purpose+'.yaml'))
                             self.assertIn('dataset',configured)
                             self.assertNotIn('dataset_package',configured)
@@ -147,17 +147,17 @@ class ManualExamplesTests(unittest.TestCase):
                 with self.subTest(problem=problem):
                     example=root/problem
                     shutil.copytree(EXAMPLES/'datasets/gsm8k',example)
-                    run=load_yaml(example/'run.yaml')
+                    run=load_yaml(example/'evaluation.yaml')
                     if problem=='dataset_package':
                         run['dataset_package']={'id':'datasets/gsm8k','version':'old'}
                     else:
                         run['dataset']={**run['dataset'],'revision':'different'}
                     import yaml
-                    (example/'run.yaml').write_text(yaml.safe_dump(run,sort_keys=False))
+                    (example/'evaluation.yaml').write_text(yaml.safe_dump(run,sort_keys=False))
                     args=Namespace(example=example,output=root/(problem+'-out'),
                         model_endpoint='http://127.0.0.1:9000/v1',model_id='model',credential_ref='',
                         training_endpoint='http://127.0.0.1:9001/v1',training_credential_ref='training-model',
-                        backend='process',runtime_profile='tutorial',image=None)
+                        backend='process',image=None)
                     with self.assertRaisesRegex(ValueError,'dataset'):
                         configure(args)
                     self.assertFalse(args.output.exists())

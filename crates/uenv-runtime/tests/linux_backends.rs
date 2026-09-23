@@ -46,7 +46,7 @@ fn real_fixture(
     let base =
         PathBuf::from(std::env::var("UENV_BACKEND_TEST_ROOT").expect("explicit test directory"));
     let mode = std::env::var("UENV_BACKEND_TEST_ENGINE").unwrap_or("process".into());
-    let (engine, id, config, runtime) = match mode.as_str() {
+    let (engine, id, runtime) = match mode.as_str() {
         "process" => (
             Engine::Process {
                 profile_id: "test".into(),
@@ -55,7 +55,6 @@ fn real_fixture(
                 cgroup_parent: PathBuf::from("/sys/fs/cgroup"),
             },
             "backends/process",
-            json!({"runtime_profile":"test"}),
             None,
         ),
         "docker" => (
@@ -71,7 +70,6 @@ fn real_fixture(
                 },
             },
             "backends/docker",
-            json!({}),
             Some(json!({"image":std::env::var("UENV_BACKEND_TEST_IMAGE").unwrap()})),
         ),
         "podman" => (
@@ -83,12 +81,11 @@ fn real_fixture(
                 },
             },
             "backends/podman",
-            json!({}),
             Some(json!({"image":std::env::var("UENV_BACKEND_TEST_IMAGE").unwrap()})),
         ),
         _ => panic!("unknown engine"),
     };
-    let spec = json!({"implementation":{"id":id}, "config":{"data":config},
+    let spec = json!({"implementation":{"id":id},
         "resources":{"cpu_cores":0.5,"memory_bytes":134217728,"process_limit":24,"disk_bytes":4194304}});
     let session_parent = base.join(if mode == "docker" {
         "docker-sessions"
@@ -445,7 +442,7 @@ fn recovery_removes_private_grading_mount_after_interruption() {
     };
     let plan = json!({"plan_digest":"grading-recovery-test","attempt_id":1});
     let mut backend = LinuxBackend::for_attempt(engine(), &parent, &plan).unwrap();
-    let spec = json!({"implementation":{"id":"backends/process"},"config":{"data":{"runtime_profile":"test"}},
+    let spec = json!({"implementation":{"id":"backends/process"},
         "resources":{"cpu_cores":0.5,"memory_bytes":134217728,"process_limit":24,"disk_bytes":4194304}});
     backend.open(&spec, None, false, 5000).unwrap();
     backend.freeze(5000).unwrap();

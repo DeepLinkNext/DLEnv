@@ -185,10 +185,7 @@ mod tests {
         assert_eq!(installed.components.len(), 2);
         let component = &installed.components[0].component;
         assert_eq!(component["id"], "backends/docker");
-        assert_eq!(
-            installed.components[0].role_config_schemas["backend"],
-            "uenv://schemas/vnext/ContainerBackendConfig"
-        );
+        assert!(installed.components[0].role_config_schemas.is_empty());
         assert_eq!(
             component,
             &InstalledCatalog::builtin_backends(&["docker"])

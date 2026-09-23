@@ -110,5 +110,7 @@
       "split": "train",
       "subset": "with-problem-statement"
     }
-  }
+  },
+  "requires_sample_runtime": true,
+  "exclusion_reason": "empty problem_statement (SWE-Smith supported subset)"
 }

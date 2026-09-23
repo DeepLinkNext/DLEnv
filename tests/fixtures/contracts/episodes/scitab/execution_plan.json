@@ -61,21 +61,13 @@
     "max_tool_calls": 0,
     "max_total_output_tokens": 32768
   },
-  "environment": {
-    "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-    "data": {}
-  },
   "scoring": {
-    "enabled": true,
-    "config": {
-      "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-      "data": {}
-    }
+    "enabled": true
   },
   "dataset_package": {
     "id": "datasets/scitab",
     "version": "1.0.1",
-    "digest": "sha256:e51a0a7257f0f98540ab208a969d8163f561368e22d0e704e8a4d4db503c36ab"
+    "digest": "sha256:89fe8425d40274cbe0b278d8315e3e9ba36be76d850cf761a32ad0b66758dd0c"
   },
   "agent": {
     "implementation": {
@@ -95,13 +87,7 @@
     "implementation": {
       "id": "backends/process",
       "version": "1.0.0",
-      "digest": "sha256:daad2e104ac238cc4586f7392c3844154e8a468cae8bf9960768dea8a1becb4e"
-    },
-    "config": {
-      "schema_ref": "uenv://schemas/vnext/ProcessBackendConfig",
-      "data": {
-        "runtime_profile": "example-only"
-      }
+      "digest": "sha256:23dca42547883e3b7762c4668be3b5c53009e8451f6df863159710e5101696d0"
     },
     "resources": {
       "cpu_cores": 1,
@@ -122,7 +108,7 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:830fdca69fa245de26a3dad462cc8597a9bb634d10ccd4485ac939e7b89405e6"
+    "manifest_digest": "sha256:7be57ff9a45087f6468f8994bac096bfd2789c2aa59a548033c2b1eec5b125c8"
   },
-  "plan_digest": "sha256:4de05b2406ffd3efc2011e559b8efe4087b1b7eb2867b69a9142837acb9c6db8"
+  "plan_digest": "sha256:2e5f96a0d12ef0a07252f90776be4c02a638a2e9c0876c56183f486037f33707"
 }

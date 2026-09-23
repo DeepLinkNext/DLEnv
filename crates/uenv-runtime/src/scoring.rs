@@ -169,7 +169,6 @@ pub fn run_score(
     schema: &ContractSchema,
     scorer_host: &mut dyn ScorerHost,
     dataset_package: &Value,
-    config: &Value,
     request: &Value,
     context: &mut dyn ScoringContext,
 ) -> Value {
@@ -178,7 +177,7 @@ pub fn run_score(
         schema.validate_shape("ScoreInput", request)?;
         schema.validate_shape("ResolvedComponent", &scorer_ref)?;
         context.remaining_timeout_ms()?;
-        let candidate = scorer_host.score(dataset_package, config, request, context)?;
+        let candidate = scorer_host.score(dataset_package, request, context)?;
         context.remaining_timeout_ms()?;
         validate_candidate_score(schema, &candidate)?;
         for reference in array(&candidate, "evidence")? {

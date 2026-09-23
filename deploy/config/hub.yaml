@@ -16,5 +16,9 @@ rate_limit:
 cors:
   allow_origins:
   - '*'
+# Hub 拉取数据集镜像并保存归档；首次发布容器任务前安装相应引擎。
+images:
+  engine: docker          # docker 或 podman，使用 Hub 服务账号的引擎环境
+  platform: linux/amd64    # 必须与执行任务的 Worker 平台一致
 packages:
   artifact_dir: state/hub/artifacts

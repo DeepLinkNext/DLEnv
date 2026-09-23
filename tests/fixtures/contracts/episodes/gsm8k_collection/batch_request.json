@@ -5,7 +5,7 @@
     "purpose": "trajectory_collection",
     "dataset_package": {
       "id": "datasets/gsm8k",
-      "version": "1.0.1"
+      "version": "1.0.4"
     },
     "scoring": {
       "enabled": false
@@ -28,12 +28,6 @@
       "implementation": {
         "id": "backends/process",
         "version": "1.0.0"
-      },
-      "config": {
-        "schema_ref": "uenv://schemas/vnext/ProcessBackendConfig",
-        "data": {
-          "runtime_profile": "example-only"
-        }
       },
       "resources": {
         "cpu_cores": 1,
@@ -68,11 +62,7 @@
       "max_backoff_ms": 5000
     },
     "trajectory_retention_days": 7,
-    "schema_version": "vnext.3",
-    "environment": {
-      "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-      "data": {}
-    }
+    "schema_version": "vnext.3"
   },
   "episodes": [
     {
@@ -89,12 +79,12 @@
         },
         "sample_id": "demo-gsm8k",
         "input": {
-          "schema_ref": "uenv://packages/datasets/gsm8k/1.0.1/Gsm8kInput",
+          "schema_ref": "uenv://packages/datasets/gsm8k/1.0.4/Gsm8kInput",
           "data": {
             "instruction": "There are 2 apples and 3 more arrive. How many apples?"
           }
         },
-        "input_digest": "sha256:a3ec1b9cca3283d1e2c14daf7772b65a8531c4c01d67658e5537fe20212795cf"
+        "input_digest": "sha256:ee7c227e74420fabe71394e7400284df44c7e9b7f937ec653e3d4c1c6917dfed"
       },
       "seed": 0,
       "sample_index": 0,
@@ -106,7 +96,7 @@
           "split": "example",
           "subset": ""
         },
-        "manifest_digest": "sha256:a2b993e504307becdb2a66a86e7926831a1e5fa5b6f46cdae8d689c319ed0c7f"
+        "manifest_digest": "sha256:84274dc5c875645d6cd06cb7d1b83fc2b5a6bcac1c19650a709a57460979d914"
       }
     }
   ]

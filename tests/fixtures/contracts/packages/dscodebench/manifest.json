@@ -7,10 +7,7 @@
     "scorer": "dscodebench.scorer:DscodebenchScorer"
   },
   "task_schema": "uenv://packages/datasets/dscodebench/1.0.1/DscodebenchInput",
-  "config_schemas": {
-    "environment": "uenv://schemas/vnext/EmptyConfig",
-    "scorer": "uenv://schemas/vnext/EmptyConfig"
-  },
+  "config_schemas": {},
   "internet_access": false,
   "required_capabilities": [
     "exec.v1",

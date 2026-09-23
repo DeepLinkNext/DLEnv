@@ -295,7 +295,7 @@ def prepare_components(components, rootfs, backend, hub=None, installation_root=
 
 
 def prepare_dataset_resources(components, rootfs, metadata, backend, hub, installation_root):
-    """Reuse the Hub content cache; the Rust Worker imports images and task files."""
+    """Reuse the Hub content cache; the Rust Worker imports images; task attachments arrive with tasks."""
     import shutil
     import tempfile
     from .hub import HubClient
@@ -303,7 +303,7 @@ def prepare_dataset_resources(components, rootfs, metadata, backend, hub, instal
     cache = Path(rootfs).resolve() / "resources"
     cache.mkdir(parents=True, exist_ok=True)
     client = None
-    files, images = {}, {}
+    images = {}
     image_backends = [driver["component"]["id"] for driver in backend.get("components", [])
                       if driver["component"]["id"] in {"backends/docker", "backends/podman"}]
     for release in metadata.get("datasets", []):
@@ -313,7 +313,7 @@ def prepare_dataset_resources(components, rootfs, metadata, backend, hub, instal
         archives = {canonical_bytes(image["archive"]) for image in manifest.get("images", [])}
         paths = {}
         for ref in manifest.get("artifacts", []):
-            if canonical_bytes(ref) in archives and not image_backends:
+            if canonical_bytes(ref) not in archives or not image_backends:
                 continue
             path = cache / ref["digest"].removeprefix("sha256:")
             valid = path.is_file() and not path.is_symlink() and _file_digest(path) == (ref["digest"], ref["size_bytes"])
@@ -338,8 +338,6 @@ def prepare_dataset_resources(components, rootfs, metadata, backend, hub, instal
                 else:
                     raise ValueError("Dataset resource missing; configure its Hub or offline source")
             paths[canonical_bytes(ref)] = path
-            if canonical_bytes(ref) not in archives:
-                files[canonical_bytes(ref)] = {"reference": ref, "path": str(path)}
         for image in manifest.get("images", []):
             for name in image_backends:
                 prepared = {"backend_id": name, "image": image["image"], "archive": {
@@ -349,7 +347,7 @@ def prepare_dataset_resources(components, rootfs, metadata, backend, hub, instal
                 if key in images and images[key] != prepared:
                     raise ValueError("CONFLICTING_DATASET_IMAGE")
                 images[key] = prepared
-    return {"files": list(files.values()), "images": list(images.values())}
+    return {"images": list(images.values())}
 
 
 def main():

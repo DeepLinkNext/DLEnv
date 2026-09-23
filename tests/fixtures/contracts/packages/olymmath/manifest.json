@@ -7,10 +7,7 @@
     "scorer": "olymmath.scorer:OlymmathScorer"
   },
   "task_schema": "uenv://packages/datasets/olymmath/1.0.1/OlymmathInput",
-  "config_schemas": {
-    "environment": "uenv://schemas/vnext/EmptyConfig",
-    "scorer": "uenv://schemas/vnext/EmptyConfig"
-  },
+  "config_schemas": {},
   "internet_access": false,
   "required_capabilities": [],
   "artifacts": [],

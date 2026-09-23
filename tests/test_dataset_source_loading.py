@@ -214,10 +214,7 @@ class DatasetSourceLoading(unittest.TestCase):
                     "private_schemas": [
                         self.package("gsm8k")["private_data_model"].__schema_id__
                     ],
-                    "role_config_schemas": {
-                        "environment": expanded["environment"]["schema_ref"],
-                        "scorer": expanded["scoring"]["config"]["schema_ref"],
-                    },
+                    "role_config_schemas": {},
                 },
                 *[
                     {
@@ -227,7 +224,7 @@ class DatasetSourceLoading(unittest.TestCase):
                         },
                         "roles": [role],
                         "role_config_schemas": {
-                            role: expanded[role]["config"]["schema_ref"]
+                            role: expanded[role]["config"]["schema_ref"] for role in [role] if role == "agent"
                         },
                     }
                     for role in ("agent", "backend")
@@ -236,10 +233,10 @@ class DatasetSourceLoading(unittest.TestCase):
         }
         public = deepcopy(expanded)
         public.pop("schema_version")
-        public["environment"] = public["environment"]["data"]
-        public["scoring"]["config"] = public["scoring"]["config"]["data"]
+
         for role in ("agent", "backend"):
-            public[role]["config"] = public[role]["config"]["data"]
+            if role == "agent":
+                public[role]["config"] = public[role]["config"]["data"]
         unchanged = deepcopy(public)
         row = {
             "prompt": [
@@ -288,8 +285,9 @@ class DatasetSourceLoading(unittest.TestCase):
                 self.normalize(
                     package, [{"id": sample_id, "question": "1+1?", "answer": "2"}]
                 )
-        with self.assertRaisesRegex(ValueError, "SAMPLE_ID"):
-            self.normalize(package, [{"question": "1+1?", "answer": "2"}])
+        official = self.normalize(package, [{"question": "1+1?", "answer": "2"},
+                                            {"question": "2+2?", "answer": "4"}])
+        self.assertEqual([sample["task"]["sample_id"] for sample in official], ["0", "1"])
         for sample_id in (0, 123, "00123", "sample-a"):
             sample = self.normalize(
                 package, [{"id": sample_id, "question": "1+1?", "answer": "2"}]

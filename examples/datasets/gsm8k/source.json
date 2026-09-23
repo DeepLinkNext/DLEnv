@@ -6,27 +6,17 @@
       "path": "test.jsonl",
       "partition": "test",
       "records": 1319,
-      "sha256": "932ad1e751e976c354a722f7d830bc77b10bed4bbd23d423c91ebe0fd5929d90",
-      "size_bytes": 759694,
-      "source": {
-        "path": "original/test.jsonl",
-        "url": "https://raw.githubusercontent.com/openai/grade-school-math/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data/test.jsonl",
-        "sha256": "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14",
-        "size_bytes": 749738
-      }
+      "sha256": "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14",
+      "size_bytes": 749738,
+      "url": "https://raw.githubusercontent.com/openai/grade-school-math/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data/test.jsonl"
     },
     {
       "path": "train.jsonl",
       "partition": "train",
       "records": 7473,
-      "sha256": "b189698a5e53b482bc145d53e2abd372e55da8fcbeb7da478001e10eb285e118",
-      "size_bytes": 4228084,
-      "source": {
-        "path": "original/train.jsonl",
-        "url": "https://raw.githubusercontent.com/openai/grade-school-math/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data/train.jsonl",
-        "sha256": "17f347dc51477c50d4efb83959dbb7c56297aba886e5544ee2aaed3024813465",
-        "size_bytes": 4166206
-      }
+      "sha256": "17f347dc51477c50d4efb83959dbb7c56297aba886e5544ee2aaed3024813465",
+      "size_bytes": 4166206,
+      "url": "https://raw.githubusercontent.com/openai/grade-school-math/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data/train.jsonl"
     }
   ],
   "partitions": {
@@ -35,20 +25,7 @@
   },
   "raw_count": 8792,
   "accepted_count": 8792,
-  "companions": [
-    {
-      "path": "original/test.jsonl",
-      "url": "https://raw.githubusercontent.com/openai/grade-school-math/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data/test.jsonl",
-      "sha256": "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14",
-      "size_bytes": 749738
-    },
-    {
-      "path": "original/train.jsonl",
-      "url": "https://raw.githubusercontent.com/openai/grade-school-math/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data/train.jsonl",
-      "sha256": "17f347dc51477c50d4efb83959dbb7c56297aba886e5544ee2aaed3024813465",
-      "size_bytes": 4166206
-    }
-  ],
+  "companions": [],
   "splits": {
     "test": {
       "purpose": "evaluation",

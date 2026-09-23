@@ -47,31 +47,27 @@ def reserve_ports(stack, count):
     os.environ.get("UENV_SERVICE_TEST_ROOT"), "Requires prepared isolated role rootfs"
 )
 class UnifiedServices(unittest.TestCase):
-    @unittest.skipUnless(os.environ.get("UENV_IMAGE_EXPORT_ENGINE") and os.environ.get("UENV_DOCKER_TEST_IMAGE"), "Requires independent image export and execution engines")
+    @unittest.skipUnless(os.environ.get("UENV_HUB_IMAGE_IMPORT_TEST") and os.environ.get("UENV_DOCKER_TEST_IMAGE"), "Requires Hub registry access and dedicated execution engine")
     def test_published_image_download_import_and_scored_execution_docker(self):
         self.run_with_published_image("docker")
 
-    @unittest.skipUnless(os.environ.get("UENV_IMAGE_EXPORT_ENGINE") and os.environ.get("UENV_PODMAN_TEST_IMAGE"), "Requires independent image export and execution engines")
+    @unittest.skipUnless(os.environ.get("UENV_HUB_IMAGE_IMPORT_TEST") and os.environ.get("UENV_PODMAN_TEST_IMAGE"), "Requires Hub registry access and dedicated execution engine")
     def test_published_image_download_import_and_scored_execution_podman(self):
         self.run_with_published_image("podman")
 
     def run_with_published_image(self, backend):
         from unittest.mock import patch
-        from uenv.sdk.runtime_resources import export_image
         from uenv.sdk.hub import HubClient
         image = os.environ["UENV_" + backend.upper() + "_TEST_IMAGE"]
-        with tempfile.TemporaryDirectory(prefix="published-image-") as temporary:
-            archive = Path(temporary) / "image.tar"
-            image_id = export_image(os.environ["UENV_IMAGE_EXPORT_ENGINE"], image, archive)
-            original = HubClient.publish_data_manifest
-            def publish(client, manifest):
-                manifest = deepcopy(manifest)
-                reference = client.upload(archive, media_type="application/x-tar")
-                manifest["artifacts"] = [*manifest.get("artifacts", []), reference]
-                manifest["images"] = [{"image": image, "archive": reference, "image_id": image_id}]
-                return original(client, manifest)
-            with patch.object(HubClient, "publish_data_manifest", publish):
-                self.run_case(cancel=False, **{backend: True})
+        original = HubClient.publish_data_manifest
+        def publish(client, manifest):
+            manifest = deepcopy(manifest)
+            resource = client.import_image(image)
+            manifest["artifacts"] = [*manifest.get("artifacts", []), resource["archive"]]
+            manifest["images"] = [resource]
+            return original(client, manifest)
+        with patch.object(HubClient, "publish_data_manifest", publish):
+            self.run_case(cancel=False, **{backend: True})
 
     @unittest.skipUnless(
         os.environ.get("UENV_DOCKER_TEST_IMAGE"),
@@ -518,7 +514,7 @@ class UnifiedServices(unittest.TestCase):
                         ROOT / "tests/fixtures/hosts/service_test_runner.py",
                         source / "src/gsm8k/evaluation.py",
                     )
-                    declaration = source / "dataset.yaml"
+                    declaration = source / "package.yaml"
                     declaration.write_text(
                         declaration.read_text().replace(
                             "  scorer:",
@@ -543,7 +539,7 @@ class UnifiedServices(unittest.TestCase):
                     ignore=shutil.ignore_patterns("__pycache__", "build", "*.egg-info"),
                 )
                 source = offline
-                declaration = source / "dataset.yaml"
+                declaration = source / "package.yaml"
                 settings = yaml.safe_load(declaration.read_text())
                 settings["internet_access"] = False
                 declaration.write_text(yaml.safe_dump(settings, sort_keys=False))
@@ -555,7 +551,7 @@ class UnifiedServices(unittest.TestCase):
                     ignore=shutil.ignore_patterns("__pycache__", "build", "*.egg-info"),
                 )
                 source = copied
-                declaration = source / "dataset.yaml"
+                declaration = source / "package.yaml"
                 settings = yaml.safe_load(declaration.read_text())
                 settings["runtime"] = {"image": os.environ["UENV_DOCKER_TEST_IMAGE"]}
                 declaration.write_text(yaml.safe_dump(settings, sort_keys=False))
@@ -614,10 +610,6 @@ class UnifiedServices(unittest.TestCase):
             from uenv.sdk.component_registry import builtin_backends
             backends = builtin_backends(["podman" if podman else "docker"])
             plan["backend"]["implementation"] = backends["components"][0]["component"]
-            plan["backend"]["config"] = {
-                "schema_ref": "uenv://schemas/vnext/ContainerBackendConfig",
-                "data": {},
-            }
             batch["run_spec"]["backend"] = deepcopy(plan["backend"])
             if not package_image:
                 batch["run_spec"]["runtime"] = {
@@ -1298,18 +1290,7 @@ class UnifiedServices(unittest.TestCase):
                     "container" if docker or podman else "process",
                 ),
             ]:
-                configurations = {
-                    role: (
-                        plan["environment"]
-                        if role == "environment"
-                        else (
-                            plan["scoring"]["config"]
-                            if role == "scorer"
-                            else plan[role]["config"]
-                        )
-                    )["schema_ref"]
-                    for role in roles
-                }
+                configurations = {role: plan[role]["config"]["schema_ref"] for role in roles if role == "agent"}
                 components.append(
                     {
                         "component": reference,
@@ -1418,6 +1399,7 @@ class UnifiedServices(unittest.TestCase):
                         "role_python": "/usr/bin/python3",
                         "platform_rootfs": str(test_root / "rootfs-python"),
                         "session_directory": str(sessions),
+                        "default_process_profile": "example-only",
                         "process_profiles": {
                             "example-only": {
                                 "rootfs": str(test_root / "rootfs-python"),
@@ -1569,9 +1551,8 @@ class UnifiedServices(unittest.TestCase):
                 if cli:
                     public = deepcopy(run)
                     public.pop("schema_version")
-                    public["environment"] = public["environment"]["data"]
-                    public["scoring"]["config"] = public["scoring"]["config"]["data"]
-                    for role in ("agent", "backend"):
+
+                    for role in ("agent",):
                         public[role]["config"] = public[role]["config"]["data"]
                     samples_path = directory / "tasks.jsonl"
                     samples_path.write_text(
@@ -1602,7 +1583,7 @@ class UnifiedServices(unittest.TestCase):
                         public.pop("dataset_package")
                         public["dataset"] = {
                             **hub_dataset,
-                            "sample_ids": [samples[0]["task"]["sample_id"]],
+                            "sample_ids": [release["execution_index"]["samples"][0]["sample_id"]],
                         }
                         source_arguments = [
                             "--hub-endpoint",

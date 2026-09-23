@@ -113,15 +113,14 @@ class ComponentRegistryTests(unittest.TestCase):
         run["dataset_package"] = package
         run["agent"]["implementation"] = self.agent
         resolved = prepare_run(run, metadata)
-        self.assertEqual(resolved["backend"]["config"]["schema_ref"],
-                         builtin_backends(["process"])["components"][0]["role_config_schemas"]["backend"])
+        self.assertNotIn("config", resolved["backend"])
         for change in ({"version": "99.0.0"}, {"digest": "sha256:" + "0" * 64}):
             bad = deepcopy(run)
             bad["backend"]["implementation"].update(change)
             with self.assertRaisesRegex(ValueError, "Expected one installed backend"):
                 prepare_run(bad, metadata)
         bad = deepcopy(run)
-        bad["backend"]["config"]["unknown_option"] = True
+        bad["backend"]["config"] = {}
         with self.assertRaises(ValidationError):
             prepare_run(bad, metadata)
 

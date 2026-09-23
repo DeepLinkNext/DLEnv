@@ -199,7 +199,7 @@ rate_limit:
         if not target.exists():
             shutil.copytree(original,target)
             version = "1.0." + str(int(key,16))
-            declaration = target / "dataset.yaml"
+            declaration = target / "package.yaml"
             declaration.write_text(re.sub(r"(?m)^version: .*$", "version: " + version, declaration.read_text()))
             project = target / "pyproject.toml"
             project.write_text(re.sub(r'(?m)^version = ".*"$', 'version = "' + version + '"', project.read_text()))
@@ -242,8 +242,8 @@ rate_limit:
         if options.get("normalized"):
             import yaml
             from uenv.sdk.data_preparation import _digest
-            original_version=yaml.safe_load((Path(original)/"dataset.yaml").read_text())["version"]
-            version=yaml.safe_load((author/"dataset.yaml").read_text())["version"]
+            original_version=yaml.safe_load((Path(original)/"package.yaml").read_text())["version"]
+            version=yaml.safe_load((author/"package.yaml").read_text())["version"]
             rewritten=[]
             for i,path in enumerate(paths):
                 rows=[json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
@@ -288,7 +288,7 @@ rate_limit:
             self.component, self.directory / "cache"
         )
         self.assertEqual(identity, self.component)
-        self.assertFalse((installed / "dataset.yaml").exists())
+        self.assertFalse((installed / "package.yaml").exists())
         index = package_catalog(installed, identity)
         self.assertEqual(index["components"][0]["component"], identity)
         self.assertEqual(index["components"][0]["roles"], ["environment", "scorer"])
@@ -348,6 +348,7 @@ rate_limit:
             ).read_bytes()
         )["run_spec"]
         run["agent"]["implementation"] = agent
+        run["dataset_package"] = self.component
         with UEnvClient(
             registry=registry, channel=grpc.insecure_channel("127.0.0.1:1")
         ) as bridge:
@@ -495,6 +496,24 @@ rate_limit:
         reader = HubClient(self.hub.origin.geturl(), cache=cache)
         self.assertEqual(list(reader.iter_samples(self.dataset)), self.rows)
 
+    def publish_cli_directory(self, original, dataset, sources):
+        import shutil
+        directory = self.directory / (dataset["id"].replace("/", "-") + "-input")
+        directory.mkdir()
+        for source in sources:
+            shutil.copyfile(source, directory / source.name)
+        (directory / "dataset.yaml").write_text(json.dumps({"id": dataset["id"], "splits": [
+            {"split": dataset["split"], "subset": dataset["subset"], "files": [p.name for p in sources]}]}))
+        component = self.directory / (directory.name + "-package.json")
+        code = self.author_source(original, dataset)
+        prefix = [sys.executable, "-m", "uenv.bridge.commands"]
+        for arguments in (["package", "publish", str(code), "--output", str(component)],
+                          ["data", "publish", str(directory), "--package", str(component)]):
+            result = subprocess.run(prefix + arguments + ["--hub", self.hub.origin.geturl()],
+                                    capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)[0]
+
     def test_author_cli_publishes_raw_data_then_prefetches_and_streams_it(self):
         dataset = {**self.dataset, "id": "datasets/cli-author"}
         dataset_path = self.directory / "cli-author-dataset.json"
@@ -523,18 +542,10 @@ rate_limit:
             self.assertEqual(result.returncode, 0, result.stderr)
             return result.stdout
 
-        published = json.loads(
-            cli(
-                "publish",
-                "--package",
-                self.author_source(ROOT / "packages/datasets/gsm8k", dataset),
-                "--source",
-                source,
-                "--dataset",
-                dataset_path,
-            )
-        )
-        self.assertEqual(published["data"]["dataset"], dataset)
+        published = self.publish_cli_directory(ROOT / "packages/datasets/gsm8k", dataset, [source])
+        self.assertEqual(published["data"]["dataset"]["id"], dataset["id"])
+        dataset = published["data"]["dataset"]
+        dataset_path.write_bytes(canonical_bytes(dataset))
         cache = self.directory / "cli-training-cache"
         cli("prefetch", "--dataset", dataset_path, "--cache", cache)
         row = json.loads(cli("fetch", "--dataset", dataset_path, "--cache", cache))
@@ -544,7 +555,7 @@ rate_limit:
         )
         self.assertIn("样本数", summary)
         self.assertIn(dataset["id"], summary)
-        self.assertNotIn("sha256:", summary)
+        self.assertIn(dataset["revision"], summary)
         overview = json.loads(
             cli(
                 "info",
@@ -661,31 +672,8 @@ rate_limit:
             ),
             second,
         )
-        args = [
-            sys.executable,
-            "-m",
-            "uenv.bridge.commands",
-            "data",
-            "publish",
-            "--package",
-            str(self.author_source(ROOT / "packages/datasets/gsm8k", dataset)),
-            "--dataset",
-            str(descriptor),
-            "--source",
-            str(first),
-            "--source",
-            str(second),
-            "--hub",
-            self.hub.origin.geturl(),
-        ]
-        result = subprocess.run(
-            args,
-            env={**os.environ},
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        published = self.publish_cli_directory(ROOT / "packages/datasets/gsm8k", dataset, [first, second])
+        dataset = published["data"]["dataset"]
         rows = list(self.hub.iter_samples(dataset))
         self.assertEqual(len(rows), 2)
         self.assertEqual(

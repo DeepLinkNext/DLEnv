@@ -48,17 +48,6 @@ message PlainAgentConfig {
   optional string system_prompt = 2 [json_name = "system_prompt", (required) = true, (field_rule) = "{\"description\":\"【功能：PlainAgent 配置】智能体系统提示词；空表示不额外添加\",\"default\":\"\"}"];
 }
 
-message ProcessBackendConfig {
-  option (message_rule) = "{\"description\":\"【功能：进程后端配置】进程任务后端；无容器镜像\",\"additionalProperties\":false}";
-  option (extension_schema) = true;
-  optional string runtime_profile = 1 [json_name = "runtime_profile", (required) = true, (field_rule) = "{\"description\":\"【功能：进程后端配置】管理员预注册的本机依赖配置名；不得改变平台安全底线或计划中的 internet_access\"}"];
-}
-
-message ContainerBackendConfig {
-  option (message_rule) = "{\"description\":\"【功能：容器后端配置】Docker/Podman 无额外用户参数；引擎连接属于 Worker 部署配置，镜像选择位于 runtime.image\",\"additionalProperties\":false}";
-  option (extension_schema) = true;
-}
-
 message ToolConfig {
   option (message_rule) = "{\"description\":\"【功能：公共工具配置】公共命令/文件工具参数\",\"additionalProperties\":false}";
   option (extension_schema) = true;

@@ -11,18 +11,6 @@ def verify(data, entry):
         raise ValueError("Size or SHA-256 mismatch: " + entry["path"])
 
 
-def normalize(data, count):
-    rows = []
-    for number, line in enumerate(data.splitlines()):
-        row = json.loads(line)
-        if set(row) != {"question", "answer"} or not all(isinstance(v, str) and v for v in row.values()):
-            raise ValueError("Expected official GSM8K question/answer rows")
-        rows.append({"id": str(number), **row})
-    if len(rows) != count:
-        raise ValueError("Incomplete official split")
-    return "".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows).encode("utf-8")
-
-
 def save(path, data, entry):
     verify(data, entry)
     if path.exists():
@@ -37,7 +25,7 @@ def download(output, name):
     spec = json.loads((Path(__file__).parent / name / "source.json").read_text(encoding="utf-8"))
     entries = spec["files"] + spec.get("companions", [])
     def acquire(entry):
-        source = entry.get("source", entry)
+        source = entry
         original = output / source["path"]
         url = source.get("url", source.get("source_url"))
         if not url:
@@ -52,10 +40,6 @@ def download(output, name):
             with urllib.request.urlopen(url, timeout=120) as response:
                 data = response.read(source["size_bytes"] + 1)
         save(original, data, source)
-        if "source" in entry:
-            if name != "gsm8k":
-                raise ValueError("No normalization defined for this dataset")
-            save(output / entry["path"], normalize(data, entry["records"]), entry)
     # SWE-Pro contains 1,462 small companion files; bound simultaneous requests.
     from concurrent.futures import ThreadPoolExecutor
     pool = ThreadPoolExecutor(max_workers=4)
@@ -67,6 +51,14 @@ def download(output, name):
         raise
     else:
         pool.shutdown(wait=True)
+    declaration = Path(__file__).parent / name / "dataset.yaml"
+    target = output / "dataset.yaml"
+    if declaration.is_file():
+        content = declaration.read_bytes()
+        if target.exists() and target.read_bytes() != content:
+            raise ValueError("Existing dataset.yaml differs; preserve it and choose a new directory")
+        if not target.exists():
+            target.write_bytes(content)
     print(f"{name}: downloaded/verified {sum(bool(e.get('source') or e.get('source_url')) for e in entries)} source files")
 
 

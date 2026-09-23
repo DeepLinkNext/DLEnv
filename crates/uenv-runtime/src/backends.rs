@@ -1205,7 +1205,7 @@ impl Backend for LinuxBackend {
         }
         match &self.engine {
             Engine::Process {
-                profile_id,
+                profile_id: _,
                 rootfs,
                 bubblewrap,
                 cgroup_parent: _,
@@ -1214,10 +1214,6 @@ impl Backend for LinuxBackend {
                     .pointer("/implementation/id")
                     .and_then(Value::as_str)
                     != Some("backends/process")
-                    || backend
-                        .pointer("/config/data/runtime_profile")
-                        .and_then(Value::as_str)
-                        != Some(profile_id.as_str())
                     || runtime.is_some()
                     || !rootfs.is_dir()
                     || !bubblewrap.is_file()

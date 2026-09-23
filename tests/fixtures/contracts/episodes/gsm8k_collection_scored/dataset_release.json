@@ -9,13 +9,13 @@
     },
     "dataset_package": {
       "id": "datasets/gsm8k",
-      "version": "1.0.1",
-      "digest": "sha256:a7b7293ce67aa96b4c85b629a1e848f884e89e3d9a2a635f63b916c976b7f9ef"
+      "version": "1.0.4",
+      "digest": "sha256:bcb3b868a26511d841b2154b0646a556e0c09c772b7ceb243bc6f81b111c07d3"
     },
     "files": [
       {
         "uri": "fixture.json",
-        "digest": "sha256:920c33091c10f54e08bcb6e8926627e9492c2e30ce02cfffcb1680af36e2ea8b",
+        "digest": "sha256:7f1f0a0b35faba8030513bb656acd4257205af98d95dd4bba6dc65eb0a41afb5",
         "size_bytes": 420,
         "media_type": "application/json"
       }
@@ -24,7 +24,7 @@
     "artifacts": [],
     "execution_index": {
       "uri": "fixture.json",
-      "digest": "sha256:2faa974fcb4c015be5f017c9b9a83eff0433acf9228fe9b138eec33f58687e95",
+      "digest": "sha256:fe204eb9bf4d562703461111b5ede761a1b9fa765f5997eb2de6934dbb5e5715",
       "size_bytes": 219,
       "media_type": "application/json"
     }
@@ -33,8 +33,8 @@
     "samples": [
       {
         "sample_id": "demo-gsm8k",
-        "task_digest": "sha256:920c33091c10f54e08bcb6e8926627e9492c2e30ce02cfffcb1680af36e2ea8b",
-        "private_digest": "sha256:c3d9c39acf5f4643e49911ecf371b5bcb0d56e1e11f237f39b7526915527275e"
+        "task_digest": "sha256:7f1f0a0b35faba8030513bb656acd4257205af98d95dd4bba6dc65eb0a41afb5",
+        "private_digest": "sha256:4f3a93cda2edfd73e400a893fa77358972830ba33a5a9365aba56c4d42a78f49"
       }
     ]
   }

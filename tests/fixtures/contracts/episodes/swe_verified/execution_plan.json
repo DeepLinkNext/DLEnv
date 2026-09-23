@@ -79,21 +79,13 @@
     "max_tool_calls": 60,
     "max_total_output_tokens": 32768
   },
-  "environment": {
-    "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-    "data": {}
-  },
   "scoring": {
-    "enabled": true,
-    "config": {
-      "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-      "data": {}
-    }
+    "enabled": true
   },
   "dataset_package": {
     "id": "datasets/swe-verified",
     "version": "1.0.1",
-    "digest": "sha256:ba6f6b780e773b959e6e4bdc068a27649f6cc93a9898a9215a28c07b2cec7081"
+    "digest": "sha256:26a0ebb7cb5fc83df2b633287fa9c043a464fd18f2e9c0269faffed1bd55ab6c"
   },
   "agent": {
     "implementation": {
@@ -112,17 +104,13 @@
     "implementation": {
       "id": "backends/docker",
       "version": "1.0.0",
-      "digest": "sha256:8d79b535263ce829f7e80c368bbdeab724e9e6439229706521ff89fec106da9c"
+      "digest": "sha256:51126d6e85c3ad8ebd334135da7161c933f5517946e609cd656f38ee77f4490f"
     },
     "resources": {
       "cpu_cores": 1,
       "memory_bytes": 1073741824,
       "process_limit": 64,
       "disk_bytes": 1073741824
-    },
-    "config": {
-      "schema_ref": "uenv://schemas/vnext/ContainerBackendConfig",
-      "data": {}
     }
   },
   "tools": [
@@ -232,7 +220,7 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:3688eda9203e7ab0c7c3e7559abe8bac8de3a820d1985d5458c4720e93e58ced"
+    "manifest_digest": "sha256:06fcc74c210904b92d3cae39031b6f0d9564022503a33a7ad28110227082791b"
   },
-  "plan_digest": "sha256:750575b1366a9d8a50596119820b08c6c7cf5450c1251afadf85a61ec1f118bb"
+  "plan_digest": "sha256:60f81041111115df01c9898b66d1577b979e60d85b49befd9772af12617b7592"
 }

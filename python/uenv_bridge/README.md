@@ -21,6 +21,7 @@ run.yaml 和 SDK 传入的 RunSpec 是同一份配置。标准化样本每行包
     uenv run --run run.yaml --samples samples.jsonl --endpoint http://127.0.0.1:SERVER_PORT --wait --batch-size 100 --output results.jsonl
 
 --output 必须搭配 --wait，文件已存在时拒绝覆盖。
+--wait 持续等待每批任务的终态，涵盖排队时间；Ctrl+C 可停止等待，已提交的任务仍可通过取消命令终止。
 未指定 --output 时，stdout 每行仍是一条 EpisodeResult；运行汇总写 stderr。
 SDK 使用 client.evaluate_prepared(prepared, batch_size=100, output="results.jsonl")，
 返回汇总字典及 exit_code；不要在数据集 Scorer 中再汇总批次分数。

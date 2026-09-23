@@ -6,7 +6,7 @@
 # 2. Bridge 准备数据时调用 dataset_adapter.py，把原始样本转换为公开输入和私有答案。
 # 3. Worker 调用 environment.py 的 reset，把公开题目交给所选 Agent。
 # 4. Agent 生成回答后，启用评分的任务由 Worker 调用 scorer.py 比较回答与标准答案。
-# 具体入口由本包的 dataset.yaml 声明；这里的导出列表不决定执行顺序。
+# 具体入口由本包的 package.yaml 声明；这里的导出列表不决定执行顺序。
 
 from .dataset_adapter import Gsm8kAdapter
 from .environment import Gsm8kEnvironment

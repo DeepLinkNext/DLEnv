@@ -189,3 +189,15 @@ mod binding_tests {
         assert_eq!(count, 2);
     }
 }
+
+/// Reuse completed image imports across datasets and publication retries.
+pub async fn image(pool: &SqlitePool, image: &str, platform: &str) -> Result<Option<Value>> {
+    let body: Option<String> = sqlx::query_scalar("SELECT body FROM unified_image_archives WHERE image=? AND platform=?")
+        .bind(image).bind(platform).fetch_optional(pool).await?;
+    body.map(|text| serde_json::from_str(&text).map_err(Into::into)).transpose()
+}
+pub async fn store_image(pool: &SqlitePool, reference: &str, platform: &str, body: &Value) -> Result<Value> {
+    sqlx::query("INSERT INTO unified_image_archives(image,platform,body) VALUES(?,?,?) ON CONFLICT DO NOTHING")
+        .bind(reference).bind(platform).bind(canonical(body)?).execute(pool).await?;
+    image(pool, reference, platform).await?.ok_or_else(|| crate::domain::registry::invalid("IMAGE_IMPORT_NOT_RECORDED"))
+}

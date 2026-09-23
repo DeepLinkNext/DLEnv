@@ -135,10 +135,10 @@ else:
         self.assertEqual(tool["implementation"]["id"], identity["id"] + "/tools/add")
         schema = json.loads((directory / tool["input_schema"]["uri"]).read_bytes())
         self.assertEqual(set(schema["properties"]), {"left", "right"})
-        configured = manifest["provided_tools"][1]
+        configured = next(t for t in manifest["provided_tools"] if t["implementation"]["id"].endswith("/multiply"))
         self.assertEqual(
             configured["config_schema"],
-            "uenv://packages/tools/arithmetic/1.0.0/MultiplicationConfig",
+            f"uenv://packages/{identity['id']}/{identity['version']}/MultiplicationConfig",
         )
         registry = SchemaRegistry.bundled()
         for ref in manifest["schemas"]:

@@ -10,7 +10,7 @@
     "dataset_package": {
       "id": "datasets/pubmedqa",
       "version": "1.0.1",
-      "digest": "sha256:7af9fa46a3c7bba3fdc45e52ab19024832497ae06e4bb3faf219ae0d6805967c"
+      "digest": "sha256:e116d67d0ea77822207c9499f1b3c2fbe4297f2b076228c08164b141a58ef0ac"
     },
     "files": [
       {

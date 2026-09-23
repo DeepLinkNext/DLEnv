@@ -27,6 +27,9 @@ impl BlobStore {
             root: root.canonicalize().map_err(|e| invalid(e.to_string()))?,
         })
     }
+    pub fn staging_directory(&self) -> Result<tempfile::TempDir> {
+        tempfile::Builder::new().prefix(".image-").tempdir_in(&self.root).map_err(|e| invalid(e.to_string()))
+    }
     pub fn path(&self, digest: &str) -> Result<PathBuf> {
         let hex = digest
             .strip_prefix("sha256:")
@@ -111,7 +114,7 @@ impl BlobStore {
     }
 }
 
-fn sha256_hex_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_hex_file(path: &Path) -> Result<String> {
     use crate::HubError;
     use sha2::Digest;
     use std::io::Read;

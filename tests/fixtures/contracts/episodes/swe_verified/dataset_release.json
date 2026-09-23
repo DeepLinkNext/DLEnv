@@ -10,13 +10,13 @@
     "dataset_package": {
       "id": "datasets/swe-verified",
       "version": "1.0.1",
-      "digest": "sha256:ba6f6b780e773b959e6e4bdc068a27649f6cc93a9898a9215a28c07b2cec7081"
+      "digest": "sha256:26a0ebb7cb5fc83df2b633287fa9c043a464fd18f2e9c0269faffed1bd55ab6c"
     },
     "files": [
       {
         "uri": "fixture.json",
-        "digest": "sha256:f9fb4c889fee349dcec9a18cd0a11912fe8470dc005f6b3bdde1e3dfd674bbab",
-        "size_bytes": 739,
+        "digest": "sha256:0736eb04347a3810050312a26fd7fa5e9486c0dc904ec7e5d8e790a7c31da645",
+        "size_bytes": 857,
         "media_type": "application/json"
       }
     ],

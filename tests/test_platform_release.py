@@ -24,7 +24,7 @@ class ReleaseVerification(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "source"
             root.mkdir()
-            for name in ("scripts", "deploy", "examples", "packages/datasets"):
+            for name in ("scripts", "deploy", "examples", "packages/datasets", "packages/tools"):
                 shutil.copytree(ROOT / name, root / name,
                                 ignore=shutil.ignore_patterns("build", "dist", "*.egg-info", "__pycache__"))
             for name in ("python/uenv_sdk", "python/uenv_worker", "python/uenv_bridge", "packages/agents/openhands"):
@@ -60,6 +60,8 @@ class ReleaseVerification(unittest.TestCase):
                 for name in ("pyproject.toml", "src/gsm8k/dataset_adapter.py",
                              "src/gsm8k/models.py", "src/gsm8k/scorer.py", "tests/test_contract.py"):
                     self.assertIn("packages/datasets/gsm8k/" + name, files)
+                for source in (ROOT / "packages/tools").glob("*/src/*/tools.py"):
+                    self.assertEqual(files[source.relative_to(ROOT).as_posix()].read_bytes(), source.read_bytes())
                 shipped = release / "packages/datasets"
                 self.assertFalse(list(shipped.rglob("*.pyc")))
                 self.assertFalse(list(shipped.rglob("*.egg-info")))

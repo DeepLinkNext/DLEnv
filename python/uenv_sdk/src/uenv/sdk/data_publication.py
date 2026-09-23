@@ -2,7 +2,9 @@
 
 from pathlib import Path
 from contextlib import ExitStack
+from dataclasses import dataclass
 import json
+import sys
 import tempfile
 
 from .data_preparation import (
@@ -13,7 +15,7 @@ from .data_preparation import (
     sample_entry,
 )
 from .package_loader import load_package
-from .package_release import build_release
+from .package_release import build_release, load_release
 from .schema_registry import SchemaRegistry, canonical_bytes
 
 # Keep individual JSON documents bounded; binary resources use streamed files.
@@ -22,8 +24,122 @@ MAX_SAMPLE_BYTES = 8 * 1024 * 1024
 SHARD_BYTES = 128 * 1024 * 1024
 
 
+@dataclass(frozen=True)
+class DataPartition:
+    split: str
+    subset: str
+    files: tuple[Path, ...]
+    count: int | None = None
+
+
+def read_dataset_directory(directory):
+    """Read a data declaration; dataset algorithms belong exclusively to the Adapter."""
+    from .package_loader import load_yaml
+    root = Path(directory).resolve(strict=True)
+    declaration = load_yaml(root / "dataset.yaml")
+    if not isinstance(declaration, dict) or set(declaration) != {"id", "splits"}:
+        raise ValueError("dataset.yaml requires exactly id and splits")
+    entries = declaration["splits"]
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("dataset.yaml splits must be a nonempty list")
+    registry, partitions, seen = SchemaRegistry.bundled(), [], set()
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) - {"split", "subset", "files", "count"} or not {"split", "files"} <= set(entry):
+            raise ValueError("Each partition requires split and files; subset and count are optional")
+        identity = {"id": declaration["id"], "revision": "sha256:" + "0" * 64,
+                    "split": entry["split"], "subset": entry.get("subset", "")}
+        registry.validate("DatasetRef", identity)
+        key = (identity["split"], identity["subset"])
+        if key in seen:
+            raise ValueError("Duplicate split/subset in dataset.yaml")
+        seen.add(key)
+        files = entry["files"]
+        if not isinstance(files, list) or not files or any(not isinstance(p, str) or not p for p in files):
+            raise ValueError("Partition files must be a nonempty list of relative paths")
+        paths = []
+        for name in files:
+            path = (root / name).resolve(strict=True)
+            if Path(name).is_absolute() or not path.is_relative_to(root) or not path.is_file():
+                raise ValueError("Data source files must be inside the data directory")
+            if path in paths:
+                raise ValueError("Duplicate source file in partition")
+            paths.append(path)
+        count = entry.get("count")
+        if count is not None and (type(count) is not int or count <= 0):
+            raise ValueError("Partition count must be a positive integer")
+        partitions.append(DataPartition(*key, tuple(paths), count))
+    return declaration["id"], partitions
+
+
+def build_dataset_directory(directory, implementation_release, destination, declaration_digest=None):
+    """Build every declared partition with the same verified implementation."""
+    from .package_release import _digest, _file_digest
+    root = Path(directory).resolve(strict=True)
+    before = _file_digest(root / "dataset.yaml")[0]
+    if declaration_digest is not None and before != declaration_digest:
+        raise ValueError("Data declaration changed during publication")
+    identity, partitions = read_dataset_directory(root)
+    manifest = json.loads((Path(implementation_release) / "manifest.json").read_bytes())
+    # Include attachments and code in the data revision. Hash files incrementally.
+    inventory = []
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("Data directory must not contain symlinks")
+        if path.is_file():
+            inventory.append([path.relative_to(root).as_posix(), list(_file_digest(path))])
+    if _file_digest(root / "dataset.yaml")[0] != before:
+        raise ValueError("Data declaration changed during publication")
+    revision_inputs = {"files": inventory, "implementation": _digest(canonical_bytes(manifest))}
+    revision = _digest(canonical_bytes(revision_inputs))
+    output = Path(destination)
+    output.mkdir(parents=True, exist_ok=False)
+    for index, partition in enumerate(partitions):
+        dataset = {"id": identity, "revision": revision, "split": partition.split, "subset": partition.subset}
+        snapshot = build_dataset_release(None, dataset, partition.files, output / str(index),
+            implementation_release=implementation_release, artifact_root=root)
+        if partition.count is not None and len(snapshot["execution_index"]["samples"]) != partition.count:
+            raise ValueError(f"Incomplete partition {partition.split}/{partition.subset}: expected {partition.count} samples")
+    # Detect accidental concurrent edits; never publish data under a stale revision.
+    after = [[p.relative_to(root).as_posix(), list(_file_digest(p))] for p in sorted(root.rglob("*")) if p.is_file()]
+    if after != inventory:
+        raise ValueError("Data directory changed during publication")
+
+
+def publish_dataset_directory(hub, directory, component):
+    """Publish data with existing Hub code, without requiring or rebuilding its source."""
+    import subprocess
+    import sys
+    from .package_release import publication_python, verify_release, _file_digest
+    SchemaRegistry.bundled().validate("ResolvedComponent", component)
+    declaration = Path(directory).resolve() / "dataset.yaml"
+    declaration_digest = _file_digest(declaration)[0]
+    _, partitions = read_dataset_directory(directory)
+    if _file_digest(declaration)[0] != declaration_digest:
+        raise ValueError("Data declaration changed during publication")
+    with tempfile.TemporaryDirectory(prefix="uenv-data-") as temporary:
+        root = Path(temporary)
+        implementation, resolved = hub.install_package(component, root / "packages")
+        if resolved != component:
+            raise ValueError("Publication requires an exact published component reference")
+        _, _, wheel, _ = verify_release(implementation, component)
+        requirements = [str(wheel)]
+        if any(p.suffix.lower() == ".parquet" for partition in partitions for p in partition.files):
+            requirements.append("uenv-sdk[parquet]")
+        with publication_python(requirements) as (python, env):
+            subprocess.run([str(python), "-c",
+                "import sys; from uenv.sdk.data_publication import build_dataset_directory; "
+                "build_dataset_directory(*sys.argv[1:])", str(Path(directory).resolve()),
+                str(implementation), str(root / "data"), declaration_digest], env=env, check=True, stdout=sys.stderr)
+        bundles = [root / "data" / str(i) for i in range(len(partitions))]
+        releases = [dataset_catalog(bundle)["datasets"][0] for bundle in bundles]
+        if any(release["manifest"]["dataset_package"] != component for release in releases):
+            raise ValueError("DATASET_PACKAGE_MISMATCH")
+        return [_publish_dataset_release(hub, bundle, release, publish_code=False)
+                for bundle, release in zip(bundles, releases)]
+
+
 def build_dataset_release(
-    directory, dataset, source, destination, *, normalized=False, artifact_files=(), implementation_release=None, image_engine=None
+    directory, dataset, source, destination, *, normalized=False, artifact_files=(), implementation_release=None, artifact_root=None
 ):
     """Build one fixed code/data publication for online upload or offline installation.
 
@@ -41,7 +157,16 @@ def build_dataset_release(
     for path in paths:
         if not path.is_file():
             raise ValueError(f"Source file does not exist: {path}")
-    package = load_package(Path(directory).resolve())
+    if directory is None:
+        if implementation_release is None:
+            raise ValueError("A source package or verified implementation release is required")
+        from .package_release import _digest
+        supplied = Path(implementation_release)
+        manifest = json.loads((supplied / "manifest.json").read_bytes())
+        component = {"id": manifest["id"], "version": manifest["version"], "digest": _digest(canonical_bytes(manifest))}
+        package = load_release(supplied, component)
+    else:
+        package = load_package(Path(directory).resolve())
     if "adapter" not in package:
         raise ValueError("Dataset publication requires a dataset package")
     registry = SchemaRegistry.bundled()
@@ -76,6 +201,8 @@ def build_dataset_release(
         import shutil
         from .package_release import _file_digest
         path = Path(path)
+        if artifact_root is not None and not path.is_absolute():
+            path = Path(artifact_root) / path
         if media_type in {"application/json", "application/schema+json", "application/x-ndjson"} and path.stat().st_size > MAX_JSON_BYTES:
             raise ValueError(f"JSON_FILE_TOO_LARGE: {path}")
         digest, size = _file_digest(path)
@@ -169,19 +296,6 @@ def build_dataset_release(
         "artifacts": list(references.values()),
         "execution_index": upload(index_path, media_type="application/json"),
     }
-    if image_engine is not None:
-        from .runtime_resources import export_image
-        images = sorted({entry["runtime"]["image"] for entry in entries if "runtime" in entry})
-        with tempfile.TemporaryDirectory(prefix=".images-", dir=root) as temporary:
-            data["images"] = []
-            for image in images:
-                archive = Path(temporary) / "image.tar"
-                image_id = export_image(image_engine, image, archive)
-                ref = upload(archive, media_type="application/x-tar")
-                archive.unlink()
-                data["images"].append({"image": image, "archive": ref, "image_id": image_id})
-                references[canonical_bytes(ref)] = ref
-        data["artifacts"] = list(references.values())
     registry.validate("HubDataManifest", data)
     snapshot = {"manifest":data, "execution_index":index}
     (root / "dataset-release.json").write_bytes(canonical_bytes(snapshot))
@@ -206,10 +320,11 @@ def publish_dataset_release(hub, directory):
     return _publish_dataset_release(hub, root, release)
 
 
-def _publish_dataset_release(hub, root, release):
+def _publish_dataset_release(hub, root, release, *, publish_code=True):
     manifest = release["manifest"]
     component = manifest["dataset_package"]
-    hub.publish_package(root / "release", component)
+    if publish_code:
+        hub.publish_package(root / "release", component)
     references = manifest["files"] + manifest["schemas"] + manifest["artifacts"] + [manifest["execution_index"]]
     for ref in {canonical_bytes(ref): ref for ref in references}.values():
         # Attachments can retain an original URI; local storage is content addressed.
@@ -217,6 +332,25 @@ def _publish_dataset_release(hub, root, release):
         uploaded = hub.upload(path, media_type=ref["media_type"])
         if any(uploaded[k] != ref[k] for k in ("digest", "size_bytes", "media_type")):
             raise ValueError("DATASET_UPLOAD_MISMATCH")
+    from copy import deepcopy
+    manifest = deepcopy(manifest)
+    required = sorted({entry["runtime"]["image"] for entry in release["execution_index"]["samples"] if "runtime" in entry})
+    archived = {entry["image"]: entry for entry in manifest.get("images", [])}
+    for image in required:
+        if image not in archived:
+            print(f"Preparing image at Hub: {image}", file=sys.stderr)
+            resource = hub.import_image(image)
+            SchemaRegistry.bundled().validate("DatasetImage", resource)
+            if resource["image"] != image:
+                raise ValueError("HUB_IMAGE_IDENTITY_MISMATCH")
+            archived[image] = resource
+    if required:
+        if set(archived) != set(required):
+            raise ValueError("DATASET_IMAGE_COVERAGE_MISMATCH")
+        manifest["images"] = [archived[image] for image in required]
+        refs = {canonical_bytes(ref): ref for ref in manifest.get("artifacts", [])}
+        refs.update({canonical_bytes(image["archive"]): image["archive"] for image in manifest["images"]})
+        manifest["artifacts"] = list(refs.values())
     data = hub.publish_data_manifest(manifest)
     return {"package":component, "data":data}
 

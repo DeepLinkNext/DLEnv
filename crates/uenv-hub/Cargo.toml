@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tempfile.workspace = true
 rand.workspace = true
 jsonschema_new = { package = "jsonschema", version = "0.33", default-features = false }
 uenv-common = { path = "../uenv-common" }
@@ -35,5 +36,4 @@ clap = { workspace = true }
 
 [dev-dependencies]
 figment = { workspace = true, features = ["test"] }
-tempfile.workspace = true
 reqwest.workspace = true

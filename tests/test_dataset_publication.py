@@ -37,6 +37,15 @@ class RecordingHub:
         self.blobs[digest] = data
         return {"digest": digest, "size_bytes": len(data), "media_type": media_type}
 
+    def import_image(self, image):
+        self.events.append("image")
+        data = b"test archive"
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        self.blobs[digest] = data
+        return {"image": image, "image_id": "sha256:" + "b" * 64,
+                "archive": {"uri": "uenv-hub-file://" + digest, "digest": digest,
+                            "size_bytes": len(data), "media_type": "application/x-tar"}}
+
     def publish_data_manifest(self, manifest):
         self.events.append("manifest")
         self.manifest = deepcopy(manifest)
@@ -57,7 +66,7 @@ class DatasetPublicationTests(unittest.TestCase):
         cls.bundle = Path(cls.temporary.name) / "bundle"
         cls.package = ROOT / "packages/datasets/gsm8k"
         fixture = ROOT / "tests/fixtures/manual_examples/datasets/gsm8k"
-        cls.dataset = load_yaml(fixture / "dataset.yaml")
+        cls.dataset = load_yaml(fixture / "dataset-ref.json")
         cls.source = fixture / "source.jsonl"
         cls.snapshot = build_dataset_release(cls.package, cls.dataset, cls.source, cls.bundle)
 
@@ -73,30 +82,28 @@ class DatasetPublicationTests(unittest.TestCase):
             for row in rows:
                 row["task"]["runtime"] = {"image": image}
             source.write_text("".join(json.dumps(row) + "\n" for row in rows))
-            def export(engine, selected, path):
-                self.assertEqual((engine, selected), ("docker", image))
-                path.write_bytes(b"test archive")
-                return image_id
-            with patch("uenv.sdk.runtime_resources.export_image", side_effect=export) as exporter:
-                bundle = root / "bundle"
-                snapshot = build_dataset_release(self.package, self.dataset, source, bundle,
-                                                 normalized=True, image_engine="docker")
-            exporter.assert_called_once()
-            manifest = snapshot["manifest"]
-            self.assertEqual(len(manifest["images"]), 1)
+            bundle = root / "bundle"
+            snapshot = build_dataset_release(self.package, self.dataset, source, bundle, normalized=True)
+            self.assertNotIn("images", snapshot["manifest"])
+            hub = RecordingHub()
+            result = publish_dataset_release(hub, bundle)
+            manifest = result["data"]
+            self.assertEqual(hub.events.count("image"), 1)
+            self.assertEqual(hub.events[-1], "manifest")
             resource = manifest["images"][0]
             self.assertEqual(resource["image_id"], image_id)
             self.assertIn(resource["archive"], manifest["artifacts"])
             self.assertTrue(all(row["runtime"] == {"image": image} for row in snapshot["execution_index"]["samples"]))
-            hub = RecordingHub()
-            publish_dataset_release(hub, bundle)
-            self.assertEqual(hub.blobs[resource["archive"]["digest"]], b"test archive")
+            # Build an offline copy of the published release with downloaded blobs.
+            snapshot["manifest"] = manifest
+            (bundle / "dataset-release.json").write_text(json.dumps(snapshot))
+            (bundle / "blobs" / resource["archive"]["digest"].removeprefix("sha256:")).write_bytes(b"test archive")
             selection = {"datasets": [{**self.dataset, "source": str(bundle)}]}
             backend = builtin_backends(["docker"])
             (root / "rootfs").mkdir()
             ready = prepare_components(selection, root / "rootfs", backend)
             self.assertEqual(ready["images"][0]["archive"]["image_id"], image_id)
-            self.assertEqual(ready["files"], [])  # Images are not task input files.
+            self.assertNotIn("files", ready)  # Task inputs arrive through Server.
             cached = Path(ready["images"][0]["archive"]["path"])
             shutil.rmtree(bundle)
             selection["datasets"][0]["source"] = "removed-bundle"
@@ -108,7 +115,7 @@ class DatasetPublicationTests(unittest.TestCase):
             with patch("uenv.sdk.hub.HubClient", side_effect=AssertionError("Process does not use container archives")):
                 process = prepare_components(selection, root / "rootfs", builtin_backends(["process"]))
             self.assertEqual(process["images"], [])
-            self.assertEqual(process["files"], [])
+            self.assertNotIn("files", process)
             for damage in ("duplicate", "undeclared", "unused"):
                 bad = deepcopy(snapshot)
                 if damage == "duplicate": bad["manifest"]["images"].append(resource)
@@ -293,7 +300,7 @@ class DatasetAttachmentTests(unittest.TestCase):
         cls.bundle = Path(cls.temporary.name) / "bundle"
         fixture = ROOT / "tests/fixtures/manual_examples/datasets/dscodebench"
         cls.snapshot = build_dataset_release(ROOT / "packages/datasets/dscodebench",
-            load_yaml(fixture / "dataset.yaml"), fixture / "source.jsonl", cls.bundle)
+            load_yaml(fixture / "dataset-ref.json"), fixture / "source.jsonl", cls.bundle)
 
     def test_attachment_capabilities_are_verified_before_publication(self):
         dataset_catalog(self.bundle)
@@ -321,6 +328,16 @@ class DatasetAttachmentTests(unittest.TestCase):
                 with self.assertRaises((ValueError, FileNotFoundError)):
                     publish_dataset_release(hub, bundle)
                 self.assertEqual(hub.events, [])
+
+    def test_worker_startup_does_not_download_task_attachments(self):
+        from uenv.sdk.component_registry import prepare_dataset_resources, builtin_backends
+        manifest = self.snapshot["manifest"]
+        self.assertTrue(manifest["artifacts"])
+        selection = {"datasets": [manifest["dataset"]]}
+        with tempfile.TemporaryDirectory() as temporary, patch("uenv.sdk.hub.HubClient", side_effect=AssertionError("Task files must arrive through Server")):
+            result = prepare_dataset_resources(selection, temporary, {"datasets": [self.snapshot]},
+                builtin_backends(["process"]), {"endpoint": "http://unused"}, None)
+        self.assertEqual(result, {"images": []})
 
 
 if __name__ == "__main__":

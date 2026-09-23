@@ -3,14 +3,10 @@
   "purpose": "evaluation",
   "dataset_package": {
     "id": "datasets/swe-smith",
-    "version": "1.0.1"
+    "version": "1.0.2"
   },
   "scoring": {
-    "enabled": true,
-    "config": {
-      "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-      "data": {}
-    }
+    "enabled": true
   },
   "agent": {
     "implementation": {
@@ -86,10 +82,6 @@
       "memory_bytes": 1073741824,
       "process_limit": 64,
       "disk_bytes": 1073741824
-    },
-    "config": {
-      "schema_ref": "uenv://schemas/vnext/ContainerBackendConfig",
-      "data": {}
     }
   },
   "model": {
@@ -121,9 +113,5 @@
     "max_backoff_ms": 5000
   },
   "trajectory_retention_days": 7,
-  "schema_version": "vnext.3",
-  "environment": {
-    "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-    "data": {}
-  }
+  "schema_version": "vnext.3"
 }

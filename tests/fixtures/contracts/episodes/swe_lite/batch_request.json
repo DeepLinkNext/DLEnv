@@ -8,11 +8,7 @@
       "version": "1.0.1"
     },
     "scoring": {
-      "enabled": true,
-      "config": {
-        "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-        "data": {}
-      }
+      "enabled": true
     },
     "agent": {
       "implementation": {
@@ -88,10 +84,6 @@
         "memory_bytes": 1073741824,
         "process_limit": 64,
         "disk_bytes": 1073741824
-      },
-      "config": {
-        "schema_ref": "uenv://schemas/vnext/ContainerBackendConfig",
-        "data": {}
       }
     },
     "model": {
@@ -123,11 +115,7 @@
       "max_backoff_ms": 5000
     },
     "trajectory_retention_days": 7,
-    "schema_version": "vnext.3",
-    "environment": {
-      "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-      "data": {}
-    }
+    "schema_version": "vnext.3"
   },
   "episodes": [
     {
@@ -199,7 +187,7 @@
           "split": "example",
           "subset": ""
         },
-        "manifest_digest": "sha256:c28423e26c2907287b7bd859a79b4b9be4d88c5cfe3570e94d996ffb1159c2da"
+        "manifest_digest": "sha256:260a5de4ac6d09f170c5967cf9caa3f3f49cd75819035d4f0bc744ed032e1129"
       }
     }
   ]

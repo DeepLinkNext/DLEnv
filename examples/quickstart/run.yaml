@@ -5,7 +5,6 @@ dataset:
   revision: REPLACE_WITH_DATA_REVISION
   split: test  # 完整测试集；训练时选择 train
   subset: ""
-environment: {}
 
 agent:
   implementation:
@@ -18,14 +17,10 @@ agent:
 tools: []
 scoring:
   enabled: true
-  config: {}
-
 backend:
   implementation:
     id: backends/process
     version: 1.0.0
-  config:
-    runtime_profile: tutorial
   resources:
     cpu_cores: 1
     memory_bytes: 1073741824

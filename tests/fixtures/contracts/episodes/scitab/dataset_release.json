@@ -10,7 +10,7 @@
     "dataset_package": {
       "id": "datasets/scitab",
       "version": "1.0.1",
-      "digest": "sha256:e51a0a7257f0f98540ab208a969d8163f561368e22d0e704e8a4d4db503c36ab"
+      "digest": "sha256:89fe8425d40274cbe0b278d8315e3e9ba36be76d850cf761a32ad0b66758dd0c"
     },
     "files": [
       {

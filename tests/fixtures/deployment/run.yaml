@@ -5,7 +5,6 @@ dataset:
   revision: demo-v1
   split: test
   subset: ""
-environment: {}
 
 agent:
   implementation:
@@ -18,14 +17,10 @@ agent:
 tools: []
 scoring:
   enabled: true
-  config: {}
-
 backend:
   implementation:
     id: backends/process
     version: 1.0.0
-  config:
-    runtime_profile: tutorial
   resources:
     cpu_cores: 1
     memory_bytes: 1073741824

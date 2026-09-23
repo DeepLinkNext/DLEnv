@@ -11,7 +11,15 @@ from .models import Gsm8kInput, Gsm8kPrivateData
 class Gsm8kAdapter(DatasetAdapter):
     """Dataset-owned normalization; runtime resources are prepared by Environment."""
 
+    def __init__(self):
+        self._official_row_index = 0
+
     def normalize(self, row: dict) -> PreparedSample:
+        # One Adapter instance processes the whole split, including all source files.
+        # Official GSM8K rows have no ID; authored IDs retain their existing meaning.
+        if set(row) == {"question", "answer"}:
+            row = {"id": str(self._official_row_index), **row}
+            self._official_row_index += 1
         # 两种源数据格式先归一到 id/question/answer，随后共用同一个转换过程。
         if "prompt" in row or "reward_model" in row:
             row = self._source_row(row)
@@ -32,8 +40,6 @@ class Gsm8kAdapter(DatasetAdapter):
                 answer=row["answer"].rsplit("####", 1)[-1].strip()
             ),
         )
-
-    # JSONL/Parquet 文件读取继承 SDK；这里只负责 GSM8K 字段转换。
 
     def _source_row(self, row):
         # 将 VeRL 的一行数据转成 normalize 后半段使用的普通样本格式。

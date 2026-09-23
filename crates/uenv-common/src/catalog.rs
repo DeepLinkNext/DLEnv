@@ -52,10 +52,11 @@ impl ComponentCatalog {
         if !metadata
             .role_config_schemas
             .keys()
-            .all(|role| metadata.roles.contains(role))
+            .all(|role| matches!(role.as_str(), "agent" | "tool") && metadata.roles.contains(role))
             || !metadata
                 .roles
                 .iter()
+                .filter(|role| matches!(role.as_str(), "agent" | "tool"))
                 .all(|role| metadata.role_config_schemas.contains_key(role))
         {
             return Err(ControlError::new("ROLE_CONFIG_SCHEMA_MISMATCH"));

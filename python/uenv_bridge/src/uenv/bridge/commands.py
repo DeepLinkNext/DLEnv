@@ -57,10 +57,11 @@ def main(argv=None):
     )
     install.add_argument("--cache", required=True, type=Path)
     publish = operations.add_parser(
-        "publish", help="Publish an already built immutable bundle"
+        "publish", help="Build and publish author source, or publish an explicit offline bundle"
     )
     publish.add_argument("directory", type=Path)
-    publish.add_argument("--component", required=True, type=Path)
+    publish.add_argument("--component", type=Path, help="Pinned reference only when publishing a prebuilt bundle")
+    publish.add_argument("--output", type=Path, help="Save the published code reference for data publication")
     publish.add_argument("--hub")
     fetch = operations.add_parser(
         "fetch", help="Download and verify a selected Hub package"
@@ -69,7 +70,7 @@ def main(argv=None):
     fetch.add_argument("--hub")
     fetch.add_argument("--cache", required=True, type=Path)
     data = commands.add_parser(
-        "data", help="Publish normalized JSONL or fetch a fixed sample selection"
+        "data", help="Publish a data directory or read a published dataset"
     )
     data_operations = data.add_subparsers(dest="operation", required=True)
     browse = data_operations.add_parser("list", help="列出有权查看的数据版本和样本数量")
@@ -96,34 +97,17 @@ def main(argv=None):
     data_build.add_argument("--source", required=True, action="append", type=Path)
     data_build.add_argument("--normalized", action="store_true")
     data_build.add_argument("--artifact", action="append", default=[], type=Path)
-    data_build.add_argument("--image-engine", choices=["docker", "podman"], help="将固定样本镜像导出并通过 Hub 文件接口发布")
     data_build.add_argument("--output", required=True, type=Path)
 
     data_resolve = data_operations.add_parser("resolve", help="Export a fixed data snapshot for installation")
     data_resolve.add_argument("--dataset", required=True, type=Path)
     data_publish = data_operations.add_parser("publish")
-    data_publish.add_argument("--image-engine", choices=["docker", "podman"], help="将固定样本镜像导出并通过 Hub 文件接口发布")
-    data_publish.add_argument("--dataset", required=True, type=Path)
-    data_publish.add_argument("--samples", action="append", type=Path)
-    data_publish.add_argument("--schema", action="append", default=[], type=Path)
+    data_publish.add_argument("directory", type=Path, help="Data directory containing dataset.yaml")
     data_publish.add_argument(
         "--package",
         required=True,
         type=Path,
-        help="Author dataset package; builds code and generates schemas",
-    )
-    data_publish.add_argument(
-        "--source",
-        action="append",
-        type=Path,
-        help="原始数据文件，可重复指定；由数据集 Adapter 读取和转换",
-    )
-    data_publish.add_argument(
-        "--artifact",
-        action="append",
-        default=[],
-        type=Path,
-        help="Explicit local attachment file",
+        help="Exact code reference saved by package publish --output",
     )
     data_fetch = data_operations.add_parser("fetch")
     selection_group = data_fetch.add_mutually_exclusive_group(required=True)
@@ -205,7 +189,7 @@ def main(argv=None):
         from uenv.sdk.data_publication import build_dataset_release, dataset_catalog
         if args.operation == "build":
             print(json.dumps(build_dataset_release(args.package, load_yaml(args.dataset), args.source, args.output,
-                normalized=args.normalized, artifact_files=args.artifact, image_engine=args.image_engine), ensure_ascii=False))
+                normalized=args.normalized, artifact_files=args.artifact), ensure_ascii=False))
             return
         from uenv.sdk.hub import HubClient
         from uenv.sdk.package_loader import load_yaml
@@ -273,25 +257,11 @@ def main(argv=None):
             print(json.dumps(hub.dataset_release(load_yaml(args.dataset)), ensure_ascii=False))
             return
         if args.operation == "publish":
-            if bool(args.samples) == bool(args.source):
-                parser.error("Choose --source or --samples")
-            if args.source and not args.package:
-                parser.error("--source requires --package (the dataset Adapter)")
-            if args.package and args.schema:
-                parser.error(
-                    "--package generates schemas; do not also provide --schema"
-                )
-            if args.package:
-                result = hub.publish_dataset(
-                    args.package,
-                    load_yaml(args.dataset),
-                    args.source or args.samples,
-                    normalized=bool(args.samples),
-                    artifact_files=args.artifact,
-                    image_engine=args.image_engine,
-                )
-                print(json.dumps(result, ensure_ascii=False))
-                return
+            from uenv.sdk.data_publication import publish_dataset_directory
+            component = json.loads(args.package.read_text(encoding="utf-8"))
+            result = publish_dataset_directory(hub, args.directory, component)
+            print(json.dumps(result, ensure_ascii=False))
+            return
         elif args.operation == "prefetch":
             print(
                 json.dumps(
@@ -314,11 +284,26 @@ def main(argv=None):
         return
     if args.operation in {"publish", "fetch"}:
         from uenv.sdk.hub import HubClient
-        component = json.loads(args.component.read_text(encoding="utf-8"))
         hub = HubClient(args.hub)
         if args.operation == "publish":
-            result = hub.publish_package(args.directory, component)
+            if args.output is not None and args.output.exists():
+                parser.error("--output already exists; choose a new code reference file")
+            if args.component is not None:
+                component = json.loads(args.component.read_text(encoding="utf-8"))
+                result = hub.publish_package(args.directory, component)
+            else:
+                import tempfile
+                from uenv.sdk.package_release import build_source_release
+                with tempfile.TemporaryDirectory(prefix="uenv-code-") as temporary:
+                    release = Path(temporary) / "release"
+                    component = build_source_release(args.directory, release)
+                    result = hub.publish_package(release, component)
+            if args.output is not None:
+                with args.output.open("x", encoding="utf-8") as stream:
+                    json.dump(result, stream, ensure_ascii=False, indent=2)
+                    stream.write("\n")
         else:
+            component = json.loads(args.component.read_text(encoding="utf-8"))
             directory, component = hub.install_package(component, args.cache)
             result = {"directory": str(directory), "component": component}
         print(json.dumps(result, ensure_ascii=False))

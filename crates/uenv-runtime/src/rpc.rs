@@ -480,17 +480,11 @@ impl EnvironmentHost for RpcEnvironmentHost {
             .borrow()
             .contains(&uenv_contracts::canonical_bytes(reference)?))
     }
-    fn prepare(
-        &mut self,
-        dataset_package: &Value,
-        environment: &Value,
-        session: &Value,
-        ms: u64,
-    ) -> Result<()> {
+    fn prepare(&mut self, dataset_package: &Value, session: &Value, ms: u64) -> Result<()> {
         self.process.call(
             "environment.prepare",
             json!({"dataset_package":dataset_package,
-            "environment":environment,"session":session,"remaining_timeout_ms":ms}),
+            "session":session,"remaining_timeout_ms":ms}),
             ms,
         )?;
         Ok(())
@@ -530,7 +524,6 @@ impl ScorerHost for RpcScorerHost {
     fn score(
         &mut self,
         dataset_package: &Value,
-        config: &Value,
         request: &Value,
         context: &mut dyn ScoringContext,
     ) -> Result<Value> {
@@ -538,7 +531,7 @@ impl ScorerHost for RpcScorerHost {
         let mut readers = uenv_common::storage::ArtifactReaders::default();
         self.0.call_with(
             "scorer.score",
-            json!({"dataset_package":dataset_package,"config":config,
+            json!({"dataset_package":dataset_package,
             "request":request,"remaining_timeout_ms":ms}),
             ms,
             &mut |method, params| {

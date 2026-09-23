@@ -21,7 +21,7 @@ components:
       source: current/defaults/plain
   tools:
     - id: tools/arithmetic
-      version: 1.0.0
+      version: 1.0.2
       source: current/defaults/arithmetic
     - id: tools/workspace
       version: 1.0.0
@@ -35,6 +35,7 @@ runtime:
   # config points to the active deployment configuration.
   platform_rootfs: config/../rootfs
   session_directory: state/worker/sessions
+  default_process_profile: tutorial
   process_profiles:
     tutorial:
       rootfs: config/../rootfs

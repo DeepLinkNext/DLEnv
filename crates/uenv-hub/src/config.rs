@@ -23,6 +23,8 @@ pub struct Config {
     pub cors: CorsConfig,
     #[serde(default)]
     pub packages: PackagesConfig,
+    #[serde(default)]
+    pub images: ImagesConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +71,19 @@ pub struct PackagesConfig {
     pub artifact_dir: String,
 }
 
+/// Hub-owned registry access. Dataset publishers never select an executable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImagesConfig {
+    pub engine: String,
+    pub platform: String,
+}
+impl Default for ImagesConfig {
+    fn default() -> Self {
+        Self { engine: "docker".into(), platform: "linux/amd64".into() }
+    }
+}
+
 impl Default for PackagesConfig {
     fn default() -> Self {
         Self {
@@ -99,6 +114,7 @@ impl Default for Config {
                 allow_origins: vec!["*".into()],
             },
             packages: PackagesConfig::default(),
+            images: ImagesConfig::default(),
         }
     }
 }

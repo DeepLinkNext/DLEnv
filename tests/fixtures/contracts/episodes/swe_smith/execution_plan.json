@@ -12,7 +12,7 @@
     },
     "sample_id": "demo-swe_smith",
     "input": {
-      "schema_ref": "uenv://packages/datasets/swe-smith/1.0.1/SweSmithInput",
+      "schema_ref": "uenv://packages/datasets/swe-smith/1.0.2/SweSmithInput",
       "data": {
         "instruction": "Synthetic repository repair task.",
         "repo": "example/repo",
@@ -28,14 +28,14 @@
         ]
       }
     },
-    "input_digest": "sha256:062cc9fc754cfbe08799dfbe748572b4ae2b06fb12563f257e070bc3736dc73f",
+    "input_digest": "sha256:89ab8908a8c1e79cfd84d6c76a8ccad41a81036aac88825c414fd4038e8d2f6c",
     "runtime": {
       "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
     }
   },
   "seed": 0,
   "private_data": {
-    "schema_ref": "uenv://packages/datasets/swe-smith/1.0.1/SweSmithPrivateData",
+    "schema_ref": "uenv://packages/datasets/swe-smith/1.0.2/SweSmithPrivateData",
     "data": {
       "test_patch": {
         "uri": "reference/fixtures/tests.json",
@@ -79,21 +79,13 @@
     "max_tool_calls": 60,
     "max_total_output_tokens": 32768
   },
-  "environment": {
-    "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-    "data": {}
-  },
   "scoring": {
-    "enabled": true,
-    "config": {
-      "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-      "data": {}
-    }
+    "enabled": true
   },
   "dataset_package": {
     "id": "datasets/swe-smith",
-    "version": "1.0.1",
-    "digest": "sha256:076a2431d237238459ad63f5e28422ac73c9cb7c65b76012a11a89e8c6656933"
+    "version": "1.0.2",
+    "digest": "sha256:78cf41a132960145b13d6bef89a5b4f00f861baaf8a3bcffb720093166b99b0f"
   },
   "agent": {
     "implementation": {
@@ -112,17 +104,13 @@
     "implementation": {
       "id": "backends/docker",
       "version": "1.0.0",
-      "digest": "sha256:8d79b535263ce829f7e80c368bbdeab724e9e6439229706521ff89fec106da9c"
+      "digest": "sha256:51126d6e85c3ad8ebd334135da7161c933f5517946e609cd656f38ee77f4490f"
     },
     "resources": {
       "cpu_cores": 1,
       "memory_bytes": 1073741824,
       "process_limit": 64,
       "disk_bytes": 1073741824
-    },
-    "config": {
-      "schema_ref": "uenv://schemas/vnext/ContainerBackendConfig",
-      "data": {}
     }
   },
   "tools": [
@@ -232,7 +220,7 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:71c31b11ad518719cf6583fee5d29f3be3c79b1759d59e09ef2b39d34883695a"
+    "manifest_digest": "sha256:3acc5228686e5b8d2bf8fba829e1fe22239c753fa0d7149ff5d338b0706ceace"
   },
-  "plan_digest": "sha256:cdd71bcf95fd897bbe986f4ef964ee8dbf7e83391de9438b65e68488b77df0f1"
+  "plan_digest": "sha256:8caee4394eb6507330b5d1a13f855502df88e6536f08fae46e5b3b4cd419014c"
 }

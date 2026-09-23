@@ -24,6 +24,7 @@ use uenv_contracts::ContractSchema;
 pub struct Registry {
     pool: SqlitePool,
     pub files: BlobStore,
+    image_import: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 impl Registry {
     pub async fn list_datasets(&self, query: &Value) -> Result<Value> {
@@ -74,7 +75,30 @@ impl Registry {
         Ok(Self {
             pool: store.pool().clone(),
             files: BlobStore::open(root)?,
+            image_import: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+    pub async fn import_image(&self, request: &Value, config: &crate::config::ImagesConfig) -> Result<Value> {
+        contract("HubImageImport", request)?;
+        crate::infrastructure::images::validate_config(config)?;
+        let image = request["image"].as_str().unwrap();
+        // Serialize archive creation; a retry reuses the exact stored archive,
+        // whose bytes need not be reproducible across container-engine versions.
+        let _guard = self.image_import.lock().await;
+        if let Some(body) = repository::image(&self.pool, image, &config.platform).await? {
+            contract("DatasetImage", &body)?;
+            self.verify_uploads(&[body["archive"].clone()]).await?;
+            return Ok(body);
+        }
+        let archive = crate::infrastructure::images::export(config, image, self.files.staging_directory()?).await?;
+        let file = tokio::fs::File::open(archive.path()).await.map_err(|e| invalid(e.to_string()))?;
+        self.files.put(&archive.digest, archive.size, file).await?;
+        self.record_upload(&archive.digest, archive.size).await?;
+        let result = json!({"image": image, "image_id": archive.image_id,
+            "archive": {"uri": format!("uenv-hub-file://{}", archive.digest),
+                "digest": archive.digest, "size_bytes": archive.size, "media_type": "application/x-tar"}});
+        contract("DatasetImage", &result)?;
+        repository::store_image(&self.pool, image, &config.platform, &result).await
     }
     pub async fn record_upload(&self, hash: &str, size: u64) -> Result<()> {
         sqlx::query("INSERT INTO unified_uploads VALUES(?,?) ON CONFLICT DO NOTHING")

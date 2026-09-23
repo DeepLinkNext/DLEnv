@@ -87,6 +87,156 @@ class ClientSettingsTests(unittest.TestCase):
         client.submit_prepared.assert_not_called()
         self.assertEqual(output.read_bytes(),original)
 
+    def test_default_evaluation_waits_past_ten_minutes_and_submits_later_batches(self):
+        from types import SimpleNamespace, MethodType
+        from uenv.bridge.client import UEnvClient
+        prepared = {"batch_id": "batch", "run_spec": {"run_id": "run"}, "episodes": [
+            {"episode_id": str(i), "task": {"task_id": str(i)}} for i in range(2)]}
+        submitted, polls = [], []
+        def results(*args, **kwargs):
+            polls.append(True)
+            if len(polls) % 2:
+                return []
+            episode = submitted[-1]["episodes"][0]
+            return [{"sequence": 1, "result": {"episode_id": episode["episode_id"],
+                "task_id": episode["task"]["task_id"], "run_id": "run", "execution_status": "completed"}}]
+        client = SimpleNamespace(registry=Mock(), submit_prepared=submitted.append, results=results)
+        client.iter_results = MethodType(UEnvClient.iter_results, client)
+        with patch("uenv.bridge.client.time.monotonic", side_effect=[0, 601, 1202, 1803]), \
+             patch("uenv.bridge.client.time.sleep"), redirect_stdout(io.StringIO()):
+            summary = evaluate_prepared(client, prepared, batch_size=1)
+        self.assertEqual(summary["episodes"], 2)
+        self.assertEqual(summary["exit_code"], 0)
+        self.assertEqual(len(submitted), 2)
+
+    def test_result_wait_keeps_explicit_timeout_and_interruption(self):
+        from types import SimpleNamespace
+        from uenv.bridge.client import UEnvClient
+        client = SimpleNamespace(registry=Mock(), results=Mock(return_value=[]))
+        prepared = {"run_spec": {"run_id": "run"}, "episodes": [{"episode_id": "one"}]}
+        with patch("uenv.bridge.client.time.monotonic", side_effect=[0, 601]):
+            with self.assertRaisesRegex(TimeoutError, "execution was not cancelled"):
+                list(UEnvClient.iter_results(client, prepared, timeout=600))
+        with self.assertRaises(InterruptedError):
+            list(UEnvClient.iter_results(client, prepared, timeout=None, stop_event=SimpleNamespace(is_set=lambda: True)))
+        client.results.assert_not_called()
+
+    def test_run_receipt_is_flushed_before_results_in_both_modes(self):
+        from types import MethodType
+        from uenv.bridge.client import UEnvClient
+
+        class FlushedOutput(io.StringIO):
+            def __init__(self):
+                super().__init__()
+                self.flushed = []
+
+            def flush(self):
+                self.flushed.append(self.getvalue())
+                super().flush()
+
+        config = self.root / "run.yaml"
+        config.write_text('{"dataset": {}}')
+        prepared = {"batch_id": "batch", "run_spec": {"run_id": "run-now"},
+                    "episodes": [{"episode_id": "one"}, {"episode_id": "two"}]}
+        for wait, output in ((False, False), (True, False), (True, True)):
+            with self.subTest(wait=wait, output=output):
+                stdout, stderr = FlushedOutput(), FlushedOutput()
+                client = Mock()
+                client.prepare_hub.return_value = prepared
+                client.submit_prepared.side_effect = lambda chunk: {
+                    "batch_id": chunk["batch_id"],
+                    "episode_ids": [item["episode_id"] for item in chunk["episodes"]]}
+                client.evaluate_prepared = MethodType(UEnvClient.evaluate_prepared, client)
+
+                def results(chunk, **kwargs):
+                    # The receipt must already be visible even while no result exists.
+                    self.assertTrue(stderr.flushed)
+                    notices = [json.loads(line) for line in stderr.getvalue().splitlines()]
+                    self.assertEqual(len(notices), 1)
+                    self.assertEqual(notices[0]["run_id"], "run-now")
+                    self.assertEqual(notices[0]["receipt"]["episode_ids"], ["one"])
+                    for item in chunk["episodes"]:
+                        yield {"run_id": "run-now", "episode_id": item["episode_id"],
+                               "execution_status": "completed"}
+
+                client.iter_results.side_effect = results
+                arguments = ["--config", str(self.config), "run", "--run", str(config)]
+                if wait:
+                    arguments += ["--wait", "--batch-size", "1"]
+                result_file = self.root / "evaluated.jsonl"
+                if output:
+                    arguments += ["--output", str(result_file)]
+                with patch("uenv.bridge.cli.UEnvClient") as constructor, \
+                     redirect_stdout(stdout), redirect_stderr(stderr):
+                    constructor.return_value.__enter__.return_value = client
+                    status = main(arguments)
+                if wait:
+                    self.assertEqual(status, 0)
+                    records = [json.loads(line) for line in stderr.getvalue().splitlines()]
+                    self.assertEqual(len([row for row in records if "receipt" in row]), 1)
+                    self.assertEqual(records[-1]["episodes"], 2)
+                    raw = result_file.read_text() if output else stdout.getvalue()
+                    rows = [json.loads(line) for line in raw.splitlines()]
+                    self.assertEqual([row["episode_id"] for row in rows], ["one", "two"])
+                    self.assertTrue(all("receipt" not in row for row in rows))
+                    self.assertEqual(client.submit_prepared.call_count, 2)
+                    if output:
+                        self.assertEqual(stdout.getvalue(), "")
+                else:
+                    self.assertTrue(stdout.flushed)
+                    self.assertEqual(json.loads(stdout.getvalue())["run_id"], "run-now")
+                    self.assertEqual(stderr.getvalue(), "")
+                    client.iter_results.assert_not_called()
+                    client.submit_prepared.assert_called_once_with(prepared)
+
+    def test_rejected_run_does_not_print_a_submission_receipt(self):
+        from types import MethodType
+        from uenv.bridge.client import UEnvClient
+        config = self.root / "rejected.yaml"
+        config.write_text('{"dataset": {}}')
+        prepared = {"batch_id": "batch", "run_spec": {"run_id": "rejected"},
+                    "episodes": [{"episode_id": "one"}]}
+        for wait in (False, True):
+            with self.subTest(wait=wait):
+                client = Mock()
+                client.prepare_hub.return_value = prepared
+                client.submit_prepared.side_effect = RuntimeError("submission rejected")
+                client.evaluate_prepared = MethodType(UEnvClient.evaluate_prepared, client)
+                stdout, stderr = io.StringIO(), io.StringIO()
+                arguments = ["--config", str(self.config), "run", "--run", str(config)]
+                if wait:
+                    arguments.append("--wait")
+                with patch("uenv.bridge.cli.UEnvClient") as constructor, \
+                     redirect_stdout(stdout), redirect_stderr(stderr):
+                    constructor.return_value.__enter__.return_value = client
+                    with self.assertRaisesRegex(RuntimeError, "submission rejected"):
+                        main(arguments)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(stderr.getvalue(), "")
+                client.iter_results.assert_not_called()
+
+    def test_python_evaluation_example_uses_the_public_wait_policy(self):
+        import runpy
+        from types import MethodType
+        from uenv.bridge.client import UEnvClient
+        (self.root / "config").mkdir()
+        (self.root / "config/evaluation.yaml").write_text("{}")
+        prepared = {"batch_id": "batch", "run_spec": {"run_id": "run"},
+                    "episodes": [{"episode_id": "one", "task": {"task_id": "task"}}]}
+        client = Mock()
+        client.prepare_hub.return_value = prepared
+        client.results.return_value = [{"sequence": 1, "result": {"episode_id": "one",
+            "task_id": "task", "run_id": "run", "execution_status": "completed"}}]
+        client.iter_results = MethodType(UEnvClient.iter_results, client)
+        client.evaluate_prepared = lambda request, **kwargs: evaluate_prepared(client, request, **kwargs)
+        with patch("uenv.bridge.UEnvClient") as constructor, \
+             patch("sys.argv", ["evaluate.py", "--directory", str(self.root), "--config", str(self.config)]), \
+             patch("uenv.bridge.client.time.monotonic", side_effect=[0, 601]), redirect_stdout(io.StringIO()):
+            constructor.return_value.__enter__.return_value = client
+            runpy.run_path(str(ROOT / "examples/scripts/evaluate.py"), run_name="__main__")
+        result = json.loads((self.root / "results/evaluation-python.jsonl").read_text())
+        self.assertEqual(result["execution_status"], "completed")
+
 
 @unittest.skipUnless(sys.platform == 'linux', 'Installed Linux filesystem semantics')
 class InstalledClientConfigurationTests(unittest.TestCase):

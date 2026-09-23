@@ -1,0 +1,8 @@
+# 数据划分及完整样本数；代码包由发布命令指定。
+id: full-dscodebench
+splits:
+- split: test
+  subset: ''
+  files:
+  - DSCodeBench.json
+  count: 1000

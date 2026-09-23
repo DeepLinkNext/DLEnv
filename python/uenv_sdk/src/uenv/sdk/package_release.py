@@ -1,6 +1,6 @@
 """Build, verify and load immutable Python component releases.
 
-Author input is dataset.yaml, agent.yaml or tools.yaml. Runtime input is manifest.json and its pinned
+Author input is package.yaml, agent.yaml or tools.yaml. Runtime input is manifest.json and its pinned
 wheel; the author tree is never a fallback. Model bindings are generated wheel
 metadata, not a second author-maintained execution configuration.
 """
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
+from contextlib import contextmanager
 import base64
 import csv
 import hashlib
@@ -39,6 +40,50 @@ from .schema_registry import SchemaRegistry, canonical_bytes
 
 WHEEL_MEDIA_TYPE = "application/vnd.python.wheel"
 BINDINGS_NAME = "uenv_models.json"
+
+
+@contextmanager
+def publication_python(requirements):
+    """Prepare dependencies for trusted author code without modifying the caller's environment."""
+    import venv
+    with tempfile.TemporaryDirectory(prefix="uenv-author-") as temporary:
+        root = Path(temporary)
+        venv.EnvBuilder(with_pip=True, system_site_packages=True).create(root / "venv")
+        python = root / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        env = dict(os.environ)
+        # The publication process uses this exact SDK, including in source checkouts.
+        import site
+        local_site = root / "venv" / ("Lib/site-packages" if os.name == "nt" else f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages")
+        env["PYTHONPATH"] = os.pathsep.join([str(local_site), str(Path(__file__).resolve().parents[2]), *site.getsitepackages()])
+        if requirements:
+            command = [str(python), "-m", "pip", "install", "--disable-pip-version-check"]
+            from importlib.metadata import version
+            constraint = root / "sdk-constraint.txt"
+            constraint.write_text("uenv-sdk==" + version("uenv-sdk") + "\n", encoding="utf-8")
+            command += ["--constraint", str(constraint)]
+            wheels = Path(sys.prefix).parent / "wheels"
+            if wheels.is_dir():
+                command += ["--find-links", str(wheels)]
+            subprocess.run(command + list(requirements), env=env, stdout=sys.stderr, check=True)
+        yield python, env
+
+
+def build_source_release(directory, destination):
+    """Build author source with its declared dependencies in a temporary environment."""
+    import tomllib
+    source = Path(directory).resolve()
+    project = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))
+    if "dependencies" in project.get("project", {}).get("dynamic", []):
+        raise ValueError("Publication requires explicit project.dependencies in pyproject.toml")
+    requirements = project.get("build-system", {}).get("requires", []) + project.get("project", {}).get("dependencies", [])
+    with publication_python(requirements) as (python, env):
+        with tempfile.TemporaryDirectory(prefix="uenv-build-result-") as temporary:
+            result = Path(temporary) / "component.json"
+            subprocess.run([str(python), "-c",
+                "import json,sys; from pathlib import Path; from uenv.sdk.package_release import build_release; "
+                "Path(sys.argv[3]).write_text(json.dumps(build_release(sys.argv[1],sys.argv[2])))",
+                str(source), str(Path(destination).resolve()), str(result)], env=env, check=True, stdout=sys.stderr)
+            return json.loads(result.read_bytes())
 
 
 def _digest(content):
@@ -345,8 +390,9 @@ def load_release(directory, component):
         "entrypoints": manifest["entrypoints"],
         "models": bindings,
     }
-    if "required_tool_names" in manifest:
-        declaration["required_tool_names"] = manifest["required_tool_names"]
+    for key in ("required_tool_names", "runtime", "internet_access", "required_capabilities"):
+        if key in manifest:
+            declaration[key] = deepcopy(manifest[key])
     # Zip import avoids running setup hooks or .pth files at Worker startup.
     sys.path.insert(0, str(wheel))
 

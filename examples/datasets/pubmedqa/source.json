@@ -152,5 +152,6 @@
       "split": "dev",
       "subset": "fold9"
     }
-  }
+  },
+  "memberships_file": "official-memberships.json"
 }

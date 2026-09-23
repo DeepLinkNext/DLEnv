@@ -1,4 +1,4 @@
-# SWE-Pro 的实际测试执行和日志判定逻辑，由 dataset.yaml 的 evaluation 入口登记。
+# SWE-Pro 的实际测试执行和日志判定逻辑，由 package.yaml 的 evaluation 入口登记。
 # Scorer 调用 self.evaluate_tests 后，经 Worker/Runtime 转到私有测试进程 TestHost，
 # TestHost.run 再调用本文件 evaluate(request, context)。这里不直接接收模型调用。
 # request 是 TestExecutionRequest 字典，context 是 TestHost 提供的执行/读文件接口；

@@ -39,6 +39,19 @@ fn unsupported_model_transport_retries_fail_at_submission() {
     assert_eq!(error.code, "UNSUPPORTED_MODEL_TRANSPORT_RETRIES");
 }
 
+#[test]
+fn removed_environment_config_fails_at_submission() {
+    let schema = ContractSchema::bundled();
+    let baseline =
+        read(design_root().join("tests/fixtures/contracts/episodes/gsm8k/batch_request.json"));
+    for value in [json!({}), json!({"question_prefix": "unused"})] {
+        let mut batch = baseline.clone();
+        batch["run_spec"]["environment"] = value;
+        let error = validate_batch_submission(&batch, None, &schema).unwrap_err();
+        assert_eq!(error.code, "UNKNOWN_FIELD:RunSpec.environment");
+    }
+}
+
 fn strings(value: &Value, field: &str) -> BTreeSet<String> {
     value[field]
         .as_array()
@@ -63,6 +76,7 @@ fn insert_component(
             roles: BTreeSet::from([role.to_owned()]),
             role_config_schemas: [(role.to_owned(), config_schema.to_owned())]
                 .into_iter()
+                .filter(|(role, _)| matches!(role.as_str(), "agent" | "tool"))
                 .collect(),
             required_capabilities: BTreeSet::new(),
             task_schemas: BTreeSet::from([task_schema.to_owned()]),
@@ -245,7 +259,7 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
             &mut catalog,
             expected["backend"]["implementation"].clone(),
             "backend",
-            run["backend"]["config"]["schema_ref"].as_str().unwrap(),
+            "",
             task_schema,
             None,
         );
@@ -417,7 +431,8 @@ fn scoring_switch_and_package_selection_have_no_overrides() {
             json!({"id": "other/package", "version": "2"}),
             "UNKNOWN_SCORING_FIELD",
         ),
-        ("enabled", json!(false), "SCORING_CONFIG_MISMATCH"),
+        ("enabled", json!(false), "SCORING_REQUIRED"),
+        ("config", json!({}), "UNKNOWN_SCORING_FIELD"),
         ("enabled", json!("false"), "INVALID_SCORING_ENABLED"),
     ] {
         let mut invalid = baseline.clone();
@@ -426,12 +441,12 @@ fn scoring_switch_and_package_selection_have_no_overrides() {
         assert_eq!(error.code, expected);
     }
     let mut invalid = baseline.clone();
-    invalid["environment"]["implementation"] = json!({"id": "other/package", "version": "2"});
+    invalid["environment"] = json!({});
     assert_eq!(
         validate_execution_plan(&seal_plan(&invalid).unwrap(), &schema)
             .unwrap_err()
             .code,
-        "UNKNOWN_FIELD:TypedConfig.implementation"
+        "UNKNOWN_FIELD:ExecutionPlan.environment"
     );
     let mut invalid = baseline.clone();
     invalid["scorer"] = json!({"implementation": baseline["dataset_package"]});

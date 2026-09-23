@@ -53,7 +53,7 @@ class ScorerHostTests(unittest.TestCase):
 
         host = ScorerHost(package, plan["dataset_package"], registry)
         host.bind(Peer())
-        params = dict(dataset_package=plan["dataset_package"], config=plan["scoring"]["config"],
+        params = dict(dataset_package=plan["dataset_package"],
                       remaining_timeout_ms=1000, request=dict(task=plan["task"],
                       private_data=plan["private_data"], final_answer=[text_part("5")],
                       trajectory_ref=self.put(b"unused")))
@@ -232,6 +232,18 @@ class ScorerHostTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "EPISODE_CANCELLED"):
                 future.result(timeout=5)
         self.assertIsNone(host._deadline)
+
+    def test_old_scorer_constructor_is_rejected_before_execution(self):
+        class ConfiguredScorer(Scorer):
+            def __init__(self, config, **kwargs):
+                super().__init__(**kwargs)
+
+            def score(self, request):
+                return binary_score(True)
+
+        host, _ = self.make_host(scorer=ConfiguredScorer)
+        with self.assertRaises(TypeError):
+            validate_author_package(host.package)
 
     def test_async_generator_scorer_and_evaluation_rejected(self):
         class AsyncGeneratorScorer(Scorer):

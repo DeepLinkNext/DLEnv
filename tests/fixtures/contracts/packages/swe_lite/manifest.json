@@ -7,10 +7,7 @@
     "scorer": "swe_lite.scorer:SweLiteScorer"
   },
   "task_schema": "uenv://packages/datasets/swe-lite/1.0.1/SweLiteInput",
-  "config_schemas": {
-    "environment": "uenv://schemas/vnext/EmptyConfig",
-    "scorer": "uenv://schemas/vnext/EmptyConfig"
-  },
+  "config_schemas": {},
   "internet_access": false,
   "required_capabilities": [
     "exec.v1",

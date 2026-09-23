@@ -45,10 +45,9 @@ fn application(db: &Path) -> Arc<EpisodeApplication> {
     ] {
         let config: BTreeMap<String, String> = roles
             .iter()
+            .filter(|role| matches!(**role, "agent" | "tool"))
             .map(|role| {
                 let v = match *role {
-                    "environment" => &p["environment"],
-                    "scorer" => &p["scoring"]["config"],
                     other => &p[other]["config"],
                 };
                 ((*role).into(), v["schema_ref"].as_str().unwrap().into())

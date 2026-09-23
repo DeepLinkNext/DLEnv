@@ -22,10 +22,6 @@ pub fn validate_execution_plan(plan: &Value, schema: &ContractSchema) -> Result<
         return Err(ControlError::new("DATASET_IDENTITY_MISMATCH"));
     }
     schema.validate_shape("ResolvedComponent", &plan["dataset_package"])?;
-    schema.validate_shape("TypedConfig", &plan["environment"])?;
-    if plan["scoring"]["enabled"] == true {
-        schema.validate_shape("TypedConfig", &plan["scoring"]["config"])?;
-    }
     if seal_plan(plan)?.get("plan_digest") != plan.get("plan_digest") {
         return Err(ControlError::new("PLAN_DIGEST_MISMATCH"));
     }
@@ -117,22 +113,14 @@ pub fn validate_run_purpose(config: &Value) -> Result<()> {
         .get("scoring")
         .ok_or_else(|| ControlError::new("MISSING_SCORING_CONFIGURATION"))?;
     let scoring = object(scoring, "scoring")?;
-    if scoring
-        .keys()
-        .any(|key| key != "enabled" && key != "config")
-    {
+    if scoring.keys().any(|key| key != "enabled") {
         return Err(ControlError::new("UNKNOWN_SCORING_FIELD"));
     }
     let enabled = scoring
         .get("enabled")
         .and_then(Value::as_bool)
         .ok_or_else(|| ControlError::new("INVALID_SCORING_ENABLED"))?;
-    if enabled != scoring.contains_key("config") {
-        return Err(ControlError::new("SCORING_CONFIG_MISMATCH"));
-    }
-    if enabled {
-        object(&scoring["config"], "scoring.config")?;
-    } else if purpose != "trajectory_collection" {
+    if !enabled && purpose != "trajectory_collection" {
         return Err(ControlError::new("SCORING_REQUIRED"));
     }
     Ok(())

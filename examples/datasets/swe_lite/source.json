@@ -41,5 +41,6 @@
       "split": "test",
       "subset": ""
     }
-  }
+  },
+  "requires_sample_runtime": true
 }

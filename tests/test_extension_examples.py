@@ -23,7 +23,7 @@ def load(relative):
 
 
 class ExtensionExamplesTests(unittest.TestCase):
-    def test_documented_package_commands_publish_built_identity(self):
+    def test_prebuilt_package_commands_publish_built_identity(self):
         from tests.dataset_fixtures import publication_hub
         binary = Path(os.environ.get("UENV_SERVICE_BIN_DIR", ROOT / "target/debug")) / "uenv-hub"
         if not binary.is_file():
@@ -42,6 +42,30 @@ class ExtensionExamplesTests(unittest.TestCase):
                     published = json.loads(subprocess.check_output(cli + ["publish", str(bundle), "--component", str(identity), "--hub", hub.origin.geturl()], text=True))
                     self.assertEqual(published, component)
                     self.assertEqual(hub.package(component)[1], component)
+
+    def test_tutorial_tools_publish_source_and_execute_downloaded_wheel(self):
+        from tests.dataset_fixtures import publication_hub
+        binary = Path(os.environ.get("UENV_SERVICE_BIN_DIR", ROOT / "target/debug")) / "uenv-hub"
+        if not binary.is_file():
+            self.skipTest("Requires actual Hub binary")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with publication_hub(root, binary) as hub:
+                published = json.loads(subprocess.check_output(
+                    [sys.executable, "-m", "uenv.bridge.commands", "package", "publish",
+                     str(ROOT / "examples/tutorial_tools"), "--hub", hub.origin.geturl()], text=True))
+                self.assertEqual(published["id"], "tools/tutorial")
+                installed, identity = hub.install_package(published, root / "cache")
+                script = (
+                    "import asyncio,json,sys; from uenv.sdk.package_release import load_release; "
+                    "p=load_release(sys.argv[1],json.loads(sys.argv[2])); "
+                    "assert set(p['tools'])=={'add','greet','read_text'}; "
+                    "r=asyncio.run(p['tools']['add'].execute({'left':2,'right':3},None)); "
+                    "print(json.dumps(r.content))"
+                )
+                result = subprocess.check_output(
+                    [sys.executable, "-c", script, str(installed), json.dumps(identity)], text=True)
+                self.assertEqual(json.loads(result), [{"kind": "text", "text": "5"}])
 
     def test_download_reuses_verified_files_and_rejects_changed_companions(self):
         module = load("examples/datasets/download.py")
@@ -68,23 +92,71 @@ class ExtensionExamplesTests(unittest.TestCase):
                 self.assertEqual((output / "scoring.py").read_bytes(), b"changed")
 
     def test_swe_images_only_publish_complete_verified_mapping(self):
-        module = load("examples/datasets/prepare_swe_images.py")
+        module = load("examples/datasets/prepare_swe_source.py")
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            tasks = [{"sample_id": "test/django__django-1", "base_commit": "a" * 40, "repo": "django/django"}]
+            tasks = [{"sample_id": "django__django-1", "base_commit": "a" * 40, "repo": "django/django"}]
             (root / "report.json").write_text(json.dumps({"name": "swe_verified", "accepted_count": 1}))
             (root / "runtime-required.json").write_text(json.dumps(tasks))
             image = "swebench/sweb.eval.x86_64.django_1776_django-1@sha256:" + "1" * 64
             with patch.object(module.subprocess, "check_output", return_value=json.dumps([image])), patch.object(module.subprocess, "run") as run:
-                module.prepare(root, root / "map.json", "docker")
+                module.prepare_images("swe_verified", tasks, root / "map.json", "docker")
                 self.assertEqual(json.loads((root / "map.json").read_text()), {tasks[0]["sample_id"]: {"image": image}})
                 self.assertIn(tasks[0]["base_commit"] + "^{commit}", run.call_args.args[0])
-                module.prefetch(root / "map.json", "podman")
-                self.assertEqual(run.call_args.args[0][-1], image)
             with patch.object(module.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "pull")):
                 with self.assertRaises(subprocess.CalledProcessError):
-                    module.prepare(root, root / "failed.json", "docker")
+                    module.prepare_images("swe_verified", tasks, root / "failed.json", "docker")
                 self.assertFalse((root / "failed.json").exists())
+
+    def test_swe_source_retry_reuses_mapping_and_commits_only_complete_files(self):
+        module = load("examples/datasets/prepare_swe_source.py")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            raw = root / "raw"
+            raw.mkdir()
+            module.__file__ = str(root / "prepare.py")
+            spec_root = root / "swe_verified"
+            spec_root.mkdir()
+            files = []
+            for split in ("test", "dev"):
+                source = raw / (split + ".jsonl")
+                source.write_text(json.dumps({"instance_id": "example__repo-" + split,
+                    "repo": "example/repo", "base_commit": "a" * 40}) + "\n")
+                files.append({"path": source.name, "partition": split, "records": 1,
+                    "size_bytes": source.stat().st_size, "sha256": hashlib.sha256(source.read_bytes()).hexdigest()})
+            (spec_root / "source.json").write_text(json.dumps({"files": files, "splits": {
+                split: {"split": split, "subset": "", "count": 1} for split in ("test", "dev")}}))
+            declaration = raw / "dataset.yaml"
+            declaration.write_text("original declaration\n")
+            original_open = Path.open
+            def fail_later_file(path, *args, **kwargs):
+                if path.name == "dev.prepared.jsonl":
+                    raise OSError("simulated disk full")
+                return original_open(path, *args, **kwargs)
+            def inspect(command, **kwargs):
+                return json.dumps([command[-1].removesuffix(":latest") + "@sha256:" + "1" * 64])
+            with patch.object(module, "pull") as pull, \
+                 patch.object(module.subprocess, "check_output", side_effect=inspect), \
+                 patch.object(module.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+                with patch.object(Path, "open", fail_later_file), self.assertRaisesRegex(OSError, "disk full"):
+                    module.prepare_raw(raw, "swe_verified", "docker")
+                mapping = (raw / "uenv-images.json").read_bytes()
+                self.assertFalse(list(raw.glob("*.prepared.jsonl")))
+                self.assertEqual(declaration.read_text(), "original declaration\n")
+                self.assertFalse(list(raw.glob(".uenv-*")))
+                module.prepare_raw(raw, "swe_verified", "docker")
+                self.assertEqual(pull.call_count, 2)
+                expected = {p.name: p.read_bytes() for p in raw.iterdir() if p.is_file()}
+                module.prepare_raw(raw, "swe_verified", "docker")
+                self.assertEqual(expected, {p.name: p.read_bytes() for p in raw.iterdir() if p.is_file()})
+                self.assertEqual((raw / "uenv-images.json").read_bytes(), mapping)
+                self.assertEqual(pull.call_count, 2)
+                self.assertEqual([x["split"] for x in json.loads(declaration.read_bytes())["splits"]], ["test", "dev"])
+                damaged = json.loads(mapping)
+                damaged["example__repo-test"]["image"] = "unrelated/repo@sha256:" + "1" * 64
+                (raw / "uenv-images.json").write_text(json.dumps(damaged))
+                with self.assertRaisesRegex(ValueError, "another image repository"):
+                    module.prepare_raw(raw, "swe_verified", "docker")
 
     def test_framework_conversion_preserves_private_material_and_per_turn_alignment(self):
         module = load("examples/framework/adapter.py")

@@ -12,7 +12,7 @@
     },
     "sample_id": "demo-swe_smith",
     "input": {
-      "schema_ref": "uenv://packages/datasets/swe-smith/1.0.1/SweSmithInput",
+      "schema_ref": "uenv://packages/datasets/swe-smith/1.0.2/SweSmithInput",
       "data": {
         "instruction": "Synthetic repository repair task.",
         "repo": "example/repo",
@@ -28,7 +28,7 @@
         ]
       }
     },
-    "input_digest": "sha256:062cc9fc754cfbe08799dfbe748572b4ae2b06fb12563f257e070bc3736dc73f",
+    "input_digest": "sha256:89ab8908a8c1e79cfd84d6c76a8ccad41a81036aac88825c414fd4038e8d2f6c",
     "runtime": {
       "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
     }
@@ -37,7 +37,7 @@
   "sample_index": 0,
   "batch_id": "batch-swe_smith",
   "private_data": {
-    "schema_ref": "uenv://packages/datasets/swe-smith/1.0.1/SweSmithPrivateData",
+    "schema_ref": "uenv://packages/datasets/swe-smith/1.0.2/SweSmithPrivateData",
     "data": {
       "test_patch": {
         "uri": "reference/fixtures/tests.json",
@@ -67,6 +67,6 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:71c31b11ad518719cf6583fee5d29f3be3c79b1759d59e09ef2b39d34883695a"
+    "manifest_digest": "sha256:3acc5228686e5b8d2bf8fba829e1fe22239c753fa0d7149ff5d338b0706ceace"
   }
 }

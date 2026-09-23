@@ -93,6 +93,17 @@ class FeatureCompletionTests(unittest.TestCase):
                 evaluate_prepared(client,request,output=path)
             self.assertEqual(len(submitted),2)
 
+    def test_requested_scoring_cannot_report_success_without_a_score(self):
+        request = {"batch_id": "batch", "run_spec": {"run_id": "run", "scoring": {"enabled": True}},
+                   "episodes": [{"episode_id": "one"}]}
+        client = SimpleNamespace(registry=SimpleNamespace(validate=lambda *args: None),
+            submit_prepared=lambda chunk: None,
+            iter_results=lambda *args, **kwargs: iter([{"execution_status": "completed"}]))
+        with tempfile.TemporaryDirectory() as directory:
+            summary = evaluate_prepared(client, request, output=Path(directory) / "results.jsonl")
+        self.assertEqual(summary["exit_code"], 1)
+        self.assertEqual(summary["scored_episodes"], 0)
+
 class SwePreparationTests(unittest.TestCase):
 
     def test_preparation_conflict_does_not_upload_and_setup_can_accompany_scoring_plan(self):

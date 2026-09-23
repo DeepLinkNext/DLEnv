@@ -1,16 +1,13 @@
 {
   "id": "datasets/gsm8k",
-  "version": "1.0.1",
+  "version": "1.0.4",
   "entrypoints": {
     "dataset_adapter": "gsm8k.dataset_adapter:Gsm8kAdapter",
     "environment": "gsm8k.environment:Gsm8kEnvironment",
     "scorer": "gsm8k.scorer:Gsm8kScorer"
   },
-  "task_schema": "uenv://packages/datasets/gsm8k/1.0.1/Gsm8kInput",
-  "config_schemas": {
-    "environment": "uenv://schemas/vnext/EmptyConfig",
-    "scorer": "uenv://schemas/vnext/EmptyConfig"
-  },
+  "task_schema": "uenv://packages/datasets/gsm8k/1.0.4/Gsm8kInput",
+  "config_schemas": {},
   "internet_access": false,
   "required_capabilities": [],
   "artifacts": [],
@@ -18,16 +15,16 @@
   "schemas": [
     {
       "uri": "schemas/Gsm8kInput.schema.json",
-      "digest": "sha256:7e66931f3c771afbebbbf96128f47d1594fc403655bfb522844c280ffa196c03",
-      "size_bytes": 425,
+      "digest": "sha256:f4f027d267b37d1968e333f606f8d5709b513094eac465809fd179f7b53014ac",
+      "size_bytes": 443,
       "media_type": "application/schema+json"
     },
     {
       "uri": "schemas/Gsm8kPrivateData.schema.json",
-      "digest": "sha256:98826d0162eca3a0d691e0beef1197090d252701e15d64c8e545efde461e98b3",
-      "size_bytes": 433,
+      "digest": "sha256:d62ddabd53f19a57980bd7068e3b9c553ba7889a6746a42652802843d117b790",
+      "size_bytes": 451,
       "media_type": "application/schema+json"
     }
   ],
-  "private_schema": "uenv://packages/datasets/gsm8k/1.0.1/Gsm8kPrivateData"
+  "private_schema": "uenv://packages/datasets/gsm8k/1.0.4/Gsm8kPrivateData"
 }

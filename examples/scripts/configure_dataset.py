@@ -13,26 +13,25 @@ from uenv.sdk.run_config import prepare_run
 def configure(args):
     if args.output.exists():
         raise FileExistsError("Choose a new experiment directory")
-    dataset = load_yaml(args.example / "dataset.yaml")
+    dataset = load_yaml(args.example / "dataset-ref.json")
     if not isinstance(dataset, dict):
-        raise ValueError("dataset.yaml must declare a dataset object")
+        raise ValueError("dataset-ref.json must declare a dataset object")
     if args.backend != "process" and not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", args.image or ""):
         raise ValueError("Container examples require an actual repository@sha256 digest")
     generated = {}
-    for name in ("run", "collect", "train"):
+    for name in ("evaluation", "collection", "train"):
         run = load_yaml(args.example / (name + ".yaml"))
         if "dataset_package" in run:
             raise ValueError(
                 f"{name}.yaml must use dataset instead of dataset_package"
             )
         if "dataset" in run and run["dataset"] != dataset:
-            raise ValueError(f"{name}.yaml dataset must match dataset.yaml")
+            raise ValueError(f"{name}.yaml dataset must match dataset-ref.json")
         run["dataset"] = deepcopy(dataset)
         run["model"].update(endpoint=args.training_endpoint if name == "train" else args.model_endpoint,
                             model_id=args.model_id,
                             credential_ref=args.training_credential_ref if name == "train" else args.credential_ref)
         run["backend"]["implementation"]["id"] = "backends/" + args.backend
-        run["backend"]["config"] = {"runtime_profile": args.runtime_profile} if args.backend == "process" else {}
         if args.backend == "process":
             run.pop("runtime", None)
         else:
@@ -63,7 +62,6 @@ def main():
     p.add_argument("--training-endpoint", default="http://127.0.0.1:9001/v1")
     p.add_argument("--training-credential-ref", default="")
     p.add_argument("--backend", choices=("process", "docker", "podman"), default="process")
-    p.add_argument("--runtime-profile", default="tutorial", help="An administrator-verified Process profile for this dataset")
     p.add_argument("--image", help="Already prepared immutable task image")
     p.add_argument("--config", type=Path, help="Client connection YAML")
     print(configure(p.parse_args()))

@@ -58,7 +58,6 @@ pub trait EnvironmentHost {
     fn prepare(
         &mut self,
         dataset_package: &Value,
-        environment: &Value,
         session: &Value,
         remaining_timeout_ms: u64,
     ) -> Result<()>;
@@ -112,7 +111,6 @@ pub trait ScorerHost {
     fn score(
         &mut self,
         dataset_package: &Value,
-        config: &Value,
         request: &Value,
         context: &mut dyn ScoringContext,
     ) -> Result<Value>;

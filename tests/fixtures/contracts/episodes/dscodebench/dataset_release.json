@@ -10,13 +10,13 @@
     "dataset_package": {
       "id": "datasets/dscodebench",
       "version": "1.0.1",
-      "digest": "sha256:960b62ba4ddbd4f218fefaff788d680712e750eaf2c584a36a2e8e700dee9141"
+      "digest": "sha256:394d9bcb607072295ab3613b5f171d652f459acd159afee8c61073c929f1df11"
     },
     "files": [
       {
         "uri": "fixture.json",
-        "digest": "sha256:b5f0cadac097f2e36e9c370e46f906c92b275943e6df1de5b1286115a95286fa",
-        "size_bytes": 456,
+        "digest": "sha256:4cdb90733f242ab70295ca55288b033c074f48cc1d2f59caca4414913c7dfcc2",
+        "size_bytes": 574,
         "media_type": "application/json"
       }
     ],

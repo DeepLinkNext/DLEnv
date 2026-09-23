@@ -519,10 +519,6 @@
           "$ref": "urn:uenv:vnext:contracts#/$defs/ComponentRef",
           "description": "【功能：执行后端选择】用户填写 Process 或 Container 后端组件版本；Server 校验后锁定实际实现"
         },
-        "config": {
-          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
-          "description": "【功能：执行后端选择】用户填写后端参数；Bridge 按后端 schema 校验，Worker 创建 Backend 时读取"
-        },
         "resources": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
           "default": {},
@@ -531,7 +527,6 @@
       },
       "required": [
         "implementation",
-        "config",
         "resources"
       ]
     },
@@ -738,39 +733,12 @@
     },
     "ScoringSpec": {
       "type": "object",
-      "description": "【功能：评分开关与参数】用户决定是否调用数据集包内 Scorer；不能另选评分包",
+      "description": "【功能：评分开关】用户决定是否调用数据集包内 Scorer",
       "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "enabled": {
-                "const": true
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "config"
-            ]
-          },
-          "else": {
-            "not": {
-              "required": [
-                "config"
-              ]
-            }
-          }
-        }
-      ],
       "properties": {
         "enabled": {
           "type": "boolean",
           "description": "【功能：评分开关与参数】用户必填；Server 校验包内评分入口，Worker 据此决定是否创建 ScorerHost"
-        },
-        "config": {
-          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
-          "description": "【功能：评分开关与参数】启用时由包内 scorer_config 模型补值并校验；关闭时禁止填写"
         }
       },
       "required": [
@@ -851,10 +819,6 @@
           "$ref": "urn:uenv:vnext:contracts#/$defs/ComponentRef",
           "description": "【功能：整批运行配置提交】用户唯一的数据集代码包选择；Adapter、Environment 和 Scorer 来自同一包版本"
         },
-        "environment": {
-          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
-          "description": "【功能：整批运行配置提交】包内 Environment 的参数；不含实现选择"
-        },
         "agent": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ComponentSpec",
           "description": "【功能：整批运行配置提交】智能体实现与参数；不提供 Agent 池或 placement；按 agent 角色校验接口和配置"
@@ -868,7 +832,7 @@
         },
         "scoring": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ScoringSpec",
-          "description": "【功能：整批运行配置提交】用户填写是否评分及评分参数；Server 校验，Worker 据此决定是否调用包内 Scorer"
+          "description": "【功能：整批运行配置提交】用户填写是否评分；Server 校验，Worker 据此决定是否调用包内 Scorer"
         },
         "backend": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/BackendSpec",
@@ -907,7 +871,6 @@
         "run_id",
         "purpose",
         "dataset_package",
-        "environment",
         "agent",
         "tools",
         "scoring",
@@ -1981,10 +1944,6 @@
           "$ref": "urn:uenv:vnext:contracts#/$defs/TrainingSpec",
           "description": "【功能：Server 生成唯一执行计划】仅 purpose=training 时必填；评测和轨迹采集时禁止出现"
         },
-        "environment": {
-          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
-          "description": "【功能：Server 生成唯一执行计划】包内 Environment 的参数；不含实现选择"
-        },
         "scoring": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ScoringSpec",
           "description": "【功能：Server 生成唯一执行计划】Server 从 RunSpec 锁定评分开关与配置；Worker 据此决定是否创建并调用数据集包内 Scorer"
@@ -2016,9 +1975,6 @@
             "implementation": {
               "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent"
             },
-            "config": {
-              "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig"
-            },
             "resources": {
               "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
               "default": {}
@@ -2026,7 +1982,6 @@
           },
           "required": [
             "implementation",
-            "config",
             "resources"
           ],
           "additionalProperties": false,
@@ -2088,7 +2043,6 @@
         "purpose",
         "model",
         "limits",
-        "environment",
         "scoring",
         "dataset_package",
         "agent",
@@ -2846,6 +2800,22 @@
         "implementation"
       ]
     },
+    "HubImageImport": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：Hub 镜像导入】发布客户端从样本提取固定镜像引用；Hub 按服务配置的平台拉取并保存归档",
+      "properties": {
+        "image": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$",
+          "maxLength": 1024,
+          "description": "【功能：Hub 镜像导入】样本已有的固定镜像引用，不接受可变标签"
+        }
+      },
+      "required": [
+        "image"
+      ]
+    },
     "DatasetImage": {
       "type": "object",
       "additionalProperties": false,
@@ -3243,19 +3213,8 @@
             },
             "config_schemas": {
               "type": "object",
-              "properties": {
-                "environment": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "scorer": {
-                  "type": "string",
-                  "minLength": 1
-                }
-              },
-              "required": [
-                "environment"
-              ],
+              "properties": {},
+              "required": [],
               "additionalProperties": false
             }
           },
@@ -3388,37 +3347,6 @@
             "properties": {
               "entrypoints": {
                 "required": [
-                  "scorer"
-                ]
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "config_schemas": {
-                "required": [
-                  "scorer"
-                ]
-              }
-            }
-          },
-          "else": {
-            "properties": {
-              "config_schemas": {
-                "not": {
-                  "required": [
-                    "scorer"
-                  ]
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "entrypoints": {
-                "required": [
                   "evaluation"
                 ]
               }
@@ -3466,12 +3394,6 @@
           "description": "【功能：组件包发布与安装】各角色接受的配置 schema；只声明实际存在的角色",
           "type": "object",
           "properties": {
-            "environment": {
-              "type": "string"
-            },
-            "scorer": {
-              "type": "string"
-            },
             "agent": {
               "type": "string"
             }

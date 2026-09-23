@@ -10,13 +10,13 @@
     "dataset_package": {
       "id": "datasets/swe-lite",
       "version": "1.0.1",
-      "digest": "sha256:d33ec9e94bd2f913d5eade450873d4f59c9b89224157b7cd7937e84e157580a6"
+      "digest": "sha256:3ee84776363f206453ef2d1e61fd122c4c15f937a1669a7f4c95df26671a810e"
     },
     "files": [
       {
         "uri": "fixture.json",
-        "digest": "sha256:b7b8debcfa08e2e94a56c81cf4adeab89a864f3665e348179dd24fbbec6188b3",
-        "size_bytes": 715,
+        "digest": "sha256:9daa4beb5996a428985340b7f6e9bdd177088ad0f3eb62c4de6b8d5656423511",
+        "size_bytes": 833,
         "media_type": "application/json"
       }
     ],

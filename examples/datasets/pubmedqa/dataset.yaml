@@ -1,0 +1,108 @@
+# 数据划分及完整样本数；代码包由发布命令指定。
+id: full-pubmedqa
+splits:
+- split: test
+  subset: ''
+  files:
+  - test.json
+  count: 500
+- split: train
+  subset: fold0
+  files:
+  - fold0-train.json
+  count: 450
+- split: dev
+  subset: fold0
+  files:
+  - fold0-dev.json
+  count: 50
+- split: train
+  subset: fold1
+  files:
+  - fold1-train.json
+  count: 450
+- split: dev
+  subset: fold1
+  files:
+  - fold1-dev.json
+  count: 50
+- split: train
+  subset: fold2
+  files:
+  - fold2-train.json
+  count: 450
+- split: dev
+  subset: fold2
+  files:
+  - fold2-dev.json
+  count: 50
+- split: train
+  subset: fold3
+  files:
+  - fold3-train.json
+  count: 450
+- split: dev
+  subset: fold3
+  files:
+  - fold3-dev.json
+  count: 50
+- split: train
+  subset: fold4
+  files:
+  - fold4-train.json
+  count: 450
+- split: dev
+  subset: fold4
+  files:
+  - fold4-dev.json
+  count: 50
+- split: train
+  subset: fold5
+  files:
+  - fold5-train.json
+  count: 450
+- split: dev
+  subset: fold5
+  files:
+  - fold5-dev.json
+  count: 50
+- split: train
+  subset: fold6
+  files:
+  - fold6-train.json
+  count: 450
+- split: dev
+  subset: fold6
+  files:
+  - fold6-dev.json
+  count: 50
+- split: train
+  subset: fold7
+  files:
+  - fold7-train.json
+  count: 450
+- split: dev
+  subset: fold7
+  files:
+  - fold7-dev.json
+  count: 50
+- split: train
+  subset: fold8
+  files:
+  - fold8-train.json
+  count: 450
+- split: dev
+  subset: fold8
+  files:
+  - fold8-dev.json
+  count: 50
+- split: train
+  subset: fold9
+  files:
+  - fold9-train.json
+  count: 450
+- split: dev
+  subset: fold9
+  files:
+  - fold9-dev.json
+  count: 50

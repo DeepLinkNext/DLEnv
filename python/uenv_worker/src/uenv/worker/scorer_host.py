@@ -34,13 +34,7 @@ class ScorerHost:
         with self._state_lock:
             if self.called or self.closed or params["dataset_package"] != self.component:
                 raise RpcError("SCORER_CALL_STATE_INVALID")
-        config, request = params["config"], params["request"]
-        model = self.package.get("scorer_config_model")
-        if config["schema_ref"] != (
-            model.__schema_id__ if model else "uenv://schemas/vnext/EmptyConfig"
-        ):
-            raise RpcError("SCORER_CONFIG_SCHEMA_MISMATCH")
-        self.registry.validate("TypedConfig", config)
+        request = params["request"]
         self.registry.validate("ScoreInput", request)
         values = {
             "task": task_from_wire(request["task"], self.package["input_model"]),
@@ -66,7 +60,7 @@ class ScorerHost:
         try:
             # 所有数据集走同一构造/调用路径，业务规则只在包内的 Scorer.score。
             scorer = self.package["scorer"](
-                config["data"], run_tests=self._run_tests,
+                run_tests=self._run_tests,
                 read_artifact=self._read_artifact, read_trajectory=self._read_trajectory,
             )
             self._remaining_timeout_ms()

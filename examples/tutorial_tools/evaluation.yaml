@@ -1,0 +1,54 @@
+# 工具接入验证：选择一条 GSM8K 样本，不用于全量评测。
+purpose: evaluation
+dataset:
+  id: full-gsm8k
+  revision: REPLACE_WITH_PUBLISHED_REVISION  # 替换为已发布数据的 sha256: 完整摘要
+  split: test
+  subset: ''
+  sample_ids: [REPLACE_WITH_SAMPLE_ID]  # 用 uenv data preview 查看并填写一个真实样本编号
+agent:
+  implementation:
+    id: agents/plain
+    version: 1.0.1
+  config:
+    history_policy: full
+    system_prompt: '先调用 add 计算 2+3，确认工具可用，再解答题目。需要整数加法时可继续使用 add；最终一行写 #### 数值。'
+tools:
+  - name: add                              # 模型调用名称
+    implementation:
+      id: tools/tutorial/tools/add         # 本页发布的独立工具
+      version: 0.1.0
+    config: {}                             # add 无固定配置项
+scoring:
+  enabled: true
+backend:
+  implementation:
+    id: backends/process
+    version: 1.0.0
+  resources:
+    cpu_cores: 1
+    memory_bytes: 2147483648                # 2 GiB
+    process_limit: 128
+    disk_bytes: 2147483648                  # 2 GiB
+model:
+  endpoint: http://127.0.0.1:9000/v1         # 改为 Worker 可访问的模型 API 地址
+  model_id: REPLACE_WITH_YOUR_MODEL         # 支持工具调用的模型名称
+  credential_ref: ''                        # 无 API Key 时留空，否则填写 Worker 中配置的凭据名称
+  source: real
+  generation:
+    temperature: 0
+    top_p: 1
+    max_output_tokens: 1024
+    stop: []
+  max_transport_retries: 0
+limits:
+  total_timeout_ms: 900000                  # 单条任务总预算，单位毫秒
+  finalize_reserve_ms: 240000               # 为评分与清理预留，包含在总预算内
+  max_generations: 8
+  max_tool_calls: 6
+  max_total_output_tokens: 8192
+retry:
+  max_attempts: 1
+  initial_backoff_ms: 500
+  max_backoff_ms: 5000
+trajectory_retention_days: 7

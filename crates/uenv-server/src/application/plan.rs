@@ -112,14 +112,7 @@ impl PlanResolver<'_> {
         {
             plan.insert("private_data".to_owned(), value.clone());
         }
-        for field in [
-            "purpose",
-            "model",
-            "limits",
-            "training",
-            "environment",
-            "scoring",
-        ] {
+        for field in ["purpose", "model", "limits", "training", "scoring"] {
             if let Some(value) = run.get(field) {
                 plan.insert(field.to_owned(), value.clone());
             }
@@ -130,29 +123,8 @@ impl PlanResolver<'_> {
             .ok_or_else(|| ControlError::new("MISSING_DATASET_PACKAGE"))?;
         let resolved_package =
             self.resolve_role(package, "environment", &mut selected, &mut required)?;
-        let metadata = self.catalog.get(package)?;
-        if metadata
-            .role_config_schemas
-            .get("environment")
-            .map(String::as_str)
-            != run
-                .pointer("/environment/schema_ref")
-                .and_then(Value::as_str)
-        {
-            return Err(ControlError::new("COMPONENT_CONFIG_SCHEMA_MISMATCH"));
-        }
         if run["scoring"]["enabled"] == true {
             self.resolve_role(package, "scorer", &mut selected, &mut required)?;
-            if metadata
-                .role_config_schemas
-                .get("scorer")
-                .map(String::as_str)
-                != run
-                    .pointer("/scoring/config/schema_ref")
-                    .and_then(Value::as_str)
-            {
-                return Err(ControlError::new("COMPONENT_CONFIG_SCHEMA_MISMATCH"));
-            }
         }
         let mut sample = json!({"task":task});
         if run["scoring"]["enabled"] == true {
@@ -179,13 +151,16 @@ impl PlanResolver<'_> {
             let requested = spec
                 .get("implementation")
                 .ok_or_else(|| ControlError::new("MISSING_COMPONENT_IMPLEMENTATION"))?;
-            let config_schema = spec
-                .pointer("/config/schema_ref")
-                .and_then(Value::as_str)
-                .ok_or_else(|| ControlError::new("INVALID_COMPONENT_CONFIG"))?;
-            let metadata = self.catalog.get(requested)?;
-            if metadata.role_config_schemas.get(role).map(String::as_str) != Some(config_schema) {
-                return Err(ControlError::new("COMPONENT_CONFIG_SCHEMA_MISMATCH"));
+            if role == "agent" {
+                let config_schema = spec
+                    .pointer("/config/schema_ref")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ControlError::new("INVALID_COMPONENT_CONFIG"))?;
+                let metadata = self.catalog.get(requested)?;
+                if metadata.role_config_schemas.get(role).map(String::as_str) != Some(config_schema)
+                {
+                    return Err(ControlError::new("COMPONENT_CONFIG_SCHEMA_MISMATCH"));
+                }
             }
             let resolved = self.resolve_role(requested, role, &mut selected, &mut required)?;
             resolved_spec.insert("implementation".to_owned(), resolved);

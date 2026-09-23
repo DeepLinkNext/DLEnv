@@ -145,7 +145,6 @@ impl<'a> EpisodeSupervisor<'a> {
             environment_host
                 .prepare(
                     &plan["dataset_package"],
-                    &plan["environment"],
                     &session,
                     environment_prepare_timeout_ms,
                 )
@@ -476,7 +475,6 @@ impl<'a> EpisodeSupervisor<'a> {
             self.schema,
             scorer_host,
             &plan["dataset_package"],
-            &plan["scoring"]["config"],
             &score_input,
             &mut scoring_context,
         );
@@ -558,7 +556,7 @@ mod artifact_access_tests {
         fn can_read_artifact(&self, reference: &Value) -> Result<bool> {
             Ok(self.own.as_ref() == Some(reference))
         }
-        fn prepare(&mut self, _: &Value, _: &Value, _: &Value, _: u64) -> Result<()> {
+        fn prepare(&mut self, _: &Value, _: &Value, _: u64) -> Result<()> {
             Ok(())
         }
         fn reset(&mut self, _: &Value, _: u64, _: u64) -> Result<Value> {

@@ -42,6 +42,11 @@ message HubPackageQuery {
   option (message_rule) = "{\"description\":\"【功能：Hub 组件查询】客户端提交组件版本引用；Hub 返回对应的不可变包清单，供 Server 锁定执行组件\",\"additionalProperties\":false}";
   optional ComponentRef implementation = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 组件查询】调用方填写组件 id、version 和可选 digest；Hub 用它定位并校验唯一包版本\"}"];
 }
+message HubImageImport {
+  option (message_rule) = "{\"additionalProperties\": false, \"description\": \"【功能：Hub 镜像导入】发布客户端从样本提取固定镜像引用；Hub 按服务配置的平台拉取并保存归档\"}";
+  optional string image = 1 [(required) = true, (field_rule) = "{\"pattern\": \"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$\", \"maxLength\": 1024, \"description\": \"【功能：Hub 镜像导入】样本已有的固定镜像引用，不接受可变标签\"}"];
+}
+
 message DatasetImage {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：数据集镜像发布】数据集固定镜像及其可导入归档；与样本文件共用 Hub 存储\"}";
   optional string image = 1 [(required) = true, (field_rule) = "{\"pattern\": \"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$\", \"maxLength\": 1024, \"description\": \"【功能：数据集镜像发布】样本 runtime.image 引用的固定镜像\"}"];

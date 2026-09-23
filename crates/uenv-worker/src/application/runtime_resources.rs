@@ -11,13 +11,15 @@ pub fn select_runtime(
     plan: &Value,
     manifest: &Value,
     native_profiles: &BTreeSet<String>,
+    default_profile: Option<&str>,
 ) -> Result<Option<Value>> {
     let backend = &plan["backend"];
-    if backend["config"]["schema_ref"] == "uenv://schemas/vnext/ProcessBackendConfig" {
+    if backend["implementation"]["id"] == "backends/process" {
         if plan.get("runtime").is_some() {
             return Err(ControlError::new("PROCESS_IMAGE_CONFLICT"));
         }
-        let profile = uenv_contracts::string(&backend["config"]["data"], "runtime_profile")?;
+        let profile =
+            default_profile.ok_or_else(|| ControlError::new("DEFAULT_PROCESS_PROFILE_REQUIRED"))?;
         if !native_profiles.contains(profile) {
             return Err(ControlError::new("NATIVE_PROFILE_NOT_VERIFIED"));
         }
@@ -49,60 +51,88 @@ mod tests {
     }
 
     #[test]
+    fn process_uses_explicit_worker_default_and_rejects_missing_selection() {
+        let mut settings: super::super::managed_executor::RuntimeSettings =
+            serde_json::from_value(json!({
+                "python":"/python", "role_python":"/python", "platform_rootfs":"/rootfs",
+                "session_directory":"/sessions", "default_process_profile":"second",
+                "process_profiles":{
+                    "first":{"rootfs":"/first","bubblewrap":"/bwrap","cgroup_parent":"/cgroup"},
+                    "second":{"rootfs":"/second","bubblewrap":"/bwrap","cgroup_parent":"/cgroup"}
+                }
+            }))
+            .unwrap();
+        let plan = json!({"backend":{"implementation":{"id":"backends/process"}}});
+        match engine(&settings, &plan).unwrap() {
+            Engine::Process {
+                profile_id, rootfs, ..
+            } => {
+                assert_eq!(profile_id, "second");
+                assert_eq!(rootfs, std::path::PathBuf::from("/second"));
+            }
+            _ => panic!("Expected Process"),
+        }
+        settings.default_process_profile = None;
+        assert!(engine(&settings, &plan).is_err());
+        settings.default_process_profile = Some("missing".into());
+        assert!(engine(&settings, &plan).is_err());
+    }
+
+    #[test]
     fn package_and_sample_defaults_are_selected_without_rewriting_the_plan() {
-        let mut plan = json!({"backend":{"config":{"schema_ref":"uenv://schemas/vnext/ContainerBackendConfig"}},"task":{}});
+        let mut plan = json!({"backend":{"implementation":{"id":"backends/docker"}},"task":{}});
         let manifest = json!({"runtime":image('a')});
         let profiles = BTreeSet::new();
         let before = plan.clone();
         assert_eq!(
-            select_runtime(&plan, &manifest, &profiles).unwrap(),
+            select_runtime(&plan, &manifest, &profiles, Some("native")).unwrap(),
             Some(image('a'))
         );
         assert_eq!(plan, before);
         plan["task"]["runtime"] = image('b');
         assert_eq!(
-            select_runtime(&plan, &manifest, &profiles).unwrap(),
+            select_runtime(&plan, &manifest, &profiles, Some("native")).unwrap(),
             Some(image('b'))
         );
         plan["runtime"] = image('c');
         assert_eq!(
-            select_runtime(&plan, &manifest, &profiles).unwrap(),
+            select_runtime(&plan, &manifest, &profiles, Some("native")).unwrap(),
             Some(image('c'))
         );
     }
 
     #[test]
     fn missing_or_mutable_container_resources_fail_before_launch() {
-        let mut plan = json!({"backend":{"config":{"schema_ref":"uenv://schemas/vnext/ContainerBackendConfig"}},"task":{}});
+        let mut plan = json!({"backend":{"implementation":{"id":"backends/docker"}},"task":{}});
         assert_eq!(
-            select_runtime(&plan, &json!({}), &BTreeSet::new())
+            select_runtime(&plan, &json!({}), &BTreeSet::new(), None)
                 .unwrap_err()
                 .code,
             "MISSING_IMAGE"
         );
         plan["runtime"] = json!({"image":"example/task:latest"});
-        assert!(select_runtime(&plan, &json!({}), &BTreeSet::new()).is_err());
+        assert!(select_runtime(&plan, &json!({}), &BTreeSet::new(), None).is_err());
     }
 
     #[test]
     fn process_backend_ignores_package_images_but_requires_verified_profile() {
-        let mut plan = json!({"backend":{"config":{"schema_ref":"uenv://schemas/vnext/ProcessBackendConfig","data":{"runtime_profile":"native"}}},"task":{"runtime":image('b')}});
+        let mut plan = json!({"backend":{"implementation":{"id":"backends/process"}},"task":{"runtime":image('b')}});
         let manifest = json!({"runtime":image('a')});
         assert_eq!(
-            select_runtime(&plan, &manifest, &BTreeSet::new())
+            select_runtime(&plan, &manifest, &BTreeSet::new(), Some("native"))
                 .unwrap_err()
                 .code,
             "NATIVE_PROFILE_NOT_VERIFIED"
         );
         let profiles = BTreeSet::from(["native".to_owned()]);
         assert!(
-            select_runtime(&plan, &manifest, &profiles)
+            select_runtime(&plan, &manifest, &profiles, Some("native"))
                 .unwrap()
                 .is_none()
         );
         plan["runtime"] = image('c');
         assert_eq!(
-            select_runtime(&plan, &manifest, &profiles)
+            select_runtime(&plan, &manifest, &profiles, Some("native"))
                 .unwrap_err()
                 .code,
             "PROCESS_IMAGE_CONFLICT"
@@ -114,11 +144,7 @@ use uenv_runtime::backends::{Engine, HostIsolation};
 pub fn engine(settings: &super::managed_executor::RuntimeSettings, plan: &Value) -> Result<Engine> {
     match string(&plan["backend"]["implementation"], "id")? {
         "backends/process" => {
-            let id = string(&plan["backend"]["config"]["data"], "runtime_profile")?;
-            let p = settings
-                .process_profiles
-                .get(id)
-                .ok_or_else(|| ControlError::new("PROCESS_PROFILE_NOT_INSTALLED"))?;
+            let (id, p) = settings.default_process()?;
             Ok(Engine::Process {
                 profile_id: id.into(),
                 rootfs: p.rootfs.clone(),
@@ -157,35 +183,3 @@ pub fn engine(settings: &super::managed_executor::RuntimeSettings, plan: &Value)
     }
 }
 use uenv_contracts::string;
-
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PreparedFile {
-    reference: Value,
-    path: std::path::PathBuf,
-}
-
-pub fn install_files(root: &std::path::Path, prepared: &[PreparedFile]) -> Result<()> {
-    use uenv_common::{ports::FileStore, storage::LocalFileStore};
-    use std::io::Read;
-    let files = LocalFileStore::open(root)?;
-    for file in prepared {
-        if files.object_exists(&file.reference)? {
-            drop(files.open_reader(&file.reference)?);
-            continue;
-        }
-        let mut input = std::fs::File::open(&file.path)
-            .map_err(|_| ControlError::new("DATASET_RESOURCE_UNREADABLE"))?;
-        let mut upload = files.begin_upload(&file.reference)?;
-        let mut buffer = [0u8; 65536];
-        loop {
-            let size = input.read(&mut buffer)
-                .map_err(|_| ControlError::new("DATASET_RESOURCE_UNREADABLE"))?;
-            if size == 0 { break; }
-            upload.write_chunk(&buffer[..size])?;
-        }
-        upload.finish()?;
-    }
-    Ok(())
-}

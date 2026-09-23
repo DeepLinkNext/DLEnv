@@ -19,7 +19,7 @@ def main() -> None:
     parser.add_argument("--directory", type=Path, default=Path(os.environ.get("UENV_HOME", ".")))
     args = parser.parse_args()
     home = args.directory.expanduser().resolve(strict=True)
-    run = yaml.safe_load((home / "config/run.yaml").read_text(encoding="utf-8"))
+    run = yaml.safe_load((home / "config/evaluation.yaml").read_text(encoding="utf-8"))
     results = home / "results"
     results.mkdir(parents=True, exist_ok=True)
     output = results / "evaluation-python.jsonl"
@@ -33,7 +33,7 @@ def main() -> None:
         prepared = client.prepare_hub(run, hub=hub, seed=0)
         print("run_id:", prepared["run_spec"]["run_id"])
         summary = client.evaluate_prepared(
-            prepared, batch_size=100, output=output, timeout=600
+            prepared, batch_size=100, output=output
         )
         print(json.dumps(summary, ensure_ascii=False, indent=2))
 

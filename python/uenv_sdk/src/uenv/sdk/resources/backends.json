@@ -7,9 +7,7 @@
     "roles": [
       "backend"
     ],
-    "role_config_schemas": {
-      "backend": "uenv://schemas/vnext/ProcessBackendConfig"
-    },
+    "role_config_schemas": {},
     "required_capabilities": [],
     "task_schemas": [],
     "private_schemas": [],
@@ -25,9 +23,7 @@
     "roles": [
       "backend"
     ],
-    "role_config_schemas": {
-      "backend": "uenv://schemas/vnext/ContainerBackendConfig"
-    },
+    "role_config_schemas": {},
     "required_capabilities": [],
     "task_schemas": [],
     "private_schemas": [],
@@ -43,9 +39,7 @@
     "roles": [
       "backend"
     ],
-    "role_config_schemas": {
-      "backend": "uenv://schemas/vnext/ContainerBackendConfig"
-    },
+    "role_config_schemas": {},
     "required_capabilities": [],
     "task_schemas": [],
     "private_schemas": [],

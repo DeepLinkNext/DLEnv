@@ -1,4 +1,5 @@
 """Independent tools use the same decorator as dataset-owned tools."""
+
 from uenv.sdk import Observation, UEnvModel, text_part
 from uenv.sdk.tools import tool
 

@@ -72,15 +72,17 @@ class HubClient:
             )
             response = conn.getresponse()
             if not 200 <= response.status < 300:
-                if path == "/data/samples" and response.status == 422:
-                    raw = response.read(8193)
-                    try:
-                        error = json.loads(raw).get("error", {}) if len(raw) <= 8192 else {}
-                    except (ValueError, AttributeError):
-                        error = {}
-                    if isinstance(error, dict) and error.get("message") == "SAMPLE_RESPONSE_TOO_LARGE":
-                        raise _SampleResponseTooLarge("HUB_HTTP_422: SAMPLE_RESPONSE_TOO_LARGE")
-                raise ValueError(f"HUB_HTTP_{response.status}")
+                raw = response.read(8193)
+                try:
+                    payload = json.loads(raw) if len(raw) <= 8192 else {}
+                    error = payload.get("error", {}) if isinstance(payload, dict) else {}
+                except ValueError:
+                    error = {}
+                message = error.get("message", "") if isinstance(error, dict) else ""
+                if path == "/data/samples" and response.status == 422 and message == "SAMPLE_RESPONSE_TOO_LARGE":
+                    raise _SampleResponseTooLarge("HUB_HTTP_422: SAMPLE_RESPONSE_TOO_LARGE")
+                detail = ": " + message if isinstance(message, str) and message else ""
+                raise ValueError(f"HUB_HTTP_{response.status}{detail}")
             return conn, response
         except BaseException:
             conn.close()
@@ -220,6 +222,15 @@ class HubClient:
             "artifacts": [deepcopy(reference) for reference in artifacts],
         }
         return self.publish_data_manifest(manifest)
+
+    def import_image(self, image):
+        request = {"image": image}
+        SchemaRegistry.bundled().validate("HubImageImport", request)
+        result = self._json("/images/import", request, timeout=max(self.publication_timeout, 3700))
+        SchemaRegistry.bundled().validate("DatasetImage", result)
+        if result["image"] != image:
+            raise ValueError("Hub image identity mismatch")
+        return result
 
     def publish_data_manifest(self, manifest):
         SchemaRegistry.bundled().validate("HubDataManifest", manifest)

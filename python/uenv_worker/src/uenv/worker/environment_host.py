@@ -37,20 +37,8 @@ class EnvironmentHost:
             self.session = SandboxSession(params["session"], "/workspace")
         if params["session"] != self.session.identity:
             raise RpcError("ENVIRONMENT_SESSION_MISMATCH")
-        config = params["environment"]
-        expected = self.package.get("environment_config_model")
-        expected = (
-            expected.__schema_id__
-            if expected
-            else self.package["declaration"]["models"].get(
-                "environment_config", "uenv://schemas/vnext/EmptyConfig"
-            )
-        )
-        if config["schema_ref"] != expected:
-            raise RpcError("ENVIRONMENT_CONFIG_SCHEMA_MISMATCH")
-        self.registry.validate("TypedConfig", config)
         self.environment = self.package["environment"](
-            config["data"], session=self.session, artifacts=self.artifacts
+            session=self.session, artifacts=self.artifacts
         )
 
     def reset(self, params):

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/swe-smith/1.0.1/SweSmithPrivateData",
+  "$id": "uenv://packages/datasets/swe-smith/1.0.2/SweSmithPrivateData",
   "title": "SweSmithPrivateData",
   "description": "Scorer-only SWE-smith tests.",
   "type": "object",

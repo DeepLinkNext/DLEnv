@@ -284,7 +284,11 @@ def configuration_settings(release, home, settings):
                 raise ValueError(f"Invalid worker.yaml resource_capacity.{key}")
         if "components" not in worker or any(key in worker for key in ("catalog",)):
             raise ValueError("worker.yaml must declare components, not an installation index")
-        profile = worker["runtime"]["process_profiles"]["tutorial"]
+        runtime = worker["runtime"]
+        profile_id = runtime.get("default_process_profile")
+        profile = runtime["process_profiles"].get(profile_id)
+        if profile is None:
+            raise ValueError("worker.yaml must select an installed default_process_profile")
         # Discard old command-line-derived journal fields during maintenance.
         for key in ("cpu", "memory_gib", "disk_gib", "process_limit"):
             settings.pop(key, None)

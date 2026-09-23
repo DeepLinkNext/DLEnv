@@ -9,7 +9,17 @@ import subprocess
 import urllib.parse
 import urllib.request
 
-from uenv.sdk import DatasetAdapter
+def source_rows(path):
+    """Read official materials outside the UEnv publication environment."""
+    if Path(path).suffix.lower() == ".parquet":
+        import pyarrow.parquet as parquet
+        for batch in parquet.ParquetFile(path).iter_batches():
+            yield from batch.to_pylist()
+    else:
+        with Path(path).open(encoding="utf-8") as stream:
+            for line in stream:
+                if line.strip():
+                    yield json.loads(line)
 
 
 def resolve_image(image):
@@ -53,7 +63,7 @@ def prepare_source(paths, *, source_revision, output):
     repositories = {}
     accepted = excluded = 0
     for path in paths:
-        for row in DatasetAdapter.read_rows(path):
+        for row in source_rows(path):
             if not isinstance(row.get("problem_statement"), str) or not row["problem_statement"].strip():
                 excluded += 1
                 continue

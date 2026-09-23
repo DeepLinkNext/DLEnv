@@ -12,7 +12,7 @@ data/
         parser.py
 ```
 
-使用统一 `uenv data publish --source data/test-00000-of-00001.parquet` 入口，并填写包目录、数据身份和 Hub 连接参数。`SweProAdapter.read_rows()` 读取配套脚本，`normalize()` 将它们和测试补丁一起保存为私有附件。Hub 保存标准样本和附件；Worker 不读取上述本地目录。
+先发布代码并保存固定引用，在数据目录的 `dataset.yaml` 声明原始文件，再执行 `uenv data publish 数据目录 --package 代码引用.json`。`SweProAdapter.read_rows()` 读取配套脚本，`normalize()` 将它们和测试补丁一起保存为私有附件。Hub 保存标准样本和附件；Worker 不读取上述本地目录。
 
 测试脚本负责执行项目测试，解析脚本负责把项目日志转换为官方测试名及状态。评分时只用 Agent 的候选补丁，参考补丁不会应用。官方脚本中的 `/app` 在独立评分环境内映射到 `/workspace/repo`，避免误测镜像中的原始仓库。
 

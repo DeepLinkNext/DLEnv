@@ -40,7 +40,8 @@ message Resources {
 message BackendSpec {
   option (message_rule) = "{\"description\":\"【功能：执行后端选择】由用户明确选择的任务后端；不读取数据集名称做选择\",\"additionalProperties\":false}";
   optional ComponentRef implementation = 1 [json_name = "implementation", (required) = true, (field_rule) = "{\"description\":\"【功能：执行后端选择】用户填写 Process 或 Container 后端组件版本；Server 校验后锁定实际实现\"}"];
-  optional TypedConfig config = 2 [json_name = "config", (required) = true, (field_rule) = "{\"description\":\"【功能：执行后端选择】用户填写后端参数；Bridge 按后端 schema 校验，Worker 创建 Backend 时读取\"}"];
+  reserved 2;
+  reserved "config";
   optional Resources resources = 3 [json_name = "resources", (required) = true, (field_rule) = "{\"default\":{},\"description\":\"【功能：执行后端选择】用户填写单个 episode 的资源上限；Server 用于放置，Worker 和 Backend 用于执行限制\"}"];
 }
 
@@ -88,9 +89,11 @@ message RetryPolicy {
 }
 
 message ScoringSpec {
-  option (message_rule) = "{\"description\":\"【功能：评分开关与参数】用户决定是否调用数据集包内 Scorer；不能另选评分包\",\"additionalProperties\":false,\"allOf\":[{\"if\":{\"properties\":{\"enabled\":{\"const\":true}}},\"then\":{\"required\":[\"config\"]},\"else\":{\"not\":{\"required\":[\"config\"]}}}]}";
+  option (message_rule) = "{\"description\":\"【功能：评分开关】用户决定是否调用数据集包内 Scorer\",\"additionalProperties\":false}";
   optional bool enabled = 1 [json_name = "enabled", (required) = true, (field_rule) = "{\"description\":\"【功能：评分开关与参数】用户必填；Server 校验包内评分入口，Worker 据此决定是否创建 ScorerHost\"}"];
-  optional TypedConfig config = 2 [json_name = "config", (field_rule) = "{\"description\":\"【功能：评分开关与参数】启用时由包内 scorer_config 模型补值并校验；关闭时禁止填写\"}"];
+  reserved 2;
+  reserved "config";
+
 }
 
 message RunSpec {
@@ -99,10 +102,11 @@ message RunSpec {
   optional string run_id = 2 [json_name = "run_id", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string purpose = 3 [json_name = "purpose", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】结果用途；不决定评分算法\",\"enum\":[\"evaluation\",\"training\",\"trajectory_collection\"]}"];
   optional ComponentRef dataset_package = 4 [json_name = "dataset_package", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户唯一的数据集代码包选择；Adapter、Environment 和 Scorer 来自同一包版本\"}"];
-  optional TypedConfig environment = 5 [json_name = "environment", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】包内 Environment 的参数；不含实现选择\"}"];
+  reserved 5;
+  reserved "environment";
   optional ComponentSpec agent = 6 [json_name = "agent", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】智能体实现与参数；不提供 Agent 池或 placement；按 agent 角色校验接口和配置\"}"];
   repeated ToolBinding tools = 7 [json_name = "tools", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】完整显式工具绑定；空数组要求实际无模型可见工具，不兼容的 Agent 必须拒绝\"}"];
-  optional ScoringSpec scoring = 8 [json_name = "scoring", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户填写是否评分及评分参数；Server 校验，Worker 据此决定是否调用包内 Scorer\"}"];
+  optional ScoringSpec scoring = 8 [json_name = "scoring", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户填写是否评分；Server 校验，Worker 据此决定是否调用包内 Scorer\"}"];
   optional BackendSpec backend = 9 [json_name = "backend", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户填写后端实现、参数和资源上限；Server 调度后由 Worker 创建该后端\"}"];
   optional ModelSpec model = 10 [json_name = "model", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户填写模型端点、身份和生成参数；Worker 统一通过 ModelProvider 调用\"}"];
   optional Limits limits = 11 [json_name = "limits", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户填写 episode 的时间和次数预算；Server 与 Worker 共同执行这些限制\"}"];

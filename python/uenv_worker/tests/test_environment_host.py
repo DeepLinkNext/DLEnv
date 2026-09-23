@@ -31,7 +31,7 @@ class EnvironmentHostTests(unittest.TestCase):
 
     def prepare(self):
         self.host.prepare({"dataset_package": self.plan["dataset_package"],
-                           "session": self.session.identity, "environment": self.plan["environment"]})
+                           "session": self.session.identity})
 
     def reset(self, timeout=1000):
         return self.host.reset({"task": self.plan["task"], "seed": 42, "remaining_timeout_ms": timeout})
@@ -57,7 +57,7 @@ class EnvironmentHostTests(unittest.TestCase):
         self.assertEqual(calls[0][1:], (42, self.session, self.artifacts))
         self.assertEqual(result["content"], [text_part(calls[0][0])])
         self.assertFalse(hasattr(self.host, "context"))
-        for name in ("context", "seed", "task", "deadline", "registry"):
+        for name in ("config", "context", "seed", "task", "deadline", "registry"):
             self.assertFalse(hasattr(self.host.environment, name))
         with self.assertRaisesRegex(Exception, "TOOLS_NOT_FROZEN"):
             self.host.state_snapshot({"remaining_timeout_ms": 1000})
@@ -98,6 +98,18 @@ class EnvironmentHostTests(unittest.TestCase):
                 return Observation()
 
         self.package["environment"] = LegacyEnvironment
+        with self.assertRaises(TypeError):
+            validate_author_package(self.package)
+
+    def test_environment_constructor_no_longer_accepts_run_configuration(self):
+        class ConfiguredEnvironment(Environment):
+            def __init__(self, config, *, session, artifacts):
+                super().__init__(session=session, artifacts=artifacts)
+
+            def reset(self, task, *, seed):
+                return Observation()
+
+        self.package["environment"] = ConfiguredEnvironment
         with self.assertRaises(TypeError):
             validate_author_package(self.package)
 

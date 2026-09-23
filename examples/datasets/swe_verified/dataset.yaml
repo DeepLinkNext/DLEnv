@@ -1,0 +1,8 @@
+# 数据划分及完整样本数；代码包由发布命令指定。
+id: full-swe-verified
+splits:
+- split: test
+  subset: ''
+  files:
+  - data/test-00000-of-00001.parquet
+  count: 500

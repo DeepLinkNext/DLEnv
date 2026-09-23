@@ -64,28 +64,19 @@ def expand_run(public_run: dict, index: dict, registry=None) -> dict:
         registry.validate(schema_ref, value)
         return {"schema_ref": schema_ref, "data": value}
 
-    dataset = select(run["dataset_package"], "environment")
-    run["environment"] = config(
-        dataset["role_config_schemas"]["environment"], run.get("environment", {})
-    )
+    select(run["dataset_package"], "environment")
     scoring = run.get("scoring")
     if not isinstance(scoring, dict) or type(scoring.get("enabled")) is not bool:
         raise ValueError("scoring.enabled must be an explicit boolean")
-    if set(scoring) - {"enabled", "config"}:
-        raise ValueError("scoring accepts enabled and config only")
+    if set(scoring) != {"enabled"}:
+        raise ValueError("scoring accepts enabled only")
     if scoring["enabled"]:
         select(run["dataset_package"], "scorer")
-        scoring["config"] = config(
-            dataset["role_config_schemas"]["scorer"], scoring.get("config", {})
-        )
-    elif "config" in scoring:
-        raise ValueError("scoring.config is forbidden when scoring is disabled")
-    for role in ("agent", "backend"):
-        reference = run[role]["implementation"]
-        component = select(reference, role)
-        run[role]["config"] = config(
-            component["role_config_schemas"][role], run[role].get("config", {})
-        )
+    component = select(run["agent"]["implementation"], "agent")
+    run["agent"]["config"] = config(
+        component["role_config_schemas"]["agent"], run["agent"].get("config", {})
+    )
+    select(run["backend"]["implementation"], "backend")
     names = set()
     for binding in run["tools"]:
         if binding["name"] in names:

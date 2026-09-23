@@ -27,6 +27,7 @@ pub fn router(state: AppState) -> Router {
         .route("/packages/publish", post(publish_package))
         .route("/packages/resolve", post(package))
         .route("/data/publish", post(publish_data))
+        .route("/images/import", post(import_image))
         .route("/data/resolve", post(data))
         .route("/data/samples", post(samples))
         .route("/files/read", post(file))
@@ -65,6 +66,9 @@ async fn publish_package(
 }
 async fn package(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
     Ok(Json(s.registry.package(&v).await?))
+}
+async fn import_image(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+    Ok(Json(s.registry.import_image(&v, &s.config.images).await?))
 }
 async fn publish_data(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
     Ok(Json(s.registry.publish_data(v).await?))

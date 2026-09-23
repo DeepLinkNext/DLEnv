@@ -1,0 +1,13 @@
+# 数据划分及完整样本数；代码包由发布命令指定。
+id: full-swe-lite
+splits:
+- split: dev
+  subset: ''
+  files:
+  - data/dev-00000-of-00001.parquet
+  count: 23
+- split: test
+  subset: ''
+  files:
+  - data/test-00000-of-00001.parquet
+  count: 300

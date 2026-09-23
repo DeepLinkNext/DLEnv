@@ -119,6 +119,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{{\"worker_health\":\"serving\"}}");
         return Ok(());
     }
+    if !config.runtime.process_profiles.is_empty()
+        || config.runtime.default_process_profile.is_some()
+    {
+        config.runtime.default_process()?;
+    }
     let mut names = vec![];
     if !config.runtime.process_profiles.is_empty() {
         names.push("process");
@@ -153,10 +158,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Own the node before preparing components; a second process cannot mutate
     // this Worker's package cache while an existing process still runs tasks.
-    let _database_lock = if probe { None } else {
-        let file = std::fs::OpenOptions::new().create(true).truncate(false)
-            .read(true).write(true).open(config.database.with_extension("lock"))?;
-        file.try_lock().map_err(|_| "Worker database is already owned by another process")?;
+    let _database_lock = if probe {
+        None
+    } else {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(config.database.with_extension("lock"))?;
+        file.try_lock()
+            .map_err(|_| "Worker database is already owned by another process")?;
         Some(file)
     };
     let metadata = uenv_common::catalog_loader::metadata_request(
@@ -168,10 +180,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let installation: InstalledCatalog = serde_json::from_value(metadata["metadata"].clone())?;
     config.runtime.component_packages = serde_json::from_value(metadata["packages"].clone())?;
-    let images: Vec<uenv_runtime::images::PreparedImage> = serde_json::from_value(metadata["images"].clone())?;
+    let images: Vec<uenv_runtime::images::PreparedImage> =
+        serde_json::from_value(metadata["images"].clone())?;
     for image in images {
-        if let Some(existing) = config.runtime.prepared_images.iter_mut().find(|entry|
-            entry.backend_id == image.backend_id && entry.image == image.image)
+        if let Some(existing) = config
+            .runtime
+            .prepared_images
+            .iter_mut()
+            .find(|entry| entry.backend_id == image.backend_id && entry.image == image.image)
         {
             if existing.archive.is_some() && existing.archive != image.archive {
                 return Err("Conflicting configured and published image archives".into());
@@ -181,8 +197,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.runtime.prepared_images.push(image);
         }
     }
-    let resource_files: Vec<uenv_worker::application::runtime_resources::PreparedFile> =
-        serde_json::from_value(metadata["files"].clone())?;
     if probe {
         uenv_worker::bootstrap::probe_runtime(&config.runtime)?;
         println!(
@@ -197,7 +211,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    uenv_worker::application::runtime_resources::install_files(&config.files, &resource_files)?;
     uenv_worker::bootstrap::probe_components(&config.runtime)?;
     let termination = uenv_common::termination_signal::signal()?;
     let (schema, components) = installation.resolve()?;
@@ -404,11 +417,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     loop {
                         match drain.is_drained() {
                             Ok(true) => break,
-                            Ok(false) => {},
+                            Ok(false) => {}
                             Err(error) => eprintln!("Worker drain check: {error}"),
                         }
                         if ticks % 300 == 0 {
-                            eprintln!("Worker restart waiting for tasks, cleanup and result delivery");
+                            eprintln!(
+                                "Worker restart waiting for tasks, cleanup and result delivery"
+                            );
                         }
                         ticks += 1;
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -509,7 +524,7 @@ mod tests {
             "components":{},
             "epoch":1,"capacity":1,"capabilities":[],"resource_capacity":{},
             "runtime":{"python":"/usr/bin/python3", "role_python":"/usr/bin/python3", "platform_rootfs":"/runtime",
-                "session_directory":"/data/sessions", "process_profiles":{"default":{"rootfs":"/task","bubblewrap":"/usr/bin/bwrap"}},
+                "session_directory":"/data/sessions", "default_process_profile":"default", "process_profiles":{"default":{"rootfs":"/task","bubblewrap":"/usr/bin/bwrap"}},
                 "docker":{"executable":"/bin/docker","socket":"/run/docker.sock","bubblewrap":"/usr/bin/bwrap"},
                 "podman":{"executable":"/bin/podman","bubblewrap":"/usr/bin/bwrap"}}
         });

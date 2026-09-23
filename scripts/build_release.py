@@ -189,13 +189,14 @@ def main(argv=None):
                         ignore=shutil.ignore_patterns("__pycache__"))
         # Dataset examples load these author packages relative to the release
         # root, both to build publications and to explain their implementation.
-        shutil.copytree(
-            ROOT / "packages/datasets", stage / "packages/datasets",
-            ignore=shutil.ignore_patterns(
-                "build", "dist", "*.egg-info", "__pycache__", "*.pyc",
-                ".pytest_cache", ".venv",
-            ),
-        )
+        for family in ("datasets", "tools"):
+            shutil.copytree(
+                ROOT / "packages" / family, stage / "packages" / family,
+                ignore=shutil.ignore_patterns(
+                    "build", "dist", "*.egg-info", "__pycache__", "*.pyc",
+                    ".pytest_cache", ".venv",
+                ),
+            )
         shutil.copy2(
             ROOT / "docs/development/unified_migration.md",
             stage / "docs/unified_migration.md",

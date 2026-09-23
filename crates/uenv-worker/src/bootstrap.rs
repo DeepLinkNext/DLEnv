@@ -6,49 +6,56 @@ use std::path::{Path, PathBuf};
 use uenv_contracts::{ControlError, Result};
 
 /// Use the production driver, quotas and cleanup before advertising tutorial.
-pub fn probe_runtime(settings: &crate::application::managed_executor::RuntimeSettings) -> Result<()> {
+pub fn probe_runtime(
+    settings: &crate::application::managed_executor::RuntimeSettings,
+) -> Result<()> {
     probe(settings, true)
 }
 
 /// Validate selected role imports before advertising any component on startup.
-pub fn probe_components(settings: &crate::application::managed_executor::RuntimeSettings) -> Result<()> {
+pub fn probe_components(
+    settings: &crate::application::managed_executor::RuntimeSettings,
+) -> Result<()> {
     if settings.component_packages.is_empty() {
         return Ok(());
     }
     probe(settings, false)
 }
 
-fn probe(settings: &crate::application::managed_executor::RuntimeSettings, network: bool) -> Result<()> {
+fn probe(
+    settings: &crate::application::managed_executor::RuntimeSettings,
+    network: bool,
+) -> Result<()> {
     crate::application::package_installation::verified_packages(
         &settings.platform_rootfs,
         &settings.component_packages,
     )?;
     use uenv_runtime::backends::{Engine, LinuxBackend};
     use uenv_runtime::ports::Backend;
-    let profile = settings
-        .process_profiles
-        .get("tutorial")
-        .or_else(|| settings.process_profiles.values().next())
-        .cloned()
-        .or_else(|| {
-            settings.docker.as_ref().map(|driver| {
-                crate::application::managed_executor::ProcessProfile {
-                    rootfs: settings.platform_rootfs.clone(),
-                    bubblewrap: driver.bubblewrap.clone(),
-                    cgroup_parent: driver.cgroup_parent.clone(),
-                }
-            })
+    let profile = if settings.process_profiles.is_empty() {
+        None
+    } else {
+        Some(settings.default_process()?.1.clone())
+    }
+    .or_else(|| {
+        settings.docker.as_ref().map(|driver| {
+            crate::application::managed_executor::ProcessProfile {
+                rootfs: settings.platform_rootfs.clone(),
+                bubblewrap: driver.bubblewrap.clone(),
+                cgroup_parent: driver.cgroup_parent.clone(),
+            }
         })
-        .or_else(|| {
-            settings.podman.as_ref().map(|driver| {
-                crate::application::managed_executor::ProcessProfile {
-                    rootfs: settings.platform_rootfs.clone(),
-                    bubblewrap: driver.bubblewrap.clone(),
-                    cgroup_parent: driver.cgroup_parent.clone(),
-                }
-            })
+    })
+    .or_else(|| {
+        settings.podman.as_ref().map(|driver| {
+            crate::application::managed_executor::ProcessProfile {
+                rootfs: settings.platform_rootfs.clone(),
+                bubblewrap: driver.bubblewrap.clone(),
+                cgroup_parent: driver.cgroup_parent.clone(),
+            }
         })
-        .ok_or_else(|| ControlError::new("COMPONENT_PROBE_ISOLATION_REQUIRED"))?;
+    })
+    .ok_or_else(|| ControlError::new("COMPONENT_PROBE_ISOLATION_REQUIRED"))?;
     let mut backend = LinuxBackend::new(
         Engine::Process {
             profile_id: "tutorial".into(),
@@ -64,7 +71,6 @@ fn probe(settings: &crate::application::managed_executor::RuntimeSettings, netwo
     )?;
     let result = (|| {
         backend.open(&json!({"implementation":{"id":"backends/process"},
-            "config":{"data":{"runtime_profile":"tutorial"}},
             "resources":{"cpu_cores":1,"memory_bytes":536870912,"process_limit":64,"disk_bytes":16777216}}), None, true, 90000)?;
         let mut program = "import pathlib,socket; import uenv.worker.task_host,mcp,uvicorn; from uenv.sdk import SchemaRegistry; SchemaRegistry.bundled(); p=pathlib.Path('/workspace/deployment-probe'); p.write_text('ok'); assert p.read_text()=='ok'; p.unlink()".to_owned();
         if network {

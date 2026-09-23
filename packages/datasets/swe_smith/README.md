@@ -22,7 +22,7 @@ python -m swe_smith.prepare_source data/*.parquet \
 
 准备工具读取官方仓库的任务分支提交和 Docker Hub 镜像摘要，不下载镜像、不启动容器。锁文件由工具填写，Adapter 读取其中的 `repositories[].commits` 和 `repositories[].images`，写入标准任务的 `base_commit` 和 `runtime.image`。来源版本、子集名称和样本计数只用于说明与核对，不替代 RunSpec。
 
-然后使用统一 `uenv data publish --package ... --dataset ... --source ...`，为 11 个 Parquet 分别重复提供 `--source`。Hub 保存标准 JSONL；Worker 不再读取锁文件或原始 Parquet。
+先用 `uenv package publish` 发布本包并保存引用；数据目录的 `dataset.yaml` 列出 11 个 Parquet，再执行 `uenv data publish 数据目录 --package 代码引用.json`。Hub 保存标准 JSONL；Worker 不再读取锁文件或原始 Parquet。
 
 ## 任务与评分
 

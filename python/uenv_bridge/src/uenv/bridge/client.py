@@ -551,18 +551,21 @@ class UEnvClient:
         )
 
     def iter_results(self, prepared, *, timeout=600, poll_interval=0.2, stop_event=None):
-        """Yield durable terminal results as ready; closing this iterator does not cancel."""
-        if timeout <= 0 or poll_interval <= 0:
+        """Yield terminal results; timeout=None waits until completion or interruption.
+
+        Closing this iterator does not cancel execution. Individual RPCs remain bounded.
+        """
+        if (timeout is not None and timeout <= 0) or poll_interval <= 0:
             raise ValueError("wait limits must be positive")
         request = deepcopy(prepared)
         self.registry.validate("BatchRequest", request)
         pending = {e["episode_id"]: e for e in request["episodes"]}
-        deadline = time.monotonic() + timeout
+        deadline = None if timeout is None else time.monotonic() + timeout
         cursor = 0
         while pending:
             if stop_event is not None and stop_event.is_set():
                 raise InterruptedError("Result reader stopped")
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("Result wait timed out; execution was not cancelled")
             for event in self.results(
                 request["run_spec"]["run_id"], after_sequence=cursor
@@ -581,7 +584,7 @@ class UEnvClient:
                     del pending[result["episode_id"]]
                     yield result
             if pending:
-                delay = min(poll_interval, max(0, deadline - time.monotonic()))
+                delay = poll_interval if deadline is None else min(poll_interval, max(0, deadline - time.monotonic()))
                 (stop_event.wait if stop_event is not None else time.sleep)(delay)
 
     def wait(self, prepared, *, timeout=600, poll_interval=0.2, stop_event=None):

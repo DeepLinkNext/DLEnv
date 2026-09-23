@@ -7,10 +7,7 @@
     "scorer": "scitab.scorer:ScitabScorer"
   },
   "task_schema": "uenv://packages/datasets/scitab/1.0.1/ScitabInput",
-  "config_schemas": {
-    "environment": "uenv://schemas/vnext/EmptyConfig",
-    "scorer": "uenv://schemas/vnext/EmptyConfig"
-  },
+  "config_schemas": {},
   "internet_access": false,
   "required_capabilities": [],
   "artifacts": [],

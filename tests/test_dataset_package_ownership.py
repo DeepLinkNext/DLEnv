@@ -13,13 +13,37 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DatasetPackageOwnership(unittest.TestCase):
+    def test_removed_environment_config_declaration_and_manifest_are_rejected(self):
+        from copy import deepcopy
+        declaration = deepcopy(load_package(ROOT / "packages/datasets/gsm8k")["declaration"])
+        declaration["models"]["environment_config"] = "uenv://schemas/vnext/EmptyConfig"
+        with self.assertRaises(ValueError):
+            validate_declaration(declaration)
+        manifest = json.loads((ROOT / "tests/fixtures/contracts/packages/gsm8k/manifest.json").read_text())
+        registry = SchemaRegistry.bundled()
+        registry.validate("PackageManifest", manifest)
+        manifest["config_schemas"]["environment"] = "uenv://schemas/vnext/EmptyConfig"
+        with self.assertRaises(Exception):
+            registry.validate("PackageManifest", manifest)
+
+    def test_removed_scorer_configuration_is_rejected(self):
+        from copy import deepcopy
+        declaration = deepcopy(load_package(ROOT / "packages/datasets/gsm8k")["declaration"])
+        declaration["models"]["scorer_config"] = "uenv://schemas/vnext/EmptyConfig"
+        with self.assertRaises(ValueError):
+            validate_declaration(declaration)
+        manifest = json.loads((ROOT / "tests/fixtures/contracts/packages/gsm8k/manifest.json").read_text())
+        manifest["config_schemas"]["scorer"] = "uenv://schemas/vnext/EmptyConfig"
+        with self.assertRaises(Exception):
+            SchemaRegistry.bundled().validate("PackageManifest", manifest)
+
     def test_contract_fixtures_match_package_versions_and_content(self):
         """An author-package release must not leave runnable fixtures stale."""
         fixtures = ROOT / "tests/fixtures/contracts"
         versions = {
             load_package(p.parent)["declaration"]["id"]:
             load_package(p.parent)["declaration"]["version"]
-            for p in (ROOT / "packages/datasets").glob("*/dataset.yaml")
+            for p in (ROOT / "packages/datasets").glob("*/package.yaml")
         }
 
         def digest(value):
@@ -63,7 +87,7 @@ class DatasetPackageOwnership(unittest.TestCase):
 
     def test_all_packages_are_self_contained_and_use_the_author_template(self):
         packages = ROOT / "packages/datasets"
-        names = {p.name for p in packages.iterdir() if (p / "dataset.yaml").is_file()}
+        names = {p.name for p in packages.iterdir() if (p / "package.yaml").is_file()}
         self.assertEqual(len(names), 9)
         for name in sorted(names):
             with self.subTest(dataset=name):

@@ -38,7 +38,7 @@ class FullDatasetExamplesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             fixture = ROOT / "tests/fixtures/manual_examples/datasets/gsm8k"
-            identity = load_yaml(fixture / "dataset.yaml")
+            identity = load_yaml(fixture / "dataset-ref.json")
             snapshot = build_dataset_release(ROOT / "packages/datasets/gsm8k", identity, fixture / "source.jsonl", root / "splits/test/bundle")
             agent = build_release(ROOT / "packages/agents/plain_agent", root / "agent")
             rows = [json.loads(line) for line in (root / "splits/test/bundle/samples.jsonl").read_bytes().splitlines()]
@@ -46,6 +46,8 @@ class FullDatasetExamplesTests(unittest.TestCase):
             with publication_hub(root, hub_binary) as hub, patch("uenv.bridge.client_settings.load_client_settings", return_value=Namespace(hub=hub.origin.geturl(), server="http://localhost:1")):
                 publish_dataset_release(hub, root / "splits/test/bundle")
                 hub.publish_package(root / "agent", agent)
+                tools = build_release(ROOT / "packages/tools/arithmetic", root / "tools")
+                hub.publish_package(root / "tools", tools)
                 client = Mock()
                 client.prepare_hub.return_value = {"episodes":rows}
                 client.evaluate_prepared.return_value = {"execution_status_counts":{"completed":len(rows)},
@@ -53,20 +55,22 @@ class FullDatasetExamplesTests(unittest.TestCase):
                 manager = Mock()
                 manager.__enter__ = Mock(return_value=client)
                 manager.__exit__ = Mock(return_value=False)
-                for purpose, command in (("evaluation", "evaluate"), ("training", "training-input")):
+                for purpose, command in (("training", "training-input"),):
                     with self.subTest(purpose=purpose):
                         example.write(root / "report.json", {"name":"gsm8k", "publications":{
                             "test": {"purpose":purpose, "count":len(ids), "dataset":identity}}})
                         run_path = root / (purpose + ".yaml")
-                        example.configure(Namespace(prepared=root, split=identity["split"], backend="process", runtime_profile="test",
+                        example.configure(Namespace(prepared=root, split=identity["split"], backend="process",
                             model_endpoint="http://127.0.0.1:9000/v1", model_id="test", credential_ref="", image=None, output=run_path))
                         configured = load_yaml(run_path)
                         self.assertNotIn("dataset_package", configured)
                         self.assertEqual(configured["dataset"], identity)
+                        from uenv.bridge.client import resolve_hub_run
+                        resolved_gsm8k, _ = resolve_hub_run(configured, hub)
+                        self.assertEqual([t["name"] for t in resolved_gsm8k["tools"]], ["add", "subtract", "multiply", "divide"])
+                        self.assertEqual(resolved_gsm8k["tools"][2]["config"]["data"], {})
                         if purpose == "evaluation":
                             from uenv.bridge.client import resolve_hub_run
-                            tools = build_release(ROOT / "packages/tools/arithmetic", root / "tools")
-                            hub.publish_package(root / "tools", tools)
                             collect = load_yaml(ROOT / "examples/quickstart/collect-tools.yaml")
                             collect["dataset"] = configured["dataset"]
                             collect["model"] = configured["model"]
@@ -89,28 +93,22 @@ class FullDatasetExamplesTests(unittest.TestCase):
                         network.assert_not_called()
                         self.assertFalse(args.output.exists())
 
-    def test_gsm8k_official_conversion_preserves_all_content_and_checks_sources(self):
-        import hashlib
-        downloader = module(ROOT / "examples/datasets/download.py")
-        rows = [{"question": "2 + 3?", "answer": "work\n#### 5"}, {"question": "6 * 7?", "answer": "#### 42"}]
-        original = "\n".join(json.dumps(row) for row in rows).encode()
-        result = downloader.normalize(original, 2)
-        actual = [json.loads(line) for line in result.splitlines()]
-        self.assertEqual(actual, [{"id": str(i), **row} for i, row in enumerate(rows)])
-        with self.assertRaisesRegex(ValueError, "Incomplete"):
-            downloader.normalize(original, 3)
+    def test_gsm8k_adapter_reads_official_jsonl_without_conversion(self):
+        from uenv.sdk.package_loader import load_package
+        adapter = load_package(ROOT / "packages/datasets/gsm8k")["adapter"]
+        rows = [{"question": "2+3?", "answer": "#### 5"}, {"question": "6*7?", "answer": "#### 42"}]
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "test.jsonl"
-            entry = {"path": "test.jsonl", "size_bytes": len(result), "sha256": hashlib.sha256(result).hexdigest()}
-            downloader.save(path, result, entry)
-            downloader.save(path, result, entry)
-            path.write_bytes(b"changed")
-            with self.assertRaisesRegex(ValueError, "mismatch"):
-                downloader.save(path, result, entry)
-            self.assertEqual(path.read_bytes(), b"changed")
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            loaded = list(adapter.read_rows(path))
+            self.assertEqual(loaded, rows)
+            normalizer = adapter()
+            samples = [normalizer.normalize(row) for row in loaded]
+            self.assertEqual([sample.sample_id for sample in samples], ["0", "1"])
+            self.assertEqual([sample.private_data.answer for sample in samples], ["5", "42"])
 
     def test_every_integrated_dataset_and_only_real_training_partitions(self):
-        names = {p.parent.name for p in (ROOT / "packages/datasets").glob("*/dataset.yaml")}
+        names = {p.parent.name for p in (ROOT / "packages/datasets").glob("*/package.yaml")}
         actual = {p.parent.name for p in (ROOT / "examples/datasets").glob("*/source.json")}
         self.assertEqual(names, actual)
         training = set()
@@ -120,7 +118,7 @@ class FullDatasetExamplesTests(unittest.TestCase):
             if "training" in purposes:
                 training.add(name)
             self.assertEqual((ROOT / "examples/datasets" / name / "train.yaml").exists(), "training" in purposes)
-            self.assertEqual((ROOT / "examples/datasets" / name / "run.yaml").exists(), "evaluation" in purposes)
+            self.assertEqual((ROOT / "examples/datasets" / name / "evaluation.yaml").exists(), "evaluation" in purposes)
         self.assertEqual(training, {"gsm8k", "pubmedqa", "swe_smith"})
 
     def test_pubmed_official_folds_are_disjoint_and_complete(self):
@@ -193,51 +191,33 @@ class FullDatasetExamplesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed"):
                 self.example.check_sources(spec, raw)
 
-    def test_evaluation_entry_submits_whole_split_and_aggregates_tail(self):
-        example = self.example
+    def test_standard_evaluation_wait_submits_full_split_including_tail(self):
+        from uenv.bridge.cli import main
+        from uenv.bridge.evaluation import evaluate_prepared
         calls = []
-        snapshot = {"manifest": {"dataset_package": {"id": "datasets/test", "version": "1.0.2", "digest": "checked"}}}
-        run = {"purpose": "evaluation", "run_id": "test-run"}
-
-        class Hub:
-            def __init__(self, *args, **kwargs): pass
-            def dataset_release(self, identity): return snapshot
-
         class Client:
+            registry = Mock()
             def __init__(self, *args, **kwargs): pass
             def __enter__(self): return self
             def __exit__(self, *args): pass
-            def prepare_hub(self, run, **kwargs):
-                ids = run["dataset"]["sample_ids"]
-                calls.extend(ids)
-                return {"episodes": [{"task": {"sample_id": identity}} for identity in ids]}
+            def prepare_hub(self, *args, **kwargs):
+                return {"run_spec": {"run_id": "full-test"}, "batch_id": "full-test", "episodes": [
+                    {"task": {"sample_id": str(i)}} for i in range(1319)]}
+            def submit_prepared(self, chunk):
+                calls.extend(e["task"]["sample_id"] for e in chunk["episodes"])
+            def iter_results(self, chunk, **kwargs):
+                for episode in chunk["episodes"]:
+                    yield {"execution_status": "completed", "score": {"status": "ok", "reward": 1}}
             def evaluate_prepared(self, prepared, **kwargs):
-                n = len(prepared["episodes"])
-                return {"execution_status_counts": {"completed": n}, "episodes": n, "scored_episodes": n, "mean_reward": 0.5, "score_errors": 0}
-
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            (root / "splits/test/bundle").mkdir(parents=True)
-            ids = [str(i) for i in range(1319)]
-            snapshot["execution_index"] = {"samples": [{"sample_id": i} for i in ids]}
-            example.write(root / "splits/test/bundle/dataset-release.json", snapshot)
-            identity = {"id": "full-test", "revision": "fixed", "split": "test", "subset": ""}
-            example.write(root / "report.json", {"publications": {"test": {
-                "purpose": "evaluation", "count": len(ids), "dataset": identity}}})
-            run["dataset"] = identity
-            example.write(root / "run.json", run)
-            args = Namespace(command="evaluate", prepared=root, split="test", run=root / "run.json", output=root / "output", page_size=1000, batch_size=10, timeout=600, seed=0)
-            def resolve(config, hub):
-                value = dict(config)
-                selected = value.pop("dataset")
-                value["dataset_package"] = snapshot["manifest"]["dataset_package"]
-                return value, {}
-            with patch("uenv.bridge.client_settings.load_client_settings", return_value=Namespace(hub="unused", server="unused")), patch("uenv.sdk.hub.HubClient", Hub), patch("uenv.bridge.UEnvClient", Client), patch("uenv.bridge.client.resolve_hub_run", resolve):
-                example.execute(args)
-            self.assertEqual(calls, ids)
-            result = example.read(root / "output/summary.json")
-            self.assertEqual(result["samples"], 1319)
-            self.assertEqual(result["mean_reward"], 0.5)
+                return evaluate_prepared(self, prepared, **kwargs)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "evaluation.yaml").write_text('{"dataset": {}}')
+            with patch("uenv.bridge.cli.UEnvClient", Client), patch("uenv.bridge.cli.load_client_settings", return_value=Namespace(server="http://unused", hub="http://unused")):
+                result = main(["--run", str(root / "evaluation.yaml"), "--wait", "--output", str(root / "results.jsonl")])
+            self.assertEqual(result, 0)
+            self.assertEqual(calls, [str(i) for i in range(1319)])
+            self.assertEqual(len((root / "results.jsonl").read_text().splitlines()), 1319)
 
     def test_swe_runtime_mapping_is_published_and_missing_images_block_configuration(self):
         example = self.example
@@ -248,7 +228,7 @@ class FullDatasetExamplesTests(unittest.TestCase):
             # This synthetic image identity is only a schema-test fixture; no image is pulled.
             runtime = {"image": "example.invalid/fixture@sha256:" + "a" * 64}
             source = root / "raw/source.jsonl"
-            spec = {"name": "swe_verified", "files": [{"path": "source.jsonl", "sha256": example.sha(source), "size_bytes": source.stat().st_size, "records": 1, "partition": "test"}], "partitions": {"test": 1}, "splits": {"test": {"purpose": "evaluation", "count": 1, "split": "test", "subset": ""}}, "raw_count": 1, "accepted_count": 1}
+            spec = {"name": "swe_verified", "requires_sample_runtime": True, "files": [{"path": "source.jsonl", "sha256": example.sha(source), "size_bytes": source.stat().st_size, "records": 1, "partition": "test"}], "partitions": {"test": 1}, "splits": {"test": {"purpose": "evaluation", "count": 1, "split": "test", "subset": ""}}, "raw_count": 1, "accepted_count": 1}
             # Fixture attachment is supplied by the real Adapter via a local upload callback.
             # make_swe_demo supplies a digest ref, so remove its repository attachment for this
             # image-based variant; production full SWE rows also rely on image repositories.

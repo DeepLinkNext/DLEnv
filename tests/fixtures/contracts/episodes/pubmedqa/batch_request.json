@@ -8,11 +8,7 @@
       "version": "1.0.1"
     },
     "scoring": {
-      "enabled": true,
-      "config": {
-        "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-        "data": {}
-      }
+      "enabled": true
     },
     "agent": {
       "implementation": {
@@ -32,12 +28,6 @@
       "implementation": {
         "id": "backends/process",
         "version": "1.0.0"
-      },
-      "config": {
-        "schema_ref": "uenv://schemas/vnext/ProcessBackendConfig",
-        "data": {
-          "runtime_profile": "example-only"
-        }
       },
       "resources": {
         "cpu_cores": 1,
@@ -72,11 +62,7 @@
       "max_backoff_ms": 5000
     },
     "trajectory_retention_days": 7,
-    "schema_version": "vnext.3",
-    "environment": {
-      "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-      "data": {}
-    }
+    "schema_version": "vnext.3"
   },
   "episodes": [
     {
@@ -119,7 +105,7 @@
           "split": "example",
           "subset": ""
         },
-        "manifest_digest": "sha256:02c42f1a2e6dac5e4dca116af0b853929de73e7fff19d7270b97cc1296348cf1"
+        "manifest_digest": "sha256:d4236c873daaa6b3f31752f8c0884baaccd6e7128ae24d852acb4f3bea6a53b4"
       }
     }
   ]

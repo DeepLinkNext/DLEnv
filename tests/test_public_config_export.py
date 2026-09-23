@@ -62,6 +62,40 @@ class PublicConfigExportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'UNSUPPORTED_MODEL_TRANSPORT_RETRIES'):
             prepare_run(run, registry=self.fixture.registry)
 
+    def test_removed_environment_config_is_rejected_in_full_and_public_runs(self):
+        from uenv.sdk.run_config import expand_run
+        full = deepcopy(self.fixture.run)
+        self.assertNotIn("environment", prepare_run(full, registry=self.fixture.registry))
+        for value in ({}, {"question_prefix": "unused"}):
+            with self.subTest(value=value):
+                invalid = {**full, "environment": value}
+                with self.assertRaisesRegex(Exception, "environment"):
+                    prepare_run(invalid, registry=self.fixture.registry)
+                public = deepcopy(invalid)
+                public.pop("schema_version")
+
+                components = [{"component": public["dataset_package"],
+                               "roles": ["environment", "scorer"],
+                               "role_config_schemas": {}}]
+                for role in ("agent", "backend"):
+                    components.append({"component": public[role]["implementation"],
+                                       "roles": [role],
+                                       "role_config_schemas": {role: full[role]["config"]["schema_ref"] for role in [role] if role == "agent"}})
+                    if role == "agent":
+                        public[role]["config"] = public[role]["config"]["data"]
+                public["tools"] = []
+                with self.assertRaisesRegex(Exception, "environment"):
+                    expand_run(public, {"components": components}, self.fixture.registry)
+
+    def test_removed_backend_and_scoring_configuration_is_rejected(self):
+        for role in ("backend", "scoring"):
+            for value in ({}, {"runtime_profile": "tutorial"}):
+                with self.subTest(role=role, value=value):
+                    run = deepcopy(self.fixture.run)
+                    run[role]["config"] = value
+                    with self.assertRaises(Exception):
+                        prepare_run(run, registry=self.fixture.registry)
+
     def test_export_retains_identity_partial_and_authorization_failure(self):
         f = self.fixture
         manifest = deepcopy(f.manifest)

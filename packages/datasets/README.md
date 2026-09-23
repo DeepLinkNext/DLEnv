@@ -5,7 +5,7 @@
 
 ~~~text
 my_dataset/
-  dataset.yaml
+  package.yaml
   pyproject.toml
   src/my_dataset/
     __init__.py
@@ -22,7 +22,7 @@ Adapter、Environment、Scorer 分别直接继承 SDK 同名基类。测试和�
 
 | 文件 | 作者填写什么 | 谁调用 | 具体作用 |
 |---|---|---|---|
-| dataset.yaml | 包 ID、版本、类入口；按需声明 evaluation 函数 | 发布工具和包加载器 | 生成并验证 manifest，固定所选实现；用户运行时只选择数据集包 |
+| package.yaml | 包 ID、版本、类入口；按需声明 evaluation 函数 | 发布工具和包加载器 | 生成并验证 manifest，固定所选实现；用户运行时只选择数据集包 |
 | dataset_adapter.py | normalize(row)；原文件不是 JSONL 时覆盖 read_rows(path) | Bridge 的统一准备流程 | 返回 PreparedSample，分开公开输入和私有评分材料 |
 | environment.py | reset；按需 state_snapshot、close | Worker 的环境进程 | 准备任务工作区并返回公开 Observation |
 | scorer.py | score(request) | Worker 的评分进程 | 对单条 episode 返回 ScoreResult，可读取已记录生成进行过程评分 |
@@ -55,12 +55,11 @@ SWE 需要先准备仓库。Backend 创建、Worker 调度及底层资源回收�
 - [`Session`](../../python/uenv_sdk/src/uenv/sdk/session.py)：`self.session` 可调用的命令执行和工作区文件读写接口。
 - 本包 `models.py`：`task.input` 的具体业务字段。它已经还原为该模型对象，不需要处理传输层的 `schema_ref/data`。
 
-创建环境的调用只有一处：Worker 执行 `environment_class(config, session=session, artifacts=artifacts)`。
+创建环境的调用只有一处：Worker 执行 `environment_class(session=session, artifacts=artifacts)`。
 作者通常沿用基类构造函数，不实现容器创建、文件服务或超时管理。
 
 | 内容 | 唯一入口 | 用途 |
 |---|---|---|
-| 环境配置 | 创建时注入的 `self.config` | 本包的环境设置 |
 | 工作区执行能力 | 创建时注入的 `self.session` | 执行命令、读写工作区 |
 | 系统文件访问 | 创建时注入的 `self.artifacts` | 按引用读取公开材料、保存文件 |
 | 本次任务 | `reset` 的 `task` | 读取 `task.input` 中的题目 |
@@ -74,7 +73,7 @@ SWE 需要先准备仓库。Backend 创建、Worker 调度及底层资源回收�
 ```mermaid
 flowchart TD
   A[Worker EnvironmentHost.prepare] --> B[从数据集包加载 Environment 类]
-  B --> C[创建实例：注入 config、session、artifacts]
+  B --> C[创建实例：注入 session、artifacts]
   C --> D[EnvironmentHost.reset：校验任务、绑定本次超时预算]
   D --> E[数据集 Environment.reset：接收 task 和 seed]
   E --> F[按需使用 self.session 和 self.artifacts 准备任务]
@@ -116,7 +115,6 @@ class MyDatasetScorer(Scorer):
 | 内容 | 谁提供、谁使用 | 具体作用 |
 |---|---|---|
 | `request` | Worker 构造，作者读取 | 本次题目、提交回答、可选私有材料/环境状态和轨迹引用 |
-| `self.config` | 用户运行配置，经 Worker 校验后注入 | 本包评分规则需要的配置 |
 | `self.run_tests(request)` | SDK 基类提供，Worker 执行 | 请求隔离测试，返回经过校验的测试报告，供作者自定义计分 |
 | `self.evaluate_tests(request)` | SDK 基类提供，作者按需调用 | 调用同一个 `run_tests`，将报告转换为默认 0/1 `ScoreResult` |
 | `self.read_artifact(reference)` | SDK 基类提供，Worker 执行 | 读取本次评分获授权的文件，包括私有材料；不开放任意路径 |
@@ -132,7 +130,7 @@ class MyDatasetScorer(Scorer):
 ## 隔离评分
 
 简单数学、分类评分直接写在 scorer.py，不必增加 evaluation.py。
-需要运行测试时，在同一个 dataset.yaml 中增加可选入口：
+需要运行测试时，在同一个 package.yaml 中增加可选入口：
 
 ~~~yaml
 entrypoints:
@@ -170,7 +168,7 @@ program.py 在任务环境的 Python 中执行计算，value_codec.py 仅转换�
 
 ## 固定运行镜像
 
-需要默认容器镜像的包在 `dataset.yaml` 声明 `runtime.image`，其值必须是 `repository@sha256:` 加 64 位小写十六进制摘要。发布工具校验并将原值写入版本化 manifest，Worker 从已验证包直接读取。无需容器镜像的包省略该项，不新增占位字段或虚构摘要。
+需要默认容器镜像的包在 `package.yaml` 声明 `runtime.image`，其值必须是 `repository@sha256:` 加 64 位小写十六进制摘要。发布工具校验并将原值写入版本化 manifest，Worker 从已验证包直接读取。无需容器镜像的包省略该项，不新增占位字段或虚构摘要。
 
 SWE 等每条任务使用不同镜像的数据集，在发布样本的 `task.runtime.image` 中记录各自摘要；原始样本 Adapter 只做字段转换，不拼接 `:latest`。用户显式镜像覆盖同样必须固定。Server 不参与镜像选择、解析、下载或缓存管理。
 

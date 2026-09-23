@@ -164,12 +164,9 @@ class Observation:
 
 
 class Environment(ABC):
-    def __init__(self, config: dict, *, session: Session, artifacts: object):
-        # 系统创建环境时一次性提供配置和执行能力，作者通常无需重写构造函数。
+    def __init__(self, *, session: Session, artifacts: object):
+        # 系统创建环境时提供执行能力；每道任务的数据在 reset(task, seed=...) 中传入。
         # 这里不保存 task、seed 或截止时间；它们属于每一次调用。
-        if not isinstance(config, dict):
-            raise TypeError("Environment config must be an object")
-        self.config = deepcopy(config)
         # 已准备好的工作区接口：workspace、read_file、write_file、run。
         # 它操作当前后端内的任务工作区，不负责选择或创建容器。
         self.session = session
@@ -351,7 +348,6 @@ binary_score = ScoreResult.binary
 class Scorer(ABC):
     def __init__(
         self,
-        config: dict,
         *,
         run_tests: Callable,
         read_artifact: Callable,
@@ -359,9 +355,6 @@ class Scorer(ABC):
     ):
         # Worker 创建评分器时提供能力；普通作者沿用基类构造函数即可。
         # 这些接口只在本次评分期间有效，不提供 Agent 的可写工作区或容器管理权限。
-        if not isinstance(config, dict):
-            raise TypeError("Scorer config must be an object")
-        self.config = deepcopy(config)
         self._run_tests = run_tests
         self._read_artifact = read_artifact
         self._read_trajectory = read_trajectory

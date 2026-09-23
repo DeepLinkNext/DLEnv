@@ -4,7 +4,6 @@ dataset:
   revision: REPLACE_WITH_DATA_REVISION
   split: test  # 完整测试集；训练时选择 train
   subset: ''
-environment: {}
 agent:
   implementation:
     id: agents/plain
@@ -16,12 +15,12 @@ tools:
 - name: add
   implementation:
     id: tools/arithmetic/tools/add
-    version: 1.0.0
+    version: 1.0.2
   config: {}
 - name: multiply
   implementation:
     id: tools/arithmetic/tools/multiply
-    version: 1.0.0
+    version: 1.0.2
   config:
     scale: 1
 scoring:
@@ -30,8 +29,6 @@ backend:
   implementation:
     id: backends/process
     version: 1.0.0
-  config:
-    runtime_profile: tutorial
   resources:
     cpu_cores: 1
     memory_bytes: 1073741824

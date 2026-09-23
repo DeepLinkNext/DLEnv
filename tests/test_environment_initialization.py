@@ -20,7 +20,7 @@ class EnvironmentInitializationTests(unittest.TestCase):
         task = TaskSpec("task", {"id": name}, "sample", package["input_model"](**inputs))
         session = SandboxSession({"session_id": name}, workspace)
         self.addCleanup(session.freeze_tools)
-        environment = package["environment"]({}, session=session, artifacts=artifacts)
+        environment = package["environment"](session=session, artifacts=artifacts)
         with environment_operation(10000):
             result = environment.reset(task, seed=42)
         self.assertIsInstance(result, Observation)

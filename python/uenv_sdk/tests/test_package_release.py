@@ -26,7 +26,7 @@ class PackageReleaseTests(unittest.TestCase):
 
     def test_real_wheel_can_load_without_any_author_declaration(self):
         installed = install_release(self.release, self.root / "cache", self.component)
-        self.assertFalse((installed / "dataset.yaml").exists())
+        self.assertFalse((installed / "package.yaml").exists())
         self.assertFalse((installed / "pyproject.toml").exists())
         self.assertFalse((installed / "src").exists())
         script = """

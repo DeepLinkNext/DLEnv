@@ -147,12 +147,8 @@ impl PrewarmManager {
                 .ok_or_else(|| ControlError::new("DATASET_PACKAGE_NOT_INSTALLED"))?;
             for backend in backends {
                 if backend == "backends/process" {
-                    if settings.process_profiles.is_empty()
-                        || settings
-                            .process_profiles
-                            .keys()
-                            .any(|id| !package.location.native_profiles.contains(id))
-                    {
+                    let (id, _) = settings.default_process()?;
+                    if !package.location.native_profiles.contains(id) {
                         return Err(ControlError::new("NATIVE_PROFILE_NOT_VERIFIED"));
                     }
                 } else {
@@ -340,7 +336,12 @@ impl PrewarmManager {
                     &self.settings,
                     &json!({"backend":{"implementation":{"id":target.backend_id}}}),
                 )?;
-                uenv_runtime::images::verify(&engine, &target.image, target.archive.as_ref(), 1000)?;
+                uenv_runtime::images::verify(
+                    &engine,
+                    &target.image,
+                    target.archive.as_ref(),
+                    1000,
+                )?;
             }
             Ok(())
         })();

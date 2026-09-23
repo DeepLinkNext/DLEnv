@@ -7,11 +7,16 @@ from uuid import NAMESPACE_URL, uuid5
 from pathlib import Path
 
 
-def evaluate_prepared(client, prepared, *, batch_size=100, output=None, timeout=600):
+def evaluate_prepared(client, prepared, *, batch_size=100, output=None, timeout=None,
+                      on_submitted=None):
     """Return summary; optionally stream unchanged EpisodeResult JSONL to a file.
 
+    By default wait for terminal results, including time spent in the queue.
+    An explicit timeout bounds each batch's wait, not the task execution budget.
     Child batch identities are deterministic for retries of the same prepared
-    request. No scoring or task execution occurs in this module.
+    request. on_submitted receives the first accepted batch receipt before
+    waiting for results; later batches do not repeat the notification.
+    No scoring or task execution occurs in this module.
     """
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
@@ -30,7 +35,9 @@ def evaluate_prepared(client, prepared, *, batch_size=100, output=None, timeout=
             for index, episode in enumerate(chunk["episodes"]):
                 episode["batch_id"] = chunk["batch_id"]
                 episode["sample_index"] = index
-            client.submit_prepared(chunk)
+            receipt = client.submit_prepared(chunk)
+            if start == 0 and on_submitted is not None:
+                on_submitted(receipt)
             for result in client.iter_results(chunk, timeout=timeout):
                 counts[result["execution_status"]] += 1
                 score = result.get("score")
@@ -53,7 +60,9 @@ def evaluate_prepared(client, prepared, *, batch_size=100, output=None, timeout=
             "scored_episodes": len(rewards),
             "score_errors": score_errors,
             "mean_reward": math.fsum(value / len(rewards) for value in rewards) if rewards else None,
-            "exit_code": int(counts["completed"] != len(episodes) or score_errors > 0),
+            "exit_code": int(counts["completed"] != len(episodes) or score_errors > 0
+                             or (prepared["run_spec"].get("scoring", {}).get("enabled", False)
+                                 and len(rewards) != len(episodes))),
         }
     finally:
         if stream:

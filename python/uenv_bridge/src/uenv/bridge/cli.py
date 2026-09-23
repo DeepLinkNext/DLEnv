@@ -189,18 +189,22 @@ def main(argv=None):
                 if args.raw_package
                 else client.prepare(run, samples)
             )
+        def print_receipt(receipt):
+            print(
+                json.dumps(
+                    {"run_id": prepared["run_spec"]["run_id"], "receipt": receipt},
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr if args.wait else sys.stdout,
+                flush=True,
+            )
+
         if args.wait:
             summary = client.evaluate_prepared(prepared, batch_size=args.batch_size or 100,
-                                               output=args.output)
+                                               output=args.output, on_submitted=print_receipt)
             print(json.dumps(summary, ensure_ascii=False), file=sys.stderr)
             return summary["exit_code"]
-        receipt = client.submit_prepared(prepared)
-        print(
-            json.dumps(
-                {"run_id": prepared["run_spec"]["run_id"], "receipt": receipt},
-                ensure_ascii=False,
-            )
-        )
+        print_receipt(client.submit_prepared(prepared))
 
 
 if __name__ == "__main__":

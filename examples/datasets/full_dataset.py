@@ -34,20 +34,14 @@ def check_sources(spec, raw):
             raise ValueError(f"Missing or changed full-source file: {path}")
 
 
-def split_memberships(spec):
-    """Only PubMedQA needs official fold membership beyond source-file splits."""
-    if spec["name"] != "pubmedqa":
+def split_memberships(spec, raw):
+    path = spec.get("memberships_file")
+    if path is None:
         return None
-    official = read(HERE / "pubmedqa/official-splits.json")
-    groups = {"test": official["test"]}
-    for fold, splits in official["folds"].items():
-        groups.update({f"fold{fold}-{name}": ids for name, ids in splits.items()})
-    memberships = {}
-    for name, ids in groups.items():
-        if len(ids) != spec["splits"][name]["count"] or len(set(ids)) != len(ids):
-            raise ValueError("Invalid official PubMedQA partition: " + name)
-        for sample_id in ids:
-            memberships.setdefault("labeled/" + sample_id, []).append(name)
+    memberships = read(raw / path)
+    counts = Counter(name for names in memberships.values() for name in names)
+    if counts != Counter({name: info["count"] for name, info in spec["splits"].items()}):
+        raise ValueError("Official memberships do not match declared partitions")
     return memberships
 
 
@@ -68,8 +62,6 @@ def prepare(args):
         for runtime in runtime_map.values():
             validate_runtime(runtime)
         spec = {**spec, "runtime_map_sha256": sha(args.runtime_map)}
-    if getattr(args, "image_engine", None):
-        spec = {**spec, "image_engine": args.image_engine}
     package_path = ROOT / "packages/datasets" / args.name
     package = load_package(package_path.resolve())
     args.output.mkdir(parents=True, exist_ok=False, mode=0o700)
@@ -99,7 +91,7 @@ def prepare(args):
             shutil.copyfile(path, target)
         return {"uri": "uenv-hub-file://sha256:" + digest, "digest": "sha256:" + digest, "size_bytes": path.stat().st_size, "media_type": media_type}
 
-    memberships = split_memberships(spec)
+    memberships = split_memberships(spec, args.raw)
     partitions, seen, counts, missing_runtime, bound_runtime = {}, set(), Counter(), [], 0
     with ExitStack() as stack:
         streams = {}
@@ -128,7 +120,7 @@ def prepare(args):
                     task["runtime"] = runtime
                 if "runtime" in task:
                     bound_runtime += 1
-                elif args.name.startswith("swe_"):
+                elif spec.get("requires_sample_runtime"):
                     missing_runtime.append({"sample_id": sample_id, "repo": task["input"]["data"]["repo"], "base_commit": task["input"]["data"]["base_commit"]})
                 destinations = memberships.get(sample_id, []) if memberships is not None else targets
                 if not destinations:
@@ -151,14 +143,14 @@ def prepare(args):
             raise ValueError("Incomplete official split: " + name)
         directory = args.output / "splits" / name
         build_dataset_release(package_path, publication["dataset"], directory / "normalized.jsonl", directory / "bundle",
-                              normalized=True, artifact_files=sorted(artifacts.iterdir()), implementation_release=implementation, image_engine=getattr(args, "image_engine", None))
+                              normalized=True, artifact_files=sorted(artifacts.iterdir()), implementation_release=implementation)
         write(directory / "dataset.json", publication["dataset"])
     write(args.output / "runtime-required.json", missing_runtime)
     report = {"name": args.name, "raw_count": spec["raw_count"], "accepted_count": len(seen),
               "excluded_count": spec["raw_count"] - len(seen),
-              "exclusion_reason": "empty problem_statement (existing SWE-Smith Adapter)" if args.name == "swe_smith" else None,
+              "exclusion_reason": spec.get("exclusion_reason"),
               "partitions": partitions, "publications": publications, "bound_runtime_count": bound_runtime,
-              "missing_runtime_count": len(missing_runtime), "package_version": component["version"], "source_manifest": spec}
+              "missing_runtime_count": len(missing_runtime), "requires_sample_runtime": bool(spec.get("requires_sample_runtime")), "package_version": component["version"], "source_manifest": spec}
     write(args.output / "report.json", report)
     print(json.dumps({k: v for k, v in report.items() if k != "source_manifest"}, ensure_ascii=False))
 
@@ -198,6 +190,7 @@ def publish(args):
         if expected["manifest"]["dataset"] != item["dataset"]:
             raise ValueError("Prepared report differs from the verified bundle")
         result = publish_dataset_release(hub, item["bundle"])
+        expected["manifest"] = result["data"]
         if hub.dataset_release(item["dataset"]) != expected:
             raise ValueError("Published snapshot differs from the verified bundle")
         print(json.dumps(result, ensure_ascii=False))
@@ -215,19 +208,16 @@ def configure(args):
     from uenv.sdk.package_loader import load_yaml
     chosen = selection(args.prepared, args.split, subset=getattr(args, "subset", ""))
     report = read(args.prepared / "report.json")
-    if report["name"].startswith("swe_"):
+    if report.get("requires_sample_runtime"):
         if report.get("bound_runtime_count", 0) != report["accepted_count"]:
             raise ValueError("Full SWE execution requires per-sample fixed images: prepare with --runtime-map")
         if args.backend == "process":
             raise ValueError("These full SWE examples use their per-sample Docker/Podman images")
-    name = "train" if chosen["purpose"] == "training" else "run"
+    name = "train" if chosen["purpose"] == "training" else "evaluation"
     run = load_yaml(HERE / report["name"] / (name + ".yaml"))
     run["dataset"] = deepcopy(chosen["dataset"])
     run["model"].update(endpoint=args.model_endpoint, model_id=args.model_id, credential_ref=args.credential_ref)
     run["backend"]["implementation"]["id"] = "backends/" + args.backend
-    run["backend"]["config"] = {"runtime_profile": args.runtime_profile} if args.backend == "process" else {}
-    if args.backend == "process" and not args.runtime_profile:
-        raise ValueError("Select an administrator-verified Process runtime profile")
     if args.image:
         run["runtime"] = {"image": args.image}
     from uenv.bridge.client import resolve_hub_run
@@ -243,9 +233,9 @@ def execute(args):
     from uenv.bridge import UEnvClient
     from uenv.sdk.hub import HubClient
     from uenv.sdk.package_loader import load_yaml
-    purpose = "training" if args.command == "training-input" else "evaluation"
-    if not 1 <= args.page_size <= 1000 or args.batch_size < 1 or args.timeout <= 0:
-        raise ValueError("Positive batch size/timeout and page-size between 1 and 1000 required")
+    purpose = "training"
+    if not 1 <= args.page_size <= 1000:
+        raise ValueError("page-size must be between 1 and 1000")
     chosen = selection(args.prepared, args.split, purpose, getattr(args, "subset", ""))
     run = load_yaml(args.run)
     if run["purpose"] != purpose:
@@ -273,10 +263,10 @@ def execute(args):
     if len(all_ids) != chosen["count"] or len(set(all_ids)) != len(all_ids):
         raise ValueError("Incomplete or duplicated full partition")
     args.output.mkdir(parents=True, exist_ok=False, mode=0o700)
-    counts, scored, reward_sum, errors, processed = Counter(), 0, 0.0, 0, 0
+    processed = 0
     run_id = resolved["run_id"]
     with UEnvClient(connection.server) as client:
-        stream = (args.output / "samples.jsonl").open("x", encoding="utf-8") if purpose == "training" else None
+        stream = (args.output / "samples.jsonl").open("x", encoding="utf-8")
         try:
             for number, ids in enumerate(pages(all_ids, args.page_size)):
                 page_run = deepcopy(resolved)
@@ -285,28 +275,15 @@ def execute(args):
                 prepared = client.prepare_hub(page_run, hub=hub, seed=args.seed, batch_id=str(uuid5(NAMESPACE_URL, run_id + ":page:" + str(number))))
                 if [e["task"]["sample_id"] for e in prepared["episodes"]] != ids:
                     raise ValueError("Incomplete Hub page")
-                if stream:
-                    for episode in prepared["episodes"]:
-                        stream.write(json.dumps({k: episode[k] for k in ("task", "private_data") if k in episode}, ensure_ascii=False) + "\n")
-                else:
-                    summary = client.evaluate_prepared(prepared, batch_size=args.batch_size, output=args.output / f"results-{number:05d}.jsonl", timeout=args.timeout)
-                    counts.update(summary["execution_status_counts"])
-                    scored += summary["scored_episodes"]
-                    reward_sum += (summary["mean_reward"] or 0) * summary["scored_episodes"]
-                    errors += summary["score_errors"]
-                    if summary["episodes"] != len(ids):
-                        raise ValueError("Missing evaluation results")
+                for episode in prepared["episodes"]:
+                    stream.write(json.dumps({k: episode[k] for k in ("task", "private_data") if k in episode}, ensure_ascii=False) + "\n")
                 processed += len(ids)
                 print(f"{args.split}: {processed}/{chosen['count']}", flush=True)
         finally:
             if stream:
                 stream.close()
-    result = {"run_id": run_id, "split": args.split, "purpose": purpose, "samples": processed, "execution_status_counts": dict(counts), "scored_episodes": scored, "score_errors": errors, "mean_reward": reward_sum / scored if scored else None}
-    if purpose == "training":
-        write(args.output / "train.json", resolved)
-    write(args.output / "summary.json", result)
-    if purpose == "evaluation" and (counts["completed"] != processed or scored != processed or errors):
-        raise SystemExit(1)
+    write(args.output / "train.json", resolved)
+    write(args.output / "summary.json", {"run_id": run_id, "split": args.split, "purpose": purpose, "samples": processed})
 
 
 def main():
@@ -315,7 +292,6 @@ def main():
     p = sub.add_parser("prepare", help="Verify all source files and build an offline full dataset bundle")
     p.add_argument("--name", choices=sorted(p.parent.name for p in HERE.glob("*/source.json")), required=True)
     p.add_argument("--raw", type=Path, required=True)
-    p.add_argument("--image-engine", choices=["docker", "podman"], help="Export all fixed sample images into the bundle for Hub distribution")
     p.add_argument("--runtime-map", type=Path, help="All prefixed sample IDs mapped to fixed {image: repository@sha256:...} objects")
     p.add_argument("--output", type=Path, required=True)
     p.set_defaults(function=prepare)
@@ -330,21 +306,18 @@ def main():
     p.add_argument("--subset", default="", help="Published subset, e.g. fold0 or with-problem-statement")
     p.add_argument("--credential-ref", default="")
     p.add_argument("--backend", choices=["process", "docker", "podman"], required=True)
-    p.add_argument("--runtime-profile")
     p.add_argument("--image", help="Fixed repository@sha256 image; omit only when every sample supplies one")
     p.set_defaults(function=configure)
-    for command in ("evaluate", "training-input"):
+    for command in ("training-input",):
         p = sub.add_parser(command)
         for key in ("prepared", "run", "output"):
             p.add_argument("--" + key, type=Path, required=True)
         p.add_argument("--split", required=True)
         p.add_argument("--subset", default="")
         p.add_argument("--page-size", type=int, default=100)
-        p.add_argument("--batch-size", type=int, default=10)
         p.add_argument("--seed", type=int, default=0)
-        p.add_argument("--timeout", type=float, default=7200)
         p.set_defaults(function=execute)
-    for command in ("publish", "configure", "evaluate", "training-input"):
+    for command in ("publish", "configure", "training-input"):
         sub.choices[command].add_argument("--config", type=Path, help="Client connection YAML")
     args = parser.parse_args()
     args.function(args)
