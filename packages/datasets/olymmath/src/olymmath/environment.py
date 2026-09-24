@@ -1,4 +1,4 @@
-from uenv.sdk import Environment, Observation, TaskSpec, text_part
+from uenv.sdk import Environment, Observation, TaskSpec
 
 
 class OlymmathEnvironment(Environment):
@@ -10,5 +10,5 @@ class OlymmathEnvironment(Environment):
 
         input_data = task.input
         return Observation(
-            [text_part("Put the final answer in \\boxed{}.\n" + input_data.instruction)]
+            'Put the final answer in \\boxed{}.\n' + input_data.instruction
         )

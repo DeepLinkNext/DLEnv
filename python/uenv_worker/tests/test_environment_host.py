@@ -1,16 +1,22 @@
 """Verify author lifecycle injection, wire validation and per-call budgets."""
 
 import json
+import asyncio
+import base64
+import hashlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from uenv.sdk import Environment, Observation, SchemaRegistry, text_part
+from uenv.sdk import Environment, Observation, SchemaRegistry
 from uenv.sdk.package_loader import load_package, validate_author_package
 from uenv.worker.environment_host import EnvironmentHost
 from uenv.worker.session import SandboxSession
+from uenv.worker.agent_context import WorkerAgentContext
+from uenv.worker.openai_model_provider import OpenAIModelProvider
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -43,7 +49,7 @@ class EnvironmentHostTests(unittest.TestCase):
             def reset(self, task, *, seed):
                 calls.append((task.input.instruction, seed, self.session, self.artifacts))
                 self.session.write_file("initialized", b"ready")
-                return Observation(content=[text_part(task.input.instruction)])
+                return Observation(content=task.input.instruction)
 
             def state_snapshot(self):
                 calls.append(self.session.read_file("initialized"))
@@ -55,7 +61,7 @@ class EnvironmentHostTests(unittest.TestCase):
         self.prepare()
         result = self.reset()
         self.assertEqual(calls[0][1:], (42, self.session, self.artifacts))
-        self.assertEqual(result["content"], [text_part(calls[0][0])])
+        self.assertEqual(result["content"], [{"kind": "text", "text": calls[0][0]}])
         self.assertFalse(hasattr(self.host, "context"))
         for name in ("config", "context", "seed", "task", "deadline", "registry"):
             self.assertFalse(hasattr(self.host.environment, name))
@@ -91,6 +97,54 @@ class EnvironmentHostTests(unittest.TestCase):
                 self.reset()
             self.host.close()
         self.assertEqual(closed, [True])
+
+    def test_mixed_author_content_reaches_model_and_keeps_reference_in_history(self):
+        image = b"image fixture"
+        reference = {
+            "uri": "uenv-file://sha256:" + hashlib.sha256(image).hexdigest(),
+            "digest": "sha256:" + hashlib.sha256(image).hexdigest(),
+            "size_bytes": len(image), "media_type": "image/png",
+        }
+        class AuthorEnvironment(Environment):
+            def reset(self, task, *, seed):
+                return Observation([task.input.instruction, reference, "Compare:", reference, "Explain."])
+        self.package["environment"] = AuthorEnvironment
+        self.prepare()
+        observation = self.reset()
+        plan = self.plan
+        calls = []
+        def read(ref):
+            self.assertEqual(ref, reference)
+            return image
+        provider = OpenAIModelProvider({}, read_artifact=read)
+        class Peer:
+            def request(self, method, messages):
+                if method != "generate":raise AssertionError(method)
+                value = provider.generate({
+                    "model": plan["model"], "messages": messages, "tools": [],
+                    "generation_id": "mixed-1", "seed": 42, "remaining_timeout_ms": 1000,
+                })
+                calls.append(value)
+                return value
+        context = WorkerAgentContext(Peer(), self.registry, [])
+        context.bind_task(plan["task"], observation, 42, self.package["input_model"])
+        agent = load_package(ROOT / "packages/agents/plain_agent")["agent"](
+            {"history_policy": "full", "system_prompt": "Read the images."})
+        response = {"model": plan["model"]["model_id"], "choices": [
+            {"finish_reason": "stop", "message": {"content": "answer"}}
+        ], "usage": {"completion_tokens": 1}}
+        with patch("uenv.worker.openai_model_provider.urlopen",
+                   return_value=io.BytesIO(json.dumps(response).encode())) as send:
+            answer = asyncio.run(agent.run(context))
+        self.assertEqual(answer, [{"kind": "text", "text": "answer"}])
+        messages = json.loads(send.call_args.args[0].data)["messages"]
+        self.assertEqual(messages[0], {"role": "system", "content": "Read the images."})
+        self.assertEqual([p["type"] for p in messages[1]["content"]],
+                         ["text", "image_url", "text", "image_url", "text"])
+        self.assertEqual(messages[1]["content"][1]["image_url"]["url"],
+                         "data:image/png;base64," + base64.b64encode(image).decode())
+        self.assertEqual(calls[0]["messages"][1]["content"], observation["content"])
+        self.assertEqual(calls[0]["messages"][1]["content"][1]["artifact"], reference)
 
     def test_legacy_reset_is_rejected_before_execution(self):
         class LegacyEnvironment(Environment):

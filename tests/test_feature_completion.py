@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch, Mock
 from types import SimpleNamespace
 from copy import deepcopy
-from uenv.sdk import SchemaRegistry, text_part
+from uenv.sdk import SchemaRegistry
 from uenv.worker.openai_model_provider import OpenAIModelProvider
 from uenv.bridge.evaluation import evaluate_prepared
 
@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class FeatureCompletionTests(unittest.TestCase):
     def test_reasoning_remains_separate_and_is_replayed_without_token_changes(self):
         plan = json.loads((ROOT/"tests/fixtures/contracts/episodes/gsm8k/execution_plan.json").read_text())
-        command = {"model":plan["model"], "messages":[{"role":"assistant","content":[text_part("answer")],
+        command = {"model":plan["model"], "messages":[{"role":"assistant","content":[{"kind": "text", "text": "answer"}],
                     "reasoning_content":"previous reasoning"}], "generation_id":"generation-1",
                     "seed":1,"tools":[],"remaining_timeout_ms":1000}
         response = {"model":plan["model"]["model_id"],"choices":[{"finish_reason":"stop",
@@ -30,7 +30,7 @@ class FeatureCompletionTests(unittest.TestCase):
         with patch("uenv.worker.openai_model_provider.urlopen",return_value=io.BytesIO(json.dumps(response).encode())) as send:
             result = OpenAIModelProvider({}).generate(command)
         SchemaRegistry.bundled().validate("GenerationEvent",result)
-        self.assertEqual(result["response"],[text_part("2")])
+        self.assertEqual(result["response"],[{"kind": "text", "text": "2"}])
         self.assertEqual(result["reasoning_content"],"compute")
         self.assertEqual(result["output_token_count"],7)
         self.assertEqual(json.loads(send.call_args.args[0].data)["messages"][0]["reasoning_content"],"previous reasoning")
@@ -39,7 +39,7 @@ class FeatureCompletionTests(unittest.TestCase):
 
     def test_provider_reasoning_alias_is_normalized_and_conflicts_rejected(self):
         plan = json.loads((ROOT/"tests/fixtures/contracts/episodes/gsm8k/execution_plan.json").read_text())
-        command = {"model":plan["model"], "messages":[{"role":"user","content":[text_part("question")]}],
+        command = {"model":plan["model"], "messages":[{"role":"user","content":[{"kind": "text", "text": "question"}]}],
                    "generation_id":"generation-1", "seed":1,"tools":[],"remaining_timeout_ms":1000}
         message = {"content":"2","reasoning":"compute"}
         response = {"model":plan["model"]["model_id"],"choices":[{"finish_reason":"stop","message":message}],

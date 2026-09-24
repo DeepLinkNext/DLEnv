@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
-from uenv.sdk import SchemaRegistry, tool, Observation, text_part
+from uenv.sdk import SchemaRegistry, tool, Observation
 from uenv.worker.session import SandboxSession as Session
 from uenv.worker.task_host import TaskHost
 from uenv.worker.environment_host import EnvironmentHost
@@ -62,7 +62,7 @@ def add(left: int, right: int, *, context) -> Observation:
         assert "ENVIRONMENT_ARTIFACT_ACCESS_DENIED" in str(error)
     else:
         raise AssertionError("Tool read a foreign stored file")
-    return Observation(content=[text_part(content.decode())])
+    return Observation(content=content.decode())
 
 
 def create_environment():
@@ -88,7 +88,7 @@ def agent_add(left: int, right: int, *, context) -> Observation:
     content = str(left + right).encode()
     reference = context.artifacts.put_bytes(content, "text/plain")
     assert context.artifacts.read_artifact(reference) == content
-    return Observation(content=[text_part(content.decode())])
+    return Observation(content=content.decode())
 
 
 def create_agent():

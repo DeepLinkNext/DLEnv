@@ -1,4 +1,4 @@
-from uenv.sdk import Environment, Observation, TaskSpec, structured_part, text_part
+from uenv.sdk import Environment, Observation, TaskSpec
 
 
 class DscodebenchEnvironment(Environment):
@@ -11,8 +11,5 @@ class DscodebenchEnvironment(Environment):
 
         input_data = task.input
         return Observation(
-            content=[
-                text_part("Generate a Python solution."),
-                structured_part(input_data),
-            ]
+            content=['Generate a Python solution.', input_data]
         )

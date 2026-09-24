@@ -3,7 +3,7 @@
 This checks same-process execution. Linux sandbox and Rust admission are covered
 separately by test_unified_services and the Worker pipeline tests.
 """
-from uenv.sdk import Observation, text_part
+from uenv.sdk import Observation
 
 import asyncio
 from contextlib import ExitStack
@@ -53,7 +53,7 @@ class OpenHandsLocalTools(unittest.TestCase):
         self.assertCountEqual(closed, [0, 1])
 
     def test_native_and_python_tools_share_process_workspace_and_step(self):
-        from uenv.sdk import SchemaRegistry, Observation, text_part, tool
+        from uenv.sdk import SchemaRegistry, Observation, tool
         from uenv.worker.tool_host import ToolHost
         from uenv_openhands_agent.agent import OpenHandsIntegration
         from uenv_openhands_agent import tools as native_tools
@@ -62,7 +62,7 @@ class OpenHandsLocalTools(unittest.TestCase):
         def read_created_file(path: str, ignored: str | None = None) -> Observation:
             self.assertEqual(os.getpid(), parent_pid)
             self.assertIsNone(ignored)
-            return Observation(content=[text_part(Path(path).read_text())])
+            return Observation(content=Path(path).read_text())
 
         parent_pid = os.getpid()
         identity = {
@@ -124,7 +124,7 @@ class OpenHandsLocalTools(unittest.TestCase):
                     index = len(returned)
                     if index == 3:
                         assert messages[-1]["content"] == [
-                            text_part("after")
+                            {"kind": "text", "text": "after"}
                         ], messages[-1]
                     name, args = script[index]
                     b = next(b for b in bindings if b["name"] == name)
@@ -242,17 +242,17 @@ class OpenHandsLocalTools(unittest.TestCase):
                     integration.run_async(
                         {
                             "content": [
-                                text_part("Execute each requested tool, then finish.")
+                                {"kind": "text", "text": "Execute each requested tool, then finish."}
                             ],
                             "terminated": False,
                             "episode_truncated": False,
                         }
                     )
                 )
-                self.assertEqual(result, [text_part("done")])
+                self.assertEqual(result, [{"kind": "text", "text": "done"}])
                 self.assertEqual(len(returned), len(script))
                 self.assertEqual(
-                    returned[2]["observation"]["content"], [text_part("after")]
+                    returned[2]["observation"]["content"], [{"kind": "text", "text": "after"}]
                 )
                 self.assertIn(
                     directory, returned[3]["observation"]["content"][0]["text"]

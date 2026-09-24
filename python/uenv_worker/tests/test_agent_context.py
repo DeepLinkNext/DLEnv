@@ -3,7 +3,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from uenv.sdk import Observation, SchemaRegistry, UEnvModel, text_part
+from uenv.sdk import Observation, SchemaRegistry, UEnvModel
 from uenv.worker.agent_context import WorkerAgentContext
 
 
@@ -21,7 +21,7 @@ class AgentContextTests(unittest.IsolatedAsyncioTestCase):
             instruction: str
 
         feedback = {
-            "content": [text_part("tool feedback")],
+            "content": [{"kind": "text", "text": "tool feedback"}],
             "terminated": False,
             "episode_truncated": False,
         }

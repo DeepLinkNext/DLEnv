@@ -6,14 +6,14 @@ from types import SimpleNamespace
 import unittest
 
 from jsonschema import Draft202012Validator, ValidationError
-from uenv.sdk import Observation, text_part
+from uenv.sdk import Observation
 from tutorial_tools.tools import GreetingConfig, add, greet, read_text
 
 
 class TutorialToolsTests(unittest.TestCase):
     def test_add_returns_text_observation(self):
         result = asyncio.run(add.execute({"left": 2, "right": 3}, None))
-        self.assertEqual(result, Observation([text_part("5")]))
+        self.assertEqual(result, Observation('5'))
 
     def test_add_rejects_invalid_model_arguments(self):
         validator = Draft202012Validator(add.input_schema)
@@ -27,7 +27,7 @@ class TutorialToolsTests(unittest.TestCase):
                                  (GreetingConfig(prefix="欢迎，"), "欢迎，小明")):
             context = SimpleNamespace(config={"prefix": config.prefix})
             result = asyncio.run(greet.execute({"name": "小明"}, context))
-            self.assertEqual(result, Observation([text_part(expected)]))
+            self.assertEqual(result, Observation(expected))
 
     def test_read_text_decodes_workspace_utf8(self):
         with TemporaryDirectory() as directory:
@@ -36,7 +36,7 @@ class TutorialToolsTests(unittest.TestCase):
             context = SimpleNamespace(session=SimpleNamespace(
                 read_file=lambda path: (root / path).read_bytes()))
             result = asyncio.run(read_text.execute({"path": "notes.txt"}, context))
-            self.assertEqual(result, Observation([text_part("本题只处理整数。")]))
+            self.assertEqual(result, Observation('本题只处理整数。'))
 
     def test_missing_file_is_not_reported_as_success(self):
         with TemporaryDirectory() as directory:

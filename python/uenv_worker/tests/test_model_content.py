@@ -4,6 +4,7 @@ import json
 import unittest
 
 from uenv.sdk.errors import RpcError
+from uenv.sdk import Observation
 from uenv.worker.model_content import model_content, normalize_tool_images
 
 
@@ -25,6 +26,7 @@ class ModelContentTests(unittest.TestCase):
             "media_type": "image/png",
             "size_bytes": 3,
             "uri": "not-a-download-url",
+            "digest": "sha256:" + "a" * 64,
         }
         reads = []
 
@@ -32,11 +34,7 @@ class ModelContentTests(unittest.TestCase):
             reads.append(ref)
             return b"png"
 
-        parts = [
-            {"kind": "text", "text": "before"},
-            {"kind": "artifact", "artifact": reference},
-            {"kind": "text", "text": "after"},
-        ]
+        parts = Observation(["before", reference, "after"]).content
         result = model_content(parts, read)
         self.assertEqual(reads, [reference])
         self.assertEqual([p["type"] for p in result], ["text", "image_url", "text"])
@@ -44,6 +42,16 @@ class ModelContentTests(unittest.TestCase):
             result[1]["image_url"]["url"],
             "data:image/png;base64," + base64.b64encode(b"png").decode(),
         )
+
+    def test_author_content_cannot_bypass_artifact_reader(self):
+        reference = {
+            "uri": "uenv-file://ungranted", "digest": "sha256:" + "b" * 64,
+            "size_bytes": 3, "media_type": "image/png",
+        }
+        def deny(ref):
+            raise RpcError("ARTIFACT_NOT_AUTHORIZED")
+        with self.assertRaisesRegex(RpcError, "ARTIFACT_NOT_AUTHORIZED"):
+            model_content(Observation(["look", reference]).content, deny)
 
     def test_unsupported_or_oversized_file_is_not_read(self):
         for media, size in [

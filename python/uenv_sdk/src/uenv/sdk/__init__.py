@@ -21,6 +21,7 @@ from .modeling import (
 )
 from .schema_registry import SchemaRegistry
 from .session import Session
+from .content import normalize_content
 
 
 def to_wire(value):
@@ -37,17 +38,6 @@ def to_wire(value):
     if isinstance(value, (tuple, list)):
         return [to_wire(v) for v in value]
     return value
-
-
-def text_part(text):
-    return {"kind": "text", "text": text}
-
-
-def structured_part(value: UEnvModel) -> dict:
-    """One public structured content item; authors do not write transport envelopes."""
-    if not isinstance(value, UEnvModel):
-        raise TypeError("Structured content requires a registered UEnvModel")
-    return {"kind": "structured", "structured": model_to_envelope(value)}
 
 
 @dataclass(frozen=True)
@@ -158,9 +148,18 @@ class DatasetAdapter(ABC):
 
 @dataclass(frozen=True)
 class Observation:
-    content: list[dict] = field(default_factory=list)
+    """Agent-visible text, file references or package-owned structured data.
+
+    Authors pass a string, a file reference, a UEnvModel, or an ordered list of
+    these values. SDK normalization keeps the internal ContentPart[] protocol.
+    """
+
+    content: str | UEnvModel | dict | list = field(default_factory=list)
     terminated: bool = False
     episode_truncated: bool = False
+
+    def __post_init__(self):
+        object.__setattr__(self, "content", normalize_content(self.content))
 
 
 class Environment(ABC):

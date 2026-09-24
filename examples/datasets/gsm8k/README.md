@@ -33,7 +33,7 @@ private_data=Gsm8kPrivateData(answer=row["answer"].rsplit("####", 1)[-1].strip()
 # tools.py：由 SDK 从类型标注生成工具参数 schema
 @tool(execution_scope="sandbox", side_effect="read_only")
 def multiply(left: int, right: int) -> Observation:
-    return Observation(content=[text_part(str(left * right))])
+    return Observation(content=str(left * right))
 ```
 
 例如 `multiply(3, 12)`、`subtract(36, 6)`、`divide(30, 5)` 可辅助求出最终答案 `#### 6`。实际是否调用工具由智能体和模型决定。

@@ -78,17 +78,17 @@ import asyncio,json,sys
 from uenv.sdk.package_release import load_release
 p=load_release(sys.argv[1],json.loads(sys.argv[2]))
 if sys.argv[3]=='tools':
-    from uenv.sdk import Observation,text_part
-    assert asyncio.run(p['tools']['add'].execute({'left':2,'right':3},None)) == Observation(content=[text_part('5')])
+    from uenv.sdk import Observation
+    assert asyncio.run(p['tools']['add'].execute({'left':2,'right':3},None)) == Observation(content='5')
     from types import SimpleNamespace
-    assert asyncio.run(p['tools']['multiply'].execute({'left':2,'right':3},SimpleNamespace(config={'scale':2}))) == Observation(content=[text_part('12')])
+    assert asyncio.run(p['tools']['multiply'].execute({'left':2,'right':3},SimpleNamespace(config={'scale':2}))) == Observation(content='12')
 else:
-    from uenv.sdk import Observation,text_part
+    from uenv.sdk import Observation
     class Context:
-        observation=Observation([text_part('2+3?')])
+        observation=Observation('2+3?')
         async def generate(self,messages):
-            return {'response':[text_part('5')],'finish_reason':'stop'}
-    assert asyncio.run(p['agent']({'history_policy':'full','system_prompt':''}).run(Context())) == [text_part('5')]
+            return {'response':[{"kind": "text", "text": '5'}],'finish_reason':'stop'}
+    assert asyncio.run(p['agent']({'history_policy':'full','system_prompt':''}).run(Context())) == [{"kind": "text", "text": '5'}]
 """
             result = subprocess.run(
                 [

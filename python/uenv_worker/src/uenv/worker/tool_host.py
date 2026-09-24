@@ -15,11 +15,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 
 from jsonschema import Draft202012Validator, ValidationError
-from uenv.sdk import (
-    Observation,
-    text_part,
-    to_wire,
-)
+from uenv.sdk import Observation, to_wire
 from uenv.sdk.errors import RpcError
 from uenv.sdk.tools import ToolContext, ToolDefinition
 
@@ -179,7 +175,7 @@ class ToolHost:
             return {
                 "tool_call_id": call["tool_call_id"],
                 "status": "error",
-                "observation": to_wire(Observation([text_part(message)])),
+                "observation": to_wire(Observation(message)),
                 "output_truncated": False,
                 "error": {
                     "code": code,

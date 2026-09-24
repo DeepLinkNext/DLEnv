@@ -4,7 +4,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from uenv.sdk import Environment, Observation, TaskSpec, structured_part
+from uenv.sdk import Environment, Observation, TaskSpec
 
 
 class SweVerifiedEnvironment(Environment):
@@ -19,7 +19,7 @@ class SweVerifiedEnvironment(Environment):
 
         prepare_repository(task, self.session, self.artifacts, image_path="/testbed")
         input_data = task.input
-        return Observation(content=[structured_part(input_data)])
+        return Observation(content=input_data)
 
 
 def copy_contents(source, destination):

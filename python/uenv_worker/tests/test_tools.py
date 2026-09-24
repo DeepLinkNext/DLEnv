@@ -5,7 +5,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 from jsonschema import ValidationError
-from uenv.sdk import Observation, text_part, tool
+from uenv.sdk import Observation, tool
 from uenv.sdk.schema_registry import SchemaRegistry
 from uenv.sdk.tools import ToolDefinition
 from uenv.sdk.errors import RpcError
@@ -108,7 +108,11 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(value=value, callback=callback is not None):
                     with self.assertRaisesRegex(TypeError, "must return Observation"):
                         await host.execute(call, callback)
-        for value in (Observation(content=["text"]), Observation(content=[{"result": 5}])):
+        value = Observation(content="text")
+        self.assertEqual((await host.execute(call))["observation"]["content"],
+                         [{"kind": "text", "text": "text"}])
+        for value in (Observation(content={"kind": "text", "text": 5}),
+                      Observation(content={"kind": "unknown", "text": "text"})):
             with self.subTest(value=value), self.assertRaises(ValidationError):
                 await host.execute(call)
 
@@ -124,7 +128,7 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
                 writes.append("unexpected")
 
             asyncio.create_task(writer())
-            return Observation(content=[text_part("started")])
+            return Observation(content='started')
 
         b = binding("background")
         host = ToolHost(SchemaRegistry.bundled())
@@ -158,7 +162,7 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
             entered.set()
             await release.wait()
             context.writes.append("done")
-            return Observation(content=[text_part("done")])
+            return Observation(content='done')
 
         b = binding("slow")
         context = SimpleNamespace(config={}, writes=[])
@@ -190,7 +194,7 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
         def add(value: int, *, context) -> Observation:
             """Add to the current value."""
             executions.append("python")
-            return Observation(content=[text_part(str(context.base + value))])
+            return Observation(content=str(context.base + value))
 
         class NativeAction:
             def __init__(self, amount):
@@ -204,7 +208,7 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
         # Fake framework conversion belongs only to this test fixture.
         def execute_native(arguments, context):
             output = original_executor(NativeAction(**arguments), context)
-            return Observation([text_part(str(output.answer))])
+            return Observation(str(output.answer))
 
         native = ToolDefinition(
             "Native add",
@@ -251,7 +255,7 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
             self.assertIsInstance(result, Observation)
-            self.assertEqual(result.content, [text_part("5")])
+            self.assertEqual(result.content, [{"kind": "text", "text": "5"}])
         self.assertEqual(executions, ["python", "native"])
         self.assertEqual(len(requests), 2)
         self.assertNotIn("context", add.input_schema["properties"])
@@ -262,7 +266,7 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
         @tool
         def echo(value: int) -> Observation:
             executions.append(value)
-            return Observation(content=[text_part(str(value))])
+            return Observation(content=str(value))
 
         b = binding("echo")
         host = ToolHost(SchemaRegistry.bundled())
@@ -324,7 +328,7 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
                 ToolHost(SchemaRegistry.bundled()).prepare([changed], {}, {}, owner)
         definition = ToolDefinition(
             "Test native tool", {"type": "object"},
-            lambda args, ctx: Observation(content=[text_part("ok")]),
+            lambda args, ctx: Observation(content='ok'),
         )
         with self.assertRaisesRegex(ValueError, "DUPLICATE_TOOL_NAME"):
             ToolHost(SchemaRegistry.bundled()).prepare(

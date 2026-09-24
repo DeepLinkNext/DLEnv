@@ -9,7 +9,7 @@ import unittest
 import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
-from uenv.sdk import AgentRunner, SchemaRegistry, text_part, tool, Observation
+from uenv.sdk import AgentRunner, SchemaRegistry, tool, Observation
 from uenv.sdk.errors import RpcError
 from uenv.worker.task_host import TaskHost
 
@@ -26,7 +26,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         async def echo(value: str | None = None) -> Observation:
             self.executions.append(value)
             await asyncio.sleep(self.delay)
-            return Observation(content=[text_part(str(value))])
+            return Observation(content=str(value))
 
         identity = {
             "id": "agents/test",
@@ -121,7 +121,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 self.host.agent.run(self.context), self.host.loop
             )
         )
-        self.assertEqual(result, [text_part("None")])
+        self.assertEqual(result, [{"kind": "text", "text": "None"}])
         self.assertEqual(self.executions, [None])
         self.assertEqual(self.methods, ["generate", "step.begin", "step.complete"])
 
@@ -148,7 +148,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 result = await client.call_tool("echo", {"value": None})
                 self.assertFalse(result.isError)
                 self.assertEqual(
-                    result.structuredContent["content"], [text_part("None")]
+                    result.structuredContent["content"], [{"kind": "text", "text": "None"}]
                 )
                 replay = await client.call_tool("echo", {"value": None})
                 self.assertTrue(replay.isError)
@@ -212,7 +212,7 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             "size_bytes": len(data),
             "media_type": "image/png",
         }
-        observation = Observation([{"kind": "artifact", "artifact": reference}])
+        observation = Observation(reference)
 
         async def call(name, args):
             return observation

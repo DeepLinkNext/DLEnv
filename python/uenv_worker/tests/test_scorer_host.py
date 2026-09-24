@@ -10,7 +10,7 @@ import unittest
 import threading
 from unittest.mock import patch
 
-from uenv.sdk import Scorer, SchemaRegistry, binary_score, text_part
+from uenv.sdk import Scorer, SchemaRegistry, binary_score
 from uenv.sdk.package_loader import load_package, validate_author_package
 from uenv.worker.scorer_host import ScorerHost
 
@@ -55,7 +55,7 @@ class ScorerHostTests(unittest.TestCase):
         host.bind(Peer())
         params = dict(dataset_package=plan["dataset_package"],
                       remaining_timeout_ms=1000, request=dict(task=plan["task"],
-                      private_data=plan["private_data"], final_answer=[text_part("5")],
+                      private_data=plan["private_data"], final_answer=[{"kind": "text", "text": "5"}],
                       trajectory_ref=self.put(b"unused")))
         return host, params
 
@@ -119,7 +119,7 @@ class ScorerHostTests(unittest.TestCase):
                         task_id=params["request"]["task"]["task_id"])
         event = dict(identity, schema_version="vnext.3", event_id="event-0", sequence=0,
                      occurred_at_ms=1, kind="generation", payload=dict(generation_id="gen-1",
-                     model_id="test", source="simulated", messages=[], response=[text_part("5")],
+                     model_id="test", source="simulated", messages=[], response=[{"kind": "text", "text": "5"}],
                      output_token_count=1, finish_reason="stop", duration_ms=1))
         manifest = dict(identity, schema_version="vnext.3", event_count=1, created_at_ms=2,
                         trajectory_status="scoring_checkpoint", event_segments=[self.put(json.dumps(event).encode() + b"\n")])

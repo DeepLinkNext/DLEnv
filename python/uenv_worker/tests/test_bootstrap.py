@@ -1,7 +1,7 @@
 import unittest
 import os
 from unittest.mock import patch
-from uenv.sdk import Observation, text_part
+from uenv.sdk import Observation
 from uenv.sdk.tools import ToolDefinition
 from uenv.worker.bootstrap import definitions, settings
 
@@ -16,7 +16,7 @@ class BootstrapTests(unittest.TestCase):
     def test_task_host_loads_selected_python_executors_for_all_scopes(self):
         definition = ToolDefinition(
             "Lookup", {"type": "object"},
-            lambda *args: Observation(content=[text_part("ok")]),
+            lambda *args: Observation(content='ok'),
         )
         loaded = {
             "declaration": {"id": "datasets/demo"},
@@ -36,5 +36,5 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(list(selected), ["datasets/demo/tools/lookup"])
             self.assertEqual(
                 selected["datasets/demo/tools/lookup"].execute(),
-                Observation(content=[text_part("ok")]),
+                Observation(content='ok'),
             )

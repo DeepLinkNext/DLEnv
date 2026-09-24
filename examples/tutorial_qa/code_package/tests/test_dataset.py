@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock
 
-from uenv.sdk import ScoreInput, TaskSpec, text_part
+from uenv.sdk import ScoreInput, TaskSpec
 from tutorial_qa.environment import TutorialEnvironment
 from tutorial_qa.models import TutorialInput, TutorialPrivateData
 from tutorial_qa.dataset_adapter import TutorialAdapter
@@ -32,7 +32,7 @@ class DatasetTests(unittest.TestCase):
         task = TaskSpec("task-1", {"id": "tutorial-qa"}, "qa-1",
                         TutorialInput(instruction="只回答城市名"))
         observation = environment.reset(task, seed=0)
-        self.assertEqual(observation.content, [text_part("只回答城市名")])
+        self.assertEqual(observation.content, [{"kind": "text", "text": "只回答城市名"}])
         self.assertFalse(observation.terminated)
         self.assertIsNone(environment.state_snapshot())
         environment.close()
@@ -46,7 +46,7 @@ class DatasetTests(unittest.TestCase):
                         TutorialInput(instruction="只回答城市名"))
         for answer, expected in [(" 巴黎\n", True), ("巴黎。", False), ("", False)]:
             with self.subTest(answer=answer):
-                request = ScoreInput(task, [text_part(answer)], {},
+                request = ScoreInput(task, [{"kind": "text", "text": answer}], {},
                                      private_data=TutorialPrivateData(answer="巴黎"))
                 result = scorer.score(request)
                 self.assertEqual(result.success, expected)
@@ -60,7 +60,7 @@ class DatasetTests(unittest.TestCase):
         task = TaskSpec("task-1", {"id": "tutorial-qa"}, "qa-1",
                         TutorialInput(instruction="只回答城市名"))
         with self.assertRaisesRegex(ValueError, "requires reference material"):
-            scorer.score(ScoreInput(task, [text_part("巴黎")], {}))
+            scorer.score(ScoreInput(task, [{"kind": "text", "text": "巴黎"}], {}))
 
 
 if __name__ == "__main__":

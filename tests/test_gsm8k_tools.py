@@ -6,7 +6,7 @@ import unittest
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from uenv.sdk import Observation, text_part
+from uenv.sdk import Observation
 from uenv.sdk.package_loader import load_package
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,13 +29,13 @@ class Gsm8kToolsTests(unittest.TestCase):
             ("divide", 0, 5, "0"),
         ]:
             with self.subTest(name=name, left=left, right=right):
-                self.assertEqual(self.execute(name, left, right), Observation([text_part(expected)]))
+                self.assertEqual(self.execute(name, left, right), Observation(expected))
 
     def test_zero_divisor_is_recoverable(self):
         result = self.execute("divide", 1, 0)
         self.assertIn("Cannot divide by zero", result.content[0]["text"])
         self.assertFalse(result.terminated or result.episode_truncated)
-        self.assertEqual(self.execute("divide", 6, 3), Observation([text_part("2")]))
+        self.assertEqual(self.execute("divide", 6, 3), Observation('2'))
 
     def test_argument_schema_rejects_nonintegers_and_unknown_fields(self):
         for name in self.tools:

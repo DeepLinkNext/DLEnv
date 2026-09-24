@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -6,7 +7,7 @@ import unittest
 from uenv.sdk.package_loader import load_package
 from uenv.worker.session import SandboxSession as Session
 from unittest.mock import Mock
-from uenv.sdk import Observation, text_part
+from uenv.sdk import Observation
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,7 +37,7 @@ class WorkspaceToolsTests(unittest.TestCase):
         self.assertEqual(written, Observation(content=[]))
         self.assertEqual(
             self.execute("read_file", path="answer.txt"),
-            Observation(content=[text_part("five")]),
+            Observation(content='five'),
         )
         result = self.execute("terminal", argv=["/bin/cat", "answer.txt"], cwd=".")
         self.assertIn('"stdout": "five"', result.content[0]["text"])
@@ -56,7 +57,7 @@ class WorkspaceToolsTests(unittest.TestCase):
         Path(self.temp.name, "output.bin").write_bytes(content)
         reference = {
             "uri": "test",
-            "digest": "test",
+            "digest": "sha256:" + hashlib.sha256(content).hexdigest(),
             "size_bytes": len(content),
             "media_type": "application/octet-stream",
         }

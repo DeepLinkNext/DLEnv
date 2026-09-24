@@ -812,10 +812,8 @@ class UnifiedServices(unittest.TestCase):
                     tool_file = source_path / "src/uenv_arithmetic/tools.py"
                     tool_file.write_text(
                         tool_file.read_text().replace(
-                            "    return Observation(content=[text_part(str(left + right))])",
-                            "    from pathlib import Path\n"
-                            "    assert Path('/workspace/native-value.txt').read_text() == '5'\n"
-                            "    return Observation(content=[text_part(str(left + right))])",
+                            '    return Observation(content=str(left + right))',
+                            "    from pathlib import Path\n    assert Path('/workspace/native-value.txt').read_text() == '5'\n    return Observation(content=str(left + right))",
                         )
                     )
                 if role == "tools" and external_service_url:
@@ -837,7 +835,7 @@ class UnifiedServices(unittest.TestCase):
                         "def add(left: int, right: int, *, context) -> Observation:",
                     )
                     contents = contents.replace(
-                        "    return Observation(content=[text_part(str(left + right))])",
+                        '    return Observation(content=str(left + right))',
                         "    import urllib.request\n"
                         "    assert not hasattr(context, 'session')\n"
                         "    assert context.environment is None\n"
@@ -845,7 +843,7 @@ class UnifiedServices(unittest.TestCase):
                         + repr(external_service_url)
                         + ", timeout=context.remaining_timeout_ms()/1000) as reply:\n"
                         "        assert reply.read() == b'network-ok'\n"
-                        "    return Observation(content=[text_part(str(left + right))])",
+                        "    return Observation(content=str(left + right))",
                     )
                     tool_file.write_text(contents)
                 built = subprocess.run(

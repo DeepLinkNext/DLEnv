@@ -33,7 +33,7 @@ Adapter、Environment、Scorer 分别直接继承 SDK 同名基类。测试和�
 Worker 在 Agent 开始前自动调用，并传入 `task` 和 `seed`。
 
 ```python
-from uenv.sdk import Environment, Observation, TaskSpec, text_part
+from uenv.sdk import Environment, Observation, TaskSpec
 
 
 class MyDatasetEnvironment(Environment):
@@ -41,7 +41,7 @@ class MyDatasetEnvironment(Environment):
         # task/seed 均由系统传入；self.session 和 self.artifacts 已在创建环境时提供。
         # 示例假定本包 models.py 的公开输入模型定义了 instruction 字段。
         # 在这里完成本数据集需要的初始化；纯问答任务无需额外准备。
-        return Observation(content=[text_part(task.input.instruction)])
+        return Observation(content=task.input.instruction)
 ```
 
 作者只需完成“初始化本次任务”和“返回 Agent 的初始观察”两件事。纯问答可直接返回题目；
@@ -133,18 +133,17 @@ SWE 等每条任务使用不同镜像的数据集，在发布样本的 `task.run
 ## 工具返回值
 
 所有 UEnv Python 工具必须标注 `-> Observation`，并显式返回该类型；无反馈时返回
-`Observation(content=[])`。`content` 中每项必须符合系统 `ContentPart` 规范，文本用
-`text_part()` 构造，结构化业务内容用 `structured_part()`，文件使用 artifact 内容块。
+`Observation(content=[])`。`content` 的文本直接传入字符串，结构化业务内容直接传入已声明的 `UEnvModel`，文件直接传入 `ArtifactRef`；多项内容按顺序放入列表。SDK 统一转换为内部内容项。
 `@tool` 在加载时检查返回类型标注，调用后检查实际返回类型；Worker 的 `ToolHost` 再校验
 统一 Observation 协议，包括直接构造的工具定义和原生工具回调。系统不再把字符串、数字、
 字典或 None 自动包装成观察。框架原生结果由 Agent 接入层转换为 Observation，MCP 只负责传输。
 
 ```python
-from uenv.sdk import Observation, text_part
+from uenv.sdk import Observation
 from uenv.sdk.tools import tool
 
 @tool(side_effect="read_only")
 def add(left: int, right: int) -> Observation:
     """计算两个整数之和。"""
-    return Observation(content=[text_part(str(left + right))])
+    return Observation(content=str(left + right))
 ```

@@ -1,4 +1,4 @@
-from uenv.sdk import Environment, Observation, TaskSpec, text_part
+from uenv.sdk import Environment, Observation, TaskSpec
 
 
 class PubmedqaEnvironment(Environment):
@@ -16,4 +16,4 @@ class PubmedqaEnvironment(Environment):
             + "\n"
             + input_data.instruction
         )
-        return Observation([text_part(prompt)])
+        return Observation(prompt)

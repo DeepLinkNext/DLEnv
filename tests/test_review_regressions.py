@@ -13,7 +13,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-from uenv.sdk import SchemaRegistry, text_part, Observation
+from uenv.sdk import SchemaRegistry, Observation
 from uenv.worker.openai_model_provider import OpenAIModelProvider
 from uenv.sdk.package_loader import load_package
 from uenv.worker.tool_host import ToolHost
@@ -71,7 +71,7 @@ class ReviewRegressionTests(unittest.TestCase):
         )
         command = {
             "model": plan["model"],
-            "messages": [{"role": "user", "content": [text_part("read")]}],
+            "messages": [{"role": "user", "content": [{"kind": "text", "text": "read"}]}],
             "generation_id": "generation-1",
             "seed": 1,
             "tools": [binding],
@@ -155,7 +155,7 @@ class ReviewRegressionTests(unittest.TestCase):
                 call["arguments"] = {"path": "exists"}
                 self.assertEqual(
                     (await host.execute(call))["observation"]["content"],
-                    [text_part("actual contents")],
+                    [{"kind": "text", "text": "actual contents"}],
                 )
                 call.update(
                     name="denied",
@@ -173,7 +173,7 @@ class ReviewRegressionTests(unittest.TestCase):
         def external(value: str, *, context) -> Observation:
             self.assertFalse(hasattr(context, "session"))
             self.assertGreater(context.remaining_timeout_ms(), 0)
-            return Observation(content=[text_part(value)])
+            return Observation(content=value)
 
         binding = {
             "name": "external",
@@ -201,7 +201,7 @@ class ReviewRegressionTests(unittest.TestCase):
                 "timeout_ms": 1000,
             }
             result = await host.execute(call)
-            self.assertEqual(result["observation"]["content"], [text_part("reply")])
+            self.assertEqual(result["observation"]["content"], [{"kind": "text", "text": "reply"}])
             await host.freeze()
             with self.assertRaisesRegex(RuntimeError, "FROZEN"):
                 await host.execute(call)

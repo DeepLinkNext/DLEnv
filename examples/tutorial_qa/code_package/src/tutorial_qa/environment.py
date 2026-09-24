@@ -1,6 +1,6 @@
-from uenv.sdk import Environment, Observation, TaskSpec, text_part
+from uenv.sdk import Environment, Observation, TaskSpec
 
 
 class TutorialEnvironment(Environment):
     def reset(self, task: TaskSpec, *, seed: int) -> Observation:
-        return Observation(content=[text_part(task.input.instruction)])
+        return Observation(content=task.input.instruction)

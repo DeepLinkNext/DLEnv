@@ -1,6 +1,6 @@
 import json
 
-from uenv.sdk import Environment, Observation, TaskSpec, text_part
+from uenv.sdk import Environment, Observation, TaskSpec
 
 
 class ScitabEnvironment(Environment):
@@ -15,4 +15,4 @@ class ScitabEnvironment(Environment):
         prompt = "Classify as supports, refutes, or not enough info.\n" + json.dumps(
             input_data.model_dump(), ensure_ascii=False
         )
-        return Observation([text_part(prompt)])
+        return Observation(prompt)

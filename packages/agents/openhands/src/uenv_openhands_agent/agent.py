@@ -26,7 +26,7 @@ from copy import deepcopy
 from importlib.metadata import version
 
 from jsonschema import Draft202012Validator, ValidationError
-from uenv.sdk import AgentRunner, AgentRuntimeError, Observation, text_part, model_json_schema
+from uenv.sdk import AgentRunner, AgentRuntimeError, Observation, model_json_schema
 from .models import OpenHandsAgentConfig
 from uenv.sdk.content import text_content
 from uenv.sdk.errors import RpcError
@@ -219,7 +219,7 @@ class OpenHandsIntegration:
                     raise RpcError("NATIVE_TOOL_NOT_EXECUTED")
                 # finish 是官方的结束工具，其 message 就是智能体显式提交的最终回答。
                 if self.original.name == "finish":
-                    owner.final_answer = [text_part(action.message)]
+                    owner.final_answer = [{"kind": "text", "text": action.message}]
                 return native_result
 
             def close(self):

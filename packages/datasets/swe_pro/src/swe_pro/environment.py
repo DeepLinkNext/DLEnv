@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from uenv.sdk import Environment, Observation, TaskSpec, structured_part
+from uenv.sdk import Environment, Observation, TaskSpec
 
 
 class SweProEnvironment(Environment):
@@ -26,7 +26,7 @@ class SweProEnvironment(Environment):
         prepare_repository(task, self.session, self.artifacts, image_path="/app")
         input_data = task.input
         # 返回整个公开输入的结构化内容，而不仅是一段题目文字。
-        return Observation(content=[structured_part(input_data)])
+        return Observation(content=input_data)
 
 
 def copy_contents(source, destination):
