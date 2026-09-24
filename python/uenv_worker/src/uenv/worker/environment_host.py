@@ -12,7 +12,6 @@ class EnvironmentHost:
         self.package, self.component, self.registry = package, component, registry
         self.session, self.artifacts = session, artifacts
         self.environment = None
-        self.tools = None  # Assigned the one task ToolHost by TaskHost.
         self._reset = False
         self._closed = False
 
@@ -24,7 +23,6 @@ class EnvironmentHost:
         return {
             "environment.prepare": self.prepare,
             "environment.reset": self.reset,
-            "environment.state_snapshot": self.state_snapshot,
             "host.close": self.close,
         }
 
@@ -52,21 +50,6 @@ class EnvironmentHost:
                 self.environment.reset(task, seed=params["seed"])
             )
         self.registry.validate("Observation", result)
-        return result
-
-    def state_snapshot(self, params):
-        if self.environment is None or not self._reset or self._closed:
-            raise RpcError("ENVIRONMENT_RESET_STATE_INVALID")
-        if self.tools is None or not self.tools.frozen:
-            raise RpcError("TOOLS_NOT_FROZEN")
-        with environment_operation(params["remaining_timeout_ms"]):
-            state = self.environment.state_snapshot()
-        result = to_wire(state)
-        if result is not None:
-            expected = self.package.get("state_model")
-            if expected is None or not isinstance(state, expected):
-                raise RpcError("ENVIRONMENT_STATE_SCHEMA_MISMATCH")
-            self.registry.validate("TypedConfig", result)
         return result
 
     def close(self, params=None):

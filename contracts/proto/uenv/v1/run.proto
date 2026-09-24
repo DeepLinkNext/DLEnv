@@ -73,12 +73,10 @@ message Limits {
 }
 
 message TrainingSpec {
-  option (message_rule) = "{\"description\":\"【功能：训练数据消费】训练接入规则，不是数据集参数\",\"additionalProperties\":false}";
-  optional string parallel_mode = 1 [json_name = "parallel_mode", (required) = true, (field_rule) = "{\"description\":\"【功能：训练数据消费】提交/消费策略\",\"enum\":[\"sync\",\"one_step_off_policy\",\"fully_async\"]}"];
+  option (message_rule) = "{\"description\":\"【功能：训练数据消费】任务执行所需的生成记录；批次调度和样本消费策略由训练框架管理\",\"additionalProperties\":false}";
   optional bool require_token_trace = 2 [json_name = "require_token_trace", (required) = true, (field_rule) = "{\"description\":\"【功能：训练数据消费】为 true 时缺少真实 token/logprob 必须拒绝进入训练\"}"];
-  optional string version_policy = 3 [json_name = "version_policy", (required) = true, (field_rule) = "{\"description\":\"【功能：训练数据消费】模型版本规则\",\"enum\":[\"fixed_episode\",\"per_generation\"]}"];
-  optional string requested_policy_version = 4 [json_name = "requested_policy_version", (required) = true, (field_rule) = "{\"description\":\"【功能：训练数据消费】期望版本，fixed_episode 必填；per_generation 可空\"}"];
-  optional int64 max_policy_lag = 5 [json_name = "max_policy_lag", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：训练数据消费】允许的版本落后量；需模型注册表提供可比较序号\"}"];
+  reserved 1, 3, 4, 5;
+  reserved "parallel_mode", "version_policy", "requested_policy_version", "max_policy_lag";
 }
 
 message RetryPolicy {

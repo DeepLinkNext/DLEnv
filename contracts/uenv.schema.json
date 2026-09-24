@@ -659,46 +659,16 @@
     },
     "TrainingSpec": {
       "type": "object",
-      "description": "【功能：训练数据消费】训练接入规则，不是数据集参数",
+      "description": "【功能：训练数据消费】任务执行所需的生成记录；批次调度和样本消费策略由训练框架管理",
       "additionalProperties": false,
       "properties": {
-        "parallel_mode": {
-          "type": "string",
-          "description": "【功能：训练数据消费】提交/消费策略",
-          "enum": [
-            "sync",
-            "one_step_off_policy",
-            "fully_async"
-          ]
-        },
         "require_token_trace": {
           "type": "boolean",
           "description": "【功能：训练数据消费】为 true 时缺少真实 token/logprob 必须拒绝进入训练"
-        },
-        "version_policy": {
-          "type": "string",
-          "description": "【功能：训练数据消费】模型版本规则",
-          "enum": [
-            "fixed_episode",
-            "per_generation"
-          ]
-        },
-        "requested_policy_version": {
-          "type": "string",
-          "description": "【功能：训练数据消费】期望版本，fixed_episode 必填；per_generation 可空"
-        },
-        "max_policy_lag": {
-          "type": "integer",
-          "minimum": 0,
-          "description": "【功能：训练数据消费】允许的版本落后量；需模型注册表提供可比较序号"
         }
       },
       "required": [
-        "parallel_mode",
-        "require_token_trace",
-        "version_policy",
-        "requested_policy_version",
-        "max_policy_lag"
+        "require_token_trace"
       ]
     },
     "RetryPolicy": {
@@ -1110,6 +1080,27 @@
         "episode_truncated"
       ]
     },
+    "ParameterVersionRange": {
+      "type": "object",
+      "description": "【功能：模型参数版本记录】框架确认的一次生成所涉及的参数版本范围；不表示逐 token 版本",
+      "additionalProperties": false,
+      "properties": {
+        "min": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：模型参数版本记录】最早参数版本序号，不大于 max"
+        },
+        "max": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：模型参数版本记录】最晚参数版本序号"
+        }
+      },
+      "required": [
+        "min",
+        "max"
+      ]
+    },
     "GenerationEvent": {
       "type": "object",
       "description": "【功能：模型单次生成记录】一次模型调用的原始记录；逐调用保留版本和 token 对齐",
@@ -1157,6 +1148,12 @@
         ],
         "loss_mask": [
           "output_token_ids"
+        ]
+      },
+      "not": {
+        "required": [
+          "parameter_version",
+          "parameter_version_range"
         ]
       },
       "properties": {
@@ -1258,11 +1255,12 @@
         },
         "finish_reason": {
           "type": "string",
-          "description": "【功能：模型单次生成记录】模型停止原因",
+          "description": "【功能：模型单次生成记录】模型停止原因；completed 表示供应方仅确认完成，未区分自然结束与长度截断",
           "enum": [
             "stop",
             "tool_calls",
             "length",
+            "completed",
             "cancelled",
             "error"
           ]
@@ -1279,6 +1277,10 @@
         "reasoning_content": {
           "type": "string",
           "description": "【功能：模型单次生成记录】模型返回的独立推理文本；保留用于轨迹、评分及后续 assistant 消息，不作为最终答案，不改变 token 事实"
+        },
+        "parameter_version_range": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ParameterVersionRange",
+          "description": "【功能：模型单次生成记录】跨版本生成的已知版本范围；与 parameter_version 互斥；不伪造逐 token 版本"
         }
       },
       "required": [
@@ -1395,15 +1397,11 @@
           "items": {
             "$ref": "urn:uenv:vnext:contracts#/$defs/ContentPart"
           },
-          "description": "【功能：单条 episode 评分输入】Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空表示仅按环境状态评分，不自动提取最后一次模型响应或工作区修改"
+          "description": "【功能：单条 episode 评分输入】Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空，例如仅按交互轨迹评分，不自动提取最后一次模型响应或工作区修改"
         },
         "trajectory_ref": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
           "description": "【功能：单条 episode 评分输入】Worker 冻结评分前轨迹并填写引用；Scorer 在需要过程评分时读取其中的 generation"
-        },
-        "state": {
-          "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
-          "description": "【功能：单条 episode 评分输入】Environment.state_snapshot 提供的评分状态；只交给 Scorer，不进入公开结果"
         },
         "private_data": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/TypedConfig",
@@ -2020,7 +2018,7 @@
           "description": "【功能：Worker 返回 episode 结果】仅实际评分时产生；无评分省略，Server 结合 ExecutionPlan 校验应有评分，不能伪造零分"
         },
         "final_answer": {
-          "description": "【功能：Worker 返回 episode 结果】Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空表示仅按环境状态评分，不自动提取最后一次模型响应或工作区修改",
+          "description": "【功能：Worker 返回 episode 结果】Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空，例如仅按交互轨迹评分，不自动提取最后一次模型响应或工作区修改",
           "type": "array",
           "items": {
             "$ref": "urn:uenv:vnext:contracts#/$defs/ContentPart"

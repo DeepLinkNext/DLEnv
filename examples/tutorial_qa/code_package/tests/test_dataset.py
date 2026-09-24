@@ -34,7 +34,6 @@ class DatasetTests(unittest.TestCase):
         observation = environment.reset(task, seed=0)
         self.assertEqual(observation.content, [{"kind": "text", "text": "只回答城市名"}])
         self.assertFalse(observation.terminated)
-        self.assertIsNone(environment.state_snapshot())
         environment.close()
         self.assertEqual(session.mock_calls, [])
         self.assertEqual(artifacts.mock_calls, [])

@@ -16,6 +16,12 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class ComponentPackageTests(unittest.TestCase):
+    def test_removed_state_model_role_is_rejected_at_publication(self):
+        declaration = deepcopy(load_package(ROOT / "packages/datasets/gsm8k")["declaration"])
+        declaration["models"]["state"] = declaration["models"]["input"]
+        with self.assertRaisesRegex(ValueError, "Unknown publication model roles"):
+            validate_declaration(declaration)
+
     def test_legacy_sdk_tool_executor_warns_without_becoming_a_definition(self):
         from uenv.sdk import ToolDefinition
         with self.assertWarnsRegex(DeprecationWarning, "removed in 0.2.0"):

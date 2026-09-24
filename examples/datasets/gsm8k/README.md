@@ -83,7 +83,7 @@ dataset:  # 选择已发布的数据；不填写 sample_ids，使用该划分的
 agent:  # 执行本次任务的智能体
   implementation:
     id: agents/plain  # PlainAgent：根据下面的提示词调用模型和已配置工具
-    version: 1.0.1  # 使用已发布的智能体版本
+    version: 1.0.2  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
     system_prompt: '使用 add、subtract、multiply、divide 工具辅助整数计算；工具结果用于推理，最后一行写 #### 数值。'  # 本数据集要求的回答格式，应与评分规则一致
@@ -158,7 +158,7 @@ dataset:  # 选择已发布的数据；不填写 sample_ids，使用该划分的
 agent:  # 执行本次任务的智能体
   implementation:
     id: agents/plain  # PlainAgent：根据下面的提示词调用模型和已配置工具
-    version: 1.0.1  # 使用已发布的智能体版本
+    version: 1.0.2  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
     system_prompt: '使用 add、subtract、multiply、divide 工具辅助整数计算；工具结果用于推理，最后一行写 #### 数值。'  # 本数据集要求的回答格式，应与评分规则一致
@@ -233,7 +233,7 @@ dataset:  # 选择已发布的数据；不填写 sample_ids，使用该划分的
 agent:  # 执行本次任务的智能体
   implementation:
     id: agents/plain  # PlainAgent：根据下面的提示词调用模型和已配置工具
-    version: 1.0.1  # 使用已发布的智能体版本
+    version: 1.0.2  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
     system_prompt: '使用 add、subtract、multiply、divide 工具辅助整数计算；工具结果用于推理，最后一行写 #### 数值。'  # 本数据集要求的回答格式，应与评分规则一致
@@ -292,11 +292,7 @@ retry:  # 任务基础设施失败时的重试设置
   max_backoff_ms: 5000  # 允许重试时的最长等待，单位毫秒
 trajectory_retention_days: 7  # 结果首次接纳后，Server 保存轨迹的天数
 training:  # 训练框架消费任务结果时的要求
-  parallel_mode: sync  # 同步提交、消费模式；需与训练框架的接入方式一致
   require_token_trace: true  # 训练结果必须包含真实 token 与 logprob
-  version_policy: fixed_episode  # 同一条任务使用固定的模型版本
-  requested_policy_version: policy-0  # 替换为训练框架登记的当前模型版本，示例值为 policy-0
-  max_policy_lag: 0  # 允许模型版本落后的数量；0 表示不接受落后版本
 ```
 
 提交命令与结果读取见[运行评测](../../../docs/user/03-配置与运行任务/3.2-运行评测.md)和[轨迹采集](../../../docs/user/03-配置与运行任务/3.3-以轨迹采集为目的运行任务.md)。训练配置由训练框架接入流程读取，启动方式见[强化学习训练](../../../docs/user/03-配置与运行任务/3.4-使用VeRL训练.md)。

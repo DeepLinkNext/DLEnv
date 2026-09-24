@@ -26,7 +26,6 @@ class EnvironmentInitializationTests(unittest.TestCase):
         self.assertIsInstance(result, Observation)
         self.assertTrue(result.content)
         self.assertFalse(result.terminated)
-        self.assertIsNone(environment.state_snapshot())
         environment.close()
         return session
 

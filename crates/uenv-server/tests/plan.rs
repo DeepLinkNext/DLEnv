@@ -163,11 +163,11 @@ fn purpose_accepts_only_its_matching_training_configuration() {
     evaluation.as_object_mut().unwrap().insert(
         "training".to_owned(),
         json!({
-            "parallel_mode": "sync",
+
             "require_token_trace": false,
-            "version_policy": "per_generation",
-            "requested_policy_version": "",
-            "max_policy_lag": 0,
+
+
+
         }),
     );
     let evaluation = seal_plan(&evaluation).unwrap();

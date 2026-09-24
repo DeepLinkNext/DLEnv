@@ -1,0 +1,3 @@
+# VeRL reads a list of named AgentLoop plugins.
+- name: uenv
+  _target_: uenv.bridge.integrations.verl.agent_loop.UEnvAgentLoop

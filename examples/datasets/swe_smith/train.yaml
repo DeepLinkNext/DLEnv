@@ -8,7 +8,7 @@ dataset:  # 选择已发布的数据；不填写 sample_ids，使用该划分的
 agent:  # 执行本次任务的智能体
   implementation:
     id: agents/plain  # PlainAgent：根据下面的提示词调用模型和已配置工具
-    version: 1.0.1  # 使用已发布的智能体版本
+    version: 1.0.2  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
     system_prompt: 只返回可被 git apply 应用的 unified diff，不使用 Markdown 围栏。  # 本数据集要求的回答格式，应与评分规则一致
@@ -46,9 +46,5 @@ retry:  # 任务基础设施失败时的重试设置
   initial_backoff_ms: 500  # 允许重试时的初始等待，单位毫秒
   max_backoff_ms: 5000  # 允许重试时的最长等待，单位毫秒
 trajectory_retention_days: 7  # 结果首次接纳后，Server 保存轨迹的天数
-training:  # 训练框架消费任务结果时的要求
-  parallel_mode: sync  # 同步提交、消费模式；需与训练框架的接入方式一致
+training:
   require_token_trace: true  # 训练结果必须包含真实 token 与 logprob
-  version_policy: fixed_episode  # 同一条任务使用固定的模型版本
-  requested_policy_version: policy-0  # 替换为训练框架登记的当前模型版本，示例值为 policy-0
-  max_policy_lag: 0  # 允许模型版本落后的数量；0 表示不接受落后版本

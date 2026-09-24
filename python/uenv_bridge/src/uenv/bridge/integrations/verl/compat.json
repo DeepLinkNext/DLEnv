@@ -1,0 +1,16 @@
+{
+  "version": "0.7.1",
+  "commit": "bec9ef74768dd201881cd4e54cd0385e87caae27",
+  "files": {
+    "verl/experimental/fully_async_policy/detach_utils.py": {
+      "before_sha256": "506951ce9e0030bb581db08dec2d49da7e191002a9b8e8f4b50b134461b7fa60",
+      "after_sha256": "9dbc7925e65203c281fe5abd31f411795f74e12f86f3328409fb5c2e7b0009f1",
+      "replacements": [
+        [
+          "    if config.actor_rollout_ref.rollout.multi_turn.enable:\n        full_batch.non_tensor_batch[\"agent_name\"] = np.array([\"tool_agent\"] * len(full_batch), dtype=object)\n    else:\n        full_batch.non_tensor_batch[\"agent_name\"] = np.array([\"single_turn_agent\"] * len(full_batch), dtype=object)",
+          "    if \"agent_name\" not in full_batch.non_tensor_batch:\n        agent_name = config.actor_rollout_ref.rollout.agent.default_agent_loop\n        full_batch.non_tensor_batch[\"agent_name\"] = np.array([agent_name] * len(full_batch), dtype=object)"
+        ]
+      ]
+    }
+  }
+}

@@ -23,7 +23,7 @@ Adapter、Environment、Scorer 分别直接继承 SDK 同名基类。测试和�
 |---|---|---|---|
 | package.yaml | 包 ID、版本、类入口；按需声明 evaluation 函数 | 发布工具和包加载器 | 生成并验证 manifest，固定所选实现；用户运行时只选择数据集包 |
 | dataset_adapter.py | normalize(row)；原文件不是 JSONL 时覆盖 read_rows(path) | Bridge 的统一准备流程 | 返回 PreparedSample，分开公开输入和私有评分材料 |
-| environment.py | reset；按需 state_snapshot、close | Worker 的环境进程 | 准备任务工作区并返回公开 Observation |
+| environment.py | reset；按需 close | Worker 的环境进程 | 准备任务工作区并返回公开 Observation |
 | scorer.py | score(request) | Worker 的评分进程 | 对单条 episode 返回 ScoreResult，可读取已记录生成进行过程评分 |
 | tools.py | SDK @tool 函数 | 系统统一工具调用路径 | 实现数据集专有操作，不增加作者自定义 step 路径 |
 
@@ -80,7 +80,7 @@ flowchart TD
 
 公共流程只加载类、传参和校验；题目拼接、仓库准备等业务逻辑只写在各数据集包内。
 当前 `TaskSpec.input` 的类型标注仍是 `UEnvModel`；具体数据集类型在各示例注释中标明，未引入泛型或新的上下文类。
-`reset` 必须实现；`state_snapshot(self)` 和 `close(self)` 按需重写，不需要为可选方法填写空函数。
+`reset` 必须实现；`close(self)` 按需重写，不需要为可选方法填写空函数。
 
 ## 准备数据
 
@@ -97,7 +97,7 @@ DSCodeBench 在 normalize 内转换原始 test_script、ground_truth_code；已�
 
 ## 实现 Scorer.score
 
-作者实现 `score(self, request: ScoreInput) -> ScoreResult`，根据任务、回答、私有材料和可选轨迹或状态计算分数。系统维护评分状态与错误字段；发生执行异常时抛出，正常零分仍返回有效 `ScoreResult`。
+作者实现 `score(self, request: ScoreInput) -> ScoreResult`，根据任务、回答、私有材料和可选轨迹计算分数。系统维护评分状态与错误字段；发生执行异常时抛出，正常零分仍返回有效 `ScoreResult`。
 
 简单数学或分类任务直接比较回答。需要执行程序时，使用 `with self.sandbox() as sandbox:`；`write_file` 准备输入，`run` 执行命令，`read_file` 读取输出，`export_file` 保存证据并返回 `ArtifactRef`。同一个 sandbox 内的命令共用环境；退出上下文时回收，导出的文件保留。需要读取交互完成后的仓库时，使用 `copy_task_workspace=True` 创建副本。
 

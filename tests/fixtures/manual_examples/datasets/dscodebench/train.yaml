@@ -7,7 +7,7 @@ dataset:
 agent:
   implementation:
     id: agents/plain
-    version: 1.0.1
+    version: 1.0.2
   config:
     history_policy: full
     system_prompt: 只返回完整 Python 代码，定义 solve(values)，不使用 Markdown 围栏。
@@ -46,8 +46,4 @@ retry:
   max_backoff_ms: 5000
 trajectory_retention_days: 7
 training:
-  parallel_mode: sync
   require_token_trace: true
-  version_policy: fixed_episode
-  requested_policy_version: policy-0
-  max_policy_lag: 0

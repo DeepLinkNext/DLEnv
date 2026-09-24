@@ -9,6 +9,7 @@ from pathlib import Path
 import unittest
 import threading
 from unittest.mock import patch
+from jsonschema.exceptions import ValidationError
 
 from uenv.sdk import Scorer, SchemaRegistry, binary_score
 from uenv.sdk.package_loader import load_package, validate_author_package
@@ -68,6 +69,16 @@ class ScorerHostTests(unittest.TestCase):
         self.assertIsNone(host._deadline)
         with self.assertRaisesRegex(Exception, "SCORER_CALL_STATE_INVALID"):
             host.score(params)
+
+    def test_removed_environment_state_is_rejected_before_scoring(self):
+        host, params = self.make_host()
+        invalid = deepcopy(params)
+        invalid["request"]["state"] = params["request"]["private_data"]
+        with self.assertRaisesRegex(ValidationError, "state.*unexpected"):
+            host.score(invalid)
+        self.assertFalse(host.called)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(host.score(params)["reward"], 1)
 
     def test_sandbox_capability_uses_existing_scoring_rpc_and_expires(self):
         sessions = []

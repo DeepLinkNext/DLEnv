@@ -30,8 +30,8 @@ Worker 模板以 root 运行，因为目前 Linux 隔离驱动需要创建 cgrou
 安装器通过 systemd 为 Worker 委派 cgroup 子树，并传入 `--delegate-cgroup`。Worker 在自己的子树下建立 daemon 和 tasks，分别应用控制资源和任务容量，再为已安装后端设置同一个 tasks 路径。缺少委派权限或 cpu、memory、pids 控制器时启动明确失败。
 
 训练接入使用 Python Bridge 的 UEnvAgentLoop。训练器负责模型采样服务、权重更新、分词器身份和实际参数版本读取；
-UEnv 负责调用选定 Agent、执行工具、评分和返回统一轨迹。训练配置示例见 python/uenv_bridge/configs/uenv-agent-loop.yaml。
-该文件是 Hydra partial，训练器创建实例时必须传入 current_parameter_version 回调以及 VeRL 的构造参数；
+UEnv 负责调用选定 Agent、执行工具、评分和返回统一轨迹。训练配置示例见 examples/verl/agent-loop.yaml。
+该文件是 VeRL 的具名 AgentLoop 列表，原生插件负责连接采样服务并读取实际权重版本；
 它不启动本地模型，不生成假奖励，不提供第二套采样参数。
 
 浏览器服务由同一平台包提供 uenv-web，默认绑定回环地址，页面通过 Bridge 访问 Server。
@@ -39,7 +39,7 @@ UEnv 负责调用选定 Agent、执行工具、评分和返回统一轨迹。训
 外部模型凭据和 TLS 私钥放在私有配置目录，权限设为 0600，不放入源码。
 
 
-训练入口传入 Server 和 Hub 地址。Hydra 模板通过环境变量读取连接信息，Bridge 按任务选择获取包清单和 Schema。
+训练入口传入 Server 和 Hub 地址。原生配置通过 uenv.client_config 选择连接信息，Bridge 按任务选择获取包清单和 Schema。
 Python 调用示例：`UEnvAgentLoop(..., endpoint=server_url, hub_endpoint=hub_url)`。
 这些是连接与校验输入，模型、Agent、Backend、Tools 和 Limits 的执行配置仍只来自 RunSpec。
 

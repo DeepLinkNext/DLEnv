@@ -6,7 +6,7 @@ from unittest.mock import Mock
 from uenv.sdk import SchemaRegistry
 from uenv.bridge import UEnvClient
 from uenv.bridge.training import TrainingSampleBuilder
-from uenv.bridge.verl_adapter import VerlAdapter
+from uenv.bridge.integrations.verl.adapter import VerlAdapter
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,11 +34,11 @@ class TrainingConsumerTests(unittest.TestCase):
         self.run["purpose"] = "training"
         self.run["model"]["source"] = "real"
         self.run["training"] = dict(
-            parallel_mode="sync",
+
             require_token_trace=True,
-            version_policy="fixed_episode",
-            requested_policy_version="policy-4",
-            max_policy_lag=1,
+
+
+
         )
         self.identity = dict(
             run_id=self.run["run_id"],
@@ -129,13 +129,12 @@ class TrainingConsumerTests(unittest.TestCase):
             cleanup_status="completed",
         )
 
-    def build(self, version=5):
+    def build(self):
         return TrainingSampleBuilder(self.registry).build(
             self.run,
             self.result,
             self.manifest,
             self.events,
-            current_parameter_version=version,
             tokenizer=self.component,
         )
 
@@ -173,17 +172,34 @@ class TrainingConsumerTests(unittest.TestCase):
             [5],
         )
 
-    def test_rejects_future_stale_mixed_and_simulated_versions(self):
-        for version in (3, 6):
-            with (
-                self.subTest(version=version),
-                self.assertRaisesRegex(ValueError, "POLICY_LAG"),
-            ):
-                self.build(version)
-        self.events[1]["payload"]["parameter_version"] = 5
-        with self.assertRaisesRegex(ValueError, "PARAMETER_VERSION_CHANGED"):
+    def test_resumed_generation_survives_protobuf_roundtrip(self):
+        from uenv.bridge.wire import encode, decode
+        from uenv.v1.interaction_pb2 import GenerationEvent
+        from jsonschema import ValidationError
+        generation = deepcopy(self.generations[0])
+        generation.pop("parameter_version")
+        generation.pop("policy_version")
+        generation["parameter_version_range"] = {"min": 4, "max": 5}
+        generation["finish_reason"] = "completed"
+        self.assertEqual(decode(encode(generation, GenerationEvent, self.registry), self.registry), generation)
+        generation["parameter_version"] = 5
+        with self.assertRaises(ValidationError):
+            encode(generation, GenerationEvent, self.registry)
+
+    def test_preserves_mixed_parameter_versions_without_enforcing_trainer_policy(self):
+        self.events[0]["payload"].pop("parameter_version")
+        self.events[0]["payload"].pop("policy_version")
+        self.events[0]["payload"]["parameter_version_range"] = {"min": 4, "max": 5}
+        self.events[0]["payload"]["finish_reason"] = "completed"
+        self.events[1]["payload"]["parameter_version"] = 6
+        fields = VerlAdapter.output_fields(self.result, self.build())
+        self.assertEqual(fields["extra_fields"]["min_global_steps"], 4)
+        self.assertEqual(fields["extra_fields"]["max_global_steps"], 6)
+        self.assertEqual(fields["extra_fields"]["generations"][0]["parameter_version_range"], {"min":4,"max":5})
+        self.events[0]["payload"]["parameter_version_range"] = {"min": 6, "max": 5}
+        with self.assertRaisesRegex(ValueError, "VERSION"):
             self.build()
-        self.events[1]["payload"]["parameter_version"] = 4
+        self.events[0]["payload"]["parameter_version_range"] = {"min": 4, "max": 5}
         self.events[0]["payload"]["source"] = "simulated"
         with self.assertRaisesRegex(ValueError, "SIMULATED"):
             self.build()
@@ -220,27 +236,13 @@ class TrainingConsumerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity"):
             client.wait(self.batch)
 
-    def test_training_consumption_checks_current_version_when_each_result_is_read(self):
+    def test_training_consumption_streams_verified_records(self):
         client = object.__new__(UEnvClient)
         client.registry = self.registry
-        client.wait = Mock(return_value=[self.result])
+        client.wait = Mock()
         client.iter_results = Mock(return_value=iter([self.result]))
         client.load_trajectory = Mock(return_value=(self.manifest, self.events))
-        version = Mock(return_value=5)
-        outputs = list(
-            client.training_results(
-                self.batch, current_parameter_version=version, tokenizer=self.component
-            )
-        )
+        outputs = list(client.training_results(self.batch, tokenizer=self.component))
         self.assertEqual(outputs[0], (self.result, self.generations))
-        version.assert_called_once()
-        client.iter_results.assert_not_called()
-        self.run["training"]["parallel_mode"] = "fully_async"
-        client.wait.reset_mock()
-        list(
-            client.training_results(
-                self.batch, current_parameter_version=version, tokenizer=self.component
-            )
-        )
         client.wait.assert_not_called()
         client.iter_results.assert_called_once()

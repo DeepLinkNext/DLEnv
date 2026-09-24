@@ -41,9 +41,7 @@ class PlainAgent(AgentRunner):
                 generation = await context.generate(deepcopy(messages))
                 last_response = deepcopy(generation["response"])
                 reason = generation["finish_reason"]
-                if reason == "stop":
-                    return last_response
-                if reason == "length":
+                if reason in {"stop", "length", "completed"}:
                     return last_response
                 if reason != "tool_calls" or not generation.get("tool_calls"):
                     raise ValueError("PLAIN_AGENT_REQUIRES_FINAL_ANSWER_OR_TOOL_CALLS")

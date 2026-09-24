@@ -217,7 +217,6 @@ pub struct AgentRuntime<'a> {
     attempt_id: u64,
     generation_ids: BTreeSet<String>,
     generated_calls: BTreeMap<String, Value>,
-    fixed_parameter_version: Option<Value>,
     tool_call_ids: BTreeSet<String>,
     next_generation_index: u64,
     pending_tool: Option<(Value, bool, u64)>,
@@ -267,7 +266,6 @@ impl<'a> AgentRuntime<'a> {
             attempt_id: u64_field(plan, "attempt_id")?,
             generation_ids: BTreeSet::new(),
             generated_calls: BTreeMap::new(),
-            fixed_parameter_version: None,
             tool_call_ids: BTreeSet::new(),
             next_generation_index: 0,
             pending_tool: None,
@@ -413,41 +411,30 @@ impl<'a> AgentRuntime<'a> {
             self.generated_calls
                 .insert(string(call, "tool_call_id")?.to_owned(), call.clone());
         }
-        if self
-            .training
-            .as_ref()
-            .is_some_and(|v| v["version_policy"] == "fixed_episode")
-        {
-            self.fixed_parameter_version = event.get("parameter_version").cloned();
-        }
         self.check_active()?;
         self.last_generation_limited = event["finish_reason"] == "length";
         Ok(event)
     }
 
     fn validate_generation_trace(&self, event: &Value) -> Result<u64> {
-        if let Some(training) = &self.training {
-            let policy = string(event, "policy_version")?;
-            if policy.is_empty() {
-                return Err(ControlError::new("MODEL_POLICY_VERSION_MISSING"));
+        let scalar_version = event.get("parameter_version");
+        let version_range = event.get("parameter_version_range");
+        if scalar_version.is_some() && version_range.is_some() {
+            return Err(ControlError::new("MODEL_PARAMETER_VERSION_AMBIGUOUS"));
+        }
+        if let Some(version) = scalar_version {
+            if version.as_u64().is_none() {
+                return Err(ControlError::new("MODEL_PARAMETER_VERSION_INVALID"));
             }
-            match string(training, "version_policy")? {
-                "fixed_episode" => {
-                    if policy != string(training, "requested_policy_version")?
-                        || self
-                            .fixed_parameter_version
-                            .as_ref()
-                            .is_some_and(|v| event.get("parameter_version") != Some(v))
-                    {
-                        return Err(ControlError::new("MODEL_POLICY_VERSION_MISMATCH"));
-                    }
-                    u64_field(event, "parameter_version")?;
-                }
-                "per_generation" => {
-                    u64_field(event, "parameter_version")?;
-                }
-                _ => return Err(ControlError::new("INVALID_VERSION_POLICY")),
+        }
+        if let Some(range) = version_range {
+            self.schema.validate_shape("ParameterVersionRange", range)?;
+            if u64_field(range, "min")? > u64_field(range, "max")? {
+                return Err(ControlError::new("MODEL_PARAMETER_VERSION_RANGE_INVALID"));
             }
+        }
+        if self.training.is_some() && scalar_version.is_none() && version_range.is_none() {
+            return Err(ControlError::new("MODEL_PARAMETER_VERSION_MISSING"));
         }
         for part in array(event, "response")? {
             self.schema.validate_shape("ContentPart", part)?;
@@ -534,8 +521,6 @@ impl<'a> AgentRuntime<'a> {
             .unwrap_or(false);
         if token_trace_required {
             for field in [
-                "policy_version",
-                "parameter_version",
                 "tokenizer",
                 "input_token_ids",
                 "output_token_ids",

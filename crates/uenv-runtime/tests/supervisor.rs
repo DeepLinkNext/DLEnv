@@ -250,10 +250,8 @@ struct EnvironmentProbe {
     reset_terminal: bool,
     reset_truncated: bool,
     structured_observation: bool,
-    snapshot_calls: usize,
     prepare_timeout_ms: Option<u64>,
     reset_timeout_ms: Option<u64>,
-    snapshot_timeout_ms: Option<u64>,
     lifecycle: Option<Lifecycle>,
 }
 
@@ -280,15 +278,6 @@ impl EnvironmentHost for EnvironmentProbe {
             }));
         }
         Ok(observation)
-    }
-
-    fn state_snapshot(&mut self, timeout_ms: u64) -> Result<Option<Value>> {
-        mark(&self.lifecycle, "environment.state_snapshot");
-        self.snapshot_calls += 1;
-        self.snapshot_timeout_ms = Some(timeout_ms);
-        Ok(Some(
-            json!({"schema_ref": "uenv://schemas/vnext/EmptyConfig", "data": {}}),
-        ))
     }
 
     fn close(&mut self) -> Result<()> {
@@ -322,7 +311,7 @@ impl ScorerHost for ScorerProbe {
         self.final_answer = request["final_answer"].clone();
         assert!(request.get("final_answer").unwrap().is_array());
         assert!(request.get("artifacts").is_none());
-        assert!(request.get("state").is_some());
+        assert!(request.get("state").is_none());
         assert!(request.get("outcome").is_none());
         let bytes = context.read_artifact(&request["trajectory_ref"])?;
         let root: Value = serde_json::from_slice(&bytes).unwrap();
@@ -482,7 +471,6 @@ fn supervisor_runs_one_uniform_path_and_completes_system_fields() {
             agent.run_timeout_ms,
             environment.prepare_timeout_ms,
             environment.reset_timeout_ms,
-            environment.snapshot_timeout_ms,
         ]
         .into_iter()
         .all(|timeout| timeout.is_some_and(|value| value > 0))
@@ -498,7 +486,6 @@ fn supervisor_runs_one_uniform_path_and_completes_system_fields() {
             "agent.run",
             "tools.freeze",
             "backend.freeze",
-            "environment.state_snapshot",
             "scorer.score",
             "scorer.close",
             "agent.close",
@@ -832,7 +819,6 @@ fn finalization_and_scoring_use_the_reserve_without_extending_the_deadline() {
         .unwrap();
     assert_eq!(result["execution_status"], "completed");
     assert_eq!(result["termination_reason"], "budget_exhausted");
-    assert_eq!(environment.snapshot_timeout_ms, Some(reserve));
     assert_eq!(scorer.calls, 1);
     now.set(deadline);
     assert_eq!(budget.finalize_deadline_ms(), deadline);
@@ -1396,7 +1382,6 @@ fn collection_uses_the_same_lifecycle_with_optional_scoring() {
         assert_eq!(result["execution_status"], "completed");
         assert_eq!(result.get("score").is_some(), scored);
         assert_eq!(scorer.calls, usize::from(scored));
-        assert_eq!(environment.snapshot_calls, usize::from(scored));
         assert_eq!(scorer.closed, scored);
         assert!(result.get("final_answer").is_some());
         assert!(agent.closed && environment.closed && tools.closed && backend.closed);
@@ -2149,23 +2134,24 @@ fn process_scores_are_validated_once_and_preserved_in_result_and_trace() {
 }
 
 #[test]
-fn training_model_must_return_the_requested_policy_and_valid_version() {
+fn training_model_must_return_valid_actual_version_range() {
     struct VersionModel {
         wrong: bool,
     }
     impl ModelProvider for VersionModel {
         fn generate(&mut self, request: &Value) -> Result<Value> {
-            assert_eq!(request["training"]["requested_policy_version"], "policy-1");
+            assert_eq!(request["training"]["require_token_trace"], false);
             let mut event = ModelProbe::default().generate(request)?;
-            event["policy_version"] = json!(if self.wrong { "policy-2" } else { "policy-1" });
-            event["parameter_version"] = json!(12);
+            event["parameter_version_range"] =
+                json!({"min": if self.wrong { 13 } else { 11 }, "max":12});
+            event["finish_reason"] = json!("completed");
             Ok(event)
         }
     }
     for wrong in [false, true] {
         let mut plan = plan();
         plan["purpose"] = json!("training");
-        plan["training"] = json!({"parallel_mode":"sync","require_token_trace":false,"version_policy":"fixed_episode","requested_policy_version":"policy-1","max_policy_lag":0});
+        plan["training"] = json!({"require_token_trace":false});
         let plan = seal_plan(&plan).unwrap();
         let schema = ContractSchema::bundled();
         let clock = FixedClock(Cell::new(1_800_000_000_100));
@@ -2271,17 +2257,7 @@ fn scoring_evidence_must_be_readable_in_this_attempt() {
         .unwrap();
     request["private_data"] = plan["private_data"].clone();
     request["private_data"]["data"]["material"] = private.clone();
-    let state_file = files
-        .put_bytes(b"validated environment state", "text/plain")
-        .unwrap();
-    request["state"] =
-        json!({"schema_ref":"uenv://schemas/vnext/EmptyConfig","data":{"file":state_file}});
-    for (reference, accepted) in [
-        (own, true),
-        (state_file, true),
-        (foreign, false),
-        (private, false),
-    ] {
+    for (reference, accepted) in [(own, true), (foreign, false), (private, false)] {
         let mut backend = BackendProbe::default();
         let mut context = BackendScoringContext::new(
             &mut backend,

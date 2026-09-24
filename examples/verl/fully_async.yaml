@@ -1,0 +1,39 @@
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+defaults:
+  - base
+  - _self_
+
+trainer:
+  use_legacy_worker_impl: disable
+  experiment_name: native-fully-async
+
+data:
+  gen_batch_size: 1
+
+rollout:
+  nnodes: 1
+  n_gpus_per_node: 1  # Separate from trainer GPUs; this recipe needs at least two GPUs.
+  n: 4
+  total_rollout_steps: 100
+
+actor_rollout_ref:
+  actor:
+    use_rollout_log_probs: true
+  model:
+    use_remove_padding: true
+  rollout:
+    checkpoint_engine:
+      backend: nccl
+
+async_training:
+  staleness_threshold: 0.1
+  trigger_parameter_sync_step: 1
+  require_batches: 1
+  partial_rollout: true  # VeRL pauses and resumes generation around weight synchronization.
+  use_trainer_do_validate: false
+
+algorithm:
+  rollout_correction:
+    bypass_mode: true

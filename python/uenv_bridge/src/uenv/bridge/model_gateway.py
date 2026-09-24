@@ -1,8 +1,8 @@
 """Trainer-owned model endpoint; forwards sampling requests without overrides.
 
 The injected async generate(request) must return its actual OpenAI-compatible
-response and UEnv token/version fields. It must pin/read the real loaded weights
-inside the Trainer's own generation operation. This gateway never loads weights
+response and UEnv token/version fields. It reports the versions actually used
+inside the Trainer's own generation operation, including resumed segments. This gateway never loads weights
 or labels a response with the requested policy version.
 """
 
@@ -12,6 +12,7 @@ import json
 from aiohttp import web
 from jsonschema import ValidationError
 from uenv.sdk import SchemaRegistry
+from uenv.sdk.training_records import parameter_version_bounds
 
 
 class ModelGateway:
@@ -85,22 +86,7 @@ class ModelGateway:
                 ):
                     raise ValueError("Actual model identity missing")
                 training = payload["training"]
-                if (
-                    not isinstance(response.get("policy_version"), str)
-                    or not response["policy_version"]
-                ):
-                    raise ValueError("Actual policy version missing")
-                if (
-                    type(response.get("parameter_version")) is not int
-                    or response["parameter_version"] < 0
-                ):
-                    raise ValueError("Actual parameter version missing")
-                if (
-                    training["version_policy"] == "fixed_episode"
-                    and response["policy_version"]
-                    != training["requested_policy_version"]
-                ):
-                    raise ValueError("Actual policy differs from request")
+                parameter_version_bounds(response)
                 if training["require_token_trace"]:
                     for field in (
                         "tokenizer",

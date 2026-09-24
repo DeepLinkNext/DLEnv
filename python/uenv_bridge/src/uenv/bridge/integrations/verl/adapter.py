@@ -6,6 +6,7 @@ extra_fields["score"] for a Trainer which explicitly supports them.
 """
 
 from copy import deepcopy
+from uenv.sdk.training_records import parameter_version_bounds
 
 
 class VerlAdapter:
@@ -18,15 +19,15 @@ class VerlAdapter:
 
     @classmethod
     async def iter_batch(
-        cls, client, run, samples, *, current_parameter_version, tokenizer,
+        cls, client, run, samples, *, tokenizer,
         timeout=600, seed=0,
     ):
         """Convert the shared Bridge training stream to VeRL outputs."""
         from contextlib import aclosing
-        from .training import iter_training_batch
+        from ...training import iter_training_batch
 
         async with aclosing(iter_training_batch(
-            client, run, samples, current_parameter_version=current_parameter_version,
+            client, run, samples,
             tokenizer=tokenizer, timeout=timeout, seed=seed,
         )) as results:
             async for result, generations in results:
@@ -57,11 +58,11 @@ class VerlAdapter:
                         key: deepcopy(generation[key])
                         for key in (
                             "generation_id",
-                            "policy_version",
-                            "parameter_version",
                             "tokenizer",
                         )
                     },
+                    **{key: deepcopy(generation[key]) for key in
+                       ("policy_version", "parameter_version", "parameter_version_range") if key in generation},
                     "response_token_start": len(response_ids),
                     "response_token_end": len(response_ids) + len(output),
                 }
@@ -81,6 +82,8 @@ class VerlAdapter:
             )
             + 1,
             "extra_fields": {
+                "min_global_steps": min(parameter_version_bounds(g)[0] for g in generations),
+                "max_global_steps": max(parameter_version_bounds(g)[1] for g in generations),
                 **{
                     key: result[key]
                     for key in ("run_id", "episode_id", "attempt_id", "task_id")

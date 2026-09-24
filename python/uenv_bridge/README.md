@@ -5,7 +5,7 @@ CLI、Python 客户端和浏览器共用 UEnvClient；不存在任务专用启�
 - client.py：准备和提交统一批次，查询状态、结果和授权文件，取消任务。
 - cli.py：读取 run.yaml 和标准化 JSONL，调用同一客户端。
 - web.py / web_assets：浏览器适配与静态页面，调用同一客户端。
-- training.py / verl_adapter.py / verl_agent_loop.py：把统一结果及轨迹交给训练器。
+- training.py / integrations/verl/adapter.py / integrations/verl/agent_loop.py：把统一结果及轨迹交给训练器。
 - model_gateway.py：连接训练器提供的模型服务，保留真实 token 与策略版本信息。
 
 安装：python -m pip install -e 'python/uenv_bridge[training,web]'。
@@ -14,7 +14,7 @@ CLI、Python 客户端和浏览器共用 UEnvClient；不存在任务专用启�
 
 run.yaml 和 SDK 传入的 RunSpec 是同一份配置。标准化样本每行包含 task 和可选 private_data。
 原始样本先由数据集包的 DatasetAdapter 准备；Bridge 不实现数据集评分或特殊调度。
-训练器负责模型服务与权重更新，接入模板在 configs/uenv-agent-loop.yaml。
+训练器负责模型服务与权重更新，原生 VeRL 入口和配置在 examples/verl/；VeRL 专用接入实现在 integrations/verl/，公共数据准备由 training_data.py 和 uenv training prepare 提供，使用现有 Bridge 提交、轨迹校验与转换路径。
 
 评测批量输出仍使用同一客户端：
 

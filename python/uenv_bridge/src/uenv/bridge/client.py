@@ -601,7 +601,6 @@ class UEnvClient:
         self,
         prepared,
         *,
-        current_parameter_version,
         tokenizer,
         timeout=600,
         poll_interval=0.2,
@@ -609,30 +608,23 @@ class UEnvClient:
     ):
         """Yield (EpisodeResult, list[GenerationEvent]) without a new wire protocol.
 
-        current_parameter_version is a Trainer callback evaluated for each result.
-        sync waits for the batch; other modes consume ready episodes. The Trainer
-        controls when it submits the next batch and updates its model parameters.
+        Results stream as they complete. The Trainer owns batch assembly,
+        sample consumption and parameter updates.
         """
         from .training import TrainingSampleBuilder
 
         run_spec = prepared["run_spec"]
-        if run_spec["purpose"] != "training" or not callable(current_parameter_version):
-            raise ValueError("Training RunSpec and Trainer version callback required")
-        source = (
-            self.wait
-            if run_spec["training"]["parallel_mode"] == "sync"
-            else self.iter_results
-        )
+        if run_spec["purpose"] != "training":
+            raise ValueError("Training RunSpec required")
         builder = TrainingSampleBuilder(self.registry)
         options = {"stop_event": stop_event} if stop_event is not None else {}
-        for result in source(prepared, timeout=timeout, poll_interval=poll_interval, **options):
+        for result in self.iter_results(prepared, timeout=timeout, poll_interval=poll_interval, **options):
             manifest, events = self.load_trajectory(result)
             generations = builder.build(
                 run_spec,
                 result,
                 manifest,
                 events,
-                current_parameter_version=current_parameter_version(),
                 tokenizer=tokenizer,
             )
             yield result, generations

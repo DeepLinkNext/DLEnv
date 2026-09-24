@@ -8,7 +8,6 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from uenv.sdk import Environment, Observation, SchemaRegistry
@@ -51,9 +50,6 @@ class EnvironmentHostTests(unittest.TestCase):
                 self.session.write_file("initialized", b"ready")
                 return Observation(content=task.input.instruction)
 
-            def state_snapshot(self):
-                calls.append(self.session.read_file("initialized"))
-
             def close(self):
                 calls.append("closed")
 
@@ -62,14 +58,10 @@ class EnvironmentHostTests(unittest.TestCase):
         result = self.reset()
         self.assertEqual(calls[0][1:], (42, self.session, self.artifacts))
         self.assertEqual(result["content"], [{"kind": "text", "text": calls[0][0]}])
+        self.assertEqual(self.session.read_file("initialized"), b"ready")
         self.assertFalse(hasattr(self.host, "context"))
         for name in ("config", "context", "seed", "task", "deadline", "registry"):
             self.assertFalse(hasattr(self.host.environment, name))
-        with self.assertRaisesRegex(Exception, "TOOLS_NOT_FROZEN"):
-            self.host.state_snapshot({"remaining_timeout_ms": 1000})
-        self.host.tools = SimpleNamespace(frozen=True)
-        self.assertIsNone(self.host.state_snapshot({"remaining_timeout_ms": 1000}))
-        self.assertEqual(calls[-1], b"ready")
         self.host.close()
         self.host.close()
         self.assertEqual(calls.count("closed"), 1)
@@ -181,7 +173,7 @@ class EnvironmentHostTests(unittest.TestCase):
         async def no_args(self):
             yield None
 
-        for method, function in (("reset", reset), ("state_snapshot", no_args), ("close", no_args)):
+        for method, function in (("reset", reset), ("close", no_args)):
             with self.subTest(method=method):
                 class InvalidEnvironment(Environment):
                     def reset(self, task, *, seed):

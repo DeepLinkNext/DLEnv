@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from uenv.bridge.model_gateway import ModelGateway
 from uenv.bridge.training import iter_training_batch
+from uenv.sdk.training_records import parameter_version_bounds
 
 
 @dataclass
@@ -20,8 +21,8 @@ class TokenSequence:
     output_ids: list[int]
     logprobs: list[float]
     loss_mask: list[int]
-    policy_version: str
-    parameter_version: int
+    parameter_version_min: int
+    parameter_version_max: int
 
 
 @dataclass
@@ -46,14 +47,15 @@ def to_framework_output(result: dict, generations: list[dict]) -> TrainingEpisod
     sequences = [TokenSequence(
         generation_id=g["generation_id"], input_ids=list(g["input_token_ids"]),
         output_ids=list(g["output_token_ids"]), logprobs=list(g["output_logprobs"]),
-        loss_mask=list(g["loss_mask"]), policy_version=g["policy_version"],
-        parameter_version=g["parameter_version"],
+        loss_mask=list(g["loss_mask"]),
+        parameter_version_min=parameter_version_bounds(g)[0],
+        parameter_version_max=parameter_version_bounds(g)[1],
     ) for g in generations]
     return TrainingEpisode(result["episode_id"], result["task_id"],
                            result["score"]["reward"], sequences, deepcopy(result["score"]))
 
 
-async def run_batch(client, run, samples, *, generate, current_parameter_version,
+async def run_batch(client, run, samples, *, generate,
                     tokenizer, bind="127.0.0.1", port=9001, public_endpoint=None,
                     ssl_context=None, timeout=600):
     """Sample one batch. The framework updates weights after this function returns.
@@ -71,7 +73,7 @@ async def run_batch(client, run, samples, *, generate, current_parameter_version
         configured["model"]["credential_ref"] = ""
         async with aclosing(iter_training_batch(
             client, configured, [to_uenv_request(sample) for sample in samples],
-            current_parameter_version=current_parameter_version, tokenizer=tokenizer,
+            tokenizer=tokenizer,
             timeout=timeout,
         )) as results:
             return [to_framework_output(result, generations)

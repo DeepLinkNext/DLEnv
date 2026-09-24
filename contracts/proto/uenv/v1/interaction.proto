@@ -29,8 +29,14 @@ message Observation {
   optional bool episode_truncated = 3 [json_name = "episode_truncated", (required) = true, (field_rule) = "{\"description\":\"【功能：环境向 Agent 返回信息】因外部预算等限制截断\"}"];
 }
 
+message ParameterVersionRange {
+  option (message_rule) = "{\"description\":\"【功能：模型参数版本记录】框架确认的一次生成所涉及的参数版本范围；不表示逐 token 版本\",\"additionalProperties\":false}";
+  optional int64 min = 1 [json_name = "min", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型参数版本记录】最早参数版本序号，不大于 max\"}"];
+  optional int64 max = 2 [json_name = "max", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型参数版本记录】最晚参数版本序号\"}"];
+}
+
 message GenerationEvent {
-  option (message_rule) = "{\"description\":\"【功能：模型单次生成记录】一次模型调用的原始记录；逐调用保留版本和 token 对齐\",\"additionalProperties\":false,\"allOf\":[{\"if\":{\"properties\":{\"finish_reason\":{\"const\":\"tool_calls\"}}},\"then\":{\"required\":[\"tool_calls\"]},\"else\":{\"not\":{\"required\":[\"tool_calls\"]}}},{\"if\":{\"required\":[\"raw_response\"]},\"then\":{\"properties\":{\"finish_reason\":{\"const\":\"length\"}}}}],\"dependentRequired\":{\"output_logprobs\":[\"output_token_ids\"],\"loss_mask\":[\"output_token_ids\"]}}";
+  option (message_rule) = "{\"description\":\"【功能：模型单次生成记录】一次模型调用的原始记录；逐调用保留版本和 token 对齐\",\"additionalProperties\":false,\"allOf\":[{\"if\":{\"properties\":{\"finish_reason\":{\"const\":\"tool_calls\"}}},\"then\":{\"required\":[\"tool_calls\"]},\"else\":{\"not\":{\"required\":[\"tool_calls\"]}}},{\"if\":{\"required\":[\"raw_response\"]},\"then\":{\"properties\":{\"finish_reason\":{\"const\":\"length\"}}}}],\"dependentRequired\":{\"output_logprobs\":[\"output_token_ids\"],\"loss_mask\":[\"output_token_ids\"]},\"not\":{\"required\":[\"parameter_version\",\"parameter_version_range\"]}}";
   optional string generation_id = 1 [json_name = "generation_id", (required) = true, (field_rule) = "{\"description\":\"【功能：模型单次生成记录】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string model_id = 2 [json_name = "model_id", (required) = true, (field_rule) = "{\"description\":\"【功能：模型单次生成记录】实际模型\"}"];
   optional string policy_version = 3 [json_name = "policy_version", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】实际策略版本\"}"];
@@ -45,10 +51,11 @@ message GenerationEvent {
   optional bytes output_token_ids = 12 [(json_value) = true, json_name = "output_token_ids", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】真实生成 token 序列；存在时长度必须等于 output_token_count\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"token ID\"},\"type\":\"array\"}"];
   optional bytes output_logprobs = 13 [(json_value) = true, json_name = "output_logprobs", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】长度必须等于 output_token_ids\",\"items\":{\"type\":\"number\",\"description\":\"token 对数概率\"},\"type\":\"array\"}"];
   optional bytes loss_mask = 14 [(json_value) = true, json_name = "loss_mask", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】与生成 token 一一对应\",\"items\":{\"type\":\"integer\",\"enum\":[0,1],\"description\":\"是否参与训练损失\"},\"type\":\"array\"}"];
-  optional string finish_reason = 15 [json_name = "finish_reason", (required) = true, (field_rule) = "{\"description\":\"【功能：模型单次生成记录】模型停止原因\",\"enum\":[\"stop\",\"tool_calls\",\"length\",\"cancelled\",\"error\"]}"];
+  optional string finish_reason = 15 [json_name = "finish_reason", (required) = true, (field_rule) = "{\"description\":\"【功能：模型单次生成记录】模型停止原因；completed 表示供应方仅确认完成，未区分自然结束与长度截断\",\"enum\":[\"stop\",\"tool_calls\",\"length\",\"completed\",\"cancelled\",\"error\"]}"];
   optional int64 duration_ms = 16 [json_name = "duration_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型单次生成记录】模型调用耗时\"}"];
   optional bytes raw_response = 18 [(json_value) = true, json_name = "raw_response", (field_rule) = "{\"type\": \"object\", \"description\": \"【功能：模型单次生成记录】模型适配器填写原始截断响应；轨迹与评分读取生成证据，禁止据此执行工具或替代配置\"}"];
   optional string reasoning_content = 19 [json_name = "reasoning_content", (field_rule) = "{\"description\": \"【功能：模型单次生成记录】模型返回的独立推理文本；保留用于轨迹、评分及后续 assistant 消息，不作为最终答案，不改变 token 事实\"}"];
+  optional ParameterVersionRange parameter_version_range = 20 [json_name = "parameter_version_range", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】跨版本生成的已知版本范围；与 parameter_version 互斥；不伪造逐 token 版本\"}"];
 }
 
 message ToolCall {

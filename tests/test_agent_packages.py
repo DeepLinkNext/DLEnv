@@ -119,7 +119,7 @@ class AgentPackages(unittest.TestCase):
             directory=Path(temporary)
             manifest=build_manifest(package,directory)
             reference=manifest["config_schemas"]["agent"]
-            self.assertEqual(reference,"uenv://packages/agents/plain/1.0.1/PlainAgentConfig")
+            self.assertEqual(reference,"uenv://packages/agents/plain/1.0.2/PlainAgentConfig")
             registry=SchemaRegistry.bundled()
             for artifact in manifest["schemas"]:
                 registry.register_artifact(artifact,(directory/artifact["uri"]).read_bytes())
@@ -241,3 +241,18 @@ class AgentPackages(unittest.TestCase):
             "".join(part.text for part in sent[0].content),
             'Task: {"a":1,"z":"修复"}',
         )
+
+
+class PlainGenerationCompletionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_completed_is_a_final_response_without_guessing_stop_cause(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        with patch.object(sys, "path", [str(ROOT / "packages/agents/plain_agent/src"), *sys.path]):
+            from uenv_plain_agent.agent import PlainAgent
+        agent=PlainAgent({"history_policy":"full","system_prompt":""})
+        final=[{"kind":"text","text":"#### 5"}]
+        for reason in ("stop","length","completed"):
+            context=SimpleNamespace(observation=SimpleNamespace(content=[{"kind":"text","text":"2+3?"}],terminated=False,episode_truncated=False),
+                generate=AsyncMock(return_value={"finish_reason":reason,"response":final}))
+            self.assertEqual(await agent.run(context), final)
+            context.generate.assert_awaited_once()

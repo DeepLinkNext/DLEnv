@@ -1,7 +1,34 @@
 """Public capabilities of an already prepared task workspace."""
 
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol, TypedDict
+from .public_types import ArtifactRef as ArtifactReference
+
+
+class CommandResult(TypedDict):
+    """A completed command; a nonzero exit code is not an API exception."""
+    exit_code: int
+    stdout: bytes
+    stderr: bytes
+
+
+class ArtifactStore(Protocol):
+    """System-provided access to this task's public files, used by Environment.
+
+    References are ordinary dictionaries returned by store/put/export methods.
+    Do not construct storage URIs or grant access by knowing a file's digest.
+    """
+    def read_artifact(self, reference: ArtifactReference) -> bytes:
+        """Read authorized file bytes; errors propagate to the task."""
+        ...
+
+    def copy_artifact(self, reference: ArtifactReference, output: BinaryIO) -> None:
+        """Stream to an already-open binary file in the task workspace."""
+        ...
+
+    def put_bytes(self, content: bytes, media_type: str) -> ArtifactReference:
+        """Save public bytes and return their immutable reference."""
+        ...
 
 
 class Session(Protocol):
@@ -27,7 +54,7 @@ class Session(Protocol):
     # 其他没有生命周期预算的调用方必须显式指定 timeout_ms；cwd 默认工作区根目录。
     # 返回字典：exit_code(int)、stdout(bytes)、stderr(bytes)。非零退出码需调用方检查；
     # 超时等执行异常会抛出。当前实现也限制总输出大小，不会无限收集命令日志。
-    def run(self, argv: list[str], timeout_ms: int | None = None, *, cwd: str = ".") -> dict: ...
+    def run(self, argv: list[str], timeout_ms: int | None = None, *, cwd: str = ".") -> CommandResult: ...
 
 
 class ScoringSandbox:
@@ -59,7 +86,7 @@ class ScoringSandbox:
                 raise FileNotFoundError(params.get("path")) from error
             raise
 
-    def run(self, argv, timeout_ms=None, *, cwd="."):
+    def run(self, argv: list[str], timeout_ms: int | None = None, *, cwd: str = ".") -> CommandResult:
         if not isinstance(argv, list) or not argv or any(not isinstance(v, str) or not v for v in argv):
             raise TypeError("SESSION_COMMAND_REQUIRES_ARGV")
         if timeout_ms is not None and (type(timeout_ms) is not int or timeout_ms <= 0):
@@ -67,7 +94,7 @@ class ScoringSandbox:
         result = self._call("run", argv=argv, cwd=cwd, timeout_ms=timeout_ms)
         return {"exit_code": result["exit_code"], "stdout": bytes(result["stdout"]), "stderr": bytes(result["stderr"])}
 
-    def write_file(self, path, content):
+    def write_file(self, path: str, content: bytes) -> None:
         if not isinstance(content, bytes):
             raise TypeError("SANDBOX_FILE_MUST_BE_BYTES")
         if len(content) > self._file_limit:
@@ -75,7 +102,7 @@ class ScoringSandbox:
         for offset in range(0, max(1, len(content)), self._chunk_size):
             self._call("write", path=str(path), offset=offset, content=list(content[offset:offset + self._chunk_size]))
 
-    def read_file(self, path):
+    def read_file(self, path: str) -> bytes:
         content = bytearray()
         while True:
             result = self._call("read", path=str(path), offset=len(content))
@@ -86,7 +113,7 @@ class ScoringSandbox:
             if len(chunk) < self._chunk_size:
                 return bytes(content)
 
-    def export_file(self, path, *, media_type="application/octet-stream"):
+    def export_file(self, path: str, *, media_type: str = "application/octet-stream") -> ArtifactReference:
         return self._call("export", path=str(path), media_type=media_type)
 
     def __exit__(self, exc_type, exc, traceback):

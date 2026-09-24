@@ -1,11 +1,12 @@
 """Validate existing episode/trajectory records before a Trainer consumes them.
 
 No rewards, token IDs, probabilities or policy versions are reconstructed here.
-The Trainer supplies its current parameter version at the moment of consumption.
+The Trainer owns policy freshness and batch scheduling; this module verifies records.
 """
 
 import asyncio
 from copy import deepcopy
+from uenv.sdk.training_records import parameter_version_bounds
 import math
 
 
@@ -20,7 +21,6 @@ class TrainingSampleBuilder:
         manifest,
         events,
         *,
-        current_parameter_version,
         tokenizer,
     ):
         for name, value in (
@@ -32,8 +32,6 @@ class TrainingSampleBuilder:
             self.registry.validate(name, value)
         if run_spec["purpose"] != "training":
             raise ValueError("TRAINING_PURPOSE_REQUIRED")
-        if type(current_parameter_version) is not int or current_parameter_version < 0:
-            raise ValueError("TRAINER_PARAMETER_VERSION_REQUIRED")
         if result["run_id"] != run_spec["run_id"]:
             raise ValueError("TRAINING_RUN_IDENTITY_MISMATCH")
         if (
@@ -52,7 +50,6 @@ class TrainingSampleBuilder:
         generations, identifiers, event_ids = [], set(), set()
         terminal, recorded_scores = [], []
         training = run_spec["training"]
-        fixed_version = None
         for sequence, event in enumerate(events):
             self.registry.validate("TrajectoryEvent", event)
             if (
@@ -77,8 +74,6 @@ class TrainingSampleBuilder:
             if generation["model_id"] != run_spec["model"]["model_id"]:
                 raise ValueError("TRAINING_MODEL_IDENTITY_MISMATCH")
             for field in (
-                "policy_version",
-                "parameter_version",
                 "tokenizer",
                 "input_token_ids",
                 "output_token_ids",
@@ -87,7 +82,8 @@ class TrainingSampleBuilder:
             ):
                 if field not in generation:
                     raise ValueError("TRAINING_TOKEN_TRACE_REQUIRED:" + field)
-            if not generation["policy_version"] or generation["tokenizer"] != tokenizer:
+            parameter_version_bounds(generation)
+            if generation["tokenizer"] != tokenizer:
                 raise ValueError("TRAINING_TOKENIZER_OR_POLICY_MISMATCH")
             count = generation["output_token_count"]
             if any(
@@ -97,18 +93,8 @@ class TrainingSampleBuilder:
                 raise ValueError("TRAINING_TOKEN_ALIGNMENT_MISMATCH")
             if not all(math.isfinite(value) for value in generation["output_logprobs"]):
                 raise ValueError("TRAINING_LOGPROB_INVALID")
-            if generation["finish_reason"] not in {"stop", "tool_calls", "length"}:
+            if generation["finish_reason"] not in {"stop", "tool_calls", "length", "completed"}:
                 raise ValueError("TRAINING_GENERATION_INCOMPLETE")
-            version = generation["parameter_version"]
-            lag = current_parameter_version - version
-            if not 0 <= lag <= training["max_policy_lag"]:
-                raise ValueError("TRAINING_POLICY_LAG_EXCEEDED")
-            if training["version_policy"] == "fixed_episode":
-                if generation["policy_version"] != training["requested_policy_version"]:
-                    raise ValueError("TRAINING_POLICY_VERSION_MISMATCH")
-                if fixed_version is not None and fixed_version != version:
-                    raise ValueError("TRAINING_PARAMETER_VERSION_CHANGED")
-                fixed_version = version
             generations.append(deepcopy(generation))
         if (
             terminal != [len(events) - 1]
@@ -133,7 +119,7 @@ class TrainingSampleBuilder:
 
 
 async def iter_training_batch(
-    client, run, samples, *, current_parameter_version, tokenizer,
+    client, run, samples, *, tokenizer,
     timeout=600, seed=0,
 ):
     """Yield validated (result, generations) pairs with bounded async consumption.
@@ -155,7 +141,7 @@ async def iter_training_batch(
     try:
         await asyncio.shield(submission)
         reader = iter(client.training_results(
-            prepared, current_parameter_version=current_parameter_version,
+            prepared,
             tokenizer=tokenizer, timeout=timeout, stop_event=stop,
         ))
         while True:

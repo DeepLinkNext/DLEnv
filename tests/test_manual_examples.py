@@ -102,7 +102,7 @@ class ManualExamplesTests(unittest.TestCase):
         backends=builtin_backends()
         configure=module(ROOT/'examples/scripts/configure_dataset.py').configure
         swe=module(EXAMPLES/'scripts/make_swe_demo.py').create
-        validate_training=module(ROOT/'examples/verl/train.py').validate_example
+        from uenv.bridge.integrations.verl.sampling import validate_run as validate_training
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp)
             from tests.dataset_fixtures import publication_hub

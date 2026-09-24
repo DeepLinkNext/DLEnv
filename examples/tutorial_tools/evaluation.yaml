@@ -9,7 +9,7 @@ dataset:
 agent:
   implementation:
     id: agents/plain
-    version: 1.0.1
+    version: 1.0.2
   config:
     history_policy: full
     system_prompt: '先调用 add 计算 2+3，确认工具可用，再解答题目。需要整数加法时可继续使用 add；最终一行写 #### 数值。'

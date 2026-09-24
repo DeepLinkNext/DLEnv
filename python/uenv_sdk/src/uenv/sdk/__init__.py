@@ -4,10 +4,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import dataclass, field, fields
-from typing import Callable
+from typing import Callable, Iterable
 import json
 import hashlib
 import warnings
+from os import PathLike
 from .modeling import (
     ArtifactRef,
     ContentPart,
@@ -20,7 +21,11 @@ from .modeling import (
     model_to_envelope,
 )
 from .schema_registry import SchemaRegistry
-from .session import Session
+from .session import ArtifactStore, CommandResult, ScoringSandbox, Session
+from .public_types import (
+    ArtifactRef as ArtifactReference, ContentPart as ContentItem, DatasetRef,
+    RuntimeSpec, TrajectoryEvent, GenerationEvent, Metric, ScoreResultGenerationRewardsItem as GenerationReward,
+)
 from .content import normalize_content
 
 
@@ -45,7 +50,7 @@ class PreparedSample:
     sample_id: str
     input: UEnvModel
     private_data: UEnvModel | None = None
-    runtime: dict | None = None
+    runtime: RuntimeSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -61,7 +66,7 @@ class TaskSpec:
     task_id: str
     # 数据来源标识：id（数据集 ID）、revision（固定数据版本）、split（划分）、
     # subset（子集，未指定时为空字符串）。由准备流程传入，不在 reset 中重新选择。
-    dataset: dict
+    dataset: DatasetRef
     # Adapter 提供的样本编号，用于定位该数据版本中的一条题目。
     sample_id: str
     # Adapter 填写的公开输入。例：GSM8K 为 Gsm8kInput，SWE-Pro 为 SweProInput。
@@ -69,7 +74,7 @@ class TaskSpec:
     input: UEnvModel
     # 可选的样本运行资源声明；当前有值时为 {"image": "镜像名@sha256:摘要"}。
     # None 表示样本未单独指定。实际资源选择由系统完成，这不是启动 Backend 的接口。
-    runtime: dict | None = None
+    runtime: RuntimeSpec | None = None
 
 
 def task_from_wire(value: dict, input_model: type[UEnvModel]) -> TaskSpec:
@@ -89,7 +94,7 @@ class DatasetAdapter(ABC):
         self._preparation_run_spec = deepcopy(run_spec)
         return self
 
-    def store_text(self, value, *, media_type="text/plain"):
+    def store_text(self, value: str | ArtifactReference, *, media_type: str = "text/plain") -> ArtifactReference:
         """Convert source text to the ordinary immutable file reference."""
         if isinstance(value, dict):
             return deepcopy(value)
@@ -103,7 +108,7 @@ class DatasetAdapter(ABC):
             path.write_bytes(value.encode("utf-8"))
             return self.store_file(path, media_type=media_type)
 
-    def store_file(self, path, *, media_type="application/octet-stream"):
+    def store_file(self, path: str | PathLike[str], *, media_type: str = "application/octet-stream") -> ArtifactReference:
         """Store an explicitly selected image/audio/archive/test file.
 
         The caller provides the upload capability: publication uploads to Hub,
@@ -116,7 +121,7 @@ class DatasetAdapter(ABC):
         return upload(path, media_type=media_type)
 
     @staticmethod
-    def read_rows(path):
+    def read_rows(path: str | PathLike[str]) -> Iterable[dict]:
         """Read JSONL or Parquet; override for a dataset-specific source layout.
 
         Runs only during trusted preparation. Hub samples remain standardized
@@ -163,7 +168,7 @@ class Observation:
 
 
 class Environment(ABC):
-    def __init__(self, *, session: Session, artifacts: object):
+    def __init__(self, *, session: Session, artifacts: ArtifactStore):
         # 系统创建环境时提供执行能力；每道任务的数据在 reset(task, seed=...) 中传入。
         # 这里不保存 task、seed 或截止时间；它们属于每一次调用。
         # 已准备好的工作区接口：workspace、read_file、write_file、run。
@@ -180,11 +185,6 @@ class Environment(ABC):
         # 纯问答返回题目；需准备工作区时调用 self.session / self.artifacts。
         # self.session.run(argv) 自动使用本次调用剩余预算，不要求作者计算截止时间。
         # Worker 负责输入/输出校验和运行限制；这里不调用模型、评分或调度后端。
-
-    def state_snapshot(self) -> UEnvModel | None:
-        # 【可选实现】工具冻结后，返回包内登记的评分所需状态模型。
-        # 使用同一个环境实例保存的状态；没有额外状态则保留默认 None。
-        return None
 
     def close(self):
         """Optional plugin cleanup; Worker still owns underlying resources."""
@@ -303,19 +303,18 @@ class ToolExecutor(ABC):
 @dataclass(frozen=True)
 class ScoreInput:
     task: TaskSpec
-    final_answer: list[dict]
-    trajectory_ref: dict
-    state: UEnvModel | None = None
+    final_answer: list[ContentItem]
+    trajectory_ref: ArtifactReference
     private_data: UEnvModel | None = None
 
 
 @dataclass(frozen=True)
 class ScoreResult:
     success: bool | None = None
-    metrics: list[dict] = field(default_factory=list)
+    metrics: list[Metric] = field(default_factory=list)
     reward: float | None = None
-    evidence: list[dict] = field(default_factory=list)
-    generation_rewards: list[dict] | None = None
+    evidence: list[ArtifactReference] = field(default_factory=list)
+    generation_rewards: list[GenerationReward] | None = None
 
     # Only the Rust Worker fills these fields. Scorer-returned values are rejected.
     status: str | None = None
@@ -365,18 +364,17 @@ class Scorer(ABC):
         # 简单任务直接比较答案；测试评分或过程评分按需使用下面的系统方法。
         # 超时、取消、协议校验和文件授权由 Worker/Runtime 负责。
 
-    def sandbox(self, *, copy_task_workspace: bool = False):
+    def sandbox(self, *, copy_task_workspace: bool = False) -> ScoringSandbox:
         """Open an isolated scoring workspace; the Worker owns its lifetime and budget."""
-        from .session import ScoringSandbox
         if type(copy_task_workspace) is not bool:
             raise TypeError("copy_task_workspace must be a bool")
         return ScoringSandbox(self._sandbox, copy_task_workspace)
 
-    def read_artifact(self, reference: dict) -> bytes:
+    def read_artifact(self, reference: ArtifactReference) -> bytes:
         """Read a file authorized for this scoring request, including private material."""
         return self._read_artifact(reference)
 
-    def read_trajectory(self, request: ScoreInput) -> list[dict]:
+    def read_trajectory(self, request: ScoreInput) -> list[TrajectoryEvent]:
         """Read and validate this task's recorded scoring checkpoint events."""
         # 返回统一轨迹事件，可按 generation_id 计算过程奖励，不生成新回答。
         return self._read_trajectory(request)

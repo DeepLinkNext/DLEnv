@@ -40,12 +40,11 @@ impl<'a> BackendScoringContext<'a> {
         let mut readable = BTreeSet::new();
         collect_references(score_input, &mut readable);
         let mut publishable = BTreeSet::new();
-        // Supervisor validated the Environment's state files and created this
-        // checkpoint. Neither derives publication grants from private_data.
+        // Only public task materials, the answer and the trajectory checkpoint
+        // can become evidence. Private materials never grant publication access.
         for value in [
             &score_input["task"]["input"],
             &score_input["final_answer"],
-            &score_input["state"],
             &score_input["trajectory_ref"],
         ] {
             collect_references(value, &mut publishable);

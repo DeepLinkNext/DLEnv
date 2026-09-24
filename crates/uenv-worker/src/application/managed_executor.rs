@@ -159,14 +159,6 @@ impl EnvironmentHost for RoleProcess {
         }
         .reset(t, seed, ms)
     }
-    fn state_snapshot(&mut self, ms: u64) -> Result<Option<Value>> {
-        RpcEnvironmentHost {
-            readable_artifacts: self.readable_artifacts.clone(),
-            process: self.get()?,
-            files: self.files.clone(),
-        }
-        .state_snapshot(ms)
-    }
     fn close(&mut self) -> Result<()> {
         if let Some(p) = self.slot.borrow().clone() {
             RpcEnvironmentHost {

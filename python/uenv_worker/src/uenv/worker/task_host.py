@@ -50,8 +50,6 @@ class TaskHost:
         self.agent_spec = None
         self._closed = False
         self.host = ToolHost(registry)
-        if environment_host is not None:
-            environment_host.tools = self.host
         self.agent = None
         self.mcp_server = None
         self._mcp_lock = threading.Lock()

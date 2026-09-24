@@ -1,5 +1,5 @@
 id: agents/plain
-version: 1.0.1
+version: 1.0.2
 entrypoints:
   agent: uenv_plain_agent.agent:PlainAgent
 models:

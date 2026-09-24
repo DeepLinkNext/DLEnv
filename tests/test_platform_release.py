@@ -58,9 +58,10 @@ class ReleaseVerification(unittest.TestCase):
                 for source in (ROOT / "docs/user").rglob("*"):
                     if source.is_file():
                         self.assertEqual(files[source.relative_to(ROOT).as_posix()].read_bytes(), source.read_bytes())
-                for source in (ROOT / "examples/tutorial_qa").rglob("*"):
+                # Compare the clean snapshot, not caches left by earlier tests.
+                for source in (root / "examples/tutorial_qa").rglob("*"):
                     if source.is_file():
-                        self.assertEqual(files[source.relative_to(ROOT).as_posix()].read_bytes(), source.read_bytes())
+                        self.assertEqual(files[source.relative_to(root).as_posix()].read_bytes(), source.read_bytes())
                 for source in (ROOT / "packages/datasets").glob("*/src/*/environment.py"):
                     name = source.relative_to(ROOT).as_posix()
                     self.assertEqual(files[name].read_bytes(), source.read_bytes())

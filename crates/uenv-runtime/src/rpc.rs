@@ -503,17 +503,6 @@ impl EnvironmentHost for RpcEnvironmentHost {
             &self.readable_artifacts,
         )
     }
-    fn state_snapshot(&mut self, ms: u64) -> Result<Option<Value>> {
-        let value = call_with_files(
-            &self.process,
-            "environment.state_snapshot",
-            json!({"remaining_timeout_ms":ms}),
-            ms,
-            &self.files,
-            &self.readable_artifacts,
-        )?;
-        Ok((!value.is_null()).then_some(value))
-    }
     fn close(&mut self) -> Result<()> {
         self.process.shutdown()
     }
@@ -556,7 +545,7 @@ impl ScorerHost for RpcScorerHost {
     }
 }
 
-/// The same task-bound file operations serve reset, tools and final state.
+/// The same task-bound file operations serve environment initialization and tools.
 fn call_with_files(
     process: &RpcProcess,
     method: &str,

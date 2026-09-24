@@ -66,10 +66,6 @@ pub trait EnvironmentHost {
         remaining_timeout_ms: u64,
     ) -> Result<()>;
     fn reset(&mut self, task: &Value, seed: u64, remaining_timeout_ms: u64) -> Result<Value>;
-    /// Private scoring state; the host validates the package's registered state model.
-    fn state_snapshot(&mut self, _remaining_timeout_ms: u64) -> Result<Option<Value>> {
-        Ok(None)
-    }
     fn close(&mut self) -> Result<()>;
 }
 

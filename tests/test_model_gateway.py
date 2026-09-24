@@ -26,11 +26,11 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
             seed=7,
             remaining_timeout_ms=5000,
             training=dict(
-                parallel_mode="sync",
+
                 require_token_trace=True,
-                version_policy="fixed_episode",
-                requested_policy_version="policy-4",
-                max_policy_lag=0,
+
+
+
             ),
         )
         self.command["model"]["credential_ref"] = ""
@@ -79,10 +79,23 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["output_logprobs"], [-0.1])
         self.assertEqual(result["messages"], self.command["messages"])
 
+    async def test_partial_rollout_range_and_completed_reason_reach_worker(self):
+        self.response.pop("parameter_version")
+        self.response.pop("policy_version")
+        self.response["parameter_version_range"] = {"min":4,"max":5}
+        self.response["choices"][0]["finish_reason"] = "completed"
+        result = await self.invoke()
+        self.assertEqual(result["parameter_version_range"], {"min":4,"max":5})
+        self.assertEqual(result["finish_reason"], "completed")
+        self.assertNotIn("parameter_version", result)
+        self.response["parameter_version_range"] = {"min":5,"max":4}
+        with self.assertRaises(HTTPError):
+            await self.invoke()
+
     async def test_missing_or_wrong_versions_are_not_filled_or_retried(self):
         for field, value in (
-            ("policy_version", None),
-            ("policy_version", "wrong"),
+            ("parameter_version", None),
+            ("parameter_version", -1),
             ("model", "wrong"),
             ("output_token_ids", None),
         ):

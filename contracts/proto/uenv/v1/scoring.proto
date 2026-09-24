@@ -10,9 +10,10 @@ import "uenv/v1/task.proto";
 message ScoreInput {
   option (message_rule) = "{\"description\":\"【功能：单条 episode 评分输入】Worker -> Python Scorer；只在交互结束并固定材料后创建，不能发送到 Agent\",\"additionalProperties\":false}";
   optional TaskSpec task = 1 [json_name = "task", (required) = true, (field_rule) = "{\"description\":\"【功能：单条 episode 评分输入】Worker 从执行计划复制公开任务；Scorer 用它解释最终回答和任务目标\"}"];
-  repeated ContentPart final_answer = 2 [json_name = "final_answer", (required) = true, (field_rule) = "{\"description\":\"【功能：单条 episode 评分输入】Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空表示仅按环境状态评分，不自动提取最后一次模型响应或工作区修改\"}"];
+  repeated ContentPart final_answer = 2 [json_name = "final_answer", (required) = true, (field_rule) = "{\"description\":\"【功能：单条 episode 评分输入】Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空，例如仅按交互轨迹评分，不自动提取最后一次模型响应或工作区修改\"}"];
   optional ArtifactRef trajectory_ref = 3 [json_name = "trajectory_ref", (required) = true, (field_rule) = "{\"description\":\"【功能：单条 episode 评分输入】Worker 冻结评分前轨迹并填写引用；Scorer 在需要过程评分时读取其中的 generation\"}"];
-  optional TypedConfig state = 4 [json_name = "state", (field_rule) = "{\"description\":\"【功能：单条 episode 评分输入】Environment.state_snapshot 提供的评分状态；只交给 Scorer，不进入公开结果\"}"];
+  reserved 4;
+  reserved "state";
   optional TypedConfig private_data = 5 [json_name = "private_data", (field_rule) = "{\"description\":\"【功能：单条 episode 评分输入】Worker 仅向 Scorer 传递受保护评分材料；Agent、Environment 和公开轨迹不能读取\"}"];
 }
 

@@ -1,0 +1,6 @@
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+defaults:
+  - base
+  - _self_

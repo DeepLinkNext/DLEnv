@@ -155,6 +155,7 @@ class OpenAIModelProvider:
         for field in (
             "policy_version",
             "parameter_version",
+            "parameter_version_range",
             "tokenizer",
             "input_token_ids",
             "output_token_ids",

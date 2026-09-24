@@ -23,6 +23,11 @@ def main(argv=None):
     parser.add_argument("--config", type=Path, help="Client connection YAML; defaults to the installed configuration")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("run", help="Submit using the same Bridge CLI and RunSpec")
+    training = commands.add_parser("training", help="Prepare framework-neutral training input")
+    training_ops = training.add_subparsers(dest="operation", required=True)
+    prepare = training_ops.add_parser("prepare", help="Export selected Hub samples without running a model")
+    prepare.add_argument("--run", required=True, type=Path)
+    prepare.add_argument("--output", required=True, type=Path)
     config = commands.add_parser("config", help="Validate or export public YAML/full RunSpec without submission")
     config_ops = config.add_subparsers(dest="operation", required=True)
     for operation in ("validate", "export"):
@@ -140,6 +145,10 @@ def main(argv=None):
         )
     args = parser.parse_args(argv)
     args.config = selected.config
+    if args.command == "training":
+        from .training_data import prepare_training
+        print(json.dumps(prepare_training(args.run, args.output, config=args.config), ensure_ascii=False))
+        return 0
     needs_hub = (args.command == "data" and args.operation != "build") or (args.command == "package" and args.operation in {"publish", "fetch"})
     if args.command == "config":
         # A complete protocol RunSpec can still be validated offline.

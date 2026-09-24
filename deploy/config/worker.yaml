@@ -17,7 +17,7 @@ components:
   datasets: []
   agents:
     - id: agents/plain
-      version: 1.0.1
+      version: 1.0.2
       source: current/defaults/plain
   tools:
     - id: tools/arithmetic

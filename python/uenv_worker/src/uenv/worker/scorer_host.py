@@ -41,12 +41,11 @@ class ScorerHost:
             "final_answer": request["final_answer"],
             "trajectory_ref": request["trajectory_ref"],
         }
-        for field in ("private_data", "state"):
-            if field in request:
-                model = self.package.get(field + "_model")
-                if model is None:
-                    raise RpcError("SCORER_INPUT_SCHEMA_MISMATCH")
-                values[field] = model_from_envelope(model, request[field])
+        if "private_data" in request:
+            model = self.package.get("private_data_model")
+            if model is None:
+                raise RpcError("SCORER_INPUT_SCHEMA_MISMATCH")
+            values["private_data"] = model_from_envelope(model, request["private_data"])
         remaining = params["remaining_timeout_ms"]
         if type(remaining) is not int or remaining <= 0:
             raise TimeoutError("SCORER_TIMEOUT")

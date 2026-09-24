@@ -24,3 +24,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "uenv.bridge" = ["web_assets/*"]
+"uenv.bridge.integrations.verl" = ["compat.json"]

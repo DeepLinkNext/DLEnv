@@ -230,7 +230,7 @@ class ExtensionExamplesTests(unittest.TestCase):
         output = module.to_framework_output(result, generations)
         self.assertEqual(output.reward, 0.5)
         self.assertEqual(output.generations[0].loss_mask, [1, 0])
-        self.assertEqual(output.generations[0].parameter_version, 4)
+        self.assertEqual(output.generations[0].parameter_version_min, 4)
         output.generations[0].output_ids.append(9)
         self.assertEqual(generations[0]["output_token_ids"], [2, 3])
 
@@ -260,6 +260,6 @@ class FrameworkLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(module, "ModelGateway", return_value=gateway), patch.object(module, "iter_training_batch", failing):
             with self.assertRaisesRegex(ValueError, "training rejected"):
                 await module.run_batch(None, {"model": {}}, [], generate=lambda request: None,
-                                       current_parameter_version=lambda: 0, tokenizer={}, port=0)
+                                       tokenizer={}, port=0)
         self.assertIsNone(gateway.runner)
         self.assertIsNone(gateway.endpoint)

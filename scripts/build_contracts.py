@@ -8,6 +8,8 @@ from proto_contracts import load_contracts
 D, CONFIGS = load_contracts(ROOT)
 
 def main():
+    from build_author_types import write_author_types
+    write_author_types(ROOT, D)
     target=ROOT/'contracts'; target.mkdir(parents=True,exist_ok=True)
     # Core types come from proto; package models remain separate extensions.
     core=copy.deepcopy(D)

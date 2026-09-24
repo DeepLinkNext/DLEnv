@@ -419,17 +419,6 @@ impl<'a> EpisodeSupervisor<'a> {
                 score: None,
             });
         };
-        let snapshot_timeout_ms = budget.remaining_finalize_ms(self.clock)?;
-        let state = environment_host
-            .state_snapshot(snapshot_timeout_ms)
-            .map_err(|error| error.in_phase("environment"))?;
-        if let Some(state) = &state {
-            self.schema
-                .validate_shape("TypedConfig", state)
-                .map_err(|error| error.in_phase("environment"))?;
-            validate_public_artifact_references(state, &plan["task"], environment_host, artifacts)
-                .map_err(|error| error.in_phase("environment"))?;
-        }
         self.check_cancelled()?;
         trajectory
             .record(
@@ -450,12 +439,6 @@ impl<'a> EpisodeSupervisor<'a> {
             "final_answer": final_answer,
             "trajectory_ref": trajectory_ref,
         });
-        if let Some(state) = state {
-            score_input
-                .as_object_mut()
-                .unwrap()
-                .insert("state".to_owned(), state);
-        }
         if let Some(private_data) = plan.get("private_data") {
             score_input
                 .as_object_mut()

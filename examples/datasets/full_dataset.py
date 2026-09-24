@@ -7,7 +7,6 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
-from uuid import NAMESPACE_URL, uuid5
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -196,13 +195,6 @@ def publish(args):
         print(json.dumps(result, ensure_ascii=False))
 
 
-def pages(ids, size):
-    if not 1 <= size <= 1000:
-        raise ValueError("page-size must be between 1 and 1000")
-    for start in range(0, len(ids), size):
-        yield ids[start:start + size]
-
-
 def configure(args):
     import yaml
     from uenv.sdk.package_loader import load_yaml
@@ -229,63 +221,6 @@ def configure(args):
         stream.write(yaml.safe_dump(run, allow_unicode=True, sort_keys=False))
 
 
-def execute(args):
-    from uenv.bridge import UEnvClient
-    from uenv.sdk.hub import HubClient
-    from uenv.sdk.package_loader import load_yaml
-    purpose = "training"
-    if not 1 <= args.page_size <= 1000:
-        raise ValueError("page-size must be between 1 and 1000")
-    chosen = selection(args.prepared, args.split, purpose, getattr(args, "subset", ""))
-    run = load_yaml(args.run)
-    if run["purpose"] != purpose:
-        raise ValueError("RunSpec purpose does not match the selected split")
-    # Validate before any remote upload; the installed data release owns the
-    # component binding while the user config keeps one dataset selection.
-    from uenv.bridge.client import _inline_dataset, resolve_hub_run
-    from uenv.sdk import SchemaRegistry
-    _, configured_dataset, configured_ids = _inline_dataset(run, SchemaRegistry.bundled())
-    identity = chosen["dataset"]
-    if configured_dataset != identity or configured_ids is not None:
-        raise ValueError("Run dataset does not match the selected full partition")
-    from uenv.bridge.client_settings import load_client_settings
-    connection = load_client_settings(getattr(args, "config", None))
-    hub = HubClient(connection.hub)
-    resolved, _ = resolve_hub_run(run, hub)
-    expected = read(chosen["bundle"] / "dataset-release.json")
-    component = expected["manifest"]["dataset_package"]
-    if any(component.get(k) != v for k, v in resolved["dataset_package"].items()):
-        raise ValueError("RunSpec does not select this full dataset publication")
-    resolved["dataset_package"] = deepcopy(component)
-    if hub.dataset_release(identity) != expected:
-        raise ValueError("Hub publication differs from the locally verified full data")
-    all_ids = [entry["sample_id"] for entry in expected["execution_index"]["samples"]]
-    if len(all_ids) != chosen["count"] or len(set(all_ids)) != len(all_ids):
-        raise ValueError("Incomplete or duplicated full partition")
-    args.output.mkdir(parents=True, exist_ok=False, mode=0o700)
-    processed = 0
-    run_id = resolved["run_id"]
-    with UEnvClient(connection.server) as client:
-        stream = (args.output / "samples.jsonl").open("x", encoding="utf-8")
-        try:
-            for number, ids in enumerate(pages(all_ids, args.page_size)):
-                page_run = deepcopy(resolved)
-                page_run.pop("dataset_package")
-                page_run["dataset"] = {**identity, "sample_ids": ids}
-                prepared = client.prepare_hub(page_run, hub=hub, seed=args.seed, batch_id=str(uuid5(NAMESPACE_URL, run_id + ":page:" + str(number))))
-                if [e["task"]["sample_id"] for e in prepared["episodes"]] != ids:
-                    raise ValueError("Incomplete Hub page")
-                for episode in prepared["episodes"]:
-                    stream.write(json.dumps({k: episode[k] for k in ("task", "private_data") if k in episode}, ensure_ascii=False) + "\n")
-                processed += len(ids)
-                print(f"{args.split}: {processed}/{chosen['count']}", flush=True)
-        finally:
-            if stream:
-                stream.close()
-    write(args.output / "train.json", resolved)
-    write(args.output / "summary.json", {"run_id": run_id, "split": args.split, "purpose": purpose, "samples": processed})
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -308,16 +243,7 @@ def main():
     p.add_argument("--backend", choices=["process", "docker", "podman"], required=True)
     p.add_argument("--image", help="Fixed repository@sha256 image; omit only when every sample supplies one")
     p.set_defaults(function=configure)
-    for command in ("training-input",):
-        p = sub.add_parser(command)
-        for key in ("prepared", "run", "output"):
-            p.add_argument("--" + key, type=Path, required=True)
-        p.add_argument("--split", required=True)
-        p.add_argument("--subset", default="")
-        p.add_argument("--page-size", type=int, default=100)
-        p.add_argument("--seed", type=int, default=0)
-        p.set_defaults(function=execute)
-    for command in ("publish", "configure", "training-input"):
+    for command in ("publish", "configure"):
         sub.choices[command].add_argument("--config", type=Path, help="Client connection YAML")
     args = parser.parse_args()
     args.function(args)
