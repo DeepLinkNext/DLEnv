@@ -42,8 +42,8 @@ class ScorerHostTests(unittest.TestCase):
         class Peer:
             def request(self, method, params, timeout=None):
                 owner.calls.append((method, deepcopy(params), timeout))
-                if method == "scoring.run_tests":
-                    return deepcopy(owner.report)
+                if method == "scoring.sandbox":
+                    return {"session_id": 1} if params["operation"] == "open" else None
                 if method == "scoring.read_artifact":
                     ref = params["artifact_ref"]
                     if ref["digest"] not in owner.files:
@@ -69,28 +69,21 @@ class ScorerHostTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "SCORER_CALL_STATE_INVALID"):
             host.score(params)
 
-    def test_tests_use_original_rpc_with_validated_materials_and_capped_budget(self):
-        host, params = self.make_host("swe_verified")
-        result = host.score(params)
-        self.assertEqual(result["reward"], 1)
-        self.assertEqual(result["evidence"], [self.report["report_ref"]])
-        self.assertEqual(len(self.calls), 1)
-        method, command, timeout = self.calls[0]
-        self.assertEqual(method, "scoring.run_tests")
-        self.assertEqual(command["private_data"], params["request"]["private_data"])
-        self.assertGreater(command["remaining_timeout_ms"], 0)
-        self.assertLessEqual(command["remaining_timeout_ms"], 1000)
-        self.assertEqual(timeout, command["remaining_timeout_ms"] / 1000)
-
-    def test_invalid_test_report_is_not_a_zero_reward(self):
-        for changes in ({"tests_passed": 2}, {"success": None}, {"status": "error"}):
-            with self.subTest(report=changes):
-                self.report.update(status="ok", success=True, tests_run=1, tests_passed=1)
-                self.report.update(changes)
-                host, params = self.make_host("swe_verified")
-                with self.assertRaises(Exception):
-                    host.score(params)
-                self.assertIsNone(host._deadline)
+    def test_sandbox_capability_uses_existing_scoring_rpc_and_expires(self):
+        sessions = []
+        class SandboxScorer(Scorer):
+            def score(self, request):
+                with self.sandbox() as sandbox:
+                    sessions.append(sandbox)
+                    sandbox.write_file("candidate.py", b"print(5)")
+                return binary_score(True)
+        host, params = self.make_host(scorer=SandboxScorer)
+        self.assertEqual(host.score(params)["reward"], 1)
+        self.assertEqual([call[1]["operation"] for call in self.calls], ["open", "write", "close"])
+        self.assertTrue(all(call[0] == "scoring.sandbox" for call in self.calls))
+        self.assertTrue(all(0 < call[2] <= 1 for call in self.calls))
+        with self.assertRaisesRegex(RuntimeError, "NOT_ACTIVE"):
+            sessions[0].write_file("late", b"no")
 
     def test_capabilities_are_injected_and_expire_after_scoring(self):
         instances = []
@@ -245,7 +238,7 @@ class ScorerHostTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             validate_author_package(host.package)
 
-    def test_async_generator_scorer_and_evaluation_rejected(self):
+    def test_async_generator_scorer_rejected(self):
         class AsyncGeneratorScorer(Scorer):
             async def score(self, request):
                 yield binary_score(True)
@@ -254,13 +247,6 @@ class ScorerHostTests(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "Scorer.score must be synchronous"):
             validate_author_package(host.package)
 
-        async def evaluate(request, context):
-            yield {}
-
-        host, _ = self.make_host("swe_verified")
-        host.package["evaluation"] = evaluate
-        with self.assertRaisesRegex(TypeError, "evaluation must be a function"):
-            validate_author_package(host.package)
 
 
 if __name__ == "__main__":

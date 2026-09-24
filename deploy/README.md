@@ -43,36 +43,29 @@ UEnv 负责调用选定 Agent、执行工具、评分和返回统一轨迹。训
 Python 调用示例：`UEnvAgentLoop(..., endpoint=server_url, hub_endpoint=hub_url)`。
 这些是连接与校验输入，模型、Agent、Backend、Tools 和 Limits 的执行配置仍只来自 RunSpec。
 
-## 镜像预先准备与调度缓存
+## 镜像准备与 Worker 就绪
 
-管理员可在 Worker 的 runtime 中填写 prepared_images；省略或 [] 表示不主动预热。
-这是主机缓存准备清单，不是任务镜像选择配置。Worker 从已验证的数据集包、任务及用户显式配置选择固定镜像；Server 原样转发显式配置，不解释镜像。
+Worker 从已安装的数据发布和工具声明中收集全部必需镜像，在首次注册和接单前完成准备。`runtime.prepared_images` 用于补充镜像或提供离线归档；省略或设为 `[]` 不会跳过数据集必需镜像。
 
-每项字段：
+`runtime.preparation` 控制准备过程：`concurrency` 默认 4，`image_timeout_ms` 默认 600000 毫秒，`total_timeout_ms` 默认 21600000 毫秒。必需资源准备失败时，Worker 不进入就绪状态。启动日志显示准备进度与失败原因；完成全量准备后才允许调度。
 
-| 字段 | 谁填写 | 谁读取及作用 |
-|---|---|---|
-| backend_id | 管理员填写 backends/docker 或 backends/podman | Worker 选择本机已配置的引擎准备缓存；不改变任务所选 Backend |
-| image | 管理员填写完整 repository@sha256:... | 预热与任务准备共用的镜像函数校验和查找固定镜像 |
-| archive.path | 需要离线导入时由管理员填写宿主机上的归档绝对路径 | 镜像不在缓存时，Worker 读取校验，再交给相同引擎 load |
-| archive.digest | 管理员填写归档文件字节的 SHA-256 | Worker 在导入前校验文件；不是 image 中的镜像清单摘要 |
+显式补充项使用以下字段：
 
-archive 整体可省略，此时缺少镜像就按 image 的固定摘要拉取。缓存已存在时不重新下载。
-Hub 中明确声明的资源仍由统一包安装器下载；若资源是离线镜像归档，archive.path 指向安装后的实际文件，
-不新增绕过包校验的 Hub 镜像 API。
+| 字段 | 用途 |
+|---|---|
+| `backend_id` | 本机已配置的 `backends/docker` 或 `backends/podman` |
+| `image` | 固定的 `repository@sha256:...` 镜像引用 |
+| `archive.path` | 可选的本地镜像归档路径 |
+| `archive.digest` | 归档文件字节的 SHA-256，用于导入前校验 |
 
-普通镜像导出可能改变清单或丢失注册表摘要。归档必须能在目标引擎中恢复指定 image；
-load 成功之后还会 inspect 完整 image 并检查架构。失败不能自动改用 tag 或不一致的本地 image ID。
-容器引擎自己的镜像验证策略也需要允许对应的已验证资源；Worker 不关闭该策略。
+无归档且镜像缺失时，Worker 按固定引用拉取。Hub 提供的归档还包含镜像配置摘要 `image_id`，Worker 在导入后据此校验实际镜像和平台；不能用可变标签替代固定内容。
 
-最多声明 512 项，禁止同一后端和镜像重复声明。后台预热共用 300 秒启动预算；
-失败记录诊断，不阻塞 Worker 恢复或注册。Worker 退出时取消在途预热命令。
-当前没有独立磁盘回收器，镜像存储容量仍由管理员及引擎管理。
-
-Worker 将实际可用的固定镜像或进程运行配置转换为不透明标识；使用包默认镜像时，还根据已验证 manifest 上报该精确包的就绪标识。Bridge 对这种任务只需根据精确包身份生成标识，不需要读取默认镜像。所有标识通过 ready_preparations 上报，最多 512 项；Server 只比较标识，不读取镜像信息。这是调度提示，Worker 执行前仍检查资源。
-缓存条目消失时，普通任务准备仍走同一个检查/导入/拉取函数。
-GET /workers 返回同一注册表中的配置、心跳、预约和排空状态。
+全部准备目标没有 512 项截断。`ready_preparations` 最多包含 512 个就绪提示，用于调度排序；是否可接单由独立的 `preparation_ready` 和容量检查决定。资源库存检查发现缺失时，Worker 撤销接单资格并重新准备，任务执行前仍校验所需资源。系统不会自动回收其他任务使用的镜像，磁盘容量由管理员和容器引擎管理。
 
 ## 数据集镜像的发布要求
 
-镜像先推送到仓库，再将其实际内容摘要写入 `dataset.yaml.runtime.image`；`uenv package validate/build/publish` 校验并保存，不在提交时解析可变标签。每个样本有不同镜像时，将摘要写入发布样本的 `task.runtime.image`。不需要容器的包无需声明镜像。
+数据集代码包的默认镜像写在 `package.yaml.runtime.image`；每个样本使用不同镜像时，由 Adapter 写入 `task.runtime.image`。两者都使用固定内容摘要，不使用可变标签。数据目录的 `dataset.yaml` 只声明数据身份、划分和输入文件。
+
+代码发布与数据发布分别执行。数据发布客户端汇总固定镜像引用，Hub 使用配置的容器引擎拉取并保存归档；Worker 准备数据集时下载并导入。Hub 因此需要访问镜像仓库，并有足够磁盘保存归档。不需要容器的数据集无需声明镜像。
+
+配置字段与维护步骤见[部署配置](../docs/user/02-安装部署与环境准备/2.5-部署配置.md)。

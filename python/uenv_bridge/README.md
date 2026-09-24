@@ -10,7 +10,7 @@ CLI、Python 客户端和浏览器共用 UEnvClient；不存在任务专用启�
 
 安装：python -m pip install -e 'python/uenv_bridge[training,web]'。
 浏览器：uenv-web --endpoint http://127.0.0.1:SERVER_PORT。
-默认只监听 127.0.0.1:8090。需要远程访问时使用 TLS 反向代理；用户令牌由页面逐请求提交，不写入文件。
+默认只监听 127.0.0.1:8090。需要远程访问时使用 TLS 反向代理。
 
 run.yaml 和 SDK 传入的 RunSpec 是同一份配置。标准化样本每行包含 task 和可选 private_data。
 原始样本先由数据集包的 DatasetAdapter 准备；Bridge 不实现数据集评分或特殊调度。

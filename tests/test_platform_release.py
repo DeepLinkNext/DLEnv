@@ -31,6 +31,7 @@ class ReleaseVerification(unittest.TestCase):
                 (root / name).mkdir(parents=True)
             (root / "docs/development").mkdir(parents=True)
             (root / "docs/development/unified_migration.md").write_text("Release documentation")
+            shutil.copytree(ROOT / "docs/user", root / "docs/user")
             shutil.copy2(ROOT / "install.sh", root / "install.sh")
             package = root / "packages/datasets/gsm8k"
             for name in ("build/stale.py", "dist/old.whl", "gsm8k.egg-info/PKG-INFO",
@@ -54,6 +55,12 @@ class ReleaseVerification(unittest.TestCase):
                                               "--output", str(Path(temporary) / "output")])
             with release_directory(archive) as release:
                 files = verify_checksums(release)
+                for source in (ROOT / "docs/user").rglob("*"):
+                    if source.is_file():
+                        self.assertEqual(files[source.relative_to(ROOT).as_posix()].read_bytes(), source.read_bytes())
+                for source in (ROOT / "examples/tutorial_qa").rglob("*"):
+                    if source.is_file():
+                        self.assertEqual(files[source.relative_to(ROOT).as_posix()].read_bytes(), source.read_bytes())
                 for source in (ROOT / "packages/datasets").glob("*/src/*/environment.py"):
                     name = source.relative_to(ROOT).as_posix()
                     self.assertEqual(files[name].read_bytes(), source.read_bytes())

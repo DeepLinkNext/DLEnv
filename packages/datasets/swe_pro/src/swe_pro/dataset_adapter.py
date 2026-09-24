@@ -123,7 +123,7 @@ def evaluation_plan(row):
         return {
             "setup_argv": [],
             "pre_test_argv": [["bash", "-lc", restore]],
-            "test_argv": ["bash", "/tmp/uenv-pro-run.sh", ",".join(selected)],
+            "test_argv": ["bash", "/workspace/.uenv-pro-run.sh", ",".join(selected)],
             "cwd": row["workspace_path"],
             "timeout_ms": 600000,
         }
@@ -191,7 +191,7 @@ def evaluation_plan(row):
                 *tests,
             ]
         command = shlex.join(argv)
-    # 三个命令阶段由 evaluation.py 按顺序执行；cwd 是私有评分环境中的仓库目录。
+    # 三个命令阶段由 scorer.py 按顺序执行；cwd 是私有评分环境中的仓库目录。
     # 600000 毫秒是生成计划时的测试时间上限，实际还受整条任务剩余时间约束。
     return {
         "setup_argv": setup,

@@ -13,7 +13,6 @@ my_dataset/
     dataset_adapter.py
     environment.py
     scorer.py
-    evaluation.py       # 需要隔离执行测试时才添加
     tools.py            # 需要数据集专有操作时才添加
 ~~~
 
@@ -26,7 +25,6 @@ Adapter、Environment、Scorer 分别直接继承 SDK 同名基类。测试和�
 | dataset_adapter.py | normalize(row)；原文件不是 JSONL 时覆盖 read_rows(path) | Bridge 的统一准备流程 | 返回 PreparedSample，分开公开输入和私有评分材料 |
 | environment.py | reset；按需 state_snapshot、close | Worker 的环境进程 | 准备任务工作区并返回公开 Observation |
 | scorer.py | score(request) | Worker 的评分进程 | 对单条 episode 返回 ScoreResult，可读取已记录生成进行过程评分 |
-| evaluation.py | evaluate(request, context) | Worker 的隔离评分进程 | 在任务后端内执行测试，返回测试结果和报告，供 Scorer 生成分数 |
 | tools.py | SDK @tool 函数 | 系统统一工具调用路径 | 实现数据集专有操作，不增加作者自定义 step 路径 |
 
 ## 实现 Environment.reset
@@ -99,72 +97,32 @@ DSCodeBench 在 normalize 内转换原始 test_script、ground_truth_code；已�
 
 ## 实现 Scorer.score
 
-数据集作者只实现 `score(self, request: ScoreInput) -> ScoreResult`。
-Worker 创建评分器时注入经过权限限制的能力，作者通常不重写构造函数。
+作者实现 `score(self, request: ScoreInput) -> ScoreResult`，根据任务、回答、私有材料和可选轨迹或状态计算分数。系统维护评分状态与错误字段；发生执行异常时抛出，正常零分仍返回有效 `ScoreResult`。
 
-```python
-from uenv.sdk import Scorer, ScoreInput, ScoreResult
+简单数学或分类任务直接比较回答。需要执行程序时，使用 `with self.sandbox() as sandbox:`；`write_file` 准备输入，`run` 执行命令，`read_file` 读取输出，`export_file` 保存证据并返回 `ArtifactRef`。同一个 sandbox 内的命令共用环境；退出上下文时回收，导出的文件保留。需要读取交互完成后的仓库时，使用 `copy_task_workspace=True` 创建副本。
 
-
-class MyDatasetScorer(Scorer):
-    def score(self, request: ScoreInput) -> ScoreResult:
-        # 测试型数据集可以复用默认规则：测试成功为 1，失败为 0。
-        return self.evaluate_tests(request)
-```
-
-| 内容 | 谁提供、谁使用 | 具体作用 |
-|---|---|---|
-| `request` | Worker 构造，作者读取 | 本次题目、提交回答、可选私有材料/环境状态和轨迹引用 |
-| `self.run_tests(request)` | SDK 基类提供，Worker 执行 | 请求隔离测试，返回经过校验的测试报告，供作者自定义计分 |
-| `self.evaluate_tests(request)` | SDK 基类提供，作者按需调用 | 调用同一个 `run_tests`，将报告转换为默认 0/1 `ScoreResult` |
-| `self.read_artifact(reference)` | SDK 基类提供，Worker 执行 | 读取本次评分获授权的文件，包括私有材料；不开放任意路径 |
-| `self.read_trajectory(request)` | SDK 基类提供，Worker 执行 | 读取并校验本任务评分检查点中的事件，支持按模型生成给过程奖励 |
-
-普通数学/分类评分直接比较 `request` 中的回答和标准答案，不必调用以上执行方法。
-过程奖励仍通过同一次 `ScoreResult.generation_rewards` 返回，不新增评分调度路径。
-`score` 不接收 context；超时、取消和协议校验由系统控制。文件和测试能力仅在本次
-评分调用期间有效。评分器不获得 Environment 的可写工作区，也不自行启动 Backend。
-隔离测试进程的 `evaluate(request, context)` 保留现有接口，其 context 提供测试工作区操作，
-与数据集 Scorer 的接口和权限不同。
+`self.read_artifact(ref)` 读取本次评分获授权的文件；`self.read_trajectory(request)` 读取评分前记录的事件。过程奖励通过同一个 `ScoreResult.generation_rewards` 返回。
 
 ## 隔离评分
 
-简单数学、分类评分直接写在 scorer.py，不必增加 evaluation.py。
-需要运行测试时，在同一个 package.yaml 中增加可选入口：
+调用链为：
 
-~~~yaml
-entrypoints:
-  dataset_adapter: my_dataset.dataset_adapter:MyDatasetAdapter
-  environment: my_dataset.environment:MyDatasetEnvironment
-  scorer: my_dataset.scorer:MyDatasetScorer
-  evaluation: my_dataset.evaluation:evaluate
-~~~
+```text
+Scorer.score → SDK ScoringSandbox → Worker ScorerHost
+            → Runtime 预算与文件权限校验 → RoleBackend
+            → LinuxBackend 创建 Process/Docker/Podman 评分环境
+            → ScoringSandboxHost / SandboxSession 执行命令
+```
 
-调用链是：
+评分判断留在数据集 Scorer；Runtime 不读取数据集专有的测试计划，也不根据数据集名称分支。评分环境只收到作者显式写入的文件和可选工作区副本。私有材料不自动传给候选程序，候选程序不能直接决定最终奖励。
 
-~~~text
-Worker → Scorer.score
-       → self.evaluate_tests → self.run_tests → Worker 的 ScorerHost._run_tests
-       → TestHost 评分测试进程
-       → 已验证数据集 wheel 中的 evaluate(request, context)
-       → 测试结果和报告 → Scorer → ScoreResult
-~~~
+SWE 的 Dataset Adapter 提供命令与材料，Environment 准备仓库，Scorer 应用补丁、执行测试并解析日志。DSCodeBench 的 Scorer 与 `test_runner.py` 组织参考程序、候选程序、结果比较三个独立 sandbox；`program.py` 与 `value_codec.py` 随同一 wheel 提供计算与安全数据编码。
 
-entrypoints.evaluation 由包作者填写，发布时检查函数签名和归属；执行时从同一已验证 wheel 加载。
-它不是单独的 UEnv 组件。Worker 不维护评分函数注册表，样本也不能选择评分实现。
-EvaluationPlan 只包含 setup_argv、test_argv、cwd、timeout_ms 和可选 pre_test_argv。
-实际执行时间受该评测预算和 episode 剩余预算共同约束。
-Scorer 通过 SDK 申请执行，不能自行创建 Docker/Podman 或把候选代码放到评分控制进程运行。
+这些数据集仍使用 `EvaluationPlan` 描述自己的测试命令和预算，由各自 Scorer 消费。其他数据集无需声明此结构即可使用 sandbox。实际执行受任务剩余预算与资源约束限制。
 
-SWE 各包的 Adapter 决定源格式和命令，Environment 准备仓库，evaluation.py 应用补丁、执行测试、解析日志。
-DSCodeBench 的 evaluation.py 和 test_runner.py 负责可信的评分编排。参考程序生成一次测试输入；候选程序使用同一批输入，
-两者通过 `context.run_program(argv=..., files=...)` 分别进入同一 Backend 下的独立进程和工作区。每次调用结束后清理子进程和临时文件。
-program.py 在任务环境的 Python 中执行计算，value_codec.py 仅转换数据；对候选结果不使用 pickle，也不接受候选自报的通过率或奖励。
-比较程序独立运行，最终由可信评价函数生成报告。这些辅助文件随同一 wheel 发布，不是新组件，也不需要额外登记。
-当前单次调用沿用后端的 1 MiB 命令输出上限，输入文件合计最多 4 MiB；超限或遇到不支持的运行时对象时显式失败。
-传输支持常用 Python 容器以及 NumPy、Pandas、Torch、SciPy 数据值，不传输函数、类实例或可执行反序列化对象。
+文件读写按 256 KiB 分块传输，单文件最多 64 MiB；命令输出沿用 Session 的上限。目录与文件访问拒绝越界、符号链接、硬链接和特殊文件。候选数据不使用 pickle 反序列化。
 
-新增数据集只需编写、校验并发布本包；沿用统一的包安装与调度流程，不修改 Server/Worker。
+新增数据集只需编写、校验并发布本包，沿用统一安装与执行流程，无需修改 Server 或 Worker。完整代码示例见[接入新的数据集](../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#section-4-1-6)。
 
 ## 固定运行镜像
 

@@ -102,45 +102,20 @@ class DatasetPackageOwnership(unittest.TestCase):
                             module = node.module.split(".")[0]
                             self.assertNotEqual(module, "uenv_dataset_rules")
                             self.assertNotIn(module, names - {name})
-                if name.startswith("swe_") or name == "dscodebench":
-                    self.assertEqual(
-                        package["declaration"]["entrypoints"]["evaluation"],
-                        name + ".evaluation:evaluate",
-                    )
-                    self.assertEqual(
-                        package["evaluation"].__module__, name + ".evaluation"
-                    )
-                else:
-                    self.assertNotIn("evaluation", package)
+                self.assertNotIn("evaluation", package["declaration"]["entrypoints"])
 
-    def test_evaluation_requires_scorer_and_cannot_be_selected_in_sample_data(self):
-        declaration = load_package(ROOT / "packages/datasets/swe_verified")[
-            "declaration"
-        ].copy()
-        declaration["entrypoints"] = dict(declaration["entrypoints"])
-        del declaration["entrypoints"]["scorer"]
-        with self.assertRaisesRegex(ValueError, "requires a scorer"):
+    def test_retired_evaluation_entrypoint_is_rejected(self):
+        declaration = load_package(ROOT / "packages/datasets/swe_verified")["declaration"].copy()
+        declaration["entrypoints"] = dict(declaration["entrypoints"], evaluation="swe_verified.scorer:evaluate")
+        with self.assertRaises(ValueError):
             validate_declaration(declaration)
-        plan = {
-            "setup_argv": [],
-            "test_argv": ["tests"],
-            "cwd": "/workspace",
-            "timeout_ms": 1000,
-        }
-        schema = SchemaRegistry.bundled()
-        schema.validate("uenv://schemas/vnext/EvaluationPlan", plan)
-        with self.assertRaises(Exception):
-            schema.validate(
-                "uenv://schemas/vnext/EvaluationPlan",
-                {**plan, "harness": {"id": "other"}},
-            )
 
     def test_each_swe_package_uses_its_own_test_report_rules(self):
         from importlib import import_module
 
         for name in ("swe_verified", "swe_lite", "swe_smith", "swe_pro"):
             load_package(ROOT / "packages/datasets" / name)
-            evaluator = import_module(name + ".evaluation")
+            evaluator = import_module(name + ".scorer")
             with self.subTest(dataset=name):
                 test_id = "tests/test_api.py::test_create"
                 parser = "multi_runner" if name == "swe_pro" else "pytest"

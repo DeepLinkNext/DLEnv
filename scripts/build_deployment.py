@@ -78,14 +78,10 @@ def build_host_runtime(stage, python_archive, python_sha256, bubblewrap):
     return {"python_archive_sha256": python_sha256, "bubblewrap": provenance}
 
 
-def build_defaults(source, stage, python_archive, python_sha256, manual, openhands=False, bubblewrap=None):
+def build_defaults(source, stage, python_archive, python_sha256, openhands=False, bubblewrap=None):
     from uenv.sdk.package_release import build_release, package_catalog, merge_catalogs
     from uenv.sdk.component_registry import builtin_backends
 
-    if not manual.is_dir() or not (manual / "README.md").is_file():
-        raise ValueError("A complete user manual directory is required for deployment releases")
-    shutil.copytree(manual, stage / "docs/user", dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "build", "*.egg-info"))
     defaults = stage / "defaults"
     defaults.mkdir()
     indexes = []

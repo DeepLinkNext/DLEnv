@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 from uenv.sdk import ScoreInput, TaskSpec, text_part
 from tutorial_qa.environment import TutorialEnvironment
-from tutorial_qa.models import Question, ReferenceAnswer
+from tutorial_qa.models import TutorialInput, TutorialPrivateData
 from tutorial_qa.dataset_adapter import TutorialAdapter
 from tutorial_qa.scorer import TutorialScorer, grade_text
 
@@ -30,7 +30,7 @@ class DatasetTests(unittest.TestCase):
         session, artifacts = Mock(), Mock()
         environment = TutorialEnvironment(session=session, artifacts=artifacts)
         task = TaskSpec("task-1", {"id": "tutorial-qa"}, "qa-1",
-                        Question(instruction="只回答城市名"))
+                        TutorialInput(instruction="只回答城市名"))
         observation = environment.reset(task, seed=0)
         self.assertEqual(observation.content, [text_part("只回答城市名")])
         self.assertFalse(observation.terminated)
@@ -40,14 +40,14 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(artifacts.mock_calls, [])
 
     def test_scorer_returns_success_and_reward(self):
-        callbacks = dict(run_tests=Mock(), read_artifact=Mock(), read_trajectory=Mock())
+        callbacks = dict(sandbox=Mock(), read_artifact=Mock(), read_trajectory=Mock())
         scorer = TutorialScorer(**callbacks)
         task = TaskSpec("task-1", {"id": "tutorial-qa"}, "qa-1",
-                        Question(instruction="只回答城市名"))
+                        TutorialInput(instruction="只回答城市名"))
         for answer, expected in [(" 巴黎\n", True), ("巴黎。", False), ("", False)]:
             with self.subTest(answer=answer):
                 request = ScoreInput(task, [text_part(answer)], {},
-                                     private_data=ReferenceAnswer(answer="巴黎"))
+                                     private_data=TutorialPrivateData(answer="巴黎"))
                 result = scorer.score(request)
                 self.assertEqual(result.success, expected)
                 self.assertEqual(result.reward, float(expected))
@@ -56,9 +56,9 @@ class DatasetTests(unittest.TestCase):
             callback.assert_not_called()
 
     def test_scorer_rejects_missing_reference(self):
-        scorer = TutorialScorer(run_tests=Mock(), read_artifact=Mock(), read_trajectory=Mock())
+        scorer = TutorialScorer(sandbox=Mock(), read_artifact=Mock(), read_trajectory=Mock())
         task = TaskSpec("task-1", {"id": "tutorial-qa"}, "qa-1",
-                        Question(instruction="只回答城市名"))
+                        TutorialInput(instruction="只回答城市名"))
         with self.assertRaisesRegex(ValueError, "requires reference material"):
             scorer.score(ScoreInput(task, [text_part("巴黎")], {}))
 

@@ -3,7 +3,6 @@ version: 1.0.1
 entrypoints:
   dataset_adapter: dscodebench.dataset_adapter:DscodebenchAdapter
   environment: dscodebench.environment:DscodebenchEnvironment
-  evaluation: dscodebench.evaluation:evaluate
   scorer: dscodebench.scorer:DscodebenchScorer
 models:
   input: dscodebench.models:DscodebenchInput

@@ -28,3 +28,75 @@ class Session(Protocol):
     # 返回字典：exit_code(int)、stdout(bytes)、stderr(bytes)。非零退出码需调用方检查；
     # 超时等执行异常会抛出。当前实现也限制总输出大小，不会无限收集命令日志。
     def run(self, argv: list[str], timeout_ms: int | None = None, *, cwd: str = ".") -> dict: ...
+
+
+class ScoringSandbox:
+    """Task-bound remote scoring session. Construct through Scorer.sandbox()."""
+    _chunk_size = 256 * 1024
+    _file_limit = 64 * 1024 * 1024
+
+    def __init__(self, request, copy_task_workspace):
+        self._request = request
+        self._copy = copy_task_workspace
+        self._session_id = None
+        self._entered = False
+
+    def __enter__(self):
+        if self._entered:
+            raise RuntimeError("SCORING_SANDBOX_ALREADY_USED")
+        self._entered = True
+        self._session_id = self._request("open", copy_task_workspace=self._copy)["session_id"]
+        return self
+
+    def _call(self, operation, **params):
+        if self._session_id is None:
+            raise RuntimeError("SCORING_SANDBOX_NOT_ACTIVE")
+        from .errors import RpcError
+        try:
+            return self._request(operation, session_id=self._session_id, **params)
+        except RpcError as error:
+            if error.code == "SCORING_FILE_NOT_FOUND":
+                raise FileNotFoundError(params.get("path")) from error
+            raise
+
+    def run(self, argv, timeout_ms=None, *, cwd="."):
+        if not isinstance(argv, list) or not argv or any(not isinstance(v, str) or not v for v in argv):
+            raise TypeError("SESSION_COMMAND_REQUIRES_ARGV")
+        if timeout_ms is not None and (type(timeout_ms) is not int or timeout_ms <= 0):
+            raise ValueError("SESSION_COMMAND_TIMEOUT_REQUIRED")
+        result = self._call("run", argv=argv, cwd=cwd, timeout_ms=timeout_ms)
+        return {"exit_code": result["exit_code"], "stdout": bytes(result["stdout"]), "stderr": bytes(result["stderr"])}
+
+    def write_file(self, path, content):
+        if not isinstance(content, bytes):
+            raise TypeError("SANDBOX_FILE_MUST_BE_BYTES")
+        if len(content) > self._file_limit:
+            raise ValueError("SANDBOX_FILE_LIMIT")
+        for offset in range(0, max(1, len(content)), self._chunk_size):
+            self._call("write", path=str(path), offset=offset, content=list(content[offset:offset + self._chunk_size]))
+
+    def read_file(self, path):
+        content = bytearray()
+        while True:
+            result = self._call("read", path=str(path), offset=len(content))
+            chunk = bytes(result["content"])
+            if len(chunk) > self._chunk_size or len(content) + len(chunk) > self._file_limit:
+                raise ValueError("SANDBOX_FILE_LIMIT")
+            content.extend(chunk)
+            if len(chunk) < self._chunk_size:
+                return bytes(content)
+
+    def export_file(self, path, *, media_type="application/octet-stream"):
+        return self._call("export", path=str(path), media_type=media_type)
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            self._call("close")
+        except Exception:
+            # Preserve the original failure. Worker teardown is the final cleanup
+            # owner even if timeout/cancellation makes a close callback impossible.
+            if exc_type is None:
+                raise
+        finally:
+            self._session_id = None
+        return False

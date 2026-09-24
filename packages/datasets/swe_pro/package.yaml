@@ -3,7 +3,6 @@ version: 1.0.1
 entrypoints:
   dataset_adapter: swe_pro.dataset_adapter:SweProAdapter
   environment: swe_pro.environment:SweProEnvironment
-  evaluation: swe_pro.evaluation:evaluate
   scorer: swe_pro.scorer:SweProScorer
 models:
   input: swe_pro.models:SweProInput

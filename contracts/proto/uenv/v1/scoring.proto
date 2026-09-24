@@ -35,22 +35,3 @@ message ScoreResult {
   optional ResolvedComponent scorer = 7 [json_name = "scorer", (required) = true, (field_rule) = "{\"description\":\"【功能：单条 episode 评分结果】Worker 填写实际调用的已锁定 Scorer 版本；Server 保存后供复现和审计，数据集作者实现的评分函数不填写\"}"];
   optional ErrorRecord error = 8 [json_name = "error", (field_rule) = "{\"description\":\"【功能：单条 episode 评分结果】Worker 在 Scorer 或隔离评测异常时填写；Server 用它区分评分系统失败和任务得分低，数据集作者实现的评分函数不填写\"}"];
 }
-
-message TestExecutionRequest {
-  option (message_rule) = "{\"description\":\"【功能：隔离评测执行】Scorer 请求 Worker 在隔离评分环境中运行数据集测试\",\"additionalProperties\":false}";
-  repeated ContentPart final_answer = 1 [json_name = "final_answer", (required) = true, (field_rule) = "{\"description\":\"【功能：隔离评测执行】Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空表示仅按环境状态评分，不自动提取最后一次模型响应或工作区修改\"}"];
-  optional TypedConfig state = 2 [json_name = "state", (field_rule) = "{\"description\":\"【功能：隔离评测执行】Environment.state_snapshot 提供的评分状态；只交给 Scorer，不进入公开结果\"}"];
-  optional TypedConfig private_data = 3 [json_name = "private_data", (required) = true, (field_rule) = "{\"description\":\"【功能：隔离评测执行】原样传入；唯一评测配置在 data.evaluation_plan，不新增顶层副本\"}"];
-  optional int64 remaining_timeout_ms = 4 [json_name = "remaining_timeout_ms", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：隔离评测执行】剩余预算\"}"];
-}
-
-message TestExecutionResult {
-  option (message_rule) = "{\"description\":\"【功能：隔离评测结果】评分测试的执行结果；候选未通过测试与测试执行错误分别表示\",\"additionalProperties\":false,\"allOf\":[{\"if\":{\"properties\":{\"status\":{\"const\":\"ok\"}}},\"then\":{\"properties\":{\"success\":{\"type\":\"boolean\"}},\"not\":{\"required\":[\"error\"]}}},{\"if\":{\"properties\":{\"status\":{\"const\":\"error\"}}},\"then\":{\"properties\":{\"success\":{\"type\":\"null\"}},\"required\":[\"error\"]}}]}";
-  optional string status = 1 [json_name = "status", (required) = true, (field_rule) = "{\"description\":\"【功能：隔离评测结果】评测程序是否正常完成\",\"enum\":[\"ok\",\"error\"]}"];
-  optional bytes success = 2 [(json_value) = true, json_name = "success", (required) = true, (field_rule) = "{\"type\":[\"boolean\",\"null\"],\"description\":\"【功能：隔离评测结果】正常完成时必须为布尔值\"}"];
-  optional int64 tests_run = 3 [json_name = "tests_run", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：隔离评测结果】实际测试数\"}"];
-  optional int64 tests_passed = 4 [json_name = "tests_passed", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：隔离评测结果】通过数量\"}"];
-  optional ArtifactRef report_ref = 5 [json_name = "report_ref", (required) = true, (field_rule) = "{\"description\":\"【功能：隔离评测结果】评测进程填写完整测试报告引用；Scorer 用它生成证据和指标\"}"];
-  optional bytes metrics = 6 [(json_value) = true, json_name = "metrics", (field_rule) = "{\"description\":\"【功能：隔离评测结果】可选的详细指标\",\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/Metric\"}}"];
-  optional ErrorRecord error = 7 [json_name = "error", (field_rule) = "{\"description\":\"【功能：隔离评测结果】评测进程异常时填写结构化错误；Scorer 将其转换为评分失败而不是任务答错\"}"];
-}

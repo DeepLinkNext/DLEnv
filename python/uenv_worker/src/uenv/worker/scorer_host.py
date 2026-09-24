@@ -60,7 +60,7 @@ class ScorerHost:
         try:
             # 所有数据集走同一构造/调用路径，业务规则只在包内的 Scorer.score。
             scorer = self.package["scorer"](
-                run_tests=self._run_tests,
+                sandbox=self._sandbox,
                 read_artifact=self._read_artifact, read_trajectory=self._read_trajectory,
             )
             self._remaining_timeout_ms()
@@ -104,29 +104,11 @@ class ScorerHost:
         self._remaining_timeout_ms()
         return events
 
-    def _run_tests(self, request):
+    def _sandbox(self, operation, **params):
+        remaining = self._remaining_timeout_ms()
+        result = self.peer.request("scoring.sandbox", {"operation": operation, **params}, timeout=remaining / 1000)
         self._remaining_timeout_ms()
-        if request.private_data is None or "evaluation_plan" not in request.private_data.model_dump():
-            raise ValueError("Missing evaluation_plan")
-        evaluation_plan = request.private_data["evaluation_plan"]
-        self.registry.validate("uenv://schemas/vnext/EvaluationPlan", evaluation_plan)
-        remaining = min(evaluation_plan["timeout_ms"], self._remaining_timeout_ms())
-        command = {
-            "final_answer": deepcopy(to_wire(request.final_answer)),
-            "private_data": model_to_envelope(request.private_data),
-            "remaining_timeout_ms": remaining,
-        }
-        if request.state is not None:
-            command["state"] = model_to_envelope(request.state)
-        self.registry.validate("TestExecutionRequest", command)
-        report = self.peer.request("scoring.run_tests", command, timeout=remaining / 1000)
-        self._remaining_timeout_ms()
-        self.registry.validate("TestExecutionResult", report)
-        if report["tests_passed"] > report["tests_run"]:
-            raise ValueError("Passed tests exceed executed tests")
-        if report.get("status") != "ok" or type(report.get("success")) is not bool:
-            raise ValueError("Test execution must complete and provide explicit success")
-        return report
+        return result
 
     def close(self, params=None):
         with self._state_lock:

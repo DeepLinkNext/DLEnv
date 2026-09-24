@@ -3,7 +3,6 @@ version: 1.0.2
 entrypoints:
   dataset_adapter: swe_smith.dataset_adapter:SweSmithAdapter
   environment: swe_smith.environment:SweSmithEnvironment
-  evaluation: swe_smith.evaluation:evaluate
   scorer: swe_smith.scorer:SweSmithScorer
 models:
   input: swe_smith.models:SweSmithInput

@@ -108,6 +108,64 @@ class ExtensionExamplesTests(unittest.TestCase):
                     module.prepare_images("swe_verified", tasks, root / "failed.json", "docker")
                 self.assertFalse((root / "failed.json").exists())
 
+    def test_swe_partial_retry_keeps_pinned_images_and_rechecks_commit(self):
+        module = load("examples/datasets/prepare_swe_source.py")
+        tasks = [{"sample_id": f"example__repo-{n}", "base_commit": "a" * 40,
+                  "repo": "example/repo"} for n in (1, 2)]
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "images.json"
+            progress = output.with_name(output.name + ".partial")
+            def inspect(command, **kwargs):
+                return json.dumps([command[-1].removesuffix(":latest") + "@sha256:" + "1" * 64])
+            with patch.object(module, "pull", side_effect=[None, RuntimeError("interrupted")]), \
+                 patch.object(module.subprocess, "check_output", side_effect=inspect), \
+                 patch.object(module.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    module.prepare_images("swe_verified", tasks, output, "docker")
+            self.assertFalse(output.exists())
+            saved = json.loads(progress.read_bytes())["images"]
+            first = saved[tasks[0]["sample_id"]]["image"]
+            self.assertEqual(len(saved), 1)
+            with patch.object(module, "pull") as pull, \
+                 patch.object(module.subprocess, "check_output", side_effect=inspect) as resolve, \
+                 patch.object(module.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
+                module.prepare_images("swe_verified", tasks, output, "docker")
+                self.assertEqual(resolve.call_count, 1)
+                self.assertEqual(pull.call_args_list[0].args, ("docker", first))
+                verified = [call.args[0] for call in run.call_args_list if call.args[0][1] == "run"]
+                self.assertEqual(len(verified), 2)
+                self.assertIn(first, verified[0])
+                self.assertIn(tasks[0]["base_commit"] + "^{commit}", verified[0])
+            self.assertEqual(json.loads(output.read_bytes())[tasks[0]["sample_id"]], saved[tasks[0]["sample_id"]])
+            self.assertFalse(progress.exists())
+
+    def test_swe_partial_mapping_rejects_changed_source_before_engine_calls(self):
+        module = load("examples/datasets/prepare_swe_source.py")
+        tasks = [{"sample_id": "example__repo-1", "base_commit": "a" * 40, "repo": "example/repo"}]
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "images.json"
+            progress = output.with_name(output.name + ".partial")
+            for invalid in ({"source": "changed", "images": {}}, [], {"images": {}}):
+                progress.write_text(json.dumps(invalid))
+                with patch.object(module, "pull") as pull, patch.object(module.subprocess, "run") as run:
+                    with self.assertRaisesRegex(ValueError, "Partial image mapping"):
+                        module.prepare_images("swe_verified", tasks, output, "docker")
+                    pull.assert_not_called()
+                    run.assert_not_called()
+                self.assertFalse(output.exists())
+
+    def test_swe_failed_checkpoint_preserves_previous_verified_mapping(self):
+        module = load("examples/datasets/prepare_swe_source.py")
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "images.json.partial"
+            module.save_mapping(output, {"images": {"first": "verified"}})
+            before = output.read_bytes()
+            with patch.object(Path, "replace", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    module.save_mapping(output, {"images": {"second": "verified"}})
+            self.assertEqual(output.read_bytes(), before)
+            self.assertFalse(list(output.parent.glob(".uenv-images-*")))
+
     def test_swe_source_retry_reuses_mapping_and_commits_only_complete_files(self):
         module = load("examples/datasets/prepare_swe_source.py")
         with tempfile.TemporaryDirectory() as temporary:

@@ -37,6 +37,48 @@ def module(path):
 
 
 class ManualExamplesTests(unittest.TestCase):
+    def test_tutorial_code_and_data_directories_publish_independently(self):
+        from tests.dataset_fixtures import publication_hub
+        binary = Path(os.environ.get('UENV_SERVICE_BIN_DIR', ROOT/'target/debug'))/'uenv-hub'
+        if not binary.is_file():
+            self.skipTest('Requires actual Hub binary')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            code = root/'code_package'
+            data = root/'data_package'
+            shutil.copytree(ROOT/'examples/tutorial_qa/code_package', code)
+            shutil.copytree(ROOT/'examples/tutorial_qa/data_package', data)
+            reference = root/'package.json'
+            cli = [sys.executable, '-m', 'uenv.bridge.commands']
+            with publication_hub(root, binary) as hub:
+                component = json.loads(subprocess.check_output(cli + [
+                    'package', 'publish', str(code), '--output', str(reference),
+                    '--hub', hub.origin.geturl()], text=True))
+                self.assertEqual(component['id'], 'datasets/tutorial-qa')
+                self.assertEqual(json.loads(reference.read_bytes()), component)
+                # Data publication must use the published wheel, not author source.
+                shutil.rmtree(code)
+                published = json.loads(subprocess.check_output(cli + [
+                    'data', 'publish', str(data), '--package', str(reference),
+                    '--hub', hub.origin.geturl()], text=True))
+                self.assertEqual(len(published), 1)
+                self.assertEqual(published[0]['package'], component)
+                dataset = published[0]['data']['dataset']
+                self.assertEqual((dataset['id'], dataset['split']), ('tutorial-qa', 'test'))
+                samples = list(hub.iter_samples(dataset))
+                self.assertEqual(len(samples), 1)
+                self.assertEqual(samples[0]['task']['sample_id'], 'qa-1')
+                self.assertEqual(samples[0]['private_data']['data']['answer'], '巴黎')
+                installed, identity = hub.install_package(component, root/'installed')
+                result = subprocess.check_output([sys.executable, '-c',
+                    "import json,sys; from uenv.sdk.package_release import load_release; "
+                    "p=load_release(sys.argv[1],json.loads(sys.argv[2])); "
+                    "r=p['adapter']().normalize({'id':'fresh','prompt':'Question','expected':'Answer'}); "
+                    "assert r.sample_id=='fresh' and r.private_data.answer=='Answer'; "
+                    "assert type(r.input).__name__=='TutorialInput'; "
+                    "assert type(r.private_data).__name__=='TutorialPrivateData'",
+                    str(installed), json.dumps(identity)], text=True)
+
     def test_every_fixture_covers_three_contract_purposes(self):
         packages={p.parent.name for p in (ROOT/'packages/datasets').glob('*/package.yaml')}
         examples={p.parent.name for p in (EXAMPLES/'datasets').glob('*/dataset-ref.json')}
@@ -73,8 +115,8 @@ class ManualExamplesTests(unittest.TestCase):
                     if not example.is_dir():continue
                     with self.subTest(dataset=example.name):
                         name=example.name
-                        package=ROOT/'examples/tutorial_qa' if name=='tutorial_qa' else ROOT/'packages/datasets'/name
-                        source=ROOT/'examples/tutorial_qa/data/source.jsonl' if name=='tutorial_qa' else example/'source.jsonl'
+                        package=ROOT/'examples/tutorial_qa/code_package' if name=='tutorial_qa' else ROOT/'packages/datasets'/name
+                        source=ROOT/'examples/tutorial_qa/data_package/source.jsonl' if name=='tutorial_qa' else example/'source.jsonl'
                         artifacts=()
                         if name.startswith('swe_'):
                             generated=root/(name+'-source')

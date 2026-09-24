@@ -13,9 +13,9 @@ from uenv.sdk.package_loader import load_package
 ROOT = Path(__file__).resolve().parents[1]
 load_package(ROOT / "packages/datasets/swe_smith")
 from swe_smith.dataset_adapter import SweSmithAdapter, prepare_row
-from swe_smith.evaluation import scoring_base
+from swe_smith.scorer import scoring_base
 from swe_smith.official import grade
-import swe_smith.evaluation as evaluation
+import swe_smith.scorer as scoring
 
 
 class SweSmithPublicationTests(unittest.TestCase):
@@ -85,19 +85,22 @@ class SweSmithPublicationTests(unittest.TestCase):
                 def run(argv, *args, cwd=None):
                     result = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=10)
                     return {"exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
-                context = SimpleNamespace(
-                    task={"input": {"data": {"base_commit": base, "repo": "swesmith/oauthlib__oauthlib.1fd52536"}}},
-                    session=SimpleNamespace(workspace=workspace, run=run), remaining_ms=lambda: 10000)
-                private = {"test_patch": None, "fail_to_pass": ["test_fix.py::test_answer"], "pass_to_pass": [],
-                    "evaluation_plan": {"setup_argv": [], "cwd": cwd, "test_argv": [sys.executable, "-c",
-                     "import test_fix; test_fix.check(); print('test_fix.py::test_answer PASSED')"]}}
-                request = {"private_data": {"data": private}, "final_answer": [{"kind": "text", "text": answer}]}
-                def mapped_path(value):
-                    if str(value) == "/tmp/uenv-candidate": return agent
-                    if str(value).startswith("/tmp/uenv-"): return root / Path(value).name
-                    return Path(value)
-                with patch.object(evaluation, "Path", side_effect=mapped_path):
-                    result = evaluation.evaluate(request, context)
+                import shutil
+                shutil.copytree(agent, workspace, dirs_exist_ok=True)
+                def write_file(path, content):
+                    (workspace / Path(path).name).write_bytes(content)
+                def sandbox_run(argv, timeout_ms=None, cwd="."):
+                    argv=[str(workspace / Path(v).name) if v.startswith("/workspace/.uenv-") else v for v in argv]
+                    return run(argv, cwd=cwd)
+                sandbox=SimpleNamespace(run=sandbox_run,write_file=write_file)
+                values={"test_patch":None,"fail_to_pass":["test_fix.py::test_answer"],"pass_to_pass":[],
+                    "evaluation_plan":{"timeout_ms":10000,"setup_argv":[],"cwd":cwd,"test_argv":[sys.executable,"-c",
+                        "import test_fix; test_fix.check(); print('test_fix.py::test_answer PASSED')"]}}
+                input_values={"base_commit":base,"repo":"swesmith/oauthlib__oauthlib.1fd52536"}
+                request=SimpleNamespace(private_data=SimpleNamespace(model_dump=lambda:values),
+                    task=SimpleNamespace(input=SimpleNamespace(model_dump=lambda:input_values)),
+                    final_answer=[{"kind":"text","text":answer}])
+                result=scoring._run_swe(request,SimpleNamespace(),sandbox,"pytest")
                 self.assertEqual(result["status"], "ok", result)
                 self.assertEqual(result["success"], expected, result)
                 self.assertFalse((repo / "test_fix.py").exists())

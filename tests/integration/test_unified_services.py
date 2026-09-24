@@ -510,17 +510,6 @@ class UnifiedServices(unittest.TestCase):
                     source / "src/gsm8k/scorer.py",
                 )
                 if test_execution:
-                    shutil.copyfile(
-                        ROOT / "tests/fixtures/hosts/service_test_runner.py",
-                        source / "src/gsm8k/evaluation.py",
-                    )
-                    declaration = source / "package.yaml"
-                    declaration.write_text(
-                        declaration.read_text().replace(
-                            "  scorer:",
-                            "  evaluation: gsm8k.evaluation:evaluate\n  scorer:",
-                        )
-                    )
                     model_file = source / "src/gsm8k/models.py"
                     model_file.write_text(
                         model_file.read_text().replace(

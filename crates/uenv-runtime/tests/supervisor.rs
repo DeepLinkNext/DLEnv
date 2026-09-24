@@ -84,7 +84,11 @@ impl Backend for BackendProbe {
         Ok(())
     }
 
-    fn run_tests(&mut self, _: &Value) -> Result<Value> {
+    fn scoring_sandbox(
+        &mut self,
+        _: &uenv_runtime::ports::ScoringSandboxRequest,
+        _: u64,
+    ) -> Result<Value> {
         Err(ControlError::new("TEST_EXECUTION_NOT_USED"))
     }
 
@@ -1009,7 +1013,7 @@ impl ScorerHost for ForgingScorer {
 struct NoServices;
 
 impl ScoringContext for NoServices {
-    fn run_tests(&mut self, _: &Value) -> Result<Value> {
+    fn scoring_sandbox(&mut self, _: &uenv_runtime::ports::ScoringSandboxRequest) -> Result<Value> {
         unreachable!()
     }
     fn read_artifact(&self, _: &Value) -> Result<Vec<u8>> {
@@ -1023,7 +1027,7 @@ impl ScoringContext for NoServices {
 struct TimedOutServices;
 
 impl ScoringContext for TimedOutServices {
-    fn run_tests(&mut self, _: &Value) -> Result<Value> {
+    fn scoring_sandbox(&mut self, _: &uenv_runtime::ports::ScoringSandboxRequest) -> Result<Value> {
         unreachable!()
     }
     fn read_artifact(&self, _: &Value) -> Result<Vec<u8>> {
@@ -1967,11 +1971,12 @@ fn invalid_metric_values_never_become_successful_scores() {
 }
 
 #[test]
-fn test_execution_uses_frozen_inputs_and_current_worker_budget() {
+fn sandbox_operations_use_current_scoring_budget() {
     use uenv_common::ports::NEVER_CANCELLED;
+    use uenv_runtime::ports::ScoringSandboxRequest;
     use uenv_runtime::scoring::BackendScoringContext;
     struct TestBackend {
-        calls: Vec<Value>,
+        budgets: Vec<u64>,
     }
     impl Backend for TestBackend {
         fn open(&mut self, _: &Value, _: Option<&Value>, _: bool, _: u64) -> Result<Value> {
@@ -1983,18 +1988,15 @@ fn test_execution_uses_frozen_inputs_and_current_worker_budget() {
         fn close(&mut self) -> Result<()> {
             Ok(())
         }
-        fn run_tests(&mut self, request: &Value) -> Result<Value> {
-            self.calls.push(request.clone());
-            Ok(json!({}))
+        fn scoring_sandbox(&mut self, _: &ScoringSandboxRequest, ms: u64) -> Result<Value> {
+            self.budgets.push(ms);
+            Ok(json!({"session_id":1}))
         }
     }
-    let input = json!({"final_answer":[{"kind":"text","text":"candidate"}],
-        "private_data":{"schema_ref":"urn:test:private", "data":{"evaluation_plan":{"timeout_ms":400}}}});
-    let mut request = input.clone();
-    request["remaining_timeout_ms"] = json!(9999);
-    let mut backend = TestBackend { calls: vec![] };
+    let mut backend = TestBackend { budgets: vec![] };
     let clock = FixedClock(Cell::new(100));
     let files = MemoryFileStore::default();
+    let input = json!({});
     {
         let mut context = BackendScoringContext::new(
             &mut backend,
@@ -2004,27 +2006,66 @@ fn test_execution_uses_frozen_inputs_and_current_worker_budget() {
             1000,
             &input,
         );
-        context.run_tests(&request).unwrap();
+        let request = ScoringSandboxRequest::Open {
+            copy_task_workspace: false,
+        };
+        context.scoring_sandbox(&request).unwrap();
         clock.0.set(900);
-        context.run_tests(&request).unwrap();
-        for field in ["final_answer", "private_data", "state"] {
-            let mut changed = request.clone();
-            changed[field] = json!({});
-            assert_eq!(
-                context.run_tests(&changed).unwrap_err().code,
-                "TEST_EXECUTION_INPUT_MISMATCH"
-            );
-        }
+        context.scoring_sandbox(&request).unwrap();
         clock.0.set(1000);
         assert_eq!(
-            context.run_tests(&request).unwrap_err().code,
+            context.scoring_sandbox(&request).unwrap_err().code,
             "SCORER_TIMEOUT"
         );
     }
-    assert_eq!(backend.calls.len(), 2);
-    assert_eq!(backend.calls[0]["remaining_timeout_ms"], 400);
-    assert_eq!(backend.calls[1]["remaining_timeout_ms"], 100);
-    assert_eq!(backend.calls[1]["final_answer"], input["final_answer"]);
+    assert_eq!(backend.budgets, vec![900, 100]);
+}
+
+#[test]
+fn only_exported_sandbox_files_gain_scoring_publication_grants() {
+    use uenv_common::ports::NEVER_CANCELLED;
+    use uenv_runtime::ports::ScoringSandboxRequest;
+    use uenv_runtime::scoring::BackendScoringContext;
+    struct ExportBackend(Value);
+    impl Backend for ExportBackend {
+        fn open(&mut self, _: &Value, _: Option<&Value>, _: bool, _: u64) -> Result<Value> {
+            unreachable!()
+        }
+        fn freeze(&mut self, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn scoring_sandbox(&mut self, _: &ScoringSandboxRequest, _: u64) -> Result<Value> {
+            Ok(self.0.clone())
+        }
+    }
+    let mut files = MemoryFileStore::default();
+    let private = files.put_bytes(b"reference answer", "text/plain").unwrap();
+    let report = files.put_bytes(b"test report", "text/plain").unwrap();
+    let mut backend = ExportBackend(report.clone());
+    let clock = FixedClock(Cell::new(100));
+    let input = json!({"private_data":{"answer":private}});
+    let mut context =
+        BackendScoringContext::new(&mut backend, &files, &clock, &NEVER_CANCELLED, 1000, &input);
+    assert_eq!(
+        context.read_artifact(&private).unwrap(),
+        b"reference answer"
+    );
+    assert!(!context.can_publish_artifact(&private).unwrap());
+    assert!(!context.can_publish_artifact(&report).unwrap());
+    assert!(context.read_artifact(&report).is_err());
+    context
+        .scoring_sandbox(&ScoringSandboxRequest::Export {
+            session_id: 1,
+            path: "report.txt".into(),
+            media_type: "text/plain".into(),
+        })
+        .unwrap();
+    assert!(context.can_publish_artifact(&report).unwrap());
+    assert_eq!(context.read_artifact(&report).unwrap(), b"test report");
+    assert!(!context.can_publish_artifact(&private).unwrap());
 }
 
 #[test]

@@ -1,7 +1,7 @@
 # 任务执行前的仓库准备，由 Worker 的 EnvironmentHost 调用 reset。
 # 本文件在 Backend 已经创建的执行环境中运行，不负责选择或创建容器。
 # 流程：获取仓库 → 恢复到指定提交 → 执行公开准备命令 → 返回公开任务 Observation。
-# 隐藏测试和候选补丁评估在 evaluation.py 中进行，不在此阶段读取私有答案。
+# 隐藏测试和候选补丁评估在 scorer.py 中进行，不在此阶段读取私有答案。
 
 import re
 import shutil
@@ -32,7 +32,7 @@ class SweProEnvironment(Environment):
 def copy_contents(source, destination):
     """Copy repository entries, never change the platform-owned mount root."""
     # 按条目复制，保留符号链接；不删除或替换平台挂载的目标根目录。
-    # evaluation.py 也复用它，把只读候选工作区复制到可写的私有评分工作区。
+    # 评分阶段的工作区副本由系统提供的 sandbox 单独准备。
     source, destination = Path(source), Path(destination)
     for entry in source.iterdir():
         target = destination / entry.name

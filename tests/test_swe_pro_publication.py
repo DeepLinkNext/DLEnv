@@ -9,7 +9,7 @@ from uenv.sdk.package_loader import load_package
 
 load_package(Path(__file__).resolve().parents[1] / "packages/datasets/swe_pro")
 from swe_pro.dataset_adapter import evaluation_plan
-from swe_pro.evaluation import grade_official_report, relocate_official_paths
+from swe_pro.scorer import grade_official_report, relocate_official_paths
 
 
 class SweProPublicationTests(unittest.TestCase):
@@ -27,7 +27,7 @@ class SweProPublicationTests(unittest.TestCase):
             plan["pre_test_argv"], [["bash", "-lc", "git checkout gold -- test/a.js"]]
         )
         self.assertEqual(
-            plan["test_argv"], ["bash", "/tmp/uenv-pro-run.sh", "test/a.js,test/b.js"]
+            plan["test_argv"], ["bash", "/workspace/.uenv-pro-run.sh", "test/a.js,test/b.js"]
         )
 
     def test_conflicting_command_sources_are_rejected(self):

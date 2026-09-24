@@ -41,10 +41,10 @@
 | --- | --- | --- |
 | 提交运行 | Bridge `web.py` → `UEnvClient.submit` → `SubmitBatch` | 将原型表单接入严格 schema 校验、实际包目录和数据准备；不能发送演示配置 |
 | 运行列表 / 状态 | `ListRuns` / `GetRunStatus` | 列表显示的用途、模型、数据集、名称和时间等信息，目前查询返回不完整；应从已保存配置和记录提供只读查询 |
-| 取消运行 | `CancelRun` | 接入真实鉴权与状态刷新；取消中不得伪造终态 |
-| 最终结果 / 轨迹 | `ReadResults` / `ReadResultFile`，Bridge `load_trajectory` | 按真实事件 schema 渲染内容，保留文件与用户授权校验 |
+| 取消运行 | `CancelRun` | 接入真实取消请求与状态刷新；取消中不得伪造终态 |
+| 最终结果 / 轨迹 | `ReadResults` / `ReadResultFile`，Bridge `load_trajectory` | 按真实事件 schema 渲染内容，保留文件与运行记录的关联及完整性校验 |
 | 每条 episode 的执行中状态 | 当前只有运行级汇总与最终结果 | 补充读取现行任务表的查询，不创建独立观测状态账本 |
-| Worker 监控 | Server 管理员 `/workers`、`/metrics` | 接入 Web 侧管理员权限；实时 CPU/内存曲线不能用容量伪装 |
+| Worker 监控 | Server 管理员 `/workers`、`/metrics` | 读取实际节点状态；实时 CPU/内存曲线不能用容量伪装 |
 | Hub | 发布、解析、文件读取、管理员审计等接口 | 包列表、搜索和版本浏览需补齐；不恢复旧 env/stack 接口 |
 | 模型训练 | Bridge 的训练框架接入 | 训练器启动、参数版本、权重更新与 checkpoint 仍由训练系统负责 |
 

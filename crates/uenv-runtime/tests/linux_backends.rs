@@ -110,44 +110,44 @@ fn grading_files_are_private_bounded_and_cleaned_on_failure() {
         })
         .join(session["session_id"].as_str().unwrap());
     backend.freeze(10000).unwrap();
-    backend.prepare_tests(10000).unwrap();
-    let transfer = root.join("scoring/program-transfer-test");
-    std::fs::create_dir_all(transfer.join("inputs")).unwrap();
-    std::fs::create_dir_all(transfer.join("outputs")).unwrap();
-    let data = vec![b'x'; 9 * 1024 * 1024];
-    std::fs::write(transfer.join("inputs/request.bin"), &data).unwrap();
-    std::fs::write(transfer.join("inputs/secret"), b"hidden answer").unwrap();
-    let mut request = json!({"transfer":"program-transfer-test",
-        "input_files":["request.bin"], "output_files":["result.bin"],
-        "argv":shell("test ! -e /workspace/secret && test ! -e ../program-transfer-test/inputs/secret && cat request.bin > result.bin")});
-    let result = backend.run_program(&request, 15000).unwrap();
-    assert_eq!(result.command.exit_code, 0);
-    assert!(result.command.stdout.is_empty());
+    backend.prepare_scoring(10000).unwrap();
+    let data = vec![b'x'; 256 * 1024];
+    for index in 0..36 {
+        backend
+            .scoring_write("request.bin", index * data.len() as u64, &data)
+            .unwrap();
+    }
+    assert_eq!(backend.scoring_read("request.bin", 0).unwrap(), data);
+    backend.scoring_write("editable.txt", 0, b"before").unwrap();
+    let mut command = backend
+        .role_command(
+            "sandbox",
+            &base.join("rootfs"),
+            Path::new("/packages/test"),
+            &shell("printf after >> editable.txt"),
+            "{}",
+            10000,
+        )
+        .unwrap();
+    let result = run(&mut command, 10000, 4096).unwrap();
     assert_eq!(
-        std::fs::read(transfer.join("outputs/result.bin")).unwrap(),
-        data
+        result.exit_code,
+        0,
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
     );
-    std::fs::remove_file(transfer.join("outputs/result.bin")).unwrap();
-    // A program cannot return a symlink to trick the host into disclosing data.
-    request["argv"] = json!(shell("ln -s /etc/passwd result.bin"));
-    assert!(backend.run_program(&request, 15000).is_err());
-    request["argv"] = json!(shell("sleep 30"));
     assert_eq!(
-        backend.run_program(&request, 300).err().unwrap().code,
-        "PROCESS_TIMEOUT"
+        backend.scoring_read("editable.txt", 0).unwrap(),
+        b"beforeafter"
     );
-    request["argv"] = json!(shell(
-        "while true; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done"
-    ));
-    assert_eq!(
-        backend.run_program(&request, 10000).err().unwrap().code,
-        "PROCESS_OUTPUT_LIMIT"
-    );
-    let remaining: Vec<_> = std::fs::read_dir(root.join("scoring"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(remaining, vec!["program-transfer-test"]);
+
+    assert!(backend.scoring_read("../workspace/secret", 0).is_err());
+    std::os::unix::fs::symlink("/etc/passwd", root.join("scoring/link")).unwrap();
+    assert!(backend.scoring_read("link", 0).is_err());
+    backend.close_scoring().unwrap();
+    assert!(!root.join("scoring").exists());
+    backend.prepare_scoring(10000).unwrap();
+    assert!(backend.scoring_read("request.bin", 0).is_err());
     backend.close().unwrap();
     assert!(!root.exists());
 }
@@ -254,8 +254,10 @@ fn real_backends_isolate_files_network_processes_and_freeze() {
     backend
         .execute(&shell("rm -f too-large"), command_timeout)
         .unwrap();
-    let cancellation_timeout = if mode == "process" { 100 } else { 5000 };
-    let child_delay = if mode == "process" { 1 } else { 6 };
+    // Include namespace startup in the budget, but let the delayed child outlive
+    // that budget. The marker proves the command actually ran before timeout.
+    let cancellation_timeout = if mode == "process" { 1000 } else { 5000 };
+    let child_delay = if mode == "process" { 3 } else { 6 };
     backend.execute(&shell(&format!("printf started > command-started; setsid sh -c 'sleep {child_delay}; echo leaked > late' >/dev/null 2>&1 & sleep 30")), cancellation_timeout).unwrap_err();
     let workspace = session_parent
         .join(session["session_id"].as_str().unwrap())
@@ -265,7 +267,7 @@ fn real_backends_isolate_files_network_processes_and_freeze() {
         "timeout test must reach the running command, not just image creation"
     );
     std::thread::sleep(std::time::Duration::from_millis(if mode == "process" {
-        1200
+        3200
     } else {
         6500
     }));
@@ -325,11 +327,11 @@ fn real_backends_isolate_files_network_processes_and_freeze() {
         backend.execute(&shell("true"), 1000).unwrap_err().code,
         "BACKEND_FROZEN"
     );
-    backend.prepare_tests(5000).unwrap();
+    backend.prepare_scoring(5000).unwrap();
     let mut grading = backend.role_command(
-        "test", &base.join("rootfs"), Path::new("/packages/test"),
+        "sandbox", &base.join("rootfs"), Path::new("/packages/test"),
         &shell("set -e; test $(cat /tmp/uenv-candidate/answer) = candidate; test $(cat /tmp/uenv-candidate/alias) = candidate; ! echo changed > /tmp/uenv-candidate/alias; ! echo changed > /tmp/uenv-candidate/answer; dd if=/dev/zero of=within-budget bs=1048576 count=2 2>/dev/null; ! dd if=/dev/zero of=exceeds-budget bs=1048576 count=2 2>/dev/null"),
-        "{}", 5000,
+        r#"{"copy_task_workspace":true}"#, 5000,
     ).unwrap();
     let result = run(&mut grading, 5000, 4096).unwrap();
     assert_eq!(
@@ -341,7 +343,7 @@ fn real_backends_isolate_files_network_processes_and_freeze() {
     if mode == "process" {
         let mut grading = backend
             .role_command(
-                "test",
+                "sandbox",
                 &base.join("rootfs"),
                 Path::new("/packages/test"),
                 &shell("sleep 30 & wait"),
@@ -446,7 +448,7 @@ fn recovery_removes_private_grading_mount_after_interruption() {
         "resources":{"cpu_cores":0.5,"memory_bytes":134217728,"process_limit":24,"disk_bytes":4194304}});
     backend.open(&spec, None, false, 5000).unwrap();
     backend.freeze(5000).unwrap();
-    backend.prepare_tests(5000).unwrap();
+    backend.prepare_scoring(5000).unwrap();
     std::mem::forget(backend);
     LinuxBackend::recover_attempt(engine(), &parent, &plan).unwrap();
     assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);

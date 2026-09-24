@@ -3,7 +3,6 @@ version: 1.0.1
 entrypoints:
   dataset_adapter: swe_verified.dataset_adapter:SweVerifiedAdapter
   environment: swe_verified.environment:SweVerifiedEnvironment
-  evaluation: swe_verified.evaluation:evaluate
   scorer: swe_verified.scorer:SweVerifiedScorer
 models:
   input: swe_verified.models:SweVerifiedInput

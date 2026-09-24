@@ -12,7 +12,11 @@ pub trait Backend {
     ) -> Result<Value>;
     /// Makes the attempt filesystem/session immutable for final scoring.
     fn freeze(&mut self, remaining_timeout_ms: u64) -> Result<()>;
-    fn run_tests(&mut self, request: &Value) -> Result<Value>;
+    fn scoring_sandbox(
+        &mut self,
+        request: &ScoringSandboxRequest,
+        timeout_ms: u64,
+    ) -> Result<Value>;
     fn close(&mut self) -> Result<()>;
 }
 
@@ -96,7 +100,7 @@ pub trait ScoringContext {
     fn can_publish_artifact(&self, _reference: &Value) -> Result<bool> {
         Ok(false)
     }
-    fn run_tests(&mut self, request: &Value) -> Result<Value>;
+    fn scoring_sandbox(&mut self, request: &ScoringSandboxRequest) -> Result<Value>;
     fn read_artifact(&self, reference: &Value) -> Result<Vec<u8>>;
     fn open_artifact(&self, reference: &Value) -> Result<Box<dyn std::io::Read>> {
         Ok(Box::new(std::io::Cursor::new(
@@ -115,4 +119,50 @@ pub trait ScorerHost {
         context: &mut dyn ScoringContext,
     ) -> Result<Value>;
     fn close(&mut self) -> Result<()>;
+}
+
+/// Operations available only during one active Scorer invocation.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ScoringSandboxRequest {
+    Open {
+        copy_task_workspace: bool,
+    },
+    Run {
+        session_id: u64,
+        argv: Vec<String>,
+        cwd: String,
+        timeout_ms: Option<u64>,
+    },
+    Read {
+        session_id: u64,
+        path: String,
+        offset: u64,
+    },
+    Write {
+        session_id: u64,
+        path: String,
+        offset: u64,
+        content: Vec<u8>,
+    },
+    Export {
+        session_id: u64,
+        path: String,
+        media_type: String,
+    },
+    Close {
+        session_id: u64,
+    },
+}
+impl ScoringSandboxRequest {
+    pub fn session_id(&self) -> Option<u64> {
+        match self {
+            Self::Open { .. } => None,
+            Self::Run { session_id, .. }
+            | Self::Read { session_id, .. }
+            | Self::Write { session_id, .. }
+            | Self::Export { session_id, .. }
+            | Self::Close { session_id } => Some(*session_id),
+        }
+    }
 }

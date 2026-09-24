@@ -349,13 +349,13 @@ class Scorer(ABC):
     def __init__(
         self,
         *,
-        run_tests: Callable,
+        sandbox: Callable,
         read_artifact: Callable,
         read_trajectory: Callable,
     ):
         # Worker 创建评分器时提供能力；普通作者沿用基类构造函数即可。
         # 这些接口只在本次评分期间有效，不提供 Agent 的可写工作区或容器管理权限。
-        self._run_tests = run_tests
+        self._sandbox = sandbox
         self._read_artifact = read_artifact
         self._read_trajectory = read_trajectory
 
@@ -366,10 +366,12 @@ class Scorer(ABC):
         # 简单任务直接比较答案；测试评分或过程评分按需使用下面的系统方法。
         # 超时、取消、协议校验和文件授权由 Worker/Runtime 负责。
 
-    def run_tests(self, request: ScoreInput) -> dict:
-        """Run isolated tests and return a validated TestExecutionResult."""
-        # 系统构造测试请求并检查返回报告；作者可按业务规则解释报告、计算分数。
-        return self._run_tests(request)
+    def sandbox(self, *, copy_task_workspace: bool = False):
+        """Open an isolated scoring workspace; the Worker owns its lifetime and budget."""
+        from .session import ScoringSandbox
+        if type(copy_task_workspace) is not bool:
+            raise TypeError("copy_task_workspace must be a bool")
+        return ScoringSandbox(self._sandbox, copy_task_workspace)
 
     def read_artifact(self, reference: dict) -> bytes:
         """Read a file authorized for this scoring request, including private material."""
@@ -379,30 +381,6 @@ class Scorer(ABC):
         """Read and validate this task's recorded scoring checkpoint events."""
         # 返回统一轨迹事件，可按 generation_id 计算过程奖励，不生成新回答。
         return self._read_trajectory(request)
-
-    def evaluate_tests(self, request: ScoreInput) -> ScoreResult:
-        """Default test grading: convert a validated test report to a binary reward."""
-        # 与 run_tests 使用同一执行路径；这里只把测试报告转换为默认的 0/1 分数。
-        report = self.run_tests(request)
-        reward = float(report["success"])
-        return ScoreResult(
-            report["success"],
-            deepcopy(
-                report.get(
-                    "metrics",
-                    [
-                        {
-                            "name": "resolved",
-                            "value": reward,
-                            "unit": "ratio",
-                            "direction": "higher",
-                        }
-                    ],
-                )
-            ),
-            reward=reward,
-            evidence=[deepcopy(report["report_ref"])],
-        )
 
 
 def read_reference_text(request: ScoreInput) -> tuple[str, dict]:

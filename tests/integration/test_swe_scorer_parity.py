@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import subprocess
 import unittest
-from swe_pro.evaluation import grade_report
+from swe_pro.scorer import grade_report
 
 ROOT = Path(__file__).resolve().parents[2]
 

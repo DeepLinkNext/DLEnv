@@ -3,7 +3,6 @@ version: 1.0.1
 entrypoints:
   dataset_adapter: swe_lite.dataset_adapter:SweLiteAdapter
   environment: swe_lite.environment:SweLiteEnvironment
-  evaluation: swe_lite.evaluation:evaluate
   scorer: swe_lite.scorer:SweLiteScorer
 models:
   input: swe_lite.models:SweLiteInput

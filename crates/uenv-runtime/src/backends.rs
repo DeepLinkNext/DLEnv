@@ -23,10 +23,6 @@ use uenv_contracts::u64_field;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 mod program_files;
 
-pub struct ProgramOutput {
-    pub command: CommandOutput,
-    pub output_files: Vec<String>,
-}
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -60,6 +56,7 @@ pub struct LinuxBackend {
     engine: Engine,
     root: PathBuf,
     session_id: String,
+    scoring_generation: u64,
     cgroup: Option<PathBuf>,
     mounted: Vec<PathBuf>,
     resources: Option<Value>,
@@ -193,6 +190,7 @@ impl LinuxBackend {
             engine,
             root,
             session_id,
+            scoring_generation: 0,
             cgroup: None,
             mounted: vec![],
             resources: None,
@@ -224,6 +222,7 @@ impl LinuxBackend {
             engine,
             root,
             session_id,
+            scoring_generation: 0,
             cgroup: None,
             mounted: vec![],
             resources: None,
@@ -335,6 +334,7 @@ impl LinuxBackend {
             engine,
             root,
             session_id,
+            scoring_generation: 0,
             cgroup: group.exists().then_some(group),
             mounted,
             resources: None,
@@ -379,12 +379,12 @@ impl LinuxBackend {
     ) -> Result<Command> {
         if !matches!(
             role,
-            "agent" | "environment" | "scorer" | "test" | "external_service"
+            "agent" | "environment" | "scorer" | "sandbox" | "external_service"
         ) || argv.is_empty()
         {
             return Err(ControlError::new("INVALID_ROLE_COMMAND"));
         }
-        if matches!(role, "agent" | "environment" | "test")
+        if matches!(role, "agent" | "environment" | "sandbox")
             && matches!(self.engine, Engine::Docker { .. } | Engine::Podman { .. })
         {
             return self.container_role_command(
@@ -398,7 +398,9 @@ impl LinuxBackend {
         }
         let (bubblewrap, _) = Self::host_isolation(&self.engine);
         let rootfs = match &self.engine {
-            Engine::Process { rootfs, .. } if matches!(role, "agent" | "environment" | "test") => {
+            Engine::Process { rootfs, .. }
+                if matches!(role, "agent" | "environment" | "sandbox") =>
+            {
                 rootfs.as_path()
             }
             _ => platform_rootfs,
@@ -440,20 +442,28 @@ impl LinuxBackend {
         }
         cmd.args(["--remount-ro", "/opt/uenv", "--remount-ro", "/packages"]);
         if self.internet_access
-            && matches!(role, "agent" | "environment" | "test" | "external_service")
+            && matches!(
+                role,
+                "agent" | "environment" | "sandbox" | "external_service"
+            )
         {
             Self::enable_process_network(&mut cmd, rootfs)?;
         }
 
-        if matches!(role, "agent" | "environment" | "test") {
+        if matches!(role, "agent" | "environment" | "sandbox") {
             cmd.arg("--bind")
-                .arg(self.root.join(if role == "test" {
+                .arg(self.root.join(if role == "sandbox" {
                     "scoring"
                 } else {
                     "workspace"
                 }))
                 .arg("/workspace");
-            if role == "test" {
+            if role == "sandbox"
+                && serde_json::from_str::<Value>(bootstrap)
+                    .ok()
+                    .and_then(|v| v["copy_task_workspace"].as_bool())
+                    == Some(true)
+            {
                 cmd.arg("--ro-bind")
                     .arg(self.root.join("workspace"))
                     .arg("/tmp/uenv-candidate");
@@ -473,7 +483,10 @@ impl LinuxBackend {
             "1",
         ]);
         if !self.internet_access
-            || !matches!(role, "agent" | "environment" | "test" | "external_service")
+            || !matches!(
+                role,
+                "agent" | "environment" | "sandbox" | "external_service"
+            )
         {
             cmd.args(["--setenv", "HF_HUB_OFFLINE", "1"]);
         }
@@ -577,12 +590,13 @@ impl LinuxBackend {
             else {
                 continue;
             };
-            let allowed = ["agent", "environment", "test", "companion"]
+            let allowed = ["agent", "environment", "companion"]
                 .iter()
                 .any(|role| name == format!("{}-{role}", self.session_id))
-                || name
-                    .strip_prefix(&format!("{}-command-", self.session_id))
-                    .is_some_and(|n| n.parse::<u64>().is_ok());
+                || ["command", "sandbox"].iter().any(|role| {
+                    name.strip_prefix(&format!("{}-{role}-", self.session_id))
+                        .is_some_and(|n| n.parse::<u64>().is_ok())
+                });
             if !allowed || !entry.file_type().map_err(io_error)?.is_file() {
                 return Err(ControlError::new("CONTAINER_OWNER_INVALID"));
             }
@@ -743,6 +757,14 @@ impl LinuxBackend {
             .collect()
     }
 
+    fn role_container_name(&self, role: &str) -> String {
+        if role == "sandbox" {
+            format!("{}-sandbox-{}", self.session_id, self.scoring_generation)
+        } else {
+            format!("{}-{role}", self.session_id)
+        }
+    }
+
     fn container_role_command(
         &self,
         role: &str,
@@ -754,14 +776,19 @@ impl LinuxBackend {
     ) -> Result<Command> {
         let mounts = Self::role_mounts(platform, package, bootstrap, &argv[0])?;
         let mut cmd = self.container_command(
-            &format!("{}-{role}", self.session_id),
-            &self.root.join(if role == "test" {
+            &self.role_container_name(role),
+            &self.root.join(if role == "sandbox" {
                 "scoring"
             } else {
                 "workspace"
             }),
         )?;
-        if role == "test" {
+        if role == "sandbox"
+            && serde_json::from_str::<Value>(bootstrap)
+                .ok()
+                .and_then(|v| v["copy_task_workspace"].as_bool())
+                == Some(true)
+        {
             cmd.arg("--mount").arg(format!(
                 "type=bind,src={},dst=/tmp/uenv-candidate,readonly",
                 self.root.join("workspace").display()
@@ -796,7 +823,7 @@ impl LinuxBackend {
                     .ok_or_else(|| ControlError::new("BACKEND_NOT_OPEN"))?,
             )
             .args(&argv[1..]);
-        let name = format!("{}-{role}", self.session_id);
+        let name = self.role_container_name(role);
         self.create_container(&name, &mut cmd, timeout_ms)?;
         self.start_container(&name, true)
     }
@@ -977,7 +1004,7 @@ impl LinuxBackend {
 
     /// Private grading space uses only the unused part of the one disk quota.
     /// Candidate filesystem is already read-only; its usage cannot grow.
-    pub fn prepare_tests(&mut self, timeout_ms: u64) -> Result<()> {
+    pub fn prepare_scoring(&mut self, timeout_ms: u64) -> Result<()> {
         if !self.frozen {
             return Err(ControlError::new("BACKEND_NOT_FROZEN"));
         }
@@ -1004,13 +1031,35 @@ impl LinuxBackend {
             .checked_sub(started.elapsed().as_millis() as u64)
             .filter(|n| *n > 0)
             .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?;
+        // Each opening has a separate durable container identity. Retain the
+        // old creation/cleanup records for recovery instead of reusing a name.
+        self.scoring_generation = self
+            .scoring_generation
+            .checked_add(1)
+            .ok_or_else(|| ControlError::new("SCORING_SESSION_OVERFLOW"))?;
         self.mount_workspace("scoring", available.min(limit), remaining)?;
+        Ok(())
+    }
+
+    /// Close only the grading role; the Scorer and task lifecycle remain owned by the supervisor.
+    pub fn close_scoring(&mut self) -> Result<()> {
+        if matches!(self.engine, Engine::Docker { .. } | Engine::Podman { .. }) {
+            self.cleanup_container_record(&self.role_container_name("sandbox"))?;
+        }
+        let path = self.root.join("scoring");
+        if let Some(index) = self.mounted.iter().position(|p| p == &path) {
+            checked(command("/usr/bin/umount").arg(&path), 5000)?;
+            self.mounted.remove(index);
+        }
+        if path.exists() {
+            fs::remove_dir_all(path).map_err(io_error)?;
+        }
         Ok(())
     }
 
     /// Run a short-lived workspace probe (mount visibility or runtime checks).
     /// Agent tools execute inside the long-lived task role via Python SandboxSession.run;
-    /// they do not call this method. Scoring programs use run_program below.
+    /// they do not call this method. Scoring commands use the sandbox role.
     pub fn execute(&mut self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput> {
         if self.frozen {
             return Err(ControlError::new("BACKEND_FROZEN"));
@@ -1018,45 +1067,15 @@ impl LinuxBackend {
         self.execute_in(argv, "workspace", timeout_ms)
     }
 
-    /// A grading program gets a fresh directory in the existing scoring quota,
-    /// the task runtime, and only its explicitly supplied files. It shares no
-    /// grading process, descriptors, environment or private material. Reuse the
-    /// normal command driver and its namespace/cgroup/container cleanup.
-    pub fn run_program(&mut self, request: &Value, timeout_ms: u64) -> Result<ProgramOutput> {
-        let started = Instant::now();
-        let program: program_files::Program = serde_json::from_value(request.clone())
-            .map_err(|_| ControlError::new("INVALID_GRADING_PROGRAM"))?;
-        if !self.frozen || !self.root.join("scoring").is_dir() {
-            return Err(ControlError::new("BACKEND_NOT_FROZEN"));
-        }
-        let transfer = program_files::Transfer::open(&self.root.join("scoring"), &program)?;
-        let directory = format!(
-            "scoring/program-{}",
-            SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let workspace = self.root.join(&directory);
-        fs::create_dir(&workspace).map_err(io_error)?;
-        fs::set_permissions(&workspace, fs::Permissions::from_mode(0o777)).map_err(io_error)?;
-        let result = (|| {
-            transfer.copy_inputs(&workspace, &program.input_files)?;
-            let remaining = timeout_ms
-                .checked_sub(started.elapsed().as_millis() as u64)
-                .filter(|n| *n > 0)
-                .ok_or_else(|| ControlError::new("SCORER_TIMEOUT"))?;
-            let command = self.execute_in(&program.argv, &directory, remaining)?;
-            let output_files = transfer.collect_outputs(&workspace, &program.output_files)?;
-            if started.elapsed().as_millis() >= timeout_ms as u128 {
-                return Err(ControlError::new("SCORER_TIMEOUT"));
-            }
-            Ok(ProgramOutput {
-                command,
-                output_files,
-            })
-        })();
-        // execute_in has stopped all descendants before returning. Failure to
-        // reclaim files remains an attempt cleanup failure, never a valid grade.
-        fs::remove_dir_all(workspace).map_err(io_error)?;
-        result
+    pub fn scoring_read(&self, path: &str, offset: u64) -> Result<Vec<u8>> {
+        program_files::read_chunk(&self.root.join("scoring"), path, offset)
+    }
+    pub fn scoring_write(&self, path: &str, offset: u64, content: &[u8]) -> Result<()> {
+        let owner = match self.engine {
+            Engine::Process { .. } => (unsafe { libc::geteuid() }, unsafe { libc::getegid() }),
+            Engine::Docker { .. } | Engine::Podman { .. } => (65534, 65534),
+        };
+        program_files::write_chunk(&self.root.join("scoring"), path, offset, content, owner)
     }
 
     fn execute_in(
@@ -1321,8 +1340,12 @@ impl Backend for LinuxBackend {
         Ok(())
     }
 
-    fn run_tests(&mut self, _: &Value) -> Result<Value> {
-        Err(ControlError::new("TEST_EXECUTION_ADAPTER_UNAVAILABLE"))
+    fn scoring_sandbox(
+        &mut self,
+        _: &crate::ports::ScoringSandboxRequest,
+        _: u64,
+    ) -> Result<Value> {
+        Err(ControlError::new("SCORING_HOST_UNAVAILABLE"))
     }
 
     fn close(&mut self) -> Result<()> {
@@ -1432,7 +1455,7 @@ mod role_mount_tests {
         let root = tempfile::tempdir().unwrap();
         let mut backend = LinuxBackend::new(
             Engine::Process {
-                profile_id: "test".into(),
+                profile_id: "sandbox".into(),
                 rootfs: root.path().into(),
                 bubblewrap: root.path().join("absent"),
                 cgroup_parent: root.path().into(),
@@ -1443,6 +1466,57 @@ mod role_mount_tests {
         assert_eq!(
             backend.start_companion(&json!({}), 1000).unwrap_err().code,
             "COMPANION_BACKEND_UNSUPPORTED"
+        );
+    }
+
+    #[test]
+    fn completed_scoring_sessions_remain_recoverable() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("engine");
+        fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = LinuxBackend::new(
+            Engine::Docker {
+                executable,
+                socket: root.path().join("socket"),
+                isolation: HostIsolation {
+                    bubblewrap: root.path().join("bwrap"),
+                    cgroup_parent: root.path().into(),
+                },
+            },
+            root.path(),
+        )
+        .unwrap();
+        for generation in [1, 2] {
+            let name = format!("{}-sandbox-{generation}", backend.session_id);
+            fs::write(backend.root.join(format!("create-{name}.pending")), &name).unwrap();
+            fs::write(
+                backend.root.join(format!("create-{name}.ack")),
+                "a".repeat(64),
+            )
+            .unwrap();
+        }
+        backend.cleanup_containers().unwrap();
+        backend.cleanup_containers().unwrap();
+        for generation in [1, 2] {
+            assert!(
+                backend
+                    .root
+                    .join(format!(
+                        "create-{}-sandbox-{generation}.cleaned",
+                        backend.session_id
+                    ))
+                    .exists()
+            );
+        }
+        fs::write(
+            backend.root.join("create-foreign-sandbox-1.pending"),
+            "foreign",
+        )
+        .unwrap();
+        assert_eq!(
+            backend.cleanup_containers().unwrap_err().code,
+            "CONTAINER_OWNER_INVALID"
         );
     }
 

@@ -230,8 +230,8 @@ struct RoleBackend {
     slots: BTreeMap<String, Slot>,
     cancel: RpcCancellation,
     files: Rc<RefCell<dyn FileStore>>,
-    test_result: Option<Value>,
-    task: Value,
+    scoring_process: Option<Rc<RpcProcess>>,
+    scoring_session_id: u64,
     runtime: Option<Value>,
     companion: Option<Value>,
     companion_tools: Vec<String>,
@@ -301,83 +301,113 @@ impl Backend for RoleBackend {
         // Tool executors have closed before freezing the task filesystem.
         self.backend.freeze(ms)
     }
-    fn run_tests(&mut self, request: &Value) -> Result<Value> {
-        if let Some(result) = &self.test_result {
-            return Ok(result.clone());
-        }
+    fn scoring_sandbox(
+        &mut self,
+        request: &ScoringSandboxRequest,
+        timeout_ms: u64,
+    ) -> Result<Value> {
         let started = std::time::Instant::now();
-        let limit = uenv_contracts::u64_field(request, "remaining_timeout_ms")?;
         let remaining = || {
-            limit
+            timeout_ms
                 .checked_sub(started.elapsed().as_millis() as u64)
                 .filter(|n| *n > 0)
                 .ok_or_else(|| ControlError::new("SCORER_TIMEOUT"))
         };
-        let mut bootstrap = self.bootstrap.clone();
-        bootstrap["task"] = self.task.clone();
-        self.backend.prepare_tests(remaining()?)?;
-        let mut command = self.backend.role_command(
-            "test",
-            &self.settings.platform_rootfs,
-            std::path::Path::new(string(&bootstrap, "package_directory")?),
-            &self
-                .settings
-                .role_arguments("uenv.worker.test_host:create")?,
-            &bootstrap.to_string(),
-            remaining()?,
-        )?;
-        let process = RpcProcess::spawn_with_cancellation(&mut command, self.cancel.clone())?;
-        let mut allowed = BTreeSet::new();
-        uenv_common::references::collect_references(request, &mut allowed);
-        let mut readers = uenv_common::storage::ArtifactReaders::default();
-        let result = process.call_with(
-            "test.run",
-            request.clone(),
-            remaining()?,
-            &mut |method, params| {
-                remaining()?;
-                match method {
-                    "__poll" => Ok(Value::Null),
-                    "test.run_program" => {
-                        let output = self.backend.run_program(params, remaining()?)?;
-                        if self.cancel.is_cancelled() {
-                            return Err(ControlError::new("EPISODE_CANCELLED"));
-                        }
-                        Ok(json!({"exit_code": output.command.exit_code,
-                            "stdout": String::from_utf8_lossy(&output.command.stdout),
-                            "stderr": String::from_utf8_lossy(&output.command.stderr),
-                            "output_files": output.output_files}))
-                    }
-                    "test.read_artifact" => readers.read_chunk(params, |reference| {
-                        if !allowed.contains(&uenv_contracts::canonical_bytes(reference)?) {
-                            return Err(ControlError::new("SCORING_ARTIFACT_ACCESS_DENIED"));
-                        }
-                        self.files.borrow().open_reader(reference)
-                    }),
-                    _ => Err(ControlError::new("RPC_METHOD_NOT_ALLOWED")),
+        if let ScoringSandboxRequest::Open {
+            copy_task_workspace,
+        } = request
+        {
+            if self.scoring_process.is_some() {
+                return Err(ControlError::new("SCORING_SANDBOX_ALREADY_OPEN"));
+            }
+            self.backend.prepare_scoring(remaining()?)?;
+            self.scoring_session_id = self
+                .scoring_session_id
+                .checked_add(1)
+                .ok_or_else(|| ControlError::new("SCORING_SESSION_OVERFLOW"))?;
+            let mut bootstrap = self.bootstrap.clone();
+            bootstrap["copy_task_workspace"] = json!(copy_task_workspace);
+            let launch = (|| {
+                let mut command = self.backend.role_command(
+                    "sandbox",
+                    &self.settings.platform_rootfs,
+                    Path::new(string(&bootstrap, "package_directory")?),
+                    &self
+                        .settings
+                        .role_arguments("uenv.worker.sandbox_host:create")?,
+                    &bootstrap.to_string(),
+                    remaining()?,
+                )?;
+                let process =
+                    RpcProcess::spawn_with_cancellation(&mut command, self.cancel.clone())?;
+                process.call("sandbox.ready", json!({}), remaining()?)?;
+                Ok(process)
+            })();
+            match launch {
+                Ok(process) => self.scoring_process = Some(process),
+                Err(error) => {
+                    self.backend.close_scoring()?;
+                    return Err(error);
                 }
-            },
-        );
-        process.close();
-        let mut result = result?;
-        let report = result
-            .as_object_mut()
-            .ok_or_else(|| ControlError::new("INVALID_TEST_EXECUTION_RESULT"))?
-            .remove("report")
-            .ok_or_else(|| ControlError::new("TEST_EXECUTION_REPORT_MISSING"))?;
-        result["report_ref"] = self.files.borrow_mut().put_bytes(
-            &uenv_contracts::canonical_bytes(&report)?,
-            "application/json",
-        )?;
-        ContractSchema::bundled().validate("TestExecutionResult", &result)?;
-        let count = uenv_contracts::u64_field(&result, "tests_run")?;
-        if uenv_contracts::u64_field(&result, "tests_passed")? > count {
-            return Err(ControlError::new("INVALID_TEST_EXECUTION_TEST_COUNTS"));
+            }
+            return Ok(json!({"session_id": self.scoring_session_id}));
         }
-        self.test_result = Some(result.clone());
-        Ok(result)
+        if request.session_id() != Some(self.scoring_session_id) || self.scoring_process.is_none() {
+            return Err(ControlError::new("SCORING_SANDBOX_NOT_ACTIVE"));
+        }
+        if matches!(request, ScoringSandboxRequest::Close { .. }) {
+            self.scoring_process.take().unwrap().close();
+            self.backend.close_scoring()?;
+            return Ok(Value::Null);
+        }
+        let process = self.scoring_process.as_ref().unwrap();
+        if let ScoringSandboxRequest::Export {
+            path, media_type, ..
+        } = request
+        {
+            if media_type.is_empty() || media_type.len() > 256 {
+                return Err(ControlError::new("INVALID_MEDIA_TYPE"));
+            }
+            let mut content = Vec::new();
+            loop {
+                let bytes = self.backend.scoring_read(path, content.len() as u64)?;
+                remaining()?;
+                if bytes.len() > 256 * 1024 || content.len() + bytes.len() > 64 * 1024 * 1024 {
+                    return Err(ControlError::new("SANDBOX_FILE_LIMIT"));
+                }
+                let done = bytes.len() < 256 * 1024;
+                content.extend(bytes);
+                if done {
+                    break;
+                }
+            }
+            return self.files.borrow_mut().put_bytes(&content, media_type);
+        }
+        match request {
+            ScoringSandboxRequest::Read { path, offset, .. } => {
+                return Ok(json!({"content": self.backend.scoring_read(path, *offset)?}));
+            }
+            ScoringSandboxRequest::Write {
+                path,
+                offset,
+                content,
+                ..
+            } => {
+                self.backend.scoring_write(path, *offset, content)?;
+                return Ok(Value::Null);
+            }
+            _ => {}
+        }
+        let mut params = serde_json::to_value(request)
+            .map_err(|_| ControlError::new("INVALID_SCORING_SANDBOX_REQUEST"))?;
+        let operation = params["operation"].as_str().unwrap().to_owned();
+        params["remaining_timeout_ms"] = json!(remaining()?);
+        process.call(&format!("sandbox.{operation}"), params, remaining()?)
     }
     fn close(&mut self) -> Result<()> {
+        if let Some(process) = self.scoring_process.take() {
+            process.close();
+        }
         for slot in self.slots.values() {
             if let Some(p) = slot.borrow_mut().take() {
                 p.close();
@@ -510,10 +540,10 @@ impl AttemptExecutor for ManagedExecutor {
                 .collect(),
             cancel: cancel.clone(),
             files: shared.clone(),
-            test_result: None,
+            scoring_process: None,
+            scoring_session_id: 0,
             companion,
             companion_tools,
-            task: plan["task"].clone(),
             runtime: super::runtime_resources::select_runtime(
                 plan,
                 &dataset_package.manifest,

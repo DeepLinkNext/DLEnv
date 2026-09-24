@@ -31,7 +31,7 @@ class ReviewRegressionTests(unittest.TestCase):
         load_package(ROOT / "packages/tools/workspace")
 
     def test_swe_test_names_cannot_match_substrings_or_another_file(self):
-        from swe_pro.evaluation import grade_report
+        from swe_pro.scorer import grade_report
 
         expected = "tests/test_api.py::test_create"
         for output in [

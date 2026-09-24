@@ -34,20 +34,39 @@ def pull(engine, image):
     subprocess.run([engine, "pull", "--platform", "linux/amd64", image], check=True, timeout=1800)
 
 
+def save_mapping(path, value):
+    """Keep the previous verified record intact if writing the next one fails."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".uenv-images-", dir=path.parent) as temporary:
+        staged = Path(temporary) / "mapping.json"
+        staged.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+        staged.replace(path)
+
+
 def prepare_images(name, tasks, output, engine, pro_source=None):
     if not tasks:
         raise ValueError("Expected a nonempty complete SWE source")
     task_ids = [task["sample_id"] for task in tasks]
     if len(set(task_ids)) != len(task_ids):
         raise ValueError("Duplicate task ID")
-    previous = json.loads(output.read_bytes()) if output.exists() else None
-    if previous is not None and (not isinstance(previous, dict) or set(previous) != set(task_ids)):
+    complete = output.exists()
+    previous = json.loads(output.read_bytes()) if complete else {}
+    if complete and (not isinstance(previous, dict) or set(previous) != set(task_ids)):
         raise ValueError("Existing image mapping does not match the complete SWE source")
+    progress = output.with_name(output.name + ".partial")
+    source = hashlib.sha256(json.dumps([name, tasks], sort_keys=True).encode()).hexdigest()
+    if not complete and progress.exists():
+        record = json.loads(progress.read_bytes())
+        if (not isinstance(record, dict) or set(record) != {"source", "images"}
+                or record["source"] != source or not isinstance(record["images"], dict)
+                or not set(record["images"]) <= set(task_ids)):
+            raise ValueError("Partial image mapping does not match the complete SWE source")
+        previous = record["images"]
     mapping = {}
     for number, task in enumerate(tasks, 1):
         image = image_name(name, task, pro_source)
         repository = image.rsplit(":", 1)[0]
-        if previous is None:
+        if task["sample_id"] not in previous:
             pull(engine, image)
             digests = json.loads(subprocess.check_output(
                 [engine, "image", "inspect", "--format", "{{json .RepoDigests}}", image], text=True))
@@ -65,7 +84,7 @@ def prepare_images(name, tasks, output, engine, pro_source=None):
                 raise ValueError("Existing image mapping uses another image repository")
         if not re.fullmatch(r".+@sha256:[0-9a-f]{64}", fixed):
             raise ValueError("Expected an immutable SHA-256 image digest")
-        if previous is not None:
+        if task["sample_id"] in previous:
             available = subprocess.run([engine, "image", "inspect", fixed], capture_output=True, timeout=60)
             if available.returncode:
                 pull(engine, fixed)
@@ -82,13 +101,13 @@ def prepare_images(name, tasks, output, engine, pro_source=None):
             "cat-file", "-e", commit + "^{commit}",
         ], check=True, timeout=120)
         mapping[task["sample_id"]] = runtime
+        if not complete and task["sample_id"] not in previous:
+            previous[task["sample_id"]] = runtime
+            save_mapping(progress, {"source": source, "images": previous})
         print(f"images: {number}/{len(tasks)}", flush=True)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    if previous is None:
-        with tempfile.TemporaryDirectory(prefix=".uenv-images-", dir=output.parent) as temporary:
-            staged = Path(temporary) / "mapping.json"
-            staged.write_text(json.dumps(mapping, indent=2) + "\n", encoding="utf-8")
-            staged.replace(output)
+    if not complete:
+        save_mapping(output, mapping)
+    progress.unlink(missing_ok=True)
 
 
 def prepare_raw(raw, name, engine):

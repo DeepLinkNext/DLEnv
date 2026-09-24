@@ -118,7 +118,7 @@ function validateStep(){
 function coverage(){showModal('页面与后端的接入边界',`<p>这是可点击的界面原型。所有状态、样本和评分都是示例；没有联网、执行、上传或服务器修改。</p>${[
  ['运行列表 / 状态 / 取消','新版已有 ListRuns、GetRunStatus、CancelRun。网页通过 Bridge 的同一个 UEnvClient 调用。'],
  ['样本详情 / 轨迹','最终结果与轨迹读取已有接口。逐条执行中的 episode 状态、名称与用途等列表信息需补查询能力。'],
- ['Worker 监控','新版已有管理员 /workers 与 /metrics。需新增 Web 侧接入并保留管理员权限；真实资源曲线需额外数据。'],
+ ['Worker 监控','已有 /workers 与 /metrics 管理接口。需接入实际节点状态；真实资源曲线需额外数据。'],
  ['Hub 包管理','发布、解析和文件读取已有接口；本原型的目录列表、搜索与版本浏览还需补全接口。'],
  ['训练','只展示 UEnv 采样配置与结果。启动 Trainer、权重更新与 checkpoint 不属于 CancelRun 的职责。']
  ].map(([a,b])=>`<div class="coverage-row"><strong>${a}</strong><small>${b}</small></div>`).join('')}`);}

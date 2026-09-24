@@ -141,7 +141,7 @@ class SwePreparationTests(unittest.TestCase):
         self.assertEqual(uploads,[b"hidden patch"])
         self.assertNotIn("harness", result.private_data.evaluation_plan)
         self.assertIn("tests.TestCase.test_a",result.private_data.evaluation_plan["test_argv"][-1])
-        from swe_verified.evaluation import grade_report
+        from swe_verified.scorer import grade_report
         self.assertEqual(result.private_data.fail_to_pass, ["tests.TestCase.test_a"])
         self.assertTrue(grade_report("test_a (tests.TestCase) ... ok",
             result.private_data.fail_to_pass, result.private_data.pass_to_pass, parser="django")["success"])

@@ -29,7 +29,11 @@ impl Backend for FixtureBackend {
     fn freeze(&mut self, _: u64) -> Result<()> {
         Ok(())
     }
-    fn run_tests(&mut self, _: &Value) -> Result<Value> {
+    fn scoring_sandbox(
+        &mut self,
+        _: &uenv_runtime::ports::ScoringSandboxRequest,
+        _: u64,
+    ) -> Result<Value> {
         Err(ControlError::new("UNEXPECTED_TEST_EXECUTION"))
     }
     fn close(&mut self) -> Result<()> {

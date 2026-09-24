@@ -20,7 +20,7 @@ message ResolvedComponent {
 
 message ArtifactRef {
   option (message_rule) = "{\"description\":\"【功能：文件与产物读取】不可变产物引用；URI 不得含凭据\",\"additionalProperties\":false}";
-  optional string uri = 1 [json_name = "uri", (required) = true, (field_rule) = "{\"description\":\"【功能：文件与产物读取】支持的存储 URI；访问凭据由身份系统提供\"}"];
+  optional string uri = 1 [json_name = "uri", (required) = true, (field_rule) = "{\"description\":\"【功能：文件与产物读取】支持的存储 URI；读取时校验文件与当前任务或发布记录的关联及完整性\"}"];
   optional string digest = 2 [json_name = "digest", (required) = true, (field_rule) = "{\"description\":\"【功能：文件与产物读取】内容 SHA-256；必须对应实际字节\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}"];
   optional int64 size_bytes = 3 [json_name = "size_bytes", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：文件与产物读取】字节数\"}"];
   optional string media_type = 4 [json_name = "media_type", (required) = true, (field_rule) = "{\"description\":\"【功能：文件与产物读取】MIME 类型\"}"];

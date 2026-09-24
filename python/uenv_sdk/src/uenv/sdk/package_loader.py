@@ -151,7 +151,6 @@ def load_package(package_dir: Path) -> dict:
         ("dataset_adapter", "adapter"),
         ("environment", "environment"),
         ("scorer", "scorer"),
-        ("evaluation", "evaluation"),
         ("agent", "agent"),
     ):
         if entry in declaration["entrypoints"]:
@@ -236,7 +235,6 @@ def validate_declaration(declaration: dict) -> None:
         "dataset_adapter",
         "environment",
         "scorer",
-        "evaluation",
     }:
         role = "dataset"
     elif keys == {"agent"}:
@@ -245,8 +243,6 @@ def validate_declaration(declaration: dict) -> None:
         role = "tools"
     else:
         raise ValueError("Choose dataset, agent, or tools entrypoints")
-    if "evaluation" in keys and "scorer" not in keys:
-        raise ValueError("evaluation requires a scorer in the same dataset package")
     for key, value in entries.items():
         pieces = value.split(":") if isinstance(value, str) else []
         if key == "tools":
@@ -329,22 +325,16 @@ def validate_author_package(package: dict) -> list[str]:
         if not inspect.iscoroutinefunction(agent.run):
             raise TypeError("AgentRunner.run must be asynchronous")
         inspect.signature(agent.run).bind(object(), object())
-    evaluation = package.get("evaluation")
     scorer = package.get("scorer")
     if scorer is not None:
         inspect.signature(scorer).bind(
-            run_tests=object(), read_artifact=object(), read_trajectory=object()
+            sandbox=object(), read_artifact=object(), read_trajectory=object()
         )
         if (inspect.iscoroutinefunction(scorer.score)
                 or inspect.isgeneratorfunction(scorer.score)
                 or inspect.isasyncgenfunction(scorer.score)):
             raise TypeError("Scorer.score must be synchronous")
         inspect.signature(scorer.score).bind(object(), object())
-    if evaluation is not None:
-        if (not inspect.isfunction(evaluation) or inspect.iscoroutinefunction(evaluation)
-                or inspect.isgeneratorfunction(evaluation) or inspect.isasyncgenfunction(evaluation)):
-            raise TypeError("evaluation must be a function")
-        inspect.signature(evaluation).bind(object(), object())
     environment = package.get("environment")
     if environment is not None:
         # Catch stale author APIs during package validation, before scheduling.

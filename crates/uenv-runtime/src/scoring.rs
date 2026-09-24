@@ -16,7 +16,6 @@ use uenv_contracts::ContractSchema;
 use uenv_contracts::array;
 use uenv_contracts::object;
 use uenv_contracts::string;
-use uenv_contracts::u64_field;
 
 pub struct BackendScoringContext<'a> {
     backend: &'a mut dyn Backend,
@@ -71,35 +70,15 @@ impl ScoringContext for BackendScoringContext<'_> {
             .borrow()
             .contains(&uenv_contracts::canonical_bytes(reference)?))
     }
-    fn run_tests(&mut self, request: &Value) -> Result<Value> {
+    fn scoring_sandbox(&mut self, request: &crate::ports::ScoringSandboxRequest) -> Result<Value> {
         let remaining = self.remaining_timeout_ms()?;
-        ContractSchema::bundled().validate_shape("TestExecutionRequest", request)?;
-        for field in ["final_answer", "private_data", "state"] {
-            if request.get(field) != self.score_input.get(field) {
-                return Err(ControlError::new("TEST_EXECUTION_INPUT_MISMATCH"));
-            }
-        }
-        let requested = u64_field(request, "remaining_timeout_ms")?;
-        let evaluation_plan = self
-            .score_input
-            .pointer("/private_data/data/evaluation_plan")
-            .ok_or_else(|| ControlError::new("MISSING_EVALUATION_PLAN"))?;
-        let configured = u64_field(evaluation_plan, "timeout_ms")?;
-        if requested == 0 || configured == 0 {
-            return Err(ControlError::new("INVALID_TEST_EXECUTION_TIMEOUT"));
-        }
-        let mut effective = request.clone();
-        effective["remaining_timeout_ms"] = json!(requested.min(configured).min(remaining));
-        let result = self.backend.run_tests(&effective)?;
-        if let Some(reference) = result.get("report_ref") {
-            ContractSchema::bundled().validate_shape("ArtifactRef", reference)?;
-            self.artifacts.open_reader(reference)?;
-            self.readable
-                .borrow_mut()
-                .insert(uenv_contracts::canonical_bytes(reference)?);
-            self.publishable
-                .borrow_mut()
-                .insert(uenv_contracts::canonical_bytes(reference)?);
+        let result = self.backend.scoring_sandbox(request, remaining)?;
+        if matches!(request, crate::ports::ScoringSandboxRequest::Export { .. }) {
+            ContractSchema::bundled().validate("ArtifactRef", &result)?;
+            self.artifacts.open_reader(&result)?;
+            let key = uenv_contracts::canonical_bytes(&result)?;
+            self.readable.borrow_mut().insert(key.clone());
+            self.publishable.borrow_mut().insert(key);
         }
         self.remaining_timeout_ms()?;
         Ok(result)

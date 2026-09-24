@@ -538,7 +538,11 @@ impl ScorerHost for RpcScorerHost {
                 context.remaining_timeout_ms()?;
                 match method {
                     "__poll" => Ok(Value::Null),
-                    "scoring.run_tests" => context.run_tests(params),
+                    "scoring.sandbox" => {
+                        let request = serde_json::from_value(params.clone())
+                            .map_err(|_| ControlError::new("INVALID_SCORING_SANDBOX_REQUEST"))?;
+                        context.scoring_sandbox(&request)
+                    }
                     "scoring.read_artifact" => {
                         readers.read_chunk(params, |reference| context.open_artifact(reference))
                     }

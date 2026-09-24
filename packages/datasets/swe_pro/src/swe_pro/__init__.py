@@ -4,7 +4,7 @@
 # 2. dataset_adapter.py：Bridge 准备数据时，把源样本整理成上述统一字段。
 # 3. environment.py：Worker 在选定的 Backend 环境中准备仓库，再把题目交给 Agent。
 # 4. scorer.py：Agent 提交补丁后，由 Worker 调用统一评分入口。
-# 5. evaluation.py：评分入口通过 Worker 请求执行本包测试，依据测试日志判断是否修复。
+# 5. scorer.py：评分入口通过 Worker 请求执行本包测试，依据测试日志判断是否修复。
 # 具体加载入口登记在本包 package.yaml 中；evaluation 是函数入口，不是第二个 Scorer。
 
 from .dataset_adapter import SweProAdapter

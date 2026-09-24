@@ -1,5 +1,5 @@
 from uenv.sdk import DatasetAdapter, PreparedSample
-from .models import Question, ReferenceAnswer
+from .models import TutorialInput, TutorialPrivateData
 
 
 class TutorialAdapter(DatasetAdapter):
@@ -15,6 +15,6 @@ class TutorialAdapter(DatasetAdapter):
             raise ValueError("expected 必须是非空文本")
         return PreparedSample(
             sample_id=str(sample_id),
-            input=Question(instruction=prompt.strip()),
-            private_data=ReferenceAnswer(answer=expected.strip()),
+            input=TutorialInput(instruction=prompt.strip()),
+            private_data=TutorialPrivateData(answer=expected.strip()),
         )

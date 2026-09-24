@@ -12,13 +12,13 @@ packages/datasets/dscodebench/src/dscodebench/
 └── models.py           # 定义任务输入与评分材料类型
 ```
 
-`packages/datasets/dscodebench/pyproject.toml` 声明实现包版本和依赖；`examples/datasets/dscodebench/source.json` 记录完整数据来源及摘要。 同一源码目录下的 `evaluation.py` 组织测试执行与评分。 `program.py`、`test_runner.py` 和 `value_codec.py` 分别处理待测程序、测试运行及测试数据的编码。
+`packages/datasets/dscodebench/pyproject.toml` 声明实现包版本和依赖；`examples/datasets/dscodebench/source.json` 记录完整数据来源及摘要。 `scorer.py` 通过 `self.sandbox()` 组织测试执行并计算评分。 `program.py`、`test_runner.py` 和 `value_codec.py` 分别处理待测程序、测试运行及测试数据的编码。
 
 ## 核心代码
 
 `DscodebenchAdapter.normalize()` 分离编程要求、入口函数信息与私有测试材料。`models.py` 约束输入及测试计划的字段。
 
-`DscodebenchEnvironment.reset()` 提供 Python 编程题；`DscodebenchScorer.score()` 调用 `evaluate_tests()`，本包 `evaluation.py` 负责测试代码与评分。
+`DscodebenchEnvironment.reset()` 提供 Python 编程题；`DscodebenchScorer.score()` 通过 `self.sandbox()` 分别执行参考程序、候选程序和比较程序，并生成评分。
 
 `models.py` 定义公开输入和评分材料的类型。本示例使用 `tools: []`，无需提供数据集工具文件；自定义工具可在数据集的 `tools.py` 中实现。
 

@@ -71,6 +71,9 @@ def main(argv=None):
             parser.error("--deployment requires --python-archive, --python-sha256 and --user-manual")
         if file_digest(args.python_archive) != args.python_sha256:
             parser.error("Trusted Python archive digest does not match")
+    manual = args.user_manual or ROOT / "docs/user"
+    if not manual.is_dir() or not (manual / "README.md").is_file():
+        parser.error("A complete user manual directory is required for release documentation")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     name = f"uenv-{args.version}-linux-{machine}-{args.profile}"
@@ -183,6 +186,8 @@ def main(argv=None):
             shutil.copy2(ROOT / "scripts" / filename, stage / "scripts" / filename)
         shutil.copy2(ROOT / "install.sh", stage / "install.sh")
         (stage / "docs").mkdir()
+        shutil.copytree(manual, stage / "docs/user",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "build", "*.egg-info"))
         shutil.copytree(ROOT / "deploy", stage / "deploy",
                         ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(ROOT / "examples", stage / "examples",
@@ -204,7 +209,7 @@ def main(argv=None):
         if args.deployment:
             from build_deployment import build_defaults
             build_defaults(ROOT, stage, args.python_archive, args.python_sha256,
-                           args.user_manual, args.with_openhands, args.bubblewrap)
+                           args.with_openhands, args.bubblewrap)
         revision = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
         ).strip()
