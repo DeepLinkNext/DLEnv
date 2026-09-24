@@ -28,8 +28,8 @@ class DatasetTests(unittest.TestCase):
 
     def test_environment_exposes_question_only(self):
         session, artifacts = Mock(), Mock()
-        environment = TutorialEnvironment(session=session, artifacts=artifacts)
-        task = TaskSpec("task-1", {"id": "tutorial-qa"}, "qa-1",
+        environment = TutorialEnvironment(workspace=session, artifacts=artifacts)
+        task = TaskSpec({"id": "tutorial-qa"}, "qa-1",
                         TutorialInput(instruction="只回答城市名"))
         observation = environment.reset(task, seed=0)
         self.assertEqual(observation.content, [{"kind": "text", "text": "只回答城市名"}])
@@ -39,9 +39,9 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(artifacts.mock_calls, [])
 
     def test_scorer_returns_success_and_reward(self):
-        callbacks = dict(sandbox=Mock(), read_artifact=Mock(), read_trajectory=Mock())
+        callbacks = dict(workspace=Mock(), workspace_factory=Mock(), read_artifact=Mock(), read_trajectory=Mock())
         scorer = TutorialScorer(**callbacks)
-        task = TaskSpec("task-1", {"id": "tutorial-qa"}, "qa-1",
+        task = TaskSpec({"id": "tutorial-qa"}, "qa-1",
                         TutorialInput(instruction="只回答城市名"))
         for answer, expected in [(" 巴黎\n", True), ("巴黎。", False), ("", False)]:
             with self.subTest(answer=answer):
@@ -55,8 +55,8 @@ class DatasetTests(unittest.TestCase):
             callback.assert_not_called()
 
     def test_scorer_rejects_missing_reference(self):
-        scorer = TutorialScorer(sandbox=Mock(), read_artifact=Mock(), read_trajectory=Mock())
-        task = TaskSpec("task-1", {"id": "tutorial-qa"}, "qa-1",
+        scorer = TutorialScorer(workspace=None, workspace_factory=Mock(), read_artifact=Mock(), read_trajectory=Mock())
+        task = TaskSpec({"id": "tutorial-qa"}, "qa-1",
                         TutorialInput(instruction="只回答城市名"))
         with self.assertRaisesRegex(ValueError, "requires reference material"):
             scorer.score(ScoreInput(task, [{"kind": "text", "text": "巴黎"}], {}))

@@ -46,8 +46,8 @@ class EnvironmentHostTests(unittest.TestCase):
 
         class AuthorEnvironment(Environment):
             def reset(self, task, *, seed):
-                calls.append((task.input.instruction, seed, self.session, self.artifacts))
-                self.session.write_file("initialized", b"ready")
+                calls.append((task.input.instruction, seed, self.workspace, self.artifacts))
+                self.workspace.write_file("initialized", b"ready")
                 return Observation(content=task.input.instruction)
 
             def close(self):
@@ -78,7 +78,7 @@ class EnvironmentHostTests(unittest.TestCase):
                 return Observation()
 
             def close(self):
-                self.session.read_file("ready")
+                self.workspace.read_file("ready")
                 closed.append(True)
 
         self.package["environment"] = SlowEnvironment
@@ -150,7 +150,7 @@ class EnvironmentHostTests(unittest.TestCase):
     def test_environment_constructor_no_longer_accepts_run_configuration(self):
         class ConfiguredEnvironment(Environment):
             def __init__(self, config, *, session, artifacts):
-                super().__init__(session=session, artifacts=artifacts)
+                super().__init__(workspace=session, artifacts=artifacts)
 
             def reset(self, task, *, seed):
                 return Observation()

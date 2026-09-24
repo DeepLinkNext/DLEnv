@@ -227,7 +227,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
                 );
                 if let Some(reference) = result.as_object_mut().unwrap().remove("trajectory_ref") {
                     let mut identity = json!({"trajectory_ref":reference});
-                    for key in ["run_id", "episode_id", "attempt_id", "task_id"] {
+                    for key in ["run_id", "episode_id", "attempt_id", "dataset", "sample_id"] {
                         identity[key] = result[key].clone();
                     }
                     trajectories.push((identity, now >= expiry));
@@ -846,7 +846,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
                     r.get(0)
                 })
                 .map_err(db_error)?;
-            let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"task_id":plan["task"]["task_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now,"usage":usage,"error":{"code":"QUEUE_TIMEOUT","phase":"queue","message":"Deadline reached before dispatch","retryable":false}});
+            let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now,"usage":usage,"error":{"code":"QUEUE_TIMEOUT","phase":"queue","message":"Deadline reached before dispatch","retryable":false}});
             if state != "queued" {
                 let payload: String = tx
                     .query_row(
@@ -1205,7 +1205,7 @@ fn cancel_in_transaction(
 ) -> Result<()> {
     if state == "queued" {
         let plan = decode(raw)?;
-        let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"task_id":plan["task"]["task_id"],"execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":now,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+        let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":now,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
         let previous: Option<String> = tx.query_row(
             "SELECT result FROM attempts WHERE episode_id=? AND result IS NOT NULL ORDER BY attempt_id DESC LIMIT 1",
             [episode_id], |r| r.get(0),

@@ -13,11 +13,20 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 from copy import deepcopy
 
-from uenv.bridge.integrations.verl.sampling import VerlSampler
+from uenv.bridge.integrations.verl.sampling import VerlSampler, validate_run
 from uenv.bridge.integrations.verl.setup import configure
 
 
 class SamplingTests(unittest.IsolatedAsyncioTestCase):
+    def test_documented_gsm8k_training_recipe_matches_verl_constraints(self):
+        import yaml
+        root = Path(__file__).resolve().parents[1]
+        run = yaml.safe_load((root/'examples/datasets/gsm8k/train.yaml').read_text())
+        validate_run(run)
+        invalid = {**run, 'limits': {**run['limits'], 'max_generations': 2}}
+        with self.assertRaisesRegex(ValueError, 'max_generations: 1'):
+            validate_run(invalid)
+
     def setUp(self):
         self.tokenizer = SimpleNamespace(is_fast=True, chat_template="template", special_tokens_map={},
             backend_tokenizer=SimpleNamespace(to_str=lambda: "vocabulary"),

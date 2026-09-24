@@ -13,7 +13,7 @@ def load_trajectory(reference, read, registry, *, identity=None):
 
     manifest = json.loads(checked(reference))
     registry.validate('TrajectoryManifest', manifest)
-    keys = ('run_id', 'episode_id', 'attempt_id', 'task_id')
+    keys = ('run_id', 'episode_id', 'attempt_id', 'dataset', 'sample_id')
     if any(key in (identity or {}) and identity[key] != manifest[key] for key in keys):
         raise ValueError('Trajectory identity mismatch')
     events, ids = [], set()

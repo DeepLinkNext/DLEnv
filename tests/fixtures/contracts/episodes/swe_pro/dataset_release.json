@@ -15,8 +15,8 @@
     "files": [
       {
         "uri": "fixture.json",
-        "digest": "sha256:ecdcfb3b6939e74969f7952ab974970b7e1061f288bedf29b089db99b7773778",
-        "size_bytes": 827,
+        "digest": "sha256:2529db7e32f35fd792f2da6e04a21325a5733e7fb63b335ac39609334f6e351b",
+        "size_bytes": 794,
         "media_type": "application/json"
       }
     ],
@@ -24,7 +24,7 @@
     "artifacts": [],
     "execution_index": {
       "uri": "fixture.json",
-      "digest": "sha256:8668f2ba256f2f3350e12294c1d1688d7d1d681e48196c0f97be6ae2851e047f",
+      "digest": "sha256:e10f363ac3f170d1baa32f21b3e1b31d5ad2e88095fb8d268c28e1f6cdef24ef",
       "size_bytes": 339,
       "media_type": "application/json"
     }
@@ -33,7 +33,7 @@
     "samples": [
       {
         "sample_id": "demo-swe_pro",
-        "task_digest": "sha256:ecdcfb3b6939e74969f7952ab974970b7e1061f288bedf29b089db99b7773778",
+        "task_digest": "sha256:2529db7e32f35fd792f2da6e04a21325a5733e7fb63b335ac39609334f6e351b",
         "private_digest": "sha256:60f926f650b9629f0386d8b8062235b4c8dcb9ba677a47c5473277c8652a620d",
         "runtime": {
           "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"

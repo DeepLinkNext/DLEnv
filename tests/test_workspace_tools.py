@@ -26,7 +26,7 @@ class WorkspaceToolsTests(unittest.TestCase):
         self.session = Session({}, self.temp.name)
         self.addCleanup(self.session.freeze_tools)
         self.context = SimpleNamespace(
-            session=self.session, remaining_timeout_ms=lambda: 300
+            workspace=self.session, remaining_timeout_ms=lambda: 300
         )
 
     def execute(self, name, **arguments):
@@ -43,10 +43,10 @@ class WorkspaceToolsTests(unittest.TestCase):
         self.assertIn('"stdout": "five"', result.content[0]["text"])
 
     def test_path_escape_large_reads_and_frozen_writes_are_rejected(self):
-        with self.assertRaisesRegex(ValueError, "OUTSIDE_WORKSPACE"):
+        with self.assertRaisesRegex(ValueError, "OUTSIDE_ROOT"):
             self.execute("read_file", path="../outside")
-        Path(self.temp.name, "large.txt").write_bytes(b"x" * (1024 * 1024 + 1))
-        with self.assertRaisesRegex(ValueError, "FILE_READ_LIMIT"):
+        Path(self.temp.name, "large.txt").write_bytes(b"x" * (64 * 1024 * 1024 + 1))
+        with self.assertRaisesRegex(ValueError, "FILE_LIMIT"):
             self.execute("read_file", path="large.txt")
         self.session.freeze_tools()
         with self.assertRaisesRegex(RuntimeError, "FROZEN"):
@@ -62,6 +62,7 @@ class WorkspaceToolsTests(unittest.TestCase):
             "media_type": "application/octet-stream",
         }
         self.context.artifacts = Mock()
+        self.session._artifacts = self.context.artifacts
         self.context.artifacts.put_bytes.return_value = reference
         observation = self.execute(
             "export_file", path="output.bin", media_type="application/octet-stream"
@@ -75,5 +76,5 @@ class WorkspaceToolsTests(unittest.TestCase):
 
     def test_command_uses_injected_remaining_time(self):
         self.context.remaining_timeout_ms = lambda: 0
-        with self.assertRaises(TimeoutError):
+        with self.assertRaises(ValueError):
             self.execute("terminal", argv=["/bin/true"], cwd=".")

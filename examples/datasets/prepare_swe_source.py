@@ -46,12 +46,12 @@ def save_mapping(path, value):
 def prepare_images(name, tasks, output, engine, pro_source=None):
     if not tasks:
         raise ValueError("Expected a nonempty complete SWE source")
-    task_ids = [task["sample_id"] for task in tasks]
-    if len(set(task_ids)) != len(task_ids):
-        raise ValueError("Duplicate task ID")
+    sample_ids = [task["sample_id"] for task in tasks]
+    if len(set(sample_ids)) != len(sample_ids):
+        raise ValueError("Duplicate sample ID")
     complete = output.exists()
     previous = json.loads(output.read_bytes()) if complete else {}
-    if complete and (not isinstance(previous, dict) or set(previous) != set(task_ids)):
+    if complete and (not isinstance(previous, dict) or set(previous) != set(sample_ids)):
         raise ValueError("Existing image mapping does not match the complete SWE source")
     progress = output.with_name(output.name + ".partial")
     source = hashlib.sha256(json.dumps([name, tasks], sort_keys=True).encode()).hexdigest()
@@ -59,7 +59,7 @@ def prepare_images(name, tasks, output, engine, pro_source=None):
         record = json.loads(progress.read_bytes())
         if (not isinstance(record, dict) or set(record) != {"source", "images"}
                 or record["source"] != source or not isinstance(record["images"], dict)
-                or not set(record["images"]) <= set(task_ids)):
+                or not set(record["images"]) <= set(sample_ids)):
             raise ValueError("Partial image mapping does not match the complete SWE source")
         previous = record["images"]
     mapping = {}

@@ -190,7 +190,7 @@ impl WorkerLedger {
         }
         let expired = u64_field(&dispatch["lease"], "expires_at_ms")? <= now
             || u64_field(p, "deadline_at_ms")? <= now;
-        let result = json!({"run_id":p["run_id"],"episode_id":id,"attempt_id":attempt,"task_id":p["task"]["task_id"],
+        let result = json!({"run_id":p["run_id"],"episode_id":id,"attempt_id":attempt,"dataset":p["task"]["dataset"],"sample_id":p["task"]["sample_id"],
             "execution_status":if expired{"timeout"}else{"cancelled"},"cleanup_status":"completed",
             "finished_at_ms":now,"usage":dispatch["consumed_usage"]});
         validate_result_for_plan(&result, p, schema)?;

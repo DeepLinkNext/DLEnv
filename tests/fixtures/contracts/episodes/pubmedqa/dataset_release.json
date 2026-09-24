@@ -15,8 +15,8 @@
     "files": [
       {
         "uri": "fixture.json",
-        "digest": "sha256:1a2dcf997b571d136424e03a1ab566660f25b2f00d6aabc390e20c5518d41886",
-        "size_bytes": 496,
+        "digest": "sha256:ef719133bfbffb8730e6b15856b36fa98889c3aa32b6e865ce75da5a060d1496",
+        "size_bytes": 461,
         "media_type": "application/json"
       }
     ],
@@ -24,7 +24,7 @@
     "artifacts": [],
     "execution_index": {
       "uri": "fixture.json",
-      "digest": "sha256:5ebf64a97c2ec29a3770e28e94694ca1ee91a76c794ed3f10b125138d5bbee0c",
+      "digest": "sha256:a83db81ed20b48940e07f78ad226f98b83ca1a6e217e4b6a1501a7396d77ad87",
       "size_bytes": 222,
       "media_type": "application/json"
     }
@@ -33,7 +33,7 @@
     "samples": [
       {
         "sample_id": "demo-pubmedqa",
-        "task_digest": "sha256:1a2dcf997b571d136424e03a1ab566660f25b2f00d6aabc390e20c5518d41886",
+        "task_digest": "sha256:ef719133bfbffb8730e6b15856b36fa98889c3aa32b6e865ce75da5a060d1496",
         "private_digest": "sha256:6f2b5793177154e44d601128db30aa46bcd5155ffb247d447760d3d0596d37fa"
       }
     ]

@@ -12,6 +12,7 @@ from uenv.sdk import (
     task_from_wire,
     to_wire,
 )
+from uenv.sdk.workspace import RemoteWorkspace
 from uenv.sdk.artifact_io import read_artifact
 from uenv.sdk.trajectory import load_trajectory
 
@@ -57,18 +58,20 @@ class ScorerHost:
             self.called = True
             self._deadline = time.monotonic() + remaining / 1000
         try:
-            # 所有数据集走同一构造/调用路径，业务规则只在包内的 Scorer.score。
-            scorer = self.package["scorer"](
-                sandbox=self._sandbox,
-                read_artifact=self._read_artifact, read_trajectory=self._read_trajectory,
-            )
-            self._remaining_timeout_ms()
-            result = scorer.score(ScoreInput(**values))
-            self._remaining_timeout_ms()
-            if not isinstance(result, ScoreResult):
-                raise TypeError("Scorer.score must return ScoreResult")
-            # Rust fills status/scorer and validates the complete wire result.
-            return to_wire(result)
+            # Entering does not open a backend. The first workspace operation does.
+            with RemoteWorkspace(self._workspace_operation) as workspace:
+                # 所有数据集走同一构造/调用路径，业务规则只在包内的 Scorer.score。
+                scorer = self.package["scorer"](
+                    workspace=workspace, workspace_factory=self._workspace_operation, copy_artifact=self._copy_artifact,
+                    read_artifact=self._read_artifact, read_trajectory=self._read_trajectory,
+                )
+                self._remaining_timeout_ms()
+                result = scorer.score(ScoreInput(**values))
+                self._remaining_timeout_ms()
+                if not isinstance(result, ScoreResult):
+                    raise TypeError("Scorer.score must return ScoreResult")
+                # Rust fills status/scorer and validates the complete wire result.
+                return to_wire(result)
         finally:
             # 能力只在这一次评分中有效，评分结束或异常后不能继续读取/发起测试。
             with self._state_lock:
@@ -92,18 +95,25 @@ class ScorerHost:
         self._remaining_timeout_ms()
         return result
 
+    def _copy_artifact(self, reference, output):
+        from uenv.sdk.artifact_io import artifact_chunks
+        for chunk in artifact_chunks(self.peer, "scoring.read_artifact", reference):
+            self._remaining_timeout_ms()
+            output.write(chunk)
+        self._remaining_timeout_ms()
+
     def _read_trajectory(self, request):
         self._remaining_timeout_ms()
         manifest, events = load_trajectory(
             request.trajectory_ref, self._read_artifact, self.registry,
-            identity={"task_id": request.task.task_id},
+            identity={"dataset": request.task.dataset, "sample_id": request.task.sample_id},
         )
         if manifest["trajectory_status"] != "scoring_checkpoint":
             raise ValueError("Expected this task scoring checkpoint")
         self._remaining_timeout_ms()
         return events
 
-    def _sandbox(self, operation, **params):
+    def _workspace_operation(self, operation, **params):
         remaining = self._remaining_timeout_ms()
         result = self.peer.request("scoring.sandbox", {"operation": operation, **params}, timeout=remaining / 1000)
         self._remaining_timeout_ms()

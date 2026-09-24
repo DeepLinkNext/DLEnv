@@ -3,7 +3,6 @@
   "episode_id": "episode-pubmedqa",
   "task": {
     "schema_version": "vnext.3",
-    "task_id": "pubmedqa/demo-pubmedqa",
     "dataset": {
       "id": "pubmedqa",
       "revision": "synthetic-design-fixture-v1",
@@ -97,7 +96,7 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:d4236c873daaa6b3f31752f8c0884baaccd6e7128ae24d852acb4f3bea6a53b4"
+    "manifest_digest": "sha256:243b26f60e3a53b3846b6bf06f7ee54f72ee17c7918c768926b4206cc581f93c"
   },
-  "plan_digest": "sha256:582c06019c5e022232e69dfdcd3e06e616b59e21203a623be44020cc897254e5"
+  "plan_digest": "sha256:97345528385cc62066bf24a708e7dc2bd0b1e172cd9942bd0ad67411ee1ad029"
 }

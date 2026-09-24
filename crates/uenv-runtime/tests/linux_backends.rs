@@ -330,8 +330,8 @@ fn real_backends_isolate_files_network_processes_and_freeze() {
     backend.prepare_scoring(5000).unwrap();
     let mut grading = backend.role_command(
         "sandbox", &base.join("rootfs"), Path::new("/packages/test"),
-        &shell("set -e; test $(cat /tmp/uenv-candidate/answer) = candidate; test $(cat /tmp/uenv-candidate/alias) = candidate; ! echo changed > /tmp/uenv-candidate/alias; ! echo changed > /tmp/uenv-candidate/answer; dd if=/dev/zero of=within-budget bs=1048576 count=2 2>/dev/null; ! dd if=/dev/zero of=exceeds-budget bs=1048576 count=2 2>/dev/null"),
-        r#"{"copy_task_workspace":true}"#, 5000,
+        &shell("set -e; test ! -e /tmp/uenv-candidate; test ! -e /workspace/answer; dd if=/dev/zero of=within-budget bs=1048576 count=2 2>/dev/null; ! dd if=/dev/zero of=exceeds-budget bs=1048576 count=2 2>/dev/null"),
+        "{}", 5000,
     ).unwrap();
     let result = run(&mut grading, 5000, 4096).unwrap();
     assert_eq!(

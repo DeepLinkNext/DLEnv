@@ -4,11 +4,12 @@
 
 ## 配置与入口
 
-- `base.yaml`：任务连接、数据与 VeRL 公共配置。
-- `sync.yaml`：VeRL 原生同步 GRPO 入口。
-- `fully_async.yaml`：复用同步配置，启用 VeRL 原生全异步训练器与队列。
+- `verl_sync.yaml`：同步训练的完整配置。
+- `verl_async.yaml`：全异步训练的完整配置，包含独立的训练与采样资源设置。
 - `agent-loop.yaml`：由 VeRL 加载的具名 UEnv AgentLoop 注册列表。
 - `train.yaml`：用户的 UEnv 任务配置，参照[强化学习训练](../../docs/user/03-配置与运行任务/3.4-使用VeRL训练.md)。
+
+两份训练配置相互独立，只需修改和使用所选的一份。`agent-loop.yaml` 是插件注册文件，通常无需修改。
 
 当前原生配方接受 PlainAgent、文本模型、`tools: []`、`max_generations: 1`，拒绝多轮工具和多模态输入。数据集训练模板可以表达更多任务，但不能直接据此认为当前 VeRL 配方已支持这些任务。
 
@@ -23,7 +24,7 @@ python -m pip install -r examples/verl/requirements.txt
 python -m uenv.bridge.integrations.verl.setup --source ./verl-source
 python -m uenv.bridge.integrations.verl.setup --source ./verl-source --check
 uenv training prepare --run train.yaml --output training-input
-python -m verl.trainer.main_ppo --config-path "$PWD/examples/verl" --config-name sync \
+python -m verl.trainer.main_ppo --config-path "$PWD/examples/verl" --config-name verl_sync \
   actor_rollout_ref.model.path=/absolute/path/to/model
 ```
 
@@ -33,7 +34,7 @@ python -m verl.trainer.main_ppo --config-path "$PWD/examples/verl" --config-name
 
 ```bash
 python -m verl.experimental.fully_async_policy.fully_async_main \
-  --config-path "$PWD/examples/verl" --config-name fully_async \
+  --config-path "$PWD/examples/verl" --config-name verl_async \
   actor_rollout_ref.model.path=/absolute/path/to/model
 ```
 

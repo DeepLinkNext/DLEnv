@@ -194,7 +194,7 @@
     },
     "SessionRef": {
       "type": "object",
-      "description": "【功能：运行资源会话管理】资源 session 身份；不等于 task_id 或 sample_id",
+      "description": "【功能：运行资源会话管理】资源 session 身份；不等于 episode_id 或 sample_id",
       "additionalProperties": false,
       "properties": {
         "session_id": {
@@ -324,12 +324,6 @@
           "const": "vnext.3",
           "description": "【功能：公开任务输入】契约版本"
         },
-        "task_id": {
-          "type": "string",
-          "description": "【功能：公开任务输入】不透明身份标识；不得用其他实体的 ID 代填",
-          "minLength": 1,
-          "maxLength": 256
-        },
         "dataset": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetRef",
           "description": "【功能：公开任务输入】DatasetAdapter 填写样本所属数据集版本；Server 和 Worker 用它校验任务与所选数据集包一致"
@@ -354,7 +348,6 @@
       },
       "required": [
         "schema_version",
-        "task_id",
         "dataset",
         "sample_id",
         "input",
@@ -1997,11 +1990,14 @@
           "minimum": 1,
           "description": "【功能：Worker 返回 episode 结果】有效 attempt"
         },
-        "task_id": {
+        "sample_id": {
           "type": "string",
-          "description": "【功能：Worker 返回 episode 结果】不透明身份标识；不得用其他实体的 ID 代填",
-          "minLength": 1,
-          "maxLength": 256
+          "description": "【功能：样本身份关联】数据集内的原始样本编号，与 dataset 共同确定样本",
+          "minLength": 1
+        },
+        "dataset": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetRef",
+          "description": "【功能：样本身份关联】样本所属数据集、固定版本、划分及子集"
         },
         "execution_status": {
           "type": "string",
@@ -2070,7 +2066,8 @@
         "run_id",
         "episode_id",
         "attempt_id",
-        "task_id",
+        "sample_id",
+        "dataset",
         "execution_status",
         "usage",
         "finished_at_ms",
@@ -3791,11 +3788,14 @@
           "minimum": 1,
           "description": "【功能：轨迹事件记录】attempt 身份"
         },
-        "task_id": {
+        "sample_id": {
           "type": "string",
-          "description": "【功能：轨迹事件记录】不透明身份标识；不得用其他实体的 ID 代填",
-          "minLength": 1,
-          "maxLength": 256
+          "description": "【功能：样本身份关联】数据集内的原始样本编号，与 dataset 共同确定样本",
+          "minLength": 1
+        },
+        "dataset": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetRef",
+          "description": "【功能：样本身份关联】样本所属数据集、固定版本、划分及子集"
         },
         "sequence": {
           "type": "integer",
@@ -3837,7 +3837,8 @@
         "run_id",
         "episode_id",
         "attempt_id",
-        "task_id",
+        "sample_id",
+        "dataset",
         "sequence",
         "occurred_at_ms",
         "kind",
@@ -3870,11 +3871,14 @@
           "minimum": 1,
           "description": "【功能：轨迹分片索引】attempt 身份"
         },
-        "task_id": {
+        "sample_id": {
           "type": "string",
-          "description": "【功能：轨迹分片索引】不透明身份标识；不得用其他实体的 ID 代填",
-          "minLength": 1,
-          "maxLength": 256
+          "description": "【功能：样本身份关联】数据集内的原始样本编号，与 dataset 共同确定样本",
+          "minLength": 1
+        },
+        "dataset": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetRef",
+          "description": "【功能：样本身份关联】样本所属数据集、固定版本、划分及子集"
         },
         "event_segments": {
           "type": "array",
@@ -3908,7 +3912,8 @@
         "run_id",
         "episode_id",
         "attempt_id",
-        "task_id",
+        "sample_id",
+        "dataset",
         "event_segments",
         "event_count",
         "trajectory_status",

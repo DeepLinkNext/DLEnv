@@ -3,7 +3,6 @@
   "episode_id": "episode-swe_lite",
   "task": {
     "schema_version": "vnext.3",
-    "task_id": "swe-lite/demo-swe_lite",
     "dataset": {
       "id": "swe-lite",
       "revision": "synthetic-design-fixture-v1",
@@ -67,6 +66,6 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:260a5de4ac6d09f170c5967cf9caa3f3f49cd75819035d4f0bc744ed032e1129"
+    "manifest_digest": "sha256:5b130d1b31795a3b60d3485784b88d6dfa23aca928f0faa11a61d98b6433d7ca"
   }
 }

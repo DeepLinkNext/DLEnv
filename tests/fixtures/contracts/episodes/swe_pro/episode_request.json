@@ -3,7 +3,6 @@
   "episode_id": "episode-swe_pro",
   "task": {
     "schema_version": "vnext.3",
-    "task_id": "swe-pro/demo-swe_pro",
     "dataset": {
       "id": "swe-pro",
       "revision": "synthetic-design-fixture-v1",
@@ -67,6 +66,6 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:7bc212368e9e6f3465e7a29f09a5f266c06345a97ab1ba10821efc7b4a509c9b"
+    "manifest_digest": "sha256:d17826aec515f00e97361de4f517d92aee28311694579da8a9df62403abdb9c4"
   }
 }

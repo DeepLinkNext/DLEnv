@@ -327,7 +327,8 @@ def validate_author_package(package: dict) -> list[str]:
     scorer = package.get("scorer")
     if scorer is not None:
         inspect.signature(scorer).bind(
-            sandbox=object(), read_artifact=object(), read_trajectory=object()
+            workspace=object(), workspace_factory=object(), read_artifact=object(),
+            read_trajectory=object(), copy_artifact=object()
         )
         if (inspect.iscoroutinefunction(scorer.score)
                 or inspect.isgeneratorfunction(scorer.score)
@@ -337,7 +338,7 @@ def validate_author_package(package: dict) -> list[str]:
     environment = package.get("environment")
     if environment is not None:
         # Catch stale author APIs during package validation, before scheduling.
-        inspect.signature(environment).bind(session=object(), artifacts=object())
+        inspect.signature(environment).bind(workspace=object(), artifacts=object())
         for method, args, kwargs in (
             ("reset", (object(), object()), {"seed": 0}),
             ("close", (object(),), {}),

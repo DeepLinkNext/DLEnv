@@ -139,7 +139,9 @@ pub fn validate_result_for_plan(
             return Err(ControlError::new("RESULT_IDENTITY_MISMATCH"));
         }
     }
-    if result.get("task_id") != plan.pointer("/task/task_id") {
+    if result.get("sample_id") != plan.pointer("/task/sample_id")
+        || result.get("dataset") != plan.pointer("/task/dataset")
+    {
         return Err(ControlError::new("RESULT_IDENTITY_MISMATCH"));
     }
     if plan["scoring"]["enabled"] == false && result.get("score").is_some() {

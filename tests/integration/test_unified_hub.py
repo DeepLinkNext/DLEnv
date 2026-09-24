@@ -784,7 +784,6 @@ rate_limit:
         rows = deepcopy(self.rows)
         for row in rows:
             row["task"]["dataset"] = second
-            row["task"]["task_id"] = _digest([second,row["task"]["sample_id"]])
         samples = self.directory / "second.jsonl"
         samples.write_bytes(b"".join(canonical_bytes(row)+b"\n" for row in rows))
         index = self.directory / "second-index.json"

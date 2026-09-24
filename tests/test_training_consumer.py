@@ -44,7 +44,8 @@ class TrainingConsumerTests(unittest.TestCase):
             run_id=self.run["run_id"],
             episode_id=self.batch["episodes"][0]["episode_id"],
             attempt_id=1,
-            task_id=self.batch["episodes"][0]["task"]["task_id"],
+            dataset=deepcopy(self.batch["episodes"][0]["task"]["dataset"]),
+            sample_id=self.batch["episodes"][0]["task"]["sample_id"],
         )
         self.component = dict(
             id="tokenizers/test", version="1.0.0", digest="sha256:" + "1" * 64
@@ -231,7 +232,7 @@ class TrainingConsumerTests(unittest.TestCase):
         self.assertEqual(list(client.iter_results(self.batch)), [self.result])
         self.assertEqual(client.wait(self.batch), [self.result])
         other = deepcopy(self.result)
-        other["task_id"] = "foreign-task"
+        other["sample_id"] = "foreign-task"
         client.results.return_value = [dict(sequence=1, result=other)]
         with self.assertRaisesRegex(ValueError, "identity"):
             client.wait(self.batch)

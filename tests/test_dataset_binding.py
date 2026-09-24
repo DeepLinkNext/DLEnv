@@ -29,8 +29,10 @@ class DatasetBinding(unittest.TestCase):
                 validate_bound_sample(sample, wrong, snapshots)
             with self.assertRaisesRegex(ValueError,"DATASET_RUNTIME_MISMATCH"):
                 validate_bound_sample(sample,component,snapshots,{"image":"other@sha256:"+"a"*64})
+            train_source = root / "train.jsonl"
+            train_source.write_text(json.dumps({"id":"one", "question":"3+4?", "answer":"#### 7"})+"\n")
             second = build_dataset_release(ROOT / "packages/datasets/gsm8k",
-                {**data, "split": "train"}, source, root / "train", implementation_release=root / "bundle/release")
+                {**data, "split": "train"}, train_source, root / "train", implementation_release=root / "bundle/release")
             self.assertEqual(second["manifest"]["dataset_package"], component)
             both = validate_dataset_releases([release, second])
             train_sample = json.loads((root / "train/samples.jsonl").read_bytes())

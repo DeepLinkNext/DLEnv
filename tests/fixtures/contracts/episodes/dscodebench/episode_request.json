@@ -3,7 +3,6 @@
   "episode_id": "episode-dscodebench",
   "task": {
     "schema_version": "vnext.3",
-    "task_id": "dscodebench/demo-dscodebench",
     "dataset": {
       "id": "dscodebench",
       "revision": "synthetic-design-fixture-v1",
@@ -56,6 +55,6 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:a7ef43bb1e253234232e641d0b64be106a06bfd03a07e803acb163342faff3a5"
+    "manifest_digest": "sha256:58ee1e5c29607b30c4abd1aa3a35d2a0c108b600a8fec25f14fba1d6a94183ce"
   }
 }

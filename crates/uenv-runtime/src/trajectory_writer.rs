@@ -13,7 +13,8 @@ pub struct TrajectoryWriter {
     run_id: String,
     episode_id: String,
     attempt_id: u64,
-    task_id: String,
+    dataset: Value,
+    sample_id: String,
     events: Vec<Value>,
     next_sequence: u64,
     sealed: bool,
@@ -38,10 +39,11 @@ impl TrajectoryWriter {
             run_id: string(plan, "run_id")?.to_owned(),
             episode_id: string(plan, "episode_id")?.to_owned(),
             attempt_id: u64_field(plan, "attempt_id")?,
-            task_id: plan
-                .pointer("/task/task_id")
+            dataset: plan["task"]["dataset"].clone(),
+            sample_id: plan
+                .pointer("/task/sample_id")
                 .and_then(Value::as_str)
-                .ok_or_else(|| ControlError::new("INVALID_TASK_ID"))?
+                .ok_or_else(|| ControlError::new("INVALID_SAMPLE_ID"))?
                 .to_owned(),
             events: Vec::new(),
             next_sequence: 0,
@@ -196,7 +198,8 @@ impl TrajectoryWriter {
             "run_id": self.run_id,
             "episode_id": self.episode_id,
             "attempt_id": self.attempt_id,
-            "task_id": self.task_id,
+            "dataset": self.dataset,
+            "sample_id": self.sample_id,
             "sequence": sequence,
             "occurred_at_ms": now_ms,
             "kind": kind,
@@ -235,7 +238,8 @@ impl TrajectoryWriter {
             "run_id": self.run_id,
             "episode_id": self.episode_id,
             "attempt_id": self.attempt_id,
-            "task_id": self.task_id,
+            "dataset": self.dataset,
+            "sample_id": self.sample_id,
             "event_segments": segments,
             "event_count": self.events.len(),
             "trajectory_status": trajectory_status,
@@ -337,7 +341,7 @@ mod trajectory_segment_tests {
             "run_id": "run-1",
             "episode_id": "episode-1",
             "attempt_id": 1,
-            "task": {"task_id": "task-1"}
+            "task": {"sample_id":"task-1","dataset":{"id":"example","revision":"v1","split":"test","subset":""}}
         });
         let mut writer = TrajectoryWriter::from_plan(&plan, &schema).unwrap();
         assert_eq!(

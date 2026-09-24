@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
-from uenv.sdk.session import Session
+from uenv.sdk.workspace import Workspace, FILE_LIMIT, validate_command, validate_content
 
 # Bound combined command output before it reaches RPC or the model context.
 _COMMAND_OUTPUT_LIMIT = 1024 * 1024
@@ -48,36 +48,66 @@ def environment_operation(timeout_ms):
         _environment_deadline.reset(token)
 
 
-class SandboxSession(Session):
-    def __init__(self, identity, workspace):
+class SandboxSession(Workspace):
+    def __init__(self, identity, workspace, artifacts=None):
         self.identity = deepcopy(identity)
-        self.workspace = Path(workspace).resolve(strict=True)
+        self.root = Path(workspace).resolve(strict=True)
         self._lock = threading.RLock()
+        self._artifacts = artifacts
         self._frozen = False
         self._processes = set()
 
     def _path(self, path):
         value = Path(path)
-        target = (self.workspace / value).resolve()
-        if not target.is_relative_to(self.workspace):
+        target = (self.root / value).resolve()
+        if not target.is_relative_to(self.root):
             raise ValueError("SESSION_PATH_OUTSIDE_WORKSPACE")
+        return target
+
+    def _file_path(self, path):
+        value = Path(path)
+        if value.is_absolute():
+            try:
+                value = value.relative_to(self.root)
+            except ValueError:
+                raise ValueError("WORKSPACE_PATH_OUTSIDE_ROOT") from None
+        if not value.parts or ".." in value.parts:
+            raise ValueError("WORKSPACE_PATH_OUTSIDE_ROOT")
+        target = self.root
+        for part in value.parts:
+            target /= part
+            if target.is_symlink():
+                raise ValueError("WORKSPACE_FILE_LINK_NOT_ALLOWED")
+        if target.exists():
+            info = target.stat()
+            if not target.is_file() or info.st_nlink != 1:
+                raise ValueError("WORKSPACE_REGULAR_FILE_REQUIRED")
+            if info.st_size > FILE_LIMIT:
+                raise ValueError("WORKSPACE_FILE_LIMIT")
         return target
 
     def read_file(self, path):
         with self._lock:
             _check_environment_deadline()
-            with self._path(path).open("rb") as source:
-                content = source.read(_COMMAND_OUTPUT_LIMIT + 1)
-            if len(content) > _COMMAND_OUTPUT_LIMIT:
-                raise ValueError("SESSION_FILE_READ_LIMIT")
+            with self._file_path(path).open("rb") as source:
+                content = source.read(FILE_LIMIT + 1)
+            validate_content(content)
             return content
 
     def write_file(self, path, content):
+        validate_content(content)
         with self._lock:
             _check_environment_deadline()
             if self._frozen:
                 raise RuntimeError("TOOLS_FROZEN")
-            self._path(path).write_bytes(content)
+            self._file_path(path).write_bytes(content)
+
+    def export_file(self, path, *, media_type="application/octet-stream"):
+        if not isinstance(media_type, str) or not media_type or len(media_type) > 256:
+            raise ValueError("WORKSPACE_MEDIA_TYPE_INVALID")
+        if self._artifacts is None:
+            raise RuntimeError("WORKSPACE_ARTIFACT_STORE_UNAVAILABLE")
+        return self._artifacts.put_bytes(self.read_file(path), media_type)
 
     @staticmethod
     def _stop(process):
@@ -91,17 +121,10 @@ class SandboxSession(Session):
         process.wait()
 
     def run(self, argv, timeout_ms=None, *, cwd="."):
-        if (
-            not isinstance(argv, list)
-            or not argv
-            or not all(isinstance(v, str) for v in argv)
-        ):
-            raise TypeError("SESSION_COMMAND_REQUIRES_ARGV")
+        validate_command(argv, timeout_ms)
         operation_deadline = _check_environment_deadline()
         if timeout_ms is None and operation_deadline is None:
             raise ValueError("SESSION_COMMAND_TIMEOUT_REQUIRED")
-        if timeout_ms is not None and (type(timeout_ms) is not int or timeout_ms <= 0):
-            raise TimeoutError("SESSION_COMMAND_TIMEOUT")
         now = time.monotonic()
         deadline = operation_deadline if timeout_ms is None else now + timeout_ms / 1000
         if operation_deadline is not None:
@@ -191,10 +214,18 @@ class RpcFileStore:
         self.peer = peer
 
     def put_bytes(self, content, media_type):
-        _check_environment_deadline()
-        return self.peer.request(
-            "file.write_artifact", {"content": list(content), "media_type": media_type}
-        )
+        from uuid import uuid4
+        from uenv.sdk.workspace import CHUNK_SIZE
+        validate_content(content)
+        identifier = uuid4().hex
+        result = None
+        for offset in range(0, max(1, len(content)), CHUNK_SIZE):
+            _check_environment_deadline()
+            result = self.peer.request("file.write_artifact", {
+                "upload_id": identifier, "offset": offset, "size_bytes": len(content),
+                "content": list(content[offset:offset + CHUNK_SIZE]), "media_type": media_type,
+            })
+        return result
 
     def read_artifact(self, reference):
         _check_environment_deadline()

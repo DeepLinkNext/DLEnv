@@ -150,11 +150,11 @@ class AgentContractTests(unittest.TestCase):
         for name, registered in host.host._tools.items():
             context = registered.context
             observed[name] = context
-            self.assertEqual(hasattr(context, "session"), name == "sandbox")
+            self.assertEqual(hasattr(context, "workspace"), name == "sandbox")
             self.assertEqual(hasattr(context, "freeze"), name == "sandbox")
             self.assertIs(context.environment, environment if name == "sandbox" else None)
             self.assertIsNone(context.service_endpoint)
-        self.assertIs(observed["sandbox"].session, session)
+        self.assertIs(observed["sandbox"].workspace, session)
         host._tool_deadline = 10
         with patch("uenv.worker.task_host.time.monotonic", side_effect=[8, 9.5, 11]):
             self.assertEqual([observed["sandbox"].remaining_timeout_ms() for _ in range(3)], [2000, 500, 0])

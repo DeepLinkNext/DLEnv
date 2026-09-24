@@ -305,9 +305,7 @@ impl Backend for RoleBackend {
                 .filter(|n| *n > 0)
                 .ok_or_else(|| ControlError::new("SCORER_TIMEOUT"))
         };
-        if let ScoringSandboxRequest::Open {
-            copy_task_workspace,
-        } = request
+        if let ScoringSandboxRequest::Open {} = request
         {
             if self.scoring_process.is_some() {
                 return Err(ControlError::new("SCORING_SANDBOX_ALREADY_OPEN"));
@@ -317,8 +315,7 @@ impl Backend for RoleBackend {
                 .scoring_session_id
                 .checked_add(1)
                 .ok_or_else(|| ControlError::new("SCORING_SESSION_OVERFLOW"))?;
-            let mut bootstrap = self.bootstrap.clone();
-            bootstrap["copy_task_workspace"] = json!(copy_task_workspace);
+            let bootstrap = self.bootstrap.clone();
             let launch = (|| {
                 let mut command = self.backend.role_command(
                     "sandbox",

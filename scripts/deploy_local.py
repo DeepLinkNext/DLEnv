@@ -636,9 +636,7 @@ def remove_owned_programs(home, state, *, inspect_only=False):
         return
     for target in targets:
         shutil.rmtree(target)
-    entry = COMMAND_DIRECTORY / "uenv"
-    if entry.is_symlink() and entry.readlink() == home / "current/bin/uenv":
-        entry.unlink()
+    remove_client_command(home)
     current = home / 'current'
     if current.is_symlink() and str(current.readlink()) in state.get('owned_releases', []):
         current.unlink()
@@ -1034,20 +1032,80 @@ def update_configuration(home, expected, desired, *, check_only=False, worker_pa
 
 
 
+def installed_client_homes():
+    """Find other clients from owned systemd units and existing deployment journals."""
+    homes = set()
+    for unit in UNIT_DIRECTORY.glob("uenv-*.service"):
+        if unit.is_symlink() or not unit.is_file():
+            continue
+        try:
+            text = unit.read_text()
+            match = re.search(r"(?m)^Environment=UENV_INSTALL_ROOT=(/.+)$", text)
+            if match is None:
+                continue
+            home = Path(match[1])
+            state = read(home / "deployment-state.json")
+            release = Path(state["active"]["release"])
+            if (not state.get("uninstalled") and state["settings"].get("client")
+                    and unit.name in state["units"].values()
+                    and state["unit_hashes"].get(unit.name) == file_digest(unit)
+                    and (home / "current").is_symlink()
+                    and (home / "current").resolve() == release
+                    and (release / "bin/uenv").is_file()
+                    and (release / "venv/uenv-client.yaml").is_file()):
+                homes.add(home)
+        except (OSError, ValueError, KeyError, TypeError):
+            # Incomplete/uninstalled or externally changed deployments cannot
+            # supply the shared command. No services are started by discovery.
+            continue
+    return sorted(homes)
+
+
+@contextmanager
+def client_command_lock():
+    import fcntl
+    COMMAND_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    fd = os.open(COMMAND_DIRECTORY, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def check_client_command(home):
     entry = COMMAND_DIRECTORY / "uenv"
-    if (entry.exists() or entry.is_symlink()) and not (
-        entry.is_symlink() and entry.readlink() == home / "current/bin/uenv"
-    ):
-        raise ValueError(f"Existing command retained: {entry}; resolve the installation conflict first")
+    if not (entry.exists() or entry.is_symlink()):
+        return
+    if entry.is_symlink():
+        target = entry.readlink()
+        if target == home / "current/bin/uenv":
+            return
+        if any(target == other / "current/bin/uenv" for other in installed_client_homes()):
+            return
+    raise ValueError(f"Existing command retained: {entry}; resolve the installation conflict first")
 
 
 def publish_client_command(home):
-    check_client_command(home)
-    COMMAND_DIRECTORY.mkdir(parents=True, exist_ok=True)
-    entry = COMMAND_DIRECTORY / "uenv"
-    if not entry.is_symlink():
-        entry.symlink_to(home / "current/bin/uenv")
+    with client_command_lock():
+        check_client_command(home)
+        entry = COMMAND_DIRECTORY / "uenv"
+        if not entry.is_symlink():
+            entry.symlink_to(home / "current/bin/uenv")
+
+
+def remove_client_command(home):
+    if not COMMAND_DIRECTORY.exists():
+        return
+    with client_command_lock():
+        entry = COMMAND_DIRECTORY / "uenv"
+        if not entry.is_symlink() or entry.readlink() != home / "current/bin/uenv":
+            return
+        remaining = [other for other in installed_client_homes() if other != home]
+        if remaining:
+            switch_link(entry, remaining[0] / "current/bin/uenv")
+        else:
+            entry.unlink()
 
 
 def activate_role(home, state, role):

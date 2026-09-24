@@ -44,6 +44,38 @@ fn full_validation_rejects_nested_wrong_types_and_unknown_business_fields() {
 }
 
 #[test]
+fn result_identity_checks_dataset_scope_and_separate_executions() {
+    let schema = schema();
+    let plan = fixture("execution_plan");
+    let result = json!({
+        "run_id": plan["run_id"], "episode_id": plan["episode_id"],
+        "attempt_id": plan["attempt_id"], "dataset": plan["task"]["dataset"],
+        "sample_id": plan["task"]["sample_id"], "execution_status": "timeout",
+        "cleanup_status": "completed", "finished_at_ms": 1,
+        "usage": {"generation_count": 0, "tool_call_count": 0, "output_token_count": 0}
+    });
+    uenv_common::validation::validate_result_for_plan(&result, &plan, &schema).unwrap();
+    for field in ["id", "revision", "split", "subset"] {
+        let mut wrong = result.clone();
+        wrong["dataset"][field] = json!("other");
+        assert_eq!(
+            uenv_common::validation::validate_result_for_plan(&wrong, &plan, &schema)
+                .unwrap_err().code,
+            "RESULT_IDENTITY_MISMATCH"
+        );
+    }
+    for field in ["sample_id", "episode_id"] {
+        let mut wrong = result.clone();
+        wrong[field] = json!("other");
+        assert_eq!(
+            uenv_common::validation::validate_result_for_plan(&wrong, &plan, &schema)
+                .unwrap_err().code,
+            "RESULT_IDENTITY_MISMATCH"
+        );
+    }
+}
+
+#[test]
 fn result_transaction_uses_stored_retry_and_fences_delayed_first_attempt() {
     let temp = tempfile::tempdir().unwrap();
     let schema = schema();
@@ -62,7 +94,7 @@ fn result_transaction_uses_stored_retry_and_fences_delayed_first_attempt() {
     let first = server.dispatch(id, &worker, 1, now, 5000).unwrap();
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
     let trace = files.put_json(&json!({"fixture":"partial"})).unwrap();
-    let result = json!({"run_id":run,"episode_id":id,"task_id":plan["task"]["task_id"],"attempt_id":1,"execution_status":"failed", "cleanup_status":"completed","trajectory_ref":trace,"started_at_ms":now,"finished_at_ms":now+1,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":1},"error":{"code":"MODEL_DISCONNECTED","phase":"model","message":"disconnected","retryable":true}});
+    let result = json!({"run_id":run,"episode_id":id,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"attempt_id":1,"execution_status":"failed", "cleanup_status":"completed","trajectory_ref":trace,"started_at_ms":now,"finished_at_ms":now+1,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":1},"error":{"code":"MODEL_DISCONNECTED","phase":"model","message":"disconnected","retryable":true}});
     let report = json!({"lease":first["lease"],"result":result});
     server.accept_result(&report, &schema, now + 2).unwrap();
     let expiry = server.trajectory_expires_at(id, 1).unwrap();
@@ -121,7 +153,7 @@ fn cancelling_a_queued_retry_preserves_consumed_usage_and_emits_once() {
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
     let trace = files.put_json(&json!({"fixture":"partial"})).unwrap();
     let usage = json!({"generation_count":1,"tool_call_count":0,"output_token_count":7});
-    let result = json!({"run_id":run,"episode_id":id,"task_id":plan["task"]["task_id"],"attempt_id":1,"execution_status":"failed","cleanup_status":"completed","trajectory_ref":trace,"started_at_ms":now,"finished_at_ms":now+1,"usage":usage,"error":{"code":"MODEL_DISCONNECTED","phase":"model","message":"disconnected","retryable":true}});
+    let result = json!({"run_id":run,"episode_id":id,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"attempt_id":1,"execution_status":"failed","cleanup_status":"completed","trajectory_ref":trace,"started_at_ms":now,"finished_at_ms":now+1,"usage":usage,"error":{"code":"MODEL_DISCONNECTED","phase":"model","message":"disconnected","retryable":true}});
     server
         .accept_result(
             &json!({"lease":dispatch["lease"],"result":result}),

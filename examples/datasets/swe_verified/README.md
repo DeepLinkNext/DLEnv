@@ -12,13 +12,13 @@ packages/datasets/swe_verified/src/swe_verified/
 └── models.py           # 定义任务输入与评分材料类型
 ```
 
-`packages/datasets/swe_verified/pyproject.toml` 声明实现包版本和依赖；`examples/datasets/swe_verified/source.json` 记录完整数据来源及摘要。 `scorer.py` 通过 `self.sandbox()` 组织测试执行并计算评分。
+`packages/datasets/swe_verified/pyproject.toml` 声明实现包版本和依赖；`examples/datasets/swe_verified/source.json` 记录完整数据来源及摘要。 `repository.py` 提供 Environment 和 Scorer 共用的原始仓库准备逻辑；`scorer.py` 通过 `self.workspace` 组织测试执行并计算评分。
 
 ## 核心代码
 
 `SweVerifiedAdapter.normalize()` 分离题目、仓库提交和私有测试计划；`sample_runtime()` 将镜像信息归入 `task.runtime.image`。镜像与样本的关联由这一处确定。
 
-`SweVerifiedEnvironment.reset()` 调用 `prepare_repository()`，把任务仓库恢复到固定提交。`SweVerifiedScorer.score()` 通过 `self.sandbox()` 准备隔离评分环境， 应用候选修改、执行测试并生成评分。
+`SweVerifiedEnvironment.reset()` 调用 `prepare_repository()`，把任务仓库恢复到固定提交。`SweVerifiedScorer.score()` 通过 `self.workspace` 使用系统提供的独立评分工作区，从原始材料准备仓库后应用最终补丁、执行测试并生成评分。
 
 `models.py` 定义公开输入和评分材料的类型。本示例使用 PlainAgent 直接生成候选补丁，`tools: []`；若改用工作区工具或其他智能体，按实际组件配置工具。
 

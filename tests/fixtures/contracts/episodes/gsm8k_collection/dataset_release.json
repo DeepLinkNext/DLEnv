@@ -15,8 +15,8 @@
     "files": [
       {
         "uri": "fixture.json",
-        "digest": "sha256:7f1f0a0b35faba8030513bb656acd4257205af98d95dd4bba6dc65eb0a41afb5",
-        "size_bytes": 420,
+        "digest": "sha256:cc3ef1446d77fcb213c555138ad417e790db064e302212d5e8dd46715fede040",
+        "size_bytes": 391,
         "media_type": "application/json"
       }
     ],
@@ -24,7 +24,7 @@
     "artifacts": [],
     "execution_index": {
       "uri": "fixture.json",
-      "digest": "sha256:8dc2a12c0153f9a2c5748ec6efb900d911fa62c0245946fb3a5f1202ee86775e",
+      "digest": "sha256:2cc0cd1e4e160d5c7e9459ad444a0e2f6fe691411ba5ae88f5df460ecf95d4f1",
       "size_bytes": 128,
       "media_type": "application/json"
     }
@@ -33,7 +33,7 @@
     "samples": [
       {
         "sample_id": "demo-gsm8k",
-        "task_digest": "sha256:7f1f0a0b35faba8030513bb656acd4257205af98d95dd4bba6dc65eb0a41afb5"
+        "task_digest": "sha256:cc3ef1446d77fcb213c555138ad417e790db064e302212d5e8dd46715fede040"
       }
     ]
   }

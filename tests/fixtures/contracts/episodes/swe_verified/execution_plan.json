@@ -3,7 +3,6 @@
   "episode_id": "episode-swe_verified",
   "task": {
     "schema_version": "vnext.3",
-    "task_id": "swe-verified/demo-swe_verified",
     "dataset": {
       "id": "swe-verified",
       "revision": "synthetic-design-fixture-v1",
@@ -220,7 +219,7 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:06fcc74c210904b92d3cae39031b6f0d9564022503a33a7ad28110227082791b"
+    "manifest_digest": "sha256:53c39f82d95f32086ef170deff19494c035eab9073a6303c6427a7af24818bfd"
   },
-  "plan_digest": "sha256:60f81041111115df01c9898b66d1577b979e60d85b49befd9772af12617b7592"
+  "plan_digest": "sha256:7ef2127ffaa93b17291124befc79517f6b326f2434d77b38f554062682d6dacf"
 }

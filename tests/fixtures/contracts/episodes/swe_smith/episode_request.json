@@ -3,7 +3,6 @@
   "episode_id": "episode-swe_smith",
   "task": {
     "schema_version": "vnext.3",
-    "task_id": "swe-smith/demo-swe_smith",
     "dataset": {
       "id": "swe-smith",
       "revision": "synthetic-design-fixture-v1",
@@ -67,6 +66,6 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:3acc5228686e5b8d2bf8fba829e1fe22239c753fa0d7149ff5d338b0706ceace"
+    "manifest_digest": "sha256:2bfc4312cd422f04ca5de5ad604ab69e272bdef062bd7893b9bda474a563bac0"
   }
 }

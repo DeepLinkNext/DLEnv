@@ -1,6 +1,5 @@
 {
   "schema_version": "vnext.3",
-  "task_id": "gsm8k/demo-gsm8k",
   "dataset": {
     "id": "gsm8k",
     "revision": "synthetic-design-fixture-v1",

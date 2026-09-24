@@ -80,13 +80,12 @@ class ScorerHostTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(host.score(params)["reward"], 1)
 
-    def test_sandbox_capability_uses_existing_scoring_rpc_and_expires(self):
+    def test_default_workspace_uses_existing_scoring_rpc_and_expires(self):
         sessions = []
         class SandboxScorer(Scorer):
             def score(self, request):
-                with self.sandbox() as sandbox:
-                    sessions.append(sandbox)
-                    sandbox.write_file("candidate.py", b"print(5)")
+                sessions.append(self.workspace)
+                self.workspace.write_file("candidate.py", b"print(5)")
                 return binary_score(True)
         host, params = self.make_host(scorer=SandboxScorer)
         self.assertEqual(host.score(params)["reward"], 1)
@@ -95,6 +94,58 @@ class ScorerHostTests(unittest.TestCase):
         self.assertTrue(all(0 < call[2] <= 1 for call in self.calls))
         with self.assertRaisesRegex(RuntimeError, "NOT_ACTIVE"):
             sessions[0].write_file("late", b"no")
+
+    def test_unopened_default_workspace_expires_without_backend_allocation(self):
+        saved = []
+        class TextScorer(Scorer):
+            def score(self, request):
+                saved.append(self.workspace)
+                return binary_score(True)
+        host, params = self.make_host(scorer=TextScorer)
+        host.score(params)
+        self.assertEqual(self.calls, [])
+        with self.assertRaisesRegex(RuntimeError, "NOT_ACTIVE"):
+            saved[0].write_file("late", b"no")
+        self.assertEqual(self.calls, [])
+
+    def test_default_workspace_cleanup_on_author_failure(self):
+        class FailedScorer(Scorer):
+            def score(self, request):
+                self.workspace.write_file("candidate", b"data")
+                raise ValueError("author failure")
+        host, params = self.make_host(scorer=FailedScorer)
+        with self.assertRaisesRegex(ValueError, "author failure"):
+            host.score(params)
+        self.assertEqual([call[1]["operation"] for call in self.calls], ["open", "write", "close"])
+        self.assertIsNone(host._deadline)
+
+    def test_extra_workspace_finishes_before_default_workspace(self):
+        class IsolatedScorer(Scorer):
+            def score(self, request):
+                with self.create_workspace() as extra:
+                    extra.write_file("reference", b"private")
+                self.workspace.write_file("report", b"result")
+                self.workspace.write_file("second", b"same default")
+                return binary_score(True)
+        host, params = self.make_host(scorer=IsolatedScorer)
+        host.score(params)
+        self.assertEqual([call[1]["operation"] for call in self.calls],
+                         ["open", "write", "close", "open", "write", "write", "close"])
+
+    def test_default_workspace_expires_after_cancellation(self):
+        saved = []
+        class CancelledScorer(Scorer):
+            def score(self, request):
+                saved.append(self.workspace)
+                self.workspace.write_file("input", b"data")
+                host.close()
+                return binary_score(True)
+        host, params = self.make_host(scorer=CancelledScorer)
+        with self.assertRaisesRegex(RuntimeError, "EPISODE_CANCELLED"):
+            host.score(params)
+        with self.assertRaisesRegex(RuntimeError, "NOT_ACTIVE"):
+            saved[0].write_file("late", b"data")
+        self.assertIsNone(host._deadline)
 
     def test_capabilities_are_injected_and_expire_after_scoring(self):
         instances = []
@@ -127,7 +178,7 @@ class ScorerHostTests(unittest.TestCase):
 
         host, params = self.make_host(scorer=ProcessScorer)
         identity = dict(run_id="run", episode_id="episode", attempt_id=1,
-                        task_id=params["request"]["task"]["task_id"])
+                        dataset=params["request"]["task"]["dataset"], sample_id=params["request"]["task"]["sample_id"])
         event = dict(identity, schema_version="vnext.3", event_id="event-0", sequence=0,
                      occurred_at_ms=1, kind="generation", payload=dict(generation_id="gen-1",
                      model_id="test", source="simulated", messages=[], response=[{"kind": "text", "text": "5"}],
@@ -137,7 +188,7 @@ class ScorerHostTests(unittest.TestCase):
         params["request"]["trajectory_ref"] = self.put(json.dumps(manifest).encode())
         result = host.score(params)
         self.assertEqual(result["generation_rewards"], [{"generation_id": "gen-1", "reward": 0.5}])
-        for changes in ({"task_id": "another-task"}, {"trajectory_status": "final_partial"}):
+        for changes in ({"sample_id": "another-task"}, {"trajectory_status": "final_partial"}):
             host, params = self.make_host(scorer=ProcessScorer)
             params["request"]["trajectory_ref"] = self.put(json.dumps(dict(manifest, **changes)).encode())
             with self.subTest(changes=changes), self.assertRaises(ValueError):

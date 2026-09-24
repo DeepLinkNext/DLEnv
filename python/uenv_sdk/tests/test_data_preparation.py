@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import unittest
 from copy import deepcopy
+from jsonschema import ValidationError
 
 from uenv.sdk import SchemaRegistry
 from uenv.sdk.package_loader import load_package
@@ -41,6 +42,21 @@ class DataPreparation(unittest.TestCase):
         self.assertNotIn("episode_id", first["task"])
         validate_sample(first, self.registry)
 
+    def test_sample_identity_keeps_author_id_scoped_to_dataset_and_version(self):
+        first = self.prepare()[0]
+        for field, value in (("id", "other-data"), ("revision", "v2"),
+                             ("split", "test"), ("subset", "other")):
+            with self.subTest(field=field):
+                dataset = dict(self.dataset, **{field: value})
+                other = next(iter(normalize_rows(self.package, dataset, [self.row],
+                                                 registry=self.registry)))
+                self.assertEqual(first["task"]["sample_id"], other["task"]["sample_id"])
+                self.assertNotEqual(first["task"]["dataset"], other["task"]["dataset"])
+        legacy = deepcopy(first)
+        legacy["task"]["task_id"] = "obsolete-derived-id"
+        with self.assertRaises(ValidationError):
+            validate_sample(legacy, self.registry)
+
     def test_duplicate_samples_and_missing_revision_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             self.prepare([self.row, self.row])
@@ -77,9 +93,9 @@ class DataPreparation(unittest.TestCase):
     def test_revision_changes_identity_and_modified_input_invalidates_digest(self):
         sample = self.prepare()[0]
         self.dataset["revision"] = "immutable-v2"
-        self.assertNotEqual(
-            sample["task"]["task_id"], self.prepare()[0]["task"]["task_id"]
-        )
+        revised = self.prepare()[0]
+        self.assertEqual(sample["task"]["sample_id"], revised["task"]["sample_id"])
+        self.assertNotEqual(sample["task"]["dataset"], revised["task"]["dataset"])
         sample["task"]["input"]["data"]["instruction"] = "Modified"
         with self.assertRaisesRegex(ValueError, "input_digest"):
             validate_sample(sample, self.registry)
@@ -104,6 +120,9 @@ class DataPreparation(unittest.TestCase):
                 dataset=self.dataset,
             )
             standard = client.prepare(run, normalized)
+            repeated = client.prepare(run, normalized)
+            self.assertEqual(standard["episodes"][0]["task"], repeated["episodes"][0]["task"])
+            self.assertNotEqual(standard["episodes"][0]["episode_id"], repeated["episodes"][0]["episode_id"])
             self.assertEqual(
                 raw["episodes"][0]["task"], standard["episodes"][0]["task"]
             )

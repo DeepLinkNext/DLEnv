@@ -6,7 +6,7 @@ from typing import NotRequired, get_args, get_origin, get_type_hints
 from uenv.sdk import (
     ArtifactReference, ArtifactStore, CommandResult, ContentItem, DatasetRef,
     GenerationEvent, PreparedSample, RuntimeSpec, ScoreInput, Scorer,
-    SchemaRegistry, Session, TaskSpec, TrajectoryEvent,
+    SchemaRegistry, Workspace, TaskSpec, TrajectoryEvent,
 )
 from uenv.sdk import public_types
 
@@ -42,7 +42,7 @@ class PublicTypeTests(unittest.TestCase):
         self.assertEqual(get_type_hints(PreparedSample)["runtime"], RuntimeSpec | None)
         self.assertEqual(get_type_hints(ScoreInput)["final_answer"], list[ContentItem])
         self.assertEqual(get_type_hints(Scorer.read_trajectory)["return"], list[TrajectoryEvent])
-        self.assertEqual(get_type_hints(Session.run)["return"], CommandResult)
+        self.assertEqual(get_type_hints(Workspace.run)["return"], CommandResult)
         self.assertEqual(get_type_hints(ArtifactStore.read_artifact)["return"], bytes)
         ref = ArtifactReference(uri="test", digest="sha256:" + "a" * 64,
                                 size_bytes=0, media_type="text/plain")

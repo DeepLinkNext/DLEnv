@@ -17,7 +17,7 @@ pub fn read_manifest(
     let manifest: Value = serde_json::from_slice(&files.read(reference)?)
         .map_err(|_| ControlError::new("INVALID_TRAJECTORY_JSON"))?;
     schema.validate("TrajectoryManifest", &manifest)?;
-    for key in ["run_id", "episode_id", "attempt_id", "task_id"] {
+    for key in ["run_id", "episode_id", "attempt_id", "dataset", "sample_id"] {
         if identity.get(key).is_some_and(|v| v != &manifest[key]) {
             return Err(ControlError::new("TRAJECTORY_IDENTITY_MISMATCH"));
         }
@@ -53,7 +53,7 @@ pub fn load(
                 .unwrap()
                 .validate(&event)
                 .map_err(|_| ControlError::new("INVALID_CONTRACT:TrajectoryEvent"))?;
-            for key in ["run_id", "episode_id", "attempt_id", "task_id"] {
+            for key in ["run_id", "episode_id", "attempt_id", "dataset", "sample_id"] {
                 if event[key] != manifest[key] {
                     return Err(ControlError::new("TRAJECTORY_IDENTITY_MISMATCH"));
                 }

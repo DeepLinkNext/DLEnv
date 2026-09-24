@@ -38,7 +38,7 @@ from uenv.sdk import Environment, Observation, TaskSpec
 
 class MyDatasetEnvironment(Environment):
     def reset(self, task: TaskSpec, *, seed: int) -> Observation:
-        # task/seed 均由系统传入；self.session 和 self.artifacts 已在创建环境时提供。
+        # task/seed 均由系统传入；self.workspace 和 self.artifacts 已在创建环境时提供。
         # 示例假定本包 models.py 的公开输入模型定义了 instruction 字段。
         # 在这里完成本数据集需要的初始化；纯问答任务无需额外准备。
         return Observation(content=task.input.instruction)
@@ -50,7 +50,7 @@ SWE 需要先准备仓库。Backend 创建、Worker 调度及底层资源回收�
 参数的完整说明集中在 SDK，不在每个数据集复制一份字段表：
 
 - [`TaskSpec`、`Environment`](../../python/uenv_sdk/src/uenv/sdk/__init__.py)：字段来源、类型、用途，以及哪些方法必须实现、哪些可选。
-- [`Session`](../../python/uenv_sdk/src/uenv/sdk/session.py)：`self.session` 可调用的命令执行和工作区文件读写接口。
+- [`Workspace`](../../python/uenv_sdk/src/uenv/sdk/session.py)：`self.workspace` 可调用的命令执行和工作区文件读写接口。
 - 本包 `models.py`：`task.input` 的具体业务字段。它已经还原为该模型对象，不需要处理传输层的 `schema_ref/data`。
 
 创建环境的调用只有一处：Worker 执行 `environment_class(session=session, artifacts=artifacts)`。
@@ -58,12 +58,12 @@ SWE 需要先准备仓库。Backend 创建、Worker 调度及底层资源回收�
 
 | 内容 | 唯一入口 | 用途 |
 |---|---|---|
-| 工作区执行能力 | 创建时注入的 `self.session` | 执行命令、读写工作区 |
+| 工作区执行能力 | 创建时注入的 `self.workspace` | 执行命令、读写工作区 |
 | 系统文件访问 | 创建时注入的 `self.artifacts` | 按引用读取公开材料、保存文件 |
 | 本次任务 | `reset` 的 `task` | 读取 `task.input` 中的题目 |
 | 本次随机种子 | `reset` 的关键字参数 `seed` | 作者按需初始化随机数发生器 |
 
-`self.session.run(argv)` 自动沿用当前生命周期调用的剩余预算；可指定更短的
+`self.workspace.run(argv)` 自动沿用当前生命周期调用的剩余预算；可指定更短的
 `timeout_ms`，但不能延长系统限制。Worker 每次调用重新绑定预算，结束后移除，
 不会在环境对象上保存过期截止时间。输入/输出 schema 校验仍在 Worker；取消及失控进程回收
 仍由 Runtime/Backend 负责。工具函数和 Agent 使用各自原有接口，不重新定义环境初始化路径。
@@ -74,7 +74,7 @@ flowchart TD
   B --> C[创建实例：注入 session、artifacts]
   C --> D[EnvironmentHost.reset：校验任务、绑定本次超时预算]
   D --> E[数据集 Environment.reset：接收 task 和 seed]
-  E --> F[按需使用 self.session 和 self.artifacts 准备任务]
+  E --> F[按需使用 self.workspace 和 self.artifacts 准备任务]
   F --> G[返回 Observation，Worker 校验]
 ```
 
@@ -99,19 +99,20 @@ DSCodeBench 在 normalize 内转换原始 test_script、ground_truth_code；已�
 
 作者实现 `score(self, request: ScoreInput) -> ScoreResult`，根据任务、回答、私有材料和可选轨迹计算分数。系统维护评分状态与错误字段；发生执行异常时抛出，正常零分仍返回有效 `ScoreResult`。
 
-简单数学或分类任务直接比较回答。需要执行程序时，使用 `with self.sandbox() as sandbox:`；`write_file` 准备输入，`run` 执行命令，`read_file` 读取输出，`export_file` 保存证据并返回 `ArtifactRef`。同一个 sandbox 内的命令共用环境；退出上下文时回收，导出的文件保留。需要读取交互完成后的仓库时，使用 `copy_task_workspace=True` 创建副本。
 
 `self.read_artifact(ref)` 读取本次评分获授权的文件；`self.read_trajectory(request)` 读取评分前记录的事件。过程奖励通过同一个 `ScoreResult.generation_rewards` 返回。
+
+工作区统一提供 `read_file`、`write_file`、`run` 和 `export_file`。Environment 和 Scorer 均使用 `self.workspace`，由系统提供各自独立的工作区；评分工作区按需创建并在评分结束时回收。SWE 从原始材料准备仓库后应用最终补丁；DSCodeBench 分别执行参考程序与候选程序。
 
 ## 隔离评分
 
 调用链为：
 
 ```text
-Scorer.score → SDK ScoringSandbox → Worker ScorerHost
+Scorer.score → SDK RemoteWorkspace → Worker ScorerHost
             → Runtime 预算与文件权限校验 → RoleBackend
             → LinuxBackend 创建 Process/Docker/Podman 评分环境
-            → ScoringSandboxHost / SandboxSession 执行命令
+            → RemoteWorkspaceHost / SandboxWorkspace 执行命令
 ```
 
 评分判断留在数据集 Scorer；Runtime 不读取数据集专有的测试计划，也不根据数据集名称分支。评分环境只收到作者显式写入的文件和可选工作区副本。私有材料不自动传给候选程序，候选程序不能直接决定最终奖励。
@@ -120,7 +121,7 @@ SWE 的 Dataset Adapter 提供命令与材料，Environment 准备仓库，Score
 
 这些数据集仍使用 `EvaluationPlan` 描述自己的测试命令和预算，由各自 Scorer 消费。其他数据集无需声明此结构即可使用 sandbox。实际执行受任务剩余预算与资源约束限制。
 
-文件读写按 256 KiB 分块传输，单文件最多 64 MiB；命令输出沿用 Session 的上限。目录与文件访问拒绝越界、符号链接、硬链接和特殊文件。候选数据不使用 pickle 反序列化。
+文件读写按 256 KiB 分块传输，单文件最多 64 MiB；命令输出沿用 Workspace 的上限。目录与文件访问拒绝越界、符号链接、硬链接和特殊文件。候选数据不使用 pickle 反序列化。
 
 新增数据集只需编写、校验并发布本包，沿用统一安装与执行流程，无需修改 Server 或 Worker。完整代码示例见[接入新的数据集](../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#section-4-1-6)。
 

@@ -1896,7 +1896,7 @@ class UnifiedServices(unittest.TestCase):
                             report["tests_passed"], 0 if forged_grade else 20
                         )
                     else:
-                        self.assertTrue(report["candidate_read_only"])
+                        self.assertTrue(report["candidate_unmounted"])
                         self.assertTrue(report["private_workspace"])
                     self.assertNotIn("scorer-only", json.dumps(calls))
                     self.assertEqual(result["score"]["status"], "ok")

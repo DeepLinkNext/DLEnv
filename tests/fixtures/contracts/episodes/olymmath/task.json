@@ -1,6 +1,5 @@
 {
   "schema_version": "vnext.3",
-  "task_id": "olymmath/demo-olymmath",
   "dataset": {
     "id": "olymmath",
     "revision": "synthetic-design-fixture-v1",

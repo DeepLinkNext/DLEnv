@@ -102,7 +102,8 @@ class ProcessScorer(Scorer):
 def generation_event():
     return dict(
         schema_version="vnext.3", event_id="event-0", run_id="run-1",
-        episode_id="episode-1", attempt_id=1, task_id="task-1",
+        episode_id="episode-1", attempt_id=1, sample_id="qa-1",
+        dataset=dict(id="example", revision="v1", split="test", subset=""),
         sequence=0, occurred_at_ms=1, kind="generation",
         payload=dict(generation_id="gen-1", model_id="example-model", source="real",
                      messages=[dict(role="user", content=[dict(kind="text", text="2+3?")])],
@@ -127,9 +128,9 @@ class AuthoringTests(unittest.TestCase):
             adapter.bind_preparation(upload_file=lambda path, *, media_type:
                 store.put_bytes((base / path).read_bytes(), media_type))
             sample = adapter.normalize(next(iter(adapter.read_rows(path))))
-            task = TaskSpec("task-1", dict(id="example", revision="v1", split="test", subset=""),
+            task = TaskSpec(dict(id="example", revision="v1", split="test", subset=""),
                             sample.sample_id, sample.input, sample.runtime)
-            environment = AttachmentEnvironment(session=None, artifacts=store)
+            environment = AttachmentEnvironment(workspace=None, artifacts=store)
             observation = environment.reset(task, seed=0)
             self.assertEqual(observation.content, [dict(kind="text", text="Solve"),
                                                    dict(kind="text", text="2 + 3")])
@@ -146,9 +147,9 @@ class AuthoringTests(unittest.TestCase):
     def test_process_rewards_use_recorded_generation_ids(self):
         event = generation_event()
         SchemaRegistry.bundled().validate("TrajectoryEvent", event)
-        scorer = ProcessScorer(sandbox=None, read_artifact=None, read_trajectory=lambda _: [event])
+        scorer = ProcessScorer(workspace=None, workspace_factory=None, read_artifact=None, read_trajectory=lambda _: [event])
         private = PrivateData(answer="5", tests={})
-        task = TaskSpec("task-1", {}, "qa-1", PublicInput(instruction="Solve", document={}))
+        task = TaskSpec({}, "qa-1", PublicInput(instruction="Solve", document={}))
         request = ScoreInput(task, [dict(kind="text", text="5")], {}, private_data=private)
         score = scorer.score(request)
         self.assertEqual(score.reward, 1.0)
@@ -160,7 +161,7 @@ class AuthoringTests(unittest.TestCase):
             scorer.score(request)
         def failed_read(_):
             raise ValueError("Cannot read trajectory")
-        scorer = ProcessScorer(sandbox=None, read_artifact=None, read_trajectory=failed_read)
+        scorer = ProcessScorer(workspace=None, workspace_factory=None, read_artifact=None, read_trajectory=failed_read)
         with self.assertRaisesRegex(ValueError, "Cannot read trajectory"):
             scorer.score(request)
 
@@ -184,14 +185,15 @@ class AuthoringTests(unittest.TestCase):
                 files.clear()
                 return {}
             raise AssertionError(operation)
-        scorer = ProcessScorer(sandbox=sandbox_operation, read_artifact=store.read_artifact,
-                               read_trajectory=lambda _: [])
-        with scorer.sandbox() as sandbox:
-            sandbox.write_file("candidate.py", b"print(5)")
-            result = sandbox.run(["python3", "candidate.py"])
+        from uenv.sdk.workspace import RemoteWorkspace
+        with RemoteWorkspace(sandbox_operation) as workspace:
+            scorer = ProcessScorer(workspace=workspace, workspace_factory=sandbox_operation,
+                                   read_artifact=store.read_artifact, read_trajectory=lambda _: [])
+            scorer.workspace.write_file("candidate.py", b"print(5)")
+            result = scorer.workspace.run(["python3", "candidate.py"])
             self.assertEqual(result, dict(exit_code=0, stdout=b"5\n", stderr=b""))
-            sandbox.write_file("report.txt", result["stdout"])
-            reference = sandbox.export_file("report.txt", media_type="text/plain")
+            scorer.workspace.write_file("report.txt", result["stdout"])
+            reference = scorer.workspace.export_file("report.txt", media_type="text/plain")
         score = ScoreResult(reward=1.0, evidence=[reference])
         self.assertEqual(scorer.read_artifact(score.evidence[0]), b"5\n")
         self.assertEqual(calls, ["open", "write", "run", "write", "export", "close"])

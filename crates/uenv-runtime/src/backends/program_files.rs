@@ -29,13 +29,13 @@ fn parent(root: &Path, name: &str) -> Result<(File, std::ffi::OsString)> {
     let path = Path::new(name);
     let path = if path.is_absolute() {
         path.strip_prefix("/workspace")
-            .map_err(|_| ControlError::new("SANDBOX_PATH_OUTSIDE_WORKSPACE"))?
+            .map_err(|_| ControlError::new("WORKSPACE_PATH_OUTSIDE_ROOT"))?
     } else {
         path
     };
     let parts: Vec<_> = path.components().collect();
     if parts.is_empty() || parts.iter().any(|p| !matches!(p, Component::Normal(_))) {
-        return Err(ControlError::new("SANDBOX_PATH_OUTSIDE_WORKSPACE"));
+        return Err(ControlError::new("WORKSPACE_PATH_OUTSIDE_ROOT"));
     }
     let mut dir = directory(root)?;
     for part in &parts[..parts.len() - 1] {
@@ -46,10 +46,10 @@ fn parent(root: &Path, name: &str) -> Result<(File, std::ffi::OsString)> {
 fn regular(file: &File) -> Result<u64> {
     let meta = file.metadata().map_err(io_error)?;
     if !meta.is_file() || meta.nlink() != 1 {
-        return Err(ControlError::new("INVALID_SCORING_FILE"));
+        return Err(ControlError::new("WORKSPACE_REGULAR_FILE_REQUIRED"));
     }
     if meta.len() > FILE_LIMIT {
-        return Err(ControlError::new("SANDBOX_FILE_LIMIT"));
+        return Err(ControlError::new("WORKSPACE_FILE_LIMIT"));
     }
     Ok(meta.len())
 }
@@ -62,7 +62,7 @@ pub fn read_chunk(root: &Path, path: &str, offset: u64) -> Result<Vec<u8>> {
         .map_err(io_error)?;
     let size = regular(&file)?;
     if offset > size {
-        return Err(ControlError::new("INVALID_SCORING_FILE_OFFSET"));
+        return Err(ControlError::new("WORKSPACE_REGULAR_FILE_REQUIRED_OFFSET"));
     }
     file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
     let mut bytes = Vec::new();
@@ -83,7 +83,7 @@ pub fn write_chunk(
             .checked_add(content.len() as u64)
             .is_none_or(|n| n > FILE_LIMIT)
     {
-        return Err(ControlError::new("SANDBOX_FILE_LIMIT"));
+        return Err(ControlError::new("WORKSPACE_FILE_LIMIT"));
     }
     let (parent, name) = parent(root, path)?;
     let mut file = OpenOptions::new()
@@ -103,7 +103,7 @@ pub fn write_chunk(
         }
         file.set_len(0).map_err(io_error)?;
     } else if offset != size {
-        return Err(ControlError::new("INVALID_SCORING_FILE_OFFSET"));
+        return Err(ControlError::new("WORKSPACE_REGULAR_FILE_REQUIRED_OFFSET"));
     }
     file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
     file.write_all(content).map_err(io_error)

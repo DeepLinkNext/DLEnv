@@ -166,7 +166,7 @@ fn failed_cleanup_retains_reservation_across_restart_and_reregistration() {
     register(&mut repo, &plans[0], "w1", 4, now);
     let first = reserve(&mut repo, "e-0", now).unwrap();
     assert!(reserve(&mut repo, "e-1", now).is_none());
-    let result = json!({"run_id":plans[0]["run_id"],"episode_id":"e-0","attempt_id":1,"task_id":plans[0]["task"]["task_id"],"execution_status":"timeout","cleanup_status":"failed","finished_at_ms":now+1,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+    let result = json!({"run_id":plans[0]["run_id"],"episode_id":"e-0","attempt_id":1,"dataset":plans[0]["task"]["dataset"],"sample_id":plans[0]["task"]["sample_id"],"execution_status":"timeout","cleanup_status":"failed","finished_at_ms":now+1,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
     repo.accept_result(
         &json!({"lease":first["lease"],"result":result}),
         &schema(),

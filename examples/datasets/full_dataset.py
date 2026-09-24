@@ -126,7 +126,6 @@ def prepare(args):
                     raise ValueError("Source sample has no official split: " + sample_id)
                 for name in destinations:
                     task["dataset"] = publications[name]["dataset"]
-                    task["task_id"] = "sha256:" + hashlib.sha256(canonical_bytes([task["dataset"], sample_id])).hexdigest()
                     streams[name].write(json.dumps(sample, ensure_ascii=False) + "\n")
                     counts[name] += 1
                 count += 1

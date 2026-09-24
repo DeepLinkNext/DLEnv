@@ -226,7 +226,7 @@ class ExtensionExamplesTests(unittest.TestCase):
         generations = [{"generation_id": "g1", "input_token_ids": [1], "output_token_ids": [2, 3],
                         "output_logprobs": [-0.1, -0.2], "loss_mask": [1, 0],
                         "policy_version": "policy-4", "parameter_version": 4}]
-        result = {"episode_id": "e", "task_id": "t", "score": {"reward": 0.5, "status": "ok"}}
+        result = {"episode_id": "e", "sample_id": "t", "dataset": {"id": "example", "revision": "v1", "split": "test", "subset": ""}, "score": {"reward": 0.5, "status": "ok"}}
         output = module.to_framework_output(result, generations)
         self.assertEqual(output.reward, 0.5)
         self.assertEqual(output.generations[0].loss_mask, [1, 0])
@@ -236,6 +236,50 @@ class ExtensionExamplesTests(unittest.TestCase):
 
 
 class FrameworkLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exported_training_input_loads_hub_metadata_before_submission(self):
+        from copy import deepcopy
+        import yaml
+        from uenv.bridge import UEnvClient
+        from uenv.bridge.training_data import prepare_training
+        from uenv.sdk.package_release import build_release
+        from tests.dataset_fixtures import publication_hub
+
+        binary = Path(os.environ.get('UENV_SERVICE_BIN_DIR', ROOT/'target/debug'))/'uenv-hub'
+        if not binary.is_file():
+            self.skipTest('Requires actual isolated Hub binary')
+        module = load('examples/framework/adapter.py')
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            with publication_hub(root, binary) as hub:
+                component=build_release(ROOT/'packages/agents/plain_agent',root/'plain')
+                hub.publish_package(root/'plain',component)
+                raw=root/'raw.jsonl';raw.write_text('{"id":"one","question":"2+3?","answer":"#### 5"}\n')
+                dataset={'id':'framework-test','revision':'v1','split':'train','subset':''}
+                hub.publish_dataset(ROOT/'packages/datasets/gsm8k',dataset,raw)
+                connection=root/'client.yaml'
+                connection.write_text(yaml.safe_dump({'server':'http://127.0.0.1:1','hub':hub.origin.geturl()}))
+                run=yaml.safe_load((ROOT/'examples/datasets/gsm8k/train.yaml').read_text())
+                run['dataset']=dataset
+                run_file=root/'train.yaml';run_file.write_text(yaml.safe_dump(run))
+                exported=root/'input'
+                prepare_training(run_file,exported,config=connection)
+                rows=[json.loads(line) for line in (exported/'samples.jsonl').read_text().splitlines()]
+                # Only the Server boundary is replaced. Export, Hub schema lookup,
+                # immutable sample validation and model gateway use real code.
+                with patch.object(UEnvClient,'submit_prepared',return_value={}) as submit, \
+                     patch.object(UEnvClient,'training_results',return_value=iter(())):
+                    result=await module.sample_batch(rows,lambda request:None,{},
+                        run_file=exported/'train.yaml',client_config=connection,port=0)
+                    self.assertEqual(result,[])
+                    prepared=submit.call_args.args[0]
+                    self.assertEqual(prepared['episodes'][0]['task'],rows[0]['task'])
+                    submit.reset_mock()
+                    invalid=deepcopy(rows);invalid[0]['private_data']['data']['answer']='changed'
+                    with self.assertRaisesRegex(ValueError,'DATASET_SAMPLE_MISMATCH'):
+                        await module.sample_batch(invalid,lambda request:None,{},
+                            run_file=exported/'train.yaml',client_config=connection,port=0)
+                    submit.assert_not_called()
+
     async def test_documented_local_http_and_remote_tls_boundary(self):
         from uenv.bridge.model_gateway import ModelGateway
         gateway = ModelGateway(lambda request: None)

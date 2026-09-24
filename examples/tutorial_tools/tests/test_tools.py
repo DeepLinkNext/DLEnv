@@ -33,7 +33,7 @@ class TutorialToolsTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "notes.txt").write_bytes("本题只处理整数。".encode("utf-8"))
-            context = SimpleNamespace(session=SimpleNamespace(
+            context = SimpleNamespace(workspace=SimpleNamespace(
                 read_file=lambda path: (root / path).read_bytes()))
             result = asyncio.run(read_text.execute({"path": "notes.txt"}, context))
             self.assertEqual(result, Observation('本题只处理整数。'))
@@ -41,7 +41,7 @@ class TutorialToolsTests(unittest.TestCase):
     def test_missing_file_is_not_reported_as_success(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            context = SimpleNamespace(session=SimpleNamespace(
+            context = SimpleNamespace(workspace=SimpleNamespace(
                 read_file=lambda path: (root / path).read_bytes()))
             with self.assertRaises(FileNotFoundError):
                 asyncio.run(read_text.execute({"path": "missing.txt"}, context))

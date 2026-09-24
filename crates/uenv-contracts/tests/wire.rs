@@ -75,7 +75,7 @@ fn execution_plan_digest_survives_protobuf_roundtrip() {
 
 #[test]
 fn result_contract_compiles() {
-    let result = json!({"run_id":"run","episode_id":"episode","attempt_id":1,"task_id":"task","execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":1,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+    let result = json!({"run_id":"run","episode_id":"episode","attempt_id":1,"sample_id":"task","dataset":{"id":"example","revision":"v1","split":"test","subset":""},"execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":1,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
     ContractSchema::bundled()
         .validate("EpisodeResult", &result)
         .unwrap();
@@ -96,7 +96,7 @@ fn every_core_schema_compiles() {
 #[test]
 fn optional_lists_preserve_absence_empty_and_values() {
     let schema = ContractSchema::bundled();
-    let mut result = json!({"run_id":"run","episode_id":"episode","attempt_id":1,"task_id":"task","execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":1,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+    let mut result = json!({"run_id":"run","episode_id":"episode","attempt_id":1,"sample_id":"task","dataset":{"id":"example","revision":"v1","split":"test","subset":""},"execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":1,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
     for answer in [
         None,
         Some(json!([])),

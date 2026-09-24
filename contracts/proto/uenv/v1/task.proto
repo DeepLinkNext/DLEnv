@@ -21,7 +21,8 @@ message RuntimeSpec {
 message TaskSpec {
   option (message_rule) = "{\"description\":\"【功能：公开任务输入】唯一公开任务定义；可传给 Environment/Agent；不含评分材料及引用；runtime 仅声明样本运行资源候选，不选择后端\",\"additionalProperties\":false}";
   optional bytes schema_version = 1 [(json_value) = true, json_name = "schema_version", (required) = true, (field_rule) = "{\"const\":\"vnext.3\",\"description\":\"【功能：公开任务输入】契约版本\"}"];
-  optional string task_id = 2 [json_name = "task_id", (required) = true, (field_rule) = "{\"description\":\"【功能：公开任务输入】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
+  reserved 2;
+  reserved "task_id";
   optional DatasetRef dataset = 3 [json_name = "dataset", (required) = true, (field_rule) = "{\"description\":\"【功能：公开任务输入】DatasetAdapter 填写样本所属数据集版本；Server 和 Worker 用它校验任务与所选数据集包一致\"}"];
   optional string sample_id = 4 [json_name = "sample_id", (required) = true, (field_rule) = "{\"description\":\"【功能：公开任务输入】数据集内稳定样本 ID\"}"];
   optional TypedConfig input = 5 [json_name = "input", (required) = true, (field_rule) = "{\"description\":\"【功能：公开任务输入】公开业务字段，必须由 dataset package 声明其 schema\"}"];

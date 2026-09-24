@@ -2,6 +2,7 @@ syntax = "proto3";
 package uenv.v1;
 import "uenv/v1/annotations.proto";
 import "uenv/v1/common.proto";
+import "uenv/v1/task.proto";
 
 // 本文件功能：轨迹：统一记录一次 attempt 的有序事件、分片索引和终态。
 
@@ -18,7 +19,10 @@ message TrajectoryEvent {
   optional string run_id = 3 [json_name = "run_id", (required) = true, (field_rule) = "{\"description\":\"【功能：轨迹事件记录】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string episode_id = 4 [json_name = "episode_id", (required) = true, (field_rule) = "{\"description\":\"【功能：轨迹事件记录】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional int64 attempt_id = 5 [json_name = "attempt_id", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：轨迹事件记录】attempt 身份\"}"];
-  optional string task_id = 6 [json_name = "task_id", (required) = true, (field_rule) = "{\"description\":\"【功能：轨迹事件记录】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
+  reserved 6;
+  reserved "task_id";
+  optional string sample_id = 12 [json_name = "sample_id", (required) = true, (field_rule) = "{\"description\": \"【功能：样本身份关联】数据集内的原始样本编号，与 dataset 共同确定样本\", \"minLength\": 1}"];
+  optional DatasetRef dataset = 13 [json_name = "dataset", (required) = true, (field_rule) = "{\"description\": \"【功能：样本身份关联】样本所属数据集、固定版本、划分及子集\"}"];
   optional int64 sequence = 7 [json_name = "sequence", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：轨迹事件记录】由 Worker 事件收集器分配的连续序号，从 0 开始\"}"];
   optional int64 occurred_at_ms = 8 [json_name = "occurred_at_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：轨迹事件记录】UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟\"}"];
   optional string parent_event_id = 9 [json_name = "parent_event_id", (field_rule) = "{\"description\":\"【功能：轨迹事件记录】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
@@ -32,7 +36,10 @@ message TrajectoryManifest {
   optional string run_id = 2 [json_name = "run_id", (required) = true, (field_rule) = "{\"description\":\"【功能：轨迹分片索引】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string episode_id = 3 [json_name = "episode_id", (required) = true, (field_rule) = "{\"description\":\"【功能：轨迹分片索引】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional int64 attempt_id = 4 [json_name = "attempt_id", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：轨迹分片索引】attempt 身份\"}"];
-  optional string task_id = 5 [json_name = "task_id", (required) = true, (field_rule) = "{\"description\":\"【功能：轨迹分片索引】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
+  reserved 5;
+  reserved "task_id";
+  optional string sample_id = 10 [json_name = "sample_id", (required) = true, (field_rule) = "{\"description\": \"【功能：样本身份关联】数据集内的原始样本编号，与 dataset 共同确定样本\", \"minLength\": 1}"];
+  optional DatasetRef dataset = 11 [json_name = "dataset", (required) = true, (field_rule) = "{\"description\": \"【功能：样本身份关联】样本所属数据集、固定版本、划分及子集\"}"];
   repeated ArtifactRef event_segments = 6 [json_name = "event_segments", (required) = true, (field_rule) = "{\"description\":\"【功能：轨迹分片索引】按 sequence 有序的 JSONL 事件分片\"}"];
   optional int64 event_count = 7 [json_name = "event_count", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：轨迹分片索引】事件总数\"}"];
   optional string trajectory_status = 8 [json_name = "trajectory_status", (required) = true, (field_rule) = "{\"description\":\"【功能：轨迹分片索引】清单所处阶段及最终记录完整性；不表示任务执行成功或失败\",\"enum\":[\"scoring_checkpoint\",\"final_complete\",\"final_partial\"]}"];

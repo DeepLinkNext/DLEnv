@@ -91,7 +91,7 @@ class ClientSettingsTests(unittest.TestCase):
         from types import SimpleNamespace, MethodType
         from uenv.bridge.client import UEnvClient
         prepared = {"batch_id": "batch", "run_spec": {"run_id": "run"}, "episodes": [
-            {"episode_id": str(i), "task": {"task_id": str(i)}} for i in range(2)]}
+            {"episode_id": str(i), "task": {"sample_id": str(i), "dataset": {"id": "example", "revision": "v1", "split": "test", "subset": ""}}} for i in range(2)]}
         submitted, polls = [], []
         def results(*args, **kwargs):
             polls.append(True)
@@ -99,7 +99,7 @@ class ClientSettingsTests(unittest.TestCase):
                 return []
             episode = submitted[-1]["episodes"][0]
             return [{"sequence": 1, "result": {"episode_id": episode["episode_id"],
-                "task_id": episode["task"]["task_id"], "run_id": "run", "execution_status": "completed"}}]
+                "dataset":episode["task"]["dataset"],"sample_id":episode["task"]["sample_id"], "run_id": "run", "execution_status": "completed"}}]
         client = SimpleNamespace(registry=Mock(), submit_prepared=submitted.append, results=results)
         client.iter_results = MethodType(UEnvClient.iter_results, client)
         with patch("uenv.bridge.client.time.monotonic", side_effect=[0, 601, 1202, 1803]), \
@@ -108,6 +108,28 @@ class ClientSettingsTests(unittest.TestCase):
         self.assertEqual(summary["episodes"], 2)
         self.assertEqual(summary["exit_code"], 0)
         self.assertEqual(len(submitted), 2)
+
+    def test_result_reader_keeps_repeated_samples_separate_and_checks_dataset(self):
+        from copy import deepcopy
+        from uenv.bridge.client import UEnvClient
+        dataset = dict(id="example", revision="v1", split="test", subset="")
+        task = dict(dataset=dataset, sample_id="one")
+        prepared = dict(run_spec=dict(run_id="run"), episodes=[
+            dict(episode_id=episode, task=deepcopy(task)) for episode in ("first", "second")])
+        records = [dict(sequence=i, result=dict(run_id="run", episode_id=episode,
+            dataset=deepcopy(dataset), sample_id="one"))
+            for i, episode in enumerate(("first", "second"), 1)]
+        client = Mock()
+        client.results.return_value = records
+        self.assertEqual([r["episode_id"] for r in UEnvClient.iter_results(client, prepared)],
+                         ["first", "second"])
+        for field in ("id", "revision", "split", "subset"):
+            with self.subTest(field=field):
+                wrong = deepcopy(records)
+                wrong[0]["result"]["dataset"][field] = "other"
+                client.results.return_value = wrong
+                with self.assertRaisesRegex(ValueError, "Result identity"):
+                    list(UEnvClient.iter_results(client, prepared))
 
     def test_result_wait_keeps_explicit_timeout_and_interruption(self):
         from types import SimpleNamespace
@@ -222,11 +244,11 @@ class ClientSettingsTests(unittest.TestCase):
         (self.root / "config").mkdir()
         (self.root / "config/evaluation.yaml").write_text("{}")
         prepared = {"batch_id": "batch", "run_spec": {"run_id": "run"},
-                    "episodes": [{"episode_id": "one", "task": {"task_id": "task"}}]}
+                    "episodes": [{"episode_id": "one", "task": {"sample_id": "task", "dataset": {"id": "example", "revision": "v1", "split": "test", "subset": ""}}}]}
         client = Mock()
         client.prepare_hub.return_value = prepared
         client.results.return_value = [{"sequence": 1, "result": {"episode_id": "one",
-            "task_id": "task", "run_id": "run", "execution_status": "completed"}}]
+            "sample_id": "task", "dataset": {"id": "example", "revision": "v1", "split": "test", "subset": ""}, "run_id": "run", "execution_status": "completed"}}]
         client.iter_results = MethodType(UEnvClient.iter_results, client)
         client.evaluate_prepared = lambda request, **kwargs: evaluate_prepared(client, request, **kwargs)
         with patch("uenv.bridge.UEnvClient") as constructor, \
@@ -273,6 +295,81 @@ class InstalledClientConfigurationTests(unittest.TestCase):
                 (commands/'uenv').unlink();(commands/'uenv').write_text('unrelated executable')
                 with self.assertRaises(ValueError):deploy.publish_client_command(home)
                 self.assertEqual((commands/'uenv').read_text(),'unrelated executable')
+
+    def test_shared_command_survives_peer_and_owner_uninstallation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            units = root / 'units'; units.mkdir()
+            commands = root / 'bin'
+
+            def installed(name):
+                home = root / name
+                release = home / 'releases/v1'
+                (release / 'bin').mkdir(parents=True)
+                (release / 'bin/uenv').write_text('#!/bin/sh\nprintf "' + name + '\\n"\n')
+                (release / 'bin/uenv').chmod(0o755)
+                (release / 'venv').mkdir()
+                generation = home / 'generations/first'
+                settings = {'client': {'server': 'http://server:19100', 'hub': 'http://hub:19120'}}
+                with patch.object(deploy, 'load_configurations', return_value=({}, {})):
+                    deploy.build_configuration(home, release, generation, settings, {})
+                deploy.switch_link(home / 'config', generation / 'config')
+                (home / 'current').symlink_to(release)
+                unit = units / ('uenv-' + name + '-worker.service')
+                unit.write_text('[Service]\nEnvironment=UENV_INSTALL_ROOT=' + str(home) + '\n')
+                state = {'active': {'release': str(release)}, 'settings': {'client': {'server': 'server', 'hub': 'hub'}},
+                         'units': {'worker': unit.name}, 'unit_hashes': {unit.name: deploy.file_digest(unit)}}
+                (home / 'deployment-state.json').write_text(json.dumps(state))
+                return home, unit
+
+            first, first_unit = installed('first')
+            second, second_unit = installed('second')
+            third, third_unit = installed('third')
+            import subprocess
+            with patch.object(deploy, 'COMMAND_DIRECTORY', commands), patch.object(deploy, 'UNIT_DIRECTORY', units):
+                for home in (first, second, third, second):
+                    deploy.publish_client_command(home)
+                    deploy.check_client_command(home)
+                self.assertEqual(subprocess.check_output([commands/'uenv'], text=True), 'first\n')
+                # The actual uninstall removes the owning units before commands.
+                second_unit.unlink()
+                deploy.remove_client_command(second)
+                self.assertEqual((commands/'uenv').readlink(), first/'current/bin/uenv')
+                first_unit.unlink()
+                deploy.remove_client_command(first)
+                self.assertEqual(subprocess.check_output([commands/'uenv'], text=True), 'third\n')
+                third_unit.unlink()
+                deploy.remove_client_command(third)
+                self.assertFalse((commands/'uenv').is_symlink())
+                deploy.remove_client_command(third)
+
+    def test_shared_command_does_not_trust_changed_or_missing_installations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); commands=root/'bin'; commands.mkdir()
+            units=root/'units'; units.mkdir()
+            home=root/'owner'; home.mkdir()
+            unit=units/'uenv-owner-worker.service'
+            unit.write_text('[Service]\nEnvironment=UENV_INSTALL_ROOT='+str(home)+'\n')
+            state={'active':None, 'settings':{'client':{}}, 'units':{'worker':unit.name}, 'unit_hashes':{}}
+            (home/'deployment-state.json').write_text(json.dumps(state))
+            entry=commands/'uenv'; entry.symlink_to(home/'current/bin/uenv')
+            with patch.object(deploy,'COMMAND_DIRECTORY',commands), patch.object(deploy,'UNIT_DIRECTORY',units):
+                with self.assertRaisesRegex(ValueError,'Existing command retained'):
+                    deploy.publish_client_command(root/'new')
+                deploy.remove_client_command(root/'new')
+                self.assertEqual(entry.readlink(),home/'current/bin/uenv')
+                release=home/'releases/v1';(release/'bin').mkdir(parents=True)
+                (release/'bin/uenv').write_text('client')
+                (release/'venv').mkdir()
+                (release/'venv/uenv-client.yaml').write_text('server: http://server\nhub: http://hub\n')
+                (home/'current').symlink_to(release)
+                state.update(active={'release':str(release)},settings={'client':{'server':'server','hub':'hub'}},
+                             unit_hashes={unit.name:deploy.file_digest(unit)})
+                (home/'deployment-state.json').write_text(json.dumps(state))
+                deploy.publish_client_command(root/'new')
+                unit.write_text(unit.read_text()+'# edited outside the installer\n')
+                with self.assertRaisesRegex(ValueError,'Existing command retained'):
+                    deploy.publish_client_command(root/'new')
 
 
 if __name__ == '__main__': unittest.main()

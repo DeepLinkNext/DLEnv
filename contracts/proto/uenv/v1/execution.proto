@@ -77,7 +77,10 @@ message EpisodeResult {
   optional string run_id = 1 [json_name = "run_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string episode_id = 2 [json_name = "episode_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional int64 attempt_id = 3 [json_name = "attempt_id", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 返回 episode 结果】有效 attempt\"}"];
-  optional string task_id = 4 [json_name = "task_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
+  reserved 4;
+  reserved "task_id";
+  optional string sample_id = 15 [json_name = "sample_id", (required) = true, (field_rule) = "{\"description\": \"【功能：样本身份关联】数据集内的原始样本编号，与 dataset 共同确定样本\", \"minLength\": 1}"];
+  optional DatasetRef dataset = 16 [json_name = "dataset", (required) = true, (field_rule) = "{\"description\": \"【功能：样本身份关联】样本所属数据集、固定版本、划分及子集\"}"];
   optional string execution_status = 5 [json_name = "execution_status", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】执行是否完成\",\"enum\":[\"completed\",\"failed\",\"timeout\",\"cancelled\"]}"];
   optional ScoreResult score = 6 [json_name = "score", (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】仅实际评分时产生；无评分省略，Server 结合 ExecutionPlan 校验应有评分，不能伪造零分\"}"];
   optional bytes final_answer = 7 [(json_value) = true, json_name = "final_answer", (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空，例如仅按交互轨迹评分，不自动提取最后一次模型响应或工作区修改\",\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/ContentPart\"}}"];

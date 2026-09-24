@@ -47,7 +47,7 @@ def export_results(client, results, output, *, attachments=False):
         directory.mkdir(mode=0o700)
         write(directory / "result.json", result)
         entry = {"directory": directory.name,
-                 "identity": {k: result[k] for k in ("run_id", "episode_id", "attempt_id", "task_id")},
+                 "identity": {k: result[k] for k in ("run_id", "episode_id", "attempt_id", "dataset", "sample_id")},
                  "files": [], "errors": []}
         report["episodes"].append(entry)
         try:

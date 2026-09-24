@@ -253,7 +253,8 @@ impl<'a> EpisodeSupervisor<'a> {
             ("run_id".to_owned(), plan["run_id"].clone()),
             ("episode_id".to_owned(), plan["episode_id"].clone()),
             ("attempt_id".to_owned(), plan["attempt_id"].clone()),
-            ("task_id".to_owned(), plan["task"]["task_id"].clone()),
+            ("dataset".to_owned(), plan["task"]["dataset"].clone()),
+            ("sample_id".to_owned(), plan["task"]["sample_id"].clone()),
             (
                 "execution_status".to_owned(),
                 Value::String(execution_status.to_owned()),

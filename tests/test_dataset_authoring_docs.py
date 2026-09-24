@@ -36,9 +36,9 @@ class DatasetAuthoringDocTests(unittest.TestCase):
         scope = dict(Scorer=Scorer, ScoreResult=ScoreResult)
         exec("class DocumentedScorer(Scorer):\n    def score(self, request):\n"
              + textwrap.indent(code, "        "), scope)
-        scorer = scope["DocumentedScorer"](sandbox=None, read_artifact=None,
+        scorer = scope["DocumentedScorer"](workspace=None, workspace_factory=None, read_artifact=None,
                                              read_trajectory=lambda _: [event])
-        task = TaskSpec("task-1", {}, "qa-1", TutorialInput(instruction="2+3?"))
+        task = TaskSpec({}, "qa-1", TutorialInput(instruction="2+3?"))
         request = ScoreInput(task, event["payload"]["response"], {},
                              private_data=TutorialPrivateData(answer="5"))
         result = scorer.score(request)

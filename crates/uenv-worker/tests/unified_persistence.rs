@@ -46,7 +46,7 @@ fn files_and_spool_survive_reopen_and_preserve_sequence_gaps() {
     let plan = fixture("execution_plan");
     let root = temp.path().join("spool");
     let mut spool = EventSpool::open(&root, &plan).unwrap();
-    let event = |sequence| json!({"sequence":sequence,"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"task_id":plan["task"]["task_id"]});
+    let event = |sequence| json!({"sequence":sequence,"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"]});
     spool.reserve(0).unwrap();
     spool.append(&event(0)).unwrap();
     spool.reserve(1).unwrap(); // Process died after reservation, before event.
@@ -244,7 +244,7 @@ fn late_owned_report_survives_cancel_race_and_outbox_replay() {
     let dispatch = server.dispatch(id, &worker, 1, now, 100).unwrap();
     let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
     assert!(ledger.claim(&dispatch, &schema, "w1", 1, now, 1).unwrap());
-    let result = json!({"run_id":run,"episode_id":id,"attempt_id":1,"task_id":plan["task"]["task_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now+200,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":5}});
+    let result = json!({"run_id":run,"episode_id":id,"attempt_id":1,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now+200,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":5}});
     ledger.finish(&result, &schema).unwrap();
     let report = ledger.pending_reports().unwrap().remove(0);
     server
@@ -296,7 +296,7 @@ fn prepared_completion_survives_crash_on_either_side_of_terminal_write() {
         let root = uenv_worker::application::recovery::spool_directory(&temp.path().join("files"))
             .unwrap();
         let spool = EventSpool::open(&root, &plan).unwrap();
-        let result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":1,"task_id":plan["task"]["task_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now+10,"usage":usage});
+        let result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":1,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now+10,"usage":usage});
         spool.prepare_result(&result, true).unwrap();
         if terminal_written {
             let mut trace = TrajectoryWriter::recover_partial(&plan, &schema, &root).unwrap();

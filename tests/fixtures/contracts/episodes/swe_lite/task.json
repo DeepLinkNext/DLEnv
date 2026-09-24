@@ -1,6 +1,5 @@
 {
   "schema_version": "vnext.3",
-  "task_id": "swe-lite/demo-swe_lite",
   "dataset": {
     "id": "swe-lite",
     "revision": "synthetic-design-fixture-v1",

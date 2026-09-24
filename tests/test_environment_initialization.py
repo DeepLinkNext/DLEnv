@@ -17,10 +17,10 @@ class EnvironmentInitializationTests(unittest.TestCase):
     def initialize(self, name, inputs, workspace, artifacts=None):
         package = load_package(ROOT / "packages/datasets" / name)
         validate_author_package(package)
-        task = TaskSpec("task", {"id": name}, "sample", package["input_model"](**inputs))
+        task = TaskSpec({"id": name}, "sample", package["input_model"](**inputs))
         session = SandboxSession({"session_id": name}, workspace)
         self.addCleanup(session.freeze_tools)
-        environment = package["environment"](session=session, artifacts=artifacts)
+        environment = package["environment"](workspace=session, artifacts=artifacts)
         with environment_operation(10000):
             result = environment.reset(task, seed=42)
         self.assertIsInstance(result, Observation)

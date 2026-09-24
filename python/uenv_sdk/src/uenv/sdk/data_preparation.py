@@ -52,7 +52,6 @@ def normalize_rows(
             public = model_to_envelope(prepared.input)
             task = {
                 "schema_version": "vnext.3",
-                "task_id": _digest([dataset, prepared.sample_id]),
                 "dataset": deepcopy(dataset),
                 "sample_id": prepared.sample_id,
                 "input": public,

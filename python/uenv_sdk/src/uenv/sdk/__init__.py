@@ -4,7 +4,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import dataclass, field, fields
-from typing import Callable, Iterable
+from typing import BinaryIO, Callable, Iterable
 import json
 import hashlib
 import warnings
@@ -21,7 +21,7 @@ from .modeling import (
     model_to_envelope,
 )
 from .schema_registry import SchemaRegistry
-from .session import ArtifactStore, CommandResult, ScoringSandbox, Session
+from .workspace import ArtifactStore, CommandResult, RemoteWorkspace, Workspace
 from .public_types import (
     ArtifactRef as ArtifactReference, ContentPart as ContentItem, DatasetRef,
     RuntimeSpec, TrajectoryEvent, GenerationEvent, Metric, ScoreResultGenerationRewardsItem as GenerationReward,
@@ -62,8 +62,6 @@ class TaskSpec:
     # 把它当作只读任务输入使用；标准答案、隐藏测试等 private_data 不在这里。
     # 最常用的是 task.input；其具体类型由本数据集 models.py 的公开输入模型决定。
 
-    # 系统生成的任务标识，供追踪和关联使用；不是一次执行的 episode_id。
-    task_id: str
     # 数据来源标识：id（数据集 ID）、revision（固定数据版本）、split（划分）、
     # subset（子集，未指定时为空字符串）。由准备流程传入，不在 reset 中重新选择。
     dataset: DatasetRef
@@ -79,7 +77,6 @@ class TaskSpec:
 
 def task_from_wire(value: dict, input_model: type[UEnvModel]) -> TaskSpec:
     return TaskSpec(
-        task_id=value["task_id"],
         dataset=deepcopy(value["dataset"]),
         sample_id=value["sample_id"],
         input=model_from_envelope(input_model, value["input"]),
@@ -168,12 +165,12 @@ class Observation:
 
 
 class Environment(ABC):
-    def __init__(self, *, session: Session, artifacts: ArtifactStore):
+    def __init__(self, *, workspace: Workspace, artifacts: ArtifactStore):
         # 系统创建环境时提供执行能力；每道任务的数据在 reset(task, seed=...) 中传入。
         # 这里不保存 task、seed 或截止时间；它们属于每一次调用。
         # 已准备好的工作区接口：workspace、read_file、write_file、run。
         # 它操作当前后端内的任务工作区，不负责选择或创建容器。
-        self.session = session
+        self.workspace = workspace
         # 系统管理的文件引用：read_artifact(ref)、copy_artifact(ref, output)、
         # put_bytes(content, media_type)。只允许访问本任务公开材料，不含私有答案。
         self.artifacts = artifacts
@@ -182,8 +179,8 @@ class Environment(ABC):
     def reset(self, task: TaskSpec, *, seed: int) -> Observation:
         """Initialize this task and return the Agent's first observation."""
         # 【必须实现】task.input 是本数据集公开输入模型；seed 是本次随机种子。
-        # 纯问答返回题目；需准备工作区时调用 self.session / self.artifacts。
-        # self.session.run(argv) 自动使用本次调用剩余预算，不要求作者计算截止时间。
+        # 纯问答返回题目；需准备工作区时调用 self.workspace / self.artifacts。
+        # self.workspace.run(argv) 自动使用本次调用剩余预算，不要求作者计算截止时间。
         # Worker 负责输入/输出校验和运行限制；这里不调用模型、评分或调度后端。
 
     def close(self):
@@ -347,32 +344,40 @@ class Scorer(ABC):
     def __init__(
         self,
         *,
-        sandbox: Callable,
+        workspace: Workspace,
+        workspace_factory: Callable,
         read_artifact: Callable,
         read_trajectory: Callable,
+        copy_artifact: Callable | None = None,
     ):
         # Worker 创建评分器时提供能力；普通作者沿用基类构造函数即可。
         # 这些接口只在本次评分期间有效，不提供 Agent 的可写工作区或容器管理权限。
-        self._sandbox = sandbox
+        self.workspace = workspace
+        self._workspace_factory = workspace_factory
         self._read_artifact = read_artifact
         self._read_trajectory = read_trajectory
+        self._copy_artifact = copy_artifact
 
     @abstractmethod
     def score(self, request: ScoreInput) -> ScoreResult:
-        """Score the submitted answer, state and trajectory using optional reference data."""
+        """Score the submitted answer and trajectory using optional reference data."""
         # 【必须实现】只接收本次评分数据，不再接收系统 context。
         # 简单任务直接比较答案；测试评分或过程评分按需使用下面的系统方法。
         # 超时、取消、协议校验和文件授权由 Worker/Runtime 负责。
 
-    def sandbox(self, *, copy_task_workspace: bool = False) -> ScoringSandbox:
-        """Open an isolated scoring workspace; the Worker owns its lifetime and budget."""
-        if type(copy_task_workspace) is not bool:
-            raise TypeError("copy_task_workspace must be a bool")
-        return ScoringSandbox(self._sandbox, copy_task_workspace)
+    def create_workspace(self) -> RemoteWorkspace:
+        """Create an additional isolated workspace; use self.workspace for ordinary scoring."""
+        return RemoteWorkspace(self._workspace_factory)
 
     def read_artifact(self, reference: ArtifactReference) -> bytes:
         """Read a file authorized for this scoring request, including private material."""
         return self._read_artifact(reference)
+
+    def copy_artifact(self, reference: ArtifactReference, output: BinaryIO) -> None:
+        """Stream an authorized artifact to a binary writer without exposing private files."""
+        if self._copy_artifact is None:
+            raise RuntimeError("SCORER_ARTIFACT_STREAM_UNAVAILABLE")
+        self._copy_artifact(reference, output)
 
     def read_trajectory(self, request: ScoreInput) -> list[TrajectoryEvent]:
         """Read and validate this task's recorded scoring checkpoint events."""

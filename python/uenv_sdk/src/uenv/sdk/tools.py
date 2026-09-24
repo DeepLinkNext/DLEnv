@@ -15,7 +15,7 @@ from jsonschema import Draft202012Validator
 from . import (
     Observation,
     Environment,
-    Session,
+    Workspace,
     UEnvModel,
     model_json_schema,
 )
@@ -26,7 +26,7 @@ class ToolContext(Protocol):
 
     This structural annotation does not enforce runtime authorization. Custom
     test contexts may provide only the attributes a particular tool consumes.
-    Session and freeze are deliberately absent outside the sandbox scope.
+    Workspace and freeze are deliberately absent outside the sandbox scope.
     """
 
     config: dict
@@ -39,7 +39,7 @@ class ToolContext(Protocol):
 class SandboxToolContext(ToolContext, Protocol):
     """Additional capabilities injected only with a sandbox Environment host."""
 
-    session: Session
+    workspace: Workspace
     freeze: Callable[[], None | Awaitable[None]]
 
 

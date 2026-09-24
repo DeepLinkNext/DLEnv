@@ -39,7 +39,7 @@ class TrainingSampleBuilder:
             or manifest["trajectory_status"] != "final_complete"
         ):
             raise ValueError("TRAINING_EPISODE_INCOMPLETE")
-        keys = ("run_id", "episode_id", "attempt_id", "task_id")
+        keys = ("run_id", "episode_id", "attempt_id", "dataset", "sample_id")
         if any(result[key] != manifest[key] for key in keys):
             raise ValueError("TRAINING_TRAJECTORY_IDENTITY_MISMATCH")
         score = result.get("score", {})

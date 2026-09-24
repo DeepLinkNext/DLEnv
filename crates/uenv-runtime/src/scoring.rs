@@ -100,7 +100,8 @@ impl ScoringContext for BackendScoringContext<'_> {
                 .map_err(|_| ControlError::new("INVALID_SCORING_TRAJECTORY"))?;
             ContractSchema::bundled().validate_shape("TrajectoryManifest", &manifest)?;
             if manifest["trajectory_status"] != "scoring_checkpoint"
-                || manifest.get("task_id") != self.score_input.pointer("/task/task_id")
+                || manifest.get("sample_id") != self.score_input.pointer("/task/sample_id")
+                || manifest.get("dataset") != self.score_input.pointer("/task/dataset")
             {
                 return Err(ControlError::new("SCORING_TRAJECTORY_IDENTITY_MISMATCH"));
             }
@@ -281,7 +282,8 @@ fn validate_generation_rewards(
         .map_err(|_| ControlError::new("INVALID_SCORING_TRAJECTORY"))?;
     schema.validate_shape("TrajectoryManifest", &manifest)?;
     if manifest["trajectory_status"] != "scoring_checkpoint"
-        || manifest.get("task_id") != request.pointer("/task/task_id")
+        || manifest.get("sample_id") != request.pointer("/task/sample_id")
+        || manifest.get("dataset") != request.pointer("/task/dataset")
     {
         return Err(ControlError::new("SCORING_TRAJECTORY_IDENTITY_MISMATCH"));
     }
@@ -298,7 +300,7 @@ fn validate_generation_rewards(
             let event: Value = serde_json::from_str(line)
                 .map_err(|_| ControlError::new("INVALID_SCORING_TRAJECTORY"))?;
             schema.validate_shape("TrajectoryEvent", &event)?;
-            for field in ["run_id", "episode_id", "attempt_id", "task_id"] {
+            for field in ["run_id", "episode_id", "attempt_id", "dataset", "sample_id"] {
                 if event.get(field) != manifest.get(field) {
                     return Err(ControlError::new("SCORING_TRAJECTORY_IDENTITY_MISMATCH"));
                 }

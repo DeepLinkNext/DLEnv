@@ -11,7 +11,7 @@ class TrajectoryReaderTests(unittest.TestCase):
     def setUp(self):
         self.registry = SchemaRegistry.bundled()
         self.files = {}
-        self.identity = dict(run_id='run', episode_id='episode', attempt_id=1, task_id='task')
+        self.identity = dict(run_id='run', episode_id='episode', attempt_id=1, sample_id='task', dataset=dict(id='example', revision='v1', split='test', subset=''))
         self.events = [dict(self.identity, schema_version='vnext.3', event_id='event-0', sequence=0,
             occurred_at_ms=1, kind='terminal', payload={'execution_status':'completed',
                 'usage':dict(generation_count=0, tool_call_count=0, output_token_count=0)})]
@@ -37,6 +37,17 @@ class TrajectoryReaderTests(unittest.TestCase):
         events[0]['sequence'] = 3
         self.assertEqual(self.load(self.manifest(events, trajectory_status='final_partial'))[1][0]['sequence'], 3)
         with self.assertRaises(ValueError): self.load(self.manifest(events))
+
+    def test_same_sample_number_from_another_dataset_is_rejected(self):
+        for field in ('id', 'revision', 'split', 'subset'):
+            with self.subTest(field=field):
+                dataset = dict(self.identity['dataset'], **{field: 'other'})
+                with self.assertRaisesRegex(ValueError, 'identity mismatch'):
+                    self.load(self.manifest(dataset=dataset))
+                events = deepcopy(self.events)
+                events[0]['dataset'] = dataset
+                with self.assertRaisesRegex(ValueError, 'identity mismatch'):
+                    self.load(self.manifest(events))
 
     def test_rejects_wrong_identity_count_kind_and_terminal(self):
         for overrides in [dict(episode_id='other'), dict(event_count=2), dict(trajectory_status='scoring_checkpoint')]:

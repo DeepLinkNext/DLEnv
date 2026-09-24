@@ -1,4 +1,4 @@
-"""Work on the selected Environment workspace through its existing Session."""
+"""Work on the selected Environment workspace through its existing Workspace."""
 
 import json
 from uenv.sdk import Observation
@@ -12,7 +12,7 @@ from uenv.sdk.tools import tool
 )
 def terminal(argv: list[str], cwd: str, *, context) -> Observation:
     """Run an explicit command in the task workspace; use shell -c explicitly if needed."""
-    result = context.session.run(argv, context.remaining_timeout_ms(), cwd=cwd)
+    result = context.workspace.run(argv, context.remaining_timeout_ms(), cwd=cwd)
     return Observation(
         json.dumps(
             {
@@ -31,8 +31,8 @@ def terminal(argv: list[str], cwd: str, *, context) -> Observation:
     required_capabilities=("filesystem.v1",),
 )
 def read_file(path: str, *, context) -> Observation:
-    """Read a UTF-8 text file within the task workspace, up to 1 MiB."""
-    return Observation(content=context.session.read_file(path).decode('utf-8'))
+    """Read a UTF-8 text file within the task workspace, up to 64 MiB."""
+    return Observation(content=context.workspace.read_file(path).decode('utf-8'))
 
 
 @tool(
@@ -42,7 +42,7 @@ def read_file(path: str, *, context) -> Observation:
 )
 def write_file(path: str, content: str, *, context) -> Observation:
     """Replace a UTF-8 file within the task workspace; its parent must exist."""
-    context.session.write_file(path, content.encode("utf-8"))
+    context.workspace.write_file(path, content.encode("utf-8"))
     return Observation(content=[])
 
 
@@ -52,6 +52,6 @@ def write_file(path: str, content: str, *, context) -> Observation:
     required_capabilities=("filesystem.v1",),
 )
 def export_file(path: str, media_type: str, *, context) -> Observation:
-    """Export a workspace file up to 1 MiB as an attempt-owned ArtifactRef."""
-    reference = context.artifacts.put_bytes(context.session.read_file(path), media_type)
+    """Export a workspace file up to 64 MiB as an attempt-owned ArtifactRef."""
+    reference = context.workspace.export_file(path, media_type=media_type)
     return Observation(reference)

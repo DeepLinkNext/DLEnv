@@ -75,7 +75,7 @@ impl EventSpool {
             if record.exists() {
                 if fs::read(record).map_err(io_error)?
                     != canonical_bytes(&json!({
-                        "plan_digest":plan["plan_digest"],"task_id":plan["task"]["task_id"]
+                        "plan_digest":plan["plan_digest"],"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"]
                     }))?
                 {
                     return Err(ControlError::new("SPOOL_PLAN_MISMATCH"));
@@ -108,12 +108,12 @@ impl EventSpool {
         write_immutable(
             &directory.join("plan.json"),
             &canonical_bytes(
-                &json!({"plan_digest":plan["plan_digest"],"task_id":plan["task"]["task_id"]}),
+                &json!({"plan_digest":plan["plan_digest"],"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"]}),
             )?,
         )?;
         Ok(Self {
             root: directory,
-            identity: json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"task_id":plan["task"]["task_id"]}),
+            identity: json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"]}),
         })
     }
     pub fn reserve(&mut self, sequence: u64) -> Result<()> {
@@ -137,7 +137,7 @@ impl EventSpool {
     }
     fn validate_event(&self, event: &Value, sequence: u64) -> Result<()> {
         if u64_field(event, "sequence")? != sequence
-            || ["run_id", "episode_id", "attempt_id", "task_id"]
+            || ["run_id", "episode_id", "attempt_id", "dataset", "sample_id"]
                 .iter()
                 .any(|k| event[*k] != self.identity[*k])
             || !self.root.join(format!("{sequence:020}.reserved")).is_file()
@@ -239,13 +239,13 @@ mod spool_cleanup_tests {
         let mut files = LocalFileStore::open(temp.path()).unwrap();
         let answer = files.put_bytes(b"answer", "text/plain").unwrap();
         let plan = json!({"run_id":"r","episode_id":"e","attempt_id":1,
-            "plan_digest":"sealed","task":{"task_id":"t"}});
+            "plan_digest":"sealed","task":{"sample_id":"t","dataset":{"id":"example","revision":"v1","split":"test","subset":""}}});
         let root = temp.path().canonicalize().unwrap().join("spool");
         let mut spool = EventSpool::open(&root, &plan).unwrap();
         spool.reserve(0).unwrap();
         spool
             .append(
-                &json!({"run_id":"r","episode_id":"e","attempt_id":1,"task_id":"t","sequence":0}),
+                &json!({"run_id":"r","episode_id":"e","attempt_id":1,"sample_id":"t","dataset":{"id":"example","revision":"v1","split":"test","subset":""},"sequence":0}),
             )
             .unwrap();
         let mut wrong = plan.clone();

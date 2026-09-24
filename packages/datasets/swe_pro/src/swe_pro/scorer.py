@@ -1,3 +1,4 @@
+from .repository import prepare_repository
 import re
 import json
 
@@ -54,14 +55,6 @@ def _run_swe(request, scorer, sandbox, parser):
         )
         return result
 
-    if (
-        run(git + ["reset", "--hard", base])["exit_code"]
-        or run(git + ["clean", "-fdx"])["exit_code"]
-    ):
-        return _error("TEST_EXECUTION_REPOSITORY_RESET_FAILED", logs)
-    for argv in request.task.input.model_dump().get("setup_argv", []):
-        if run(argv)["exit_code"]:
-            return _error("TEST_EXECUTION_REPOSITORY_SETUP_FAILED", logs)
     patch = _answer(request, scorer)
     candidate = "/workspace/.uenv-candidate.patch"
     sandbox.write_file(candidate, patch.encode())
@@ -135,15 +128,16 @@ def _run_swe(request, scorer, sandbox, parser):
 
 class SweProScorer(Scorer):
     def score(self, request: ScoreInput) -> ScoreResult:
-        with self.sandbox(copy_task_workspace=True) as sandbox:
-            report = _run_swe(request, self, sandbox, "multi_runner")
-            if report["status"] != "ok":
-                raise RuntimeError(report["error"]["code"])
-            sandbox.write_file("score-report.json", json.dumps(report["report"]).encode())
-            evidence = sandbox.export_file("score-report.json", media_type="application/json")
-            passed = report["success"]
-            return ScoreResult(passed, [{"name": "resolved", "value": float(passed), "unit": "ratio", "direction": "higher"}],
-                               float(passed), evidence=[evidence])
+        workspace = self.workspace
+        prepare_repository(request.task, workspace, self.copy_artifact)
+        report = _run_swe(request, self, workspace, "multi_runner")
+        if report["status"] != "ok":
+            raise RuntimeError(report["error"]["code"])
+        workspace.write_file("score-report.json", json.dumps(report["report"]).encode())
+        evidence = workspace.export_file("score-report.json", media_type="application/json")
+        passed = report["success"]
+        return ScoreResult(passed, [{"name": "resolved", "value": float(passed), "unit": "ratio", "direction": "higher"}],
+                           float(passed), evidence=[evidence])
 
 
 def grade_official_report(report, fail_to_pass, pass_to_pass):

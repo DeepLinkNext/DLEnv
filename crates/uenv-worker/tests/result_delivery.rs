@@ -96,7 +96,7 @@ fn worker(p: &Value) -> Value {
     json!({"worker_id":"review-w1","endpoint":"http://127.0.0.1:1","capacity":2,"capabilities":p["required_capabilities"],"datasets":[p["resolved_dataset"]],"components":[p["dataset_package"],p["agent"]["implementation"],p["backend"]["implementation"]],"resource_capacity":{"cpu_cores":8,"memory_bytes":8589934592u64,"disk_bytes":8589934592u64,"process_limit":512}})
 }
 fn failed(p: &Value, now: u64) -> Value {
-    json!({"run_id":p["run_id"],"episode_id":p["episode_id"],"task_id":p["task"]["task_id"],"attempt_id":p["attempt_id"],"execution_status":"failed","cleanup_status":"completed","finished_at_ms":now,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0},"error":{"code":"REVIEW_FAILURE","phase":"agent","message":"review","retryable":false}})
+    json!({"run_id":p["run_id"],"episode_id":p["episode_id"],"dataset":p["task"]["dataset"],"sample_id":p["task"]["sample_id"],"attempt_id":p["attempt_id"],"execution_status":"failed","cleanup_status":"completed","finished_at_ms":now,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0},"error":{"code":"REVIEW_FAILURE","phase":"agent","message":"review","retryable":false}})
 }
 #[test]
 fn server_requires_attempt_file_provenance() {

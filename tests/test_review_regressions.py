@@ -121,7 +121,7 @@ class ReviewRegressionTests(unittest.TestCase):
             registry = SchemaRegistry.bundled()
             with tempfile.TemporaryDirectory() as directory:
                 context = SimpleNamespace(
-                    config={}, session=Session({}, directory), environment=None
+                    config={}, workspace=Session({}, directory), environment=None
                 )
                 bindings = [
                     {

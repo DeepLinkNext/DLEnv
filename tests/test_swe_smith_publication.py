@@ -98,7 +98,7 @@ class SweSmithPublicationTests(unittest.TestCase):
                         "import test_fix; test_fix.check(); print('test_fix.py::test_answer PASSED')"]}}
                 input_values={"base_commit":base,"repo":"swesmith/oauthlib__oauthlib.1fd52536"}
                 request=SimpleNamespace(private_data=SimpleNamespace(model_dump=lambda:values),
-                    task=SimpleNamespace(input=SimpleNamespace(model_dump=lambda:input_values)),
+                    task=SimpleNamespace(input=SimpleNamespace(model_dump=lambda:input_values, setup_argv=[])),
                     final_answer=[{"kind":"text","text":answer}])
                 result=scoring._run_swe(request,SimpleNamespace(),sandbox,"pytest")
                 self.assertEqual(result["status"], "ok", result)

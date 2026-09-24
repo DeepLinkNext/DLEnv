@@ -10,7 +10,7 @@ const statusColors = {dispatched:'blue',completed:'green',queued:'amber',failed:
 const ui = {filter:'all',query:'',packageFilter:'dataset',packageQuery:'',runTab:'episodes',episodeFilter:'all',episodePage:0,traceFilter:'all',wizardStep:0};
 let currentRoute = [], toastTimer, draftSpec = null, selectedDataset = 'gsm8k';
 let source = 'local', wizardError = '', modelName = 'example-model', modelEndpoint = 'https://model.example.invalid/v1';
-const sampleText = '{"task":{"task_id":"sample-001","dataset":"datasets/gsm8k","sample_id":"001","input":{"question":"小明有 3 支笔，又买了 2 支，现在有多少支？"}},"private_data":{"answer":"5"}}';
+const sampleText = '{"task":{"dataset":"datasets/gsm8k","sample_id":"001","input":{"question":"小明有 3 支笔，又买了 2 支，现在有多少支？"}},"private_data":{"answer":"5"}}';
 let samples = sampleText, selectedDataRevision = 'demo-revision-001';
 const nav = [ ['runs','▦','运行'],['new','＋','创建任务'],['workers','▤','Worker 监控'],['packages','◇','Hub 包管理'],['architecture','⤢','系统架构'] ];
 function badge(state){return `<span class="badge ${statusColors[state]||''}"><i class="status-dot"></i>${statusNames[state]||escape(state)}</span>`;}

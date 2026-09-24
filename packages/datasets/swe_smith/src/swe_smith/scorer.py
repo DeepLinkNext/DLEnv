@@ -1,3 +1,4 @@
+from .repository import prepare_repository
 import re
 from pathlib import Path
 
@@ -61,14 +62,16 @@ def _run_swe(request, scorer, sandbox, parser):
             base = scoring_base(base, git, run)
         except ValueError as error:
             return _error(str(error), logs)
-    if (
-        run(git + ["reset", "--hard", base])["exit_code"]
-        or run(git + ["clean", "-fdx"])["exit_code"]
-    ):
-        return _error("TEST_EXECUTION_REPOSITORY_RESET_FAILED", logs)
-    for argv in request.task.input.model_dump().get("setup_argv", []):
-        if run(argv)["exit_code"]:
-            return _error("TEST_EXECUTION_REPOSITORY_SETUP_FAILED", logs)
+        if (
+            run(git + ["reset", "--hard", base])["exit_code"]
+            or run(git + ["clean", "-fdx"])["exit_code"]
+        ):
+            return _error("TEST_EXECUTION_REPOSITORY_RESET_FAILED", logs)
+        # Official scoring restores the parent that still contains hidden tests.
+        # Its checkout has changed, so reapply the public setup for that tree.
+        for argv in request.task.input.setup_argv:
+            if run(argv)["exit_code"]:
+                return _error("TEST_EXECUTION_REPOSITORY_SETUP_FAILED", logs)
     patch = _answer(request, scorer)
     candidate = "/workspace/.uenv-candidate.patch"
     sandbox.write_file(candidate, patch.encode())
@@ -128,15 +131,16 @@ def _run_swe(request, scorer, sandbox, parser):
 
 class SweSmithScorer(Scorer):
     def score(self, request: ScoreInput) -> ScoreResult:
-        with self.sandbox(copy_task_workspace=True) as sandbox:
-            report = _run_swe(request, self, sandbox, "django" if request.task.input.repo.strip().lower() == "django/django" else "pytest")
-            if report["status"] != "ok":
-                raise RuntimeError(report["error"]["code"])
-            sandbox.write_file("score-report.json", json.dumps(report["report"]).encode())
-            evidence = sandbox.export_file("score-report.json", media_type="application/json")
-            passed = report["success"]
-            return ScoreResult(passed, [{"name": "resolved", "value": float(passed), "unit": "ratio", "direction": "higher"}],
-                               float(passed), evidence=[evidence])
+        workspace = self.workspace
+        prepare_repository(request.task, workspace, self.copy_artifact)
+        report = _run_swe(request, self, workspace, "django" if request.task.input.repo.strip().lower() == "django/django" else "pytest")
+        if report["status"] != "ok":
+            raise RuntimeError(report["error"]["code"])
+        workspace.write_file("score-report.json", json.dumps(report["report"]).encode())
+        evidence = workspace.export_file("score-report.json", media_type="application/json")
+        passed = report["success"]
+        return ScoreResult(passed, [{"name": "resolved", "value": float(passed), "unit": "ratio", "direction": "higher"}],
+                           float(passed), evidence=[evidence])
 
 
 def scoring_base(base, git, run):

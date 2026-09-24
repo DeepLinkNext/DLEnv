@@ -458,16 +458,6 @@ impl LinuxBackend {
                     "workspace"
                 }))
                 .arg("/workspace");
-            if role == "sandbox"
-                && serde_json::from_str::<Value>(bootstrap)
-                    .ok()
-                    .and_then(|v| v["copy_task_workspace"].as_bool())
-                    == Some(true)
-            {
-                cmd.arg("--ro-bind")
-                    .arg(self.root.join("workspace"))
-                    .arg("/tmp/uenv-candidate");
-            }
         } else {
             cmd.args(["--tmpfs", "/workspace"]);
         }
@@ -783,17 +773,6 @@ impl LinuxBackend {
                 "workspace"
             }),
         )?;
-        if role == "sandbox"
-            && serde_json::from_str::<Value>(bootstrap)
-                .ok()
-                .and_then(|v| v["copy_task_workspace"].as_bool())
-                == Some(true)
-        {
-            cmd.arg("--mount").arg(format!(
-                "type=bind,src={},dst=/tmp/uenv-candidate,readonly",
-                self.root.join("workspace").display()
-            ));
-        }
         for (source, destination) in mounts {
             cmd.arg("--mount").arg(format!(
                 "type=bind,src={},dst={},readonly",

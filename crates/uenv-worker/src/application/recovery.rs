@@ -80,7 +80,7 @@ pub fn recover_claimed_attempt(
     )?;
     let reference = trace.seal(now, files)?;
     let result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],
-            "task_id":plan["task"]["task_id"],"execution_status":execution_status,"cleanup_status":cleanup_status,
+            "dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"execution_status":execution_status,"cleanup_status":cleanup_status,
             "started_at_ms":started,"finished_at_ms":now,"usage":usage,"trajectory_ref":reference,"error":error});
     Ok(result)
 }

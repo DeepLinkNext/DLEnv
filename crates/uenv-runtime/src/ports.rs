@@ -121,9 +121,7 @@ pub trait ScorerHost {
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ScoringSandboxRequest {
-    Open {
-        copy_task_workspace: bool,
-    },
+    Open {},
     Run {
         session_id: u64,
         argv: Vec<String>,

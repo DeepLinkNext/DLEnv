@@ -1991,9 +1991,7 @@ fn sandbox_operations_use_current_scoring_budget() {
             1000,
             &input,
         );
-        let request = ScoringSandboxRequest::Open {
-            copy_task_workspace: false,
-        };
+        let request = ScoringSandboxRequest::Open {};
         context.scoring_sandbox(&request).unwrap();
         clock.0.set(900);
         context.scoring_sandbox(&request).unwrap();
@@ -2188,7 +2186,7 @@ fn scorer_can_read_only_bound_artifacts_and_verified_child_references() {
     let root = files
         .put_json(&json!({
             "schema_version":"vnext.3","run_id":"run","episode_id":"episode","attempt_id":1,
-            "task_id":"task","event_segments":[child],"event_count":0,
+            "sample_id":"task","dataset":{"id":"example","revision":"v1","split":"test","subset":""},"event_segments":[child],"event_count":0,
             "trajectory_status":"scoring_checkpoint","created_at_ms":0
         }))
         .unwrap();
@@ -2196,7 +2194,7 @@ fn scorer_can_read_only_bound_artifacts_and_verified_child_references() {
         .put_bytes(b"another episode secret", "text/plain")
         .unwrap();
     let malicious = files.put_json(&json!({"nested":other})).unwrap();
-    let input = json!({"task":{"task_id":"task"},"trajectory_ref":root,"private_data":{"data":{"file":malicious}}});
+    let input = json!({"task":{"sample_id":"task","dataset":{"id":"example","revision":"v1","split":"test","subset":""}},"trajectory_ref":root,"private_data":{"data":{"file":malicious}}});
     let clock = FixedClock(Cell::new(100));
     let mut backend = BackendProbe::default();
     let context = BackendScoringContext::new(

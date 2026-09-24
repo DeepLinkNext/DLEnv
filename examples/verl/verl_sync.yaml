@@ -1,3 +1,4 @@
+# 同步训练完整配置；填写模型路径及训练资源。
 defaults:
   - ppo_trainer
   - _self_

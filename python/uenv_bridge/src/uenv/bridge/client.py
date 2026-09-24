@@ -576,7 +576,8 @@ class UEnvClient:
                 if episode is not None:
                     if (
                         result["run_id"] != request["run_spec"]["run_id"]
-                        or result["task_id"] != episode["task"]["task_id"]
+                        or result["sample_id"] != episode["task"]["sample_id"]
+                        or result["dataset"] != episode["task"]["dataset"]
                     ):
                         raise ValueError(
                             "Result identity does not match submitted episode"

@@ -20,6 +20,8 @@ class EnvironmentHost:
 
         if self.artifacts is None:
             self.artifacts = RpcFileStore(peer)
+        if self.session is not None:
+            self.session._artifacts = self.artifacts
         return {
             "environment.prepare": self.prepare,
             "environment.reset": self.reset,
@@ -32,11 +34,11 @@ class EnvironmentHost:
         if self.session is None:
             from .session import SandboxSession
 
-            self.session = SandboxSession(params["session"], "/workspace")
+            self.session = SandboxSession(params["session"], "/workspace", artifacts=self.artifacts)
         if params["session"] != self.session.identity:
             raise RpcError("ENVIRONMENT_SESSION_MISMATCH")
         self.environment = self.package["environment"](
-            session=self.session, artifacts=self.artifacts
+            workspace=self.session, artifacts=self.artifacts
         )
 
     def reset(self, params):

@@ -41,10 +41,15 @@ def identity():
 @tool
 def add(left: int, right: int, *, context) -> Observation:
     # Agent, Environment and the selected tool share one task process.
-    assert context.session.identity["session_id"] == "rpc-pipeline"
+    assert context.workspace.identity["session_id"] == "rpc-pipeline"
     assert context.environment is not None
-    context.session.write_file("sum.txt", str(left + right).encode())
-    content = context.session.read_file("sum.txt")
+    context.workspace.write_file("sum.txt", str(left + right).encode())
+    content = context.workspace.read_file("sum.txt")
+    # Exercise actual chunked RPC publication through the unified Workspace API.
+    large = b"x" * (2 * 1024 * 1024 + 7)
+    context.workspace.write_file("report.bin", large)
+    exported = context.workspace.export_file("report.bin")
+    assert context.artifacts.read_artifact(exported) == large
     reference = context.artifacts.put_bytes(content, "text/plain")
     assert context.artifacts.read_artifact(reference) == content
     import hashlib
@@ -84,7 +89,7 @@ def create_scorer():
 @tool(execution_scope="agent_state")
 def agent_add(left: int, right: int, *, context) -> Observation:
     assert context.environment is None
-    assert not hasattr(context, "session")
+    assert not hasattr(context, "workspace")
     content = str(left + right).encode()
     reference = context.artifacts.put_bytes(content, "text/plain")
     assert context.artifacts.read_artifact(reference) == content

@@ -46,13 +46,14 @@ class RuntimeSpec(TypedDict):
 
 
 class StateTrajectoryEvent(TypedDict):
-    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\ntask_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['state'] (required) — \npayload: StateEvent (required) — "
+    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\nsample_id: str (required) — 数据集内的原始样本编号，与 dataset 共同确定样本; minLength=1\ndataset: DatasetRef (required) — 样本所属数据集、固定版本、划分及子集\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['state'] (required) — \npayload: StateEvent (required) — "
     schema_version: "Literal['vnext.3']"
     event_id: 'str'
     run_id: 'str'
     episode_id: 'str'
     attempt_id: 'int'
-    task_id: 'str'
+    sample_id: 'str'
+    dataset: 'DatasetRef'
     sequence: 'int'
     occurred_at_ms: 'int'
     parent_event_id: NotRequired['str']
@@ -61,13 +62,14 @@ class StateTrajectoryEvent(TypedDict):
 
 
 class ObservationTrajectoryEvent(TypedDict):
-    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\ntask_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['observation'] (required) — \npayload: Observation (required) — "
+    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\nsample_id: str (required) — 数据集内的原始样本编号，与 dataset 共同确定样本; minLength=1\ndataset: DatasetRef (required) — 样本所属数据集、固定版本、划分及子集\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['observation'] (required) — \npayload: Observation (required) — "
     schema_version: "Literal['vnext.3']"
     event_id: 'str'
     run_id: 'str'
     episode_id: 'str'
     attempt_id: 'int'
-    task_id: 'str'
+    sample_id: 'str'
+    dataset: 'DatasetRef'
     sequence: 'int'
     occurred_at_ms: 'int'
     parent_event_id: NotRequired['str']
@@ -76,13 +78,14 @@ class ObservationTrajectoryEvent(TypedDict):
 
 
 class GenerationTrajectoryEvent(TypedDict):
-    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\ntask_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['generation'] (required) — \npayload: GenerationEvent (required) — "
+    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\nsample_id: str (required) — 数据集内的原始样本编号，与 dataset 共同确定样本; minLength=1\ndataset: DatasetRef (required) — 样本所属数据集、固定版本、划分及子集\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['generation'] (required) — \npayload: GenerationEvent (required) — "
     schema_version: "Literal['vnext.3']"
     event_id: 'str'
     run_id: 'str'
     episode_id: 'str'
     attempt_id: 'int'
-    task_id: 'str'
+    sample_id: 'str'
+    dataset: 'DatasetRef'
     sequence: 'int'
     occurred_at_ms: 'int'
     parent_event_id: NotRequired['str']
@@ -91,13 +94,14 @@ class GenerationTrajectoryEvent(TypedDict):
 
 
 class ToolCallTrajectoryEvent(TypedDict):
-    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\ntask_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['tool_call'] (required) — \npayload: ToolCall (required) — "
+    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\nsample_id: str (required) — 数据集内的原始样本编号，与 dataset 共同确定样本; minLength=1\ndataset: DatasetRef (required) — 样本所属数据集、固定版本、划分及子集\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['tool_call'] (required) — \npayload: ToolCall (required) — "
     schema_version: "Literal['vnext.3']"
     event_id: 'str'
     run_id: 'str'
     episode_id: 'str'
     attempt_id: 'int'
-    task_id: 'str'
+    sample_id: 'str'
+    dataset: 'DatasetRef'
     sequence: 'int'
     occurred_at_ms: 'int'
     parent_event_id: NotRequired['str']
@@ -106,13 +110,14 @@ class ToolCallTrajectoryEvent(TypedDict):
 
 
 class ToolResultTrajectoryEvent(TypedDict):
-    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\ntask_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['tool_result'] (required) — \npayload: ToolResult (required) — "
+    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\nsample_id: str (required) — 数据集内的原始样本编号，与 dataset 共同确定样本; minLength=1\ndataset: DatasetRef (required) — 样本所属数据集、固定版本、划分及子集\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['tool_result'] (required) — \npayload: ToolResult (required) — "
     schema_version: "Literal['vnext.3']"
     event_id: 'str'
     run_id: 'str'
     episode_id: 'str'
     attempt_id: 'int'
-    task_id: 'str'
+    sample_id: 'str'
+    dataset: 'DatasetRef'
     sequence: 'int'
     occurred_at_ms: 'int'
     parent_event_id: NotRequired['str']
@@ -121,13 +126,14 @@ class ToolResultTrajectoryEvent(TypedDict):
 
 
 class ScoreTrajectoryEvent(TypedDict):
-    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\ntask_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['score'] (required) — \npayload: ScoreResult (required) — "
+    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\nsample_id: str (required) — 数据集内的原始样本编号，与 dataset 共同确定样本; minLength=1\ndataset: DatasetRef (required) — 样本所属数据集、固定版本、划分及子集\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['score'] (required) — \npayload: ScoreResult (required) — "
     schema_version: "Literal['vnext.3']"
     event_id: 'str'
     run_id: 'str'
     episode_id: 'str'
     attempt_id: 'int'
-    task_id: 'str'
+    sample_id: 'str'
+    dataset: 'DatasetRef'
     sequence: 'int'
     occurred_at_ms: 'int'
     parent_event_id: NotRequired['str']
@@ -136,13 +142,14 @@ class ScoreTrajectoryEvent(TypedDict):
 
 
 class ErrorTrajectoryEvent(TypedDict):
-    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\ntask_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['error'] (required) — \npayload: ErrorRecord (required) — "
+    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\nsample_id: str (required) — 数据集内的原始样本编号，与 dataset 共同确定样本; minLength=1\ndataset: DatasetRef (required) — 样本所属数据集、固定版本、划分及子集\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['error'] (required) — \npayload: ErrorRecord (required) — "
     schema_version: "Literal['vnext.3']"
     event_id: 'str'
     run_id: 'str'
     episode_id: 'str'
     attempt_id: 'int'
-    task_id: 'str'
+    sample_id: 'str'
+    dataset: 'DatasetRef'
     sequence: 'int'
     occurred_at_ms: 'int'
     parent_event_id: NotRequired['str']
@@ -151,13 +158,14 @@ class ErrorTrajectoryEvent(TypedDict):
 
 
 class TerminalTrajectoryEvent(TypedDict):
-    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\ntask_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['terminal'] (required) — \npayload: TerminalEvent (required) — "
+    "所有数据集共享事件信封，事件 payload 按 kind 绑定\n\nFields (values are ordinary dictionaries):\nschema_version: Literal['vnext.3'] (required) — 契约版本\nevent_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nrun_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nepisode_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nattempt_id: int (required) — attempt 身份; minimum=1\nsample_id: str (required) — 数据集内的原始样本编号，与 dataset 共同确定样本; minLength=1\ndataset: DatasetRef (required) — 样本所属数据集、固定版本、划分及子集\nsequence: int (required) — 由 Worker 事件收集器分配的连续序号，从 0 开始; minimum=0\noccurred_at_ms: int (required) — UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟; minimum=0\nparent_event_id: str (optional) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nkind: Literal['terminal'] (required) — \npayload: TerminalEvent (required) — "
     schema_version: "Literal['vnext.3']"
     event_id: 'str'
     run_id: 'str'
     episode_id: 'str'
     attempt_id: 'int'
-    task_id: 'str'
+    sample_id: 'str'
+    dataset: 'DatasetRef'
     sequence: 'int'
     occurred_at_ms: 'int'
     parent_event_id: NotRequired['str']
@@ -278,7 +286,7 @@ class ResolvedComponent(TypedDict):
 
 
 class SessionRef(TypedDict):
-    '资源 session 身份；不等于 task_id 或 sample_id\n\nFields (values are ordinary dictionaries):\nsession_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nbackend: ResolvedComponent (required) — Worker 写入创建该会话的已锁定后端；清理和后续操作据此调用同一后端实例'
+    '资源 session 身份；不等于 episode_id 或 sample_id\n\nFields (values are ordinary dictionaries):\nsession_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nbackend: ResolvedComponent (required) — Worker 写入创建该会话的已锁定后端；清理和后续操作据此调用同一后端实例'
     session_id: 'str'
     backend: 'ResolvedComponent'
 

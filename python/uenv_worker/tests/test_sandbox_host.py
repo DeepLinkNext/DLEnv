@@ -24,14 +24,6 @@ class SandboxHostTests(unittest.TestCase):
             finally:
                 host.close()
 
-    def test_snapshot_is_copied_and_source_unchanged(self):
-        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as root:
-            Path(source, "candidate.py").write_text("original")
-            host = ScoringSandboxHost(workspace=root, source=source, copy_task_workspace=True)
-            Path(root, "candidate.py").write_text("changed")
-            self.assertEqual(Path(source, "candidate.py").read_text(), "original")
-            host.close()
-
     def test_timeout_stops_command(self):
         with tempfile.TemporaryDirectory() as root:
             host = ScoringSandboxHost(workspace=root)
@@ -41,19 +33,3 @@ class SandboxHostTests(unittest.TestCase):
                 self.assertFalse(host.session._processes)
             finally:
                 host.close()
-
-    def test_snapshot_rejects_special_files(self):
-        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as root:
-            os.mkfifo(Path(source, "pipe"))
-            with self.assertRaisesRegex(ValueError, "UNSUPPORTED_SNAPSHOT_FILE"):
-                ScoringSandboxHost(workspace=root, source=source, copy_task_workspace=True)
-
-    def test_snapshot_preserves_backend_workspace_permissions(self):
-        with tempfile.TemporaryDirectory() as source, tempfile.TemporaryDirectory() as root:
-            Path(source, "input.txt").write_text("input")
-            os.chmod(source, 0o755)
-            os.chmod(root, 0o1777)
-            host = ScoringSandboxHost(workspace=root, source=source, copy_task_workspace=True)
-            self.assertEqual(Path(root).stat().st_mode & 0o7777, 0o1777)
-            self.assertEqual(Path(root, "input.txt").read_text(), "input")
-            host.close()

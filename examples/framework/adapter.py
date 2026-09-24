@@ -2,9 +2,14 @@
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass
+from pathlib import Path
 
+from uenv.bridge import UEnvClient
+from uenv.bridge.client_settings import load_client_settings
 from uenv.bridge.model_gateway import ModelGateway
 from uenv.bridge.training import iter_training_batch
+from uenv.sdk.hub import HubClient
+from uenv.sdk.package_loader import load_yaml
 from uenv.sdk.training_records import parameter_version_bounds
 
 
@@ -28,7 +33,8 @@ class TokenSequence:
 @dataclass
 class TrainingEpisode:
     episode_id: str
-    task_id: str
+    dataset: dict
+    sample_id: str
     reward: float
     generations: list[TokenSequence]
     score: dict
@@ -51,7 +57,7 @@ def to_framework_output(result: dict, generations: list[dict]) -> TrainingEpisod
         parameter_version_min=parameter_version_bounds(g)[0],
         parameter_version_max=parameter_version_bounds(g)[1],
     ) for g in generations]
-    return TrainingEpisode(result["episode_id"], result["task_id"],
+    return TrainingEpisode(result["episode_id"], deepcopy(result["dataset"]), result["sample_id"],
                            result["score"]["reward"], sequences, deepcopy(result["score"]))
 
 
@@ -80,3 +86,20 @@ async def run_batch(client, run, samples, *, generate,
                     async for result, generations in results]
     finally:
         await gateway.close()
+
+
+async def sample_batch(sample_rows, generate, tokenizer, *,
+                       run_file="training-input/train.yaml", client_config=None,
+                       **gateway_options):
+    """Consume exported training input using the installed or selected cluster.
+
+    Hub supplies the dataset schemas and immutable publication metadata before
+    UEnvClient.prepare validates the exported samples. The model callback and
+    optimizer remain owned by the training framework.
+    """
+    connection = load_client_settings(client_config)
+    run = load_yaml(Path(run_file))
+    samples = [TaskSample(**row) for row in sample_rows]
+    with UEnvClient(connection.server, hub=HubClient(connection.hub)) as client:
+        return await run_batch(client, run, samples, generate=generate,
+                               tokenizer=tokenizer, **gateway_options)

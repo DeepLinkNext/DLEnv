@@ -70,7 +70,6 @@
       "episode_id": "episode-gsm8k_collection",
       "task": {
         "schema_version": "vnext.3",
-        "task_id": "gsm8k/demo-gsm8k",
         "dataset": {
           "id": "gsm8k",
           "revision": "synthetic-design-fixture-v1",
@@ -96,7 +95,7 @@
           "split": "example",
           "subset": ""
         },
-        "manifest_digest": "sha256:84274dc5c875645d6cd06cb7d1b83fc2b5a6bcac1c19650a709a57460979d914"
+        "manifest_digest": "sha256:381742a6f8a9b50221282d9f52ff500511bdb95e19636618de025283c427ed23"
       }
     }
   ]

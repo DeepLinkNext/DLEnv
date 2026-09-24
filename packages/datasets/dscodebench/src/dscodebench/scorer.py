@@ -8,7 +8,7 @@ class DscodebenchScorer(Scorer):
     def _run_program(self, *, argv, files, output_files=()):
         # Each reference/candidate invocation has a separate workspace. The
         # candidate receives only the explicitly prepared inputs, never answers.
-        with self.sandbox() as sandbox:
+        with self.create_workspace() as sandbox:
             for path, value in files.items():
                 sandbox.write_file(path, value.encode() if isinstance(value, str) else value)
             for command in [*self._plan["setup_argv"], *self._plan.get("pre_test_argv", [])]:
@@ -59,9 +59,8 @@ class DscodebenchScorer(Scorer):
         )
         if result.get("error_category") in {"dependency_error", "test_execution_error", "timeout"}:
             raise RuntimeError("DSCODEBENCH_TEST_EXECUTION_FAILED: " + str(result.get("error")))
-        with self.sandbox() as sandbox:
-            sandbox.write_file("score-report.json", json.dumps(result).encode())
-            evidence = sandbox.export_file("score-report.json", media_type="application/json")
+        self.workspace.write_file("score-report.json", json.dumps(result).encode())
+        evidence = self.workspace.export_file("score-report.json", media_type="application/json")
         passed = result["passed"]
         return ScoreResult(passed, [{"name": "resolved", "value": float(passed), "unit": "ratio", "direction": "higher"}],
                            float(passed), evidence=[evidence])

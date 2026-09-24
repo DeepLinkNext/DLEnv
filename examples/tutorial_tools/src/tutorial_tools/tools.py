@@ -22,5 +22,5 @@ def greet(name: str, *, context: ToolContext) -> Observation:
 @tool(execution_scope="sandbox", side_effect="read_only")
 def read_text(path: str, *, context: SandboxToolContext) -> Observation:
     """读取当前任务工作区中的 UTF-8 文本文件。"""
-    content = context.session.read_file(path)
+    content = context.workspace.read_file(path)
     return Observation(content=content.decode('utf-8'))

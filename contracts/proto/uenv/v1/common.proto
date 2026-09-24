@@ -105,7 +105,7 @@ message Lease {
 }
 
 message SessionRef {
-  option (message_rule) = "{\"description\":\"【功能：运行资源会话管理】资源 session 身份；不等于 task_id 或 sample_id\",\"additionalProperties\":false}";
+  option (message_rule) = "{\"description\":\"【功能：运行资源会话管理】资源 session 身份；不等于 episode_id 或 sample_id\",\"additionalProperties\":false}";
   optional string session_id = 1 [json_name = "session_id", (required) = true, (field_rule) = "{\"description\":\"【功能：运行资源会话管理】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional ResolvedComponent backend = 2 [json_name = "backend", (required) = true, (field_rule) = "{\"description\":\"【功能：运行资源会话管理】Worker 写入创建该会话的已锁定后端；清理和后续操作据此调用同一后端实例\"}"];
 }

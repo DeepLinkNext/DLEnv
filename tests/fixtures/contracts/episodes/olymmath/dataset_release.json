@@ -15,8 +15,8 @@
     "files": [
       {
         "uri": "fixture.json",
-        "digest": "sha256:9131cb3cf2b4d7571f48f49c0e395ff86dd6c5835a4b3ffe21406d9366ccea3d",
-        "size_bytes": 455,
+        "digest": "sha256:0509684d64f03c168224503b9947bcb136aadb924cb7b2d030170d2b4e2aa6b7",
+        "size_bytes": 420,
         "media_type": "application/json"
       }
     ],
@@ -24,7 +24,7 @@
     "artifacts": [],
     "execution_index": {
       "uri": "fixture.json",
-      "digest": "sha256:a60506a2701b95dceee0144aa8e01fecbd45b4c5d2ea6d476d511203d217113b",
+      "digest": "sha256:2e753c15e34f5e6708bc15549b6600125d4de0707b2819acbf0fd532b2e52d48",
       "size_bytes": 222,
       "media_type": "application/json"
     }
@@ -33,7 +33,7 @@
     "samples": [
       {
         "sample_id": "demo-olymmath",
-        "task_digest": "sha256:9131cb3cf2b4d7571f48f49c0e395ff86dd6c5835a4b3ffe21406d9366ccea3d",
+        "task_digest": "sha256:0509684d64f03c168224503b9947bcb136aadb924cb7b2d030170d2b4e2aa6b7",
         "private_digest": "sha256:795edbbb24848b943076f002468825da98e46816d1b929f681d7a29502d7c9fb"
       }
     ]

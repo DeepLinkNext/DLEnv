@@ -1,8 +1,8 @@
 import unittest
-from uenv.sdk.session import ScoringSandbox
+from uenv.sdk.workspace import RemoteWorkspace
 
 
-class ScoringSandboxTests(unittest.TestCase):
+class RemoteWorkspaceTests(unittest.TestCase):
     def test_chunked_binary_roundtrip_export_and_expiry(self):
         content = bytearray()
         calls = []
@@ -10,7 +10,7 @@ class ScoringSandboxTests(unittest.TestCase):
         def request(operation, **params):
             calls.append(operation)
             if operation == "open":
-                self.assertFalse(params["copy_task_workspace"])
+                self.assertEqual(params, {})
                 return {"session_id": 1}
             self.assertEqual(params["session_id"], 1)
             if operation == "write":
@@ -23,7 +23,7 @@ class ScoringSandboxTests(unittest.TestCase):
                 return artifact
             elif operation == "run":
                 return dict(exit_code=2, stdout=[255], stderr=[])
-        sandbox = ScoringSandbox(request, False)
+        sandbox = RemoteWorkspace(request)
         with sandbox:
             data = bytes(range(256)) * 2048
             sandbox.write_file("input", data)
@@ -36,17 +36,28 @@ class ScoringSandboxTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "ALREADY_USED"):
             sandbox.__enter__()
 
+    def test_entering_without_operations_allocates_no_backend(self):
+        calls = []
+        with RemoteWorkspace(lambda *args, **kwargs: calls.append(args)) as workspace:
+            self.assertEqual(str(workspace.root), "/workspace")
+        self.assertEqual(calls, [])
+        with self.assertRaisesRegex(RuntimeError, "NOT_ACTIVE"):
+            workspace.read_file("input")
+
     def test_cleanup_preserves_original_failure(self):
         calls = []
         def request(operation, **params):
             calls.append(operation)
             if operation == "open":
                 return {"session_id": 1}
+            if operation == "write":
+                return None
             raise TimeoutError("expired")
         with self.assertRaisesRegex(ValueError, "original"):
-            with ScoringSandbox(request, False):
+            with RemoteWorkspace(request) as workspace:
+                workspace.write_file("input", b"x")
                 raise ValueError("original")
-        self.assertEqual(calls, ["open", "close"])
+        self.assertEqual(calls, ["open", "write", "close"])
 
     def test_missing_file_is_distinct_from_infrastructure_failure(self):
         from uenv.sdk.errors import RpcError
@@ -57,7 +68,7 @@ class ScoringSandboxTests(unittest.TestCase):
             if operation == "close":
                 return None
             raise RpcError(code)
-        with ScoringSandbox(request, False) as sandbox:
+        with RemoteWorkspace(request) as sandbox:
             with self.assertRaises(FileNotFoundError):
                 sandbox.read_file("missing.json")
             code = "SCORER_TIMEOUT"

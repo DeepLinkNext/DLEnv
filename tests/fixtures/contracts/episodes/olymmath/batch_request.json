@@ -70,7 +70,6 @@
       "episode_id": "episode-olymmath",
       "task": {
         "schema_version": "vnext.3",
-        "task_id": "olymmath/demo-olymmath",
         "dataset": {
           "id": "olymmath",
           "revision": "synthetic-design-fixture-v1",
@@ -105,7 +104,7 @@
           "split": "example",
           "subset": ""
         },
-        "manifest_digest": "sha256:76816638759e74c47a968ff90b45a92947362c97f645b2fffc093038e9d98356"
+        "manifest_digest": "sha256:a28360481b6d413b8766897b9e97de6537b229410dcd6b3144a19e3a4ec62dd9"
       }
     }
   ]

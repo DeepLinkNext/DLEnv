@@ -263,7 +263,7 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
     assert!(app.open_attempt_input("worker-a", &query, 1001).is_err());
     assert!(app.open_attempt_input("worker-a", &query, 11000).is_err());
     let result = json!({"run_id":dispatch["plan"]["run_id"],"episode_id":query["episode_id"],"attempt_id":1,
-        "task_id":dispatch["plan"]["task"]["task_id"],"execution_status":"failed","cleanup_status":"completed",
+        "dataset":dispatch["plan"]["task"]["dataset"],"sample_id":dispatch["plan"]["task"]["sample_id"],"execution_status":"failed","cleanup_status":"completed",
         "usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0},"started_at_ms":1000,"finished_at_ms":1001,
         "error":{"code":"TEST_FAILURE","phase":"agent","message":"test","retryable":false},
         "final_answer":[{"kind":"artifact","artifact":reference}]});

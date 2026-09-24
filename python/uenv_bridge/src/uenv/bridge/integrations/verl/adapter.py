@@ -86,7 +86,7 @@ class VerlAdapter:
                 "max_global_steps": max(parameter_version_bounds(g)[1] for g in generations),
                 **{
                     key: result[key]
-                    for key in ("run_id", "episode_id", "attempt_id", "task_id")
+                    for key in ("run_id", "episode_id", "attempt_id", "dataset", "sample_id")
                 },
                 "score": deepcopy(result["score"]),
                 "trajectory_ref": deepcopy(result["trajectory_ref"]),

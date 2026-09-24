@@ -435,6 +435,7 @@ impl AgentHost for RpcAgentHost {
         ms: u64,
     ) -> Result<Value> {
         let mut readers = uenv_common::storage::ArtifactReaders::default();
+        let mut writes = PublicArtifactWrites::default();
         let result = self.process.call_with(
             "agent.run",
             json!({"task":task,"observation":observation,"seed":runtime.seed()}),
@@ -451,6 +452,7 @@ impl AgentHost for RpcAgentHost {
                         &self.files,
                         &self.readable_artifacts,
                         &mut readers,
+                        &mut writes,
                     )
                 }
                 "__poll" => {
@@ -555,8 +557,9 @@ fn call_with_files(
     readable: &Rc<RefCell<std::collections::BTreeSet<Vec<u8>>>>,
 ) -> Result<Value> {
     let mut readers = uenv_common::storage::ArtifactReaders::default();
+    let mut writes = PublicArtifactWrites::default();
     process.call_with(method, params, ms, &mut |method, params| {
-        public_file_request(method, params, files, readable, &mut readers)
+        public_file_request(method, params, files, readable, &mut readers, &mut writes)
     })
 }
 
@@ -566,6 +569,7 @@ fn public_file_request(
     files: &Rc<RefCell<dyn FileStore>>,
     readable: &Rc<RefCell<std::collections::BTreeSet<Vec<u8>>>>,
     readers: &mut uenv_common::storage::ArtifactReaders,
+    writes: &mut PublicArtifactWrites,
 ) -> Result<Value> {
     match method {
         "__poll" => Ok(Value::Null),
@@ -579,16 +583,56 @@ fn public_file_request(
             files.borrow().open_reader(reference)
         }),
         "file.write_artifact" => {
-            let bytes: Vec<u8> = serde_json::from_value(params["content"].clone())
-                .map_err(|_| ControlError::new("INVALID_ARTIFACT_BYTES"))?;
-            let reference = files
-                .borrow_mut()
-                .put_bytes(&bytes, uenv_contracts::string(params, "media_type")?)?;
+            let Some((bytes, media_type)) = writes.accept(params)? else {
+                return Ok(Value::Null);
+            };
+            let reference = files.borrow_mut().put_bytes(&bytes, &media_type)?;
             readable
                 .borrow_mut()
                 .insert(uenv_contracts::canonical_bytes(&reference)?);
             Ok(reference)
         }
         _ => Err(ControlError::new("RPC_METHOD_NOT_ALLOWED")),
+    }
+}
+
+#[derive(Default)]
+struct PublicArtifactWrites {
+    pending: std::collections::BTreeMap<String, (Vec<u8>, String, usize)>,
+}
+impl PublicArtifactWrites {
+    fn accept(&mut self, params: &Value) -> Result<Option<(Vec<u8>, String)>> {
+        use uenv_contracts::{string, u64_field};
+        const LIMIT: usize = 64 * 1024 * 1024;
+        let id = string(params, "upload_id")?;
+        let media = string(params, "media_type")?;
+        let size = usize::try_from(u64_field(params, "size_bytes")?)
+            .map_err(|_| ControlError::new("WORKSPACE_FILE_LIMIT"))?;
+        let offset = usize::try_from(u64_field(params, "offset")?)
+            .map_err(|_| ControlError::new("INVALID_ARTIFACT_OFFSET"))?;
+        let bytes: Vec<u8> = serde_json::from_value(params["content"].clone())
+            .map_err(|_| ControlError::new("INVALID_ARTIFACT_BYTES"))?;
+        if id.is_empty() || id.len() > 64 || media.is_empty() || media.len() > 256
+            || size > LIMIT || bytes.len() > 256 * 1024
+            || (bytes.is_empty() && size != 0) || offset.checked_add(bytes.len()).is_none_or(|n| n > size)
+        { return Err(ControlError::new("INVALID_ARTIFACT_CHUNK")); }
+        if offset == 0 {
+            let reserved: usize = self.pending.values().map(|(_, _, size)| size).sum();
+            if self.pending.contains_key(id) || self.pending.len() >= 16 || reserved + size > LIMIT {
+                return Err(ControlError::new("ARTIFACT_UPLOAD_LIMIT"));
+            }
+            self.pending.insert(id.to_owned(), (Vec::new(), media.to_owned(), size));
+        }
+        let (buffer, expected_media, expected_size) = self.pending.get_mut(id)
+            .ok_or_else(|| ControlError::new("INVALID_ARTIFACT_OFFSET"))?;
+        if buffer.len() != offset || expected_media != media || *expected_size != size {
+            return Err(ControlError::new("INVALID_ARTIFACT_OFFSET"));
+        }
+        buffer.extend(bytes);
+        if buffer.len() == size {
+            let (bytes, media, _) = self.pending.remove(id).unwrap();
+            return Ok(Some((bytes, media)));
+        }
+        Ok(None)
     }
 }

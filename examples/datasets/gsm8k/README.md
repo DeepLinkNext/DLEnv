@@ -220,7 +220,7 @@ trajectory_retention_days: 7  # 结果首次接纳后，Server 保存轨迹的�
 
 ### 训练配置：`train.yaml`
 
-使用训练划分并返回奖励；模型服务须支持训练所需的 token 和 logprob。
+使用训练划分并返回奖励。本配置适用于当前 VeRL 接入：单轮文本回答、无工具；模型服务须支持训练所需的 token 和 logprob。
 
 ```yaml
 # examples/datasets/gsm8k/train.yaml
@@ -236,28 +236,8 @@ agent:  # 执行本次任务的智能体
     version: 1.0.2  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
-    system_prompt: '使用 add、subtract、multiply、divide 工具辅助整数计算；工具结果用于推理，最后一行写 #### 数值。'  # 本数据集要求的回答格式，应与评分规则一致
-tools:  # 本次允许智能体使用的工具；空列表表示不提供工具
-  - name: add  # 模型调用时使用的工具名
-    implementation:
-      id: datasets/gsm8k/tools/add  # 随 GSM8K 代码包发布的工具
-      version: 1.0.4  # 与已发布的 GSM8K 工具版本一致
-    config: {}  # 该工具无需额外配置
-  - name: subtract  # 模型调用时使用的工具名
-    implementation:
-      id: datasets/gsm8k/tools/subtract  # 随 GSM8K 代码包发布的工具
-      version: 1.0.4  # 与已发布的 GSM8K 工具版本一致
-    config: {}  # 该工具无需额外配置
-  - name: multiply  # 模型调用时使用的工具名
-    implementation:
-      id: datasets/gsm8k/tools/multiply  # 随 GSM8K 代码包发布的工具
-      version: 1.0.4  # 与已发布的 GSM8K 工具版本一致
-    config: {}  # 该工具无需额外配置
-  - name: divide  # 模型调用时使用的工具名
-    implementation:
-      id: datasets/gsm8k/tools/divide  # 随 GSM8K 代码包发布的工具
-      version: 1.0.4  # 与已发布的 GSM8K 工具版本一致
-    config: {}  # 该工具无需额外配置
+    system_prompt: '解答数学题，最后一行写 #### 数值。'  # 本数据集要求的回答格式，应与评分规则一致
+tools: []  # 当前 VeRL 接入使用单轮文本回答，不调用工具
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: true  # true 启用评分；false 只采集轨迹
 backend:  # 单条任务的执行环境及资源预算
@@ -283,15 +263,15 @@ model:  # 任务调用的模型服务
 limits:  # 每条任务的执行预算
   total_timeout_ms: 900000  # 总超时，单位毫秒；包含排队、执行和评分
   finalize_reserve_ms: 240000  # 为结果保存和可选评分预留的毫秒数，计入总超时
-  max_generations: 8  # 最多发起多少次模型生成；失败调用也计数
-  max_tool_calls: 6  # 最多接受多少次工具调用；0 表示不调用工具
-  max_total_output_tokens: 8192  # 整条任务累计生成的 token 上限
+  max_generations: 1  # 最多发起多少次模型生成；失败调用也计数
+  max_tool_calls: 0  # 最多接受多少次工具调用；0 表示不调用工具
+  max_total_output_tokens: 1024  # 整条任务累计生成的 token 上限
 retry:  # 任务基础设施失败时的重试设置
   max_attempts: 1  # 含首次执行的最大尝试次数；1 表示不重试
   initial_backoff_ms: 500  # 允许重试时的初始等待，单位毫秒
   max_backoff_ms: 5000  # 允许重试时的最长等待，单位毫秒
 trajectory_retention_days: 7  # 结果首次接纳后，Server 保存轨迹的天数
-training:  # 训练框架消费任务结果时的要求
+training:
   require_token_trace: true  # 训练结果必须包含真实 token 与 logprob
 ```
 

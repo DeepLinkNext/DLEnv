@@ -3,7 +3,6 @@
   "episode_id": "episode-scitab",
   "task": {
     "schema_version": "vnext.3",
-    "task_id": "scitab/demo-scitab",
     "dataset": {
       "id": "scitab",
       "revision": "synthetic-design-fixture-v1",
@@ -108,7 +107,7 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:7be57ff9a45087f6468f8994bac096bfd2789c2aa59a548033c2b1eec5b125c8"
+    "manifest_digest": "sha256:f41137d3d612ff81a7f456b1398beff125b4d8f3ecb10841acb2c588012ddf7f"
   },
-  "plan_digest": "sha256:2e5f96a0d12ef0a07252f90776be4c02a638a2e9c0876c56183f486037f33707"
+  "plan_digest": "sha256:38cc66004213a8910bc637e7d223e0430aae16ea34c20ce3f41317f42882990c"
 }

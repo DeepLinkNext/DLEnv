@@ -146,7 +146,7 @@ class TaskHost:
                 ),
             )
             if env and binding["execution_scope"] == "sandbox":
-                values.update(session=env.session, freeze=env.session.freeze_tools)
+                values.update(workspace=env.session, freeze=env.session.freeze_tools)
             contexts[name] = SimpleNamespace(**values)
         definitions_by_id = {
             b["implementation"]["id"]: self.definitions[b["name"]]

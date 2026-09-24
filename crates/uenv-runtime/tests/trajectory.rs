@@ -5,7 +5,7 @@ use uenv_common::storage::LocalFileStore;
 use uenv_common::trajectory;
 use uenv_contracts::ContractSchema;
 fn identity() -> Value {
-    json!({"run_id":"run","episode_id":"episode","attempt_id":1,"task_id":"task"})
+    json!({"run_id":"run","episode_id":"episode","attempt_id":1,"sample_id":"task","dataset":{"id":"example","revision":"v1","split":"test","subset":""}})
 }
 fn event(sequence: u64) -> Value {
     let mut e = identity();
@@ -108,8 +108,13 @@ fn trajectory_validates_every_event_and_preserves_error_codes() {
     wrong_type[1]["sequence"] = json!("1");
     cases.push((wrong_type, 3, "INVALID_CONTRACT:TrajectoryEvent"));
     let mut wrong_identity = good.clone();
-    wrong_identity[1]["task_id"] = json!("another");
+    wrong_identity[1]["sample_id"] = json!("another");
     cases.push((wrong_identity, 3, "TRAJECTORY_IDENTITY_MISMATCH"));
+    for field in ["id", "revision", "split", "subset"] {
+        let mut wrong_dataset = good.clone();
+        wrong_dataset[1]["dataset"][field] = json!("other");
+        cases.push((wrong_dataset, 3, "TRAJECTORY_IDENTITY_MISMATCH"));
+    }
     let mut duplicate = good.clone();
     duplicate[1]["event_id"] = good[0]["event_id"].clone();
     cases.push((duplicate, 3, "TRAJECTORY_SEQUENCE_INVALID"));
@@ -187,7 +192,7 @@ fn trajectory_validators_do_not_cross_schema_registries_or_recovery_calls() {
         "final_partial",
         2,
     );
-    let plan = json!({"run_id":"run","episode_id":"episode","attempt_id":1,"task":{"task_id":"task"},"plan_digest":"test"});
+    let plan = json!({"run_id":"run","episode_id":"episode","attempt_id":1,"task":{"sample_id":"task","dataset":{"id":"example","revision":"v1","split":"test","subset":""}},"plan_digest":"test"});
     let spool_root = temp.path().join("spool");
     let mut spool = EventSpool::open(&spool_root, &plan).unwrap();
     spool.reserve(0).unwrap();
@@ -245,7 +250,7 @@ fn trajectory_read_recover_benchmark() {
         let schema = ContractSchema::bundled();
         let events: Vec<_> = (0..count).map(|i| observation(i as u64)).collect();
         let reference = publish(&mut files, &events, "scoring_checkpoint", count);
-        let plan = json!({"run_id":"run","episode_id":"episode","attempt_id":1,"task":{"task_id":"task"},"plan_digest":"test"});
+        let plan = json!({"run_id":"run","episode_id":"episode","attempt_id":1,"task":{"sample_id":"task","dataset":{"id":"example","revision":"v1","split":"test","subset":""}},"plan_digest":"test"});
         let spool_root = temp.path().join("spool");
         let mut spool = EventSpool::open(&spool_root, &plan).unwrap();
         for event in &events {
