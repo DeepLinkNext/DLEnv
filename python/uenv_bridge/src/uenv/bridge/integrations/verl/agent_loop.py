@@ -7,6 +7,7 @@ import random
 import ssl
 from urllib.parse import urlsplit
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 from omegaconf import OmegaConf
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase
@@ -19,50 +20,102 @@ from uenv.bridge.client import resolve_hub_run
 from uenv.bridge.client_settings import load_client_settings
 from uenv.bridge.model_gateway import ModelGateway
 from .adapter import VerlAdapter
-from .sampling import VerlSampler, validate_run
+from .sampling import VerlSampler, validate_run, tokenizer_identity
+
+
+class _WorkerPreparation:
+    """Fixed training inputs, owned for the lifetime of one native sampler worker.
+
+    No channels, gateways, task IDs or sampling parameters are retained here.
+    The tokenizer copy keeps its identity stable while VeRL changes padding on
+    its own tokenizer during postprocessing.
+    """
+
+    def __init__(self, settings, tokenizer):
+        self.settings = deepcopy(settings)
+        self.tokenizer = deepcopy(tokenizer)
+        self.identity = tokenizer_identity(self.tokenizer)
+        self.authored = load_yaml(Path(settings["run_spec_path"]))
+        self.connection = load_client_settings(settings.get("client_config"))
+        self.hub = HubClient(self.connection.hub, cache=Path(settings["output_dir"]) / "hub-cache")
+        self.output = Path(settings["output_dir"])
+        self.output.mkdir(parents=True, exist_ok=True)
+        self.tls = None
+        if settings.get("tls"):
+            self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.tls.load_cert_chain(settings["tls"]["cert"], settings["tls"]["key"])
+        self._catalogs = {}
+
+    def _resolve(self, dataset):
+        authored = deepcopy(self.authored)
+        selected = authored.get("dataset")
+        if selected is not None and {k: selected.get(k) for k in dataset} != dataset:
+            raise ValueError("DATASET_IDENTITY_MISMATCH")
+        authored["dataset"] = deepcopy(dataset)
+        # Only a validation placeholder; each task receives its own live gateway.
+        authored["model"]["endpoint"] = "http://127.0.0.1:1/v1"
+        authored["model"]["credential_ref"] = ""
+        registry = SchemaRegistry.bundled()
+        run, index = resolve_hub_run(authored, self.hub, registry)
+        validate_run(run)
+        return run, index, registry
+
+    async def resolve(self, dataset):
+        # One in-flight resolution per exact dataset. Awaiting task cancellation
+        # does not cancel preparation needed by other samples in this worker.
+        key = json.dumps(dataset, sort_keys=True)
+        pending = self._catalogs.get(key)
+        if pending is None:
+            pending = asyncio.create_task(asyncio.to_thread(self._resolve, deepcopy(dataset)))
+            self._catalogs[key] = pending
+        try:
+            return await asyncio.shield(pending)
+        except BaseException:
+            if pending.done() and not pending.cancelled() and pending.exception() is not None:
+                if self._catalogs.get(key) is pending:
+                    del self._catalogs[key]
+            raise
+
+
+# VeRL 0.7.1 constructs an AgentLoop per sample, but injects the same native
+# server manager throughout one worker's lifetime, in sync and fully async mode.
+# Weak keys bound reuse to that owner; values never reference the manager.
+_worker_preparations = WeakKeyDictionary()
 
 
 class UEnvAgentLoop(AgentLoopBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.settings = OmegaConf.to_container(self.config.uenv, resolve=True)
         if self.processor is not None:
             raise ValueError("Current UEnv VeRL integration supports text-only models")
+        preparation = _worker_preparations.get(self.server_manager)
+        if preparation is None:
+            preparation = _WorkerPreparation(
+                OmegaConf.to_container(self.config.uenv, resolve=True), self.tokenizer,
+            )
+            _worker_preparations[self.server_manager] = preparation
+        self.preparation = preparation
 
     async def run(self, sampling_params, *, task, private_data=None, **framework_fields):
-        settings = self.settings
-        sampler = VerlSampler(self.server_manager, self.tokenizer,
+        preparation = self.preparation
+        settings = preparation.settings
+        template, index, registry = await preparation.resolve(task["dataset"])
+        run = deepcopy(template)
+        sampler = VerlSampler(self.server_manager, preparation.tokenizer, identity=preparation.identity,
             model_id=self.config.actor_rollout_ref.model.path,
             prompt_length=self.rollout_config.prompt_length,
             response_length=self.rollout_config.response_length, sampling_params=sampling_params)
         gateway = ModelGateway(sampler.generate, max_concurrent=1)
         client = None
         try:
-            context = None
-            if settings.get("tls"):
-                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                context.load_cert_chain(settings["tls"]["cert"], settings["tls"]["key"])
-            bound = await gateway.start(host=settings["listen_host"], ssl_context=context)
+            bound = await gateway.start(host=settings["listen_host"], ssl_context=preparation.tls)
             host = settings["advertise_host"]
             if ":" in host and not host.startswith("["):
                 host = f"[{host}]"
-            endpoint = f"{'https' if context else 'http'}://{host}:{urlsplit(bound).port}/v1"
-            authored = load_yaml(Path(settings["run_spec_path"]))
-            authored["model"]["endpoint"] = endpoint
-            authored["model"]["credential_ref"] = ""
+            endpoint = f"{'https' if preparation.tls else 'http'}://{host}:{urlsplit(bound).port}/v1"
+            run["model"]["endpoint"] = endpoint
             for key in ("temperature", "top_p"):
-                authored["model"].setdefault("generation", {})[key] = sampling_params[key]
-            connection = load_client_settings(settings.get("client_config"))
-            registry = SchemaRegistry.bundled()
-            hub = HubClient(connection.hub)
-            if "schema_version" in authored:
-                # UEnvClient.prepare loads the dataset's schemas from Hub before
-                # validating this resolved RunSpec and the supplied sample.
-                run = authored
-                index = None
-            else:
-                run, index = resolve_hub_run(authored, hub, registry)
-            validate_run(run)
+                run["model"]["generation"][key] = sampling_params[key]
             if run["model"]["model_id"] != sampler.model_id:
                 raise ValueError("UEnv model_id must equal actor_rollout_ref.model.path")
             if run["model"]["generation"]["max_output_tokens"] > self.rollout_config.response_length:
@@ -71,10 +124,11 @@ class UEnvAgentLoop(AgentLoopBase):
             sample = {"task": deepcopy(task)}
             if private_data is not None:
                 sample["private_data"] = deepcopy(private_data)
-            client = UEnvClient(connection.server, registry=registry, index=index, hub=hub)
-            output = Path(settings["output_dir"])
-            output.mkdir(parents=True, exist_ok=True)
-            with (output/f"run-{run['run_id']}.json").open("x", encoding="utf-8") as stream:
+            # The verified catalog already contains this exact dataset. Without
+            # a Hub client, prepare still validates each sample but does not
+            # reread/reassemble the same publications on every rollout.
+            client = UEnvClient(preparation.connection.server, registry=registry, index=index)
+            with (preparation.output/f"run-{run['run_id']}.json").open("x", encoding="utf-8") as stream:
                 json.dump({"run_id":run["run_id"]},stream)
             results = await VerlAdapter.run_batch(client, run, [sample], tokenizer=sampler.identity,
                 timeout=settings["timeout"], seed=random.getrandbits(31))

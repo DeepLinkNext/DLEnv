@@ -202,6 +202,25 @@ fn queued_timeout_is_terminal_once_without_fake_execution() {
     assert_eq!(rows[0]["result"]["usage"]["generation_count"], 0);
     assert!(rows[0]["result"].get("trajectory_ref").is_none());
     schema.validate("ResultEvent", &rows[0]).unwrap();
+    let status = server.run_status(plan["run_id"].as_str().unwrap()).unwrap();
+    assert_eq!(status["counts"], json!([{"state":"timeout","episode_count":1}]));
+    let wire: uenv_contracts::protocol::RunStatus =
+        uenv_contracts::wire::from_json("RunStatus", &status, &schema).unwrap();
+    assert_eq!(wire.counts[0].state.as_deref(), Some("timeout"));
+}
+
+#[test]
+fn run_status_accepts_every_scheduler_state_and_rejects_unknown_states() {
+    let schema = schema();
+    let states = ["queued", "dispatched", "cancel_requested", "completed", "failed", "cancelled", "timeout"];
+    let counts: Vec<Value> = states.iter().map(|state| json!({"state":state,"episode_count":1})).collect();
+    let mut status = json!({"run_id":"mixed-run","cancellation_requested":false,"counts":counts});
+    let wire: uenv_contracts::protocol::RunStatus =
+        uenv_contracts::wire::from_json("RunStatus", &status, &schema).unwrap();
+    assert_eq!(wire.counts.len(), 7);
+    schema.validate("RunListResponse", &json!({"runs":[status.clone()]})).unwrap();
+    status["counts"][0]["state"] = json!("unknown");
+    assert!(schema.validate("RunStatus", &status).is_err());
 }
 
 #[test]

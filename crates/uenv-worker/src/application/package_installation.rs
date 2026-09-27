@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use uenv_contracts::ContractSchema;
 use uenv_contracts::ControlError;
 use uenv_contracts::Result;
@@ -71,7 +72,10 @@ fn confined(root: &Path, relative: &Path) -> Result<PathBuf> {
 
 impl InstalledPackage {
     pub fn verify(&self, platform: &Path) -> Result<VerifiedPackage> {
-        let schema = ContractSchema::bundled();
+        // These two platform contracts are immutable. Share their compiled
+        // validators, while re-reading and checking every package byte below.
+        static SCHEMA: OnceLock<ContractSchema> = OnceLock::new();
+        let schema = SCHEMA.get_or_init(ContractSchema::bundled);
         schema.validate("ResolvedComponent", &self.component)?;
         let platform = platform.canonicalize().map_err(|_| fail())?;
         let relative = self.directory.strip_prefix("/").map_err(|_| fail())?;
@@ -175,4 +179,51 @@ pub fn verified_packages(
         result.push(package);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shared_contract_validators_do_not_cache_package_contents() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/contracts/packages/gsm8k");
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("package");
+        std::fs::create_dir_all(directory.join("schemas")).unwrap();
+        let mut manifest: Value = serde_json::from_slice(
+            &std::fs::read(fixture.join("manifest.json")).unwrap(),
+        ).unwrap();
+        for reference in manifest["schemas"].as_array_mut().unwrap() {
+            let bytes = std::fs::read(fixture.join(reference["uri"].as_str().unwrap())).unwrap();
+            std::fs::write(directory.join(reference["uri"].as_str().unwrap()), &bytes).unwrap();
+            reference["digest"] = json!(format!("sha256:{:x}", Sha256::digest(&bytes)));
+            reference["size_bytes"] = json!(bytes.len());
+        }
+        std::fs::write(directory.join("manifest.json"), manifest.to_string()).unwrap();
+        let mut package = InstalledPackage {
+            component: json!({"id":manifest["id"], "version":manifest["version"], "digest":digest(&manifest).unwrap()}),
+            directory: "/package".into(),
+            native_profiles: Default::default(),
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| { package.verify(root.path()).unwrap(); });
+            }
+        });
+        let artifact = directory.join(manifest["schemas"][0]["uri"].as_str().unwrap());
+        let original = std::fs::read(&artifact).unwrap();
+        let mut changed = original.clone();
+        changed[0] ^= 1;
+        std::fs::write(&artifact, changed).unwrap();
+        assert_eq!(package.verify(root.path()).err().unwrap().code, "INSTALLED_PACKAGE_INTEGRITY_MISMATCH");
+        std::fs::write(&artifact, original).unwrap();
+        package.verify(root.path()).unwrap();
+        manifest["internet_access"] = json!("invalid");
+        package.component["digest"] = json!(digest(&manifest).unwrap());
+        std::fs::write(directory.join("manifest.json"), manifest.to_string()).unwrap();
+        assert_eq!(package.verify(root.path()).err().unwrap().code, "INVALID_CONTRACT:PackageManifest");
+    }
 }

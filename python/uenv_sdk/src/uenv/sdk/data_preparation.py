@@ -1,7 +1,9 @@
 """Trusted dataset preparation. Runtime requests always use the same TaskSpec."""
 
 from copy import deepcopy
+from functools import lru_cache
 import hashlib
+import json
 
 from . import PreparedSample, model_json_schema, model_to_envelope
 from .schema_registry import SchemaRegistry, canonical_bytes
@@ -133,26 +135,50 @@ def sample_entry(sample):
     return entry
 
 
+def _validate_release(release, registry):
+    manifest, index = release["manifest"], release["execution_index"]
+    registry.validate("HubDataManifest", manifest)
+    registry.validate("DatasetExecutionIndex", index)
+    ref = manifest["execution_index"]
+    encoded_index = canonical_bytes(index)
+    if ref["digest"] != "sha256:" + hashlib.sha256(encoded_index).hexdigest() or ref["size_bytes"] != len(encoded_index):
+        raise ValueError("DATASET_INDEX_DIGEST_MISMATCH")
+    declared = {canonical_bytes(ref) for ref in manifest.get("artifacts", [])}
+    images = {}
+    used = {entry["runtime"]["image"] for entry in index["samples"] if "runtime" in entry}
+    for image in manifest.get("images", []):
+        if image["image"] in images or image["image"] not in used:
+            raise ValueError("INVALID_DATASET_IMAGE_ASSOCIATION")
+        if canonical_bytes(image["archive"]) not in declared:
+            raise ValueError("UNDECLARED_IMAGE_ARCHIVE")
+        images[image["image"]] = image
+    if len({s["sample_id"] for s in index["samples"]}) != len(index["samples"]):
+        raise ValueError("DUPLICATE_SAMPLE_ID")
+
+
+@lru_cache(maxsize=4)
+def _validate_release_bytes(payload):
+    # Cache successful validation of exact bytes, never a caller-owned object or
+    # an asserted revision/digest. Endpoint resolution and sample binding remain
+    # the caller's responsibility; this only reuses bundled contract validation.
+    _validate_release(json.loads(payload), SchemaRegistry.bundled())
+
+
 def validate_dataset_releases(releases, registry=None):
     """Verify immutable data identities and consistent shared implementation versions."""
-    registry = registry or SchemaRegistry.bundled()
     datasets, packages = {}, {}
     for release in releases:
-        manifest, index = release["manifest"], release["execution_index"]
-        registry.validate("HubDataManifest", manifest)
-        registry.validate("DatasetExecutionIndex", index)
-        ref = manifest["execution_index"]
-        if ref["digest"] != _digest(index) or ref["size_bytes"] != len(canonical_bytes(index)):
-            raise ValueError("DATASET_INDEX_DIGEST_MISMATCH")
-        declared = {canonical_bytes(ref) for ref in manifest.get("artifacts", [])}
-        images = {}
-        used = {entry["runtime"]["image"] for entry in index["samples"] if "runtime" in entry}
-        for image in manifest.get("images", []):
-            if image["image"] in images or image["image"] not in used:
-                raise ValueError("INVALID_DATASET_IMAGE_ASSOCIATION")
-            if canonical_bytes(image["archive"]) not in declared:
-                raise ValueError("UNDECLARED_IMAGE_ARCHIVE")
-            images[image["image"]] = image
+        if registry is not None:
+            _validate_release(release, registry)
+        else:
+            payload = canonical_bytes(release)
+            # Bound retained keys to 64 MiB per process. Large releases still
+            # receive the same validation, without retaining their bytes.
+            if len(payload) <= 16 * 1024 * 1024:
+                _validate_release_bytes(payload)
+            else:
+                _validate_release(release, SchemaRegistry.bundled())
+        manifest = release["manifest"]
         key = canonical_bytes(manifest["dataset"])
         component = manifest["dataset_package"]
         code = (component["id"], component["version"])
@@ -160,8 +186,6 @@ def validate_dataset_releases(releases, registry=None):
             raise ValueError("IMMUTABLE_PACKAGE_CONFLICT")
         if key in datasets and datasets[key] != release:
             raise ValueError("IMMUTABLE_DATASET_CONFLICT")
-        if len({s["sample_id"] for s in index["samples"]}) != len(index["samples"]):
-            raise ValueError("DUPLICATE_SAMPLE_ID")
         datasets[key], packages[code] = release, component["digest"]
     return datasets
 

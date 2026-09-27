@@ -62,6 +62,7 @@ class RpcPeer:
                 self._pending.pop(request_id, None)
 
     def _dispatch(self, message):
+        succeeded = True
         try:
             handler = self.handlers.get(message["method"])
             if handler is None:
@@ -69,6 +70,7 @@ class RpcPeer:
             result = handler(message.get("params", {}))
             response = {"result": result}
         except Exception as error:
+            succeeded = False
             # Operator diagnostics contain only exception type and code locations;
             # never print arguments, source lines, local values or exception text.
             import sys
@@ -89,27 +91,48 @@ class RpcPeer:
                 "error": {
                     "code": -32000,
                     "message": "Component call failed",
-                    "data": {"code": getattr(error, "code", "COMPONENT_CALL_FAILED")},
+                    "data": {"code": error.code if isinstance(error, RpcError)
+                             and isinstance(error.code, str) and error.code
+                             else "COMPONENT_CALL_FAILED"},
                 }
             }
         try:
             self._send({"jsonrpc": "2.0", "id": message["id"], **response})
         except (OSError, RpcError):
-            pass
+            return False
+        return succeeded
+
+    def _read_message(self):
+        line = self.reader.readline(MAX_FRAME_BYTES + 1)
+        if not line:
+            raise RpcError("RPC_CLOSED")
+        if len(line) > MAX_FRAME_BYTES or not line.endswith(b"\n"):
+            raise RpcError("RPC_FRAME_LIMIT")
+        message = json.loads(line)
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(
+            message.get("id"), str
+        ):
+            raise RpcError("RPC_INVALID_FRAME")
+        return message
+
+    def serve_startup(self, method, handler):
+        """Complete one trusted startup check before loading extension code."""
+        if self._reader.ident is not None or self.handlers:
+            raise RpcError("RPC_ALREADY_STARTED")
+        message = self._read_message()
+        if message.get("method") != method:
+            raise RpcError("RPC_METHOD_NOT_ALLOWED")
+        self.handlers[method] = handler
+        try:
+            if not self._dispatch(message):
+                raise RpcError("RPC_STARTUP_FAILED")
+        finally:
+            self.handlers.pop(method)
 
     def _read(self):
         try:
             while True:
-                line = self.reader.readline(MAX_FRAME_BYTES + 1)
-                if not line:
-                    break
-                if len(line) > MAX_FRAME_BYTES or not line.endswith(b"\n"):
-                    raise RpcError("RPC_FRAME_LIMIT")
-                message = json.loads(line)
-                if message.get("jsonrpc") != "2.0" or not isinstance(
-                    message.get("id"), str
-                ):
-                    raise RpcError("RPC_INVALID_FRAME")
+                message = self._read_message()
                 if "method" in message:
                     self._executor.submit(self._dispatch, message)
                 else:

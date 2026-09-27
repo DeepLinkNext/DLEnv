@@ -1,3 +1,4 @@
+import base64
 import unittest
 from uenv.sdk.workspace import RemoteWorkspace
 
@@ -14,11 +15,12 @@ class RemoteWorkspaceTests(unittest.TestCase):
                 return {"session_id": 1}
             self.assertEqual(params["session_id"], 1)
             if operation == "write":
-                self.assertLessEqual(len(params["content"]), 256 * 1024)
+                decoded = base64.b64decode(params["content"], validate=True)
+                self.assertLessEqual(len(decoded), 256 * 1024)
                 self.assertEqual(params["offset"], len(content))
-                content.extend(params["content"])
+                content.extend(decoded)
             elif operation == "read":
-                return {"content": list(content[params["offset"]:params["offset"] + 256 * 1024])}
+                return {"content": base64.b64encode(content[params["offset"]:params["offset"] + 256 * 1024]).decode("ascii")}
             elif operation == "export":
                 return artifact
             elif operation == "run":
@@ -75,3 +77,24 @@ class RemoteWorkspaceTests(unittest.TestCase):
             with self.assertRaises(RpcError) as error:
                 sandbox.read_file("missing.json")
             self.assertEqual(error.exception.code, code)
+
+    def test_rejects_invalid_or_oversized_chunks(self):
+        for encoded in ([0,255], None, "%%%", "/x==", "AAAA\n", "A" * (((256*1024+2)//3)*4), "A"*400000):
+            with self.subTest(encoded_type=type(encoded).__name__):
+                def request(operation, **params):
+                    if operation == "open": return {"session_id": 1}
+                    if operation == "read": return {"content": encoded}
+                with RemoteWorkspace(request) as workspace:
+                    with self.assertRaises(ValueError): workspace.read_file("input")
+
+    def test_empty_file_roundtrip(self):
+        writes=[]
+        def request(operation, **params):
+            if operation == "open": return {"session_id": 1}
+            if operation == "write": writes.append(params)
+            if operation == "read": return {"content": ""}
+        with RemoteWorkspace(request) as workspace:
+            workspace.write_file("empty", b"")
+            self.assertEqual(workspace.read_file("empty"), b"")
+        self.assertEqual(writes[0]["content"], "")
+        self.assertEqual(writes[0]["offset"], 0)

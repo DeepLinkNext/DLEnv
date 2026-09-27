@@ -88,6 +88,81 @@ fn reserve(repo: &mut EpisodeRepository, id: &str, now: u64) -> Option<Value> {
 }
 
 #[test]
+fn dispatch_budget_is_bounded_when_submission_follows_the_scheduling_timestamp() {
+    // ControlPlane captures a tick time before locking the repository. A new
+    // submission may commit in between and must still produce a valid dispatch.
+    for elapsed in [-13_i64, 125] {
+        for batched in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut repo = EpisodeRepository::open(&tmp.path().join("budget.db"), 10).unwrap();
+            let plans = enqueue(&mut repo, 1);
+            let total = plans[0]["limits"]["total_timeout_ms"].as_u64().unwrap();
+            let accepted = plans[0]["deadline_at_ms"].as_u64().unwrap() - total;
+            let now = accepted.checked_add_signed(elapsed).unwrap();
+            register(&mut repo, &plans[0], "w1", 1, now);
+            let dispatch = if batched {
+                repo.reserve_waiting(Strategy::LeastLoaded, 1, now, 1000).unwrap();
+                repo.assigned("w1").unwrap()[0].0.clone()
+            } else {
+                reserve(&mut repo, "e-0", now).unwrap()
+            };
+            assert_eq!(dispatch["remaining_timeout_ms"], total - elapsed.max(0) as u64);
+            assert_eq!(dispatch["plan"]["deadline_at_ms"], plans[0]["deadline_at_ms"]);
+            // Check the consumer's actual contract, not just the producer value.
+            uenv_common::lease::verify("w1", &dispatch, 1, now).unwrap();
+        }
+    }
+}
+
+#[test]
+fn scheduling_pass_skips_incompatible_head_and_preserves_resource_reservations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("batch.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plans = enqueue(&mut repo, 3);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    register(&mut repo, &plans[0], "w1", 4, now);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let mut unsupported = plans[0].clone();
+    unsupported["required_capabilities"] = json!(["unsupported-capability"]);
+    db.execute("UPDATE episodes SET plan=? WHERE episode_id='e-0'", [unsupported.to_string()]).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, 1, now, 1000).unwrap();
+    // The supported task behind an incompatible head runs. The third does not
+    // fit remaining memory, despite the Worker advertising four slots.
+    let commands = repo.assigned("w1").unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].0["plan"]["episode_id"], "e-1");
+    repo.reserve_waiting(Strategy::LeastLoaded, 1, now, 1000).unwrap();
+    assert_eq!(repo.assigned("w1").unwrap().len(), 1);
+    drop(repo);
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, 1, now, 1000).unwrap();
+    assert_eq!(repo.assigned("w1").unwrap().len(), 1);
+}
+
+#[test]
+fn concurrent_scheduling_passes_do_not_overreserve_resources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("batch.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plans = enqueue(&mut repo, 3);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    register(&mut repo, &plans[0], "w1", 4, now);
+    let a = EpisodeRepository::open(&path, 10).unwrap();
+    let b = EpisodeRepository::open(&path, 10).unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let threads = [a,b].into_iter().map(|mut db| {
+        let barrier = barrier.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            db.reserve_waiting(Strategy::LeastLoaded, 1, now, 1000).unwrap();
+        })
+    }).collect::<Vec<_>>();
+    for thread in threads { thread.join().unwrap(); }
+    assert_eq!(repo.assigned("w1").unwrap().len(), 1);
+}
+
+#[test]
 fn ratio_compares_post_assignment_load_and_rotates_ties_without_float() {
     let c = |id: &str, n, load| Candidate {
         registration: json!({"worker_id":id,"capacity":n}),

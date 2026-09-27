@@ -60,6 +60,18 @@ class DeveloperUpdateTests(unittest.TestCase):
         self.assertEqual(commands[1][-2:],["--action","check"])
         self.assertIn("UENV_INSTALL_PYTHON=" + sys.executable,commands[0])
 
+    def test_explicit_launcher_reaches_existing_builder_without_early_service_changes(self):
+        replacement=self.home / 'new-bwrap';replacement.write_bytes(b'new launcher')
+        with patch.object(update_dev.subprocess,"check_output",return_value=json.dumps(self.state)), \
+             patch.object(update_dev.build_release,"main",side_effect=RuntimeError("build stopped")) as build, \
+             patch.object(update_dev.subprocess,"run") as run:
+            with self.assertRaisesRegex(RuntimeError,"build stopped"):
+                update_dev.main(["--prefix",str(self.home),"--output",str(self.home / "dist"),
+                                 "--bubblewrap",str(replacement),"--yes"])
+        args=build.call_args.args[0]
+        self.assertEqual(args[args.index('--bubblewrap')+1],str(replacement.resolve()))
+        run.assert_not_called()
+
     def test_unsupported_shared_deployment_rejected_before_build(self):
         del self.state["units"]["hub"]
         with patch.object(update_dev.subprocess,"check_output",return_value=json.dumps(self.state)), \

@@ -10,7 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from prepare_runtime import prepare, checked_archive
+from prepare_runtime import prepare, checked_archive, offline_install_env
 from release_files import file_digest
 
 DEFAULT_PACKAGES = {
@@ -42,21 +42,15 @@ def copy_system_program(rootfs, program, provenance, *, libraries_only=False, de
         provenance[str(destination)] = {"source": str(src), "sha256": file_digest(src)}
 
 
-def build_host_runtime(stage, python_archive, python_sha256, bubblewrap):
-    """Bundle installation Python and the Process launcher at release-build time."""
-    runtime = stage / "runtime"
-    runtime.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="uenv-install-python-") as temporary:
-        python = checked_archive(python_archive, python_sha256, Path(temporary))
-        # Release payloads deliberately contain no links; the interpreter must
-        # remain usable after the download directory is removed.
-        # Interpreter imports may rewrite bytecode after relocation. Only source
-        # and native runtime files belong to the immutable release manifest.
-        shutil.copytree(python, runtime / "python", symlinks=False,
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    subprocess.run([str(runtime / "python/bin/python3"), "-I", "-B", "-m", "pip", "install", "--no-index", "--no-compile",
-        "--find-links", str(stage / "controller-wheels"), "--target", str(runtime / "controller-deps"),
-        "-r", str(stage / "scripts/requirements-deployment.txt")], check=True)
+def bundle_bubblewrap(runtime, bubblewrap):
+    """Ship one verified launcher and its libraries through the existing release path."""
+    result = subprocess.run([str(bubblewrap), "--version"], check=True,
+                            capture_output=True, text=True, timeout=15)
+    match = re.fullmatch(r"bubblewrap (\d+)\.(\d+)\.(\d+)", result.stdout.strip())
+    if not match or tuple(map(int, match.groups())) < (0, 13, 0):
+        raise ValueError("Deployment builds require bubblewrap >= 0.13.0 for efficient "
+                         "isolated mounts; select a supported binary with --bubblewrap")
+    version = ".".join(match.groups())
     provenance = {}
     dependencies = runtime / "bubblewrap"
     copy_system_program(dependencies, bubblewrap, provenance, destination="/usr/bin/bwrap")
@@ -74,8 +68,32 @@ def build_host_runtime(stage, python_archive, python_sha256, bubblewrap):
         + 'exec ' + relative(loaders[0]) + ' --library-path ' + library_path + ' '
         + relative("/usr/bin/bwrap") + ' "$@"\n')
     launcher.chmod(0o755)
-    subprocess.run([str(launcher), "--version"], check=True, timeout=15)
-    return {"python_archive_sha256": python_sha256, "bubblewrap": provenance}
+    bundled = subprocess.run([str(launcher), "--version"], check=True,
+                             capture_output=True, text=True, timeout=15)
+    if bundled.stdout.strip() != result.stdout.strip():
+        raise ValueError("Bundled bubblewrap version differs from the selected build input")
+    return version, provenance
+
+
+def build_host_runtime(stage, python_archive, python_sha256, bubblewrap):
+    """Bundle installation Python and the Process launcher at release-build time."""
+    runtime = stage / "runtime"
+    runtime.mkdir(exist_ok=True)
+    version, provenance = bundle_bubblewrap(runtime, bubblewrap)
+    with tempfile.TemporaryDirectory(prefix="uenv-install-python-") as temporary:
+        python = checked_archive(python_archive, python_sha256, Path(temporary))
+        # Release payloads deliberately contain no links; the interpreter must
+        # remain usable after the download directory is removed.
+        # Interpreter imports may rewrite bytecode after relocation. Only source
+        # and native runtime files belong to the immutable release manifest.
+        shutil.copytree(python, runtime / "python", symlinks=False,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    subprocess.run([str(runtime / "python/bin/python3"), "-I", "-B", "-m", "pip", "install", "--no-index", "--no-compile",
+        "--find-links", str(stage / "controller-wheels"), "--target", str(runtime / "controller-deps"),
+        "-r", str(stage / "scripts/requirements-deployment.txt")], env=offline_install_env(), check=True)
+    return {"python_archive_sha256": python_sha256, "bubblewrap": provenance,
+            "bubblewrap_version": version}
+
 
 
 def build_defaults(source, stage, python_archive, python_sha256, openhands=False, bubblewrap=None):
@@ -101,7 +119,7 @@ def build_defaults(source, stage, python_archive, python_sha256, openhands=False
     (runtime / "host-provenance.json").write_text(json.dumps(host_runtime, indent=2))
     with tempfile.TemporaryDirectory(prefix="uenv-rootfs-") as temporary:
         rootfs = Path(temporary) / "rootfs"
-        for directory in ("etc", "tmp", "proc", "dev", "workspace", "packages", "opt/uenv", "usr/bin", "bin"):
+        for directory in ("etc", "tmp", "proc", "dev", "sys", "workspace", "packages", "opt/uenv", "usr/bin", "bin"):
             (rootfs / directory).mkdir(parents=True, exist_ok=True)
         (rootfs / "tmp").chmod(0o1777)
         (rootfs / "etc/resolv.conf").write_text("# Worker binds the host resolver here\n")

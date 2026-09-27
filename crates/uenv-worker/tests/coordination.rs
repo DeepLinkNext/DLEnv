@@ -160,7 +160,11 @@ async fn durable_ack_duplicate_cancel_and_drain_share_one_application_lifecycle(
         .cancel_episode(dispatch["plan"]["episode_id"].as_str().unwrap())
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !service.heartbeat().unwrap()["active_leases"].as_array().unwrap().is_empty() {
+        while !service.heartbeat().unwrap()["active_leases"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -169,6 +173,10 @@ async fn durable_ack_duplicate_cancel_and_drain_share_one_application_lifecycle(
     let reports = service.pending_reports().unwrap();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0]["result"]["error"]["code"], "EPISODE_CANCELLED");
+    // Completion preceded this wait: its notification must still be available.
+    tokio::time::timeout(Duration::from_secs(1), coordinator.wait_for_results())
+        .await
+        .unwrap();
     assert_eq!(
         coordinator.report_results().await.unwrap_err().code,
         "RESULT_NOT_ACCEPTED"
@@ -191,6 +199,31 @@ async fn rejected_claim_never_acknowledges_or_downloads_inputs() {
     assert_eq!(error.code, "WORKER_IDENTITY_MISMATCH");
     assert_eq!(server.downloads.load(Ordering::SeqCst), 0);
     assert!(coordinator.is_drained().unwrap());
+    assert!(service.pending_reports().unwrap().is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), coordinator.wait_for_results())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn result_notification_wakes_a_waiting_reporter_only_after_persistence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, coordinator, server, dispatch) = setup(tmp.path());
+    let reporter = coordinator.clone();
+    let waiting = tokio::spawn(async move { reporter.wait_for_results().await });
+    coordinator.dispatch(dispatch.clone()).await.unwrap();
+    coordinator
+        .cancel_episode(dispatch["plan"]["episode_id"].as_str().unwrap())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(service.pending_reports().unwrap().len(), 1);
+    server.accept.store(true, Ordering::SeqCst);
+    coordinator.report_results().await.unwrap();
     assert!(service.pending_reports().unwrap().is_empty());
 }
 
@@ -265,4 +298,107 @@ async fn worker_rpc_needs_no_token_and_keeps_assignment_checks() {
         tonic::Code::PermissionDenied
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn slow_outbox_delivery_is_bounded_without_duplicate_or_lost_acknowledgments() {
+    struct GatedServer {
+        permits: tokio::sync::Semaphore,
+        calls: Mutex<Vec<String>>,
+        reject_first: AtomicBool,
+    }
+    #[tonic::async_trait]
+    impl WorkerServer for GatedServer {
+        async fn download_inputs(&self, _: &Value, _: &Path) -> Result<()> {
+            unreachable!()
+        }
+        async fn heartbeat(&self, _: &Value, _: &Value) -> Result<()> {
+            Ok(())
+        }
+        async fn confirm_cleanup(&self, _: &Value) -> Result<bool> {
+            Ok(true)
+        }
+        async fn report_result(&self, report: &Value, _: &Path) -> Result<bool> {
+            let id = report["result"]["episode_id"].as_str().unwrap().to_owned();
+            self.calls.lock().unwrap().push(id.clone());
+            self.permits.acquire().await.unwrap().forget();
+            Ok(!(id == "delivery-0" && self.reject_first.load(Ordering::SeqCst)))
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, _, _, dispatch) = setup(tmp.path());
+    for index in 0..8 {
+        let mut next = dispatch.clone();
+        next["plan"]["episode_id"] = json!(format!("delivery-{index}"));
+        next["plan"] = seal_plan(&next["plan"]).unwrap();
+        service
+            .execute(
+                &next,
+                |_| Err(uenv_contracts::ControlError::new("CONTROL_FAILURE")),
+                |_| Ok(()),
+            )
+            .unwrap();
+    }
+    assert_eq!(service.pending_reports().unwrap().len(), 8);
+    let server = Arc::new(GatedServer {
+        permits: tokio::sync::Semaphore::new(0),
+        calls: Mutex::new(vec![]),
+        reject_first: AtomicBool::new(true),
+    });
+    let coordinator = WorkerCoordinator::new(
+        service.clone(),
+        Arc::new(Executor),
+        server.clone(),
+        support::preparation(),
+    );
+    let first = coordinator.clone();
+    let sending = tokio::spawn(async move { first.report_results().await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while server.calls.lock().unwrap().len() < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "{e:?}; calls={:?}; finished={}",
+            server.calls.lock().unwrap(),
+            sending.is_finished()
+        )
+    });
+    assert_eq!(server.calls.lock().unwrap().len(), 4);
+    assert_eq!(service.pending_reports().unwrap().len(), 8);
+    // Only one stream is allowed to finish; it admits one replacement, not all.
+    server.permits.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while server.calls.lock().unwrap().len() < 5 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.calls.lock().unwrap().len(), 5);
+    server.permits.add_permits(7);
+    assert_eq!(
+        sending.await.unwrap().unwrap_err().code,
+        "RESULT_NOT_ACCEPTED"
+    );
+    let pending = service.pending_reports().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["result"]["episode_id"], "delivery-0");
+    assert_eq!(server.calls.lock().unwrap().len(), 8);
+    server.reject_first.store(false, Ordering::SeqCst);
+    let first = coordinator.clone();
+    let retry = tokio::spawn(async move { first.report_results().await });
+    let second = coordinator.clone();
+    let duplicate = tokio::spawn(async move { second.report_results().await });
+    server.permits.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        retry.await.unwrap().unwrap();
+        duplicate.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(service.pending_reports().unwrap().is_empty());
+    assert_eq!(server.calls.lock().unwrap().len(), 9);
 }

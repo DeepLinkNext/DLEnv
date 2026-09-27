@@ -64,6 +64,21 @@ def sample_runtime(row):
     return {"image": deepcopy(candidates[0])}
 
 
+def django_test_modules(test_patch, expected_tests):
+    """Run each patched Django test app, including changes to data fixtures."""
+    if not isinstance(test_patch, str):
+        raise ValueError("SWE_DJANGO_TEST_PATCH_TEXT_REQUIRED")
+    paths = re.findall(r"^diff --git a/\S+ b/(tests/\S+)$", test_patch, re.MULTILINE)
+    modules = list(dict.fromkeys(path[len("tests/"):].split("/", 1)[0].removesuffix(".py") for path in paths))
+    # Regression requirements may span apps outside the patched test files.
+    modules.extend(test.split(".", 1)[0] for test in expected_tests
+                   if "." in test and all(part.isidentifier() for part in test.split(".")))
+    modules = list(dict.fromkeys(modules))
+    if not modules or any(not all(part.isidentifier() for part in name.split(".")) for name in modules):
+        raise ValueError("SWE_DJANGO_TEST_MODULES_REQUIRED")
+    return modules
+
+
 def evaluation_plan(row):
     variant = "lite"
     if "evaluation_plan" in row:
@@ -94,11 +109,13 @@ def evaluation_plan(row):
     for command in (install,):
         if command:
             setup.append(["bash", "-lc", prefix + command])
+    test_argv = None
     command = row.get("test_cmd")
     if not command:
         if variant == "pro":
             raise ValueError("SWE_PRO_TEST_COMMAND_REQUIRED")
         if runner == "django":
+            tests = django_test_modules(row.get("test_patch"), tests)
             argv = [
                 "python",
                 "tests/runtests.py",
@@ -123,13 +140,22 @@ def evaluation_plan(row):
                 "no:cacheprovider",
                 *tests,
             ]
-        command = shlex.join(argv)
+        if runner == "django":
+            # Import the patched copy, and keep test labels in separate argv
+            # entries: the complete suite can exceed Linux's single-arg limit.
+            test_argv = [
+                "bash", "-lc",
+                prefix + 'PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" exec "$@"',
+                "uenv-swe-tests", *argv,
+            ]
+        else:
+            command = shlex.join(argv)
     return {
         "setup_argv": setup,
         "pre_test_argv": [["bash", "-lc", prefix + row["pre_test_cmd"]]]
         if row.get("pre_test_cmd")
         else [],
-        "test_argv": ["bash", "-lc", prefix + command],
+        "test_argv": test_argv or ["bash", "-lc", prefix + command],
         "cwd": row["workspace_path"],
         "timeout_ms": 600000,
     }
@@ -146,8 +172,7 @@ def prepare_row(source, adapter):
         raise ValueError("SWE package received another benchmark variant")
     row.setdefault("workspace_path", "/workspace/repo")
     row.setdefault("runtime_assets", [])
-    # Normalize source aliases once; private expected IDs and test selection
-    # must use the same canonical spelling.
+    # Normalize grading IDs once. Test selection is derived separately from the patch.
     for canonical, alias in (
         ("FAIL_TO_PASS", "fail_to_pass"),
         ("PASS_TO_PASS", "pass_to_pass"),

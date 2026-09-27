@@ -108,7 +108,8 @@ def upload_node(client, node, stage, cluster, archive, folder):
             "endpoints": {
                 role: cluster.endpoint(role) for role in node.roles if role != "worker"
             },
-            "client": {role: cluster.endpoint(role) for role in ("server", "hub")}
+            "client": {role: cluster.endpoint(role) for role in ("server", "hub")},
+            "publish_client_command": node.publish_client_command,
         },
     )
     files["node.json"] = info
@@ -186,6 +187,7 @@ if state.get('configuration_update'):
  print(json.dumps({'configuration_update':state['configuration_update']}));sys.exit(0)
 check_units(state); check_configuration(state)
 result={'step':state.get('current_step'), 'release':file_digest(release/'SHA256SUMS'),
+        'publish_client_command':state['settings'].get('publish_client_command', True),
         'configs':content(release,'configurations',{'directory':str(home/'config'),'roles':list(state['units'])})}
 if result['step']=='complete':
  try:result['report']=check_services(home,state)
@@ -322,6 +324,8 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
             for node in cluster.nodes:
                 installed = observed[node.name]
                 if installed:
+                    if installed.get('publish_client_command', True) != node.publish_client_command:
+                        raise ValueError(f"Node {node.name}/publish_client_command is an installation setting; use a new installation directory")
                     desired = effective_configs(cluster, node)
                     installed_configs[node.name] = installed['configs']
                     changes = configuration_changes(installed['configs'], desired)

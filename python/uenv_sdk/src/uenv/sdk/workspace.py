@@ -1,5 +1,7 @@
 """Public capabilities of an already prepared task workspace."""
 
+import base64
+import binascii
 from pathlib import Path
 from typing import BinaryIO, Protocol, TypedDict
 from .public_types import ArtifactRef as ArtifactReference
@@ -107,13 +109,23 @@ class RemoteWorkspace(Workspace):
     def write_file(self, path: str, content: bytes) -> None:
         validate_content(content)
         for offset in range(0, max(1, len(content)), self._chunk_size):
-            self._call("write", path=str(path), offset=offset, content=list(content[offset:offset + self._chunk_size]))
+            self._call("write", path=str(path), offset=offset, content=base64.b64encode(content[offset:offset + self._chunk_size]).decode("ascii"))
 
     def read_file(self, path: str) -> bytes:
         content = bytearray()
         while True:
             result = self._call("read", path=str(path), offset=len(content))
-            chunk = bytes(result["content"])
+            encoded = result["content"]
+            if not isinstance(encoded, str):
+                raise ValueError("WORKSPACE_CHUNK_ENCODING_INVALID")
+            if len(encoded) > ((self._chunk_size + 2) // 3) * 4:
+                raise ValueError("WORKSPACE_FILE_LIMIT")
+            try:
+                chunk = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error) as error:
+                raise ValueError("WORKSPACE_CHUNK_ENCODING_INVALID") from error
+            if base64.b64encode(chunk).decode("ascii") != encoded:
+                raise ValueError("WORKSPACE_CHUNK_ENCODING_INVALID")
             if len(chunk) > self._chunk_size or len(content) + len(chunk) > self._file_limit:
                 raise ValueError("WORKSPACE_FILE_LIMIT")
             content.extend(chunk)

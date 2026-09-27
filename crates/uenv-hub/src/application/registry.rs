@@ -88,6 +88,16 @@ impl Registry {
         if let Some(body) = repository::image(&self.pool, image, &config.platform).await? {
             contract("DatasetImage", &body)?;
             self.verify_uploads(&[body["archive"].clone()]).await?;
+            let path = self.files.path(body["archive"]["digest"].as_str().unwrap())?;
+            let platform = config.platform.clone();
+            let image_id = tokio::task::spawn_blocking(move ||
+                crate::infrastructure::images::archive_image_id(&path, &platform))
+                .await.map_err(|e| invalid(e.to_string()))??;
+            if body["image_id"].as_str() != Some(&image_id) {
+                // Repair only derived import-cache metadata. Already published
+                // dataset revisions and the original archive remain immutable.
+                return repository::repair_image_identity(&self.pool, image, &config.platform, &body, &image_id).await;
+            }
             return Ok(body);
         }
         let archive = crate::infrastructure::images::export(config, image, self.files.staging_directory()?).await?;

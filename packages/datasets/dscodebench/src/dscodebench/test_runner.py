@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 from copy import deepcopy
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -126,7 +127,7 @@ def add_random_seed_code(import_libs: list[tuple[str, str]], random_seed: int) -
                 f"random.seed({random_seed})\n"
                 f"np.random.seed({random_seed})\n"
             )
-        elif name in ["tensorflow", "keras"]:
+        elif name.split(".", 1)[0] in ["tensorflow", "keras"]:
             random_seed_code += (
                 "import tensorflow as tf\nimport random\nimport numpy as np\n"
                 f"tf.random.set_seed({random_seed})\n"
@@ -226,6 +227,7 @@ def get_additional_code(
     test_case_number: int = 0,
     *,
     generate_inputs: bool = True,
+    execution_seed_code: str = "",
 ) -> str:
     n = "" if test_case_number == 0 else str(test_case_number)
     main_function_name, function_parameter_count = (
@@ -238,6 +240,10 @@ def get_additional_code(
         f"test_cases = list(test_case_input_generator({n}))" if generate_inputs else ""
     )
     prepare_inputs += "\noriginal_inputs = deepcopy(test_cases)"
+    # Input generation consumes randomness only in the reference process.
+    # Reset execution seeds after that phase so identical programs see the same
+    # random stream, whether inputs were generated or supplied from reference.
+    prepare_inputs += "\n" + execution_seed_code
     if is_matplotlib_or_seaborn:
         call = (
             f"{main_function_name}(test_cases[i])"
@@ -249,25 +255,27 @@ from PIL import Image
 import numpy as np
 
 {prepare_inputs}
-output_list = []
-for i in range(len(test_cases)):
-    {call}
-    img = np.array(Image.open("output.png").convert("RGB"))
-    output_list.append(img)
+def _uenv_outputs():
+    for i in range(len(test_cases)):
+        {call}
+        yield np.array(Image.open("output.png").convert("RGB"))
+outputs = _uenv_outputs()
 """
 
     if function_parameter_count == 1:
         return f"""
 {prepare_inputs}
-output_list = []
-for i in range(len(test_cases)):
-    output_list.append({main_function_name}(test_cases[i]))
+def _uenv_outputs():
+    for i in range(len(test_cases)):
+        yield {main_function_name}(test_cases[i])
+outputs = _uenv_outputs()
 """
     return f"""
 {prepare_inputs}
-output_list = []
-for i in range(len(test_cases)):
-    output_list.append({main_function_name}(*test_cases[i]))
+def _uenv_outputs():
+    for i in range(len(test_cases)):
+        yield {main_function_name}(*test_cases[i])
+outputs = _uenv_outputs()
 """
 
 
@@ -296,6 +304,7 @@ def prepare_exec_code(
         is_matplotlib_or_seaborn,
         test_case_number,
         generate_inputs=is_ground_truth_code,
+        execution_seed_code=random_seed_code,
     )
     return (
         code
@@ -308,9 +317,11 @@ def prepare_exec_code(
     )
 
 
-def get_code_output_list(
+@contextmanager
+def execute_cases(
     exec_code: str, test_case_input_list: list[Any] | None = None
-) -> tuple[list[Any], list[Any]]:
+):
+    """Yield original inputs and lazy outputs within their execution directory."""
     local_namespace: dict[str, Any] = {"deepcopy": deepcopy}
     if test_case_input_list is not None:
         local_namespace["test_cases"] = deepcopy(test_case_input_list)
@@ -319,10 +330,13 @@ def get_code_output_list(
         try:
             os.chdir(tmp_dir)
             exec(exec_code, local_namespace)  # noqa: S102 — intentional test execution
-            outputs = local_namespace.get("output_list", [])
+            outputs = local_namespace["outputs"]
             inputs = local_namespace.get("original_inputs", [])
-            return inputs, outputs
+            yield inputs, outputs
         finally:
+            outputs = local_namespace.get("outputs")
+            if outputs is not None:
+                outputs.close()
             os.chdir(old_dir)
 
 
@@ -339,27 +353,29 @@ def evaluate_isolated(
     if not callable(run_program):
         raise ValueError("Worker isolated grading program runner required")
     from importlib.resources import files as package_files
+    from .exchange import rename_stream, write_stream
 
     source = package_files(__package__)
     files = {
         name: source.joinpath(name).read_text(encoding="utf-8")
-        for name in ("program.py", "test_runner.py", "value_codec.py")
+        for name in ("program.py", "test_runner.py", "value_codec.py", "exchange.py")
     }
 
-    def execute(request, expected):
+    def execute(request, expected, payload=None, streams=()):
         output = run_program(
             argv=["python3", "/workspace/program.py", "/workspace/request.json", "/workspace/result.json"],
-            files={**files, "request.json": json.dumps(request, allow_nan=False)},
+            files={**files, **(payload or {}), "request.json": json.dumps(request, allow_nan=False)},
             output_files=["result.json"],
+            output_streams=streams,
         )
         if output["exit_code"]:
             raise ValueError("Grading program failed: " + output["stderr"][-4096:])
         result = json.loads(output["output_files"]["result.json"])
         if not isinstance(result, dict) or set(result) != expected:
             raise ValueError("Invalid grading program output")
-        return result
+        return result, output["output_files"]
 
-    reference = execute(
+    reference, reference_files = execute(
         {
             "mode": "reference",
             "code": ground_truth_code,
@@ -368,30 +384,33 @@ def evaluate_isolated(
             "seed": random_seed,
             "is_plot": is_matplotlib_or_seaborn,
         },
-        {"inputs", "outputs"},
+        {"count"},
+        streams=("inputs", "outputs"),
     )
+    if type(reference["count"]) is not int or reference["count"] <= 0:
+        raise ValueError("ground-truth produced no outputs")
     try:
-        candidate = execute(
+        _, candidate_files = execute(
             {
                 "mode": "candidate",
                 "code": test_solution_code,
-                "inputs": reference["inputs"],
                 "seed": random_seed,
                 "is_plot": is_matplotlib_or_seaborn,
             },
-            {"outputs"},
+            {"count"},
+            payload=rename_stream(reference_files, "inputs", "inputs"),
+            streams=("outputs",),
         )
-    except (ValueError, KeyError):
+    except (ValueError, KeyError, FileNotFoundError):
         # Candidate crashes and forged reports are wrong answers. Reference
         # failures remain test execution errors; never change either into a reward.
-        candidate = {"outputs": {"type": "list", "value": []}}
-    comparison = execute(
-        {
-            "mode": "compare",
-            "reference": reference["outputs"],
-            "candidate": candidate["outputs"],
-        },
+        candidate_files = {}
+        write_stream([], candidate_files.__setitem__, "outputs")
+    comparison, _ = execute(
+        {"mode": "compare"},
         {"flags"},
+        payload={**rename_stream(reference_files, "outputs", "reference"),
+                 **rename_stream(candidate_files, "outputs", "candidate")},
     )
     flags = comparison["flags"]
     if not isinstance(flags, list) or any(
@@ -439,6 +458,17 @@ def _as_bool_equal(eq: Any) -> bool:
 def values_equal(result: Any, ans: Any) -> bool:
     """Compare test outputs; heavy libs are optional."""
     try:
+        if __package__:
+            from .value_codec import ScientificValue
+        else:
+            from value_codec import ScientificValue
+
+        if isinstance(result, ScientificValue) or isinstance(ans, ScientificValue):
+            if not isinstance(result, ScientificValue) or not isinstance(ans, ScientificValue) or result.kind != ans.kind:
+                return False
+            if result.kind in ("lightgbm_booster", "keras_model", "scipy_record", "sklearn_estimator"):
+                return _as_bool_equal(result.value == ans.value)
+            return values_equal(result.value, ans.value)
         if isinstance(result, tuple):
             if not isinstance(ans, tuple) or len(result) != len(ans):
                 return False

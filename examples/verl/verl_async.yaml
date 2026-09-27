@@ -3,11 +3,14 @@ defaults:
   - ppo_trainer
   - _self_
 
+hydra:
+  searchpath: [pkg://verl.trainer.config]
+
 data:
   train_files: [./training-input/samples.jsonl]
   val_files: [./training-input/samples.jsonl]  # Replace with held-out data before enabling validation.
   gen_batch_size: 1
-  train_batch_size: 8
+  train_batch_size: 0  # 全异步入口要求为 0；训练批次由 ppo_mini_batch_size × require_batches 控制。
   max_prompt_length: 2048
   max_response_length: 1024
   custom_cls:
@@ -15,6 +18,7 @@ data:
     name: UEnvDataset
 
 actor_rollout_ref:
+  hybrid_engine: false  # 训练与采样使用独立 GPU 资源池。
   model:
     use_remove_padding: true
     path: ???  # Model directory accessible on every VeRL GPU node.

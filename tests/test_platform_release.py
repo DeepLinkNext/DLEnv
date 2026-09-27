@@ -103,7 +103,7 @@ class ReleaseVerification(unittest.TestCase):
                 provenance.update({'/lib/ld-linux-test.so': {}, '/usr/bin/bwrap': {}})
             with patch('build_deployment.checked_archive', return_value=python), \
                  patch('build_deployment.copy_system_program', side_effect=system_program), \
-                 patch('build_deployment.subprocess.run'):
+                 patch('build_deployment.subprocess.run', return_value=type('Result', (), {'stdout': 'bubblewrap 0.13.0\n'})()):
                 build_host_runtime(stage, root / 'python.tar.gz', 'verified', Path('/usr/bin/bwrap'))
             source = stage / 'runtime/python/lib/module.py'
             self.assertEqual(source.read_text(), 'VALUE = 1')
@@ -114,6 +114,37 @@ class ReleaseVerification(unittest.TestCase):
             source.write_text('VALUE = 2')
             with self.assertRaisesRegex(ValueError, 'Release integrity mismatch'):
                 verify_checksums(stage)
+
+    def test_unsupported_launcher_fails_before_copying_runtime(self):
+        from build_deployment import bundle_bubblewrap
+        from subprocess import CompletedProcess
+        for version in ("bubblewrap 0.9.0", "bubblewrap 0.12.0", "bubblewrap 0.13.0-rc1", "unexpected"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as temp, \
+                 patch('build_deployment.subprocess.run', return_value=CompletedProcess([], 0, version)), \
+                 patch('build_deployment.copy_system_program') as copy:
+                with self.assertRaisesRegex(ValueError, "bubblewrap >= 0.13.0"):
+                    bundle_bubblewrap(Path(temp), Path('/trusted/bwrap'))
+                copy.assert_not_called()
+                self.assertEqual(list(Path(temp).iterdir()), [])
+
+    def test_bundled_launcher_matches_selected_version_and_records_provenance(self):
+        from build_deployment import bundle_bubblewrap
+        from subprocess import CompletedProcess
+        def copy(root, program, provenance, **kwargs):
+            provenance.update({'/lib/ld-linux-test.so': {'sha256': 'loader'},
+                               '/usr/bin/bwrap': {'sha256': 'launcher'}})
+        for actual in ('bubblewrap 0.13.0', 'bubblewrap 0.9.0'):
+            with self.subTest(actual=actual), tempfile.TemporaryDirectory() as temp, \
+                 patch('build_deployment.copy_system_program', side_effect=copy), \
+                 patch('build_deployment.subprocess.run', side_effect=[
+                     CompletedProcess([], 0, 'bubblewrap 0.13.0'), CompletedProcess([], 0, actual)]):
+                if actual.endswith('0.9.0'):
+                    with self.assertRaisesRegex(ValueError, "differs"):
+                        bundle_bubblewrap(Path(temp), Path('/trusted/bwrap'))
+                else:
+                    version, provenance = bundle_bubblewrap(Path(temp), Path('/trusted/bwrap'))
+                    self.assertEqual(version, '0.13.0')
+                    self.assertEqual(provenance['/usr/bin/bwrap']['sha256'], 'launcher')
 
     def test_checksum_rejects_changed_missing_and_undeclared_files(self):
         with tempfile.TemporaryDirectory() as temp:

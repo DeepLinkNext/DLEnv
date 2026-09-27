@@ -13,6 +13,30 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DatasetPackageOwnership(unittest.TestCase):
+    def test_swe_pytest_colors_do_not_change_grades(self):
+        from importlib import import_module
+
+        for name in ("swe_verified", "swe_lite", "swe_smith", "swe_pro"):
+            load_package(ROOT / "packages/datasets" / name)
+            evaluator = import_module(name + ".scorer")
+            with self.subTest(dataset=name):
+                output = (
+                    "tests/test_api.py::test_create \x1b[32mPASSED\x1b[0m [50%]\n"
+                    "\x1b[32mPASSED\x1b[0m tests/test_api.py::\x1b[1mtest_create\x1b[0m\n"
+                    "\x1b[31mFAILED\x1b[0m tests/test_api.py::\x1b[1mtest_reject\x1b[0m\n"
+                )
+                report = evaluator.grade_report(
+                    output, ["tests/test_api.py::test_create"],
+                    ["tests/test_api.py::test_reject", "tests/test_api.py::test_missing"],
+                )
+                self.assertEqual(report["per_test"], {
+                    "tests/test_api.py::test_create": True,
+                    "tests/test_api.py::test_reject": False,
+                    "tests/test_api.py::test_missing": False,
+                })
+                self.assertFalse(report["success"])
+                self.assertEqual(report["tests_passed"], 1)
+
     def test_removed_environment_config_declaration_and_manifest_are_rejected(self):
         from copy import deepcopy
         declaration = deepcopy(load_package(ROOT / "packages/datasets/gsm8k")["declaration"])

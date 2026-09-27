@@ -2,10 +2,11 @@ import json
 import time
 from uenv.sdk import Scorer, ScoreInput, ScoreResult
 from .test_runner import evaluate_problem
+from .exchange import collect_stream
 
 
 class DscodebenchScorer(Scorer):
-    def _run_program(self, *, argv, files, output_files=()):
+    def _run_program(self, *, argv, files, output_files=(), output_streams=()):
         # Each reference/candidate invocation has a separate workspace. The
         # candidate receives only the explicitly prepared inputs, never answers.
         with self.create_workspace() as sandbox:
@@ -25,6 +26,8 @@ class DscodebenchScorer(Scorer):
                         # A program may exit successfully without producing its
                         # result. The grading protocol rejects the missing field.
                         pass
+                for prefix in output_streams:
+                    outputs.update(collect_stream(sandbox.read_file, prefix))
             return {"exit_code": result["exit_code"], "stdout": result["stdout"].decode(errors="replace"),
                     "stderr": result["stderr"].decode(errors="replace"), "output_files": outputs}
 

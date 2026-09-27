@@ -87,7 +87,7 @@ class InstallationEntry(unittest.TestCase):
             launcher = source / 'bwrap'
             launcher.write_text('fixture')
             launcher.chmod(0o755)
-            settings = {'mode': 'worker', 'hub_endpoint': '', 'config_dir': None, 'ports': {}, 'name': 'repeat', 'bubblewrap': str(launcher),
+            settings = {'mode': 'worker', 'hub_endpoint': '', 'config_dir': None, 'ports': {}, 'name': 'repeat', 'bubblewrap': str(launcher), 'worker_capacity': 1,
                 'resource_capacity': {'cpu_cores': 1, 'memory_bytes': 4 * 2**30,
                                       'disk_bytes': 4 * 2**30}}
             release = home / 'releases' / deploy.file_digest(source / 'SHA256SUMS')[:20]
@@ -102,6 +102,7 @@ class InstallationEntry(unittest.TestCase):
                     return 'cpu memory pids'
                 return read_text(path, *args, **kwargs)
             with patch.object(deploy, 'validate_release'), patch.object(deploy, 'run'), \
+                 patch.object(deploy, 'control_resources', return_value={'memory_bytes': 2**30}), \
                  patch.object(deploy, 'check_unit_origin'), \
                  patch.object(deploy, 'UNIT_DIRECTORY', root / 'units'), \
                  patch.object(Path, 'read_text', read), \

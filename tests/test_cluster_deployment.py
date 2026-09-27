@@ -49,6 +49,35 @@ class ClusterTests(unittest.TestCase):
         path.write_text(yaml.safe_dump(raw or self.raw), encoding="utf-8")
         return load_cluster(path, ROOT)
 
+    def test_client_command_policy_is_validated_and_sent_with_connection_config(self):
+        raw = deepcopy(self.raw)
+        raw["tls"]["mode"] = "disabled"
+        raw["hosts"]["server"]["publish_client_command"] = False
+        cluster = self.load(raw)
+        node = next(n for n in cluster.nodes if n.name == "server")
+        self.assertFalse(node.publish_client_command)
+        self.assertTrue(next(n for n in cluster.nodes if n.name == "hub").publish_client_command)
+        archive = self.folder / "release.tar.gz"
+        archive.write_bytes(b"test archive")
+        client = Mock()
+        client.run.return_value = cluster_entry.file_digest(archive)
+        cluster_entry.upload_node(client, node, "/stage", cluster, archive, self.folder)
+        info = json.loads((self.folder / "node.json").read_text())
+        self.assertIs(info["publish_client_command"], False)
+        self.assertEqual(info["client"], {role: cluster.endpoint(role) for role in ("server", "hub")})
+        for invalid in ("false", 0, None, []):
+            raw["hosts"]["server"]["publish_client_command"] = invalid
+            with self.subTest(value=invalid), self.assertRaisesRegex(ValueError, "must be a boolean"):
+                self.load(raw)
+
+    def test_installed_command_policy_cannot_silently_change(self):
+        self.execute_fixture()
+        raw = self.folder / "custom-topology.yaml"
+        value = yaml.safe_load(raw.read_text())
+        value["hosts"]["server"]["publish_client_command"] = False
+        with self.assertRaisesRegex(ValueError, "installation setting"):
+            self.execute_fixture(raw=value)
+
     def test_seven_nodes_have_only_requested_roles_and_stable_connections(self):
         cluster = self.load()
         self.assertEqual(len(cluster.nodes), 7)
@@ -189,7 +218,7 @@ class ClusterTests(unittest.TestCase):
         node = cluster.nodes[0]
         directory = self.folder / "node-config"
         directory.mkdir()
-        (directory / "node.json").write_text(json.dumps({"endpoints": {"server": cluster.endpoint("server")}, "client": {role: cluster.endpoint(role) for role in ("server", "hub")}}))
+        (directory / "node.json").write_text(json.dumps({"endpoints": {"server": cluster.endpoint("server")}, "client": {role: cluster.endpoint(role) for role in ("server", "hub")}, "publish_client_command": False}))
         command = cluster_entry.node_command(node, "/stage", cluster, plan=True)
         args = command[2:]
         args[args.index("--prefix") + 1] = str(self.folder / "installed")
@@ -203,6 +232,7 @@ class ClusterTests(unittest.TestCase):
              self.assertRaises(ReachedPreflight):
             deploy.main(args)
         preflight.assert_called_once()
+        self.assertIs(preflight.call_args.args[2]["publish_client_command"], False)
 
     def test_invalid_topologies_fail_before_remote_operations(self):
         bad = []
@@ -446,6 +476,31 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual(failed["state"], "failed")
         self.execute_fixture(check=True)
         self.assertEqual(json.loads((self.folder / "report.json").read_text())["state"], "ready")
+
+    def test_container_only_worker_uses_container_role_launcher(self):
+        for backend in ("docker", "podman"):
+            with self.subTest(backend=backend):
+                worker = yaml.safe_load(Path(self.configs["worker"]).read_text())
+                worker["runtime"].update(process_profiles={}, default_process_profile=None)
+                worker["runtime"][backend] = {"bubblewrap": "current/runtime/bin/bwrap"}
+                settings = {"name": "test", "roles": ["worker"]}
+                with patch.object(deploy, "load_configurations", return_value=({"worker": worker}, {})):
+                    deploy.configuration_settings(ROOT, self.folder, settings)
+                self.assertEqual(settings["bubblewrap"], str(self.folder / "current/runtime/bin/bwrap"))
+                self.assertEqual(settings["resource_capacity"], worker["resource_capacity"])
+
+    def test_container_backend_does_not_hide_invalid_process_profile(self):
+        for profiles, selected, message in (({}, None, "execution backend"),
+                                           ({}, "missing", "default_process_profile"),
+                                           ({"native": {}}, None, "default_process_profile")):
+            worker = yaml.safe_load(Path(self.configs["worker"]).read_text())
+            worker["runtime"].update(process_profiles=profiles, default_process_profile=selected)
+            if selected is not None or profiles:
+                worker["runtime"]["docker"] = {"bubblewrap": "current/runtime/bin/bwrap"}
+            settings = {"name": "test", "roles": ["worker"]}
+            with patch.object(deploy, "load_configurations", return_value=({"worker": worker}, {})), \
+                 self.assertRaisesRegex(ValueError, message):
+                deploy.configuration_settings(ROOT, self.folder, settings)
 
     def test_partial_prepare_retains_node_guards_when_adding_worker(self):
         self.execute_fixture()

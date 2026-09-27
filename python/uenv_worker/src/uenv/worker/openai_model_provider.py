@@ -8,6 +8,7 @@ import json
 import time
 from copy import deepcopy
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 
 from uenv.sdk.content import text_content
 
@@ -91,10 +92,18 @@ class OpenAIModelProvider:
         # POST is not retried after an uncertain failure: it could generate twice.
         if model["max_transport_retries"] != 0:
             raise RpcError("MODEL_RETRIES_NOT_SUPPORTED")
-        with urlopen(
-            request, timeout=command["remaining_timeout_ms"] / 1000
-        ) as response:
-            raw = response.read(8 * 1024 * 1024 + 1)
+        try:
+            with urlopen(
+                request, timeout=command["remaining_timeout_ms"] / 1000
+            ) as response:
+                raw = response.read(8 * 1024 * 1024 + 1)
+        except HTTPError as error:
+            error.close()
+            raise RpcError(f"MODEL_HTTP_ERROR_{error.code}") from None
+        except TimeoutError:
+            raise RpcError("MODEL_REQUEST_TIMEOUT") from None
+        except URLError:
+            raise RpcError("MODEL_TRANSPORT_ERROR") from None
         if len(raw) > 8 * 1024 * 1024:
             raise RpcError("MODEL_RESPONSE_LIMIT")
         data = json.loads(raw)

@@ -201,3 +201,15 @@ pub async fn store_image(pool: &SqlitePool, reference: &str, platform: &str, bod
         .bind(reference).bind(platform).bind(canonical(body)?).execute(pool).await?;
     image(pool, reference, platform).await?.ok_or_else(|| crate::domain::registry::invalid("IMAGE_IMPORT_NOT_RECORDED"))
 }
+
+pub async fn repair_image_identity(pool: &SqlitePool, reference: &str, platform: &str, previous: &Value, image_id: &str) -> Result<Value> {
+    let mut corrected = previous.clone();
+    corrected["image_id"] = serde_json::json!(image_id);
+    let updated = sqlx::query("UPDATE unified_image_archives SET body=? WHERE image=? AND platform=? AND body=?")
+        .bind(canonical(&corrected)?).bind(reference).bind(platform).bind(canonical(previous)?)
+        .execute(pool).await?;
+    if updated.rows_affected() != 1 {
+        return Err(crate::domain::registry::invalid("IMAGE_IMPORT_CHANGED_RETRY"));
+    }
+    Ok(corrected)
+}

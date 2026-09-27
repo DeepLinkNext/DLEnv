@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 
 sys.dont_write_bytecode = True
 from release_files import verify_checksums, file_digest
+from prepare_runtime import offline_install_env
 
 
 def validate_release(source):
@@ -181,6 +182,7 @@ def main(argv=None):
                 str(prefix / "wheels"),
                 *requirements,
             ],
+            env=offline_install_env(),
             check=True,
         )
         subprocess.run(

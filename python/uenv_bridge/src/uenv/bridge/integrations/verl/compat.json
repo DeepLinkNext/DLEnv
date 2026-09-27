@@ -11,6 +11,16 @@
           "    if \"agent_name\" not in full_batch.non_tensor_batch:\n        agent_name = config.actor_rollout_ref.rollout.agent.default_agent_loop\n        full_batch.non_tensor_batch[\"agent_name\"] = np.array([agent_name] * len(full_batch), dtype=object)"
         ]
       ]
+    },
+    "verl/experimental/fully_async_policy/fully_async_trainer.py": {
+      "before_sha256": "03f5c0c13d9e0a8077c1525a3abb0c9dcf8b633901ebc7bb9156ff257738f3d6",
+      "after_sha256": "bbfc5aa0361454496f68fb2fa1a730f300365b6d6405de622f92025c86289be7",
+      "replacements": [
+        [
+          "            force and self.current_param_version % self.config.trainer.save_freq == 0 or esi_close_to_expiration",
+          "            force or self.current_param_version % self.config.trainer.save_freq == 0 or esi_close_to_expiration"
+        ]
+      ]
     }
   }
 }

@@ -48,6 +48,58 @@ class CatalogMergeTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "Linux deployment filesystem semantics")
 class DeploymentBoundaries(unittest.TestCase):
+    def test_isolated_client_preserves_foreign_command_on_check_activation_and_removal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            commands = root / "commands"
+            commands.mkdir()
+            foreign = root / "business-cli"
+            foreign.write_text("business")
+            (commands / "uenv").symlink_to(foreign)
+            home = root / "installation"
+            home.mkdir()
+            settings = {"client": {"server": "http://localhost:19100", "hub": "http://localhost:19120"},
+                        "publish_client_command": False}
+            state = {"settings": settings, "units": {}, "current_step": "prepared"}
+            with patch.object(deploy, "COMMAND_DIRECTORY", commands), \
+                 patch.object(deploy, "installed_client_homes", return_value=[]), \
+                 patch.object(deploy, "validate_release"), \
+                 patch.object(deploy, "read", return_value={}):
+                # Preflight still checks the release; only global command publication is omitted.
+                with self.assertRaisesRegex(ValueError, "Unsupported deployment resource"):
+                    deploy.preflight(root, home, settings)
+                with self.assertRaisesRegex(ValueError, "Existing command retained"):
+                    deploy.preflight(root, home, {"client": settings["client"]})
+                with patch.object(deploy, "check_units"), patch.object(deploy, "check_configuration"), \
+                     patch.object(deploy, "check_services", return_value={"ready": True}):
+                    deploy.activate_role(home, state, "complete")
+                deploy.remove_client_command(home)
+            self.assertEqual(state["current_step"], "complete")
+            self.assertEqual((commands / "uenv").readlink(), foreign)
+            self.assertEqual(foreign.read_text(), "business")
+
+    def test_isolated_client_is_not_selected_as_global_command_replacement(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            units, release = home / "units", home / "release"
+            units.mkdir()
+            (release / "bin").mkdir(parents=True)
+            (release / "venv").mkdir()
+            (release / "bin/uenv").write_text("cli")
+            (release / "venv/uenv-client.yaml").write_text("connection")
+            (home / "current").symlink_to(release)
+            unit = units / "uenv-isolated-server.service"
+            unit.write_text(f"Environment=UENV_INSTALL_ROOT={home}\n")
+            state = {"settings": {"client": {"server": "http://localhost"}, "publish_client_command": False},
+                     "active": {"release": str(release)}, "units": {"server": unit.name},
+                     "unit_hashes": {unit.name: deploy.file_digest(unit)}}
+            with patch.object(deploy, "UNIT_DIRECTORY", units):
+                deploy.write_json(home / "deployment-state.json", state)
+                self.assertEqual(deploy.installed_client_homes(), [])
+                del state["settings"]["publish_client_command"]
+                deploy.write_json(home / "deployment-state.json", state)
+                self.assertEqual(deploy.installed_client_homes(), [home])
+
     def test_generated_service_yaml_is_private_and_matches_units(self):
         # Exercise the real interpreter reader and preserve authored YAML bytes.
         with tempfile.TemporaryDirectory() as temporary:
@@ -94,7 +146,9 @@ class DeploymentBoundaries(unittest.TestCase):
             self.assertEqual(values["worker"]["resource_capacity"]["memory_bytes"], 4 * 2**30)
             self.assertIsNone(values["server"]["tls"])
             self.assertEqual(values["hub"]["server"]["port"], 19120)
-            for role, unit in deploy.render_units(home, release, generation, settings, identities).items():
+            with patch.object(deploy, "control_resources", return_value={"cpu_cores": 1, "memory_bytes": 1073741824, "process_limit": 256}):
+                units = deploy.render_units(home, release, generation, settings, identities)
+            for role, unit in units.items():
                 service = role.removeprefix("uenv-yaml-").removesuffix(".service")
                 self.assertIn(str(home / "config" / (service + ".yaml")), unit)
 
@@ -242,7 +296,7 @@ class DeploymentBoundaries(unittest.TestCase):
     def test_external_hub_never_receives_reconciliation_or_publication(self):
         import deployment_content
         from unittest.mock import Mock
-        reader = Mock()
+        reader = Mock(cache=None)
         with patch("uenv.sdk.hub.HubClient", return_value=reader) as client, \
              patch("uenv.sdk.component_registry.selection_catalog", return_value={"datasets":[]}):
             deployment_content.initialize_hub(ROOT, "https://shared.invalid",
@@ -352,7 +406,7 @@ class DeploymentBoundaries(unittest.TestCase):
                         "check_services": check, "activate_role": activate, "wait_for": lambda function: function(), "run": lambda *a, **k: SimpleNamespace(stdout='{}'),
                         "content": lambda *a, **k: {}, "render_units": render, "build_configuration": lambda *a, **k: None,
                         "load_configurations": lambda *a: ({"worker": {"components": {}, "runtime": {"session_directory": "state/worker/sessions"}}}, {}),
-                        "probe_configuration": lambda *a: "{}"}.items():
+                        "probe_configuration": lambda *a: "{}", "control_resources": lambda *a: {}}.items():
                     stack.enter_context(patch.object(deploy, name, replacement))
                 if failure == "schema-migrated":
                     with self.assertRaisesRegex(RuntimeError, "Upgrade requires recovery"):
@@ -531,6 +585,37 @@ class DeploymentBoundaries(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "User-modified"):
                 deploy.check_configuration(state)
 
+
+
+class ProbeLifecycleTests(unittest.TestCase):
+    def test_failed_probe_stops_owned_service_and_preserves_error(self):
+        import subprocess
+        for error in (subprocess.TimeoutExpired("systemd-run", 240, stderr=b"still preparing"),
+                      subprocess.CalledProcessError(1, "systemd-run", stderr="import failed")):
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as temporary:
+                home = Path(temporary)
+                generation = home / "generation"
+                generation.mkdir()
+                calls = []
+                def run(command, **kwargs):
+                    calls.append((command, kwargs))
+                    if command[0] == "systemd-run":
+                        raise error
+                    return SimpleNamespace(returncode=0)
+                worker = {"worker": {"runtime": {"session_directory": "state/worker/sessions"}}}
+                with patch.object(deploy, "load_configurations", return_value=(worker, {})), \
+                     patch.object(deploy, "control_resources", return_value={}), \
+                     patch.object(deploy, "probe_configuration", return_value="{}"), \
+                     patch.object(deploy, "run", side_effect=run):
+                    with self.assertRaises(type(error)) as caught:
+                        deploy.prepare_worker(home, home / "release", generation, {"name": "test"})
+                self.assertIs(caught.exception, error)
+                probe_unit = calls[0][0][calls[0][0].index("--unit") + 1]
+                self.assertEqual(calls[1][0], ["systemctl", "stop", probe_unit])
+                self.assertEqual(calls[1][1]["timeout"], 30)
+                self.assertFalse((generation / "probe.json").exists())
+                expected = error.stderr.encode() if isinstance(error.stderr, str) else error.stderr
+                self.assertEqual((generation / "probe.stderr").read_bytes(), expected)
 
 if __name__ == "__main__":
     unittest.main()

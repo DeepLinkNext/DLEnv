@@ -21,6 +21,8 @@ use std::time::Instant;
 use uenv_contracts::u64_field;
 
 const OUTPUT_LIMIT: usize = 1024 * 1024;
+// Isolated programs share writable task-local home/cache locations, never host ones.
+const WORKSPACE_ENV: [(&str, &str); 2] = [("HOME", "/tmp"), ("XDG_CACHE_HOME", "/tmp/cache")];
 mod program_files;
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -136,6 +138,36 @@ impl LinuxBackend {
             .ok_or_else(|| ControlError::new("BACKEND_NOT_OPEN"))?
             .join("roles"))
     }
+    /// Expose only this attempt's enforced limits, never the host cgroup tree.
+    /// Libraries such as joblib use cpu.max to size their worker pools.
+    fn mount_resource_view(&self, cmd: &mut Command, rootfs: &Path) -> Result<()> {
+        let mount = rootfs.join("sys");
+        if !mount.is_dir() || mount.is_symlink() {
+            return Err(ControlError::new("RESOURCE_MOUNT_POINT_MISSING"));
+        }
+        let group = self
+            .cgroup
+            .as_ref()
+            .ok_or_else(|| ControlError::new("BACKEND_NOT_OPEN"))?;
+        cmd.args([
+            "--tmpfs",
+            "/sys",
+            "--dir",
+            "/sys/fs",
+            "--dir",
+            "/sys/fs/cgroup",
+        ]);
+        // Command and role subgroups inherit these aggregate limits. Their own
+        // cpu.max is "max", so exposing the child would hide the real quota.
+        for field in ["cpu.max", "memory.max", "memory.swap.max", "pids.max"] {
+            cmd.arg("--ro-bind")
+                .arg(group.join(field))
+                .arg(format!("/sys/fs/cgroup/{field}"));
+        }
+        cmd.args(["--remount-ro", "/sys"]);
+        Ok(())
+    }
+
     fn create_resource_group(&mut self, resources: &Value, cpu: f64) -> Result<()> {
         let parent = Self::host_isolation(&self.engine)
             .1
@@ -428,6 +460,7 @@ impl LinuxBackend {
         .arg(rootfs)
         .arg("/")
         .args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+        self.mount_resource_view(&mut cmd, rootfs)?;
         // These two reserved mount points are prepared by the administrator.
         // A writable staging parent lets bwrap create package subdirectories
         // even when the selected task rootfs has no UEnv installation.
@@ -461,17 +494,8 @@ impl LinuxBackend {
         } else {
             cmd.args(["--tmpfs", "/workspace"]);
         }
-        cmd.args([
-            "--setenv",
-            "HOME",
-            "/tmp",
-            "--setenv",
-            "XDG_CACHE_HOME",
-            "/tmp/cache",
-            "--setenv",
-            "DO_NOT_TRACK",
-            "1",
-        ]);
+        Self::process_workspace_environment(&mut cmd);
+        cmd.args(["--setenv", "DO_NOT_TRACK", "1"]);
         if !self.internet_access
             || !matches!(
                 role,
@@ -500,6 +524,12 @@ impl LinuxBackend {
         ])
         .args(argv);
         Ok(cmd)
+    }
+
+    fn process_workspace_environment(cmd: &mut Command) {
+        for (name, value) in WORKSPACE_ENV {
+            cmd.args(["--setenv", name, value]);
+        }
     }
 
     fn create_container(&self, name: &str, cmd: &mut Command, timeout_ms: u64) -> Result<()> {
@@ -683,6 +713,9 @@ impl LinuxBackend {
                 "type=bind,src={},dst=/workspace",
                 workspace.display()
             ));
+        for (name, value) in WORKSPACE_ENV {
+            cmd.arg("--env").arg(format!("{name}={value}"));
+        }
         Ok(cmd)
     }
 
@@ -786,8 +819,6 @@ impl LinuxBackend {
         cmd.arg("--interactive")
             .args([
                 "--env",
-                "HOME=/tmp",
-                "--env",
                 "PYTHONDONTWRITEBYTECODE=1",
                 "--env",
                 "DO_NOT_TRACK=1",
@@ -829,7 +860,7 @@ impl LinuxBackend {
             .map_err(|_| ControlError::new("INVALID_COMPANION_COMMAND"))?;
         let name = format!("{}-companion", self.session_id);
         let mut cmd = self.container_command(&name, &self.root.join("workspace"))?;
-        cmd.args(["--env", "HOME=/tmp", "--entrypoint", &argv[0]])
+        cmd.args(["--entrypoint", &argv[0]])
             .arg(image)
             .args(&argv[1..]);
         self.create_container(&name, &mut cmd, remaining()?)?;
@@ -1126,6 +1157,8 @@ impl LinuxBackend {
                     "--gid",
                     "65534",
                 ]);
+                self.mount_resource_view(&mut cmd, rootfs)?;
+                Self::process_workspace_environment(&mut cmd);
                 if self.internet_access {
                     Self::enable_process_network(&mut cmd, rootfs)?;
                 }
@@ -1168,14 +1201,21 @@ impl LinuxBackend {
     }
 }
 
-impl Backend for LinuxBackend {
-    fn open(
+impl LinuxBackend {
+    /// Create one attempt and verify its workspace through the caller's real role.
+    /// The probe must read the marker inside the selected execution environment.
+    /// Resource ownership and failure cleanup remain the same as Backend::open.
+    pub fn open_with_workspace_probe<F>(
         &mut self,
         backend: &Value,
         runtime: Option<&Value>,
         internet_access: bool,
         timeout_ms: u64,
-    ) -> Result<Value> {
+        probe: F,
+    ) -> Result<Value>
+    where
+        F: FnOnce(&mut Self, &str, u64) -> Result<Vec<u8>>,
+    {
         if let Engine::Podman { executable, .. } = &self.engine
             && !executable.is_file()
         {
@@ -1236,34 +1276,7 @@ impl Backend for LinuxBackend {
                     .and_then(|v| v["image"].as_str())
                     .ok_or_else(|| ControlError::new("MISSING_IMAGE"))?;
                 let image = self.prepare_image(image, remaining)?;
-                let driver_format = if matches!(self.engine, Engine::Podman { .. }) {
-                    "{{.Host.CgroupManager}}"
-                } else {
-                    "{{.CgroupDriver}}"
-                };
-                let driver = checked(
-                    self.engine_command()?
-                        .args(["info", "--format", driver_format]),
-                    remaining()?,
-                )?;
-                if driver.stdout != b"cgroupfs\n" {
-                    return Err(ControlError::new("CONTAINER_CGROUP_DRIVER_UNSUPPORTED"));
-                }
-                if matches!(self.engine, Engine::Podman { .. }) {
-                    let runroot = checked(
-                        self.engine_command()?
-                            .args(["info", "--format", "{{.Store.RunRoot}}"]),
-                        remaining()?,
-                    )?;
-                    let path = std::str::from_utf8(&runroot.stdout)
-                        .map_err(|_| ControlError::new("PODMAN_RUNROOT_INVALID"))?
-                        .trim();
-                    // Podman 4.9 validates this limit in its conmon exit helper,
-                    // even when storage.conf initially accepted a longer path.
-                    if path.is_empty() || path.len() > 50 {
-                        return Err(ControlError::new("PODMAN_RUNROOT_INVALID"));
-                    }
-                }
+                self.engine.validate_container_runtime(remaining()?)?;
                 self.image = Some(image.to_owned());
             }
         }
@@ -1278,15 +1291,41 @@ impl Backend for LinuxBackend {
         let marker = self.root.join("workspace/.uenv-mount-owner");
         fs::write(&marker, self.session_id.as_bytes()).map_err(io_error)?;
         fs::set_permissions(&marker, fs::Permissions::from_mode(0o444)).map_err(io_error)?;
-        let probe = self.execute(
-            &["/bin/cat".into(), "/workspace/.uenv-mount-owner".into()],
-            remaining()?,
-        )?;
-        if probe.exit_code != 0 || probe.stdout != self.session_id.as_bytes() {
+        let session_id = self.session_id.clone();
+        let observed = probe(self, &session_id, remaining()?)?;
+        remaining()?;
+        if observed != session_id.as_bytes() {
             return Err(ControlError::new("BACKEND_WORKSPACE_NOT_VISIBLE"));
         }
         fs::remove_file(marker).map_err(io_error)?;
         Ok(json!({"session_id": self.session_id, "backend": backend["implementation"]}))
+    }
+}
+
+impl Backend for LinuxBackend {
+    fn open(
+        &mut self,
+        backend: &Value,
+        runtime: Option<&Value>,
+        internet_access: bool,
+        timeout_ms: u64,
+    ) -> Result<Value> {
+        self.open_with_workspace_probe(
+            backend,
+            runtime,
+            internet_access,
+            timeout_ms,
+            |backend, _, ms| {
+                let probe = backend.execute(
+                    &["/bin/cat".into(), "/workspace/.uenv-mount-owner".into()],
+                    ms,
+                )?;
+                if probe.exit_code != 0 {
+                    return Err(ControlError::new("BACKEND_WORKSPACE_NOT_VISIBLE"));
+                }
+                Ok(probe.stdout)
+            },
+        )
     }
 
     fn freeze(&mut self, timeout_ms: u64) -> Result<()> {
@@ -1311,7 +1350,20 @@ impl Backend for LinuxBackend {
         // a mutable or partially copied workspace.
         checked(
             command("/usr/bin/mount")
-                .args(["-o", "remount,ro,nosuid,nodev"])
+                // This workspace is our own tmpfs. Supplying its source, type
+                // and complete flags avoids a mount-table scan for every task.
+                // Remount retains the existing tmpfs size and contents.
+                .args([
+                    "--internal-only",
+                    "--no-mtab",
+                    "--options-mode",
+                    "replace",
+                    "-t",
+                    "tmpfs",
+                    "-o",
+                    "remount,ro,nosuid,nodev,relatime",
+                    "tmpfs",
+                ])
                 .arg(self.root.join("workspace")),
             remaining,
         )?;
@@ -1410,6 +1462,49 @@ fn remove_cgroup(group: &Path) -> Result<()> {
 }
 
 impl Engine {
+    /// Validate engine constraints shared by startup probes and task execution.
+    /// Does not pull images or create containers.
+    pub fn validate_container_runtime(&self, timeout_ms: u64) -> Result<()> {
+        if matches!(self, Engine::Process { .. }) {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let remaining = || {
+            timeout_ms
+                .checked_sub(started.elapsed().as_millis() as u64)
+                .filter(|value| *value > 0)
+                .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))
+        };
+        let driver_format = if matches!(self, Engine::Podman { .. }) {
+            "{{.Host.CgroupManager}}"
+        } else {
+            "{{.CgroupDriver}}"
+        };
+        let driver = checked(
+            self.command()?.args(["info", "--format", driver_format]),
+            remaining()?,
+        )?;
+        if driver.stdout != b"cgroupfs\n" {
+            return Err(ControlError::new("CONTAINER_CGROUP_DRIVER_UNSUPPORTED"));
+        }
+        if matches!(self, Engine::Podman { .. }) {
+            let runroot = checked(
+                self.command()?
+                    .args(["info", "--format", "{{.Store.RunRoot}}"]),
+                remaining()?,
+            )?;
+            let path = std::str::from_utf8(&runroot.stdout)
+                .map_err(|_| ControlError::new("PODMAN_RUNROOT_INVALID"))?
+                .trim();
+            // Podman 4.9 validates this limit in its conmon exit helper,
+            // even when storage.conf initially accepted a longer path.
+            if path.is_empty() || path.len() > 50 {
+                return Err(ControlError::new("PODMAN_RUNROOT_INVALID"));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn command(&self) -> Result<Command> {
         match self {
             Engine::Docker {
@@ -1429,6 +1524,49 @@ impl Engine {
 #[cfg(test)]
 mod role_mount_tests {
     use super::*;
+    #[test]
+    fn engine_probe_rejects_unsupported_driver_and_podman_runroot() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("engine");
+        let isolation = HostIsolation {
+            bubblewrap: root.path().join("bwrap"),
+            cgroup_parent: root.path().into(),
+        };
+        let docker = Engine::Docker {
+            executable: executable.clone(),
+            socket: root.path().join("socket"),
+            isolation: isolation.clone(),
+        };
+        let podman = Engine::Podman {
+            executable: executable.clone(),
+            isolation,
+        };
+        for (driver, runroot, expected) in [
+            ("cgroupfs", "/tmp/run", None),
+            (
+                "systemd",
+                "/tmp/run",
+                Some("CONTAINER_CGROUP_DRIVER_UNSUPPORTED"),
+            ),
+            ("cgroupfs", "", Some("PODMAN_RUNROOT_INVALID")),
+        ] {
+            fs::write(&executable, format!("#!/bin/sh\ncase \"$*\" in *Store.RunRoot*) printf '%s\\n' '{runroot}' ;; *) printf '%s\\n' '{driver}' ;; esac\n")).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let result = podman.validate_container_runtime(1000);
+            assert_eq!(result.err().map(|e| e.code), expected.map(str::to_owned));
+            if driver == "cgroupfs" {
+                docker.validate_container_runtime(1000).unwrap();
+            } else {
+                assert_eq!(
+                    docker.validate_container_runtime(1000).unwrap_err().code,
+                    "CONTAINER_CGROUP_DRIVER_UNSUPPORTED"
+                );
+            }
+        }
+        fs::write(&executable, "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(docker.validate_container_runtime(1000).is_err());
+    }
+
     #[test]
     fn process_backend_rejects_companion_without_starting_an_engine() {
         let root = tempfile::tempdir().unwrap();

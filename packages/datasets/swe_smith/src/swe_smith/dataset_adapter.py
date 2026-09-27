@@ -118,6 +118,7 @@ def evaluation_plan(row):
     for command in (install,):
         if command:
             setup.append(["bash", "-lc", prefix + command])
+    test_argv = None
     command = row.get("test_cmd")
     if not command:
         if variant == "pro":
@@ -147,13 +148,22 @@ def evaluation_plan(row):
                 "no:cacheprovider",
                 *tests,
             ]
-        command = shlex.join(argv)
+        if runner == "django":
+            # Import the patched copy, and keep test labels in separate argv
+            # entries: the complete suite can exceed Linux's single-arg limit.
+            test_argv = [
+                "bash", "-lc",
+                prefix + 'PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" exec "$@"',
+                "uenv-swe-tests", *argv,
+            ]
+        else:
+            command = shlex.join(argv)
     return {
         "setup_argv": setup,
         "pre_test_argv": [["bash", "-lc", prefix + row["pre_test_cmd"]]]
         if row.get("pre_test_cmd")
         else [],
-        "test_argv": ["bash", "-lc", prefix + command],
+        "test_argv": test_argv or ["bash", "-lc", prefix + command],
         "cwd": row["workspace_path"],
         "timeout_ms": 600000,
     }

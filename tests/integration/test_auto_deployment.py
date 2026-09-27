@@ -39,7 +39,7 @@ class InstalledDeploymentTests(unittest.TestCase):
         from uenv.sdk.package_release import build_release
         root = Path(__file__).resolve().parents[2]
         sys.path.insert(0, str(root / "scripts"))
-        from deploy_local import CONTROL, probe_configuration
+        from deploy_local import control_resources, probe_configuration
         home = Path(os.environ["UENV_DEPLOYMENT_TEST_HOME"])
         state = json.loads((home / "deployment-state.json").read_text())
         release = Path(state["active"]["release"])
@@ -71,7 +71,7 @@ class InstalledDeploymentTests(unittest.TestCase):
                 result = subprocess.run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect",
                     "--property=Delegate=cpu memory pids", "--setenv=UENV_INSTALL_ROOT=" + str(home),
                     str(release / "bin/uenv-worker"), "--config", "-", "--delegate-cgroup",
-                    json.dumps(CONTROL), "--probe-runtime"], input=json.dumps(config),
+                    json.dumps(control_resources(release, {"worker_capacity": config["capacity"]})), "--probe-runtime"], input=json.dumps(config),
                     text=True, capture_output=True, timeout=240)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("COMPONENT_ROLE_LOAD_FAILED", result.stderr)

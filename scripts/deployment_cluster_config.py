@@ -41,6 +41,7 @@ class Node:
     ssh: dict
     install_dir: str
     configs: dict
+    publish_client_command: bool = True
 
 
 @dataclass
@@ -123,9 +124,12 @@ def load_cluster(path, release_root):
         identifier(key)
         row = mapping(
             row,
-            ["address", "connection", "ssh", "install_dir", "configs"],
+            ["address", "connection", "ssh", "install_dir", "configs", "publish_client_command"],
             key,
         )
+        publish_client_command = row.get("publish_client_command", True)
+        if type(publish_client_command) is not bool:
+            raise ValueError(f"hosts.{key}.publish_client_command must be a boolean")
         selected = mapping(row.get("configs", {}), ROLES, f"hosts.{key}.configs")
         if not selected:
             raise ValueError(f"hosts.{key}.configs must specify at least one service YAML")
@@ -210,6 +214,7 @@ def load_cluster(path, release_root):
                 settings,
                 prefix,
                 configs,
+                publish_client_command,
             )
         )
     external = raw.get("external_hub")

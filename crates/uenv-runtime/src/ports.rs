@@ -137,6 +137,7 @@ pub enum ScoringSandboxRequest {
         session_id: u64,
         path: String,
         offset: u64,
+        #[serde(with = "workspace_bytes")]
         content: Vec<u8>,
     },
     Export {
@@ -157,6 +158,89 @@ impl ScoringSandboxRequest {
             | Self::Write { session_id, .. }
             | Self::Export { session_id, .. }
             | Self::Close { session_id } => Some(*session_id),
+        }
+    }
+}
+
+/// File bytes remain typed internally; only the private JSON boundary uses base64.
+pub const WORKSPACE_CHUNK_SIZE: usize = 256 * 1024;
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScoringFileChunk {
+    #[serde(with = "workspace_bytes")]
+    pub content: Vec<u8>,
+}
+
+mod workspace_bytes {
+    use super::WORKSPACE_CHUNK_SIZE;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        if bytes.len() > WORKSPACE_CHUNK_SIZE {
+            return Err(serde::ser::Error::custom("WORKSPACE_FILE_LIMIT"));
+        }
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        if encoded.len() > WORKSPACE_CHUNK_SIZE.div_ceil(3) * 4 {
+            return Err(serde::de::Error::custom("WORKSPACE_FILE_LIMIT"));
+        }
+        let bytes = STANDARD.decode(encoded).map_err(serde::de::Error::custom)?;
+        if bytes.len() > WORKSPACE_CHUNK_SIZE {
+            return Err(serde::de::Error::custom("WORKSPACE_FILE_LIMIT"));
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod workspace_transport_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bounded_binary_chunks() {
+        for bytes in [vec![], vec![0, 255, 128], vec![255; WORKSPACE_CHUNK_SIZE]] {
+            let value = serde_json::to_value(ScoringFileChunk {
+                content: bytes.clone(),
+            })
+            .unwrap();
+            assert!(value["content"].is_string());
+            let decoded: ScoringFileChunk = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(decoded.content, bytes);
+            let request:ScoringSandboxRequest=serde_json::from_value(json!({"operation":"write","session_id":1,"path":"x","offset":0,"content":value["content"]})).unwrap();
+            match request {
+                ScoringSandboxRequest::Write { content, .. } => assert_eq!(content, bytes),
+                _ => panic!(),
+            }
+        }
+        assert!(
+            serde_json::to_value(ScoringFileChunk {
+                content: vec![0; WORKSPACE_CHUNK_SIZE + 1]
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_and_oversized_encoding() {
+        for content in [
+            json!([0, 255]),
+            json!(null),
+            json!("%%%="),
+            json!("/x=="),
+            json!("AAAA\n"),
+            json!("A".repeat(WORKSPACE_CHUNK_SIZE.div_ceil(3) * 4 + 4)),
+            json!("A".repeat(WORKSPACE_CHUNK_SIZE.div_ceil(3) * 4)),
+        ] {
+            assert!(
+                serde_json::from_value::<ScoringFileChunk>(json!({"content":content})).is_err()
+            );
         }
     }
 }

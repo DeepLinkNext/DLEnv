@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
-pub const CHUNK_SIZE: usize = 256 * 1024;
+use crate::ports::WORKSPACE_CHUNK_SIZE as CHUNK_SIZE;
 pub const FILE_LIMIT: u64 = 64 * 1024 * 1024;
 fn io_error(error: std::io::Error) -> ControlError {
     ControlError::new(if error.kind() == std::io::ErrorKind::NotFound {

@@ -389,6 +389,31 @@ fn cleanup_retry_is_durable_bounded_and_never_rewrites_result() {
 }
 
 #[test]
+fn budget_rejected_dispatch_can_be_cancelled_without_executing() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let plan = fixture("execution_plan");
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
+    let lease = uenv_server::application::lease::issue("w1", 1, now + 1000).unwrap();
+    let dispatch = json!({"plan":plan,"lease":lease,
+        "remaining_timeout_ms":plan["limits"]["total_timeout_ms"].as_u64().unwrap()+13,
+        "consumed_usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+    let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
+    assert_eq!(ledger.claim(&dispatch, &schema, "w1", 1, now, 1).unwrap_err().code,
+        "DISPATCH_BUDGET_INCREASED");
+    assert!(ledger.abort_unclaimed(&dispatch, &schema, "other", 1, now).is_err());
+    assert!(ledger.abort_unclaimed(&dispatch, &schema, "w1", 2, now).is_err());
+    assert!(ledger.abort_unclaimed(&dispatch, &schema, "w1", 1, now).unwrap());
+    assert!(!ledger.abort_unclaimed(&dispatch, &schema, "w1", 1, now).unwrap());
+    assert!(ledger.unfinished().unwrap().is_empty());
+    let reports = ledger.pending_reports().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["result"]["execution_status"], "cancelled");
+    assert_eq!(reports[0]["result"]["cleanup_status"], "completed");
+    assert!(reports[0]["result"].get("trajectory_ref").is_none());
+}
+
+#[test]
 fn abort_before_claim_reports_once_and_releases_only_after_server_acceptance() {
     let temp = tempfile::tempdir().unwrap();
     let schema = schema();

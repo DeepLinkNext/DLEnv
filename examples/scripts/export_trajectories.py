@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from uenv.bridge import UEnvClient
+from uenv.sdk.hub import HubClient
 from uenv.bridge.client_settings import load_client_settings
 from uenv.bridge.result_export import export_results, iter_run_results
 
@@ -30,13 +31,15 @@ def main(argv=None):
     source.add_argument("--training-directory", type=Path)
     parser.add_argument("--config", type=Path, help="Client connection YAML")
     parser.add_argument("--endpoint")
+    parser.add_argument("--hub", help="Hub for saved dataset schemas; defaults to client YAML")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--attachments", action="store_true")
     args = parser.parse_args(argv)
     home = Path(os.environ.get("UENV_HOME", "."))
     output = args.output or Path(os.environ.get("TRACE_DIR", str(home / "results/trajectories")))
-    connection = load_client_settings(args.config, server=args.endpoint, require_hub=False)
-    with UEnvClient(connection.server) as client:
+    connection = load_client_settings(args.config, server=args.endpoint, hub=args.hub, require_hub=False)
+    hub = HubClient(connection.hub) if connection.hub else None
+    with UEnvClient(connection.server, hub=hub) as client:
         if args.training_directory:
             report = export_results(client, training_results(client, args.training_directory), output,
                                     attachments=args.attachments)

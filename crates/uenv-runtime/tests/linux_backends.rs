@@ -85,15 +85,105 @@ fn real_fixture(
         ),
         _ => panic!("unknown engine"),
     };
+    // Container clients also run inside the task's resource group; allow their
+    // runtime threads while retaining the smaller Process-specific limit test.
+    let (memory, pids) = if mode == "process" {
+        (134217728_u64, 24)
+    } else {
+        (2147483648_u64, 128)
+    };
     let spec = json!({"implementation":{"id":id},
-        "resources":{"cpu_cores":0.5,"memory_bytes":134217728,"process_limit":24,"disk_bytes":4194304}});
+        "resources":{"cpu_cores":0.5,"memory_bytes":memory,"process_limit":pids,"disk_bytes":4194304}});
     let session_parent = base.join(if mode == "docker" {
         "docker-sessions"
     } else {
         "sessions"
     });
-    let backend = LinuxBackend::new(engine, &session_parent).unwrap();
+    let mut backend = LinuxBackend::new(engine, &session_parent).unwrap();
+    if let Some(path) = std::env::var_os("UENV_BACKEND_TEST_IMAGE_ARCHIVES") {
+        let archives = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        backend = backend.with_image_archives(archives);
+    }
     (base, mode, backend, spec, runtime)
+}
+
+#[test]
+#[ignore = "requires Linux sandbox tools and a dedicated test directory"]
+fn startup_probe_checks_actual_workspace_and_cleans_failed_attempts() {
+    for outcome in ["ready", "wrong_workspace", "timeout", "cancelled"] {
+        let (base, mode, mut backend, spec, runtime) = real_fixture(false);
+        let result = backend.open_with_workspace_probe(
+            &spec,
+            runtime.as_ref(),
+            false,
+            10000,
+            |backend, _, ms| {
+                let argv = match outcome {
+                    "ready" => shell("cat /workspace/.uenv-mount-owner"),
+                    "wrong_workspace" => shell("printf other-attempt"),
+                    _ => shell("sleep 30"),
+                };
+                let mut command = backend.role_command(
+                    "agent",
+                    &base.join("rootfs"),
+                    Path::new("/packages/test"),
+                    &argv,
+                    "{}",
+                    ms,
+                )?;
+                if outcome == "cancelled" {
+                    use uenv_runtime::rpc::{RpcCancellation, RpcProcess};
+                    let cancel = RpcCancellation::default();
+                    let process =
+                        RpcProcess::spawn_with_cancellation(&mut command, cancel.clone())?;
+                    let trigger = std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        cancel.cancel();
+                    });
+                    let result = process.call("host.workspace_probe", json!({}), ms);
+                    trigger.join().unwrap();
+                    process.close();
+                    return result.map(|_| Vec::new());
+                }
+                let output = run(
+                    &mut command,
+                    if outcome == "timeout" { 100 } else { ms },
+                    4096,
+                )?;
+                assert_eq!(output.exit_code, 0);
+                Ok(output.stdout)
+            },
+        );
+        match outcome {
+            "ready" => {
+                let session = result.unwrap();
+                let parent = base.join(if mode == "docker" {
+                    "docker-sessions"
+                } else {
+                    "sessions"
+                });
+                assert!(
+                    !parent
+                        .join(session["session_id"].as_str().unwrap())
+                        .join("workspace/.uenv-mount-owner")
+                        .exists()
+                );
+            }
+            "wrong_workspace" => {
+                assert_eq!(result.unwrap_err().code, "BACKEND_WORKSPACE_NOT_VISIBLE")
+            }
+            "cancelled" => assert_eq!(result.unwrap_err().code, "EPISODE_CANCELLED"),
+            _ => assert_eq!(result.unwrap_err().code, "PROCESS_TIMEOUT"),
+        }
+        backend.close().unwrap();
+        backend.close().unwrap();
+        let parent = base.join(if mode == "docker" {
+            "docker-sessions"
+        } else {
+            "sessions"
+        });
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 0);
+    }
 }
 
 #[test]
@@ -181,6 +271,36 @@ fn real_backends_isolate_files_network_processes_and_freeze() {
             );
         }
     }
+    if mode == "process" {
+        let probe = shell(
+            "set -e; test \"$HOME\" = /tmp; test \"$XDG_CACHE_HOME\" = /tmp/cache; echo ready > \"$HOME/role-home-probe\"; cat /sys/fs/cgroup/cpu.max; cat /sys/fs/cgroup/memory.max; cat /sys/fs/cgroup/memory.swap.max; cat /sys/fs/cgroup/pids.max; test ! -e /sys/fs/cgroup/cgroup.procs; if echo max > /sys/fs/cgroup/cpu.max 2>/dev/null; then exit 1; fi",
+        );
+        let expected = b"50000 100000\n134217728\n0\n24\n";
+        let result = backend.execute(&probe, command_timeout).unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout, expected);
+        for role in ["agent", "environment", "scorer"] {
+            let mut command = backend
+                .role_command(
+                    role,
+                    &base.join("rootfs"),
+                    Path::new("/packages/test"),
+                    &probe,
+                    "{}",
+                    5000,
+                )
+                .unwrap();
+            let result = run(&mut command, 5000, 4096).unwrap();
+            assert_eq!(result.exit_code, 0, "{role}: {:?}", result.stderr);
+            assert_eq!(result.stdout, expected, "{role}");
+        }
+    }
+    let home_probe = shell(
+        "set -e; test \"$HOME\" = /tmp; test \"$XDG_CACHE_HOME\" = /tmp/cache; mkdir -p \"$XDG_CACHE_HOME\"; echo task-cache > \"$XDG_CACHE_HOME/probe\"; cat \"$XDG_CACHE_HOME/probe\"",
+    );
+    let result = backend.execute(&home_probe, command_timeout).unwrap();
+    assert_eq!(result.exit_code, 0, "{:?}", result.stderr);
+    assert_eq!(result.stdout, b"task-cache\n");
     // A short-lived command must never kill the Agent, Environment, Scorer
     // or trusted model transport sharing this attempt's aggregate limits.
     let mut peers = Vec::new();

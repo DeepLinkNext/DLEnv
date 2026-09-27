@@ -65,7 +65,7 @@ def write_json(path, value, mode=0o600):
 
 
 def run(command, **kwargs):
-    return subprocess.run([str(arg) for arg in command], check=True, timeout=kwargs.pop("timeout", 300), **kwargs)
+    return subprocess.run([str(arg) for arg in command], check=kwargs.pop("check", True), timeout=kwargs.pop("timeout", 300), **kwargs)
 
 
 def safe_home(value):
@@ -133,7 +133,7 @@ def completed_install(release, settings, state, action):
 
 def preflight(source, home, settings, state=None, action="install"):
     validate_release(source)
-    if settings.get("client"):
+    if settings.get("client") and settings.get("publish_client_command", True):
         check_client_command(home)
     spec = read(source / "deployment.json")
     if spec.get("format") != 1 or spec.get("default_backend") != "process":
@@ -167,7 +167,7 @@ def preflight(source, home, settings, state=None, action="install"):
             expected = (state or {}).get("unit_hashes", {}).get(unit)
             if path.is_symlink() or not expected or file_digest(path) != expected:
                 raise ValueError(f"Service name belongs to an existing or modified unit: {unit}")
-    if settings.get("resource_capacity", CONTROL)["cpu_cores"] > (os.cpu_count() or 1):
+    if settings.get("resource_capacity", {"cpu_cores": 1})["cpu_cores"] > (os.cpu_count() or 1):
         raise ValueError("Requested CPU exceeds host capacity")
     _, release, _ = deployment_paths(source, home, settings)
     if completed_install(release, settings, state or {}, action):
@@ -177,8 +177,9 @@ def preflight(source, home, settings, state=None, action="install"):
     else:
         memory = int(next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
                           if line.startswith("MemAvailable:"))) * 1024
-        if memory < settings.get("resource_capacity", CONTROL)["memory_bytes"] + CONTROL["memory_bytes"]:
-            raise ValueError("Available memory cannot cover Worker capacity plus 1 GiB for control services; free memory or reduce worker.yaml resource_capacity.memory_bytes")
+        control = control_resources(source, settings) if worker_enabled else {"memory_bytes": 1073741824}
+        if memory < settings.get("resource_capacity", {}).get("memory_bytes", 0) + control["memory_bytes"]:
+            raise ValueError(f"Available memory cannot cover Worker capacity plus {control['memory_bytes'] / 2**30:.1f} GiB for control services; free memory or reduce worker.yaml capacity/resource_capacity.memory_bytes")
         target = home
         while not target.exists():
             target = target.parent
@@ -287,12 +288,19 @@ def configuration_settings(release, home, settings):
         runtime = worker["runtime"]
         profile_id = runtime.get("default_process_profile")
         profile = runtime["process_profiles"].get(profile_id)
-        if profile is None:
-            raise ValueError("worker.yaml must select an installed default_process_profile")
+        if runtime["process_profiles"] or profile_id is not None:
+            if profile is None:
+                raise ValueError("worker.yaml must select an installed default_process_profile")
+        else:
+            # Container backends also declare the launcher for isolated role
+            # processes; they do not require a native task environment.
+            profile = runtime.get("docker") or runtime.get("podman")
+            if profile is None:
+                raise ValueError("worker.yaml must configure an execution backend")
         # Discard old command-line-derived journal fields during maintenance.
         for key in ("cpu", "memory_gib", "disk_gib", "process_limit"):
             settings.pop(key, None)
-        settings.update(resource_capacity=dict(capacity),
+        settings.update(resource_capacity=dict(capacity), worker_capacity=worker["capacity"],
                         bubblewrap=str(home / profile["bubblewrap"]), config_hashes=hashes)
         ports["worker"] = int(worker["listen"].rsplit(":", 1)[1])
     if "server" in roles:
@@ -453,7 +461,11 @@ def probe_configuration(home, release, generation, settings):
     return json.dumps(config)
 
 
-CONTROL = {"cpu_cores": 1, "memory_bytes": 1073741824, "process_limit": 256}
+def control_resources(release, settings):
+    # The Worker owns this rule; preflight asks the exact binary being installed.
+    result = run([release / "bin/uenv-worker", "--control-resources", str(settings["worker_capacity"])],
+                 text=True, capture_output=True, timeout=10)
+    return json.loads(result.stdout)
 
 
 def render_units(home, release, generation, settings, identities):
@@ -469,8 +481,10 @@ def render_units(home, release, generation, settings, identities):
             user = f"uenv-{settings['name']}-{role}"
             text = text.replace("User=uenv", "User=" + user).replace("Group=uenv", "Group=" + user)
         else:
+            # Preserve the budget argument in units so rollback can start older
+            # Workers; current Workers derive their live quota from worker.yaml.
             text = text.replace("--config " + str(home / "config/worker.yaml"),
-                "--config " + str(home / "config/worker.yaml") + " --delegate-cgroup '" + json.dumps(CONTROL, separators=(',', ':')) + "'")
+                "--config " + str(home / "config/worker.yaml") + " --delegate-cgroup '" + json.dumps(control_resources(release, settings), separators=(',', ':')) + "'")
             text = text.replace("[Service]", "[Service]\nDelegate=cpu memory pids")
         text = text.replace("[Service]", "[Service]\nEnvironment=UENV_INSTALL_ROOT=" + str(home))
         if settings.get("cluster") and (generation / "tls" / role / "ca.crt").is_file():
@@ -655,9 +669,16 @@ def prepare_worker(home, release, generation, settings):
     worker_settings = load_configurations(release, settings)[0]["worker"]
     owned_path(home, worker_settings["runtime"]["session_directory"], "state/worker").mkdir(mode=0o700, parents=True, exist_ok=True)
     probe_unit = f"uenv-{settings['name']}-probe-{secrets.token_hex(4)}"
-    probe = run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit", probe_unit,
-        "--property=Delegate=cpu memory pids", "--setenv=UENV_INSTALL_ROOT=" + str(home), release / "bin/uenv-worker", "--config", "-",
-        "--delegate-cgroup", json.dumps(CONTROL), "--probe-runtime"], input=probe_configuration(home, release, generation, settings), text=True, capture_output=True, timeout=240)
+    try:
+        probe = run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit", probe_unit,
+            "--property=Delegate=cpu memory pids", "--setenv=UENV_INSTALL_ROOT=" + str(home), release / "bin/uenv-worker", "--config", "-",
+            "--delegate-cgroup", json.dumps(control_resources(release, settings)), "--probe-runtime"], input=probe_configuration(home, release, generation, settings), text=True, capture_output=True, timeout=240)
+    except BaseException as error:
+        # Killing systemd-run does not stop the service and its descendants.
+        # Stop only this invocation's unit; --collect may already have removed it.
+        run(["systemctl", "stop", probe_unit], check=False, capture_output=True, timeout=30)
+        atomic(generation / "probe.stderr", getattr(error, "stderr", None) or b"")
+        raise
     probe_report = json.loads(probe.stdout)
     write_json(generation / "probe.json", probe_report, 0o644)
     return probe_report
@@ -1047,6 +1068,7 @@ def installed_client_homes():
             state = read(home / "deployment-state.json")
             release = Path(state["active"]["release"])
             if (not state.get("uninstalled") and state["settings"].get("client")
+                    and state["settings"].get("publish_client_command", True)
                     and unit.name in state["units"].values()
                     and state["unit_hashes"].get(unit.name) == file_digest(unit)
                     and (home / "current").is_symlink()
@@ -1118,7 +1140,7 @@ def activate_role(home, state, role):
         report = check_services(home, state)
         if 'worker' in state['units']:
             report.update(read(Path(state['active']['generation']) / 'probe.json'))
-        if state["settings"].get("client"):
+        if state["settings"].get("client") and state["settings"].get("publish_client_command", True):
             publish_client_command(home)
         state["current_step"] = "complete"
         write_json(home / "report.json", report, 0o644)
@@ -1234,6 +1256,9 @@ def main(argv=None):
             node_info = read(args.config_dir / "node.json")
             settings["endpoints"] = node_info["endpoints"]
             settings["client"] = node_info["client"]
+            settings["publish_client_command"] = node_info.get("publish_client_command", True)
+            if type(settings["publish_client_command"]) is not bool:
+                raise ValueError("publish_client_command must be a boolean")
     if "hub" not in roles_for(settings) and not settings["hub_endpoint"]:
         parser.error("Worker-only installation requires --hub-endpoint")
     if args.tls_config:

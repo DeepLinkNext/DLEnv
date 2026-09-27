@@ -67,7 +67,8 @@ class ClientSettingsTests(unittest.TestCase):
         output=self.root/'new-parent/archive'
         with patch('uenv.bridge.client.UEnvClient') as client, redirect_stdout(io.StringIO()):
             self.assertEqual(main(['--config',str(self.config),'export','--results',str(results),'--output',str(output)]),0)
-            client.assert_called_once_with('http://localhost:19100')
+            self.assertEqual(client.call_args.args, ('http://localhost:19100',))
+            self.assertEqual(client.call_args.kwargs['hub'].origin.geturl(), 'https://hub.example')
         self.assertEqual(json.loads((output/'index.json').read_text())['exit_code'],0)
 
     def test_management_rejects_submission_options(self):

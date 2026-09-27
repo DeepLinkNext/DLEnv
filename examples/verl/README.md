@@ -19,8 +19,8 @@
 
 ```bash
 git clone --branch v0.7.1 --depth 1 https://github.com/volcengine/verl.git verl-source
-python -m pip install -e './verl-source[vllm]'
-python -m pip install -r examples/verl/requirements.txt
+python -m pip install -e './verl-source[vllm]' -c examples/verl/requirements.txt
+python -m pip install --no-build-isolation -r examples/verl/requirements.txt
 python -m uenv.bridge.integrations.verl.setup --source ./verl-source
 python -m uenv.bridge.integrations.verl.setup --source ./verl-source --check
 uenv training prepare --run train.yaml --output training-input
@@ -38,18 +38,22 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
   actor_rollout_ref.model.path=/absolute/path/to/model
 ```
 
-同步配置使用一张训练 GPU；全异步示例为训练和采样各分配一张，设备与批次需要按实际资源调整。VeRL 决定每轮批次及尾批处理，准备完整数据不等于每轮必然使用最后不足一批的样本。
+同步配置使用一张训练 GPU；全异步示例为训练和采样各分配一张，设备与批次需要按实际资源调整。全异步保留 `hybrid_engine: false`、`data.train_batch_size: 0` 和 `data.gen_batch_size: 1`；每次更新所需的题目数由 `actor.ppo_mini_batch_size × async_training.require_batches` 控制。VeRL 决定每轮批次及尾批处理，准备完整数据不等于每轮必然使用最后不足一批的样本。
 
 ## 职责与版本适配
 
 VeRL 专用代码集中在 `python/uenv_bridge/src/uenv/bridge/integrations/verl/`：`agent_loop.py` 提交并回收任务，`sampling.py` 对接原生采样管理器，`adapter.py` 转换结果，`dataset.py` 读取已准备的标准样本。通用的任务准备、提交、模型网关与记录校验留在 Bridge 原有模块，本目录只保存配置和使用命令。
 
-VeRL 0.7.1 的全异步入口会覆盖已选择的 AgentLoop。`setup` 仅修正 `detach_utils.py` 中的选择规则，保留显式名称或使用配置的默认名称；校验固定源码摘要，拒绝不同版本或已有改动。不修改 VeRL Worker、Trainer、Rollouter 或 vLLM 服务。
+VeRL 0.7.1 的全异步入口会覆盖已选择的 AgentLoop。`setup` 修正 `detach_utils.py` 中的选择规则，并修正 `fully_async_trainer.py` 的定期检查点保存条件；两处均核对固定源码摘要，拒绝不同版本或其他源码改动。这不修复检查点中在途采样数据的保存与恢复。
 
 同步和全异步都只使用一个 `UEnvAgentLoop`。VeRL 注入原生采样管理器，负责权重切换和部分生成恢复；插件保留真实 token、logprob 和参数版本范围，既不抢先排空模型请求，也不接管队列淘汰或采样额度。
+
+同一采样 Worker 内复用任务配置、tokenizer 快照和已验证的发布信息；每条样本仍独立校验并创建任务、网关和客户端。修改任务配置、连接配置、证书或 tokenizer 后，需重启训练 Worker 使其生效；正常的模型权重更新不需要重启。
 
 ## 结果与验证范围
 
 模型检查点和训练指标由 VeRL 保存。UEnv 提交前的运行标识写入 `uenv.output_dir/run-*.json`，可使用 `examples/scripts/export_trajectories.py --training-directory results/uenv-training --output results/trajectories --attachments` 导出。
 
-无 GPU 测试检查原生源码调用边界、版本范围和记录传递、任务取消及固定版本的插件选择修复。当前无可用 GPU，尚未验收真实 VeRL/Ray/vLLM 采样及参数更新；不能将这些 CPU 测试称为完成训练验证。首次 GPU 验收需至少两次参数更新、检查点保存与恢复，并确认后续采样实际使用新版本。
+无 GPU 测试检查原生源码调用边界、版本范围和记录传递、任务取消及固定版本的插件选择修复。GPU 验收需检查真实 VeRL/Ray/vLLM 采样、至少两次参数更新、检查点保存与恢复，并确认后续采样实际使用新版本；CPU 测试不能替代这些检查。
+
+已验证 GSM8K 全部7,473条训练样本的八卡同步训练，以及 PubMedQA train/fold8 的450条样本同步和连续全异步训练。全异步中途检查点恢复尚未通过：模型和优化器可以恢复，但在途样本没有完整保存，可能跳过未训练的数据。不能把恢复进程正常退出当成训练进度恢复成功。

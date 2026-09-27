@@ -589,8 +589,12 @@ def merge_catalogs(*catalogs):
                     identity = value["component" if section == "components" else "agent"]
                     key = (identity["id"], identity["version"])
                 prior = maps[section].get(key)
-                if prior is not None and prior != value:
-                    raise ValueError(f"Conflicting catalog identity: {section} {key}")
+                if prior is not None:
+                    if prior != value:
+                        raise ValueError(f"Conflicting catalog identity: {section} {key}")
+                    # The first occurrence is already an owned copy. Recopying
+                    # the same immutable publication only discards that copy.
+                    continue
                 maps[section][key] = deepcopy(value)
     result = {key: list(values.values()) for key, values in maps.items()}
     registry = SchemaRegistry.bundled()

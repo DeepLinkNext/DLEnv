@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::sync::{Arc, RwLock};
 
 use serde_json::Map;
 use serde_json::Value;
@@ -16,6 +17,7 @@ include!(concat!(env!("OUT_DIR"), "/schemas.rs"));
 pub struct ContractSchema {
     root: Value,
     extensions: BTreeMap<String, Value>,
+    validators: Arc<RwLock<BTreeMap<String, Arc<jsonschema::Validator>>>>,
 }
 
 impl ContractSchema {
@@ -23,6 +25,7 @@ impl ContractSchema {
         let mut schema = Self {
             root: serde_json::from_str(CORE_SCHEMA).expect("bundled contract must be valid JSON"),
             extensions: BTreeMap::new(),
+            validators: Arc::default(),
         };
         for value in BUILTIN_SCHEMAS {
             schema
@@ -40,12 +43,16 @@ impl ContractSchema {
         if id.is_empty() || Some(id.as_str()) == self.root["$id"].as_str() {
             return Err(ControlError::new("INVALID_EXTENSION_SCHEMA_ID"));
         }
-        if let Some(existing) = self.extensions.get(&id)
-            && existing != &schema
-        {
-            return Err(ControlError::new("SCHEMA_VERSION_CONFLICT"));
+        if let Some(existing) = self.extensions.get(&id) {
+            return if existing == &schema {
+                Ok(())
+            } else {
+                Err(ControlError::new("SCHEMA_VERSION_CONFLICT"))
+            };
         }
         self.extensions.insert(id, schema);
+        // Clones may share validators only while their registries are identical.
+        self.validators = Arc::default();
         Ok(())
     }
 
@@ -57,8 +64,24 @@ impl ContractSchema {
             .map_err(|_| ControlError::new(format!("INVALID_CONTRACT:{name}")))
     }
 
-    /// Compile once for a stream of rows with the same immutable schema registry.
-    pub fn validator(&self, name: &str) -> Result<jsonschema::Validator> {
+    /// Reuse compiled validators across requests and identical registry clones.
+    pub fn validator(&self, name: &str) -> Result<Arc<jsonschema::Validator>> {
+        self.definition(name)?;
+        if let Some(validator) = self.validators.read()
+            .map_err(|_| ControlError::new("SCHEMA_CACHE_LOCK_POISONED"))?.get(name) {
+            return Ok(validator.clone());
+        }
+        let mut validators = self.validators.write()
+            .map_err(|_| ControlError::new("SCHEMA_CACHE_LOCK_POISONED"))?;
+        if let Some(validator) = validators.get(name) {
+            return Ok(validator.clone());
+        }
+        let validator = Arc::new(self.compile_validator(name)?);
+        validators.insert(name.to_owned(), validator.clone());
+        Ok(validator)
+    }
+
+    fn compile_validator(&self, name: &str) -> Result<jsonschema::Validator> {
         let mut document = self.root.clone();
         let mut locations =
             BTreeMap::from([(string(&self.root, "$id")?.to_owned(), "#".to_owned())]);

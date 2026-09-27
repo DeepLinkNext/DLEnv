@@ -85,6 +85,11 @@ class Publications:
 
     def __init__(self, hub, cache=None):
         self.hub = hub
+        if cache is None and getattr(hub, "cache", None) is not None:
+            # Reuse the client's existing file cache across short-lived clients.
+            # Metadata is scoped to its Hub; every hit still verifies identity and bytes.
+            scope = hashlib.sha256(canonical_bytes(hub.origin.geturl())).hexdigest()
+            cache = Path(hub.cache) / "metadata" / scope
         self.cache = Path(cache) if cache else None
 
     def package(self, selected):
@@ -304,6 +309,9 @@ def prepare_dataset_resources(components, rootfs, metadata, backend, hub, instal
     cache.mkdir(parents=True, exist_ok=True)
     client = None
     images = {}
+    # A publication set may share archives. Verify each exact reference once
+    # per preparation; do not persist trust across calls or skip hash checks.
+    paths = {}
     image_backends = [driver["component"]["id"] for driver in backend.get("components", [])
                       if driver["component"]["id"] in {"backends/docker", "backends/podman"}]
     for release in metadata.get("datasets", []):
@@ -311,9 +319,9 @@ def prepare_dataset_resources(components, rootfs, metadata, backend, hub, instal
         entry = next(e for e in components.get("datasets", []) if _dataset_ref(e) == manifest["dataset"])
         source = Path(entry["source"]) if entry.get("source") else None
         archives = {canonical_bytes(image["archive"]) for image in manifest.get("images", [])}
-        paths = {}
         for ref in manifest.get("artifacts", []):
-            if canonical_bytes(ref) not in archives or not image_backends:
+            key = canonical_bytes(ref)
+            if key not in archives or not image_backends or key in paths:
                 continue
             path = cache / ref["digest"].removeprefix("sha256:")
             valid = path.is_file() and not path.is_symlink() and _file_digest(path) == (ref["digest"], ref["size_bytes"])
@@ -337,7 +345,7 @@ def prepare_dataset_resources(components, rootfs, metadata, backend, hub, instal
                         path = downloaded
                 else:
                     raise ValueError("Dataset resource missing; configure its Hub or offline source")
-            paths[canonical_bytes(ref)] = path
+            paths[key] = path
         for image in manifest.get("images", []):
             for name in image_backends:
                 prepared = {"backend_id": name, "image": image["image"], "archive": {

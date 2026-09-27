@@ -135,6 +135,62 @@ class PublicConfigExportTests(unittest.TestCase):
 
 
 class SavedResultsExportTests(unittest.TestCase):
+    def test_fresh_client_loads_pinned_schema_once_and_rejects_bad_custom_data(self):
+        import hashlib
+        from uenv.bridge import UEnvClient
+        from jsonschema import ValidationError
+
+        f = training_fixtures.TrainingConsumerTests()
+        f.setUp()
+        hub = Mock()
+        hub.data.return_value = {"dataset_package": f.run["dataset_package"]}
+        hub.package.return_value = ({}, f.run["dataset_package"])
+        hub.register_package_schemas.side_effect = lambda manifest, component, registry: [
+            registry.register(schema) for schema in f.registry.extensions.values()
+        ]
+        client = UEnvClient(channel=Mock(), hub=hub)
+        events = deepcopy(f.events)
+        events[0]["payload"]["messages"][0]["content"] = [{
+            "kind": "structured", "structured": deepcopy(f.batch["episodes"][0]["task"]["input"])
+        }]
+        blobs = {}
+
+        def store(data):
+            digest = "sha256:" + hashlib.sha256(data).hexdigest()
+            ref = dict(uri="uenv-file://" + digest, digest=digest, size_bytes=len(data), media_type="application/json")
+            blobs[ref["uri"]] = data
+            return ref
+
+        def result_for_events():
+            segment = store(b"\n".join(json.dumps(event).encode() for event in events))
+            manifest = dict(f.manifest, event_segments=[segment])
+            return dict(f.result, trajectory_ref=store(json.dumps(manifest).encode()))
+
+        client.read_result_file = lambda result, ref: blobs[ref["uri"]]
+        result = result_for_events()
+        self.assertEqual(client.load_trajectory(result)[1], events)
+        self.assertEqual(client.load_trajectory(result)[1], events)
+        hub.data.assert_called_once_with(result["dataset"])
+        hub.package.assert_called_once_with(f.run["dataset_package"])
+        self.assertEqual(hub.register_package_schemas.call_count, 1)
+        events[0]["payload"]["messages"][0]["content"][0]["structured"]["data"] = {"unexpected": True}
+        with self.assertRaises(ValidationError):
+            client.load_trajectory(result_for_events())
+
+    def test_schema_fetch_failure_is_not_cached_or_silently_ignored(self):
+        from uenv.bridge import UEnvClient
+        f = training_fixtures.TrainingConsumerTests()
+        f.setUp()
+        hub = Mock()
+        hub.data.side_effect = PermissionError("denied")
+        client = UEnvClient(channel=Mock(), hub=hub)
+        client.read_result_file = Mock()
+        for _ in range(2):
+            with self.assertRaises(PermissionError):
+                client.load_trajectory(f.result)
+        self.assertEqual(hub.data.call_count, 2)
+        client.read_result_file.assert_not_called()
+
     def test_pages_and_identity_are_preserved(self):
         client = Mock()
         first, second = {"run_id": "training-1", "episode_id": "a"}, {"run_id": "training-1", "episode_id": "b"}

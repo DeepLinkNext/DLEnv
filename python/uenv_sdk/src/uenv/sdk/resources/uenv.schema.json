@@ -3441,7 +3441,8 @@
             "cancel_requested",
             "completed",
             "failed",
-            "cancelled"
+            "cancelled",
+            "timeout"
           ],
           "description": "【功能：运行进度统计】Server 读取任务表 state；表示排队、已派发、取消中或终态，不表示 Environment 的业务状态"
         },
@@ -3476,7 +3477,7 @@
           "items": {
             "$ref": "urn:uenv:vnext:contracts#/$defs/RunStateCount"
           },
-          "maxItems": 6,
+          "maxItems": 7,
           "description": "【功能：运行状态查询结果】Server 返回各已存在状态的任务数量；缺少某状态表示其任务数为零"
         }
       },

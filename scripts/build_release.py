@@ -49,7 +49,7 @@ def main(argv=None):
         help="Include the pinned optional OpenHands/MCP wheelhouse",
     )
     parser.add_argument("--deployment", action="store_true", help="Include complete offline single-host deployment resources")
-    parser.add_argument("--bubblewrap", type=Path, help="Build-host bubblewrap executable to bundle with deployment releases")
+    parser.add_argument("--bubblewrap", type=Path, help="Build-host bubblewrap >= 0.13.0 executable to bundle with deployment releases")
     parser.add_argument("--python-archive", type=Path)
     parser.add_argument("--python-sha256")
     parser.add_argument("--user-manual", type=Path)

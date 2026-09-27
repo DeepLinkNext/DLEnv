@@ -1,3 +1,13 @@
 # Install the pinned VeRL source with its vllm extra as described in README.md.
 # CUDA/Torch/vLLM must use a compatible GPU environment; Bridge owns no optimizer.
 aiohttp>=3.12,<4
+torch==2.9.0
+vllm==0.12.0
+transformers==4.57.3
+numpy==1.26.4
+ray[default]==2.49.2
+flash-attn==2.8.3
+# vLLM imports FlashAttention's CuTe module even when using FA2.
+# Newer CUTLASS/cuDNN Frontend releases are incompatible with this combination.
+nvidia-cutlass-dsl==4.2.1
+nvidia-cudnn-frontend==1.15.0

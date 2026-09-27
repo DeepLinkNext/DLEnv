@@ -81,8 +81,10 @@ def create_agent():
     for name, entrypoint in config.get("native_factories", {}).items():
         value = agent_release["tools"][entrypoint.split(":")[1]]
         native[name] = getattr(value, "native_factory", None) or value
+    # Both hosts share this task process and the same immutable schema set.
+    task_registry = registry(config)
     return TaskHost(
-        registry(config),
+        task_registry,
         definitions(loaded, config, None),
         native_factories=native,
         input_models={model.__schema_id__: model},
@@ -90,7 +92,7 @@ def create_agent():
         workspace="/workspace",
         tool_services=config.get("tool_services", {}),
         environment_host=EnvironmentHost(
-            loaded, config["dataset_package"], registry(config), None, None
+            loaded, config["dataset_package"], task_registry, None, None
         ),
     )
 

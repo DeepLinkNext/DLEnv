@@ -1,5 +1,6 @@
 """Offline package-extensible validation; no implicit network schema fetch."""
 from copy import deepcopy
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -11,8 +12,26 @@ from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
 
+def _native_json_types(value):
+    # Native JSON encoding has the same canonical representation for this
+    # subset. Floats require our fixed-decimal spelling; subclasses retain
+    # the existing traversal/validation instead of bypassing their behavior.
+    kind = type(value)
+    if value is None or kind in (str, bool, int):
+        return True
+    if kind is list:
+        return all(map(_native_json_types, value))
+    if kind is dict:
+        return all(type(k) is str and _native_json_types(v) for k, v in value.items())
+    return False
+
+
 def canonical_bytes(value):
     """Same fixed-decimal, sorted-key representation as Rust contracts."""
+    if _native_json_types(value):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                          separators=(',', ':'), allow_nan=False).encode('utf-8')
+
     def encode(item):
         if item is None:
             return 'null'
@@ -28,7 +47,9 @@ def canonical_bytes(value):
             text = format(Decimal(str(item)), 'f')
             return text.rstrip('0').rstrip('.') if '.' in text else text
         if isinstance(item, str):
-            return json.dumps(item, ensure_ascii=False)
+            # JSONEncoder's string primitive preserves the same escaping without
+            # constructing an encoder for every key/value of a dataset index.
+            return json.encoder.encode_basestring(item)
         if isinstance(item, list):
             return '[' + ','.join(encode(v) for v in item) + ']'
         if isinstance(item, dict):
@@ -39,11 +60,18 @@ def canonical_bytes(value):
     return encode(value).encode('utf-8')
 
 
+@lru_cache(maxsize=32)
+def _check_schema_bytes(payload):
+    # Retain at most 8 MiB of keys; oversized schemas bypass this cache.
+    Draft202012Validator.check_schema(json.loads(payload))
+
+
 class SchemaRegistry:
     def __init__(self, contract_path=None):
         path = Path(contract_path) if contract_path else files('uenv.sdk').joinpath('resources/uenv.schema.json')
         self.core = json.loads(path.read_text(encoding='utf-8'))
         self.extensions = {}
+        self._validation_state = None
 
     @classmethod
     def bundled(cls):
@@ -54,13 +82,22 @@ class SchemaRegistry:
 
     def register(self, schema):
         schema = deepcopy(schema)
-        Draft202012Validator.check_schema(schema)
+        payload = canonical_bytes(schema)
+        # Repeated registries still own independent mutable schema objects.
+        # Only successful meta-validation of exact immutable bytes is shared.
+        if len(payload) <= 256 * 1024:
+            _check_schema_bytes(payload)
+        else:
+            Draft202012Validator.check_schema(schema)
         identifier = schema.get('$id')
         if not isinstance(identifier, str) or not identifier or identifier == self.core['$id']:
             raise ValueError('Extension requires a unique explicit $id')
-        if identifier in self.extensions and canonical_bytes(self.extensions[identifier]) != canonical_bytes(schema):
-            raise ValueError('Schema ID already registered with different content')
+        if identifier in self.extensions:
+            if canonical_bytes(self.extensions[identifier]) != payload:
+                raise ValueError('Schema ID already registered with different content')
+            return
         self.extensions[identifier] = schema
+        self._validation_state = None
 
     def register_artifact(self, reference, content):
         if len(content) != reference['size_bytes'] or 'sha256:'+hashlib.sha256(content).hexdigest() != reference['digest']:
@@ -108,10 +145,18 @@ class SchemaRegistry:
 
     def validate(self, name, value):
         canonical_bytes(value)
-        core = self.bound_schema()
-        registry = Registry().with_resource(core['$id'], Resource.from_contents(core))
-        for identifier, schema in self.extensions.items():
-            registry = registry.with_resource(identifier, Resource.from_contents(schema, default_specification=DRAFT202012))
+        state = self._validation_state
+        # Keep one context per instance. Compare snapshots as callers may edit
+        # the exposed core/extensions dictionaries, including nested schemas.
+        if state is None or self.core != state[0] or self.extensions != state[1]:
+            core_snapshot, extensions_snapshot = deepcopy(self.core), deepcopy(self.extensions)
+            core = self.bound_schema()
+            registry = Registry().with_resource(core['$id'], Resource.from_contents(core))
+            for identifier, schema in extensions_snapshot.items():
+                registry = registry.with_resource(identifier, Resource.from_contents(schema, default_specification=DRAFT202012))
+            state = (core_snapshot, extensions_snapshot, core, registry)
+            self._validation_state = state
+        core, registry = state[2:]
         if name in core['$defs']:
             target = {'$ref':core['$id']+'#/$defs/'+name}
         elif name in self.extensions:

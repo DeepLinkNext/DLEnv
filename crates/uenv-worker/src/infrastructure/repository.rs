@@ -24,6 +24,35 @@ fn decode(text: String) -> Result<Value> {
 fn encode(v: &Value) -> Result<String> {
     String::from_utf8(canonical_bytes(v)?).map_err(|_| ControlError::new("INVALID_JSON"))
 }
+
+#[cfg(test)]
+mod index_upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn reopening_old_ledger_preserves_live_and_failed_cleanup_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.db");
+        let ledger = WorkerLedger::open(&path).unwrap();
+        ledger.db.execute_batch("DROP INDEX execution_unfinished; DROP INDEX execution_cleanup_failed;").unwrap();
+        for (id, result) in [("active", None), ("done", Some("completed")), ("failed", Some("failed")), ("recovered", Some("failed"))] {
+            let dispatch = json!({"plan":{"episode_id":id,"attempt_id":1},"lease":{"lease_id":id}});
+            let result = result.map(|status| json!({"cleanup_status":status}).to_string());
+            ledger.db.execute("INSERT INTO executions(episode_id,attempt_id,dispatch,result) VALUES(?1,1,?2,?3)", params![id, dispatch.to_string(), result]).unwrap();
+        }
+        ledger.db.execute("INSERT INTO resource_cleanup VALUES('recovered',1,1,1,0)", []).unwrap();
+        drop(ledger);
+        let ledger = WorkerLedger::open(&path).unwrap();
+        assert_eq!(ledger.unfinished().unwrap().iter().map(|d| d["plan"]["episode_id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["active"]);
+        let failed = ledger.unresolved_cleanup().unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0["plan"]["episode_id"], "failed");
+        assert_eq!(ledger.pending_reports().unwrap().len(), 3);
+        // Finishing a formerly active row updates the partial index atomically.
+        ledger.db.execute("UPDATE executions SET result=? WHERE episode_id='active'", [json!({"cleanup_status":"completed"}).to_string()]).unwrap();
+        assert!(ledger.unfinished().unwrap().is_empty());
+    }
+}
 fn open(path: &Path) -> Result<Connection> {
     let db = Connection::open(path).map_err(db_error)?;
     db.busy_timeout(std::time::Duration::from_secs(5))
@@ -78,6 +107,12 @@ impl WorkerLedger {
             .map_err(db_error)?;
         }
         db.execute_batch("CREATE INDEX IF NOT EXISTS execution_spool_cleanup ON executions(acked,spool_cleared);").map_err(db_error)?;
+        // Admission and heartbeats inspect live work, not every completed task.
+        // Partial indexes remain small as history grows; SQLite maintains them
+        // atomically with finish/cleanup transactions, including after restart.
+        db.execute_batch("CREATE INDEX IF NOT EXISTS execution_unfinished ON executions(episode_id,attempt_id) WHERE result IS NULL;
+            CREATE INDEX IF NOT EXISTS execution_cleanup_failed ON executions(json_extract(result,'$.cleanup_status')) WHERE json_extract(result,'$.cleanup_status')='failed';")
+            .map_err(db_error)?;
         Ok(Self { db })
     }
 

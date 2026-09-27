@@ -1,6 +1,7 @@
 //! Coordinates durable admission, attempt lifetime, cleanup and outbox delivery.
 use crate::application::episode_service::WorkerEpisodeService;
 use crate::application::ports::{AttemptExecutor, WorkerServer};
+use futures::{StreamExt, stream};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,6 +25,7 @@ pub struct WorkerCoordinator {
     service: Arc<WorkerEpisodeService>,
     preparation: Arc<super::prewarm::PrewarmManager>,
     reporting: Arc<tokio::sync::Mutex<()>>,
+    results_ready: Arc<tokio::sync::Notify>,
     executor: Arc<dyn AttemptExecutor>,
     server: Arc<dyn WorkerServer>,
     active: Arc<Mutex<BTreeMap<String, Active>>>,
@@ -45,6 +47,7 @@ impl WorkerCoordinator {
             executor,
             server,
             reporting: Default::default(),
+            results_ready: Default::default(),
             active: Default::default(),
             draining: Default::default(),
             synchronized: Default::default(),
@@ -83,22 +86,36 @@ impl WorkerCoordinator {
         }
         Ok(())
     }
+    /// Wake the single outbox reporter after a completed result is durable.
+    /// Notify retains one permit if completion happens between delivery and waiting.
+    pub async fn wait_for_results(&self) {
+        self.results_ready.notified().await;
+    }
     /// Failed reports retain their immutable outbox row without starving later rows.
     pub async fn report_results(&self) -> Result<()> {
         let _guard = self.reporting.lock().await;
         let mut first_error = None;
-        for report in self.service.pending_reports()? {
-            let outcome = async {
-                if !self
-                    .server
-                    .report_result(&report, self.service.files_directory())
-                    .await?
-                {
-                    return Err(ControlError::new("RESULT_NOT_ACCEPTED"));
+        // Keep one outbox snapshot in flight, but let independent attempts
+        // upload concurrently. Bound the number of open streams and buffers;
+        // a slow or rejected report must not serialize every completed task.
+        let reports = self.service.pending_reports()?;
+        let mut deliveries = stream::iter(reports)
+            .map(|report| async move {
+                let outcome = async {
+                    if !self
+                        .server
+                        .report_result(&report, self.service.files_directory())
+                        .await?
+                    {
+                        return Err(ControlError::new("RESULT_NOT_ACCEPTED"));
+                    }
+                    self.service.acknowledge(&report)
                 }
-                self.service.acknowledge(&report)
-            }
-            .await;
+                .await;
+                (report, outcome)
+            })
+            .buffer_unordered(4);
+        while let Some((report, outcome)) = deliveries.next().await {
             if let Err(error) = outcome {
                 eprintln!(
                     "Result report deferred for {} attempt {}: {}",
@@ -229,6 +246,9 @@ impl WorkerCoordinator {
                 },
                 |plan| this.executor.recover(plan),
             );
+            if matches!(&result, Ok(Some(_))) {
+                this.results_ready.notify_one();
+            }
             if let Some(tx) = tx.take() {
                 let _ = tx.send(result.map(|_| ()));
             } else if let Err(error) = result {

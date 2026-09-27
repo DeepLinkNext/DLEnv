@@ -170,6 +170,8 @@ _STATUSES = {"PASSED", "FAILED", "ERROR", "SKIPPED", "XFAIL", "XPASS"}
 
 
 def parse_pytest_report(output: str) -> dict[str, bool]:
+    # Pytest may color both statuses and parts of node IDs, even in captured logs.
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
     report = {}
     for line in output.splitlines():
         tokens = line.split()
@@ -182,24 +184,32 @@ def parse_pytest_report(output: str) -> dict[str, bool]:
 
 def parse_django_report(output: str) -> dict[str, bool]:
     report = {}
+    pending = None
+
+    def record(label, status):
+        label = label.strip()
+        match = re.fullmatch(r"(\S+) \(([^)]+)\)", label)
+        identifier = match.group(2) + "." + match.group(1) if match else label
+        if identifier:
+            report[identifier] = status == "ok"
+
     for line in output.splitlines():
-        if " ... " not in line:
-            continue
-        left, status = line.rstrip().split(" ... ", 1)
-        status = status.strip()
-        if not (
-            status == "ok"
-            or status.startswith(
-                ("FAIL", "ERROR", "skipped", "expected failure", "unexpected success")
-            )
-        ):
-            continue
-        if " (" not in left:
-            continue
-        method, cls = left.strip().split(" (", 1)
-        cls = cls.rstrip(")").strip()
-        if method and cls:
-            report[cls + "." + method] = status == "ok"
+        line = line.strip()
+        if line.startswith(("FAIL: ", "ERROR: ")):
+            record(line.split(": ", 1)[1], "FAIL")
+            pending = None
+        elif " ... " in line:
+            label, status = line.split(" ... ", 1)
+            if status == "ok" or status.startswith(("FAIL", "ERROR", "skipped", "expected failure", "unexpected success")):
+                record(label, status)
+                pending = None
+            else:
+                pending = label
+        elif line.endswith(" ..."):
+            pending = line[:-4]
+        elif pending and (line == "ok" or line.startswith(("FAIL", "ERROR", "skipped", "expected failure", "unexpected success"))):
+            record(pending, line)
+            pending = None
     return report
 
 

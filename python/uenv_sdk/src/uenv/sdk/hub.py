@@ -53,6 +53,8 @@ class HubClient:
         self.publication_timeout = publication_timeout
         # Cache immutable bytes; each dataset read resolves its manifest.
         self.cache = Path(cache) if cache is not None else None
+        # Wire contracts belong to this client; per-dataset schemas stay separate.
+        self._registry = SchemaRegistry.bundled()
 
     def _open(self, method, path, body=None, headers=None, *, timeout=None):
         cls = (
@@ -116,7 +118,7 @@ class HubClient:
                 result = json.loads(response.read(8193))
             finally:
                 conn.close()
-        SchemaRegistry.bundled().validate("ArtifactRef", result)
+        self._registry.validate("ArtifactRef", result)
         if (
             result["digest"] != digest
             or result["size_bytes"] != size
@@ -146,7 +148,7 @@ class HubClient:
             "/packages/resolve",
             {"implementation": {k: component[k] for k in ("id", "version")}},
         )
-        SchemaRegistry.bundled().validate("PackageManifest", manifest)
+        self._registry.validate("PackageManifest", manifest)
         identity = {
             "id": manifest["id"],
             "version": manifest["version"],
@@ -165,7 +167,7 @@ class HubClient:
                 registry.register(json.loads(path.read_bytes()))
 
     def _download(self, query, destination):
-        SchemaRegistry.bundled().validate("HubFileQuery", query)
+        self._registry.validate("HubFileQuery", query)
         ref = query["artifact"]
         conn, response = self._open(
             "POST",
@@ -225,15 +227,15 @@ class HubClient:
 
     def import_image(self, image):
         request = {"image": image}
-        SchemaRegistry.bundled().validate("HubImageImport", request)
+        self._registry.validate("HubImageImport", request)
         result = self._json("/images/import", request, timeout=max(self.publication_timeout, 3700))
-        SchemaRegistry.bundled().validate("DatasetImage", result)
+        self._registry.validate("DatasetImage", result)
         if result["image"] != image:
             raise ValueError("Hub image identity mismatch")
         return result
 
     def publish_data_manifest(self, manifest):
-        SchemaRegistry.bundled().validate("HubDataManifest", manifest)
+        self._registry.validate("HubDataManifest", manifest)
         result = self._json("/data/publish", manifest, timeout=self.publication_timeout)
         if result != manifest:
             raise ValueError("Hub data identity mismatch")
@@ -253,9 +255,9 @@ class HubClient:
 
     def data(self, dataset):
         """Resolve an immutable data manifest, without running code."""
-        SchemaRegistry.bundled().validate("DatasetRef", dataset)
+        self._registry.validate("DatasetRef", dataset)
         manifest = self._json("/data/resolve", dataset)
-        SchemaRegistry.bundled().validate("HubDataManifest", manifest)
+        self._registry.validate("HubDataManifest", manifest)
         if manifest["dataset"] != dataset:
             raise ValueError("Hub data revision mismatch")
         return manifest
@@ -275,7 +277,7 @@ class HubClient:
         query = dict(search=search, offset=offset, limit=limit)
         if id is not None:
             query["id"] = id
-        registry = SchemaRegistry.bundled()
+        registry = self._registry
         registry.validate("HubDatasetQuery", query)
         page = self._json("/data/list", query)
         registry.validate("HubDatasetPage", page)
@@ -293,7 +295,7 @@ class HubClient:
 
     def list_releases(self, kind, id, *, offset=0, limit=100):
         query = dict(kind=kind, id=id, offset=offset, limit=limit)
-        registry = SchemaRegistry.bundled()
+        registry = self._registry
         registry.validate("HubReleaseQuery", query)
         page = self._json("/releases/list", query)
         registry.validate("HubReleasePage", page)

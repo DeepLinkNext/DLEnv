@@ -3,6 +3,7 @@
 from copy import deepcopy
 from contextlib import redirect_stderr
 import io
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from uenv.bridge import UEnvClient
+from uenv.sdk.hub import HubClient
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,6 +70,39 @@ class FakeHub:
 
 
 class BridgeDatasetSelectionTests(unittest.TestCase):
+    def test_attachment_upload_reuses_selected_release_and_deduplicates(self):
+        hub = FakeHub(total=1)
+        content = b"public task material"
+        digest = hashlib.sha256(content).hexdigest()
+        reference = {"uri": "task.txt", "digest": "sha256:" + digest,
+                     "size_bytes": len(content), "media_type": "text/plain"}
+        hub.release["manifest"]["artifacts"] = [reference]
+        with tempfile.TemporaryDirectory() as temporary:
+            hub.cache = Path(temporary)
+            (hub.cache / digest).write_bytes(content)
+            hub.cached_data_file = lambda manifest, ref: HubClient.cached_data_file(hub, manifest, ref)
+            client = self.client()
+            client.prepare = lambda *args, **kwargs: {"episodes": [
+                {"task": {"input": {"document": reference}},
+                 "private_data": {"document": reference}}]}
+            uploads = []
+            client.upload_file = lambda path, **kwargs: uploads.append((path.read_bytes(), kwargs))
+            client.prepare_hub(self.run_config(), hub=hub)
+            self.assertEqual(uploads, [(content, {"reference": reference})])
+
+    def test_attachment_not_in_selected_release_is_rejected_before_upload(self):
+        hub = FakeHub(total=1)
+        reference = {"uri": "undeclared.txt", "digest": "sha256:" + "a" * 64,
+                     "size_bytes": 1, "media_type": "text/plain"}
+        hub.cached_data_file = lambda manifest, ref: HubClient.cached_data_file(hub, manifest, ref)
+        client = self.client()
+        client.prepare = lambda *args, **kwargs: {"episodes": [
+            {"task": {"input": {"document": reference}}}]}
+        client.upload_file = Mock()
+        with self.assertRaisesRegex(ValueError, "not declared"):
+            client.prepare_hub(self.run_config(), hub=hub)
+        client.upload_file.assert_not_called()
+
     def client(self):
         client = UEnvClient("http://localhost:1", index={})
         self.addCleanup(client.close)

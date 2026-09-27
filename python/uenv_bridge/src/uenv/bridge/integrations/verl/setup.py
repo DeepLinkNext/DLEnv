@@ -1,4 +1,4 @@
-"""Apply/check the explicit custom-AgentLoop selection fix for VeRL 0.7.1.
+"""Apply/check native AgentLoop and checkpoint compatibility fixes for VeRL 0.7.1.
 
 Only exact known source files are accepted. No import-time monkeypatches or
 silent adaptation to another VeRL version. Run before starting Ray workers.

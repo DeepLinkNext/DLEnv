@@ -1,9 +1,11 @@
 """Actual Hub HTTP/storage with a controllable engine; real engine smoke is separate."""
 import json
+import hashlib
 import os
 from pathlib import Path
 import sys
 import tempfile
+import tarfile
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +15,8 @@ from uenv.sdk.package_loader import load_yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "example/task@sha256:" + "a" * 64
+CONFIG = b'{"os":"linux","architecture":"amd64"}'
+CONFIG_ID = "sha256:" + hashlib.sha256(CONFIG).hexdigest()
 
 
 class HubImageImportTests(unittest.TestCase):
@@ -27,7 +31,7 @@ class HubImageImportTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         engine = self.root / "docker"
-        engine.write_text(f"#!{sys.executable}\n" + '''import sys,json
+        engine.write_text(f"#!{sys.executable}\n" + '''import sys,json,io,tarfile
 from pathlib import Path
 r=Path(__file__).parent
 args=sys.argv[1:]
@@ -37,7 +41,10 @@ if args[:2]==['image','inspect']:
     arch='arm64' if (r/'wrong-platform').exists() else 'amd64'
     print('sha256:'+'b'*64+' linux/'+arch)
 elif args[:2]==['image','save']:
-    Path(args[args.index('--output')+1]).write_bytes(b'test archive')
+    with tarfile.open(args[args.index('--output')+1], 'w') as tar:
+        for name,data in [('manifest.json', b'[{"Config":"config.json"}]'),
+                          ('config.json', b'{"os":"linux","architecture":"amd64"}')]:
+            entry=tarfile.TarInfo(name);entry.size=len(data);tar.addfile(entry,io.BytesIO(data))
 elif args[:2]!=['image','pull']: sys.exit(2)
 ''')
         engine.chmod(0o755)
@@ -58,7 +65,9 @@ elif args[:2]!=['image','pull']: sys.exit(2)
             (self.root / "wrong-platform").unlink()
             result = hub.import_image(IMAGE)
             self.assertEqual(result["image"], IMAGE)
-            self.assertEqual(result["image_id"], "sha256:" + "b" * 64)
+            # The engine reports a manifest ID; publication needs config bytes.
+            self.assertEqual(result["image_id"], CONFIG_ID)
+            self.assertNotEqual(result["image_id"], "sha256:" + "b" * 64)
             commands = (self.root / "commands.jsonl").read_bytes()
             self.assertEqual(hub.import_image(IMAGE), result)
             self.assertEqual((self.root / "commands.jsonl").read_bytes(), commands)
@@ -66,6 +75,21 @@ elif args[:2]!=['image','pull']: sys.exit(2)
             self.assertEqual(hub.import_image(IMAGE), result)
             self.assertEqual((self.root / "commands.jsonl").read_bytes(), commands)
         self.assertFalse(list((self.root / "metadata-files/unified").glob('.image-*')))
+
+    def test_cached_engine_manifest_identity_is_corrected_without_reexport(self):
+        import sqlite3
+        from uenv.sdk.schema_registry import canonical_bytes
+        with publication_hub(self.root, self.binary) as hub:
+            expected = hub.import_image(IMAGE)
+            self.assertEqual(expected['image_id'], CONFIG_ID)
+        commands = (self.root / 'commands.jsonl').read_bytes()
+        with sqlite3.connect(self.root / 'metadata-hub.db') as db:
+            old = {**expected, 'image_id': 'sha256:' + 'b' * 64}
+            db.execute('UPDATE unified_image_archives SET body=?', [canonical_bytes(old).decode()])
+        with publication_hub(self.root, self.binary) as hub:
+            self.assertEqual(hub.import_image(IMAGE), expected)
+            self.assertEqual(hub.import_image(IMAGE), expected)
+        self.assertEqual((self.root / 'commands.jsonl').read_bytes(), commands)
 
     def test_publisher_imports_once_then_commits_complete_manifest_and_retries(self):
         package = ROOT / "packages/datasets/gsm8k"
@@ -91,7 +115,9 @@ elif args[:2]!=['image','pull']: sys.exit(2)
             self.assertEqual(len(manifest['images']), 1)
             self.assertIn(manifest['images'][0]['archive'], manifest['artifacts'])
             with hub.cached_data_file(manifest, manifest['images'][0]['archive']) as path:
-                self.assertEqual(path.read_bytes(), b'test archive')
+                with tarfile.open(path) as archive:
+                    self.assertEqual(archive.extractfile('config.json').read(), CONFIG)
+                self.assertEqual(manifest['images'][0]['image_id'], CONFIG_ID)
             self.assertEqual(publish_dataset_release(hub, bundle), result)
             commands = [json.loads(line) for line in (self.root / 'commands.jsonl').read_text().splitlines()]
             self.assertEqual(sum(row[:2] == ['image', 'save'] for row in commands), 1)

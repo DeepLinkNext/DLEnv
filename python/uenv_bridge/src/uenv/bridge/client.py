@@ -1,6 +1,7 @@
 """One preparation/submission path for YAML and Python callers."""
 
 from copy import deepcopy
+import random
 import time
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -25,6 +26,29 @@ from .wire import encode, decode
 _DATASET_IDENTITY_FIELDS = ("id", "revision", "split", "subset")
 _HUB_PAGE_SIZE = 1000
 _DEFAULT_HUB_LIMIT = object()
+
+
+
+def _retry_capacity(operation, capacity_code, timeout, *, may_retry=None):
+    """Retry explicit pre-operation refusal within one original RPC deadline."""
+    deadline = time.monotonic() + timeout
+    remaining, delay = timeout, 0.05
+    while True:
+        try:
+            return operation(remaining)
+        except grpc.RpcError as error:
+            if (error.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
+                    or error.details() != capacity_code
+                    or (may_retry is not None and not may_retry())):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(random.uniform(delay / 2, delay), remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            delay = min(delay * 2, 1.0)
 
 
 def _validated_sample_ids(dataset, sample_ids, registry, *, field="sample_ids"):
@@ -114,6 +138,7 @@ class UEnvClient:
         self._provided_index = index is not None
         self.index = deepcopy(index)
         self.hub = hub
+        self._trajectory_schema_datasets = set()
         self._dataset_contracts = {}
         self._dataset_releases = validate_dataset_releases((index or {}).get("datasets", []))
         for schema in (index or {}).get("schemas", []):
@@ -298,7 +323,6 @@ class UEnvClient:
         prepared = self.prepare(run, samples, **options)
         # Collection mode already removed private_data, so it never downloads
         # hidden tests. No Hub credential crosses the submission boundary.
-        import tempfile
         from uenv.sdk.data_preparation import artifact_references
 
         references = {}
@@ -306,10 +330,8 @@ class UEnvClient:
             for root in (episode["task"]["input"], episode.get("private_data")):
                 for reference in artifact_references(root):
                     references[tuple(sorted(reference.items()))] = reference
-        with tempfile.TemporaryDirectory(prefix="uenv-input-files-") as temp:
-            for index, reference in enumerate(references.values()):
-                path = Path(temp) / str(index)
-                hub.download_data_file(dataset, reference, path)
+        for reference in references.values():
+            with hub.cached_data_file(release["manifest"], reference) as path:
                 self.upload_file(path, reference=reference)
         return prepared
 
@@ -357,9 +379,10 @@ class UEnvClient:
 
     def _load_metadata(self, run, datasets):
         from uenv.sdk.component_registry import Publications, run_catalog
-        from uenv.sdk.package_release import merge_catalogs
-        metadata = run_catalog(Publications(self.hub), run, datasets, {})
-        self.index = merge_catalogs(self.index or {}, metadata)
+        # run_catalog already merges and validates all fragments. Include the
+        # current catalog there instead of copying/validating the release twice.
+        metadata = run_catalog(Publications(self.hub), run, datasets, self.index or {})
+        self.index = metadata
         self._dataset_releases = validate_dataset_releases([*self._dataset_releases.values(), *metadata["datasets"]])
         for extension in metadata["schemas"]:
             self.registry.register(extension)
@@ -447,12 +470,11 @@ class UEnvClient:
 
     def submit_prepared(self, prepared):
         request = encode(deepcopy(prepared), pb.BatchRequest, self.registry)
-        return decode(
-            self.stub.SubmitBatch(
-                request, timeout=self.rpc_timeout
-            ),
-            self.registry,
+        receipt = _retry_capacity(
+            lambda remaining: self.stub.SubmitBatch(request, timeout=remaining),
+            "SUBMISSION_CAPACITY", self.rpc_timeout,
         )
+        return decode(receipt, self.registry)
 
     def results(self, run_id, *, after_sequence=0, episode_id=None, limit=100):
         query = {"run_id": run_id, "after_sequence": after_sequence, "limit": limit}
@@ -475,15 +497,19 @@ class UEnvClient:
         }
         request = encode(query, services_pb2.ResultFileRequest, self.registry)
         data = bytearray()
-        for chunk in self.stub.ReadResultFile(
-            request, timeout=self.rpc_timeout
-        ):
-            if (
-                not chunk.HasField("data")
-                or len(data) + len(chunk.data) > reference["size_bytes"]
-            ):
-                raise ValueError("Invalid result file stream")
-            data.extend(chunk.data)
+        def read(remaining):
+            stream = self.stub.ReadResultFile(request, timeout=remaining)
+            try:
+                for chunk in stream:
+                    if (not chunk.HasField("data")
+                            or len(data) + len(chunk.data) > reference["size_bytes"]):
+                        raise ValueError("Invalid result file stream")
+                    data.extend(chunk.data)
+            finally:
+                stream.cancel()
+
+        _retry_capacity(read, "RESULT_DOWNLOAD_CAPACITY", self.rpc_timeout,
+                        may_retry=lambda: not data)
         if (
             len(data) != reference["size_bytes"]
             or "sha256:" + hashlib.sha256(data).hexdigest() != reference["digest"]
@@ -494,6 +520,18 @@ class UEnvClient:
     def load_trajectory(self, result):
         """Return the existing manifest and verified events, including partial traces."""
         from uenv.sdk.trajectory import load_trajectory
+        from uenv.sdk.schema_registry import canonical_bytes
+
+        # Saved results can be read by a fresh client that never prepared a run.
+        # Resolve only the immutable dataset contract, without executing its code.
+        self.registry.validate("EpisodeResult", result)
+        if self.hub is not None:
+            key = canonical_bytes(result["dataset"])
+            if key not in self._trajectory_schema_datasets:
+                data = self.hub.data(result["dataset"])
+                manifest, component = self.hub.package(data["dataset_package"])
+                self.hub.register_package_schemas(manifest, component, self.registry)
+                self._trajectory_schema_datasets.add(key)
 
         return load_trajectory(
             result["trajectory_ref"],

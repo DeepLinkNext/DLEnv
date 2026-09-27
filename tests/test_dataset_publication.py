@@ -340,5 +340,36 @@ class DatasetAttachmentTests(unittest.TestCase):
         self.assertEqual(result, {"images": []})
 
 
+
+class SharedImagePreparationTests(unittest.TestCase):
+    def test_shared_archive_verified_once_but_not_trusted_across_calls(self):
+        from uenv.sdk.component_registry import prepare_dataset_resources, builtin_backends
+        from uenv.sdk.package_release import _file_digest
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = b"verified image archive"
+            digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+            ref = dict(uri="archive.tar", digest=digest, size_bytes=len(payload), media_type="application/x-tar")
+            cache = root / "resources"
+            cache.mkdir()
+            archive = cache / digest.removeprefix("sha256:")
+            archive.write_bytes(payload)
+            image = dict(image="example/image@" + digest, image_id=digest, archive=ref)
+            releases = [dict(manifest=dict(dataset=dict(id=name, revision=digest, split="test", subset=""),
+                        artifacts=[deepcopy(ref)], images=[deepcopy(image)])) for name in ("a", "b")]
+            selection = dict(datasets=[x["manifest"]["dataset"] for x in releases])
+            backend = builtin_backends(["docker"])
+            with patch("uenv.sdk.package_release._file_digest", wraps=_file_digest) as verify:
+                result = prepare_dataset_resources(selection, root, dict(datasets=releases), backend, None, None)
+            self.assertEqual(len(result["images"]), 1)
+            self.assertEqual(verify.call_count, 1)
+            conflicting = deepcopy(releases)
+            conflicting[1]["manifest"]["images"][0]["image_id"] = "sha256:" + "0" * 64
+            with self.assertRaisesRegex(ValueError, "CONFLICTING_DATASET_IMAGE"):
+                prepare_dataset_resources(selection, root, dict(datasets=conflicting), backend, None, None)
+            archive.write_bytes(b"tampered image archive")
+            with self.assertRaisesRegex(ValueError, "Dataset resource missing"):
+                prepare_dataset_resources(selection, root, dict(datasets=releases), backend, None, None)
+
 if __name__ == "__main__":
     unittest.main()

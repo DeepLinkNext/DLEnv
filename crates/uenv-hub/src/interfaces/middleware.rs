@@ -12,6 +12,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
+use tracing::Instrument;
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
 
@@ -41,11 +42,10 @@ pub async fn request_context(mut req: Request<axum::body::Body>, next: Next) -> 
         method = %method,
         path = %path,
     );
-    let _enter = span.enter();
 
     let rid_for_scope = request_id.clone();
     let mut response = REQUEST_ID
-        .scope(rid_for_scope, async move { next.run(req).await })
+        .scope(rid_for_scope, next.run(req).instrument(span))
         .await;
 
     let status = response.status();
@@ -125,6 +125,39 @@ fn client_ip(peer: IpAddr, headers: &axum::http::HeaderMap, trusted: &[IpAddr]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_requests_keep_their_own_span_after_yield() {
+        use axum::{Router, routing::get};
+        use tower::ServiceExt;
+
+        let subscriber = tracing_subscriber::fmt().with_test_writer().finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+        let router = Router::new()
+            .route("/", get(|| async {
+                let span = tracing::Span::current().id().expect("request span");
+                let request_id = REQUEST_ID.with(Clone::clone);
+                tokio::task::yield_now().await;
+                assert_eq!(tracing::Span::current().id(), Some(span));
+                assert_eq!(REQUEST_ID.with(Clone::clone), request_id);
+                request_id
+            }))
+            .layer(axum::middleware::from_fn(request_context));
+        let mut requests = Vec::new();
+        for index in 0..64 {
+            let request = Request::builder()
+                .uri("/")
+                .header(REQUEST_ID_HEADER, format!("concurrent-{index}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            requests.push(router.clone().oneshot(request));
+        }
+        for (index, response) in futures::future::join_all(requests).await.into_iter().enumerate() {
+            let response = response.unwrap();
+            assert_eq!(response.headers()[REQUEST_ID_HEADER], format!("concurrent-{index}"));
+        }
+        assert!(tracing::Span::current().id().is_none());
+    }
 
     #[test]
     fn forwarded_addresses_require_a_trusted_chain() {

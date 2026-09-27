@@ -12,6 +12,15 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 
+def offline_install_env():
+    """Keep the declared wheelhouse authoritative over caller pip configuration."""
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith("PIP_") and key not in ("PYTHONPATH", "PYTHONHOME")}
+    env.update(PIP_CONFIG_FILE=os.devnull, PIP_DISABLE_PIP_VERSION_CHECK="1",
+               PYTHONDONTWRITEBYTECODE="1")
+    return env
+
+
 def checked_archive(archive, digest, destination):
     """Extract a verified python-build-standalone install_only archive."""
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -69,14 +78,7 @@ def prepare(rootfs, archive, digest, wheelhouse, openhands=False):
         temporary = Path(temporary)
         runtime = checked_archive(archive.resolve(strict=True), digest, temporary)
         python = runtime / "bin/python3"
-        env = {
-            **os.environ,
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-        }
-        # Do not allow the invoking shell's Python paths to contaminate imports.
-        env.pop("PYTHONPATH", None)
-        env.pop("PYTHONHOME", None)
+        env = offline_install_env()
         version = json.loads(
             subprocess.check_output(
                 [

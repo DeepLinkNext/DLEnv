@@ -12,8 +12,8 @@ def tokenizer_identity(tokenizer):
     if not tokenizer.is_fast or not tokenizer.chat_template:
         raise ValueError("UEnv training requires a fast tokenizer with a chat template")
     content = json.dumps({"tokenizer": tokenizer.backend_tokenizer.to_str(),
-                         "special_tokens": tokenizer.special_tokens_map,
-                         "chat_template": tokenizer.chat_template}, sort_keys=True).encode()
+                          "special_tokens": tokenizer.special_tokens_map,
+                          "chat_template": tokenizer.chat_template}, sort_keys=True).encode()
     return {"id": "tokenizers/verl", "version": "1.0.0",
             "digest": "sha256:" + hashlib.sha256(content).hexdigest()}
 
@@ -28,9 +28,9 @@ def validate_run(run):
 
 
 class VerlSampler:
-    def __init__(self, manager, tokenizer, *, model_id, prompt_length, response_length, sampling_params):
+    def __init__(self, manager, tokenizer, *, identity, model_id, prompt_length, response_length, sampling_params):
         self.manager, self.tokenizer = manager, tokenizer
-        self.identity = tokenizer_identity(tokenizer)
+        self.identity = deepcopy(identity)
         self.model_id = model_id
         self.prompt_length, self.response_length = prompt_length, response_length
         self.sampling_params = deepcopy(sampling_params)

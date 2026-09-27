@@ -119,7 +119,7 @@ impl SqliteEpisodeRepository {
             )
             .map_err(db_error)?;
         }
-        db.execute_batch("CREATE INDEX IF NOT EXISTS run_episode_state ON episodes(run_id,state);")
+        db.execute_batch("CREATE INDEX IF NOT EXISTS run_episode_state ON episodes(run_id,state); CREATE INDEX IF NOT EXISTS notification_episode_sequence ON notifications(episode_id,id);")
             .map_err(db_error)?;
         let columns: Vec<String> = db
             .prepare("PRAGMA table_info(dispatches)")
@@ -495,81 +495,11 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         now: u64,
         lease_ms: u64,
     ) -> Result<Option<Value>> {
-        use crate::domain::placement_policy::Candidate;
-        use crate::domain::placement_policy::rank_candidates;
-        use crate::domain::resource_fit;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-        let raw: Option<String> = tx
-            .query_row(
-                "SELECT plan FROM episodes WHERE episode_id=? AND state='queued'",
-                [episode_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_error)?;
-        let Some(raw) = raw else { return Ok(None) };
-        let plan = decode(raw)?;
-        if u64_field(&plan, "deadline_at_ms")? <= now {
-            return Ok(None);
-        }
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
         let snapshots = worker_snapshots_in(&tx)?;
-        let mut candidates = Vec::new();
-        for snapshot in &snapshots {
-            let Some(current) = crate::domain::worker_capacity::current_capacity(snapshot, now)?
-            else {
-                continue;
-            };
-            let worker = current.registration;
-            let hb = &snapshot["heartbeat"];
-            let effective = current.effective_load;
-            if !resource_fit::compatible(worker, &plan)
-                || effective >= u64_field(worker, "capacity")?
-            {
-                continue;
-            }
-            let mut allocations = current.allocations;
-            allocations.push(plan["backend"]["resources"].clone());
-            if !resource_fit::fits(&worker["resource_capacity"], &allocations)? {
-                continue;
-            }
-            candidates.push(Candidate {
-                registration: worker.clone(),
-                effective_load: effective,
-                projected_resource_utilization: resource_fit::dominant_utilization(
-                    &worker["resource_capacity"],
-                    &allocations,
-                )?,
-                preparation_ready: plan.get("preparation_key").is_some_and(|key| {
-                    hb["ready_preparations"]
-                        .as_array()
-                        .is_some_and(|ready| ready.contains(key))
-                }),
-            });
-        }
-        let after: Option<String> = tx
-            .query_row(
-                "SELECT last_worker FROM placement_cursor WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_error)?;
-        let ranked = rank_candidates(&candidates, strategy, after.as_deref());
-        let Some(id) = ranked.first() else {
-            return Ok(None);
-        };
-        let worker = &candidates
-            .iter()
-            .find(|c| c.registration["worker_id"] == *id)
-            .unwrap()
-            .registration;
-        let dispatch = dispatch_in(&tx, episode_id, worker, epoch, now, lease_ms)?;
-        tx.execute("INSERT INTO placement_cursor VALUES(1,?) ON CONFLICT(id) DO UPDATE SET last_worker=excluded.last_worker",[id]).map_err(db_error)?;
+        let dispatch = reserve_in(&tx, episode_id, &snapshots, strategy, epoch, now, lease_ms)?;
         tx.commit().map_err(db_error)?;
-        Ok(Some(dispatch))
+        Ok(dispatch)
     }
 
     fn register_worker(&mut self, worker: &Value) -> Result<bool> {
@@ -670,12 +600,39 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
     fn next_scheduling_wakeup(&self, now: u64) -> Result<Option<u64>> {
         self.db.query_row("SELECT MIN(CASE WHEN r.not_before_ms>? THEN MIN(r.not_before_ms,json_extract(e.plan,'$.deadline_at_ms')) ELSE json_extract(e.plan,'$.deadline_at_ms') END) FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE e.state IN ('queued','dispatched','cancel_requested')",[now],|r|r.get(0)).map_err(db_error)
     }
-    fn queued_plans(&self, now: u64) -> Result<Vec<Value>> {
-        let mut q=self.db.prepare("SELECT plan FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE state='queued' AND COALESCE(r.not_before_ms,0)<=? AND json_extract(plan,'$.deadline_at_ms')>? ORDER BY e.rowid").map_err(db_error)?;
-        q.query_map(params![now, now], |r| r.get::<_, String>(0))
-            .map_err(db_error)?
-            .map(|v| decode(v.map_err(db_error)?))
-            .collect()
+    fn reserve_waiting(
+        &mut self,
+        strategy: crate::domain::placement_policy::PlacementStrategy,
+        epoch: u64,
+        now: u64,
+        lease_ms: u64,
+    ) -> Result<()> {
+        // One consistent capacity snapshot per transaction. Reservations below
+        // update this local view; no cache survives commit or a competing writer.
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+        let ids: Vec<String> = {
+            let mut q = tx.prepare("SELECT e.episode_id FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE state='queued' AND COALESCE(r.not_before_ms,0)<=? AND json_extract(plan,'$.deadline_at_ms')>? ORDER BY e.rowid").map_err(db_error)?;
+            q.query_map(params![now, now], |r| r.get(0)).map_err(db_error)?
+                .collect::<std::result::Result<_, _>>().map_err(db_error)?
+        };
+        if ids.is_empty() { return Ok(()); }
+        let mut snapshots = worker_snapshots_in(&tx)?;
+        for id in ids {
+            let mut slots = false;
+            for snapshot in &snapshots {
+                if let Some(capacity) = crate::domain::worker_capacity::current_capacity(snapshot, now)? {
+                    slots |= capacity.effective_load < u64_field(capacity.registration, "capacity")?;
+                }
+            }
+            if !slots { break; }
+            if let Some(dispatch) = reserve_in(&tx, &id, &snapshots, strategy, epoch, now, lease_ms)? {
+                let snapshot = snapshots.iter_mut().find(|s| s["registration"]["worker_id"] == dispatch["lease"]["worker_id"]).unwrap();
+                snapshot["known_leases"].as_array_mut().unwrap().push(dispatch["lease"]["lease_id"].clone());
+                snapshot["reservations"].as_array_mut().unwrap().push(dispatch);
+            }
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(())
     }
 
     fn confirm_cleanup(&mut self, worker_id: &str, c: &Value, now: u64) -> Result<bool> {
@@ -1304,7 +1261,11 @@ fn dispatch_in(
         return Err(ControlError::new("WORKER_RESOURCES_EXCEEDED"));
     }
     drop(statement);
-    let remaining = u64_field(&plan, "deadline_at_ms")?.saturating_sub(now);
+    // A scheduling tick can predate a concurrently accepted submission.
+    // Never enlarge its budget; the original absolute deadline remains intact.
+    let remaining = u64_field(&plan, "deadline_at_ms")?
+        .saturating_sub(now)
+        .min(u64_field(&plan["limits"], "total_timeout_ms")?);
     if remaining == 0 {
         return Err(ControlError::new("EPISODE_TIMEOUT"));
     }
@@ -1344,6 +1305,85 @@ fn dispatch_in(
     )
     .map_err(db_error)?;
     Ok(dispatch)
+}
+
+fn reserve_in(
+    tx: &rusqlite::Transaction<'_>,
+    episode_id: &str,
+    snapshots: &[Value],
+    strategy: crate::domain::placement_policy::PlacementStrategy,
+    epoch: u64,
+    now: u64,
+    lease_ms: u64,
+) -> Result<Option<Value>> {
+    use crate::domain::placement_policy::{Candidate, rank_candidates};
+    use crate::domain::resource_fit;
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT plan FROM episodes WHERE episode_id=? AND state='queued'",
+            [episode_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let Some(raw) = raw else { return Ok(None) };
+    let plan = decode(raw)?;
+    if u64_field(&plan, "deadline_at_ms")? <= now {
+        return Ok(None);
+    }
+    let mut candidates = Vec::new();
+    for snapshot in snapshots {
+        let Some(current) = crate::domain::worker_capacity::current_capacity(snapshot, now)?
+        else {
+            continue;
+        };
+        let worker = current.registration;
+        let hb = &snapshot["heartbeat"];
+        let effective = current.effective_load;
+        if !resource_fit::compatible(worker, &plan)
+            || effective >= u64_field(worker, "capacity")?
+        {
+            continue;
+        }
+        let mut allocations = current.allocations;
+        allocations.push(plan["backend"]["resources"].clone());
+        if !resource_fit::fits(&worker["resource_capacity"], &allocations)? {
+            continue;
+        }
+        candidates.push(Candidate {
+            registration: worker.clone(),
+            effective_load: effective,
+            projected_resource_utilization: resource_fit::dominant_utilization(
+                &worker["resource_capacity"],
+                &allocations,
+            )?,
+            preparation_ready: plan.get("preparation_key").is_some_and(|key| {
+                hb["ready_preparations"]
+                    .as_array()
+                    .is_some_and(|ready| ready.contains(key))
+            }),
+        });
+    }
+    let after: Option<String> = tx
+        .query_row(
+            "SELECT last_worker FROM placement_cursor WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let ranked = rank_candidates(&candidates, strategy, after.as_deref());
+    let Some(id) = ranked.first() else {
+        return Ok(None);
+    };
+    let worker = &candidates
+        .iter()
+        .find(|c| c.registration["worker_id"] == *id)
+        .unwrap()
+        .registration;
+    let dispatch = dispatch_in(tx, episode_id, worker, epoch, now, lease_ms)?;
+    tx.execute("INSERT INTO placement_cursor VALUES(1,?) ON CONFLICT(id) DO UPDATE SET last_worker=excluded.last_worker",[id]).map_err(db_error)?;
+    Ok(Some(dispatch))
 }
 
 fn worker_snapshots_in(db: &Connection) -> Result<Vec<Value>> {
@@ -1390,6 +1430,30 @@ fn worker_snapshots_in(db: &Connection) -> Result<Vec<Value>> {
 mod monitoring_tests {
     use super::*;
     use crate::domain::ports::EpisodeRepository;
+    #[test]
+    fn result_pages_keep_global_cursors_and_run_scope_after_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("pages.db");
+        let repository = SqliteEpisodeRepository::open(&path, 10).unwrap();
+        for id in ["a", "b"] {
+            repository.db.execute("INSERT INTO runs(run_id,spec) VALUES(?,'{}')", [id]).unwrap();
+            repository.db.execute("INSERT INTO episodes(episode_id,request_id,run_id,request,plan,state) VALUES(?1,?1,?1,'{}','{}','completed')", [id]).unwrap();
+        }
+        for id in ["a", "b", "a", "b", "a"] {
+            repository.db.execute("INSERT INTO notifications(episode_id,payload) VALUES(?1,json_object('episode_id',?1))", [id]).unwrap();
+        }
+        // An existing database acquires the access path at normal startup.
+        repository.db.execute_batch("DROP INDEX notification_episode_sequence").unwrap();
+        drop(repository);
+        let repository = SqliteEpisodeRepository::open(&path, 10).unwrap();
+        let first = repository.result_events(&json!({"run_id":"a","limit":2})).unwrap();
+        assert_eq!(first.iter().map(|v| v["sequence"].as_u64().unwrap()).collect::<Vec<_>>(), vec![1,3]);
+        let next = repository.result_events(&json!({"run_id":"a","after_sequence":3,"limit":2})).unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0]["sequence"], 5);
+        assert!(repository.result_events(&json!({"run_id":"a","episode_id":"b","limit":2})).unwrap().is_empty());
+    }
+
     #[test]
     fn accepted_result_does_not_release_cleanup_reservation_in_metrics() {
         let temp = tempfile::tempdir().unwrap();

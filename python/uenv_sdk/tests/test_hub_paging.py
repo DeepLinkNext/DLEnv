@@ -1,6 +1,11 @@
 """Bounded transport retries preserve exact selections and error semantics."""
 from copy import deepcopy
 import json
+import hashlib
+import io
+from pathlib import Path
+import tempfile
+from jsonschema.exceptions import ValidationError
 import unittest
 from unittest.mock import Mock, patch
 
@@ -73,6 +78,30 @@ class HubPagingTests(unittest.TestCase):
                 self.hub._json("/data/samples", {})
         connection.close.assert_called_once()
 
+    def test_repeated_downloads_still_check_shape_and_file_integrity(self):
+        content = b"hello"
+        digest = "sha256:" + hashlib.sha256(content).hexdigest()
+        query = {"dataset": self.dataset, "artifact": {
+            "uri": "uenv-file://" + digest, "digest": digest,
+            "size_bytes": len(content), "media_type": "text/plain",
+        }}
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, data in enumerate((content, b"wrong", content)):
+                connection = Mock()
+                with patch.object(self.hub, "_open", return_value=(connection, io.BytesIO(data))):
+                    target = Path(tmp) / str(index)
+                    if data == content:
+                        self.hub._download(query, target)
+                        self.assertEqual(target.read_bytes(), content)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+                            self.hub._download(query, target)
+                connection.close.assert_called_once()
+            with patch.object(self.hub, "_open") as transport:
+                with self.assertRaises(ValidationError):
+                    self.hub._download({}, Path(tmp) / "invalid")
+                transport.assert_not_called()
+
     def test_publication_wait_budget_does_not_change_read_timeouts(self):
         for publication_timeout in (None, 900):
             kwargs = {} if publication_timeout is None else {"publication_timeout": publication_timeout}
@@ -81,7 +110,7 @@ class HubPagingTests(unittest.TestCase):
             response.read.return_value = b"{}"
             connection = Mock()
             connection.getresponse.return_value = response
-            with patch("http.client.HTTPConnection", return_value=connection) as transport, patch("uenv.sdk.hub.SchemaRegistry.bundled"):
+            with patch("http.client.HTTPConnection", return_value=connection) as transport, patch.object(hub._registry, "validate"):
                 hub.publish_data_manifest({})
                 self.assertEqual(transport.call_args.kwargs["timeout"], publication_timeout or 600)
                 hub._json("/data/resolve", {})

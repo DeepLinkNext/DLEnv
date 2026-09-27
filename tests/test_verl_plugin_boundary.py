@@ -74,13 +74,12 @@ class NativeSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(actual,result)
         self.assertIs(injected["server_manager"],worker.server_manager)
 
-    def test_only_dispatch_fix_preserves_explicit_and_default_plugins(self):
+    def test_dispatch_fix_preserves_explicit_and_default_plugins(self):
         from importlib.resources import files
         spec=json.loads(files("uenv.bridge.integrations.verl").joinpath("compat.json").read_text())
         root=os.environ.get("UENV_VERL_SOURCE")
         if not root:self.skipTest("Pinned VeRL source required")
-        self.assertEqual(len(spec["files"]),1)
-        relative=next(iter(spec["files"]))
+        relative="verl/experimental/fully_async_policy/detach_utils.py"
         source=(Path(root)/relative).read_text(encoding="utf-8")
         for old,new in spec["files"][relative]["replacements"]:source=source.replace(old,new)
         class Batch:
@@ -92,6 +91,32 @@ class NativeSourceTests(unittest.IsolatedAsyncioTestCase):
         config=NS(actor_rollout_ref=NS(rollout=NS(n=2,agent=NS(default_agent_loop="uenv"))))
         for row,expected in [({"task":[1]},["uenv"]),({"task":[1],"agent_name":["custom"]},["custom"])]:
             self.assertEqual(method(row,config).non_tensor_batch["agent_name"],expected)
+
+    def test_async_checkpoint_periodic_forced_expiry_disabled_and_deduplicated(self):
+        from importlib.resources import files
+        spec=json.loads(files("uenv.bridge.integrations.verl").joinpath("compat.json").read_text())
+        root=os.environ.get("UENV_VERL_SOURCE")
+        if not root:self.skipTest("Pinned VeRL source required")
+        relative="verl/experimental/fully_async_policy/fully_async_trainer.py"
+        source=(Path(root)/relative).read_text(encoding="utf-8")
+        for old,new in spec["files"][relative]["replacements"]:source=source.replace(old,new)
+        expiry=Mock(return_value=False)
+        method=extract(self,relative,"_fit_save_checkpoint",{
+            "should_save_ckpt_esi":expiry,"marked_timer":lambda *a,**kw:nullcontext()},
+            owner="FullyAsyncTrainer",source=source)
+        for version,freq,force,expiring,expected in [
+            (1,2,False,False,0),(2,2,False,False,1),
+            (3,2,True,False,1),(3,2,False,True,1),
+            (3,0,True,True,0),(3,-1,True,True,0)]:
+            with self.subTest(version=version,freq=freq,force=force,expiring=expiring):
+                expiry.return_value=expiring
+                trainer=NS(current_param_version=version,last_ckpt_version=0,timing_raw={},
+                    max_steps_duration=1,config=NS(trainer=NS(save_freq=freq,esi_redundant_time=0)),
+                    _save_checkpoint=Mock())
+                method(trainer,force=force)
+                method(trainer,force=force)
+                self.assertEqual(trainer._save_checkpoint.call_count,expected)
+                self.assertEqual(trainer.last_ckpt_version,version if expected else 0)
 
 
 class PluginLifecycleTests(unittest.IsolatedAsyncioTestCase):
@@ -114,9 +139,11 @@ class PluginLifecycleTests(unittest.IsolatedAsyncioTestCase):
         config=OmegaConf.create({"uenv":{"run_spec_path":str(root/"run.json"),"output_dir":str(root/"output"),
             "client_config":None,"listen_host":"127.0.0.1","advertise_host":"127.0.0.1","max_concurrent":1,"timeout":5},
             "actor_rollout_ref":{"model":{"path":"model"},"rollout":{"prompt_length":16,"response_length":8}}})
-        self.manager=object()
+        self.manager=Mock()
         tokenizer=NS(is_fast=True,chat_template="t",special_tokens_map={},backend_tokenizer=NS(to_str=lambda:"v"))
-        self.agent=self.module.UEnvAgentLoop(trainer_config=NS(config=config),server_manager=self.manager,tokenizer=tokenizer)
+        with patch.object(self.module,"load_client_settings",return_value=NS(server="http://localhost:1",hub="http://localhost:2")):
+            self.agent=self.module.UEnvAgentLoop(trainer_config=NS(config=config),server_manager=self.manager,tokenizer=tokenizer)
+        self.agent.preparation.resolve=AsyncMock(return_value=(self.authored,{},None))
 
     async def test_success_and_failure_close_per_episode_resources(self):
         for failure in [None,ValueError("episode failed"),asyncio.CancelledError()]:
@@ -127,10 +154,10 @@ class PluginLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(self.module,"ModelGateway",return_value=gateway) as factory, patch.object(self.module,"load_client_settings",return_value=NS(server="http://localhost:1",hub="http://localhost:2")), patch.object(self.module,"UEnvClient",return_value=client), patch.object(self.module.VerlAdapter,"run_batch",batch):
                     if failure:
                         with self.assertRaises(type(failure)):
-                            await self.agent.run({"temperature":1,"top_p":1,"logprobs":True},task={"id":"one"},private_data={"answer":1})
+                            await self.agent.run({"temperature":1,"top_p":1,"logprobs":True},task={"dataset":{}},private_data={"answer":1})
                     else:
-                        self.assertEqual(await self.agent.run({"temperature":1,"top_p":1,"logprobs":True},task={"id":"one"},private_data={"answer":1}),"native-output")
+                        self.assertEqual(await self.agent.run({"temperature":1,"top_p":1,"logprobs":True},task={"dataset":{}},private_data={"answer":1}),"native-output")
                 self.assertIs(factory.call_args.args[0].__self__.manager,self.manager)
-                self.assertEqual(batch.call_args.args[2],[{"task":{"id":"one"},"private_data":{"answer":1}}])
+                self.assertEqual(batch.call_args.args[2],[{"task":{"dataset":{}},"private_data":{"answer":1}}])
                 self.assertEqual(batch.call_args.args[1]["model"]["endpoint"],"http://127.0.0.1:1234/v1")
                 client.close.assert_called_once();gateway.close.assert_awaited_once()

@@ -5,10 +5,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uenv_contracts::{ControlError, Result};
 
+/// Budget the daemon and component hosts separately from task execution quotas.
+/// Each slot can host Agent, Environment, Tool and Scorer RPC processes.
+pub fn control_resources(capacity: u64) -> Result<Value> {
+    if capacity == 0 {
+        return Err(ControlError::new("INVALID_WORKER_CAPACITY"));
+    }
+    let memory = capacity.checked_mul(96 * 1024 * 1024)
+        .and_then(|v| v.checked_add(512 * 1024 * 1024))
+        .ok_or_else(|| ControlError::new("INVALID_WORKER_CAPACITY"))?;
+    let processes = capacity.checked_mul(32).and_then(|v| v.checked_add(128))
+        .ok_or_else(|| ControlError::new("INVALID_WORKER_CAPACITY"))?;
+    Ok(json!({
+        "cpu_cores": capacity.div_ceil(8).clamp(1, 8),
+        "memory_bytes": memory.max(1024 * 1024 * 1024),
+        "process_limit": processes,
+    }))
+}
+
 /// Use the production driver, quotas and cleanup before advertising tutorial.
 pub fn probe_runtime(
     settings: &crate::application::managed_executor::RuntimeSettings,
 ) -> Result<()> {
+    probe_container_engines(settings)?;
     probe(settings, true)
 }
 
@@ -16,10 +35,27 @@ pub fn probe_runtime(
 pub fn probe_components(
     settings: &crate::application::managed_executor::RuntimeSettings,
 ) -> Result<()> {
+    probe_container_engines(settings)?;
     if settings.component_packages.is_empty() {
         return Ok(());
     }
     probe(settings, false)
+}
+
+fn probe_container_engines(
+    settings: &crate::application::managed_executor::RuntimeSettings,
+) -> Result<()> {
+    for (installed, id) in [
+        (settings.docker.is_some(), "backends/docker"),
+        (settings.podman.is_some(), "backends/podman"),
+    ] {
+        if installed {
+            crate::application::runtime_resources::engine(
+                settings, &json!({"backend":{"implementation":{"id":id}}}),
+            )?.validate_container_runtime(10000)?;
+        }
+    }
+    Ok(())
 }
 
 fn probe(
@@ -93,13 +129,16 @@ fn probe(
         // Each release gets its own interpreter, as in production role loading.
         // This also prevents one wheel's imports from masking another wheel.
         for package in &settings.component_packages {
-            let output = backend.execute(&[
-                "/usr/bin/env".into(), "PYTHONPATH=/opt/uenv/python".into(),
-                settings.role_python.clone(), "-S".into(), "-c".into(),
-                "import json,sys; from uenv.sdk.package_release import load_release; load_release(sys.argv[1],json.loads(sys.argv[2]))".into(),
+            // Selected code and the platform SDK live in the staged platform
+            // rootfs, not necessarily in the task's native Process image.
+            let mut command = backend.role_command("environment",
+                &settings.platform_rootfs, &package.directory, &[
+                settings.role_python.clone(), "-I".into(), "-S".into(), "-c".into(),
+                "import json,sys; sys.path.insert(0,'/opt/uenv/python'); from uenv.sdk.package_release import load_release; load_release(sys.argv[1],json.loads(sys.argv[2]))".into(),
                 package.directory.to_string_lossy().into_owned(),
                 package.component.to_string(),
-            ], 90000)?;
+            ], "{}", 90000)?;
+            let output = uenv_runtime::process::run(&mut command, 90000, 1024 * 1024)?;
             if output.exit_code != 0 {
                 eprintln!(
                     "Component probe {}: {}",
@@ -211,6 +250,27 @@ pub fn bind_runtime(config: &mut Value, tasks: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn component_probe_checks_container_engine_even_without_packages() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let engine = root.path().join("engine");
+        fs::write(&engine, "#!/bin/sh\nprintf 'systemd\\n'\n").unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut settings: crate::application::managed_executor::RuntimeSettings = serde_json::from_value(json!({
+            "python":"/missing/python", "role_python":"/missing/python", "platform_rootfs":"/missing/root",
+            "session_directory":root.path(), "process_profiles":{},
+            "docker":{"executable":engine,"socket":root.path().join("socket"),"bubblewrap":"/missing/bwrap","cgroup_parent":root.path()},
+        })).unwrap();
+        assert_eq!(probe_components(&settings).unwrap_err().code, "CONTAINER_CGROUP_DRIVER_UNSUPPORTED");
+        assert_eq!(probe_runtime(&settings).unwrap_err().code, "CONTAINER_CGROUP_DRIVER_UNSUPPORTED");
+        fs::write(&engine, "#!/bin/sh\nprintf 'cgroupfs\\n'\n").unwrap();
+        probe_components(&settings).unwrap();
+        settings.docker = None;
+        probe_components(&settings).unwrap();
+    }
+
+
     #[test]
     #[ignore = "requires this test process to run in an exclusively delegated Linux cgroup"]
     fn real_delegation_applies_control_and_task_quotas() {

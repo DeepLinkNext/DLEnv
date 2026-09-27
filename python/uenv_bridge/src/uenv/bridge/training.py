@@ -129,11 +129,24 @@ async def iter_training_batch(
     Weight updates and framework conversion remain owned by the caller.
     """
     import threading
-    prepared = await asyncio.to_thread(client.prepare, run, samples, seed=seed)
-    if prepared["run_spec"]["purpose"] != "training":
-        raise ValueError("TRAINING_PURPOSE_REQUIRED")
-    submission = asyncio.create_task(asyncio.to_thread(client.submit_prepared, prepared))
     stop = threading.Event()
+    prepared = None
+    submission_started = False
+
+    def prepare_and_submit():
+        nonlocal prepared, submission_started
+        if stop.is_set():
+            return
+        prepared = client.prepare(run, samples, seed=seed)
+        if prepared["run_spec"]["purpose"] != "training":
+            raise ValueError("TRAINING_PURPOSE_REQUIRED")
+        if not stop.is_set():
+            # A ready batch submits in the same worker, rather than queuing
+            # behind other batches' preparation a second time.
+            submission_started = True
+            client.submit_prepared(prepared)
+
+    submission = asyncio.create_task(asyncio.to_thread(prepare_and_submit))
     reader = pending = None
     complete = False
     failure = None
@@ -169,7 +182,7 @@ async def iter_training_batch(
             try:
                 await asyncio.shield(submission)
             except Exception as error:
-                if failure is not None:
+                if failure is not None and submission_started:
                     failure.add_note("Submission outcome uncertain: " + type(error).__name__)
             def cancel_batch():
                 errors = []
@@ -181,7 +194,8 @@ async def iter_training_batch(
                 if errors:
                     raise RuntimeError("Episode cancellation not confirmed: " + ", ".join(errors))
             try:
-                await asyncio.to_thread(cancel_batch)
+                if submission_started:
+                    await asyncio.to_thread(cancel_batch)
             except Exception as error:
                 if failure is None or isinstance(failure, GeneratorExit):
                     raise

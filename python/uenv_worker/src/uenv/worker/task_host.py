@@ -251,21 +251,48 @@ class TaskHost:
         return None
 
 
+def check_workspace(expected, workspace="/workspace"):
+    """Read the Worker marker before importing any dataset or agent package."""
+    from pathlib import Path
+
+    try:
+        if not isinstance(expected, str) or not expected:
+            raise ValueError("missing workspace identity")
+        with (Path(workspace) / ".uenv-mount-owner").open("rb") as marker:
+            actual = marker.read(len(expected.encode("utf-8")) + 1)
+        if actual != expected.encode("utf-8"):
+            raise ValueError("workspace identity mismatch")
+    except (OSError, ValueError) as error:
+        raise RpcError("BACKEND_WORKSPACE_NOT_VISIBLE") from error
+    return expected
+
+
 def main():
     # Keep the protocol stdout separate from framework/extension prints.
     protocol_out = sys.stdout.buffer
     sys.stdout = sys.stderr
-    module_name, function = sys.argv[1].split(":", 1)
-    factory = getattr(importlib.import_module(module_name), function)
-    component = factory()
     handlers = {}
     peer = RpcPeer(sys.stdin.buffer, protocol_out, handlers, start=False)
-    handlers.update(component.bind(peer))
-    peer.start()
+    component = None
     try:
+        if sys.argv[1] == "uenv.worker.bootstrap:create_agent":
+            import json
+            import os
+
+            expected = json.loads(os.environ["UENV_BOOTSTRAP"]).get("workspace_session_id")
+            peer.serve_startup("host.workspace_probe", lambda _: check_workspace(expected))
+        module_name, function = sys.argv[1].split(":", 1)
+        factory = getattr(importlib.import_module(module_name), function)
+        component = factory()
+        handlers.update(component.bind(peer))
+        peer.start()
         peer.wait()
     finally:
-        component.close()
+        try:
+            if component is not None:
+                component.close()
+        finally:
+            peer.close()
 
 
 if __name__ == "__main__":

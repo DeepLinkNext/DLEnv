@@ -51,11 +51,20 @@ jobs:
       - name: Prepare build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y meson ninja-build libcap-dev libselinux1-dev
           rustup toolchain install 1.96.0 --profile minimal
           rustup default 1.96.0
           python -m pip install -c scripts/requirements-runtime.txt setuptools wheel
           python -m pip install -c scripts/requirements-runtime.txt -e 'python/uenv_sdk[build,grpc]' -e python/uenv_worker -e 'python/uenv_bridge[training,web]'
+      - name: Build pinned sandbox launcher
+        run: |
+          curl --fail --location --proto '=https' --proto-redir '=https' --max-time 300 \
+            --output bubblewrap.tar.xz https://github.com/containers/bubblewrap/releases/download/v0.13.0/bubblewrap-0.13.0.tar.xz
+          echo '4734237473c0e5d695e4e9034a34e43b2dbf5164655bd13fa59ae376b2b7a765  bubblewrap.tar.xz' | sha256sum --check
+          tar -xf bubblewrap.tar.xz
+          meson setup bwrap-build bubblewrap-0.13.0 --buildtype=release -Dman=disabled -Dselinux=enabled
+          meson compile -C bwrap-build -j 2
+          ./bwrap-build/bwrap --version
       - name: Verify deployment and package boundaries
         run: |
           python -m unittest discover -s tests -p test_auto_deployment.py
@@ -67,7 +76,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          python scripts/build_release.py --version "$RELEASE_VERSION" --deployment --python-archive python-runtime.tar.gz --python-sha256 "$(cat python-runtime.sha256)" --user-manual docs/user
+          python scripts/build_release.py --version "$RELEASE_VERSION" --deployment --python-archive python-runtime.tar.gz --python-sha256 "$(cat python-runtime.sha256)" --user-manual docs/user --bubblewrap "$PWD/bwrap-build/bwrap"
       - uses: actions/upload-artifact@v4
         with:
           name: deployment-${{ matrix.arch }}

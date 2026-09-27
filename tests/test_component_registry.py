@@ -85,6 +85,50 @@ class ComponentRegistryTests(unittest.TestCase):
             # Cached packages do not silently enable themselves.
             self.assertEqual(installed_components({}, rootfs, {})["packages"], [])
 
+    def test_publication_cache_reuses_clients_but_checks_origin_identity_and_bytes(self):
+        import shutil
+        from uenv.sdk.hub import HubClient
+        from uenv.sdk.component_registry import Publications
+        source, agent, release = self.root / "agent", self.agent, self.release
+
+        class FixtureHub(HubClient):
+            calls = 0
+            def package(self, selected):
+                self.calls += 1
+                return json.loads((source / "manifest.json").read_bytes()), deepcopy(agent)
+            def _download(self, request, destination):
+                self.calls += 1
+                shutil.copyfile(source / request["artifact"]["uri"], destination)
+            def dataset_release(self, selected):
+                self.calls += 1
+                return deepcopy(release)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            first = FixtureHub("http://first.example", cache=temporary)
+            publications = Publications(first)
+            expected = publications.package(agent)
+            expected_data = publications.dataset(self.dataset)
+            self.assertGreater(first.calls, 0)
+            second = FixtureHub("http://first.example", cache=temporary)
+            cached = Publications(second)
+            self.assertEqual(cached.package(agent), expected)
+            self.assertEqual(cached.dataset(self.dataset), expected_data)
+            self.assertEqual(second.calls, 0)
+            # Caller mutations cannot change the cached published bytes.
+            cached.package(agent)["components"][0]["component"]["version"] = "changed"
+            self.assertEqual(cached.package(agent), expected)
+            other = FixtureHub("http://second.example", cache=temporary)
+            self.assertEqual(Publications(other).package(agent), expected)
+            self.assertGreater(other.calls, 0)
+            with self.assertRaisesRegex(ValueError, "PACKAGE_IDENTITY_MISMATCH"):
+                cached.package({**agent, "digest": "sha256:" + "0" * 64})
+            directory = next((cached.cache / "packages").iterdir())
+            manifest = json.loads((directory / "manifest.json").read_bytes())
+            (directory / manifest["schemas"][0]["uri"]).write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "PACKAGE_SCHEMA_INTEGRITY_MISMATCH"):
+                cached.package(agent)
+            self.assertEqual(second.calls, 0)
+
     def test_two_splits_install_one_package_and_union_profiles(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -99,6 +143,38 @@ class ComponentRegistryTests(unittest.TestCase):
             self.assertEqual(len(loaded["metadata"]["datasets"]), 2)
             self.assertEqual(set(loaded["packages"][0]["native_profiles"]), {"tutorial", "other"})
             self.assertEqual(release["manifest"]["dataset_package"], self.release["manifest"]["dataset_package"])
+
+    def test_client_refresh_preserves_existing_catalog_and_rejects_conflicts(self):
+        from unittest.mock import Mock, patch
+        from uenv.bridge import UEnvClient
+        from uenv.sdk.component_registry import Publications
+        from uenv.sdk.package_release import merge_catalogs, package_catalog
+        agent = package_catalog(self.root / 'agent', self.agent)
+        base = merge_catalogs(agent, {'datasets': [self.release]})
+        run = {'agent': {'implementation': self.agent}}
+        with UEnvClient(index=base, hub=Mock(cache=None), channel=Mock()) as client, \
+                patch.object(Publications, 'package', return_value=agent), \
+                patch.object(Publications, 'dataset', return_value=self.release):
+            client._load_metadata(run, [self.dataset])
+            self.assertEqual(client.index, base)
+            self.assertEqual(next(iter(client._dataset_releases.values())), self.release)
+            # The new catalog must not borrow mutable publication objects.
+            client.index['components'][0]['component']['digest'] = 'sha256:' + 'b' * 64
+            self.assertEqual(agent['components'][0]['component'], self.agent)
+            with self.assertRaisesRegex(ValueError, 'Conflicting catalog identity'):
+                client._load_metadata(run, [self.dataset])
+
+    def test_duplicate_releases_keep_output_ownership_and_conflict_detection(self):
+        from uenv.sdk.package_release import merge_catalogs
+        first, second = deepcopy(self.release), deepcopy(self.release)
+        merged = merge_catalogs({'datasets': [first]}, {'datasets': [second]})
+        self.assertEqual(merged['datasets'], [self.release])
+        merged['datasets'][0]['execution_index']['samples'][0]['task_digest'] = 'changed'
+        self.assertEqual(first, self.release)
+        self.assertEqual(second, self.release)
+        second['execution_index']['samples'][0]['task_digest'] = 'changed'
+        with self.assertRaisesRegex(ValueError, 'Conflicting catalog identity'):
+            merge_catalogs({'datasets': [first]}, {'datasets': [second]})
 
     def test_public_run_uses_bundled_backend_schema_and_rejects_wrong_identity(self):
         import yaml

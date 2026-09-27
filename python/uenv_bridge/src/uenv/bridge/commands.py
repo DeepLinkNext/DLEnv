@@ -41,6 +41,7 @@ def main(argv=None):
     export_source.add_argument("--results", type=Path)
     export_source.add_argument("--run-id", help="Export currently saved results of a finished run")
     export.add_argument("--endpoint")
+    export.add_argument("--hub", help="Hub for the saved dataset schemas; defaults to client YAML")
     export.add_argument("--output", required=True, type=Path)
     export.add_argument("--attachments", action="store_true")
     package = commands.add_parser(
@@ -183,7 +184,9 @@ def main(argv=None):
         from uenv.sdk.package_loader import load_yaml
         from .client import UEnvClient
         from .result_export import export_results, iter_run_results
-        with UEnvClient(args.endpoint) as client:
+        from uenv.sdk.hub import HubClient
+        hub = HubClient(connection.hub) if connection.hub else None
+        with UEnvClient(args.endpoint, hub=hub) as client:
             if args.run_id:
                 report = export_results(client, iter_run_results(client, args.run_id),
                                         args.output, attachments=args.attachments)

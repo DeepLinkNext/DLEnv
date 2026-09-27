@@ -41,6 +41,7 @@ def build_inputs(release, destination):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", required=True, type=Path, help="Existing local test installation directory")
+    parser.add_argument("--bubblewrap", type=Path, help="Replace the verified release launcher with a build-host bubblewrap >= 0.13.0")
     parser.add_argument("--output", type=Path, default=ROOT / "dist/dev")
     parser.add_argument("--profile", choices=("dev", "release"), default="dev")
     parser.add_argument("--yes", action="store_true", help="Confirm updating this test deployment")
@@ -69,6 +70,8 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix=".uenv-dev-input-", dir=args.output) as temp:
         archive = Path(temp) / "python.tar.gz"
         digest, openhands, bubblewrap = build_inputs(release, archive)
+        if args.bubblewrap is not None:
+            bubblewrap = args.bubblewrap.resolve(strict=True)
         bundle = build_release.main(["--version", version, "--output", str(args.output), "--profile", args.profile,
             "--deployment", "--python-archive", str(archive), "--python-sha256", digest,
             "--user-manual", str(ROOT / "docs/user"), "--bubblewrap", str(bubblewrap), *(["--with-openhands"] if openhands else [])])

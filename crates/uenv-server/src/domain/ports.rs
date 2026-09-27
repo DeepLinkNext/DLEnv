@@ -66,7 +66,13 @@ pub trait EpisodeRepository: Send {
     fn register_worker(&mut self, worker: &Value) -> Result<bool>;
     fn heartbeat_worker(&mut self, heartbeat: &Value, now: u64) -> Result<bool>;
     fn workers(&self) -> Result<Vec<Value>>;
-    fn queued_plans(&self, now: u64) -> Result<Vec<Value>>;
+    fn reserve_waiting(
+        &mut self,
+        strategy: crate::domain::placement_policy::PlacementStrategy,
+        epoch: u64,
+        now: u64,
+        lease_ms: u64,
+    ) -> Result<()>;
     fn next_scheduling_wakeup(&self, now: u64) -> Result<Option<u64>>;
     fn confirm_cleanup(&mut self, worker_id: &str, confirmation: &Value, now: u64) -> Result<bool>;
 }

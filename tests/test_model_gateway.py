@@ -3,7 +3,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import unittest
-from urllib.error import HTTPError
+from uenv.sdk.errors import RpcError
 from aiohttp import ClientSession
 from uenv.bridge.model_gateway import ModelGateway
 from uenv.worker.openai_model_provider import OpenAIModelProvider
@@ -89,7 +89,7 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["finish_reason"], "completed")
         self.assertNotIn("parameter_version", result)
         self.response["parameter_version_range"] = {"min":5,"max":4}
-        with self.assertRaises(HTTPError):
+        with self.assertRaises(RpcError):
             await self.invoke()
 
     async def test_missing_or_wrong_versions_are_not_filled_or_retried(self):
@@ -105,9 +105,9 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
             else:
                 self.response[field] = value
             before = len(self.calls)
-            with self.assertRaises(HTTPError) as failure:
+            with self.assertRaises(RpcError) as failure:
                 await self.invoke()
-            self.assertEqual(failure.exception.code, 502)
+            self.assertEqual(failure.exception.code, "MODEL_HTTP_ERROR_502")
             self.assertEqual(len(self.calls), before + 1)
             self.response = original
 

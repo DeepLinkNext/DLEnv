@@ -44,9 +44,12 @@ struct Tls {
     private_key: PathBuf,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "--control-resources" {
+        println!("{}", uenv_worker::bootstrap::control_resources(args[2].parse()?)?);
+        return Ok(());
+    }
     let check_config = args.last().is_some_and(|arg| arg == "--check-config");
     let probe = args.last().is_some_and(|arg| arg == "--probe-runtime");
     let health_check = args.last().is_some_and(|arg| arg == "--check-health");
@@ -55,13 +58,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         &args[..]
     };
-    if !matches!(args.len(), 3 | 5)
+    if !matches!(args.len(), 3 | 4 | 5)
         || ((health_check || check_config) && args.len() != 3)
         || args[1] != "--config"
-        || (args.len() == 5 && args[3] != "--delegate-cgroup")
+        || (args.len() >= 4 && args[3] != "--delegate-cgroup")
     {
         eprintln!(
-            "Usage: uenv-worker --config <deployment.yaml|-> [--delegate-cgroup <control-resources-json>] [--probe-runtime | --check-health | --check-config]"
+            "Usage: uenv-worker --config <deployment.yaml|-> [--delegate-cgroup] [--probe-runtime | --check-health | --check-config]"
         );
         std::process::exit(2);
     }
@@ -79,10 +82,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::read(&args[2])?
     };
     let mut raw_config: Value = serde_yaml::from_slice(&bytes)?;
-    if args.len() == 5 {
+    let capacity = raw_config["capacity"].as_u64().ok_or("Worker capacity must be positive")?;
+    let control = uenv_worker::bootstrap::control_resources(capacity)?;
+    if args.len() >= 4 {
+        // Older installed launchers supply a JSON budget. Keep accepting the
+        // argument for upgrades; configuration capacity is the current owner.
+        if args.len() == 5 {
+            let _: Value = serde_json::from_str(&args[4])?;
+        }
         // Only the deployment launcher provides this bootstrap argument.
         // All execution thereafter uses the ordinary validated Worker config.
-        let control: Value = serde_json::from_str(&args[4])?;
         let root = uenv_worker::bootstrap::current()?;
         let tasks =
             uenv_worker::bootstrap::initialize(&root, &control, &raw_config["resource_capacity"])?;
@@ -100,6 +109,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         config.runtime.resolve_paths(&root);
     }
+    // Build the runtime after cgroup delegation, using the daemon CPU budget
+    // instead of creating one Tokio thread per physical host CPU.
+    let threads = control["cpu_cores"].as_u64().unwrap() as usize;
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .max_blocking_threads((capacity.saturating_mul(4).saturating_add(16)).min(512) as usize)
+        .enable_all()
+        .build()?
+        .block_on(serve(config, health_check, check_config, probe))
+}
+
+async fn serve(mut config: Config, health_check: bool, check_config: bool, probe: bool)
+    -> Result<(), Box<dyn std::error::Error>> {
     if health_check {
         let endpoint = uenv_common::configuration::grpc_endpoint(config.endpoint.clone())
             .map_err(|e| std::io::Error::other(e.to_string()))?
@@ -346,8 +368,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ = async {
                     if let Err(error) = reporter.report_results().await {
                         eprintln!("Result delivery deferred: {} {}", error.code, error);
+                        // New completions must not bypass the retry backoff.
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    } else {
+                        tokio::select! {
+                            _ = reporter.wait_for_results() => {},
+                            // Also replay recovered outbox rows without a live notification.
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                        }
                     }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
                 } => {}
             }
         }
