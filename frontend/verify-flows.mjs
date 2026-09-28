@@ -190,11 +190,24 @@ assert.equal(d.applyRunConfig(other, "evaluation", []).dataset, "pubmedqa");
 const runs = load("Runs.tsx"),
   resources = load("Resources.tsx"),
   training = load("Training.tsx");
-// Actual import-page callback writes all partitions into the shared catalog.
+// Live queries are the default; the retained import flow requires explicit preview.
 reset();
 let tree = render(resources.Datasets);
-button(tree, "导入数据").onClick();
+const catalogTabs = nodes(tree, (n) => n.type === "Tabs")[0];
+assert.equal(catalogTabs.props.value, "live");
+assert.equal(nodes(tree, (n) => n.type === "Button" && text(n).includes("导入数据")).length, 0);
+const liveCatalog = nodes(tree, (n) => typeof n.type === "function")[0];
+catalogTabs.props.onChange("preview");
 tree = render(resources.Datasets);
+const previewCatalog = nodes(tree, (n) => typeof n.type === "function")[0];
+assert.ok(previewCatalog);
+assert.notEqual(previewCatalog.type, liveCatalog.type);
+// The existing shallow renderer gives each explicitly rendered component its
+// own hook slots. Render the selected child without exporting test-only symbols.
+reset();
+tree = render(previewCatalog.type, previewCatalog.props);
+button(tree, "导入数据").onClick();
+tree = render(previewCatalog.type, previewCatalog.props);
 const flow = nodes(tree, (n) => n.props?.spec?.title === "准备并发布数据")[0]
   .props.spec;
 assert.equal(flow.validate(flow.config).length, 0);
