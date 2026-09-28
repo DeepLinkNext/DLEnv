@@ -2,6 +2,7 @@
 
 import asyncio
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 import threading
 from types import SimpleNamespace
@@ -165,6 +166,9 @@ class WebCatalogTests(unittest.IsolatedAsyncioTestCase):
                 create_app("http://server:19100", metrics_endpoint=origin)
 
     async def test_cancelled_handlers_keep_sdk_slots_until_threads_finish(self):
+        # The default executor is CPU-sized; small CI runners may have fewer
+        # than eight threads. This test needs all eight SDK slots occupied.
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=8))
         release = threading.Event()
         lock = threading.Lock()
         calls = 0

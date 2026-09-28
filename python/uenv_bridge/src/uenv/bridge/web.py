@@ -56,6 +56,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         # Error responses must not become cacheable successful snapshots either.
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
+        if isinstance(response, web.HTTPException):
+            raise response
         return response
 
     app = web.Application(middlewares=[errors], client_max_size=16 * 1024 * 1024)
