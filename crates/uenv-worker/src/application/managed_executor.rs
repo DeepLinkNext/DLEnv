@@ -231,87 +231,64 @@ struct RoleBackend {
 impl Backend for RoleBackend {
     fn open(&mut self, b: &Value, _r: Option<&Value>, internet: bool, ms: u64) -> Result<Value> {
         let started = std::time::Instant::now();
-        self.backend.open_with_workspace_probe(
-            b,
-            self.runtime.as_ref(),
-            internet,
-            ms,
-            |backend, session_id, _| {
-                let mut task_bootstrap = self.bootstrap.clone();
-                if let Some(spec) = &self.companion {
-                    if self.cancel.is_cancelled() {
-                        return Err(ControlError::new("EPISODE_CANCELLED"));
-                    }
-                    let remaining = ms
-                        .checked_sub(started.elapsed().as_millis() as u64)
-                        .filter(|n| *n > 0)
-                        .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?;
-                    let endpoint = backend.start_companion(spec, remaining)?;
-                    task_bootstrap["tool_services"] = json!(
-                        self.companion_tools
-                            .iter()
-                            .map(|name| (name.clone(), endpoint.clone()))
-                            .collect::<BTreeMap<_, _>>()
+        let session = self.backend.open(b, self.runtime.as_ref(), internet, ms)?;
+        let mut task_bootstrap = self.bootstrap.clone();
+        if let Some(spec) = &self.companion {
+            if self.cancel.is_cancelled() {
+                return Err(ControlError::new("EPISODE_CANCELLED"));
+            }
+            let remaining = ms
+                .checked_sub(started.elapsed().as_millis() as u64)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?;
+            let endpoint = self.backend.start_companion(spec, remaining)?;
+            task_bootstrap["tool_services"] = json!(
+                self.companion_tools
+                    .iter()
+                    .map(|name| (name.clone(), endpoint.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            );
+        }
+        let encoded = task_bootstrap.to_string();
+        for (role, slot) in &self.slots {
+            let mut cmd = if role == "model" {
+                // Only the trusted transport gets model credentials/network.
+                let mut c = self.backend.managed_command(&[
+                    self.settings.python.to_string_lossy().into_owned(),
+                    "-m".into(),
+                    "uenv.worker.task_host".into(),
+                    "uenv.worker.bootstrap:create_model".into(),
+                ])?;
+                c.env("UENV_BOOTSTRAP", &encoded);
+                if let Some(path) = &self.settings.model_credentials_file {
+                    c.env(
+                        "UENV_MODEL_CREDENTIALS",
+                        std::fs::read_to_string(path)
+                            .map_err(|_| ControlError::new("MODEL_CREDENTIAL_FILE_UNREADABLE"))?,
                     );
                 }
-                task_bootstrap["workspace_session_id"] = json!(session_id);
-                let encoded = task_bootstrap.to_string();
-                for (role, slot) in &self.slots {
-                    let mut cmd = if role == "model" {
-                        // Only the trusted transport gets model credentials/network.
-                        let mut c = backend.managed_command(&[
-                            self.settings.python.to_string_lossy().into_owned(),
-                            "-m".into(),
-                            "uenv.worker.task_host".into(),
-                            "uenv.worker.bootstrap:create_model".into(),
-                        ])?;
-                        c.env("UENV_BOOTSTRAP", &encoded);
-                        if let Some(path) = &self.settings.model_credentials_file {
-                            c.env(
-                                "UENV_MODEL_CREDENTIALS",
-                                std::fs::read_to_string(path).map_err(|_| {
-                                    ControlError::new("MODEL_CREDENTIAL_FILE_UNREADABLE")
-                                })?,
-                            );
-                        }
-                        c
-                    } else {
-                        backend.role_command(
-                            role,
-                            &self.settings.platform_rootfs,
-                            std::path::Path::new(string(&self.bootstrap, "package_directory")?),
-                            &self
-                                .settings
-                                .role_arguments(&format!("uenv.worker.bootstrap:create_{role}"))?,
-                            &encoded,
-                            ms.checked_sub(started.elapsed().as_millis() as u64)
-                                .filter(|n| *n > 0)
-                                .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?,
-                        )?
-                    };
-                    *slot.borrow_mut() = Some(RpcProcess::spawn_with_cancellation(
-                        &mut cmd,
-                        self.cancel.clone(),
-                    )?);
-                }
-                let process = self
-                    .slots
-                    .get("agent")
-                    .and_then(|slot| slot.borrow().clone())
-                    .ok_or_else(|| ControlError::new("AGENT_PROCESS_UNAVAILABLE"))?;
-                let remaining = ms
-                    .checked_sub(started.elapsed().as_millis() as u64)
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?;
-                let observed = process.call("host.workspace_probe", json!({}), remaining)?;
-                observed
-                    .as_str()
-                    .map(|s| s.as_bytes().to_vec())
-                    .ok_or_else(|| ControlError::new("BACKEND_WORKSPACE_NOT_VISIBLE"))
-            },
-        )
+                c
+            } else {
+                self.backend.role_command(
+                    role,
+                    &self.settings.platform_rootfs,
+                    std::path::Path::new(string(&self.bootstrap, "package_directory")?),
+                    &self
+                        .settings
+                        .role_arguments(&format!("uenv.worker.bootstrap:create_{role}"))?,
+                    &encoded,
+                    ms.checked_sub(started.elapsed().as_millis() as u64)
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?,
+                )?
+            };
+            *slot.borrow_mut() = Some(RpcProcess::spawn_with_cancellation(
+                &mut cmd,
+                self.cancel.clone(),
+            )?);
+        }
+        Ok(session)
     }
-
     fn freeze(&mut self, ms: u64) -> Result<()> {
         // Tool executors have closed before freezing the task filesystem.
         self.backend.freeze(ms)
@@ -328,7 +305,8 @@ impl Backend for RoleBackend {
                 .filter(|n| *n > 0)
                 .ok_or_else(|| ControlError::new("SCORER_TIMEOUT"))
         };
-        if let ScoringSandboxRequest::Open {} = request {
+        if let ScoringSandboxRequest::Open {} = request
+        {
             if self.scoring_process.is_some() {
                 return Err(ControlError::new("SCORING_SANDBOX_ALREADY_OPEN"));
             }
@@ -396,10 +374,7 @@ impl Backend for RoleBackend {
         }
         match request {
             ScoringSandboxRequest::Read { path, offset, .. } => {
-                return serde_json::to_value(ScoringFileChunk {
-                    content: self.backend.scoring_read(path, *offset)?,
-                })
-                .map_err(|_| ControlError::new("WORKSPACE_FILE_LIMIT"));
+                return Ok(json!({"content": self.backend.scoring_read(path, *offset)?}));
             }
             ScoringSandboxRequest::Write {
                 path,

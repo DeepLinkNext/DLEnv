@@ -5,30 +5,34 @@ from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
 import tarfile
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 # Complete releases bundle these deployment-only dependencies outside service wheels.
 if (ROOT / "runtime/controller-deps").is_dir():
     sys.path.insert(0, str(ROOT / "runtime/controller-deps"))
-from deployment_cluster_config import load_cluster, effective_configs, check_host_layout
-from deployment_content import yaml
-from deploy_local import atomic, write_json, deployment_lock, configuration_changes
-from install_release import release_directory, validate_release
-from release_files import file_digest, payload_files
-from deployment_ssh import connection
-from deployment_tls import certificates
+from deploy.installer.topology import load_cluster, effective_configs, check_host_layout
+from deploy.installer.content import yaml
+from deploy.installer.state import atomic, write_json, deployment_lock
+from deploy.installer.configuration import configuration_changes
+from deploy.installer.release import release_directory, validate_release
+from deploy.installer.release_files import file_digest, payload_files
+from deploy.installer.ssh import connection
+from deploy.installer.tls import certificates
 
 
 def stage_path(client, cluster, node):
     # Names are validated before reaching the shell. Never accept a target path
     # supplied by a remote response without checking its canonical ownership.
-    home = client.run(["sh", "-c", 'printf %s "$HOME"']).strip()
-    if not home.startswith("/") or "\n" in home:
-        raise ValueError("Invalid remote home")
-    path = f"{home}/.cache/uenv-clusters/{cluster.name}/{node.name}"
+    cache = client.run(
+        ["sh", "-c", 'printf %s "${XDG_CACHE_HOME:-$HOME/.cache}"']
+    )
+    root = PurePosixPath(cache)
+    if not root.is_absolute() or any(c in cache for c in "\n\r\0") or ".." in root.parts:
+        raise ValueError("Invalid target cache directory")
+    path = str(root / "uenv-clusters" / cluster.name / node.name)
     client.run(["mkdir", "-p", "--", path])
     actual = client.run(["realpath", "--", path]).strip()
     if actual != path:
@@ -109,7 +113,7 @@ def upload_node(client, node, stage, cluster, archive, folder):
                 role: cluster.endpoint(role) for role in node.roles if role != "worker"
             },
             "client": {role: cluster.endpoint(role) for role in ("server", "hub")},
-            "publish_client_command": node.publish_client_command,
+            "publish_client_command": node.publish_client_command
         },
     )
     files["node.json"] = info
@@ -125,13 +129,6 @@ def upload_node(client, node, stage, cluster, archive, folder):
 
 
 def publication_command(node, cluster):
-    code = """import json,sys,os
-from pathlib import Path
-home=Path(sys.argv[1]); release=(home/'current').resolve()
-sys.path.insert(0,str(release/'scripts'))
-from deployment_content import initialize_hub
-print(json.dumps(initialize_hub(release,sys.argv[2],publish=True,components=json.load(sys.stdin),installation_root=home)))
-"""
     ca = node.install_dir + "/config/../tls/hub/ca.crt"
     return [
         "env",
@@ -139,10 +136,9 @@ print(json.dumps(initialize_hub(release,sys.argv[2],publish=True,components=json
         node.install_dir + "/current/venv/bin/python",
         "-I",
         "-B",
-        "-c",
-        code,
-        node.install_dir,
-        cluster.endpoint("hub"),
+        node.install_dir + "/current/deploy/installer/operations.py",
+        "publish", "--prefix", node.install_dir,
+        "--endpoint", cluster.endpoint("hub"),
     ]
 
 
@@ -165,7 +161,7 @@ def report_workers(client, node, cluster, expected):
                 node.install_dir + "/current/venv/bin/python",
                 "-I",
                 "-B",
-                node.install_dir + "/current/scripts/deployment_content.py",
+                node.install_dir + "/current/deploy/installer/content.py",
                 "workers",
             ],
             input=json.dumps({"metrics": listen, "expected": expected}),
@@ -175,66 +171,39 @@ def report_workers(client, node, cluster, expected):
 
 
 def installed_node(client, node):
-    """Read the installed node through its installer; never activate services."""
-    code = """import json,sys
-from pathlib import Path
-home=Path(sys.argv[1]); release=(home/'current').resolve()
-sys.path.insert(0,str(release/'scripts'))
-from deploy_local import read,check_units,check_configuration,content,check_services
-from release_files import file_digest
-state=read(home/'deployment-state.json')
-if state.get('configuration_update'):
- print(json.dumps({'configuration_update':state['configuration_update']}));sys.exit(0)
-check_units(state); check_configuration(state)
-result={'step':state.get('current_step'), 'release':file_digest(release/'SHA256SUMS'),
-        'publish_client_command':state['settings'].get('publish_client_command', True),
-        'configs':content(release,'configurations',{'directory':str(home/'config'),'roles':list(state['units'])})}
-if result['step']=='complete':
- try:result['report']=check_services(home,state)
- except Exception as error:result['health_error']=str(error)
-print(json.dumps(result))
-"""
+    """Read the installed node through its operation interface; never activate services."""
     output = client.run([
         "sh", "-c",
-        'if test -f "$1/deployment-state.json" && test -x "$1/current/venv/bin/python"; then exec "$1/current/venv/bin/python" -I -B -c "$2" "$1"; else printf null; fi',
-        "uenv-inspect", node.install_dir, code,
+        'if test -f "$1/deployment-state.json" && test -x "$1/current/venv/bin/python"; then '
+        'if ! test -f "$1/current/deploy/installer/operations.py"; then '
+        'echo "Installed node uses an older installer layout; use its matching release installer for maintenance until a supported deployment upgrade is complete." >&2; exit 2; fi; '
+        'exec "$1/current/venv/bin/python" -I -B "$1/current/deploy/installer/operations.py" inspect --prefix "$1"; else printf null; fi',
+        "uenv-inspect", node.install_dir,
     ], root=True)
     return json.loads(output)
 
 
+def node_operation(client, node, operation, request=None):
+    return json.loads(client.run([
+        node.install_dir + "/current/venv/bin/python", "-I", "-B",
+        node.install_dir + "/current/deploy/installer/operations.py",
+        operation, "--prefix", node.install_dir,
+    ], input=json.dumps(request or {}), root=True, timeout=None))
+
+
 def recover_node_configuration(client, node):
-    code = """import sys
-from pathlib import Path
-home=Path(sys.argv[1]);sys.path.insert(0,str(home/'current/scripts'))
-from deploy_local import read,recover_configuration,deployment_lock
-with deployment_lock(home):
- state=read(home/'deployment-state.json')
- if state.get('configuration_update'):recover_configuration(home,state)
-"""
-    client.run([node.install_dir + "/current/venv/bin/python", "-I", "-B", "-c", code, node.install_dir], root=True, timeout=None)
+    return node_operation(client, node, "recover")
 
 
 def update_node_configuration(client, node, expected, desired, *, check_only=False, worker_paused=False):
-    code = """import json,sys
-from pathlib import Path
-home=Path(sys.argv[1]);sys.path.insert(0,str(home/'current/scripts'))
-from deploy_local import update_configuration
-print(json.dumps(update_configuration(home,**json.load(sys.stdin))))
-"""
-    return json.loads(client.run([node.install_dir + "/current/venv/bin/python", "-I", "-B", "-c", code, node.install_dir],
-        input=json.dumps({"expected": expected, "desired": desired, "check_only": check_only, "worker_paused": worker_paused}),
-        root=True, timeout=None))
+    return node_operation(client, node, "configure", {
+        "expected": expected, "desired": desired, "check_only": check_only,
+        "worker_paused": worker_paused,
+    })
 
 
 def maintain_worker_node(client, node, *, resume=False):
-    code = """import json,sys
-from pathlib import Path
-home=Path(sys.argv[1]);sys.path.insert(0,str(home/'current/scripts'))
-from deploy_local import worker_maintenance
-print(json.dumps(worker_maintenance(home,**json.load(sys.stdin))))
-"""
-    return json.loads(client.run([node.install_dir + "/current/venv/bin/python", "-I", "-B", "-c", code, node.install_dir],
-        input=json.dumps({"resume": resume}), root=True, timeout=None))
+    return node_operation(client, node, "worker", {"resume": resume})
 
 
 def host_inventory(client, node):
@@ -281,10 +250,10 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
             raise ValueError("Removing nodes requires explicit maintenance; retained")
         for node in cluster.nodes:
             saved = previous.get("nodes", {}).get(node.name, {})
-            for key in ("address", "install_dir", "roles"):
+            for key in ("address", "install_dir", "roles", "publish_client_command"):
                 if key in saved and saved[key] != getattr(node, key):
                     raise ValueError(
-                        f"Changing installed node {node.name}/{key} requires explicit maintenance"
+                        f"Changing installed node {node.name}/{key} installation setting requires explicit maintenance"
                     )
     try:
         with ExitStack() as stack:
@@ -324,8 +293,9 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
             for node in cluster.nodes:
                 installed = observed[node.name]
                 if installed:
-                    if installed.get('publish_client_command', True) != node.publish_client_command:
-                        raise ValueError(f"Node {node.name}/publish_client_command is an installation setting; use a new installation directory")
+                    if ("publish_client_command" in installed
+                            and installed["publish_client_command"] != node.publish_client_command):
+                        raise ValueError(f"Changing installed node {node.name}/publish_client_command installation setting requires explicit maintenance")
                     desired = effective_configs(cluster, node)
                     installed_configs[node.name] = installed['configs']
                     changes = configuration_changes(installed['configs'], desired)
@@ -336,7 +306,7 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
                     if installed.get('health_error'):
                         raise ValueError(installed['health_error'])
                     if not check and installed['release'] != file_digest(source / 'SHA256SUMS'):
-                        raise ValueError(f"Changing installed node {node.name}/release requires explicit maintenance")
+                        raise ValueError(f"Changing installed node {node.name}/release installation setting requires explicit maintenance")
                     if installed['step'] == 'complete':
                         if node not in changed_nodes:
                             verified_nodes[node.name] = installed['report']
@@ -386,6 +356,7 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
                     )
                     report["nodes"][node.name] = {
                         "state": "prepared",
+                        "publish_client_command": node.publish_client_command,
                         "address": node.address,
                         "install_dir": node.install_dir,
                         "roles": node.roles,
@@ -457,6 +428,7 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
                     expected_workers[verified["worker_id"]] = verified
                 report["nodes"][node.name] = {
                     "state": "ready",
+                    "publish_client_command": node.publish_client_command,
                     "roles": node.roles,
                     "address": node.address,
                     "install_dir": node.install_dir,

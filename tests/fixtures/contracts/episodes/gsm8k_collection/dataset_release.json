@@ -10,7 +10,7 @@
     "dataset_package": {
       "id": "datasets/gsm8k",
       "version": "1.0.4",
-      "digest": "sha256:bcb3b868a26511d841b2154b0646a556e0c09c772b7ceb243bc6f81b111c07d3"
+      "digest": "sha256:7db1bbf435d0a116154dfada2ec2ef116b5c17fc767b8de02bdcef33a2cb0002"
     },
     "files": [
       {

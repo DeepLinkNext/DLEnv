@@ -14,13 +14,16 @@ from unittest.mock import patch, Mock
 from contextlib import ExitStack, contextmanager, nullcontext
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-from deployment_cluster_config import load_cluster, effective_configs
-from deployment_content import yaml
-from deployment_tls import certificates
-from deployment_ssh import password, sudo_command
-import deploy_local as deploy
-import deploy_cluster as cluster_entry
+sys.path.insert(0, str(ROOT))
+from deploy.installer.topology import load_cluster, effective_configs
+from deploy.installer.content import yaml
+from deploy.installer.tls import certificates
+from deploy.installer.ssh import password, sudo_command
+import deploy.installer.node as deploy
+
+
+from deploy.installer import cli as installer_cli
+import deploy.installer.cluster as cluster_entry
 
 
 class ClusterTests(unittest.TestCase):
@@ -48,6 +51,30 @@ class ClusterTests(unittest.TestCase):
         path = self.folder / "custom-topology.yaml"
         path.write_text(yaml.safe_dump(raw or self.raw), encoding="utf-8")
         return load_cluster(path, ROOT)
+
+    def test_staging_uses_target_cache_and_retains_ownership_checks(self):
+        cluster = self.load()
+        node = cluster.nodes[0]
+        for cache in ("/data/user/cache", "/home/user/.cache", "/data/cache with spaces/"):
+            target = cache.rstrip("/") + f"/uenv-clusters/{cluster.name}/{node.name}"
+            client = Mock()
+            client.run.side_effect = [cache, "", target + "\n", ""]
+            with self.subTest(cache=cache):
+                self.assertEqual(cluster_entry.stage_path(client, cluster, node), target)
+                self.assertEqual(client.run.call_args_list[-1].args[0], ["chmod", "700", "--", target])
+        client = Mock()
+        client.run.side_effect = ["/data/cache", "", "/elsewhere\n"]
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            cluster_entry.stage_path(client, cluster, node)
+
+    def test_staging_rejects_invalid_cache_before_creating_directories(self):
+        cluster = self.load()
+        for cache in ("relative", "", "/data/../other", "/data/cache\nother", "/data/cache\0"):
+            client = Mock()
+            client.run.return_value = cache
+            with self.subTest(cache=cache), self.assertRaisesRegex(ValueError, "cache directory"):
+                cluster_entry.stage_path(client, cluster, cluster.nodes[0])
+            self.assertEqual(client.run.call_count, 1)
 
     def test_client_command_policy_is_validated_and_sent_with_connection_config(self):
         raw = deepcopy(self.raw)
@@ -230,7 +257,7 @@ class ClusterTests(unittest.TestCase):
              patch.object(deploy, "configuration_settings", return_value=effective_configs(cluster, node)), \
              patch.object(deploy, "preflight", side_effect=ReachedPreflight) as preflight, \
              self.assertRaises(ReachedPreflight):
-            deploy.main(args)
+            installer_cli.main(args)
         preflight.assert_called_once()
         self.assertIs(preflight.call_args.args[2]["publish_client_command"], False)
 
@@ -261,9 +288,9 @@ class ClusterTests(unittest.TestCase):
     def test_plan_performs_no_ssh_or_certificate_creation(self):
         self.load()
         with patch(
-            "deploy_cluster.connection", side_effect=AssertionError("No SSH in plan")
+            "deploy.installer.cluster.connection", side_effect=AssertionError("No SSH in plan")
         ), patch(
-            "deploy_cluster.certificates",
+            "deploy.installer.cluster.certificates",
             side_effect=AssertionError("No certificate writes"),
         ):
             cluster_entry.main(
@@ -298,7 +325,7 @@ class ClusterTests(unittest.TestCase):
         cache = {}
         shared = {"credential_group": "shared"}
         with patch(
-            "deployment_ssh.getpass.getpass", return_value="not-written"
+            "deploy.installer.ssh.getpass.getpass", return_value="not-written"
         ) as prompt:
             self.assertEqual(
                 password(shared, "password", "one", cache, interactive=True),
@@ -355,7 +382,7 @@ class ClusterTests(unittest.TestCase):
                     phase = command[command.index("--phase") + 1]
                     if "--plan" in command:
                         phase = "preflight"
-                elif "initialize_hub" in " ".join(command):
+                elif "publish" in command and any(str(arg).endswith("/deploy/installer/operations.py") for arg in command):
                     phase = "publish"
                 else:
                     phase = "check"
@@ -629,7 +656,7 @@ class ClusterTests(unittest.TestCase):
     def test_node_passwords_are_independent_even_with_identical_login_settings(self):
         cluster = self.load()
         cache = {}
-        with patch("deployment_ssh.getpass.getpass", side_effect=[f"secret-{n}" for n in range(7)]) as prompt:
+        with patch("deploy.installer.ssh.getpass.getpass", side_effect=[f"secret-{n}" for n in range(7)]) as prompt:
             values = [password(node.ssh, "password", node.name, cache, interactive=True)
                       for node in cluster.nodes]
         self.assertEqual(prompt.call_count, 7)
@@ -702,7 +729,7 @@ class ClusterTests(unittest.TestCase):
                      patch.object(deploy, "install_program") as install, \
                      patch("sys.stderr", new_callable=io.StringIO) as error, \
                      self.assertRaises(SystemExit) as exit:
-                    deploy.main(options)
+                    installer_cli.main(options)
                 self.assertEqual(exit.exception.code, 2)
                 self.assertIn("--cluster is required", error.getvalue())
                 entry.assert_not_called()
@@ -714,7 +741,7 @@ class ClusterTests(unittest.TestCase):
         for selection in (["--cluster", selected], ["--cluster=" + selected]):
             for action in ("install", "check"):
                 with patch.object(cluster_entry, "main") as entry:
-                    deploy.main([*selection, "--action", action, "--plan", "--yes"])
+                    installer_cli.main([*selection, "--action", action, "--plan", "--yes"])
                 entry.assert_called_once_with(["--cluster", selected, "--action", action, "--yes", "--plan"])
 
     def test_public_check_uses_same_coordinator_for_both_profiles(self):
@@ -730,17 +757,17 @@ class ClusterTests(unittest.TestCase):
                                "--action", "check", "--yes"]
                     if failure:
                         with self.assertRaisesRegex(RuntimeError, "node check failed"):
-                            deploy.main(command)
+                            installer_cli.main(command)
                         self.assertNotIn("UEnv 集群部署检查通过", output.getvalue())
                     else:
-                        deploy.main(command)
+                        installer_cli.main(command)
                         self.assertIn("UEnv 集群部署检查通过", output.getvalue())
                     self.assertEqual(len(execute.call_args.args[0].nodes), count)
                     self.assertTrue(execute.call_args.kwargs["check"])
 
     def test_public_cli_keeps_help_available_without_a_yaml(self):
         with patch("sys.stdout", new_callable=io.StringIO) as output, self.assertRaises(SystemExit) as exit:
-            deploy.main(["--help"])
+            installer_cli.main(["--help"])
         self.assertEqual(exit.exception.code, 0)
         self.assertIn("--cluster", output.getvalue())
         self.assertNotIn("--roles", output.getvalue())
@@ -749,7 +776,7 @@ class ClusterTests(unittest.TestCase):
         for filename, count in (("cluster-local.yaml", 1), ("cluster-multihost.yaml", 5)):
             with patch("sys.stdout", new_callable=io.StringIO) as output, \
                  patch.object(cluster_entry, "execute") as execute:
-                deploy.main(["--cluster", str(ROOT / "deploy/config" / filename), "--plan"])
+                installer_cli.main(["--cluster", str(ROOT / "deploy/config" / filename), "--plan"])
             plan = json.loads(output.getvalue())
             self.assertEqual(len(plan["nodes"]), count)
             self.assertEqual(plan["nodes"][0]["connection"], "local" if count == 1 else "ssh")
@@ -758,16 +785,16 @@ class ClusterTests(unittest.TestCase):
     def test_missing_or_empty_yaml_never_falls_back_to_a_profile(self):
         for value in ("", str(self.folder / "missing.yaml")):
             with patch.object(cluster_entry, "execute") as execute, self.assertRaises((OSError, ValueError)):
-                deploy.main(["--cluster", value, "--plan"])
+                installer_cli.main(["--cluster", value, "--plan"])
             execute.assert_not_called()
 
     def test_incomplete_internal_node_request_cannot_select_default_config(self):
         with patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit) as exit:
-            deploy.main(["--cluster-node"])
+            installer_cli.main(["--cluster-node"])
         self.assertEqual(exit.exception.code, 2)
 
     def test_registration_checks_components_readiness_address_and_connectivity(self):
-        from deployment_content import verify_workers
+        from deploy.installer.content import verify_workers
         verified = {"worker_id":"worker-1", "endpoint":"http://127.0.0.1:19110", "components":[{"id":"agent", "version":"1"}]}
         row = {"ready":True, "registration":deepcopy(verified)}
         from contextlib import nullcontext

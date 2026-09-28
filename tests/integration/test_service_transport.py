@@ -21,10 +21,10 @@ from uenv.bridge import UEnvClient
 from uenv.sdk.hub import HubClient
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
-from deployment_cluster_config import load_cluster, effective_configs
-from deployment_tls import certificates
-from deployment_content import health, drain
+sys.path.insert(0, str(ROOT))
+from deploy.installer.topology import load_cluster, effective_configs
+from deploy.installer.tls import certificates
+from deploy.installer.content import health, drain
 
 
 @unittest.skipUnless(os.environ.get("UENV_TRANSPORT_TEST_ADDRESS") and

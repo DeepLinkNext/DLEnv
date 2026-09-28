@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from pathlib import Path
 import re
 import shutil
@@ -10,8 +11,10 @@ import subprocess
 import tarfile
 import tempfile
 
-from prepare_runtime import prepare, checked_archive, offline_install_env
-from release_files import file_digest
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from deploy.runtime.prepare_runtime import prepare, checked_archive, offline_install_env, compile_runtime_bytecode
+from deploy.installer.release_files import file_digest
 
 DEFAULT_PACKAGES = {
     "plain": "packages/agents/plain_agent",
@@ -84,13 +87,14 @@ def build_host_runtime(stage, python_archive, python_sha256, bubblewrap):
         python = checked_archive(python_archive, python_sha256, Path(temporary))
         # Release payloads deliberately contain no links; the interpreter must
         # remain usable after the download directory is removed.
-        # Interpreter imports may rewrite bytecode after relocation. Only source
-        # and native runtime files belong to the immutable release manifest.
+        # Discard upstream caches, then rebuild source-checked caches with
+        # relocatable filenames before recording the immutable release manifest.
         shutil.copytree(python, runtime / "python", symlinks=False,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    compile_runtime_bytecode(runtime / "python")
     subprocess.run([str(runtime / "python/bin/python3"), "-I", "-B", "-m", "pip", "install", "--no-index", "--no-compile",
         "--find-links", str(stage / "controller-wheels"), "--target", str(runtime / "controller-deps"),
-        "-r", str(stage / "scripts/requirements-deployment.txt")], env=offline_install_env(), check=True)
+        "-r", str(stage / "deploy/installer/requirements-deployment.txt")], env=offline_install_env(), check=True)
     return {"python_archive_sha256": python_sha256, "bubblewrap": provenance,
             "bubblewrap_version": version}
 

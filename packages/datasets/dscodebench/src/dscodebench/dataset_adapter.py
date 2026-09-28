@@ -16,7 +16,9 @@ class DscodebenchAdapter(DatasetAdapter):
                     "setup_argv": [],
                     "test_argv": [],
                     "cwd": "/workspace",
-                    "timeout_ms": 120000,
+                    # One shared deadline for all 200 reference/candidate cases
+                    # and comparison, including high-resolution plotting tasks.
+                    "timeout_ms": 1800000,
                 },
             )
         )

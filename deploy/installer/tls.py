@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import ipaddress
 from pathlib import Path
-from deploy_local import atomic
+from deploy.installer.node import atomic
 
 
 def certificates(cluster, directory):

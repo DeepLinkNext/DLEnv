@@ -110,7 +110,7 @@ class NativeSourceTests(unittest.IsolatedAsyncioTestCase):
             (3,0,True,True,0),(3,-1,True,True,0)]:
             with self.subTest(version=version,freq=freq,force=force,expiring=expiring):
                 expiry.return_value=expiring
-                trainer=NS(current_param_version=version,last_ckpt_version=0,timing_raw={},
+                trainer=NS(current_param_version=version,last_ckpt_version=0,local_trigger_step=1,timing_raw={},
                     max_steps_duration=1,config=NS(trainer=NS(save_freq=freq,esi_redundant_time=0)),
                     _save_checkpoint=Mock())
                 method(trainer,force=force)

@@ -53,7 +53,7 @@ uenv data publish ./dscodebench-data --package dscodebench-package.json
 
 ### 评测配置：`evaluation.yaml`
 
-使用评测划分并启用评分。
+使用评测划分并启用评分。每条样本默认生成 200 个测试，参考执行、候选执行、比较及文件传输共用 30 分钟评分上限；提前完成即返回，不固定等待。原始记录可用 `evaluation_plan.timeout_ms` 显式覆盖此上限，运行配置的 `finalize_reserve_ms` 还需覆盖评分与收尾，`total_timeout_ms` 则包含全部阶段。已有发布数据保留原预算；采用新默认值需重新发布数据并更新 revision。全量科学测试按每任务 4 CPU、16 GiB 内存和 4 GiB 工作区上限配置，宿主需按实际并发提供资源；工作区配额不代表任务始终占满磁盘。
 
 ```yaml
 # examples/datasets/dscodebench/evaluation.yaml
@@ -69,7 +69,7 @@ agent:  # 执行本次任务的智能体
     version: 1.0.2  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
-    system_prompt: 只返回完整 Python 代码，定义 solve(values)，不使用 Markdown 围栏。  # 本数据集要求的回答格式，应与评分规则一致
+    system_prompt: 只返回完整 Python 代码，遵循题目指定的函数名称、参数和输出要求，不使用 Markdown 围栏。  # 不同题目有不同入口函数
 tools: []  # 本次允许智能体使用的工具；空列表表示不提供工具
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: true  # true 启用评分；false 只采集轨迹
@@ -78,10 +78,10 @@ backend:  # 单条任务的执行环境及资源预算
     id: backends/process  # 执行后端；目标 Worker 需支持并准备好此后端
     version: 1.0.0  # 后端组件版本
   resources:
-    cpu_cores: 1  # 每条任务申请的 CPU 核数
-    memory_bytes: 2147483648  # 内存上限，单位字节；这里为 2 GiB
-    process_limit: 128  # 每条任务的进程数上限
-    disk_bytes: 2147483648  # 每条任务的工作区容量预算，单位字节；这里为 2 GiB
+    cpu_cores: 4  # 每条任务申请的 CPU 核数
+    memory_bytes: 17179869184  # 原200个科学测试的内存上限；16 GiB
+    process_limit: 512  # 每条任务的进程数上限
+    disk_bytes: 4294967296  # 每条任务工作区上限；4 GiB，不代表持续占用
 model:  # 任务调用的模型服务
   endpoint: http://127.0.0.1:9000/v1  # 必填：Worker 可访问的模型 API 地址；127.0.0.1 指 Worker 自己
   model_id: REPLACE_WITH_YOUR_MODEL  # 必填：模型服务接受的模型名称
@@ -94,8 +94,8 @@ model:  # 任务调用的模型服务
     stop: []  # 额外停止字符串；空列表表示不设置
   max_transport_retries: 0  # 当前保持为 0，不自动重发模型请求
 limits:  # 每条任务的执行预算
-  total_timeout_ms: 900000  # 总超时，单位毫秒；包含排队、执行和评分
-  finalize_reserve_ms: 240000  # 为结果保存和可选评分预留的毫秒数，计入总超时
+  total_timeout_ms: 2400000  # 每条任务最多40分钟，包含生成、评分和结果保存
+  finalize_reserve_ms: 1860000  # 为默认30分钟评分及1分钟收尾预留；计入总超时
   max_generations: 1  # 最多发起多少次模型生成；失败调用也计数
   max_tool_calls: 0  # 最多接受多少次工具调用；0 表示不调用工具
   max_total_output_tokens: 1024  # 整条任务累计生成的 token 上限
@@ -124,7 +124,7 @@ agent:  # 执行本次任务的智能体
     version: 1.0.2  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
-    system_prompt: 只返回完整 Python 代码，定义 solve(values)，不使用 Markdown 围栏。  # 本数据集要求的回答格式，应与评分规则一致
+    system_prompt: 只返回完整 Python 代码，遵循题目指定的函数名称、参数和输出要求，不使用 Markdown 围栏。  # 不同题目有不同入口函数
 tools: []  # 本次允许智能体使用的工具；空列表表示不提供工具
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: false  # true 启用评分；false 只采集轨迹

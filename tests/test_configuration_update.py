@@ -9,9 +9,11 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-import deploy_local as deploy
-from deployment_content import yaml
+sys.path.insert(0, str(ROOT))
+import deploy.installer.node as deploy
+
+
+from deploy.installer.content import yaml
 
 
 class ConfigurationUpdateTests(unittest.TestCase):

@@ -133,6 +133,13 @@ class UnifiedServices(unittest.TestCase):
     def test_bridge_server_worker_scoring_and_legacy_rejection(self):
         self.run_case(cancel=False)
 
+    def test_pressure_driver_runs_multiple_waves_through_real_services(self):
+        self.run_case(cancel=False, pressure_driver=True)
+
+    @unittest.skipUnless(os.environ.get('UENV_OPENHANDS_TEST'), 'Requires prepared official OpenHands runtime')
+    def test_pressure_driver_uses_official_openhands(self):
+        self.run_case(cancel=False, openhands=True, pressure_driver=True)
+
     def test_yaml_service_configs_complete_scored_episode(self):
         self.run_case(cancel=False, yaml_config=True)
 
@@ -441,6 +448,7 @@ class UnifiedServices(unittest.TestCase):
         tool_entered=None,
         yaml_config=False,
         timeout_ms=None,
+        pressure_driver=False,
     ):
         openhands_generations = (
             10 if browser_interactions else 4 if native_workspace or browser else 2
@@ -1648,6 +1656,18 @@ class UnifiedServices(unittest.TestCase):
                             if hub is not None
                             else bridge.prepare(run, samples)
                         )
+                        if pressure_driver:
+                            from unittest.mock import patch
+                            with patch.object(sys, 'path', [str(ROOT / 'scripts/stress'), *sys.path]):
+                                from portable_swe_replay import expand_workload, run_pressure
+                                workload, _, _ = expand_workload(prepared, 3, 20260927)
+                                summary = run_pressure(bridge, workload, directory / 'pressure-results',
+                                                       concurrency=2, batch_size=1, timeout=90)
+                            self.assertEqual(summary['exit_code'], 0, summary)
+                            self.assertEqual(summary['terminal_episodes'], 3)
+                            self.assertGreaterEqual(summary['usage']['generation_count'], 3)
+                            self.assertEqual(summary['unique_samples'], 1)
+                            return
                         if upload_assets or repository:
                             with UEnvClient(server_endpoint, registry=registry) as other:
                                 shared_receipt = other.submit_prepared(prepared)

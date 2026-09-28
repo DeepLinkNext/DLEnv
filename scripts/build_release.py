@@ -12,7 +12,9 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from release_files import file_digest, verify_checksums, write_checksums
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from deploy.installer.release_files import file_digest, verify_checksums, write_checksums
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -151,7 +153,7 @@ def main(argv=None):
         )
         if args.deployment:
             run(sys.executable, "-m", "pip", "wheel", "--wheel-dir", str(stage / "controller-wheels"),
-                "-r", str(ROOT / "scripts/requirements-deployment.txt"))
+                "-r", str(ROOT / "deploy/installer/requirements-deployment.txt"))
         if args.with_openhands:
             # Agent processes do not use Bridge gRPC. Resolve their dependencies
             # independently, including LiteLLM's own gRPC version requirement.
@@ -163,7 +165,7 @@ def main(argv=None):
                 "wheel",
                 "--no-build-isolation",
                 "--constraint",
-                str(ROOT / "scripts/requirements-openhands.txt"),
+                str(ROOT / "deploy/runtime/requirements-openhands.txt"),
                 "--wheel-dir",
                 str(stage / "role-wheels"),
                 projects["python/uenv_sdk"],
@@ -171,27 +173,16 @@ def main(argv=None):
                 projects["packages/agents/openhands"],
             )
         (stage / "scripts").mkdir()
-        for filename in (
-            "install_release.py",
-            "release_files.py",
-            "prepare_runtime.py",
-            "deploy_local.py",
-            "deployment_content.py",
-            "deploy_cluster.py",
-            "deployment_cluster_config.py",
-            "deployment_ssh.py",
-            "deployment_tls.py",
-            "requirements-deployment.txt",
-        ):
-            shutil.copy2(ROOT / "scripts" / filename, stage / "scripts" / filename)
+        shutil.copytree(ROOT / "scripts/stress", stage / "scripts/stress",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         shutil.copy2(ROOT / "install.sh", stage / "install.sh")
         (stage / "docs").mkdir()
         shutil.copytree(manual, stage / "docs/user",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "build", "*.egg-info"))
         shutil.copytree(ROOT / "deploy", stage / "deploy",
-                        ignore=shutil.ignore_patterns("__pycache__"))
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         shutil.copytree(ROOT / "examples", stage / "examples",
-                        ignore=shutil.ignore_patterns("__pycache__"))
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         # Dataset examples load these author packages relative to the release
         # root, both to build publications and to explain their implementation.
         for family in ("datasets", "tools"):

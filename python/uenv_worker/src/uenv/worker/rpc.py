@@ -8,11 +8,10 @@ readable while an Agent is waiting for generate/step to complete.
 import json
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
+from uenv.sdk import AgentRuntimeError
+from uenv.sdk.errors import RpcError
 
 MAX_FRAME_BYTES = 8 * 1024 * 1024
-
-
-from uenv.sdk.errors import RpcError
 
 
 class RpcPeer:
@@ -86,14 +85,22 @@ class RpcPeer:
                 file=sys.stderr,
                 flush=True,
             )
-            # Do not leak credentials, arguments or private exception strings.
+            # AgentContext wraps callback failures in the SDK's public error.
+            # Preserve its code when it returns through the outer agent call,
+            # without forwarding credentials, arguments or exception strings.
+            code = (
+                error.code
+                if isinstance(error, (RpcError, AgentRuntimeError))
+                else None
+            )
             response = {
                 "error": {
                     "code": -32000,
                     "message": "Component call failed",
-                    "data": {"code": error.code if isinstance(error, RpcError)
-                             and isinstance(error.code, str) and error.code
-                             else "COMPONENT_CALL_FAILED"},
+                    "data": {
+                        "code": code if isinstance(code, str) and code
+                        else "COMPONENT_CALL_FAILED"
+                    },
                 }
             }
         try:

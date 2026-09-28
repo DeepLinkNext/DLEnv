@@ -266,7 +266,7 @@ def install_components(components, rootfs, hub=None):
                 hub.install_package({k: entry[k] for k in ("id", "version", "digest") if k in entry}, rootfs / "packages")
 
 
-def prepare_components(components, rootfs, backend, hub=None, installation_root=None):
+def prepare_components(components, rootfs, backend, hub=None, installation_root=None, *, resource_cache):
     """Worker startup reconciles its declaration against verified cached packages."""
     selected = deepcopy(components)
     try:
@@ -295,20 +295,51 @@ def prepare_components(components, rootfs, backend, hub=None, installation_root=
                 install_components({role: [entry]}, rootfs, client)
     # Resolve the complete selection together, including schema conflicts.
     result = result or installed_components(selected, rootfs, backend)
-    result.update(prepare_dataset_resources(selected, rootfs, result["metadata"], backend, hub, installation_root))
+    result.update(prepare_dataset_resources(selected, rootfs, result["metadata"], backend, hub,
+                                            installation_root, resource_cache=resource_cache))
     return result
 
 
-def prepare_dataset_resources(components, rootfs, metadata, backend, hub, installation_root):
-    """Reuse the Hub content cache; the Rust Worker imports images; task attachments arrive with tasks."""
+def prepare_dataset_resources(components, rootfs, metadata, backend, hub, installation_root, *, resource_cache):
+    """Cache archives in Worker storage, independently of its replaceable runtime.
+
+    The old rootfs cache is only a verified migration source; new writes always
+    target resource_cache. Rust imports images; task attachments arrive with tasks.
+    """
     import shutil
     import tempfile
+    import errno
+    import os
     from .hub import HubClient
     from .package_release import _file_digest
-    cache = Path(rootfs).resolve() / "resources"
-    cache.mkdir(parents=True, exist_ok=True)
+    cache = Path(resource_cache).resolve()
+    legacy = Path(rootfs).resolve() / "resources"
     client = None
     images = {}
+
+    def valid(path, ref):
+        return (path.is_file() and not path.is_symlink()
+                and _file_digest(path) == (ref["digest"], ref["size_bytes"]))
+
+    def copy_verified(original, path, ref, *, migrate=False):
+        with tempfile.TemporaryDirectory(prefix=".resource-", dir=cache) as temporary:
+            staged = Path(temporary) / "data"
+            if migrate:
+                # Retain old immutable bytes without duplicating a multi-GB
+                # archive. Every future preparation still verifies its content.
+                try:
+                    os.link(original, staged)
+                except OSError as error:
+                    if error.errno != errno.EXDEV:
+                        raise
+                    shutil.copyfile(original, staged)
+            else:
+                shutil.copyfile(original, staged)
+            if not valid(staged, ref):
+                raise ValueError("DATASET_FILE_INTEGRITY_MISMATCH")
+            if not migrate:
+                staged.chmod(0o600)
+            staged.replace(path)
     # A publication set may share archives. Verify each exact reference once
     # per preparation; do not persist trust across calls or skip hash checks.
     paths = {}
@@ -323,21 +354,19 @@ def prepare_dataset_resources(components, rootfs, metadata, backend, hub, instal
             key = canonical_bytes(ref)
             if key not in archives or not image_backends or key in paths:
                 continue
+            cache.mkdir(parents=True, exist_ok=True, mode=0o700)
             path = cache / ref["digest"].removeprefix("sha256:")
-            valid = path.is_file() and not path.is_symlink() and _file_digest(path) == (ref["digest"], ref["size_bytes"])
-            if not valid:
-                if source is not None:
+            if not valid(path, ref):
+                old = legacy / path.name
+                if legacy != cache and valid(old, ref):
+                    copy_verified(old, path, ref, migrate=True)
+                elif source is not None:
                     if not source.is_absolute():
                         if not installation_root:
                             raise ValueError("Relative component source requires installation root")
                         source = Path(installation_root) / source
                     original = source / "blobs" / path.name
-                    with tempfile.TemporaryDirectory(prefix=".resource-", dir=cache) as temporary:
-                        staged = Path(temporary) / "data"
-                        shutil.copyfile(original, staged)
-                        if _file_digest(staged) != (ref["digest"], ref["size_bytes"]):
-                            raise ValueError("DATASET_FILE_INTEGRITY_MISMATCH")
-                        staged.replace(path)
+                    copy_verified(original, path, ref)
                 elif hub is not None:
                     if client is None:
                         client = HubClient(hub["endpoint"], cache=cache)
@@ -367,7 +396,8 @@ def main():
     if request["operation"] == "installed":
         import os
         result = prepare_components(request["components"], request["rootfs"], backend,
-                                    request.get("hub"), os.environ.get("UENV_INSTALL_ROOT"))
+                                    request.get("hub"), os.environ.get("UENV_INSTALL_ROOT"),
+                                    resource_cache=request["resource_cache"])
     elif request["operation"] == "selection":
         result = selection_catalog(hub_publications(request["hub"]), request["components"], backend)
     else:

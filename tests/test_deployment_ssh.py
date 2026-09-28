@@ -14,8 +14,8 @@ from unittest.mock import patch
 
 import paramiko
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from deployment_ssh import SshConnection
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from deploy.installer.ssh import SshConnection
 
 
 @contextmanager

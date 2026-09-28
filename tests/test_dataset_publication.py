@@ -101,19 +101,19 @@ class DatasetPublicationTests(unittest.TestCase):
             selection = {"datasets": [{**self.dataset, "source": str(bundle)}]}
             backend = builtin_backends(["docker"])
             (root / "rootfs").mkdir()
-            ready = prepare_components(selection, root / "rootfs", backend)
+            ready = prepare_components(selection, root / "rootfs", backend, resource_cache=Path(temporary) / "worker-files/dataset-resources")
             self.assertEqual(ready["images"][0]["archive"]["image_id"], image_id)
             self.assertNotIn("files", ready)  # Task inputs arrive through Server.
             cached = Path(ready["images"][0]["archive"]["path"])
             shutil.rmtree(bundle)
             selection["datasets"][0]["source"] = "removed-bundle"
             with patch("uenv.sdk.hub.HubClient", side_effect=AssertionError("cached resources must remain usable offline")):
-                again = prepare_components(selection, root / "rootfs", backend, {"endpoint": "https://unused"})
+                again = prepare_components(selection, root / "rootfs", backend, {"endpoint": "https://unused"}, resource_cache=Path(temporary) / "worker-files/dataset-resources")
             self.assertEqual(again, ready)
             self.assertEqual(cached.read_bytes(), b"test archive")
             cached.unlink()
             with patch("uenv.sdk.hub.HubClient", side_effect=AssertionError("Process does not use container archives")):
-                process = prepare_components(selection, root / "rootfs", builtin_backends(["process"]))
+                process = prepare_components(selection, root / "rootfs", builtin_backends(["process"]), resource_cache=Path(temporary) / "worker-files/dataset-resources")
             self.assertEqual(process["images"], [])
             self.assertNotIn("files", process)
             for damage in ("duplicate", "undeclared", "unused"):
@@ -336,12 +336,137 @@ class DatasetAttachmentTests(unittest.TestCase):
         selection = {"datasets": [manifest["dataset"]]}
         with tempfile.TemporaryDirectory() as temporary, patch("uenv.sdk.hub.HubClient", side_effect=AssertionError("Task files must arrive through Server")):
             result = prepare_dataset_resources(selection, temporary, {"datasets": [self.snapshot]},
-                builtin_backends(["process"]), {"endpoint": "http://unused"}, None)
+                builtin_backends(["process"]), {"endpoint": "http://unused"}, None, resource_cache=Path(temporary) / "worker-files/dataset-resources")
         self.assertEqual(result, {"images": []})
 
 
 
 class SharedImagePreparationTests(unittest.TestCase):
+    def setUp(self):
+        from uenv.sdk.component_registry import builtin_backends
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.payload = b"small immutable image archive"
+        self.digest = "sha256:" + hashlib.sha256(self.payload).hexdigest()
+        self.ref = dict(uri="archive.tar", digest=self.digest, size_bytes=len(self.payload), media_type="application/x-tar")
+        dataset = dict(id="cache-test", revision=self.digest, split="test", subset="")
+        self.manifest = dict(dataset=dataset, artifacts=[self.ref], execution_index={}, images=[
+            dict(image="example/image@" + self.digest, image_id=self.digest, archive=self.ref)])
+        self.selection = dict(datasets=[dataset])
+        self.backend = builtin_backends(["docker"])
+        self.cache = self.root / "worker-files/dataset-resources"
+
+    def prepare(self, rootfs, *, cache=None, hub=None, manifest=None, selection=None):
+        from uenv.sdk.component_registry import prepare_dataset_resources
+        return prepare_dataset_resources(selection or self.selection, rootfs,
+            dict(datasets=[dict(manifest=manifest or self.manifest)]), self.backend, hub, None,
+            resource_cache=cache or self.cache)
+
+    def test_runtime_replacement_reuses_worker_cache_and_workers_do_not_share_it(self):
+        from uenv.sdk.hub import HubClient
+        calls = []
+        def download(client, query, path):
+            calls.append(query)
+            path.write_bytes(self.payload)
+        with patch.object(HubClient, "_download", download):
+            first = self.prepare(self.root / "runtime-a", hub={"endpoint": "https://hub"})
+            second = self.prepare(self.root / "runtime-b", hub={"endpoint": "https://hub"})
+            self.assertEqual(len(calls), 1)
+            other = self.prepare(self.root / "runtime-b", cache=self.root / "other-worker/dataset-resources",
+                                 hub={"endpoint": "https://hub"})
+        self.assertEqual(first, second)
+        self.assertNotEqual(first["images"][0]["archive"]["path"], other["images"][0]["archive"]["path"])
+        self.assertEqual(len(calls), 2)
+        self.assertFalse((self.root / "runtime-a/resources").exists())
+        self.assertFalse((self.root / "runtime-b/resources").exists())
+
+    def test_corrupt_persistent_archive_is_rejected_or_atomically_repaired(self):
+        from uenv.sdk.hub import HubClient
+        self.cache.mkdir(parents=True)
+        archive = self.cache / self.digest.removeprefix("sha256:")
+        archive.write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "Dataset resource missing"):
+            self.prepare(self.root / "runtime")
+        self.assertEqual(archive.read_bytes(), b"corrupt")
+        with patch.object(HubClient, "_download", lambda client, query, path: path.write_bytes(self.payload)):
+            self.prepare(self.root / "runtime", hub={"endpoint": "https://hub"})
+        self.assertEqual(archive.read_bytes(), self.payload)
+        changed = deepcopy(self.manifest)
+        changed["images"][0]["archive"]["size_bytes"] += 1
+        with self.assertRaisesRegex(ValueError, "Dataset resource missing"):
+            self.prepare(self.root / "runtime", manifest=changed)
+        self.assertFalse(list(self.cache.glob(".download-*")))
+
+    def test_verified_legacy_migration_retains_source_and_needs_no_second_migration(self):
+        old = self.root / "runtime/resources" / self.digest.removeprefix("sha256:")
+        old.parent.mkdir(parents=True)
+        old.write_bytes(self.payload)
+        with patch("uenv.sdk.hub.HubClient", side_effect=AssertionError("No redownload")):
+            ready = self.prepare(self.root / "runtime")
+            archived = Path(ready["images"][0]["archive"]["path"])
+            self.assertTrue(old.samefile(archived))
+            self.assertEqual(old.read_bytes(), self.payload)
+            old.write_bytes(b"x" * len(self.payload))
+            with self.assertRaisesRegex(ValueError, "Dataset resource missing"):
+                self.prepare(self.root / "runtime")
+            old.write_bytes(self.payload)
+            # Removing the old runtime cannot remove the retained resource inode.
+            shutil.rmtree(old.parent.parent)
+            self.assertEqual(self.prepare(self.root / "replacement"), ready)
+        self.assertEqual(archived.read_bytes(), self.payload)
+
+    def test_legacy_cross_filesystem_fallback_and_integrity_checks(self):
+        import errno
+        old = self.root / "runtime/resources" / self.digest.removeprefix("sha256:")
+        old.parent.mkdir(parents=True)
+        old.write_bytes(self.payload)
+        with patch("os.link", side_effect=OSError(errno.EXDEV, "different filesystem")):
+            ready = self.prepare(self.root / "runtime")
+        archived = Path(ready["images"][0]["archive"]["path"])
+        self.assertFalse(old.samefile(archived))
+        self.assertEqual(archived.read_bytes(), self.payload)
+        archived.unlink()
+        old.write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "Dataset resource missing"):
+            self.prepare(self.root / "runtime")
+        self.assertFalse(archived.exists())
+        self.assertFalse(list(self.cache.glob(".resource-*")))
+
+    def test_changed_bytes_during_legacy_migration_are_not_published(self):
+        old = self.root / "runtime/resources" / self.digest.removeprefix("sha256:")
+        old.parent.mkdir(parents=True)
+        old.write_bytes(self.payload)
+        def changed_link(original, staged):
+            staged.write_bytes(b"x" * len(self.payload))
+        with patch("os.link", changed_link), self.assertRaisesRegex(ValueError, "DATASET_FILE_INTEGRITY_MISMATCH"):
+            self.prepare(self.root / "runtime")
+        self.assertFalse((self.cache / old.name).exists())
+        self.assertFalse(list(self.cache.glob(".resource-*")))
+
+    def test_legacy_link_failure_does_not_silently_copy_large_archives(self):
+        import errno
+        old = self.root / "runtime/resources" / self.digest.removeprefix("sha256:")
+        old.parent.mkdir(parents=True)
+        old.write_bytes(self.payload)
+        with patch("os.link", side_effect=OSError(errno.EACCES, "permission denied")), \
+             patch("shutil.copyfile", side_effect=AssertionError("Only EXDEV permits copy")):
+            with self.assertRaises(OSError):
+                self.prepare(self.root / "runtime")
+        self.assertEqual(old.read_bytes(), self.payload)
+        self.assertFalse(list(self.cache.iterdir()))
+
+    def test_installed_operation_requires_worker_cache_boundary(self):
+        from uenv.sdk import component_registry
+        request = dict(operation="installed", components={}, rootfs=str(self.root), backend={},
+                       resource_cache=str(self.cache))
+        with patch("sys.stdin", io.StringIO(json.dumps(request))), patch("sys.stdout", io.StringIO()):
+            component_registry.main()
+        self.assertFalse((self.root / "resources").exists())
+        del request["resource_cache"]
+        with patch("sys.stdin", io.StringIO(json.dumps(request))), self.assertRaises(KeyError):
+            component_registry.main()
+
     def test_shared_archive_verified_once_but_not_trusted_across_calls(self):
         from uenv.sdk.component_registry import prepare_dataset_resources, builtin_backends
         from uenv.sdk.package_release import _file_digest
@@ -350,8 +475,8 @@ class SharedImagePreparationTests(unittest.TestCase):
             payload = b"verified image archive"
             digest = "sha256:" + hashlib.sha256(payload).hexdigest()
             ref = dict(uri="archive.tar", digest=digest, size_bytes=len(payload), media_type="application/x-tar")
-            cache = root / "resources"
-            cache.mkdir()
+            cache = root / "worker-files/dataset-resources"
+            cache.mkdir(parents=True)
             archive = cache / digest.removeprefix("sha256:")
             archive.write_bytes(payload)
             image = dict(image="example/image@" + digest, image_id=digest, archive=ref)
@@ -360,16 +485,16 @@ class SharedImagePreparationTests(unittest.TestCase):
             selection = dict(datasets=[x["manifest"]["dataset"] for x in releases])
             backend = builtin_backends(["docker"])
             with patch("uenv.sdk.package_release._file_digest", wraps=_file_digest) as verify:
-                result = prepare_dataset_resources(selection, root, dict(datasets=releases), backend, None, None)
+                result = prepare_dataset_resources(selection, root, dict(datasets=releases), backend, None, None, resource_cache=Path(temporary) / "worker-files/dataset-resources")
             self.assertEqual(len(result["images"]), 1)
             self.assertEqual(verify.call_count, 1)
             conflicting = deepcopy(releases)
             conflicting[1]["manifest"]["images"][0]["image_id"] = "sha256:" + "0" * 64
             with self.assertRaisesRegex(ValueError, "CONFLICTING_DATASET_IMAGE"):
-                prepare_dataset_resources(selection, root, dict(datasets=conflicting), backend, None, None)
+                prepare_dataset_resources(selection, root, dict(datasets=conflicting), backend, None, None, resource_cache=Path(temporary) / "worker-files/dataset-resources")
             archive.write_bytes(b"tampered image archive")
             with self.assertRaisesRegex(ValueError, "Dataset resource missing"):
-                prepare_dataset_resources(selection, root, dict(datasets=releases), backend, None, None)
+                prepare_dataset_resources(selection, root, dict(datasets=releases), backend, None, None, resource_cache=Path(temporary) / "worker-files/dataset-resources")
 
 if __name__ == "__main__":
     unittest.main()

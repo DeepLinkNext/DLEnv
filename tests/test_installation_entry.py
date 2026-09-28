@@ -14,8 +14,11 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'scripts'))
-import deploy_local as deploy
+sys.path.insert(0, str(ROOT))
+import deploy.installer.node as deploy
+
+
+from deploy.installer import cli as installer_cli
 from uenv.bridge.commands import main
 
 
@@ -32,7 +35,7 @@ class InstallationEntry(unittest.TestCase):
             result = subprocess.run(['bash', root / 'install.sh', '--plan'],
                 env={**os.environ, 'UENV_INSTALL_PYTHON': '/does/not/exist'},
                 capture_output=True, text=True, check=True)
-            self.assertEqual(result.stdout.splitlines(), ['-E', '-s', '-B', str(root / 'scripts/deploy_local.py'), '--plan'])
+            self.assertEqual(result.stdout.splitlines(), ['-E', '-s', '-B', str(root / 'deploy/installer/cli.py'), '--plan'])
             python.unlink()
             (root / 'deployment.json').write_text('{}')
             result = subprocess.run(['bash', root / 'install.sh'], capture_output=True, text=True)
@@ -56,7 +59,7 @@ class InstallationEntry(unittest.TestCase):
             for options in ([], ['--json']):
                 output=io.StringIO()
                 with patch.object(deploy, 'check_services', return_value={'services':'passed','worker_registration':'passed'}) as check, contextlib.redirect_stdout(output):
-                    deploy.main(['--prefix',str(home),'--action','check',*options])
+                    installer_cli.main(['--prefix',str(home),'--action','check',*options])
                 check.assert_called_once()
                 if options:
                     self.assertEqual(json.loads(output.getvalue())['worker_registration'],'passed')
@@ -104,6 +107,7 @@ class InstallationEntry(unittest.TestCase):
             with patch.object(deploy, 'validate_release'), patch.object(deploy, 'run'), \
                  patch.object(deploy, 'control_resources', return_value={'memory_bytes': 2**30}), \
                  patch.object(deploy, 'check_unit_origin'), \
+                 patch.object(deploy, 'control_resources', return_value={'memory_bytes': 2**30}), \
                  patch.object(deploy, 'UNIT_DIRECTORY', root / 'units'), \
                  patch.object(Path, 'read_text', read), \
                  patch.object(Path, 'is_dir', lambda p: True if str(p) == '/run/systemd/system' else is_dir(p)), \
@@ -187,7 +191,7 @@ class InstallationEntry(unittest.TestCase):
                      patch.object(deploy.os, 'execv', side_effect=OSError('capture child')) as launch, \
                      patch.object(deploy, 'check_units'), contextlib.redirect_stdout(io.StringIO()):
                     with self.assertRaisesRegex(OSError, 'capture child'):
-                        deploy.main(['--prefix', 'custom-install', '--action', 'uninstall',
+                        installer_cli.main(['--prefix', 'custom-install', '--action', 'uninstall',
                                      '--config-dir', 'relative config', '--yes'])
                 self.assertEqual(Path.cwd(), scratch.parent)
                 child_args = launch.call_args.args[1][5:]
@@ -198,7 +202,7 @@ class InstallationEntry(unittest.TestCase):
                      patch.object(deploy, 'quiesce'), patch.object(deploy, 'backup_state', return_value='backup'), \
                      patch.object(deploy, 'run'), patch.object(deploy, 'remove_owned_programs') as remove, \
                      contextlib.redirect_stdout(io.StringIO()):
-                    deploy.main(child_args)
+                    installer_cli.main(child_args)
                 self.assertEqual(remove.call_count, 2)
                 self.assertEqual(remove.call_args.args[0], home)
                 self.assertTrue(json.loads((home / 'deployment-state.json').read_text())['uninstalled'])

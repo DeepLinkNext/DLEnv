@@ -12,9 +12,11 @@ import time
 import uuid
 
 import build_release
-from deploy_local import safe_home
-from install_release import release_directory
-from release_files import file_digest, read_checksums
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from deploy.installer.state import safe_home
+from deploy.installer.release import release_directory
+from deploy.installer.release_files import file_digest, read_checksums
 
 ROOT = Path(__file__).resolve().parents[1]
 

@@ -18,14 +18,14 @@
   "schemas": [
     {
       "uri": "schemas/SweSmithInput.schema.json",
-      "digest": "sha256:6b0d5d04f0a65f9ef2aefeb176bfb717d688bb66b70f68a1707246c2b65598bd",
-      "size_bytes": 1125,
+      "digest": "sha256:cf6f33936c72a16115d691abebceda99713a518b2838374d77f23ab4b3e14b93",
+      "size_bytes": 1081,
       "media_type": "application/schema+json"
     },
     {
       "uri": "schemas/SweSmithPrivateData.schema.json",
-      "digest": "sha256:e8f9a41f862b79db7c9dfe5c91cf4d7bc31edd5eca6da6801b08d686983fa4ee",
-      "size_bytes": 1306,
+      "digest": "sha256:54168084d1c395d79477bbb6fe607d70fdbd33ed5937ab0354c28676cc16cc59",
+      "size_bytes": 1256,
       "media_type": "application/schema+json"
     }
   ],

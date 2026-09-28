@@ -62,7 +62,49 @@ def checked_archive(archive, digest, destination):
     return destination / "python"
 
 
-def prepare(rootfs, archive, digest, wheelhouse, openhands=False):
+def compile_runtime_bytecode(runtime):
+    """Build relocatable, source-checked caches using the bundled interpreter."""
+    subprocess.run(
+        [str(runtime / "bin/python3"), "-I", "-B", "-m", "compileall",
+         "-q", "-f", "--invalidation-mode", "checked-hash", "-s", str(runtime),
+         str(runtime / "lib")],
+        env=offline_install_env(), check=True, timeout=300,
+    )
+
+
+def locked_requirements(path, openhands=False):
+    """Accept a complete platform-specific pip lock, never another package source."""
+    content = path.read_bytes()
+    text = content.decode("utf-8").replace("\\\r\n", "").replace("\\\n", "")
+    names = set()
+    entry = re.compile(
+        r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9_,.-]+\])?"
+        r"==[A-Za-z0-9][A-Za-z0-9.!+_-]*"
+        r"(?:\s+--hash=sha256:[0-9a-f]{64})+"
+    )
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        match = entry.fullmatch(line)
+        if not match:
+            raise ValueError(f"Invalid runtime lock entry {number}: require name==version and SHA-256 hashes")
+        name = re.sub(r"[-_.]+", "-", match[1]).lower()
+        if name in names:
+            raise ValueError(f"Duplicate runtime lock dependency: {name}")
+        names.add(name)
+    required = {"uenv-worker-python"}
+    if openhands:
+        required.add("uenv-agent-openhands")
+    if not required <= names:
+        raise ValueError(f"Runtime lock must include: {', '.join(sorted(required - names))}")
+    return content
+
+
+def prepare(rootfs, archive, digest, wheelhouse, openhands=False, *, requirements_lock=None, probe_imports=()):
+    lock = locked_requirements(requirements_lock, openhands) if requirements_lock else None
+    if any(not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", name) for name in probe_imports):
+        raise ValueError("Probe imports must be dotted Python module names")
     rootfs = rootfs.resolve(strict=True)
     wheelhouse = wheelhouse.resolve(strict=True)
     base = rootfs / "opt/uenv"
@@ -95,6 +137,11 @@ def prepare(rootfs, archive, digest, wheelhouse, openhands=False):
         if version != [3, 12]:
             raise ValueError("Validated role runtime requires CPython 3.12")
         library = temporary / "library"
+        requirements = ["uenv-worker-python", *(["uenv-agent-openhands"] if openhands else [])]
+        if lock is not None:
+            lock_path = temporary / "requirements.lock"
+            lock_path.write_bytes(lock)
+            requirements = ["--require-hashes", "-r", str(lock_path)]
         subprocess.run(
             [
                 str(python),
@@ -108,8 +155,7 @@ def prepare(rootfs, archive, digest, wheelhouse, openhands=False):
                 str(wheelhouse),
                 "--target",
                 str(library),
-                "uenv-worker-python",
-                *(["uenv-agent-openhands"] if openhands else []),
+                *requirements,
             ],
             env=env,
             check=True,
@@ -121,12 +167,15 @@ def prepare(rootfs, archive, digest, wheelhouse, openhands=False):
         )
         if openhands:
             imports += "; import uenv_openhands_agent.tools; import openhands.sdk, openhands.tools, mcp"
+        imports = "import sys,importlib; sys.path.insert(0,sys.argv[1]); " + imports
+        imports += "; [importlib.import_module(name) for name in sys.argv[2:]]"
         subprocess.run(
-            [str(python), "-S", "-c", imports],
-            env={**env, "PYTHONPATH": str(library)},
+            [str(python), "-I", "-S", "-c", imports, str(library), *probe_imports],
+            env=env,
             check=True,
             timeout=60,
         )
+        compile_runtime_bytecode(runtime)
         # Only publish after all offline dependency/import checks pass.
         runtime.rename(base / "runtime")
         library.rename(base / "python")
@@ -137,6 +186,8 @@ def prepare(rootfs, archive, digest, wheelhouse, openhands=False):
                     "archive_sha256": digest,
                     "role_python": "/opt/uenv/runtime/bin/python3",
                     "openhands": openhands,
+                    "requirements_sha256": hashlib.sha256(lock).hexdigest() if lock is not None else None,
+                    "probe_imports": list(probe_imports),
                 },
                 indent=2,
             )
@@ -156,6 +207,10 @@ def main(argv=None):
     parser.add_argument("--python-archive", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--wheelhouse", type=Path, required=True)
+    parser.add_argument("--requirements-lock", type=Path,
+                        help="Complete platform-specific name==version/SHA256 pip lock, including Worker and all transitive dependencies")
+    parser.add_argument("--probe-import", action="append", default=[], dest="probe_imports",
+                        help="Additional module to import before publishing the runtime; repeat as needed")
     parser.add_argument(
         "--openhands",
         action="store_true",
@@ -165,7 +220,8 @@ def main(argv=None):
     if sys.platform != "linux" or sys.version_info < (3, 12):
         parser.error("Runtime preparation requires Linux and Python 3.12+")
     prepare(
-        args.rootfs, args.python_archive, args.sha256, args.wheelhouse, args.openhands
+        args.rootfs, args.python_archive, args.sha256, args.wheelhouse, args.openhands,
+        requirements_lock=args.requirements_lock, probe_imports=args.probe_imports,
     )
     print("Set Worker runtime.role_python to /opt/uenv/runtime/bin/python3")
 

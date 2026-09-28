@@ -4,7 +4,6 @@ Run without --yes to review/confirm changes; --plan never modifies the host.
 Service installation requires --cluster; program-only installation is explicit.
 """
 
-import argparse
 from contextlib import contextmanager, ExitStack
 import hashlib
 import json
@@ -23,72 +22,18 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
-from install_release import release_directory, validate_release, main as install_program
-from release_files import file_digest, payload_files
+from deploy.installer.state import read, atomic, write_json, safe_home, deployment_lock
+from deploy.installer.configuration import configuration_changes
+from deploy.installer.release import release_directory, validate_release, main as install_program
+from deploy.installer.release_files import file_digest, payload_files
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 UNIT_DIRECTORY = Path("/etc/systemd/system")
 COMMAND_DIRECTORY = Path("/usr/local/bin")
 
 
-def read(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
-
-
-def atomic(path, data, mode=0o600):
-    path = Path(path)
-    if path.is_symlink():
-        raise ValueError(f"Refuse symlink: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not isinstance(data, bytes):
-        data = data.encode()
-    fd, temporary = tempfile.mkstemp(prefix=".uenv-write-", dir=path.parent)
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "wb") as output:
-            output.write(data)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-
-
-def write_json(path, value, mode=0o600):
-    atomic(path, json.dumps(value, indent=2, ensure_ascii=False) + "\n", mode)
-
-
 def run(command, **kwargs):
     return subprocess.run([str(arg) for arg in command], check=kwargs.pop("check", True), timeout=kwargs.pop("timeout", 300), **kwargs)
-
-
-def safe_home(value):
-    path = Path(value).absolute()
-    # These paths enter systemd syntax and SQL URLs.
-    # Reject ambiguous syntax rather than partially quoting it in multiple layers.
-    if not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(path)) or '..' in path.parts:
-        raise ValueError("Deployment prefix must be an absolute path without whitespace or shell/systemd metacharacters")
-    if path.resolve() != path or len(path.parts) < 3:
-        raise ValueError("Deployment prefix must be a dedicated directory without symlink ancestors")
-    return path
-
-
-@contextmanager
-def deployment_lock(home):
-    import fcntl
-    lock = home / ".deployment.lock"
-    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
-    finally:
-        os.close(fd)
 
 
 def roles_for(settings):
@@ -198,7 +143,6 @@ def preflight(source, home, settings, state=None, action="install"):
     return spec
 
 
-
 def check_component_sources(components, home, settings):
     # External publication paths are immutable inputs, just like release bytes.
     for entries in components.values():
@@ -237,11 +181,18 @@ def own(path, identity, mode):
     path.chmod(mode)
 
 
+def content_entry(release):
+    """Resolve content operations in the release being maintained, including rollback targets."""
+    current = release / "deploy/installer/content.py"
+    legacy = release / "scripts/deployment_content.py"
+    # Existing releases are immutable. Keep their entry usable during upgrade,
+    # rollback and uninstall; new releases only ship the deployment package.
+    return legacy if not current.is_file() and legacy.is_file() else current
 
 
 def content(release, operation, request, *, env=None):
     python = release / "venv/bin/python"
-    completed = run([python if python.is_file() else sys.executable, "-I", "-B", release / "scripts/deployment_content.py", operation],
+    completed = run([python if python.is_file() else sys.executable, "-I", "-B", content_entry(release), operation],
                     input=json.dumps(request), capture_output=True, text=True, timeout=600, env=env)
     return json.loads(completed.stdout)
 
@@ -387,7 +338,7 @@ def build_configuration(home, release, generation, settings, identities):
         # User-authored remote profiles are separate files and are never rewritten.
         if not isinstance(connection, dict) or set(connection) != {"server", "hub"}:
             raise ValueError("Deployment client settings require server and hub")
-        from deployment_content import yaml
+        from deploy.installer.content import yaml
         atomic(cfg / "client.yaml", yaml.safe_dump(connection, sort_keys=False), 0o644)
         pointer = release / "venv/uenv-client.yaml"
         target = home / "config/client.yaml"
@@ -450,7 +401,7 @@ def probe_configuration(home, release, generation, settings):
             base = release if path.parts[0] == "current" else generation / "config"
             return str(base.joinpath(*path.parts[1:]))
         return str(home / path)
-    from deployment_content import selected_components
+    from deploy.installer.content import selected_components
     config["components"] = selected_components(release, config["components"], home)
     runtime = config["runtime"]
     for key in ("python", "platform_rootfs"):
@@ -555,7 +506,7 @@ def check_units(state):
 
 
 def legacy_configuration_digest(path):
-    from deployment_content import yaml
+    from deploy.installer.content import yaml
     value = yaml.safe_load(path.read_text())
     if not isinstance(value, dict):
         raise ValueError("Worker configuration must be a mapping")
@@ -661,8 +612,6 @@ def start_services(state):
     for role in ("hub", "server", "worker"):
         if role in state["units"]:
             run(["systemctl", "enable", "--now", state["units"][role]])
-
-
 
 
 def prepare_worker(home, release, generation, settings):
@@ -852,16 +801,17 @@ def relocate_uninstaller(home, config_dir=None):
     temporary = Path(tempfile.mkdtemp(prefix="uenv-uninstall-"))
     try:
         shutil.copytree(Path(sys.base_prefix), temporary / "python", symlinks=False)
-        scripts = temporary / "scripts"
-        scripts.mkdir()
-        for name in ("deploy_local.py", "install_release.py", "release_files.py"):
-            shutil.copy2(ROOT / "scripts" / name, scripts / name)
+        deployment = temporary / "deploy"
+        deployment.mkdir()
+        shutil.copy2(ROOT / "deploy/__init__.py", deployment / "__init__.py")
+        shutil.copytree(ROOT / "deploy/installer", deployment / "installer",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         # Replace this process so it no longer maps the owned interpreter. The
         # shell cleans the temporary interpreter only after its child exits.
         os.chdir(temporary.parent)
         os.execv("/bin/sh", ["sh", "-c",
             'runtime=$1; shift; trap \'rm -rf -- "$runtime"\' EXIT; '
-            '"$runtime/python/bin/python3" -E -s -B "$runtime/scripts/deploy_local.py" "$@"',
+            '"$runtime/python/bin/python3" -E -s -B "$runtime/deploy/installer/cli.py" "$@"',
             "uenv-uninstall", str(temporary), *argv])
     except BaseException:
         shutil.rmtree(temporary)
@@ -889,7 +839,7 @@ def check_roles(home, state, selected=None):
         else:
             # SDK helper owns protocol-specific probes, including CA verification.
             request = {"role": role, "config": {**configs[role], "health_endpoint": state["settings"].get("endpoints", {}).get(role)}}
-            result = run([release / "venv/bin/python", "-I", "-B", release / "scripts/deployment_content.py", "health"], input=json.dumps(request), capture_output=True, text=True, env=env)
+            result = run([release / "venv/bin/python", "-I", "-B", content_entry(release), "health"], input=json.dumps(request), capture_output=True, text=True, env=env)
             json.loads(result.stdout)
     report = {"services": "passed", "roles": roles}
     if 'worker' in roles:
@@ -898,34 +848,6 @@ def check_roles(home, state, selected=None):
         report["verified_worker"] = {"worker_id": configs["worker"]["worker_id"],
             "endpoint": configs["worker"]["endpoint"], "components": [item["component"] for item in metadata["components"]]}
     return report
-
-
-def configuration_changes(before, after):
-    """Ordinary updates do not migrate storage, identities, endpoints or runtimes."""
-    from copy import deepcopy
-    if set(before) != set(after):
-        raise ValueError("Changing installed service roles requires migration")
-    mutable = {
-        "server": [("queue_capacity",)],
-        "worker": [("components",), ("capacity",), ("capabilities",), ("resource_capacity",),
-                   ("runtime", "model_credentials_file")],
-        "hub": [("rate_limit",), ("cors",), ("database", "max_connections")],
-    }
-    changed = []
-    for role in before:
-        if json.dumps(before[role], sort_keys=True) == json.dumps(after[role], sort_keys=True):
-            continue
-        left, right = deepcopy(before[role]), deepcopy(after[role])
-        for keys in mutable[role]:
-            for config in (left, right):
-                parent = config
-                for key in keys[:-1]:
-                    parent = parent.get(key, {})
-                parent.pop(keys[-1], None)
-        if json.dumps(left, sort_keys=True) != json.dumps(right, sort_keys=True):
-            raise ValueError(f"{role}: storage, addresses, TLS, identity and execution runtime changes require migration")
-        changed.append(role)
-    return changed
 
 
 def worker_maintenance(home, *, resume=False):
@@ -977,7 +899,7 @@ def recover_configuration(home, state):
 def update_configuration(home, expected, desired, *, check_only=False, worker_paused=False):
     """Apply both component and service settings with one owned-node transaction."""
     from copy import deepcopy
-    from deployment_content import yaml
+    from deploy.installer.content import yaml
     with deployment_lock(home):
         state_path = home / "deployment-state.json"
         state = read(state_path)
@@ -1050,7 +972,6 @@ def update_configuration(home, expected, desired, *, check_only=False, worker_pa
         except BaseException:
             recover_configuration(home, state)
             raise
-
 
 
 def installed_client_homes():
@@ -1166,44 +1087,19 @@ def activate_role(home, state, role):
         return report
 
 
-def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-    parser = argparse.ArgumentParser(description="Install UEnv on one machine or a cluster; maintain an existing node.")
-    parser.add_argument("--cluster", type=Path, help="Required for service installation: deploy/config/cluster-local.yaml or your multi-host YAML")
-    parser.add_argument("--bundle", type=Path)
-    parser.add_argument("--roles", help=argparse.SUPPRESS)
-    parser.add_argument("--cluster-node", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--phase", choices=("prepare", "hub", "server", "worker", "complete"), help=argparse.SUPPRESS)
-    parser.add_argument("--prefix", type=Path)
-    parser.add_argument("--mode", choices=("program-only", "local", "worker"))
-    parser.add_argument("--config-dir", type=Path, help="Directory containing existing server.yaml, worker.yaml and hub.yaml")
-    parser.add_argument("--tls-config", type=Path, help="Worker TLS certificate and private_key source files; only needed for an HTTPS Worker")
-    parser.add_argument("--action", choices=("install", "check", "upgrade", "rollback", "uninstall"), default="install")
-    parser.add_argument("--json", action="store_true", help="Print machine-readable output for --action check")
-    parser.add_argument("--plan", action="store_true")
-    parser.add_argument("--yes", action="store_true")
-    parser.add_argument("--name", default="local")
-    parser.add_argument("--hub-endpoint", default="")
-    args = parser.parse_args(argv)
-    node_options = any((args.bundle, args.prefix, args.mode, args.config_dir, args.tls_config,
-                        args.roles, args.cluster_node, args.phase, args.hub_endpoint, args.json, args.name != "local"))
-    if args.cluster:
-        if node_options:
-            parser.error("--cluster owns node settings; use its YAML instead of node installation options")
-        from deploy_cluster import main as cluster_main
-        return cluster_main(["--cluster", str(args.cluster),
-                             "--action", args.action, *(["--yes"] if args.yes else []), *(["--plan"] if args.plan else [])])
-    if args.action == "install" and not args.cluster_node and args.mode != "program-only":
-        parser.error("--cluster is required for service installation; use --cluster deploy/config/cluster-local.yaml or --cluster deploy/config/cluster-multihost.yaml")
-    if args.cluster_node and (not args.roles or not args.config_dir):
-        parser.error("Cluster node operations require explicit --roles and --config-dir from the coordinator")
+class RequestError(ValueError):
+    """Invalid installation command, rendered by the CLI as a usage error."""
+
+
+def execute(args):
+    """Apply a parsed installation or maintenance request to one owned node."""
     mode = args.mode or "local"
     source_bundle = args.bundle or ROOT
     if mode == "program-only":
         if args.action != "install":
-            parser.error("Program-only mode only supports installation")
+            raise RequestError("Program-only mode only supports installation")
         if not args.prefix:
-            parser.error("Program-only mode requires --prefix")
+            raise RequestError("Program-only mode requires --prefix")
         if args.plan:
             with release_directory(source_bundle) as source:
                 validate_release(source)
@@ -1212,10 +1108,10 @@ def main(argv=None):
             install_program(["--bundle", str(source_bundle), "--prefix", str(args.prefix)])
         return
     if sys.platform != "linux":
-        parser.error("Full deployment requires Linux")
+        raise RequestError("Full deployment requires Linux")
     home = safe_home(args.prefix or "/opt/uenv")
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,15}", args.name):
-        parser.error("Use a short lowercase deployment name")
+        raise RequestError("Use a short lowercase deployment name")
     state_path = home / "deployment-state.json"
     state = read(state_path) if state_path.exists() else {}
     if state and (state.get("format") != 1 or state.get("home") != str(home)):
@@ -1227,21 +1123,21 @@ def main(argv=None):
         "config_dir": None}
     settings = json.loads(json.dumps(settings))
     if args.roles and not args.cluster_node:
-        parser.error("Role selection is managed by --cluster")
+        raise RequestError("Role selection is managed by --cluster")
     if args.roles:
         roles = args.roles.split(",")
         if not roles or len(set(roles)) != len(roles) or set(roles) - {"server", "worker", "hub"}:
-            parser.error("Invalid deployment roles")
+            raise RequestError("Invalid deployment roles")
         if state and roles_for(settings) != roles:
-            parser.error("Changing installed roles requires explicit migration")
+            raise RequestError("Changing installed roles requires explicit migration")
         settings["roles"] = roles
     if args.cluster_node:
         settings["cluster"] = True
     if settings.get('cluster') and not args.cluster_node and args.action in {'upgrade', 'rollback'}:
         if set(roles_for(settings)) != {'server', 'hub', 'worker'} or Path(state['active']['generation'], 'tls').exists():
-            parser.error('Cluster-wide maintenance is not supported; this node has shared dependencies')
+            raise RequestError('Cluster-wide maintenance is not supported; this node has shared dependencies')
     if args.phase and not args.cluster_node:
-        parser.error("Deployment phases belong to the cluster coordinator")
+        raise RequestError("Deployment phases belong to the cluster coordinator")
     if args.phase and args.phase != "prepare":
         if not state.get("active"):
             raise ValueError("Node has not been prepared")
@@ -1260,7 +1156,7 @@ def main(argv=None):
             if type(settings["publish_client_command"]) is not bool:
                 raise ValueError("publish_client_command must be a boolean")
     if "hub" not in roles_for(settings) and not settings["hub_endpoint"]:
-        parser.error("Worker-only installation requires --hub-endpoint")
+        raise RequestError("Worker-only installation requires --hub-endpoint")
     if args.tls_config:
         settings["tls_path"] = str(args.tls_config.resolve(strict=True))
     if settings["hub_endpoint"]:
@@ -1312,6 +1208,15 @@ def main(argv=None):
                 previous_spec = read(Path(previous["release"]) / "deployment.json")
                 if current_spec["data_schema"] not in previous_spec["compatible_data_schemas"]:
                     raise ValueError("Rollback needs an explicit database restore plan; refusing to lose results")
+                if "worker" in state["units"]:
+                    probe_path = Path(previous["generation"]) / "probe.json"
+                    probe = read(probe_path) if probe_path.is_file() else None
+                    if (not isinstance(probe, dict)
+                            or probe.get("backend_isolation") != "passed"
+                            or probe.get("role_imports") != "passed"
+                            or not isinstance(probe.get("components"), list)):
+                        raise ValueError("Rollback target has no completed Worker runtime probe; "
+                                         "complete its preparation before switching generations")
             quiesce(home, state)
             state["last_backup"] = backup_state(home, state)
             if args.action == "uninstall":
@@ -1332,14 +1237,22 @@ def main(argv=None):
                 state["active"], state["previous"] = state["previous"], state["active"]
                 state["settings"] = state["active"].get("settings", state["settings"])
                 state["configuration_hashes"] = configuration_hashes(Path(state["active"]["generation"]))
+                # Progress belongs to the selected generation, not the interrupted
+                # upgrade. Only advertise completion after its services pass.
+                state["completed"] = {"programs": True, "configuration": True,
+                                      "drain": True, "backup": True}
+                state["worker_prepared"] = "worker" in state["units"]
+                if state["worker_prepared"]:
+                    state["completed"]["runtime"] = True
+                state["current_step"] = "rollback"
                 switch_link(home / "current", Path(state["active"]["release"]))
                 switch_link(home / "config", Path(state["active"]["generation"]) / "config")
                 write_json(state_path, state)
                 start_services(state)
                 reconcile_local_hub(home, state)
-                report = wait_for(lambda: check_services(home, state))
-                report.update({"maintenance": "rollback", "components": read(Path(state["active"]["generation"]) / "probe.json")["components"],
-                    "backend_isolation": "not rechecked after rollback"})
+                report = wait_for(lambda: activate_role(home, state, "complete"))
+                report.update({"maintenance": "rollback", "backend_isolation": "not rechecked after rollback"})
+                state.pop("failure", None)
                 write_json(home / "report.json", report, 0o644)
             write_json(state_path, state)
         return
@@ -1406,5 +1319,29 @@ def main(argv=None):
     print("UEnv 部署完成。")
 
 
-if __name__ == "__main__":
-    main()
+def inspect_installed(home):
+    """Describe one installed node without activating services."""
+    release = (home / "current").resolve()
+    state = read(home / "deployment-state.json")
+    if state.get("configuration_update"):
+        return {"configuration_update": state["configuration_update"]}
+    check_units(state)
+    check_configuration(state)
+    result = {"step": state.get("current_step"), "release": file_digest(release / "SHA256SUMS"),
+              "publish_client_command": state["settings"].get("publish_client_command", True),
+              "configs": content(release, "configurations", {"directory": str(home / "config"),
+                                                           "roles": list(state["units"])})}
+    if result["step"] == "complete":
+        try:
+            result["report"] = check_services(home, state)
+        except Exception as error:
+            result["health_error"] = str(error)
+    return result
+
+
+def recover_installed_configuration(home):
+    """Recover an interrupted update while holding the existing node lock."""
+    with deployment_lock(home):
+        state = read(home / "deployment-state.json")
+        if state.get("configuration_update"):
+            recover_configuration(home, state)

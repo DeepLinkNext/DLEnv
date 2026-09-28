@@ -11,4 +11,4 @@ elif [[ -f "$UENV_INSTALLER_ROOT/deployment.json" ]]; then
 else
     UENV_INSTALLER_PYTHON="${UENV_INSTALL_PYTHON:-python3}"
 fi
-exec "$UENV_INSTALLER_PYTHON" -E -s -B "$UENV_INSTALLER_ROOT/scripts/deploy_local.py" "$@"
+exec "$UENV_INSTALLER_PYTHON" -E -s -B "$UENV_INSTALLER_ROOT/deploy/installer/cli.py" "$@"

@@ -6,14 +6,14 @@
 
 | 目录 | 职责 |
 |---|---|
-| contracts/ | 公共 proto、生成的协议类型和 schema |
+| contracts/ | 公共 proto、协议生成工具、生成的协议类型和 schema |
 | crates/ | Rust Server、Worker、Hub 和共享运行库 |
 | python/ | Python SDK、Bridge 与 Worker 的 Python 执行进程 |
 | packages/ | 数据集包、Agent 包、工具包 |
 | tests/ | 现行单元、集成测试和固定测试语料 |
 | docs/ | 现行说明与生成的字段字典 |
-| deploy/ | 部署服务模板 |
-| scripts/ | 协议生成、发布构建、安装和运行时准备 |
+| deploy/ | 部署配置、服务模板、安装器和离线角色环境准备 |
+| scripts/ | 发行构建、开发环境更新和压测工具 |
 
 ## 构建
 
@@ -21,6 +21,7 @@
 从源码安装三个 Python 包：
 
     python -m pip install --no-build-isolation -e 'python/uenv_sdk[build,grpc]' -e python/uenv_worker -e 'python/uenv_bridge[training,web]'
+    python -m pip install -r contracts/tools/requirements-contracts.txt -r deploy/installer/requirements-deployment.txt
     make contracts
     make build
     make test
@@ -42,3 +43,5 @@ cargo build/test 使用唯一根 Workspace。发布使用 make release VERSION=<
 浏览器页面随 Bridge 安装：uenv-web --endpoint <Server 地址>，默认监听本机 8090 端口。
 
 开发期间更新已安装的本机测试环境，见[开发更新入口](docs/development/public_workflows.md#更新本机开发测试环境)。
+
+真实模型与记录轨迹回放的并发压测，见[新版压测入口](scripts/stress/README.md)，支持同机部署及现有集群。

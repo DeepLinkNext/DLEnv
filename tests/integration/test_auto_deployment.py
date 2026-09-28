@@ -38,8 +38,8 @@ class InstalledDeploymentTests(unittest.TestCase):
         from uenv.sdk.component_registry import install_components, installed_components
         from uenv.sdk.package_release import build_release
         root = Path(__file__).resolve().parents[2]
-        sys.path.insert(0, str(root / "scripts"))
-        from deploy_local import control_resources, probe_configuration
+        sys.path.insert(0, str(root))
+        from deploy.installer.node import control_resources, probe_configuration
         home = Path(os.environ["UENV_DEPLOYMENT_TEST_HOME"])
         state = json.loads((home / "deployment-state.json").read_text())
         release = Path(state["active"]["release"])
@@ -82,8 +82,8 @@ class InstalledDeploymentTests(unittest.TestCase):
     @unittest.skipIf(os.environ.get("UENV_DEPLOYMENT_TEST_RUN"), "Task components already prepared")
     def test_services_ready_without_task_data(self):
         import sys
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-        from deploy_local import check_services
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from deploy.installer.node import check_services
         home = Path(os.environ["UENV_DEPLOYMENT_TEST_HOME"])
         state = json.loads((home / "deployment-state.json").read_text())
         self.assertEqual(check_services(home, state)["worker_registration"], "passed")

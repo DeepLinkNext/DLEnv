@@ -7,9 +7,17 @@ from a candidate is imported, and no executable serialization hook is decoded.
 from collections import OrderedDict
 import base64
 import datetime
+import io
 import math
 import re
+import uuid
+import weakref
 from dataclasses import dataclass, fields, is_dataclass
+
+if __package__:
+    from .exchange import MAX_VALUE_BYTES
+else:
+    from exchange import MAX_VALUE_BYTES
 
 
 @dataclass(frozen=True)
@@ -18,6 +26,63 @@ class ScientificValue:
 
     kind: str
     value: object
+
+
+_SCIPY_DISTRIBUTIONS = None
+_DISTRIBUTION_IDENTITIES = weakref.WeakKeyDictionary()
+
+
+def scipy_distributions():
+    """Snapshot genuine public objects before solution code can replace them."""
+    global _SCIPY_DISTRIBUTIONS
+    if _SCIPY_DISTRIBUTIONS is None:
+        import scipy.stats as stats
+        _SCIPY_DISTRIBUTIONS = {
+            name: value for name, value in sorted(vars(stats).items())
+            if not name.startswith("_") and isinstance(value, stats.rv_continuous)
+        }
+    return _SCIPY_DISTRIBUTIONS
+
+
+def scipy_distribution_name(value):
+    return next((name for name, original in scipy_distributions().items() if value is original), None)
+
+
+def _plot_dimensions(image):
+    # Bound both native decoding and the upstream RGB conversion before loading
+    # pixels. Four bytes also covers RGBA, palette expansion and 16-bit PNGs.
+    bytes_per_pixel = max(3, len(image.getbands()), 4 if image.mode in ("I", "I;16", "F") else 0)
+    if image.width * image.height * bytes_per_pixel > MAX_VALUE_BYTES:
+        raise ValueError("Invalid plot image size")
+
+
+def read_plot_image(path):
+    """Snapshot each case before its output file is overwritten by the next."""
+    from PIL import Image
+
+    with open(path, "rb") as source:
+        data = source.read(MAX_VALUE_BYTES + 1)
+    if len(data) > MAX_VALUE_BYTES:
+        raise ValueError("Invalid plot image buffer size")
+    with Image.open(io.BytesIO(data)) as image:
+        _plot_dimensions(image)
+        if image.format == "PNG" and image.n_frames == 1:
+            return data
+        # Upstream reads frame zero with convert('RGB'), regardless of the file
+        # extension. Preserve that behavior while keeping transport PNG-only.
+        with io.BytesIO() as buffer:
+            image.convert("RGB").save(buffer, format="PNG")
+            data = buffer.getvalue()
+        if len(data) > MAX_VALUE_BYTES:
+            raise ValueError("Invalid plot image buffer size")
+        return data
+
+
+def encode_plot_image(data):
+    """Transport the existing PNG without decoding and re-encoding its pixels."""
+    if not isinstance(data, bytes) or len(data) > MAX_VALUE_BYTES:
+        raise ValueError("Invalid plot image buffer size or type")
+    return {"type": "plot_png", "value": memoryview(data)}
 
 
 def normalize_keras_config(value):
@@ -69,11 +134,17 @@ def encode(value):
             "value": [value.days, value.seconds, value.microseconds],
         }
     module = type(value).__module__.split(".")[0]
-    if module == "sklearn":
+    # Estimators can be defined by another library (e.g. LightGBM) or by the
+    # solution. Follow their base classes rather than the concrete module name.
+    # The guard keeps unrelated scientific values independent of sklearn.
+    if any(base.__module__ == "sklearn.base" for base in type(value).__mro__):
         from sklearn.base import BaseEstimator
 
         if isinstance(value, BaseEstimator):
-            return {"type": "sklearn_estimator", "value": str(value.get_params())}
+            return {"type": "sklearn_estimator", "value": {
+                "class": type(value).__module__ + "." + type(value).__qualname__,
+                "params": str(value.get_params()),
+            }}
     if module in ("keras", "tensorflow"):
         import tensorflow as tf
         import keras
@@ -186,6 +257,19 @@ def encode(value):
         if module == "scipy":
             from scipy import sparse
             from scipy.stats._multivariate import multivariate_normal_frozen
+            from scipy.stats import rv_continuous
+
+            if isinstance(value, rv_continuous):
+                name = scipy_distribution_name(value)
+                if name is not None:
+                    identity = "global:" + name
+                else:
+                    # A clone with the same class/name is not the module object.
+                    identity = _DISTRIBUTION_IDENTITIES.setdefault(value, "local:" + uuid.uuid4().hex)
+                return {"type": "scipy_distribution", "value": {
+                    "class": type(value).__module__ + "." + type(value).__qualname__,
+                    "identity": identity,
+                }}
 
             # Dataclass statistical results use field equality upstream. Retain
             # the record identity and every field as data, never load its class.
@@ -225,9 +309,35 @@ def decode(value, depth=0):
     kind, data = value["type"], value["value"]
     def unpack(item):
         return decode(item, depth + 1)
+    if kind == "plot_png":
+        import numpy as np
+        from PIL import Image
+
+        if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) > MAX_VALUE_BYTES:
+            raise ValueError("Invalid plot image buffer")
+        with Image.open(io.BytesIO(data)) as image:
+            # Inspect dimensions before decoding candidate pixels. Preserve the
+            # existing per-value allocation bound even for highly compressed PNG.
+            if image.format != "PNG" or image.n_frames != 1:
+                raise ValueError("Invalid plot image format")
+            _plot_dimensions(image)
+            # Exactly the official first-frame RGB conversion, including alpha
+            # removal and palette expansion; never compare encoded PNG bytes.
+            return np.array(image if image.mode == "RGB" else image.convert("RGB"))
+    if kind == "scipy_distribution":
+        if (type(data) is not dict or set(data) != {"class", "identity"}
+                or type(data["class"]) is not str or not data["class"].startswith("scipy.stats.")
+                or type(data["identity"]) is not str
+                or re.fullmatch(r"(?:global:[A-Za-z][A-Za-z0-9_]*|local:[0-9a-f]{32})", data["identity"]) is None):
+            raise ValueError("Invalid distribution identity")
+        return ScientificValue(kind, data)
     if kind == "sklearn_estimator":
-        if not isinstance(data, str):
+        if (type(data) is not dict or set(data) != {"class", "params"}
+                or not all(type(item) is str for item in data.values())
+                or not data["class"]):
             raise ValueError("Invalid estimator comparison parameters")
+        # Class identity is comparison data only: never import or instantiate
+        # the candidate's class. Upstream checks type before get_params().
         return ScientificValue(kind, data)
     if kind in ("torch_sequential", "torch_linear", "torch_dataset", "scipy_record", "lightgbm_dataset"):
         import numpy as np

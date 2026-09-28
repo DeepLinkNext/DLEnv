@@ -593,38 +593,12 @@ class UEnvClient:
 
         Closing this iterator does not cancel execution. Individual RPCs remain bounded.
         """
-        if (timeout is not None and timeout <= 0) or poll_interval <= 0:
-            raise ValueError("wait limits must be positive")
-        request = deepcopy(prepared)
-        self.registry.validate("BatchRequest", request)
-        pending = {e["episode_id"]: e for e in request["episodes"]}
-        deadline = None if timeout is None else time.monotonic() + timeout
-        cursor = 0
-        while pending:
-            if stop_event is not None and stop_event.is_set():
-                raise InterruptedError("Result reader stopped")
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError("Result wait timed out; execution was not cancelled")
-            for event in self.results(
-                request["run_spec"]["run_id"], after_sequence=cursor
-            ):
-                cursor = event["sequence"]
-                result = event["result"]
-                episode = pending.get(result["episode_id"])
-                if episode is not None:
-                    if (
-                        result["run_id"] != request["run_spec"]["run_id"]
-                        or result["sample_id"] != episode["task"]["sample_id"]
-                        or result["dataset"] != episode["task"]["dataset"]
-                    ):
-                        raise ValueError(
-                            "Result identity does not match submitted episode"
-                        )
-                    del pending[result["episode_id"]]
-                    yield result
-            if pending:
-                delay = poll_interval if deadline is None else min(poll_interval, max(0, deadline - time.monotonic()))
-                (stop_event.wait if stop_event is not None else time.sleep)(delay)
+        from .result_reader import ResultReader
+
+        reader = ResultReader(self, prepared, timeout=timeout,
+                              poll_interval=poll_interval, stop_event=stop_event)
+        reader.activate(reader.pending)
+        yield from reader
 
     def wait(self, prepared, *, timeout=600, poll_interval=0.2, stop_event=None):
         """Use the same result reader, returning the complete batch in input order."""

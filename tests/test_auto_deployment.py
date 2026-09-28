@@ -14,9 +14,12 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-import deploy_local as deploy
-from deployment_cluster_config import load_cluster, effective_configs
+sys.path.insert(0, str(ROOT))
+import deploy.installer.node as deploy
+
+
+from deploy.installer import cli as installer_cli
+from deploy.installer.topology import load_cluster, effective_configs
 from uenv.sdk.package_release import merge_catalogs
 
 
@@ -48,6 +51,99 @@ class CatalogMergeTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "Linux deployment filesystem semantics")
 class DeploymentBoundaries(unittest.TestCase):
+    def rollback_fixture(self, root, *, worker=True):
+        home = root / "installation"
+        units = {"worker" if worker else "server": "uenv-test.service"}
+        settings = {"name": "test", "mode": "local", "hub_endpoint": "http://localhost:19120",
+                    "roles": list(units), "publish_client_command": False}
+        generations = []
+        for name in ("current", "previous"):
+            release, generation = home / "releases" / name, home / "generations" / name
+            release.mkdir(parents=True)
+            (generation / "config").mkdir(parents=True)
+            (generation / "config/worker.yaml").write_text(name)
+            deploy.write_json(release / "deployment.json", {"data_schema": 1, "compatible_data_schemas": [1]})
+            if worker:
+                deploy.write_json(generation / "probe.json", {"backend_isolation": "passed",
+                    "role_imports": "passed", "components": [{"id": name}]})
+            generations.append({"release": str(release), "generation": str(generation),
+                                "settings": deepcopy(settings)})
+        state = {"format": 1, "home": str(home), "settings": settings,
+                 "active": generations[0], "previous": generations[1], "units": units,
+                 "unit_hashes": {}, "current_step": "backup", "worker_prepared": False,
+                 "completed": {"stale_failed_upgrade": True}, "failure": "interrupted upgrade"}
+        deploy.write_json(home / "deployment-state.json", state)
+        deploy.switch_link(home / "current", Path(state["active"]["release"]))
+        deploy.switch_link(home / "config", Path(state["active"]["generation"]) / "config")
+        return home, state
+
+    def rollback_mocks(self, stack, *, health_error=None):
+        stack.enter_context(patch.object(deploy.os, "geteuid", return_value=0))
+        stop = stack.enter_context(patch.object(deploy, "quiesce"))
+        start = stack.enter_context(patch.object(deploy, "start_services"))
+        stack.enter_context(patch.object(deploy, "backup_state", return_value="database-backup"))
+        stack.enter_context(patch.object(deploy, "reconcile_local_hub"))
+        stack.enter_context(patch.object(deploy, "wait_for", side_effect=lambda check: check()))
+        stack.enter_context(patch.object(deploy, "check_services", side_effect=health_error,
+                                        return_value={"services": "passed"}))
+        return stop, start
+
+    def test_rollback_rebuilds_generation_progress_after_failed_upgrade(self):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            home, before = self.rollback_fixture(Path(temporary))
+            self.rollback_mocks(stack)
+            installer_cli.main(["--prefix", str(home), "--action", "rollback", "--yes"])
+            after = deploy.read(home / "deployment-state.json")
+            self.assertEqual(after["active"], before["previous"])
+            self.assertEqual(after["previous"], before["active"])
+            self.assertEqual((home / "config").resolve(), Path(before["previous"]["generation"]) / "config")
+            self.assertEqual(after["configuration_hashes"], deploy.configuration_hashes(Path(after["active"]["generation"])))
+            self.assertEqual(after["current_step"], "complete")
+            self.assertTrue(after["worker_prepared"])
+            self.assertEqual(after["completed"], {"programs": True, "configuration": True,
+                "runtime": True, "drain": True, "backup": True})
+            self.assertNotIn("failure", after)
+            self.assertEqual(deploy.read(home / "report.json")["components"], [{"id": "previous"}])
+
+    def test_rollback_rejects_unprepared_target_before_stopping_services(self):
+        for probe in (None, {}, {"components": []}, {"components": [],
+                "backend_isolation": "failed", "role_imports": "passed"}):
+            with self.subTest(probe=probe), tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+                home, before = self.rollback_fixture(Path(temporary))
+                path = Path(before["previous"]["generation"]) / "probe.json"
+                path.unlink()
+                if probe is not None:
+                    deploy.write_json(path, probe)
+                stop, start = self.rollback_mocks(stack)
+                with self.assertRaisesRegex(ValueError, "no completed Worker runtime probe"):
+                    installer_cli.main(["--prefix", str(home), "--action", "rollback", "--yes"])
+                self.assertEqual(deploy.read(home / "deployment-state.json"), before)
+                self.assertEqual((home / "current").resolve(), Path(before["active"]["release"]))
+                stop.assert_not_called()
+                start.assert_not_called()
+
+    def test_failed_rollback_health_never_advertises_completion(self):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            home, before = self.rollback_fixture(Path(temporary))
+            self.rollback_mocks(stack, health_error=ValueError("Worker registration failed"))
+            with self.assertRaisesRegex(ValueError, "Worker registration failed"):
+                installer_cli.main(["--prefix", str(home), "--action", "rollback", "--yes"])
+            after = deploy.read(home / "deployment-state.json")
+            self.assertEqual(after["current_step"], "rollback")
+            self.assertTrue(after["worker_prepared"])
+            self.assertEqual(after["active"], before["previous"])
+            self.assertFalse((home / "report.json").exists())
+
+    def test_server_only_rollback_does_not_require_worker_probe(self):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            home, _ = self.rollback_fixture(Path(temporary), worker=False)
+            self.rollback_mocks(stack)
+            installer_cli.main(["--prefix", str(home), "--action", "rollback", "--yes"])
+            after = deploy.read(home / "deployment-state.json")
+            self.assertEqual(after["current_step"], "complete")
+            self.assertFalse(after["worker_prepared"])
+            self.assertNotIn("runtime", after["completed"])
+
     def test_isolated_client_preserves_foreign_command_on_check_activation_and_removal(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -107,8 +203,8 @@ class DeploymentBoundaries(unittest.TestCase):
             release, generation = home / "release", home / "generation"
             release.mkdir()
             (release / "venv").symlink_to(sys.prefix, target_is_directory=True)
-            (release / "scripts").mkdir()
-            shutil.copy2(ROOT / "scripts/deployment_content.py", release / "scripts")
+            (release / "deploy/installer").mkdir(parents=True)
+            shutil.copy2(ROOT / "deploy/installer/content.py", release / "deploy/installer")
             shutil.copytree(ROOT / "deploy/systemd", release / "deploy/systemd")
             shutil.copytree(ROOT / "deploy/config", release / "deploy/config")
             settings = {"name": "yaml", "hub_endpoint": None, "bubblewrap": "/usr/bin/bwrap",
@@ -294,7 +390,7 @@ class DeploymentBoundaries(unittest.TestCase):
                 self.assertEqual(checks[0]["expected"]["worker-1"]["components"], [component])
 
     def test_external_hub_never_receives_reconciliation_or_publication(self):
-        import deployment_content
+        import deploy.installer.content as deployment_content
         from unittest.mock import Mock
         reader = Mock(cache=None)
         with patch("uenv.sdk.hub.HubClient", return_value=reader) as client, \
@@ -453,7 +549,7 @@ class DeploymentBoundaries(unittest.TestCase):
             config.mkdir()
             (config / "node.json").write_text(json.dumps({"endpoints": {}, "client": {"server": "http://localhost:19100", "hub": "http://localhost:19120"}}))
             with patch.object(deploy, "preflight") as preflight, patch.object(deploy, "validate_release"), patch.object(deploy, "configuration_settings"), patch.object(deploy, "run") as run:
-                deploy.main(["--cluster-node", "--roles", "hub,server,worker", "--config-dir", str(config),
+                installer_cli.main(["--cluster-node", "--roles", "hub,server,worker", "--config-dir", str(config),
                              "--bundle", str(bundle), "--prefix", str(prefix), "--plan"])
             preflight.assert_called_once()
             run.assert_not_called()
@@ -461,7 +557,7 @@ class DeploymentBoundaries(unittest.TestCase):
 
     def test_program_only_requires_an_explicit_mode(self):
         with patch.object(deploy, "install_program") as install:
-            deploy.main(["--mode", "program-only", "--bundle", "/tmp/archive", "--prefix", "/tmp/programs"])
+            installer_cli.main(["--mode", "program-only", "--bundle", "/tmp/archive", "--prefix", "/tmp/programs"])
         install.assert_called_once_with(["--bundle", "/tmp/archive", "--prefix", "/tmp/programs"])
 
     def test_unknown_nonempty_prefix_is_preserved(self):
@@ -469,7 +565,7 @@ class DeploymentBoundaries(unittest.TestCase):
             root = Path(temporary)
             (root / "keep").write_text("data")
             with self.assertRaisesRegex(ValueError, "nonempty"):
-                deploy.main(["--prefix", str(root), "--action", "check"])
+                installer_cli.main(["--prefix", str(root), "--action", "check"])
             self.assertEqual((root / "keep").read_text(), "data")
 
     def test_replacing_real_current_directory_is_rejected(self):

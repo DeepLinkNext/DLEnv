@@ -21,13 +21,19 @@ def configure(source, *, check=False):
         digest = hashlib.sha256(content.encode()).hexdigest()
         if digest == change["after_sha256"]:
             continue
-        if digest != change["before_sha256"]:
+        if digest == change["before_sha256"]:
+            start = 0
+        elif digest in change.get("previous_replacements", {}):
+            start = change["previous_replacements"][digest]
+        else:
             raise ValueError(f"Unsupported or locally modified VeRL source: {name}; expected {spec['commit']}")
-        for old, new in change["replacements"]:
+        for old, new in change["replacements"][start:]:
             if content.count(old) != 1:
                 raise ValueError(f"Ambiguous VeRL patch: {name}")
             content = content.replace(old, new)
         compile(content, str(path), "exec")
+        if hashlib.sha256(content.encode()).hexdigest() != change["after_sha256"]:
+            raise ValueError(f"VeRL compatibility result hash mismatch: {name}")
         pending.append((path, content))
     if check and pending:
         raise ValueError("VeRL compatibility patch is not installed; run without --check")

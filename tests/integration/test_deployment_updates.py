@@ -17,11 +17,11 @@ import uuid
 
 import yaml
 ROOT=Path(__file__).resolve().parents[2]
-sys.path.insert(0,str(ROOT / "scripts"))
-from install_release import release_directory
-from deployment_cluster_config import load_cluster,effective_configs
-from deploy_cluster import execute,node_command,publication_command
-import deploy_local as deploy
+sys.path.insert(0,str(ROOT))
+from deploy.installer.release import release_directory
+from deploy.installer.topology import load_cluster,effective_configs
+from deploy.installer.cluster import execute,node_command,publication_command
+import deploy.installer.node as deploy
 
 
 @unittest.skipUnless(os.environ.get("UENV_UPDATE_TEST_RELEASE"),"Requires a complete isolated test release and root")

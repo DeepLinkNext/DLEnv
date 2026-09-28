@@ -14,9 +14,12 @@ from contextlib import contextmanager
 from email import message_from_bytes
 from pathlib import Path, PurePosixPath
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 sys.dont_write_bytecode = True
-from release_files import verify_checksums, file_digest
-from prepare_runtime import offline_install_env
+from deploy.installer.release_files import verify_checksums, file_digest
+from deploy.runtime.prepare_runtime import offline_install_env
 
 
 def validate_release(source):

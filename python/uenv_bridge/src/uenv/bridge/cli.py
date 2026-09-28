@@ -56,7 +56,7 @@ def main(argv=None):
     )
     parser.add_argument("--wait", action="store_true")
     parser.add_argument("--output", type=Path, help="Write unchanged EpisodeResult JSONL; requires --wait")
-    parser.add_argument("--batch-size", type=int, help="Evaluate in batches through the same submission API; requires --wait")
+    parser.add_argument("--batch-size", type=int, help="Maximum submitted episodes awaiting results; requires --wait")
     args = parser.parse_args(argv)
     if (args.output is not None or args.batch_size is not None) and not (args.run and args.wait):
         parser.error("--output and --batch-size require --run and --wait")

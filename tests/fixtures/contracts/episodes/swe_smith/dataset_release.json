@@ -10,7 +10,7 @@
     "dataset_package": {
       "id": "datasets/swe-smith",
       "version": "1.0.2",
-      "digest": "sha256:78cf41a132960145b13d6bef89a5b4f00f861baaf8a3bcffb720093166b99b0f"
+      "digest": "sha256:3cf7980b891059e654a519f3661eb917017039df4e58c0b257894b3d91a5b928"
     },
     "files": [
       {

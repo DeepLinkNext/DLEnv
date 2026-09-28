@@ -63,7 +63,7 @@ class ComponentBoundaries(unittest.TestCase):
                          "verify_actual_tools", "native_profiles", "default_runtime",
                          "RuntimeKind", "MemoryFileStore"):
                 self.assertNotIn(name, source, str(path))
-        launcher = (ROOT / "scripts/deploy_local.py").read_text()
+        launcher = (ROOT / "deploy/installer/node.py").read_text()
         self.assertIn('--delegate-cgroup', launcher)
         self.assertNotIn("worker_cgroup", launcher)
         self.assertNotIn("cgroup.subtree_control", launcher)

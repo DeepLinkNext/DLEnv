@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import ipaddress
 import re
 from urllib.parse import urlsplit
-from deployment_content import yaml
+from deploy.installer.content import yaml
 
 ROLES = ("hub", "server", "worker")
 

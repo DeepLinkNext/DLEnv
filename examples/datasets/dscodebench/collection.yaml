@@ -11,7 +11,7 @@ agent:  # 执行本次任务的智能体
     version: 1.0.2  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
-    system_prompt: 只返回完整 Python 代码，定义 solve(values)，不使用 Markdown 围栏。  # 本数据集要求的回答格式，应与评分规则一致
+    system_prompt: 只返回完整 Python 代码，遵循题目指定的函数名称、参数和输出要求，不使用 Markdown 围栏。  # 不同题目有不同入口函数
 tools: []  # 本次允许智能体使用的工具；空列表表示不提供工具
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: false  # true 启用评分；false 只采集轨迹

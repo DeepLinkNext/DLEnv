@@ -112,12 +112,14 @@ class FullDatasetExamplesTests(unittest.TestCase):
             def __exit__(self, *args): pass
             def prepare_hub(self, *args, **kwargs):
                 return {"run_spec": {"run_id": "full-test"}, "batch_id": "full-test", "episodes": [
-                    {"task": {"sample_id": str(i)}} for i in range(1319)]}
+                    {"episode_id":str(i),"task": {"sample_id": str(i),"dataset":{}}} for i in range(1319)]}
             def submit_prepared(self, chunk):
                 calls.extend(e["task"]["sample_id"] for e in chunk["episodes"])
-            def iter_results(self, chunk, **kwargs):
-                for episode in chunk["episodes"]:
-                    yield {"execution_status": "completed", "score": {"status": "ok", "reward": 1}}
+            def results(self, run_id, after_sequence=0):
+                for i in range(after_sequence, len(calls)):
+                    yield {"sequence":i+1,"result":{"episode_id":calls[i],"run_id":run_id,
+                        "sample_id":calls[i],"dataset":{},"execution_status":"completed",
+                        "score":{"status":"ok","reward":1}}}
             def evaluate_prepared(self, prepared, **kwargs):
                 return evaluate_prepared(self, prepared, **kwargs)
         with tempfile.TemporaryDirectory() as temporary:

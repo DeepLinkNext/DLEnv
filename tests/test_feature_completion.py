@@ -57,12 +57,14 @@ class FeatureCompletionTests(unittest.TestCase):
             invoke()
 
     def test_evaluation_large_finite_rewards_and_failures_are_not_hidden(self):
-        request={"batch_id":"batch","run_spec":{"run_id":"run"},"episodes":[{"episode_id":str(i)} for i in range(3)]}
+        request={"batch_id":"batch","run_spec":{"run_id":"run"},"episodes":[{"episode_id":str(i), "task":{"sample_id":str(i), "dataset":{}}} for i in range(3)]}
         values=[{"execution_status":"completed","score":{"status":"ok","reward":1e308}},
                 {"execution_status":"completed","score":{"status":"ok","reward":1e308}},
                 {"execution_status":"failed"}]
         client=SimpleNamespace(registry=SimpleNamespace(validate=lambda *args:None),
-                               submit_prepared=lambda chunk:None,iter_results=lambda *args,**kw:iter(values))
+                               submit_prepared=lambda chunk:None, results=lambda *args,**kw:[
+                                   {"sequence":i+1,"result":dict(value,episode_id=str(i),run_id="run",sample_id=str(i),dataset={})}
+                                   for i,value in enumerate(values) if i+1>kw.get("after_sequence",0)])
         with tempfile.TemporaryDirectory() as directory:
             result=evaluate_prepared(client,request,output=Path(directory)/"results.jsonl")
         self.assertEqual(result["mean_reward"],1e308)
@@ -71,16 +73,18 @@ class FeatureCompletionTests(unittest.TestCase):
 
     def test_evaluation_chunks_reuse_client_and_do_not_invent_missing_rewards(self):
         request={"batch_id":"batch","run_spec":{"run_id":"run"},
-                 "episodes":[{"episode_id":str(i),"sample_index":i} for i in range(3)]}
+                 "episodes":[{"episode_id":str(i),"sample_index":i,"task":{"sample_id":str(i),"dataset":{}}} for i in range(3)]}
         submitted=[]
-        def results(chunk, **kwargs):
-            for episode in chunk["episodes"]:
-                value={"episode_id":episode["episode_id"],"execution_status":"completed"}
+        def results(run_id, after_sequence=0):
+            for i,episode in enumerate(request["episodes"], 1):
+                if i <= after_sequence:
+                    continue
+                value={"episode_id":episode["episode_id"],"run_id":run_id,**episode["task"],"execution_status":"completed"}
                 if episode["episode_id"]=="0":
                     value["score"]={"status":"ok","reward":1.0}
-                yield value
+                yield {"sequence":i,"result":value}
         client=SimpleNamespace(registry=SimpleNamespace(validate=lambda *args:None),
-                               submit_prepared=lambda chunk:submitted.append(deepcopy(chunk)),iter_results=results)
+                               submit_prepared=lambda chunk:submitted.append(deepcopy(chunk)),results=results)
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/"results.jsonl"
             summary=evaluate_prepared(client,request,batch_size=2,output=path)
@@ -95,10 +99,10 @@ class FeatureCompletionTests(unittest.TestCase):
 
     def test_requested_scoring_cannot_report_success_without_a_score(self):
         request = {"batch_id": "batch", "run_spec": {"run_id": "run", "scoring": {"enabled": True}},
-                   "episodes": [{"episode_id": "one"}]}
+                   "episodes": [{"episode_id": "one", "task":{"sample_id":"one","dataset":{}}}]}
         client = SimpleNamespace(registry=SimpleNamespace(validate=lambda *args: None),
             submit_prepared=lambda chunk: None,
-            iter_results=lambda *args, **kwargs: iter([{"execution_status": "completed"}]))
+            results=lambda *args, **kwargs: [{"sequence":1,"result":{"episode_id":"one","run_id":"run","sample_id":"one","dataset":{},"execution_status": "completed"}}])
         with tempfile.TemporaryDirectory() as directory:
             summary = evaluate_prepared(client, request, output=Path(directory) / "results.jsonl")
         self.assertEqual(summary["exit_code"], 1)
@@ -135,15 +139,18 @@ class SwePreparationTests(unittest.TestCase):
             return {"uri":"uenv-file://"+digest,"digest":digest,
                     "media_type":media_type,"size_bytes":len(data)}
         adapter=package["adapter"]().bind_preparation(upload_file=upload)
+        test_patch = "diff --git a/tests/auth_tests/tests.py b/tests/auth_tests/tests.py\n"
         result=adapter.normalize({"instance_id":"django__django-1","repo":"django/django","version":"3.2",
-            "base_commit":"a"*40,"problem_statement":"repair","test_patch":"hidden patch",
-            "FAIL_TO_PASS":["test_a (tests.TestCase)"],"PASS_TO_PASS":[]})
-        self.assertEqual(uploads,[b"hidden patch"])
+            "base_commit":"a"*40,"problem_statement":"repair","test_patch":test_patch,
+            "FAIL_TO_PASS":["test_a (auth_tests.tests.TestCase)"],"PASS_TO_PASS":[]})
+        self.assertEqual(uploads,[test_patch.encode()])
         self.assertNotIn("harness", result.private_data.evaluation_plan)
-        self.assertIn("tests.TestCase.test_a",result.private_data.evaluation_plan["test_argv"][-1])
+        # Django runs the patched app; grading still uses the exact official ID.
+        self.assertEqual(result.private_data.evaluation_plan["test_argv"][-1], "auth_tests")
+        self.assertNotIn("auth_tests.tests.TestCase.test_a", result.private_data.evaluation_plan["test_argv"])
         from swe_verified.scorer import grade_report
-        self.assertEqual(result.private_data.fail_to_pass, ["tests.TestCase.test_a"])
-        self.assertTrue(grade_report("test_a (tests.TestCase) ... ok",
+        self.assertEqual(result.private_data.fail_to_pass, ["auth_tests.tests.TestCase.test_a"])
+        self.assertTrue(grade_report("test_a (auth_tests.tests.TestCase) ... ok",
             result.private_data.fail_to_pass, result.private_data.pass_to_pass, parser="django")["success"])
         self.assertEqual(result.input.workspace_path,"/workspace/repo")
         self.assertEqual(result.input.setup_argv,[])

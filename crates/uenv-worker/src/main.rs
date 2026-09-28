@@ -198,6 +198,7 @@ async fn serve(mut config: Config, health_check: bool, check_config: bool, probe
         &json!({
             "operation":"installed", "components":config.components,
             "rootfs":config.runtime.platform_rootfs, "backend":backend, "hub":config.hub,
+            "resource_cache":config.files.join("dataset-resources"),
         }),
     )?;
     let installation: InstalledCatalog = serde_json::from_value(metadata["metadata"].clone())?;

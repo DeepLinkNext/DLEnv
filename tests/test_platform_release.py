@@ -2,7 +2,9 @@
 
 import io
 import json
+import os
 import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tarfile
@@ -13,8 +15,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from release_files import verify_checksums, write_checksums
-from install_release import release_directory, platform_wheels, main as install
+sys.path.insert(0, str(ROOT))
+from deploy.installer.release_files import verify_checksums, write_checksums
+from deploy.installer.release import release_directory, platform_wheels, main as install
 
 
 class ReleaseVerification(unittest.TestCase):
@@ -55,6 +58,16 @@ class ReleaseVerification(unittest.TestCase):
                                               "--output", str(Path(temporary) / "output")])
             with release_directory(archive) as release:
                 files = verify_checksums(release)
+                # Run from outside the checkout, using only the extracted payload.
+                result = subprocess.run(['bash', str(release / 'install.sh'), '--cluster',
+                    str(release / 'deploy/config/cluster-local.yaml'), '--plan'],
+                    cwd=temporary, env={**os.environ, 'UENV_INSTALL_PYTHON': sys.executable},
+                    capture_output=True, text=True, check=True)
+                self.assertEqual(len(json.loads(result.stdout)['nodes']), 1)
+                runtime = subprocess.run([sys.executable, '-I', '-B',
+                    str(release / 'deploy/runtime/prepare_runtime.py'), '--help'],
+                    cwd=temporary, capture_output=True, text=True, check=True)
+                self.assertIn('--rootfs', runtime.stdout)
                 for source in (ROOT / "docs/user").rglob("*"):
                     if source.is_file():
                         self.assertEqual(files[source.relative_to(ROOT).as_posix()].read_bytes(), source.read_bytes())
@@ -89,7 +102,7 @@ class ReleaseVerification(unittest.TestCase):
         self.assertEqual(info['cargo'], 'cargo actual')
         self.assertEqual(info['os_release'], {'ID': 'test'})
 
-    def test_host_runtime_excludes_mutable_bytecode_but_checks_source(self):
+    def test_host_runtime_rebuilds_bytecode_and_checks_both_cache_and_source(self):
         from build_deployment import build_host_runtime
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -101,16 +114,30 @@ class ReleaseVerification(unittest.TestCase):
             stage.mkdir()
             def system_program(rootfs, program, provenance, **kwargs):
                 provenance.update({'/lib/ld-linux-test.so': {}, '/usr/bin/bwrap': {}})
+            run = subprocess.run
+            def build_command(command, **kwargs):
+                if 'compileall' in command:
+                    # The fixture is not a downloaded standalone interpreter;
+                    # execute the real compiler with the test interpreter.
+                    return run([sys.executable, *command[1:]], **kwargs)
+                return subprocess.CompletedProcess(command, 0, 'bubblewrap 0.13.0\n')
             with patch('build_deployment.checked_archive', return_value=python), \
                  patch('build_deployment.copy_system_program', side_effect=system_program), \
-                 patch('build_deployment.subprocess.run', return_value=type('Result', (), {'stdout': 'bubblewrap 0.13.0\n'})()):
+                 patch('build_deployment.subprocess.run', side_effect=build_command):
                 build_host_runtime(stage, root / 'python.tar.gz', 'verified', Path('/usr/bin/bwrap'))
             source = stage / 'runtime/python/lib/module.py'
             self.assertEqual(source.read_text(), 'VALUE = 1')
-            self.assertFalse(list(stage.rglob('*.pyc')))
-            self.assertFalse(list(stage.rglob('__pycache__')))
+            caches = list(stage.rglob('*.pyc'))
+            self.assertEqual(len(caches), 1)
+            cache = caches[0]
+            original = cache.read_bytes()
+            self.assertEqual(int.from_bytes(original[4:8], 'little'), 3)
             write_checksums(stage)
             verify_checksums(stage)
+            cache.write_bytes(b'tampered cache')
+            with self.assertRaisesRegex(ValueError, 'Release integrity mismatch'):
+                verify_checksums(stage)
+            cache.write_bytes(original)
             source.write_text('VALUE = 2')
             with self.assertRaisesRegex(ValueError, 'Release integrity mismatch'):
                 verify_checksums(stage)
@@ -210,7 +237,7 @@ class ReleaseVerification(unittest.TestCase):
                 verify_checksums(root, allow_config_edits=True)
 
     def test_editable_yaml_does_not_exempt_programs_or_other_directories(self):
-        names = ["install.sh", "scripts/deploy_local.py", "bin/uenv-worker",
+        names = ["install.sh", "deploy/installer/cli.py", "bin/uenv-worker",
                  "wheels/sdk.whl", "runtime/rootfs.tar.gz", "defaults/plain/manifest.json",
                  "deploy/config/helper.py", "deploy/config/nested/worker.yaml",
                  "deploy/unsupported/worker.yaml", "platform.json"]

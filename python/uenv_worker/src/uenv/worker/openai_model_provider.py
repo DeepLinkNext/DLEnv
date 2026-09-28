@@ -128,8 +128,9 @@ class OpenAIModelProvider:
             "finish_reason": choice["finish_reason"],
             "duration_ms": int((time.monotonic() - started) * 1000),
         }
-        if choice["finish_reason"] == "length" and message.get("tool_calls"):
-            result["raw_response"] = data
+        if choice["finish_reason"] in {"length", "cancelled", "error"} and message.get("tool_calls"):
+            if choice["finish_reason"] == "length":
+                result["raw_response"] = data
         elif message.get("tool_calls"):
             calls = []
             for item in message["tool_calls"]:
@@ -148,6 +149,10 @@ class OpenAIModelProvider:
                     }
                 )
             result["tool_calls"] = calls
+            # Forced tool choices can finish with stop (for example vLLM).
+            # UEnv represents a completed native call with tool_calls.
+            if choice["finish_reason"] == "stop":
+                result["finish_reason"] = "tool_calls"
         # External providers use two names. Normalize once at this boundary;
         # only reasoning_content exists in UEnv messages and trajectory events.
         reasoning = message.get("reasoning_content")

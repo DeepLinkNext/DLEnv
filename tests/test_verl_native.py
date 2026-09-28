@@ -268,6 +268,44 @@ class WorkerPreparationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CompatibilityTests(unittest.TestCase):
+    @staticmethod
+    def pristine(content, change):
+        import hashlib
+        digest = hashlib.sha256(content.encode()).hexdigest()
+        if digest == change["before_sha256"]:
+            return content
+        count = (len(change["replacements"]) if digest == change["after_sha256"]
+                 else change.get("previous_replacements", {})[digest])
+        for old, new in reversed(change["replacements"][:count]):
+            content = content.replace(new, old)
+        return content
+
+    def test_previous_exact_patch_upgrades_and_verifies_result_hash(self):
+        upstream = os.environ.get("UENV_VERL_SOURCE")
+        if not upstream:
+            self.skipTest("Set UENV_VERL_SOURCE to the pinned VeRL checkout")
+        from importlib.resources import files
+        import hashlib
+        spec = json.loads(files("uenv.bridge.integrations.verl").joinpath("compat.json").read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            for name, change in spec["files"].items():
+                content = (Path(upstream) / name).read_text(encoding="utf-8")
+                content = self.pristine(content, change)
+                previous = change.get("previous_replacements", {})
+                if previous:
+                    digest, count = next(iter(previous.items()))
+                    for old, new in change["replacements"][:count]:
+                        content = content.replace(old, new)
+                    self.assertEqual(hashlib.sha256(content.encode()).hexdigest(), digest)
+                target = Path(directory) / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+            self.assertGreater(configure(directory), 0)
+            for name, change in spec["files"].items():
+                content = (Path(directory) / name).read_text(encoding="utf-8")
+                self.assertEqual(hashlib.sha256(content.encode()).hexdigest(), change["after_sha256"])
+            self.assertEqual(configure(directory, check=True), 0)
+
     def test_exact_upstream_patch_idempotence_and_rejection(self):
         upstream = os.environ.get("UENV_VERL_SOURCE")
         if not upstream:
@@ -281,15 +319,13 @@ class CompatibilityTests(unittest.TestCase):
                 shutil.copy2(Path(upstream) / name, target)
                 # Exercise installation from pristine source even when the
                 # supplied checkout already has the declared compatibility fixes.
-                content = target.read_text()
-                for old, new in reversed(spec["files"][name]["replacements"]):
-                    content = content.replace(new, old)
-                target.write_text(content)
+                content = self.pristine(target.read_text(encoding="utf-8"), spec["files"][name])
+                target.write_text(content, encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "not installed"):
                 configure(directory, check=True)
             self.assertEqual(configure(directory), len(spec["files"]))
             self.assertEqual(configure(directory, check=True), 0)
             self.assertEqual(configure(directory), 0)
-            target.write_text(target.read_text() + "\n# unrelated edit\n")
+            target.write_text(target.read_text(encoding="utf-8") + "\n# unrelated edit\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "locally modified"):
                 configure(directory)

@@ -114,6 +114,25 @@ class SweSampleNormalization(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 normalize_test_ids(value)
 
+    def test_required_results_must_be_present_and_pass_even_when_other_tests_pass(self):
+        for variant in ("verified", "lite", "smith", "pro"):
+            load_package(ROOT / "packages/datasets" / ("swe_" + variant))
+            module = importlib.import_module(f"swe_{variant}.scorer")
+            for outcome in ("", "SKIPPED", "FAILED", "ERROR"):
+                with self.subTest(variant=variant, outcome=outcome):
+                    output = "tests.py::unchanged PASSED\n"
+                    if outcome:
+                        output += "tests.py::regression " + outcome + "\n"
+                    result = module.grade_report(output, ["tests.py::regression"],
+                                                 ["tests.py::unchanged"])
+                    self.assertFalse(result["success"])
+            # Unrelated failures are not added to the official target set.
+            output = ("tests.py::regression PASSED\n"
+                      "tests.py::unchanged PASSED\n"
+                      "tests.py::unrelated FAILED\n")
+            self.assertTrue(module.grade_report(output, ["tests.py::regression"],
+                                                ["tests.py::unchanged"])["success"])
+
     def test_sample_image_becomes_one_candidate_and_conflicts_fail(self):
         self.assertEqual(
             sample_runtime({"image_name": "repo@sha256:abc"}),

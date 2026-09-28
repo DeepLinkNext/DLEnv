@@ -15,8 +15,8 @@ from uenv.bridge.cli import main as run
 from uenv.bridge.evaluation import evaluate_prepared
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-import deploy_local as deploy
+sys.path.insert(0, str(ROOT))
+import deploy.installer.node as deploy
 
 
 class ClientSettingsTests(unittest.TestCase):
@@ -78,8 +78,8 @@ class ClientSettingsTests(unittest.TestCase):
 
     def test_evaluation_creates_parent_but_never_overwrites_results(self):
         client=Mock()
-        client.iter_results.return_value=iter([{'execution_status':'completed','score':{'status':'ok','reward':0}}])
-        prepared={'batch_id':'batch','run_spec':{'run_id':'run'},'episodes':[{'episode_id':'episode'}]}
+        client.results.return_value=[{'sequence':1,'result':{'episode_id':'episode','run_id':'run','sample_id':'one','dataset':{},'execution_status':'completed','score':{'status':'ok','reward':0}}}]
+        prepared={'batch_id':'batch','run_spec':{'run_id':'run'},'episodes':[{'episode_id':'episode','task':{'sample_id':'one','dataset':{}}}]}
         output=self.root/'nested/results.jsonl'
         result=evaluate_prepared(client,prepared,output=output)
         self.assertEqual(result['episodes'],1)
@@ -160,7 +160,7 @@ class ClientSettingsTests(unittest.TestCase):
         config = self.root / "run.yaml"
         config.write_text('{"dataset": {}}')
         prepared = {"batch_id": "batch", "run_spec": {"run_id": "run-now"},
-                    "episodes": [{"episode_id": "one"}, {"episode_id": "two"}]}
+                    "episodes": [{"episode_id": eid,"task":{"sample_id":eid,"dataset":{}}} for eid in ("one","two")]}
         for wait, output in ((False, False), (True, False), (True, True)):
             with self.subTest(wait=wait, output=output):
                 stdout, stderr = FlushedOutput(), FlushedOutput()
@@ -171,18 +171,19 @@ class ClientSettingsTests(unittest.TestCase):
                     "episode_ids": [item["episode_id"] for item in chunk["episodes"]]}
                 client.evaluate_prepared = MethodType(UEnvClient.evaluate_prepared, client)
 
-                def results(chunk, **kwargs):
+                def results(run_id, after_sequence=0):
                     # The receipt must already be visible even while no result exists.
                     self.assertTrue(stderr.flushed)
                     notices = [json.loads(line) for line in stderr.getvalue().splitlines()]
                     self.assertEqual(len(notices), 1)
                     self.assertEqual(notices[0]["run_id"], "run-now")
                     self.assertEqual(notices[0]["receipt"]["episode_ids"], ["one"])
-                    for item in chunk["episodes"]:
-                        yield {"run_id": "run-now", "episode_id": item["episode_id"],
-                               "execution_status": "completed"}
+                    for i,item in enumerate(prepared["episodes"], 1):
+                        if i > after_sequence:
+                            yield {"sequence":i,"result":{"run_id":run_id,"episode_id":item["episode_id"],
+                                **item["task"], "execution_status":"completed"}}
 
-                client.iter_results.side_effect = results
+                client.results.side_effect = results
                 arguments = ["--config", str(self.config), "run", "--run", str(config)]
                 if wait:
                     arguments += ["--wait", "--batch-size", "1"]

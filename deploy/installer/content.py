@@ -11,12 +11,15 @@ from pathlib import Path
 import sys
 import time
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 # Preflight runs before the platform venv exists. Reuse the verified release's
 # PyYAML wheel; its pure-Python SafeLoader does not require an extension module.
 try:
     import yaml
 except ImportError:
-    wheels = list((Path(__file__).resolve().parents[1] / "wheels").glob("[Pp]y[Yy][Aa][Mm][Ll]-*.whl"))
+    wheels = list((Path(__file__).resolve().parents[2] / "wheels").glob("[Pp]y[Yy][Aa][Mm][Ll]-*.whl"))
     if len(wheels) != 1:
         raise RuntimeError("Release must contain exactly one PyYAML wheel")
     sys.path.insert(0, str(wheels[0]))

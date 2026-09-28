@@ -84,7 +84,7 @@
   "dataset_package": {
     "id": "datasets/swe-smith",
     "version": "1.0.2",
-    "digest": "sha256:78cf41a132960145b13d6bef89a5b4f00f861baaf8a3bcffb720093166b99b0f"
+    "digest": "sha256:3cf7980b891059e654a519f3661eb917017039df4e58c0b257894b3d91a5b928"
   },
   "agent": {
     "implementation": {
@@ -219,7 +219,7 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:2bfc4312cd422f04ca5de5ad604ab69e272bdef062bd7893b9bda474a563bac0"
+    "manifest_digest": "sha256:2149c2a5d0d68089791b15bea37fdbc96acaa2aef0bc890a713db551ee65c804"
   },
-  "plan_digest": "sha256:96c2fefe696824dc9c69d962790d64de65b5e4af6cff5e4c17f3ce974372af45"
+  "plan_digest": "sha256:394d2378a647b806eb54ceed5c6e06b4eadbc6a2202d38945ff1f07554a3e2a1"
 }

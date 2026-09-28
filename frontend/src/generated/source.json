@@ -1,0 +1,2631 @@
+{
+  "examples": {
+    "gsm8k": {
+      "package": {
+        "id": "datasets/gsm8k",
+        "version": "1.0.4",
+        "entrypoints": {
+          "dataset_adapter": "gsm8k.dataset_adapter:Gsm8kAdapter",
+          "environment": "gsm8k.environment:Gsm8kEnvironment",
+          "scorer": "gsm8k.scorer:Gsm8kScorer"
+        },
+        "models": {
+          "input": "gsm8k.models:Gsm8kInput",
+          "private_data": "gsm8k.models:Gsm8kPrivateData"
+        },
+        "internet_access": true,
+        "required_capabilities": []
+      },
+      "evaluation": {
+        "purpose": "evaluation",
+        "dataset": {
+          "id": "full-gsm8k",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "使用 add、subtract、multiply、divide 工具辅助整数计算；工具结果用于推理，最后一行写 #### 数值。"
+          }
+        },
+        "tools": [
+          {
+            "name": "add",
+            "implementation": {
+              "id": "datasets/gsm8k/tools/add",
+              "version": "1.0.4"
+            },
+            "config": {}
+          },
+          {
+            "name": "subtract",
+            "implementation": {
+              "id": "datasets/gsm8k/tools/subtract",
+              "version": "1.0.4"
+            },
+            "config": {}
+          },
+          {
+            "name": "multiply",
+            "implementation": {
+              "id": "datasets/gsm8k/tools/multiply",
+              "version": "1.0.4"
+            },
+            "config": {}
+          },
+          {
+            "name": "divide",
+            "implementation": {
+              "id": "datasets/gsm8k/tools/divide",
+              "version": "1.0.4"
+            },
+            "config": {}
+          }
+        ],
+        "scoring": {
+          "enabled": true
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/process",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 1024,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 900000,
+          "finalize_reserve_ms": 240000,
+          "max_generations": 8,
+          "max_tool_calls": 6,
+          "max_total_output_tokens": 8192
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "collection": {
+        "purpose": "trajectory_collection",
+        "dataset": {
+          "id": "full-gsm8k",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "使用 add、subtract、multiply、divide 工具辅助整数计算；工具结果用于推理，最后一行写 #### 数值。"
+          }
+        },
+        "tools": [
+          {
+            "name": "add",
+            "implementation": {
+              "id": "datasets/gsm8k/tools/add",
+              "version": "1.0.4"
+            },
+            "config": {}
+          },
+          {
+            "name": "subtract",
+            "implementation": {
+              "id": "datasets/gsm8k/tools/subtract",
+              "version": "1.0.4"
+            },
+            "config": {}
+          },
+          {
+            "name": "multiply",
+            "implementation": {
+              "id": "datasets/gsm8k/tools/multiply",
+              "version": "1.0.4"
+            },
+            "config": {}
+          },
+          {
+            "name": "divide",
+            "implementation": {
+              "id": "datasets/gsm8k/tools/divide",
+              "version": "1.0.4"
+            },
+            "config": {}
+          }
+        ],
+        "scoring": {
+          "enabled": false
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/process",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 1024,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 900000,
+          "finalize_reserve_ms": 240000,
+          "max_generations": 8,
+          "max_tool_calls": 6,
+          "max_total_output_tokens": 8192
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "train": {
+        "purpose": "training",
+        "dataset": {
+          "id": "full-gsm8k",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "train",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "解答数学题，最后一行写 #### 数值。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": true
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/process",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9001/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 1,
+            "top_p": 1,
+            "max_output_tokens": 1024,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 900000,
+          "finalize_reserve_ms": 240000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 1024
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7,
+        "training": {
+          "require_token_trace": true
+        }
+      },
+      "dataset": {
+        "id": "full-gsm8k",
+        "splits": [
+          {
+            "split": "test",
+            "subset": "",
+            "files": [
+              "test.jsonl"
+            ],
+            "count": 1319
+          },
+          {
+            "split": "train",
+            "subset": "",
+            "files": [
+              "train.jsonl"
+            ],
+            "count": 7473
+          }
+        ]
+      },
+      "source": {
+        "name": "gsm8k",
+        "upstream": "https://huggingface.co/datasets/openai/gsm8k",
+        "partitions": {
+          "test": 1319,
+          "train": 7473
+        },
+        "splits": {
+          "test": {
+            "purpose": "evaluation",
+            "count": 1319,
+            "split": "test",
+            "subset": ""
+          },
+          "train": {
+            "purpose": "training",
+            "count": 7473,
+            "split": "train",
+            "subset": ""
+          }
+        },
+        "files_count": 2,
+        "companions_count": 0
+      }
+    },
+    "pubmedqa": {
+      "package": {
+        "id": "datasets/pubmedqa",
+        "version": "1.0.1",
+        "entrypoints": {
+          "dataset_adapter": "pubmedqa.dataset_adapter:PubmedqaAdapter",
+          "environment": "pubmedqa.environment:PubmedqaEnvironment",
+          "scorer": "pubmedqa.scorer:PubmedqaScorer"
+        },
+        "models": {
+          "input": "pubmedqa.models:PubmedqaInput",
+          "private_data": "pubmedqa.models:PubmedqaPrivateData"
+        },
+        "internet_access": true,
+        "required_capabilities": []
+      },
+      "evaluation": {
+        "purpose": "evaluation",
+        "dataset": {
+          "id": "full-pubmedqa",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "依据给出的摘要，只回答 yes、no 或 maybe。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": true
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/process",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 1024,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 900000,
+          "finalize_reserve_ms": 240000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 1024
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "collection": {
+        "purpose": "trajectory_collection",
+        "dataset": {
+          "id": "full-pubmedqa",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "依据给出的摘要，只回答 yes、no 或 maybe。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": false
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/process",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 1024,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 900000,
+          "finalize_reserve_ms": 240000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 1024
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "train": {
+        "purpose": "training",
+        "dataset": {
+          "id": "full-pubmedqa",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "train",
+          "subset": "fold0"
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "依据给出的摘要，只回答 yes、no 或 maybe。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": true
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/process",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9001/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 1,
+            "top_p": 1,
+            "max_output_tokens": 1024,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 900000,
+          "finalize_reserve_ms": 240000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 1024
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7,
+        "training": {
+          "require_token_trace": true
+        }
+      },
+      "dataset": {
+        "id": "full-pubmedqa",
+        "splits": [
+          {
+            "split": "test",
+            "subset": "",
+            "files": [
+              "test.json"
+            ],
+            "count": 500
+          },
+          {
+            "split": "train",
+            "subset": "fold0",
+            "files": [
+              "fold0-train.json"
+            ],
+            "count": 450
+          },
+          {
+            "split": "dev",
+            "subset": "fold0",
+            "files": [
+              "fold0-dev.json"
+            ],
+            "count": 50
+          },
+          {
+            "split": "train",
+            "subset": "fold1",
+            "files": [
+              "fold1-train.json"
+            ],
+            "count": 450
+          },
+          {
+            "split": "dev",
+            "subset": "fold1",
+            "files": [
+              "fold1-dev.json"
+            ],
+            "count": 50
+          },
+          {
+            "split": "train",
+            "subset": "fold2",
+            "files": [
+              "fold2-train.json"
+            ],
+            "count": 450
+          },
+          {
+            "split": "dev",
+            "subset": "fold2",
+            "files": [
+              "fold2-dev.json"
+            ],
+            "count": 50
+          },
+          {
+            "split": "train",
+            "subset": "fold3",
+            "files": [
+              "fold3-train.json"
+            ],
+            "count": 450
+          },
+          {
+            "split": "dev",
+            "subset": "fold3",
+            "files": [
+              "fold3-dev.json"
+            ],
+            "count": 50
+          },
+          {
+            "split": "train",
+            "subset": "fold4",
+            "files": [
+              "fold4-train.json"
+            ],
+            "count": 450
+          },
+          {
+            "split": "dev",
+            "subset": "fold4",
+            "files": [
+              "fold4-dev.json"
+            ],
+            "count": 50
+          },
+          {
+            "split": "train",
+            "subset": "fold5",
+            "files": [
+              "fold5-train.json"
+            ],
+            "count": 450
+          },
+          {
+            "split": "dev",
+            "subset": "fold5",
+            "files": [
+              "fold5-dev.json"
+            ],
+            "count": 50
+          },
+          {
+            "split": "train",
+            "subset": "fold6",
+            "files": [
+              "fold6-train.json"
+            ],
+            "count": 450
+          },
+          {
+            "split": "dev",
+            "subset": "fold6",
+            "files": [
+              "fold6-dev.json"
+            ],
+            "count": 50
+          },
+          {
+            "split": "train",
+            "subset": "fold7",
+            "files": [
+              "fold7-train.json"
+            ],
+            "count": 450
+          },
+          {
+            "split": "dev",
+            "subset": "fold7",
+            "files": [
+              "fold7-dev.json"
+            ],
+            "count": 50
+          },
+          {
+            "split": "train",
+            "subset": "fold8",
+            "files": [
+              "fold8-train.json"
+            ],
+            "count": 450
+          },
+          {
+            "split": "dev",
+            "subset": "fold8",
+            "files": [
+              "fold8-dev.json"
+            ],
+            "count": 50
+          },
+          {
+            "split": "train",
+            "subset": "fold9",
+            "files": [
+              "fold9-train.json"
+            ],
+            "count": 450
+          },
+          {
+            "split": "dev",
+            "subset": "fold9",
+            "files": [
+              "fold9-dev.json"
+            ],
+            "count": 50
+          }
+        ]
+      },
+      "source": {
+        "name": "pubmedqa",
+        "upstream": "https://github.com/pubmedqa/pubmedqa",
+        "partitions": {
+          "labeled": 1000
+        },
+        "splits": {
+          "test": {
+            "purpose": "evaluation",
+            "count": 500,
+            "split": "test",
+            "subset": ""
+          },
+          "fold0-train": {
+            "purpose": "training",
+            "count": 450,
+            "split": "train",
+            "subset": "fold0"
+          },
+          "fold0-dev": {
+            "purpose": "evaluation",
+            "count": 50,
+            "split": "dev",
+            "subset": "fold0"
+          },
+          "fold1-train": {
+            "purpose": "training",
+            "count": 450,
+            "split": "train",
+            "subset": "fold1"
+          },
+          "fold1-dev": {
+            "purpose": "evaluation",
+            "count": 50,
+            "split": "dev",
+            "subset": "fold1"
+          },
+          "fold2-train": {
+            "purpose": "training",
+            "count": 450,
+            "split": "train",
+            "subset": "fold2"
+          },
+          "fold2-dev": {
+            "purpose": "evaluation",
+            "count": 50,
+            "split": "dev",
+            "subset": "fold2"
+          },
+          "fold3-train": {
+            "purpose": "training",
+            "count": 450,
+            "split": "train",
+            "subset": "fold3"
+          },
+          "fold3-dev": {
+            "purpose": "evaluation",
+            "count": 50,
+            "split": "dev",
+            "subset": "fold3"
+          },
+          "fold4-train": {
+            "purpose": "training",
+            "count": 450,
+            "split": "train",
+            "subset": "fold4"
+          },
+          "fold4-dev": {
+            "purpose": "evaluation",
+            "count": 50,
+            "split": "dev",
+            "subset": "fold4"
+          },
+          "fold5-train": {
+            "purpose": "training",
+            "count": 450,
+            "split": "train",
+            "subset": "fold5"
+          },
+          "fold5-dev": {
+            "purpose": "evaluation",
+            "count": 50,
+            "split": "dev",
+            "subset": "fold5"
+          },
+          "fold6-train": {
+            "purpose": "training",
+            "count": 450,
+            "split": "train",
+            "subset": "fold6"
+          },
+          "fold6-dev": {
+            "purpose": "evaluation",
+            "count": 50,
+            "split": "dev",
+            "subset": "fold6"
+          },
+          "fold7-train": {
+            "purpose": "training",
+            "count": 450,
+            "split": "train",
+            "subset": "fold7"
+          },
+          "fold7-dev": {
+            "purpose": "evaluation",
+            "count": 50,
+            "split": "dev",
+            "subset": "fold7"
+          },
+          "fold8-train": {
+            "purpose": "training",
+            "count": 450,
+            "split": "train",
+            "subset": "fold8"
+          },
+          "fold8-dev": {
+            "purpose": "evaluation",
+            "count": 50,
+            "split": "dev",
+            "subset": "fold8"
+          },
+          "fold9-train": {
+            "purpose": "training",
+            "count": 450,
+            "split": "train",
+            "subset": "fold9"
+          },
+          "fold9-dev": {
+            "purpose": "evaluation",
+            "count": 50,
+            "split": "dev",
+            "subset": "fold9"
+          }
+        },
+        "files_count": 2,
+        "companions_count": 0
+      }
+    },
+    "olymmath": {
+      "package": {
+        "id": "datasets/olymmath",
+        "version": "1.0.1",
+        "entrypoints": {
+          "dataset_adapter": "olymmath.dataset_adapter:OlymmathAdapter",
+          "environment": "olymmath.environment:OlymmathEnvironment",
+          "scorer": "olymmath.scorer:OlymmathScorer"
+        },
+        "models": {
+          "input": "olymmath.models:OlymmathInput",
+          "private_data": "olymmath.models:OlymmathPrivateData"
+        },
+        "internet_access": true,
+        "required_capabilities": []
+      },
+      "evaluation": {
+        "purpose": "evaluation",
+        "dataset": {
+          "id": "full-olymmath",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "OlymMATH-EN-EASY",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "最后用 \\boxed{答案} 给出结果。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": true
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/process",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 1024,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 900000,
+          "finalize_reserve_ms": 240000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 1024
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "collection": {
+        "purpose": "trajectory_collection",
+        "dataset": {
+          "id": "full-olymmath",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "OlymMATH-EN-EASY",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "最后用 \\boxed{答案} 给出结果。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": false
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/process",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 1024,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 900000,
+          "finalize_reserve_ms": 240000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 1024
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "dataset": {
+        "id": "full-olymmath",
+        "splits": [
+          {
+            "split": "OlymMATH-EN-EASY",
+            "subset": "",
+            "files": [
+              "OlymMATH-EN-EASY.jsonl"
+            ],
+            "count": 100
+          },
+          {
+            "split": "OlymMATH-EN-HARD",
+            "subset": "",
+            "files": [
+              "OlymMATH-EN-HARD.jsonl"
+            ],
+            "count": 100
+          },
+          {
+            "split": "OlymMATH-ZH-EASY",
+            "subset": "",
+            "files": [
+              "OlymMATH-ZH-EASY.jsonl"
+            ],
+            "count": 100
+          },
+          {
+            "split": "OlymMATH-ZH-HARD",
+            "subset": "",
+            "files": [
+              "OlymMATH-ZH-HARD.jsonl"
+            ],
+            "count": 100
+          }
+        ]
+      },
+      "source": {
+        "name": "olymmath",
+        "upstream": "https://github.com/RUCAIBox/OlymMATH",
+        "partitions": {
+          "OlymMATH-EN-EASY": 100,
+          "OlymMATH-EN-HARD": 100,
+          "OlymMATH-ZH-EASY": 100,
+          "OlymMATH-ZH-HARD": 100
+        },
+        "splits": {
+          "OlymMATH-EN-EASY": {
+            "purpose": "evaluation",
+            "count": 100,
+            "split": "OlymMATH-EN-EASY",
+            "subset": ""
+          },
+          "OlymMATH-EN-HARD": {
+            "purpose": "evaluation",
+            "count": 100,
+            "split": "OlymMATH-EN-HARD",
+            "subset": ""
+          },
+          "OlymMATH-ZH-EASY": {
+            "purpose": "evaluation",
+            "count": 100,
+            "split": "OlymMATH-ZH-EASY",
+            "subset": ""
+          },
+          "OlymMATH-ZH-HARD": {
+            "purpose": "evaluation",
+            "count": 100,
+            "split": "OlymMATH-ZH-HARD",
+            "subset": ""
+          }
+        },
+        "files_count": 4,
+        "companions_count": 0
+      }
+    },
+    "scitab": {
+      "package": {
+        "id": "datasets/scitab",
+        "version": "1.0.1",
+        "entrypoints": {
+          "dataset_adapter": "scitab.dataset_adapter:ScitabAdapter",
+          "environment": "scitab.environment:ScitabEnvironment",
+          "scorer": "scitab.scorer:ScitabScorer"
+        },
+        "models": {
+          "input": "scitab.models:ScitabInput",
+          "private_data": "scitab.models:ScitabPrivateData"
+        },
+        "internet_access": true,
+        "required_capabilities": []
+      },
+      "evaluation": {
+        "purpose": "evaluation",
+        "dataset": {
+          "id": "full-scitab",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "依据表格，只回答 supports、refutes 或 not enough info。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": true
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/process",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 1024,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 900000,
+          "finalize_reserve_ms": 240000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 1024
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "collection": {
+        "purpose": "trajectory_collection",
+        "dataset": {
+          "id": "full-scitab",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "依据表格，只回答 supports、refutes 或 not enough info。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": false
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/process",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 1024,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 900000,
+          "finalize_reserve_ms": 240000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 1024
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "dataset": {
+        "id": "full-scitab",
+        "splits": [
+          {
+            "split": "test",
+            "subset": "",
+            "files": [
+              "sci_tab.json"
+            ],
+            "count": 1224
+          }
+        ]
+      },
+      "source": {
+        "name": "scitab",
+        "upstream": "https://github.com/XinyuanLu00/SciTab",
+        "partitions": {
+          "test": 1224
+        },
+        "splits": {
+          "test": {
+            "purpose": "evaluation",
+            "count": 1224,
+            "split": "test",
+            "subset": ""
+          }
+        },
+        "files_count": 1,
+        "companions_count": 0
+      }
+    },
+    "dscodebench": {
+      "package": {
+        "id": "datasets/dscodebench",
+        "version": "1.0.1",
+        "entrypoints": {
+          "dataset_adapter": "dscodebench.dataset_adapter:DscodebenchAdapter",
+          "environment": "dscodebench.environment:DscodebenchEnvironment",
+          "scorer": "dscodebench.scorer:DscodebenchScorer"
+        },
+        "models": {
+          "input": "dscodebench.models:DscodebenchInput",
+          "private_data": "dscodebench.models:DscodebenchPrivateData"
+        },
+        "internet_access": true,
+        "required_capabilities": [
+          "exec.v1",
+          "filesystem.v1"
+        ]
+      },
+      "evaluation": {
+        "purpose": "evaluation",
+        "dataset": {
+          "id": "full-dscodebench",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "只返回完整 Python 代码，定义 solve(values)，不使用 Markdown 围栏。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": true
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/process",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 1024,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 900000,
+          "finalize_reserve_ms": 240000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 1024
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "collection": {
+        "purpose": "trajectory_collection",
+        "dataset": {
+          "id": "full-dscodebench",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "只返回完整 Python 代码，定义 solve(values)，不使用 Markdown 围栏。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": false
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/process",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 1024,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 900000,
+          "finalize_reserve_ms": 240000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 1024
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "dataset": {
+        "id": "full-dscodebench",
+        "splits": [
+          {
+            "split": "test",
+            "subset": "",
+            "files": [
+              "DSCodeBench.json"
+            ],
+            "count": 1000
+          }
+        ]
+      },
+      "source": {
+        "name": "dscodebench",
+        "upstream": "https://github.com/ShuyinOuyang/DSCodeBench",
+        "partitions": {
+          "test": 1000
+        },
+        "splits": {
+          "test": {
+            "purpose": "evaluation",
+            "count": 1000,
+            "split": "test",
+            "subset": ""
+          }
+        },
+        "files_count": 1,
+        "companions_count": 0
+      }
+    },
+    "swe_verified": {
+      "package": {
+        "id": "datasets/swe-verified",
+        "version": "1.0.1",
+        "entrypoints": {
+          "dataset_adapter": "swe_verified.dataset_adapter:SweVerifiedAdapter",
+          "environment": "swe_verified.environment:SweVerifiedEnvironment",
+          "scorer": "swe_verified.scorer:SweVerifiedScorer"
+        },
+        "models": {
+          "input": "swe_verified.models:SweVerifiedInput",
+          "private_data": "swe_verified.models:SweVerifiedPrivateData"
+        },
+        "internet_access": true,
+        "required_capabilities": [
+          "exec.v1",
+          "filesystem.v1"
+        ]
+      },
+      "evaluation": {
+        "purpose": "evaluation",
+        "dataset": {
+          "id": "full-swe-verified",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "只返回可被 git apply 应用的 unified diff，不使用 Markdown 围栏。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": true
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/docker",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 4096,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 3600000,
+          "finalize_reserve_ms": 1800000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 4096
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "collection": {
+        "purpose": "trajectory_collection",
+        "dataset": {
+          "id": "full-swe-verified",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "只返回可被 git apply 应用的 unified diff，不使用 Markdown 围栏。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": false
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/docker",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 4096,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 3600000,
+          "finalize_reserve_ms": 1800000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 4096
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "dataset": {
+        "id": "full-swe-verified",
+        "splits": [
+          {
+            "split": "test",
+            "subset": "",
+            "files": [
+              "data/test-00000-of-00001.parquet"
+            ],
+            "count": 500
+          }
+        ]
+      },
+      "source": {
+        "name": "swe_verified",
+        "upstream": "https://huggingface.co/datasets/princeton-nlp/SWE-bench_Verified",
+        "partitions": {
+          "test": 500
+        },
+        "splits": {
+          "test": {
+            "purpose": "evaluation",
+            "count": 500,
+            "split": "test",
+            "subset": ""
+          }
+        },
+        "files_count": 1,
+        "companions_count": 0
+      }
+    },
+    "swe_lite": {
+      "package": {
+        "id": "datasets/swe-lite",
+        "version": "1.0.1",
+        "entrypoints": {
+          "dataset_adapter": "swe_lite.dataset_adapter:SweLiteAdapter",
+          "environment": "swe_lite.environment:SweLiteEnvironment",
+          "scorer": "swe_lite.scorer:SweLiteScorer"
+        },
+        "models": {
+          "input": "swe_lite.models:SweLiteInput",
+          "private_data": "swe_lite.models:SweLitePrivateData"
+        },
+        "internet_access": true,
+        "required_capabilities": [
+          "exec.v1",
+          "filesystem.v1"
+        ]
+      },
+      "evaluation": {
+        "purpose": "evaluation",
+        "dataset": {
+          "id": "full-swe-lite",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "只返回可被 git apply 应用的 unified diff，不使用 Markdown 围栏。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": true
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/docker",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 4096,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 3600000,
+          "finalize_reserve_ms": 1800000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 4096
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "collection": {
+        "purpose": "trajectory_collection",
+        "dataset": {
+          "id": "full-swe-lite",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "只返回可被 git apply 应用的 unified diff，不使用 Markdown 围栏。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": false
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/docker",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 4096,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 3600000,
+          "finalize_reserve_ms": 1800000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 4096
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "dataset": {
+        "id": "full-swe-lite",
+        "splits": [
+          {
+            "split": "dev",
+            "subset": "",
+            "files": [
+              "data/dev-00000-of-00001.parquet"
+            ],
+            "count": 23
+          },
+          {
+            "split": "test",
+            "subset": "",
+            "files": [
+              "data/test-00000-of-00001.parquet"
+            ],
+            "count": 300
+          }
+        ]
+      },
+      "source": {
+        "name": "swe_lite",
+        "upstream": "https://huggingface.co/datasets/princeton-nlp/SWE-bench_Lite",
+        "partitions": {
+          "dev": 23,
+          "test": 300
+        },
+        "splits": {
+          "dev": {
+            "purpose": "evaluation",
+            "count": 23,
+            "split": "dev",
+            "subset": ""
+          },
+          "test": {
+            "purpose": "evaluation",
+            "count": 300,
+            "split": "test",
+            "subset": ""
+          }
+        },
+        "files_count": 2,
+        "companions_count": 0
+      }
+    },
+    "swe_pro": {
+      "package": {
+        "id": "datasets/swe-pro",
+        "version": "1.0.1",
+        "entrypoints": {
+          "dataset_adapter": "swe_pro.dataset_adapter:SweProAdapter",
+          "environment": "swe_pro.environment:SweProEnvironment",
+          "scorer": "swe_pro.scorer:SweProScorer"
+        },
+        "models": {
+          "input": "swe_pro.models:SweProInput",
+          "private_data": "swe_pro.models:SweProPrivateData"
+        },
+        "internet_access": true,
+        "required_capabilities": [
+          "exec.v1",
+          "filesystem.v1"
+        ]
+      },
+      "evaluation": {
+        "purpose": "evaluation",
+        "dataset": {
+          "id": "full-swe-pro",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "只返回可被 git apply 应用的 unified diff，不使用 Markdown 围栏。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": true
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/docker",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 4096,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 3600000,
+          "finalize_reserve_ms": 1800000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 4096
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "collection": {
+        "purpose": "trajectory_collection",
+        "dataset": {
+          "id": "full-swe-pro",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "test",
+          "subset": ""
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "只返回可被 git apply 应用的 unified diff，不使用 Markdown 围栏。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": false
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/docker",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9000/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 0,
+            "top_p": 1,
+            "max_output_tokens": 4096,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 3600000,
+          "finalize_reserve_ms": 1800000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 4096
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "dataset": {
+        "id": "full-swe-pro",
+        "splits": [
+          {
+            "split": "test",
+            "subset": "",
+            "files": [
+              "data/test-00000-of-00001.parquet"
+            ],
+            "count": 731
+          }
+        ]
+      },
+      "source": {
+        "name": "swe_pro",
+        "upstream": "https://huggingface.co/datasets/ScaleAI/SWE-bench_Pro",
+        "partitions": {
+          "test": 731
+        },
+        "splits": {
+          "test": {
+            "purpose": "evaluation",
+            "count": 731,
+            "split": "test",
+            "subset": ""
+          }
+        },
+        "files_count": 1,
+        "companions_count": 1463
+      }
+    },
+    "swe_smith": {
+      "package": {
+        "id": "datasets/swe-smith",
+        "version": "1.0.2",
+        "entrypoints": {
+          "dataset_adapter": "swe_smith.dataset_adapter:SweSmithAdapter",
+          "environment": "swe_smith.environment:SweSmithEnvironment",
+          "scorer": "swe_smith.scorer:SweSmithScorer"
+        },
+        "models": {
+          "input": "swe_smith.models:SweSmithInput",
+          "private_data": "swe_smith.models:SweSmithPrivateData"
+        },
+        "internet_access": true,
+        "required_capabilities": [
+          "exec.v1",
+          "filesystem.v1"
+        ]
+      },
+      "collection": {
+        "purpose": "trajectory_collection",
+        "dataset": {
+          "id": "full-swe-smith",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "train",
+          "subset": "with-problem-statement"
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "只返回可被 git apply 应用的 unified diff，不使用 Markdown 围栏。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": false
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/docker",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9001/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 1,
+            "top_p": 1,
+            "max_output_tokens": 4096,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 3600000,
+          "finalize_reserve_ms": 1800000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 4096
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7
+      },
+      "train": {
+        "purpose": "training",
+        "dataset": {
+          "id": "full-swe-smith",
+          "revision": "REPLACE_WITH_PUBLISHED_REVISION",
+          "split": "train",
+          "subset": "with-problem-statement"
+        },
+        "agent": {
+          "implementation": {
+            "id": "agents/plain",
+            "version": "1.0.2"
+          },
+          "config": {
+            "history_policy": "full",
+            "system_prompt": "只返回可被 git apply 应用的 unified diff，不使用 Markdown 围栏。"
+          }
+        },
+        "tools": [],
+        "scoring": {
+          "enabled": true
+        },
+        "backend": {
+          "implementation": {
+            "id": "backends/docker",
+            "version": "1.0.0"
+          },
+          "resources": {
+            "cpu_cores": 1,
+            "memory_bytes": 2147483648,
+            "process_limit": 128,
+            "disk_bytes": 2147483648
+          }
+        },
+        "model": {
+          "endpoint": "http://127.0.0.1:9001/v1",
+          "model_id": "REPLACE_WITH_YOUR_MODEL",
+          "credential_ref": "",
+          "source": "real",
+          "generation": {
+            "temperature": 1,
+            "top_p": 1,
+            "max_output_tokens": 4096,
+            "stop": []
+          },
+          "max_transport_retries": 0
+        },
+        "limits": {
+          "total_timeout_ms": 3600000,
+          "finalize_reserve_ms": 1800000,
+          "max_generations": 1,
+          "max_tool_calls": 0,
+          "max_total_output_tokens": 4096
+        },
+        "retry": {
+          "max_attempts": 1,
+          "initial_backoff_ms": 500,
+          "max_backoff_ms": 5000
+        },
+        "trajectory_retention_days": 7,
+        "training": {
+          "require_token_trace": true
+        }
+      },
+      "dataset": {
+        "id": "full-swe-smith",
+        "splits": [
+          {
+            "split": "train",
+            "subset": "with-problem-statement",
+            "files": [
+              "data/train-00000-of-00011.parquet",
+              "data/train-00001-of-00011.parquet",
+              "data/train-00002-of-00011.parquet",
+              "data/train-00003-of-00011.parquet",
+              "data/train-00004-of-00011.parquet",
+              "data/train-00005-of-00011.parquet",
+              "data/train-00006-of-00011.parquet",
+              "data/train-00007-of-00011.parquet",
+              "data/train-00008-of-00011.parquet",
+              "data/train-00009-of-00011.parquet",
+              "data/train-00010-of-00011.parquet"
+            ],
+            "count": 41103
+          }
+        ]
+      },
+      "source": {
+        "name": "swe_smith",
+        "upstream": "https://huggingface.co/datasets/SWE-bench/SWE-smith",
+        "partitions": {
+          "train": 41103
+        },
+        "splits": {
+          "train": {
+            "purpose": "training",
+            "count": 41103,
+            "split": "train",
+            "subset": "with-problem-statement"
+          }
+        },
+        "files_count": 11,
+        "companions_count": 1
+      }
+    }
+  },
+  "configs": {
+    "cluster-local.yaml": {
+      "name": "local",
+      "install_dir": "/opt/uenv",
+      "tls": {
+        "mode": "disabled"
+      },
+      "hosts": {
+        "local": {
+          "connection": "local",
+          "address": "127.0.0.1",
+          "configs": {
+            "server": "server.yaml",
+            "worker": "worker.yaml",
+            "hub": "hub.yaml"
+          }
+        }
+      }
+    },
+    "cluster-multihost.yaml": {
+      "name": "training",
+      "install_dir": "/opt/uenv",
+      "tls": {
+        "mode": "managed"
+      },
+      "hosts": {
+        "server-1": {
+          "address": "10.0.0.10",
+          "configs": {
+            "server": "server.yaml"
+          },
+          "ssh": {
+            "user": "root",
+            "port": 22,
+            "auth": "password"
+          }
+        },
+        "hub-1": {
+          "address": "10.0.0.20",
+          "configs": {
+            "hub": "hub.yaml"
+          },
+          "ssh": {
+            "user": "root",
+            "port": 22,
+            "auth": "password"
+          }
+        },
+        "worker-1": {
+          "address": "10.0.0.31",
+          "configs": {
+            "worker": "worker.yaml"
+          },
+          "ssh": {
+            "user": "root",
+            "port": 22,
+            "auth": "password"
+          }
+        },
+        "worker-2": {
+          "address": "10.0.0.32",
+          "configs": {
+            "worker": "worker.yaml"
+          },
+          "ssh": {
+            "user": "root",
+            "port": 22,
+            "auth": "password"
+          }
+        },
+        "worker-3": {
+          "address": "10.0.0.33",
+          "configs": {
+            "worker": "worker.yaml"
+          },
+          "ssh": {
+            "user": "root",
+            "port": 22,
+            "auth": "password"
+          }
+        }
+      }
+    },
+    "hub.yaml": {
+      "server": {
+        "host": "127.0.0.1",
+        "port": 19120
+      },
+      "tls": null,
+      "database": {
+        "url": "sqlite://state/hub/hub.db",
+        "max_connections": 16
+      },
+      "rate_limit": {
+        "enabled": true,
+        "requests_per_second": 100,
+        "burst": 200,
+        "trusted_proxies": []
+      },
+      "cors": {
+        "allow_origins": [
+          "*"
+        ]
+      },
+      "images": {
+        "engine": "docker",
+        "platform": "linux/amd64"
+      },
+      "packages": {
+        "artifact_dir": "state/hub/artifacts"
+      }
+    },
+    "server.yaml": {
+      "listen": "127.0.0.1:19100",
+      "metrics": {
+        "listen": "127.0.0.1:19130"
+      },
+      "database": "state/server/server.db",
+      "files": "state/server/files",
+      "metadata": {
+        "python": "current/venv/bin/python",
+        "hub": {
+          "cache": "state/server/metadata"
+        }
+      },
+      "epoch": 1,
+      "queue_capacity": 1000,
+      "tls": null
+    },
+    "worker.yaml": {
+      "listen": "127.0.0.1:19110",
+      "database": "state/worker/worker.db",
+      "files": "state/worker/files",
+      "epoch": 1,
+      "capacity": 1,
+      "capabilities": [
+        "internet_access.v1",
+        "exec.v1",
+        "filesystem.v1"
+      ],
+      "resource_capacity": {
+        "cpu_cores": 2,
+        "memory_bytes": 4294967296,
+        "process_limit": 256,
+        "disk_bytes": 4294967296
+      },
+      "components": {
+        "datasets": [],
+        "agents": [
+          {
+            "id": "agents/plain",
+            "version": "1.0.2",
+            "source": "current/defaults/plain"
+          }
+        ],
+        "tools": [
+          {
+            "id": "tools/arithmetic",
+            "version": "1.0.2",
+            "source": "current/defaults/arithmetic"
+          },
+          {
+            "id": "tools/workspace",
+            "version": "1.0.0",
+            "source": "current/defaults/workspace"
+          }
+        ]
+      },
+      "runtime": {
+        "python": "current/venv/bin/python",
+        "model_credentials_file": "credentials/model-credentials.json",
+        "role_python": "/opt/uenv/runtime/bin/python3",
+        "platform_rootfs": "config/../rootfs",
+        "session_directory": "state/worker/sessions",
+        "default_process_profile": "tutorial",
+        "process_profiles": {
+          "tutorial": {
+            "rootfs": "config/../rootfs",
+            "bubblewrap": "current/runtime/bin/bwrap",
+            "cgroup_parent": "/sys/fs/cgroup/unused-until-delegated"
+          }
+        }
+      },
+      "tls": null
+    }
+  },
+  "templates": {
+    "examples/tutorial_qa/code_package/package.yaml": "id: datasets/tutorial-qa\nversion: 0.1.1\nentrypoints:\n  dataset_adapter: tutorial_qa.dataset_adapter:TutorialAdapter\n  environment: tutorial_qa.environment:TutorialEnvironment\n  scorer: tutorial_qa.scorer:TutorialScorer\nmodels:\n  input: tutorial_qa.models:TutorialInput\n  private_data: tutorial_qa.models:TutorialPrivateData\ninternet_access: false\nrequired_capabilities: []\n",
+    "examples/tutorial_qa/code_package/src/tutorial_qa/dataset_adapter.py": "from uenv.sdk import DatasetAdapter, PreparedSample\nfrom .models import TutorialInput, TutorialPrivateData\n\n\nclass TutorialAdapter(DatasetAdapter):\n    def normalize(self, row: dict) -> PreparedSample:\n        sample_id = row.get(\"id\")\n        if type(sample_id) not in (str, int) or not str(sample_id).strip():\n            raise ValueError(\"id 必须是非空字符串或整数\")\n        prompt = row.get(\"prompt\")\n        expected = row.get(\"expected\")\n        if not isinstance(prompt, str) or not prompt.strip():\n            raise ValueError(\"prompt 必须是非空文本\")\n        if not isinstance(expected, str) or not expected.strip():\n            raise ValueError(\"expected 必须是非空文本\")\n        return PreparedSample(\n            sample_id=str(sample_id),\n            input=TutorialInput(instruction=prompt.strip()),\n            private_data=TutorialPrivateData(answer=expected.strip()),\n        )\n",
+    "examples/tutorial_qa/code_package/src/tutorial_qa/environment.py": "from uenv.sdk import Environment, Observation, TaskSpec\n\n\nclass TutorialEnvironment(Environment):\n    def reset(self, task: TaskSpec, *, seed: int) -> Observation:\n        return Observation(content=task.input.instruction)\n",
+    "examples/tutorial_qa/code_package/src/tutorial_qa/scorer.py": "from uenv.sdk import (\n    Scorer, ScoreInput, ScoreResult, read_reference_text,\n)\n\n\ndef grade_text(predicted: str, expected: str) -> bool:\n    \"\"\"忽略两端空白，对完整答案进行严格匹配。\"\"\"\n    return bool(expected.strip()) and predicted.strip() == expected.strip()\n\n\nclass TutorialScorer(Scorer):\n    def score(self, request: ScoreInput) -> ScoreResult:\n        predicted, reference = read_reference_text(request)\n        return ScoreResult.binary(grade_text(predicted, reference[\"answer\"]))\n",
+    "examples/tutorial_agent/agent.yaml": "id: agents/tutorial\nversion: 0.1.0\nentrypoints:\n  agent: tutorial_agent.agent:TutorialAgent\nmodels:\n  agent_config: tutorial_agent.models:TutorialAgentConfig\nrequired_tool_names: []\n",
+    "examples/tutorial_agent/src/tutorial_agent/agent.py": "from copy import deepcopy\nfrom uenv.sdk import AgentRunner\n\n\nclass TutorialAgent(AgentRunner):\n    async def run(self, context) -> list[dict]:\n        if context.tools:\n            raise ValueError(\"本示例智能体只支持无工具运行\")\n        messages = []\n        prompt = self.config[\"system_prompt\"]\n        if prompt:\n            messages.append({\n                \"role\": \"system\",\n                \"content\": [{\"kind\": \"text\", \"text\": prompt}],\n            })\n        messages.append({\n            \"role\": \"user\",\n            \"content\": deepcopy(context.observation.content),\n        })\n        generation = await context.generate(messages)\n        if generation[\"finish_reason\"] not in {\"stop\", \"length\"}:\n            raise ValueError(\"单轮智能体没有得到可提交的最终回答\")\n        return deepcopy(generation[\"response\"])\n",
+    "examples/tutorial_agent/src/tutorial_agent/models.py": "from uenv.sdk import UEnvModel\n\n\nclass TutorialAgentConfig(UEnvModel):\n    system_prompt: str = \"只回答最终答案。\"\n",
+    "examples/tutorial_tools/tools.yaml": "id: tools/tutorial\nversion: 0.1.0\nentrypoints:\n  tools: tutorial_tools.tools\n",
+    "examples/tutorial_tools/src/tutorial_tools/tools.py": "from uenv.sdk import Observation, SandboxToolContext, ToolContext, UEnvModel\nfrom uenv.sdk.tools import tool\n\n@tool(side_effect=\"read_only\")\ndef add(left: int, right: int) -> Observation:\n    \"\"\"计算两个整数之和。\"\"\"\n    return Observation(content=str(left + right))\n\nclass GreetingConfig(UEnvModel):\n    prefix: str = \"你好，\"\n\n\n@tool(\n    execution_scope=\"agent_state\",\n    side_effect=\"read_only\",\n    config_model=GreetingConfig,\n)\ndef greet(name: str, *, context: ToolContext) -> Observation:\n    \"\"\"按固定问候语称呼指定对象。\"\"\"\n    return Observation(content=context.config['prefix'] + name)\n\n@tool(execution_scope=\"sandbox\", side_effect=\"read_only\")\ndef read_text(path: str, *, context: SandboxToolContext) -> Observation:\n    \"\"\"读取当前任务工作区中的 UTF-8 文本文件。\"\"\"\n    content = context.workspace.read_file(path)\n    return Observation(content=content.decode('utf-8'))\n",
+    "examples/framework/adapter.py": "\"\"\"Framework-neutral example: adapt an already normalized task and real token records.\"\"\"\r\nfrom contextlib import aclosing\r\nfrom copy import deepcopy\r\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\nfrom uenv.bridge import UEnvClient\nfrom uenv.bridge.client_settings import load_client_settings\nfrom uenv.bridge.model_gateway import ModelGateway\nfrom uenv.bridge.training import iter_training_batch\nfrom uenv.sdk.hub import HubClient\nfrom uenv.sdk.package_loader import load_yaml\nfrom uenv.sdk.training_records import parameter_version_bounds\r\n\r\n\r\n@dataclass\r\nclass TaskSample:\r\n    task: dict\r\n    private_data: dict | None = None\r\n\r\n\r\n@dataclass\r\nclass TokenSequence:\r\n    generation_id: str\r\n    input_ids: list[int]\r\n    output_ids: list[int]\r\n    logprobs: list[float]\r\n    loss_mask: list[int]\r\n    parameter_version_min: int\r\n    parameter_version_max: int\r\n\r\n\r\n@dataclass\r\nclass TrainingEpisode:\r\n    episode_id: str\r\n    dataset: dict\r\n    sample_id: str\r\n    reward: float\r\n    generations: list[TokenSequence]\r\n    score: dict\r\n\r\n\r\ndef to_uenv_request(sample: TaskSample) -> dict:\r\n    # task/private_data come from prepare_raw or exported Hub training input.\r\n    request = {\"task\": deepcopy(sample.task)}\r\n    if sample.private_data is not None:\r\n        request[\"private_data\"] = deepcopy(sample.private_data)\r\n    return request\r\n\r\n\r\ndef to_framework_output(result: dict, generations: list[dict]) -> TrainingEpisode:\r\n    # Called only after Bridge validates identity, score, tokens and versions.\r\n    sequences = [TokenSequence(\r\n        generation_id=g[\"generation_id\"], input_ids=list(g[\"input_token_ids\"]),\r\n        output_ids=list(g[\"output_token_ids\"]), logprobs=list(g[\"output_logprobs\"]),\r\n        loss_mask=list(g[\"loss_mask\"]),\r\n        parameter_version_min=parameter_version_bounds(g)[0],\r\n        parameter_version_max=parameter_version_bounds(g)[1],\r\n    ) for g in generations]\r\n    return TrainingEpisode(result[\"episode_id\"], deepcopy(result[\"dataset\"]), result[\"sample_id\"],\r\n                           result[\"score\"][\"reward\"], sequences, deepcopy(result[\"score\"]))\r\n\r\n\r\nasync def run_batch(client, run, samples, *, generate,\n                    tokenizer, bind=\"127.0.0.1\", port=9001, public_endpoint=None,\r\n                    ssl_context=None, timeout=600):\r\n    \"\"\"Sample one batch. The framework updates weights after this function returns.\r\n\r\n    generate is the framework's async real-generation callback. A remote Worker\r\n    needs a reachable HTTPS public_endpoint and a matching TLS certificate.\r\n    \"\"\"\r\n    if bind not in {\"127.0.0.1\", \"localhost\", \"::1\"} and not public_endpoint:\r\n        raise ValueError(\"Remote workers require a reachable public_endpoint\")\r\n    gateway = ModelGateway(generate)\r\n    try:\r\n        endpoint = await gateway.start(host=bind, port=port, ssl_context=ssl_context)\r\n        configured = deepcopy(run)\r\n        configured[\"model\"][\"endpoint\"] = public_endpoint or endpoint\r\n        configured[\"model\"][\"credential_ref\"] = \"\"\r\n        async with aclosing(iter_training_batch(\r\n            client, configured, [to_uenv_request(sample) for sample in samples],\r\n            tokenizer=tokenizer,\r\n            timeout=timeout,\r\n        )) as results:\r\n            return [to_framework_output(result, generations)\r\n                    async for result, generations in results]\r\n    finally:\n        await gateway.close()\n\n\nasync def sample_batch(sample_rows, generate, tokenizer, *,\n                       run_file=\"training-input/train.yaml\", client_config=None,\n                       **gateway_options):\n    \"\"\"Consume exported training input using the installed or selected cluster.\n\n    Hub supplies the dataset schemas and immutable publication metadata before\n    UEnvClient.prepare validates the exported samples. The model callback and\n    optimizer remain owned by the training framework.\n    \"\"\"\n    connection = load_client_settings(client_config)\n    run = load_yaml(Path(run_file))\n    samples = [TaskSample(**row) for row in sample_rows]\n    with UEnvClient(connection.server, hub=HubClient(connection.hub)) as client:\n        return await run_batch(client, run, samples, generate=generate,\n                               tokenizer=tokenizer, **gateway_options)\n",
+    "examples/tutorial_qa/code_package/pyproject.toml": "[build-system]\nrequires = [\"setuptools>=82,<83\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[project]\nname = \"uenv-tutorial-qa\"\nversion = \"0.1.1\"\nrequires-python = \">=3.12\"\ndependencies = [\"uenv-sdk==0.1.0\"]\n\n[tool.setuptools.packages.find]\nwhere = [\"src\"]\n",
+    "examples/tutorial_qa/code_package/src/tutorial_qa/models.py": "from typing import Annotated\nfrom uenv.sdk import Field, UEnvModel\n\n\nclass TutorialInput(UEnvModel):\n    \"\"\"智能体可见的题目。\"\"\"\n\n    instruction: Annotated[str, Field(\"题目正文\", min_length=1)]\n\n\nclass TutorialPrivateData(UEnvModel):\n    \"\"\"仅供评分使用的参考答案。\"\"\"\n\n    answer: Annotated[str, Field(\"标准答案\", min_length=1)]\n",
+    "examples/tutorial_qa/code_package/src/tutorial_qa/__init__.py": "\n",
+    "examples/tutorial_qa/code_package/tests/test_authoring.py": "\"\"\"Author-side acceptance using only the public SDK and this example package.\r\n\r\nThese test doubles model public capabilities, not Worker/Runtime internals.\r\nActual backend/image availability is checked by a deployed task.\r\n\"\"\"\r\nimport hashlib\r\nimport json\r\nfrom pathlib import Path\r\nimport tempfile\r\nimport unittest\r\n\r\nfrom uenv.sdk import (\r\n    ArtifactRef, DatasetAdapter, Environment, Observation, PreparedSample,\r\n    SchemaRegistry, ScoreInput, ScoreResult, Scorer, TaskSpec, UEnvModel,\r\n    model_json_schema,\r\n)\r\n\r\n\r\nclass PublicInput(UEnvModel):\r\n    instruction: str\r\n    document: ArtifactRef\r\n\r\n\r\nclass PrivateData(UEnvModel):\r\n    answer: str\r\n    tests: ArtifactRef\r\n\r\n\r\nclass JsonAdapter(DatasetAdapter):\r\n    @staticmethod\r\n    def read_rows(path):\r\n        with open(path, encoding=\"utf-8\") as source:\r\n            rows = json.load(source)\r\n        if not isinstance(rows, list):\r\n            raise ValueError(\"Expected a JSON array\")\r\n        for row in rows:\r\n            if not isinstance(row, dict):\r\n                raise ValueError(\"Each record must be an object\")\r\n            yield row\r\n\r\n    def normalize(self, row):\r\n        return PreparedSample(\r\n            sample_id=row[\"id\"],\r\n            input=PublicInput(\r\n                instruction=row[\"prompt\"],\r\n                document=self.store_file(row[\"document\"], media_type=\"text/plain\"),\r\n            ),\r\n            private_data=PrivateData(\r\n                answer=row[\"expected\"],\r\n                tests=self.store_text(row[\"test_script\"], media_type=\"text/x-python\"),\r\n            ),\r\n            runtime={\"image\": \"example/task@sha256:\" + \"a\" * 64},\r\n        )\r\n\r\n\r\nclass FileStore:\r\n    \"\"\"In-memory test implementation of the documented file API.\"\"\"\r\n    def __init__(self):\r\n        self.contents = {}\r\n\r\n    def put_bytes(self, content, media_type):\r\n        digest = \"sha256:\" + hashlib.sha256(content).hexdigest()\r\n        self.contents[digest] = content\r\n        return dict(uri=\"uenv-file://\" + digest, digest=digest,\r\n                    size_bytes=len(content), media_type=media_type)\r\n\r\n    def read_artifact(self, reference):\r\n        return self.contents[reference[\"digest\"]]\r\n\r\n    def copy_artifact(self, reference, output):\r\n        output.write(self.read_artifact(reference))\r\n\r\n\r\nclass AttachmentEnvironment(Environment):\r\n    def reset(self, task, *, seed):\r\n        text = self.artifacts.read_artifact(task.input.document).decode(\"utf-8\")\r\n        return Observation(content=[task.input.instruction, text])\r\n\r\n\r\nclass ProcessScorer(Scorer):\r\n    def score(self, request):\r\n        if request.private_data is None:\r\n            raise ValueError(\"Reference data required\")\r\n        expected = request.private_data.answer.strip()\r\n        if not expected:\r\n            raise ValueError(\"Reference answer cannot be empty\")\r\n        rewards = []\r\n        for event in self.read_trajectory(request):\r\n            if event[\"kind\"] != \"generation\":\r\n                continue\r\n            generation = event[\"payload\"]\r\n            parts = generation[\"response\"]\r\n            if any(part[\"kind\"] != \"text\" for part in parts):\r\n                raise ValueError(\"Text generation required\")\r\n            text = \"\".join(part[\"text\"] for part in parts)\r\n            rewards.append(dict(generation_id=generation[\"generation_id\"],\r\n                                reward=float(expected in text)))\r\n        return ScoreResult(reward=rewards[-1][\"reward\"] if rewards else 0.0,\r\n                           generation_rewards=rewards)\r\n\r\n\r\ndef generation_event():\r\n    return dict(\r\n        schema_version=\"vnext.3\", event_id=\"event-0\", run_id=\"run-1\",\r\n        episode_id=\"episode-1\", attempt_id=1, sample_id=\"qa-1\",\r\n        dataset=dict(id=\"example\", revision=\"v1\", split=\"test\", subset=\"\"),\r\n        sequence=0, occurred_at_ms=1, kind=\"generation\",\r\n        payload=dict(generation_id=\"gen-1\", model_id=\"example-model\", source=\"real\",\r\n                     messages=[dict(role=\"user\", content=[dict(kind=\"text\", text=\"2+3?\")])],\r\n                     response=[dict(kind=\"text\", text=\"5\")], output_token_count=1,\r\n                     finish_reason=\"stop\", duration_ms=120),\r\n    )\r\n\r\n\r\nclass AuthoringTests(unittest.TestCase):\r\n    def test_json_attachment_flow(self):\r\n        store = FileStore()\r\n        with tempfile.TemporaryDirectory() as directory:\r\n            base = Path(directory)\r\n            (base / \"problem.txt\").write_text(\"2 + 3\", encoding=\"utf-8\")\r\n            records = [dict(id=\"qa-1\", prompt=\"Solve\", expected=\"5\",\r\n                            document=\"problem.txt\", test_script=\"assert True\")]\r\n            path = base / \"source.json\"\r\n            path.write_text(json.dumps(records), encoding=\"utf-8\")\r\n            adapter = JsonAdapter()\r\n            # A standalone unit test supplies the public preparation capability;\r\n            # data publish supplies it automatically in normal use.\r\n            adapter.bind_preparation(upload_file=lambda path, *, media_type:\r\n                store.put_bytes((base / path).read_bytes(), media_type))\r\n            sample = adapter.normalize(next(iter(adapter.read_rows(path))))\r\n            task = TaskSpec(dict(id=\"example\", revision=\"v1\", split=\"test\", subset=\"\"),\r\n                            sample.sample_id, sample.input, sample.runtime)\r\n            environment = AttachmentEnvironment(workspace=None, artifacts=store)\r\n            observation = environment.reset(task, seed=0)\r\n            self.assertEqual(observation.content, [dict(kind=\"text\", text=\"Solve\"),\r\n                                                   dict(kind=\"text\", text=\"2 + 3\")])\r\n            self.assertNotIn(\"private_data\", vars(task))\r\n            self.assertEqual(store.read_artifact(sample.private_data.tests), b\"assert True\")\r\n            with (base / \"copy.txt\").open(\"wb\") as output:\r\n                store.copy_artifact(sample.input.document, output)\r\n            self.assertEqual((base / \"copy.txt\").read_bytes(), b\"2 + 3\")\r\n            SchemaRegistry.bundled().validate(\"RuntimeSpec\", sample.runtime)\r\n            path.write_text('{}', encoding=\"utf-8\")\r\n            with self.assertRaises(ValueError):\r\n                list(adapter.read_rows(path))\r\n\r\n    def test_process_rewards_use_recorded_generation_ids(self):\r\n        event = generation_event()\r\n        SchemaRegistry.bundled().validate(\"TrajectoryEvent\", event)\r\n        scorer = ProcessScorer(workspace=None, workspace_factory=None, read_artifact=None, read_trajectory=lambda _: [event])\r\n        private = PrivateData(answer=\"5\", tests={})\r\n        task = TaskSpec({}, \"qa-1\", PublicInput(instruction=\"Solve\", document={}))\r\n        request = ScoreInput(task, [dict(kind=\"text\", text=\"5\")], {}, private_data=private)\r\n        score = scorer.score(request)\r\n        self.assertEqual(score.reward, 1.0)\r\n        self.assertEqual(score.generation_rewards, [dict(generation_id=\"gen-1\", reward=1.0)])\r\n        event[\"payload\"][\"response\"] = [dict(kind=\"text\", text=\"4\")]\r\n        self.assertEqual(scorer.score(request).reward, 0.0)\r\n        event[\"payload\"][\"response\"] = [dict(kind=\"artifact\", artifact={})]\r\n        with self.assertRaises(ValueError):\r\n            scorer.score(request)\r\n        def failed_read(_):\r\n            raise ValueError(\"Cannot read trajectory\")\r\n        scorer = ProcessScorer(workspace=None, workspace_factory=None, read_artifact=None, read_trajectory=failed_read)\r\n        with self.assertRaisesRegex(ValueError, \"Cannot read trajectory\"):\r\n            scorer.score(request)\r\n\r\n    def test_scoring_command_and_export_use_public_capabilities(self):\r\n        store = FileStore()\r\n        calls = []\r\n        files = {}\r\n        def sandbox_operation(operation, **parameters):\r\n            calls.append(operation)\r\n            if operation == \"open\":\r\n                return {\"session_id\": \"test-sandbox\"}\r\n            if operation == \"write\":\r\n                files[parameters[\"path\"]] = bytes(parameters[\"content\"])\r\n                return {}\r\n            if operation == \"run\":\r\n                self.assertEqual(parameters[\"argv\"], [\"python3\", \"candidate.py\"])\r\n                return dict(exit_code=0, stdout=list(b\"5\\n\"), stderr=[])\r\n            if operation == \"export\":\r\n                return store.put_bytes(files[parameters[\"path\"]], parameters[\"media_type\"])\r\n            if operation == \"close\":\r\n                files.clear()\r\n                return {}\r\n            raise AssertionError(operation)\r\n        from uenv.sdk.workspace import RemoteWorkspace\r\n        with RemoteWorkspace(sandbox_operation) as workspace:\r\n            scorer = ProcessScorer(workspace=workspace, workspace_factory=sandbox_operation,\r\n                                   read_artifact=store.read_artifact, read_trajectory=lambda _: [])\r\n            scorer.workspace.write_file(\"candidate.py\", b\"print(5)\")\r\n            result = scorer.workspace.run([\"python3\", \"candidate.py\"])\r\n            self.assertEqual(result, dict(exit_code=0, stdout=b\"5\\n\", stderr=b\"\"))\r\n            scorer.workspace.write_file(\"report.txt\", result[\"stdout\"])\r\n            reference = scorer.workspace.export_file(\"report.txt\", media_type=\"text/plain\")\r\n        score = ScoreResult(reward=1.0, evidence=[reference])\r\n        self.assertEqual(scorer.read_artifact(score.evidence[0]), b\"5\\n\")\r\n        self.assertEqual(calls, [\"open\", \"write\", \"run\", \"write\", \"export\", \"close\"])\r\n\r\n    def test_optional_fields_and_defaults(self):\r\n        class Input(UEnvModel):\r\n            instruction: str\r\n            tags: list[str] = []\r\n            image: ArtifactRef | None = None\r\n        first, second = Input(instruction=\"a\"), Input(instruction=\"b\")\r\n        first.tags.append(\"math\")\r\n        self.assertEqual(second.tags, [])\r\n        self.assertIsNone(first.image)\r\n        schema = model_json_schema(Input)\r\n        self.assertEqual(schema[\"required\"], [\"instruction\"])\r\n\r\n\r\nif __name__ == \"__main__\":\r\n    unittest.main()\r\n",
+    "examples/tutorial_qa/code_package/tests/test_dataset.py": "import unittest\r\nfrom unittest.mock import Mock\r\n\r\nfrom uenv.sdk import ScoreInput, TaskSpec\r\nfrom tutorial_qa.environment import TutorialEnvironment\r\nfrom tutorial_qa.models import TutorialInput, TutorialPrivateData\r\nfrom tutorial_qa.dataset_adapter import TutorialAdapter\r\nfrom tutorial_qa.scorer import TutorialScorer, grade_text\r\n\r\n\r\nclass DatasetTests(unittest.TestCase):\r\n    def test_normalization(self):\r\n        sample = TutorialAdapter().normalize(\r\n            {\"id\": \"qa-1\", \"prompt\": \"只回答巴黎\", \"expected\": \"巴黎\"}\r\n        )\r\n        self.assertEqual(sample.sample_id, \"qa-1\")\r\n        self.assertEqual(sample.input.instruction, \"只回答巴黎\")\r\n        self.assertEqual(sample.private_data.answer, \"巴黎\")\r\n\r\n    def test_bad_input(self):\r\n        with self.assertRaises(ValueError):\r\n            TutorialAdapter().normalize({\"id\": True, \"prompt\": \"题目\", \"expected\": \"答案\"})\r\n\r\n    def test_grading(self):\r\n        self.assertTrue(grade_text(\" 巴黎\\n\", \"巴黎\"))\r\n        self.assertFalse(grade_text(\"巴黎。\", \"巴黎\"))\r\n        self.assertFalse(grade_text(\"\", \"巴黎\"))\r\n\r\n    def test_environment_exposes_question_only(self):\r\n        session, artifacts = Mock(), Mock()\r\n        environment = TutorialEnvironment(workspace=session, artifacts=artifacts)\r\n        task = TaskSpec({\"id\": \"tutorial-qa\"}, \"qa-1\",\r\n                        TutorialInput(instruction=\"只回答城市名\"))\r\n        observation = environment.reset(task, seed=0)\r\n        self.assertEqual(observation.content, [{\"kind\": \"text\", \"text\": \"只回答城市名\"}])\r\n        self.assertFalse(observation.terminated)\r\n        environment.close()\r\n        self.assertEqual(session.mock_calls, [])\r\n        self.assertEqual(artifacts.mock_calls, [])\r\n\r\n    def test_scorer_returns_success_and_reward(self):\r\n        callbacks = dict(workspace=Mock(), workspace_factory=Mock(), read_artifact=Mock(), read_trajectory=Mock())\r\n        scorer = TutorialScorer(**callbacks)\r\n        task = TaskSpec({\"id\": \"tutorial-qa\"}, \"qa-1\",\r\n                        TutorialInput(instruction=\"只回答城市名\"))\r\n        for answer, expected in [(\" 巴黎\\n\", True), (\"巴黎。\", False), (\"\", False)]:\r\n            with self.subTest(answer=answer):\r\n                request = ScoreInput(task, [{\"kind\": \"text\", \"text\": answer}], {},\r\n                                     private_data=TutorialPrivateData(answer=\"巴黎\"))\r\n                result = scorer.score(request)\r\n                self.assertEqual(result.success, expected)\r\n                self.assertEqual(result.reward, float(expected))\r\n                self.assertEqual(result.metrics[0][\"value\"], float(expected))\r\n        for callback in callbacks.values():\r\n            callback.assert_not_called()\r\n\r\n    def test_scorer_rejects_missing_reference(self):\r\n        scorer = TutorialScorer(workspace=None, workspace_factory=Mock(), read_artifact=Mock(), read_trajectory=Mock())\r\n        task = TaskSpec({\"id\": \"tutorial-qa\"}, \"qa-1\",\r\n                        TutorialInput(instruction=\"只回答城市名\"))\r\n        with self.assertRaisesRegex(ValueError, \"requires reference material\"):\r\n            scorer.score(ScoreInput(task, [{\"kind\": \"text\", \"text\": \"巴黎\"}], {}))\r\n\r\n\r\nif __name__ == \"__main__\":\r\n    unittest.main()\r\n",
+    "examples/tutorial_qa/data_package/dataset.yaml": "id: tutorial-qa\r\nsplits:\r\n  - split: test\r\n    files: [source.jsonl]\r\n    count: 1\r\n",
+    "examples/tutorial_agent/pyproject.toml": "[build-system]\nrequires = [\"setuptools>=82,<83\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[project]\nname = \"uenv-tutorial-agent\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\ndependencies = [\"uenv-sdk==0.1.0\"]\n\n[tool.setuptools.packages.find]\nwhere = [\"src\"]\n",
+    "examples/tutorial_agent/src/tutorial_agent/tool_loop.py": "from copy import deepcopy\nfrom uenv.sdk import AgentRunner, AgentRuntimeError\n\n\nclass ToolLoopAgent(AgentRunner):\n    \"\"\"保留完整历史，复用 Worker 的生成、工具及预算管理。\"\"\"\n\n    async def run(self, context) -> list[dict]:\n        messages = []\n        if self.config[\"system_prompt\"]:\n            messages.append({\n                \"role\": \"system\",\n                \"content\": [{\"kind\": \"text\", \"text\": self.config[\"system_prompt\"]}],\n            })\n        messages.append({\n            \"role\": \"user\", \"content\": deepcopy(context.observation.content)\n        })\n        last_response = []\n        while not (\n            context.observation.terminated or context.observation.episode_truncated\n        ):\n            try:\n                generation = await context.generate(deepcopy(messages))\n                last_response = deepcopy(generation[\"response\"])\n                reason = generation[\"finish_reason\"]\n                if reason in {\"stop\", \"length\"}:\n                    return last_response\n                calls = generation.get(\"tool_calls\", [])\n                if reason != \"tool_calls\" or not calls:\n                    raise ValueError(\"生成既不是最终回答，也不含有效工具调用\")\n                assistant = {\n                    \"role\": \"assistant\",\n                    \"content\": deepcopy(last_response),\n                    \"tool_calls\": deepcopy(calls),\n                }\n                if \"reasoning_content\" in generation:\n                    assistant[\"reasoning_content\"] = generation[\"reasoning_content\"]\n                messages.append(assistant)\n                for call in calls:\n                    observation = await context.call_tool(deepcopy(call))\n                    messages.append({\n                        \"role\": \"tool\",\n                        \"tool_call_id\": call[\"tool_call_id\"],\n                        \"content\": deepcopy(observation.content),\n                    })\n                    if (\n                        context.observation.terminated\n                        or context.observation.episode_truncated\n                    ):\n                        return last_response\n            except AgentRuntimeError as error:\n                if error.code in {\n                    \"GENERATION_LIMIT\", \"OUTPUT_TOKEN_LIMIT\", \"TOOL_CALL_LIMIT\",\n                    \"FINALIZE_RESERVE_REACHED\",\n                }:\n                    return last_response\n                raise\n        return last_response\n",
+    "examples/tutorial_agent/src/tutorial_agent/__init__.py": "\n",
+    "examples/tutorial_tools/evaluation.yaml": "# 工具接入验证：选择一条 GSM8K 样本，不用于全量评测。\r\npurpose: evaluation\r\ndataset:\r\n  id: full-gsm8k\r\n  revision: REPLACE_WITH_PUBLISHED_REVISION  # 替换为已发布数据的 sha256: 完整摘要\r\n  split: test\r\n  subset: ''\r\n  sample_ids: [REPLACE_WITH_SAMPLE_ID]  # 用 uenv data preview 查看并填写一个真实样本编号\r\nagent:\r\n  implementation:\r\n    id: agents/plain\r\n    version: 1.0.2\r\n  config:\r\n    history_policy: full\r\n    system_prompt: '先调用 add 计算 2+3，确认工具可用，再解答题目。需要整数加法时可继续使用 add；最终一行写 #### 数值。'\r\ntools:\r\n  - name: add                              # 模型调用名称\r\n    implementation:\r\n      id: tools/tutorial/tools/add         # 本页发布的独立工具\r\n      version: 0.1.0\r\n    config: {}                             # add 无固定配置项\r\nscoring:\r\n  enabled: true\r\nbackend:\r\n  implementation:\r\n    id: backends/process\r\n    version: 1.0.0\r\n  resources:\r\n    cpu_cores: 1\r\n    memory_bytes: 2147483648                # 2 GiB\r\n    process_limit: 128\r\n    disk_bytes: 2147483648                  # 2 GiB\r\nmodel:\r\n  endpoint: http://127.0.0.1:9000/v1         # 改为 Worker 可访问的模型 API 地址\r\n  model_id: REPLACE_WITH_YOUR_MODEL         # 支持工具调用的模型名称\r\n  credential_ref: ''                        # 无 API Key 时留空，否则填写 Worker 中配置的凭据名称\r\n  source: real\r\n  generation:\r\n    temperature: 0\r\n    top_p: 1\r\n    max_output_tokens: 1024\r\n    stop: []\r\n  max_transport_retries: 0\r\nlimits:\r\n  total_timeout_ms: 900000                  # 单条任务总预算，单位毫秒\r\n  finalize_reserve_ms: 240000               # 为评分与清理预留，包含在总预算内\r\n  max_generations: 8\r\n  max_tool_calls: 6\r\n  max_total_output_tokens: 8192\r\nretry:\r\n  max_attempts: 1\r\n  initial_backoff_ms: 500\r\n  max_backoff_ms: 5000\r\ntrajectory_retention_days: 7\r\n",
+    "examples/tutorial_tools/pyproject.toml": "[build-system]\nrequires = [\"setuptools>=82,<83\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[project]\nname = \"uenv-tutorial-tools\"\nversion = \"0.1.0\"\nrequires-python = \">=3.12\"\ndependencies = [\"uenv-sdk==0.1.0\"]\n\n[tool.setuptools.packages.find]\nwhere = [\"src\"]\n",
+    "examples/tutorial_tools/src/tutorial_tools/__init__.py": "\n",
+    "examples/tutorial_tools/tests/test_tools.py": "\"\"\"Behavior checks for the tools shipped with this author template.\"\"\"\nimport asyncio\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom types import SimpleNamespace\nimport unittest\n\nfrom jsonschema import Draft202012Validator, ValidationError\nfrom uenv.sdk import Observation\nfrom tutorial_tools.tools import GreetingConfig, add, greet, read_text\n\n\nclass TutorialToolsTests(unittest.TestCase):\n    def test_add_returns_text_observation(self):\n        result = asyncio.run(add.execute({\"left\": 2, \"right\": 3}, None))\n        self.assertEqual(result, Observation('5'))\n\n    def test_add_rejects_invalid_model_arguments(self):\n        validator = Draft202012Validator(add.input_schema)\n        for arguments in ({\"left\": \"2\", \"right\": 3}, {\"left\": 2},\n                          {\"left\": 2, \"right\": 3, \"extra\": 1}):\n            with self.subTest(arguments=arguments), self.assertRaises(ValidationError):\n                validator.validate(arguments)\n\n    def test_greet_uses_default_and_configured_prefix(self):\n        for config, expected in ((GreetingConfig(), \"你好，小明\"),\n                                 (GreetingConfig(prefix=\"欢迎，\"), \"欢迎，小明\")):\n            context = SimpleNamespace(config={\"prefix\": config.prefix})\n            result = asyncio.run(greet.execute({\"name\": \"小明\"}, context))\n            self.assertEqual(result, Observation(expected))\n\n    def test_read_text_decodes_workspace_utf8(self):\n        with TemporaryDirectory() as directory:\n            root = Path(directory)\n            (root / \"notes.txt\").write_bytes(\"本题只处理整数。\".encode(\"utf-8\"))\n            context = SimpleNamespace(workspace=SimpleNamespace(\n                read_file=lambda path: (root / path).read_bytes()))\n            result = asyncio.run(read_text.execute({\"path\": \"notes.txt\"}, context))\n            self.assertEqual(result, Observation('本题只处理整数。'))\n\n    def test_missing_file_is_not_reported_as_success(self):\n        with TemporaryDirectory() as directory:\n            root = Path(directory)\n            context = SimpleNamespace(workspace=SimpleNamespace(\n                read_file=lambda path: (root / path).read_bytes()))\n            with self.assertRaises(FileNotFoundError):\n                asyncio.run(read_text.execute({\"path\": \"missing.txt\"}, context))\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+  },
+  "manual": {
+    "01-认识UEnv/1.1-UEnv的定位与使用场景.md": "",
+    "01-认识UEnv/1.2-系统组成与任务执行流程.md": "",
+    "02-安装部署与环境准备/2.1-安装与运行环境准备.md": "",
+    "02-安装部署与环境准备/2.2-单机部署.md": "",
+    "02-安装部署与环境准备/2.3-多机部署.md": "",
+    "02-安装部署与环境准备/2.5-部署配置.md": "",
+    "03-配置与运行任务/3.2-运行评测.md": "",
+    "03-配置与运行任务/3.3-以轨迹采集为目的运行任务.md": "",
+    "03-配置与运行任务/3.4-使用VeRL训练.md": "",
+    "04-扩展UEnv/4.1-接入新的数据集.md": "",
+    "04-扩展UEnv/4.2-定义新的智能体.md": "",
+    "04-扩展UEnv/4.3-定义新的工具.md": "",
+    "04-扩展UEnv/4.4-接入新的训练框架.md": "",
+    "examples/datasets/dscodebench/README.md": "",
+    "examples/datasets/gsm8k/README.md": "",
+    "examples/datasets/olymmath/README.md": "",
+    "examples/datasets/pubmedqa/README.md": "",
+    "examples/datasets/README.md": "",
+    "examples/datasets/scitab/README.md": "",
+    "examples/datasets/swe_lite/README.md": "",
+    "examples/datasets/swe_pro/README.md": "",
+    "examples/datasets/swe_smith/README.md": "",
+    "examples/datasets/swe_verified/README.md": "",
+    "README.md": "",
+    "维护者说明/仓库修改说明.md": "",
+    "维护者说明/真实部署验收.md": "",
+    "维护者说明/示例覆盖与验证.md": "",
+    "维护者说明/自动部署实现与验收.md": "",
+    "维护者说明/自定义部署与源码构建.md": ""
+  },
+  "verl": {
+    "sync": {
+      "defaults": [
+        "ppo_trainer",
+        "_self_"
+      ],
+      "hydra": {
+        "searchpath": [
+          "pkg://verl.trainer.config"
+        ]
+      },
+      "data": {
+        "train_files": [
+          "./training-input/samples.jsonl"
+        ],
+        "val_files": [
+          "./training-input/samples.jsonl"
+        ],
+        "train_batch_size": 8,
+        "max_prompt_length": 2048,
+        "max_response_length": 1024,
+        "custom_cls": {
+          "path": "pkg://uenv.bridge.integrations.verl.dataset",
+          "name": "UEnvDataset"
+        }
+      },
+      "actor_rollout_ref": {
+        "model": {
+          "path": "???"
+        },
+        "actor": {
+          "fsdp_config": {
+            "param_offload": true
+          },
+          "ppo_mini_batch_size": 8,
+          "ppo_micro_batch_size_per_gpu": 1,
+          "use_kl_loss": false
+        },
+        "rollout": {
+          "name": "vllm",
+          "mode": "async",
+          "n": 4,
+          "temperature": 1,
+          "top_p": 1,
+          "top_k": -1,
+          "calculate_log_probs": true,
+          "log_prob_micro_batch_size_per_gpu": 1,
+          "tensor_model_parallel_size": 1,
+          "val_kwargs": {
+            "temperature": 1,
+            "top_p": 1,
+            "top_k": -1
+          },
+          "agent": {
+            "num_workers": 1,
+            "default_agent_loop": "uenv",
+            "agent_loop_config_path": "./examples/verl/agent-loop.yaml"
+          }
+        },
+        "ref": {
+          "log_prob_micro_batch_size_per_gpu": 1
+        }
+      },
+      "algorithm": {
+        "adv_estimator": "grpo",
+        "use_kl_in_reward": false
+      },
+      "trainer": {
+        "use_legacy_worker_impl": "disable",
+        "nnodes": 1,
+        "n_gpus_per_node": 1,
+        "total_epochs": 1,
+        "val_before_train": false,
+        "test_freq": -1,
+        "save_freq": 10,
+        "logger": [
+          "console"
+        ],
+        "project_name": "uenv",
+        "experiment_name": "native-sync",
+        "default_local_dir": "./results/verl-checkpoints"
+      },
+      "uenv": {
+        "run_spec_path": "./training-input/train.yaml",
+        "client_config": null,
+        "output_dir": "./results/uenv-training",
+        "timeout": 900,
+        "listen_host": "127.0.0.1",
+        "advertise_host": "127.0.0.1",
+        "tls": null
+      }
+    },
+    "async": {
+      "defaults": [
+        "ppo_trainer",
+        "_self_"
+      ],
+      "hydra": {
+        "searchpath": [
+          "pkg://verl.trainer.config"
+        ]
+      },
+      "data": {
+        "train_files": [
+          "./training-input/samples.jsonl"
+        ],
+        "val_files": [
+          "./training-input/samples.jsonl"
+        ],
+        "gen_batch_size": 1,
+        "train_batch_size": 8,
+        "max_prompt_length": 2048,
+        "max_response_length": 1024,
+        "custom_cls": {
+          "path": "pkg://uenv.bridge.integrations.verl.dataset",
+          "name": "UEnvDataset"
+        }
+      },
+      "actor_rollout_ref": {
+        "model": {
+          "use_remove_padding": true,
+          "path": "???"
+        },
+        "actor": {
+          "use_rollout_log_probs": true,
+          "ppo_mini_batch_size": 8,
+          "ppo_micro_batch_size_per_gpu": 1,
+          "use_kl_loss": false
+        },
+        "rollout": {
+          "name": "vllm",
+          "mode": "async",
+          "checkpoint_engine": {
+            "backend": "nccl"
+          },
+          "n": 4,
+          "temperature": 1,
+          "top_p": 1,
+          "top_k": -1,
+          "calculate_log_probs": true,
+          "log_prob_micro_batch_size_per_gpu": 1,
+          "tensor_model_parallel_size": 1,
+          "val_kwargs": {
+            "temperature": 1,
+            "top_p": 1,
+            "top_k": -1
+          },
+          "agent": {
+            "num_workers": 1,
+            "default_agent_loop": "uenv",
+            "agent_loop_config_path": "./examples/verl/agent-loop.yaml"
+          }
+        },
+        "ref": {
+          "log_prob_micro_batch_size_per_gpu": 1
+        }
+      },
+      "algorithm": {
+        "adv_estimator": "grpo",
+        "use_kl_in_reward": false,
+        "rollout_correction": {
+          "bypass_mode": true
+        }
+      },
+      "trainer": {
+        "use_legacy_worker_impl": "disable",
+        "nnodes": 1,
+        "n_gpus_per_node": 1,
+        "total_epochs": 1,
+        "val_before_train": false,
+        "test_freq": -1,
+        "save_freq": 10,
+        "logger": [
+          "console"
+        ],
+        "project_name": "uenv",
+        "experiment_name": "native-fully-async",
+        "default_local_dir": "./results/verl-checkpoints"
+      },
+      "uenv": {
+        "run_spec_path": "./training-input/train.yaml",
+        "client_config": null,
+        "output_dir": "./results/uenv-training",
+        "timeout": 900,
+        "listen_host": "127.0.0.1",
+        "advertise_host": "127.0.0.1",
+        "tls": null
+      },
+      "rollout": {
+        "nnodes": 1,
+        "n_gpus_per_node": 1,
+        "n": 4,
+        "total_rollout_steps": 100
+      },
+      "async_training": {
+        "staleness_threshold": 0.1,
+        "trigger_parameter_sync_step": 1,
+        "require_batches": 1,
+        "partial_rollout": true,
+        "use_trainer_do_validate": false
+      }
+    }
+  },
+  "plainSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "uenv://schemas/vnext/PlainAgentConfig",
+    "type": "object",
+    "description": "【功能：PlainAgent 配置】轻量智能体配置",
+    "additionalProperties": false,
+    "properties": {
+      "history_policy": {
+        "type": "string",
+        "description": "【功能：PlainAgent 配置】full 保留完整历史；last_generation 保留系统提示、初始任务和最近一次完整模型及工具或环境交互",
+        "enum": [
+          "full",
+          "last_generation"
+        ],
+        "default": "full"
+      },
+      "system_prompt": {
+        "type": "string",
+        "description": "【功能：PlainAgent 配置】智能体系统提示词；空表示不额外添加",
+        "default": ""
+      }
+    },
+    "required": [
+      "history_policy",
+      "system_prompt"
+    ]
+  },
+  "agents": {
+    "plain": {
+      "id": "agents/plain",
+      "version": "1.0.2",
+      "entrypoints": {
+        "agent": "uenv_plain_agent.agent:PlainAgent"
+      },
+      "models": {
+        "agent_config": "uenv_plain_agent.models:PlainAgentConfig"
+      },
+      "required_tool_names": []
+    },
+    "openhands": {
+      "id": "agents/openhands",
+      "version": "1.0.1",
+      "entrypoints": {
+        "agent": "uenv_openhands_agent.agent:OpenHandsAgent"
+      },
+      "models": {
+        "agent_config": "uenv_openhands_agent.models:OpenHandsAgentConfig"
+      },
+      "required_tool_names": []
+    }
+  },
+  "tools": {
+    "arithmetic": {
+      "id": "tools/arithmetic",
+      "version": "1.0.2",
+      "entrypoints": {
+        "tools": "uenv_arithmetic.tools"
+      },
+      "models": {}
+    },
+    "workspace": {
+      "id": "tools/workspace",
+      "version": "1.0.0",
+      "entrypoints": {
+        "tools": "uenv_workspace_tools.tools"
+      },
+      "models": {}
+    }
+  },
+  "openhandsNativeTools": [
+    "finish",
+    "think",
+    "terminal",
+    "file_editor",
+    "task_tracker",
+    "apply_patch",
+    "glob",
+    "grep",
+    "planning_file_editor",
+    "read_file",
+    "write_file",
+    "edit",
+    "list_directory"
+  ]
+}

@@ -14,11 +14,82 @@
     },
     "verl/experimental/fully_async_policy/fully_async_trainer.py": {
       "before_sha256": "03f5c0c13d9e0a8077c1525a3abb0c9dcf8b633901ebc7bb9156ff257738f3d6",
-      "after_sha256": "bbfc5aa0361454496f68fb2fa1a730f300365b6d6405de622f92025c86289be7",
+      "after_sha256": "1d26985e959f6fe0ee79b62c7eb5929ef46b3db5db73e526244748d318065086",
       "replacements": [
         [
           "            force and self.current_param_version % self.config.trainer.save_freq == 0 or esi_close_to_expiration",
           "            force or self.current_param_version % self.config.trainer.save_freq == 0 or esi_close_to_expiration"
+        ],
+        [
+          "        queue_samples = [ray.cloudpickle.loads(x) for x in queue_samples]",
+          "        queue_samples = [ray.cloudpickle.loads(x) for x in queue_samples]\n        self.optimizer_sample_ids = [sample.sample_id for sample in queue_samples]"
+        ],
+        [
+          "            batch = self._fit_update_actor(batch)\n            self._fit_update_local_step()",
+          "            batch = self._fit_update_actor(batch)\n            # This call completes before any checkpoint can be published.\n            # Failure aborts the step; an older checkpoint still retains these samples.\n            ray.get(self.rollouter.acknowledge_samples.remote(self.optimizer_sample_ids))\n            self._fit_update_local_step()"
+        ],
+        [
+          "        if self.current_param_version == self.last_ckpt_version:\n            return",
+          "        if self.current_param_version == self.last_ckpt_version or self.local_trigger_step != 1:\n            return"
+        ],
+        [
+          "        with open(local_latest_checkpointed_iteration, \"w\") as f:\n            f.write(str(self.current_param_version))",
+          "        temporary = local_latest_checkpointed_iteration + \".tmp\"\n        with open(temporary, \"w\") as f:\n            f.write(str(self.current_param_version))\n        os.replace(temporary, local_latest_checkpointed_iteration)"
+        ]
+      ],
+      "previous_replacements": {
+        "bbfc5aa0361454496f68fb2fa1a730f300365b6d6405de622f92025c86289be7": 1
+      }
+    },
+    "verl/experimental/fully_async_policy/fully_async_rollouter.py": {
+      "before_sha256": "8869a91fa003a872c6fe3591fcd0db322e7afa91eecfb7d88f74a46e4b1762ce",
+      "after_sha256": "a0e902de729aeac00e8d4f8dc966f081fcda9c40ffcb107ddb5b37128df9b251",
+      "replacements": [
+        [
+          "        self.pending_queue = asyncio.Queue(maxsize=128)",
+          "        # Immutable payloads cover every yielded but not optimizer-consumed sample.\n        self.pending_samples = {}\n        self.completed_samples = {}\n        self.data_epoch = 0\n        self.pending_queue = asyncio.Queue(maxsize=128)"
+        ],
+        [
+          "    async def save_checkpoint(self, local_global_step_folder: str):\n        # WARNING!: Due to the asynchronous nature, there are some in-flight samples\n        # (pending/cancel/result queue and message queue).\n        # Therefore, directly saving the state of the dataloader will result in losing these\n        # samples when resuming training.\n        # TODO: Implement dataloader recovery without losing in-flight samples.\n        from verl.utils.fs import local_mkdir_safe\n\n        # save dataloader\n        local_mkdir_safe(local_global_step_folder)\n        dataloader_local_path = os.path.join(local_global_step_folder, \"data.pt\")\n        async with self.dataloader_lock:\n            dataloader_state_dict = self.train_dataloader.state_dict()\n        torch.save(dataloader_state_dict, dataloader_local_path)\n        print(f\"[FullyAsyncRollouter] Saved dataloader checkpoint to {dataloader_local_path}\")\n\n",
+          "    def acknowledge_samples(self, sample_ids):\n        \"\"\"Release results only after the trainer has updated its optimizer.\"\"\"\n        if len(sample_ids) != len(set(sample_ids)) or any(x not in self.completed_samples for x in sample_ids):\n            raise ValueError(\"Unknown or duplicate optimizer sample acknowledgement\")\n        for sample_id in sample_ids:\n            del self.completed_samples[sample_id]\n\n    async def save_checkpoint(self, local_global_step_folder: str):\n        from verl.utils.fs import local_mkdir_safe\n\n        local_mkdir_safe(local_global_step_folder)\n        path = os.path.join(local_global_step_folder, \"data.pt\")\n        # The trainer is between optimizer steps and awaits this call before\n        # publishing its checkpoint. This actor cannot feed, finish or ack\n        # samples while the synchronous snapshot below is being serialized.\n        async with self.dataloader_lock:\n            state = {\n                \"async_sample_state_version\": 1,\n                \"dataloader\": self.train_dataloader.state_dict(),\n                \"next_sample_step\": self.global_steps,\n                \"epoch\": self.data_epoch,\n                \"pending\": dict(self.pending_samples),\n                \"completed\": dict(self.completed_samples),\n            }\n            temporary = path + \".tmp\"\n            torch.save(state, temporary)\n            os.replace(temporary, path)\n        print(f\"[FullyAsyncRollouter] Saved dataloader and unconsumed samples to {path}\")\n\n"
+        ],
+        [
+          "        # Extract and set global step\n        trainer_global_steps = int(global_step_folder.split(\"global_step_\")[-1])\n        self.global_steps = (\n            trainer_global_steps * self.required_samples * self.config.async_training.trigger_parameter_sync_step + 1\n        )\n        print(f\"[FullyAsyncRollouter] Setting global_steps to {self.global_steps}\")\n\n",
+          "        # The sample cursor belongs to the rollouter, not the optimizer step.\n"
+        ],
+        [
+          "            dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)\n            self.train_dataloader.load_state_dict(dataloader_state_dict)\n            print(f\"[FullyAsyncRollouter] Loaded dataloader state from {dataloader_local_path}\")\n        else:\n            print(\n                f\"[FullyAsyncRollouter] Warning: No dataloader state found at {dataloader_local_path}, \"\n                f\"will start from scratch\"\n            )",
+          "            state = torch.load(dataloader_local_path, weights_only=False)\n            if state.get(\"async_sample_state_version\") != 1:\n                raise ValueError(\"Async checkpoint lacks unconsumed samples; resume would lose training data\")\n            pending, completed = state[\"pending\"], state[\"completed\"]\n            if set(pending) & set(completed):\n                raise ValueError(\"Async checkpoint contains duplicate pending/completed samples\")\n            for sample_id, payload in {**pending, **completed}.items():\n                if ray.cloudpickle.loads(payload).sample_id != sample_id:\n                    raise ValueError(\"Async checkpoint sample identity mismatch\")\n            self.train_dataloader.load_state_dict(state[\"dataloader\"])\n            self.global_steps = state[\"next_sample_step\"]\n            self.data_epoch = state[\"epoch\"]\n            self.pending_samples = pending\n            self.completed_samples = completed\n            print(f\"[FullyAsyncRollouter] Loaded dataloader and unconsumed samples from {dataloader_local_path}\")\n        else:\n            raise ValueError(f\"Async checkpoint is incomplete: missing {dataloader_local_path}\")"
+        ],
+        [
+          "        for epoch in range(self.config.trainer.total_epochs):\n            iterator = iter(self.train_dataloader)",
+          "        for epoch in range(self.data_epoch, self.config.trainer.total_epochs):\n            self.data_epoch = epoch\n            iterator = iter(self.train_dataloader)"
+        ],
+        [
+          "    async def _feed_samples(self):\n        continuous_iterator = self._create_continuous_iterator()\n\n        for epoch, batch_dict in continuous_iterator:\n            # Similar to _prepare_generate_batch: Separate data\n            full_batch = prepare_single_generation_data(batch_dict, self.config)\n\n            sample_id = f\"sample_{epoch}_{self.global_steps}\"\n\n            rollout_sample = RolloutSample(\n                full_batch=full_batch,\n                sample_id=sample_id,\n                epoch=epoch,\n                rollout_status={},\n            )\n\n            await self.pending_queue.put(rollout_sample)\n\n            # Check if have reached the last step\n            if self.global_steps >= self.total_rollout_steps:\n                print(\n                    f\"[FullyAsyncRollouter][Feed] \"\n                    f\"Maximum count has been reached, stop adding new samples: \"\n                    f\"{self.global_steps} >= {self.total_rollout_steps}\"\n                )\n                break\n\n            self.global_steps += 1\n\n        # End signal\n        await self.pending_queue.put(None)\n        print(f\"[FullyAsyncRollouter][Feed] Sample addition is complete, {self.global_steps} samples have been added\")\n\n",
+          "    async def _feed_samples(self):\n        # Restore ready results with their original tokens/logprobs/versions.\n        # Only unfinished generations are resubmitted; consumed samples are\n        # absent because the trainer acknowledged them before checkpointing.\n        restored_ready = list(self.completed_samples.values())\n        restored_pending = list(self.pending_samples.values())\n        self.staleness_samples = len(restored_ready)\n        for payload in restored_ready:\n            await self.message_queue_client.put_sample(payload)\n        for payload in restored_pending:\n            await self.pending_queue.put(ray.cloudpickle.loads(payload))\n\n        continuous_iterator = self._create_continuous_iterator()\n        while self.global_steps <= self.total_rollout_steps:\n            async with self.dataloader_lock:\n                try:\n                    epoch, batch_dict = next(continuous_iterator)\n                except StopIteration:\n                    break\n                full_batch = prepare_single_generation_data(batch_dict, self.config)\n                rollout_sample = RolloutSample(\n                    full_batch=full_batch, sample_id=f\"sample_{epoch}_{self.global_steps}\",\n                    epoch=epoch, rollout_status={},\n                )\n                # Capture immutable input before generation can mutate it and\n                # before a bounded pending_queue.put can suspend this feeder.\n                self.pending_samples[rollout_sample.sample_id] = ray.cloudpickle.dumps(rollout_sample)\n                self.global_steps += 1\n            await self.pending_queue.put(rollout_sample)\n\n        await self.pending_queue.put(None)\n        print(f\"[FullyAsyncRollouter][Feed] Sample addition complete, next step: {self.global_steps}\")\n\n"
+        ],
+        [
+          "        success = await self.message_queue_client.put_sample(\n            sample=ray.cloudpickle.dumps(rollout_sample),\n        )",
+          "        payload = ray.cloudpickle.dumps(rollout_sample)\n        self.completed_samples[rollout_sample.sample_id] = payload\n        del self.pending_samples[rollout_sample.sample_id]\n        success = await self.message_queue_client.put_sample(sample=payload)"
+        ],
+        [
+          "            await asyncio.gather(generation_task, monitor_task, return_exceptions=True)\n        except Exception as e:\n            print(f\"[FullyAsyncRollouter] Asynchronous task execution error: {e}\")\n        finally:",
+          "            await asyncio.gather(generation_task, monitor_task)\n        except Exception as e:\n            print(f\"[FullyAsyncRollouter] Asynchronous task execution error: {e}\")\n            raise\n        finally:"
+        ]
+      ]
+    },
+    "verl/experimental/fully_async_policy/message_queue.py": {
+      "before_sha256": "5954351516315a2d589318a501b70114560901b572acb6c8f58cfd93632aa4be",
+      "after_sha256": "eb5b0a451376a8c1912e16041e1f55ffe9de65f03bc77cfff593da9a8bcc6d32",
+      "replacements": [
+        [
+          "            # If queue is full, remove the oldest sample (rarely happens)\n            is_drop = False\n            if len(self.queue) >= self.max_queue_size:\n                self.queue.popleft()\n                self.dropped_samples += 1\n                is_drop = True\n                logger.warning(\"Queue full, dropped sample\")",
+          "            if len(self.queue) >= self.max_queue_size:\n                raise RuntimeError(\"Async training queue full; refusing to discard unconsumed samples\")"
+        ],
+        [
+          "            if is_drop:\n                return False\n            return True",
+          "            return True"
         ]
       ]
     }

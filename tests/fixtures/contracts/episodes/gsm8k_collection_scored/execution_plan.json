@@ -52,7 +52,7 @@
   "dataset_package": {
     "id": "datasets/gsm8k",
     "version": "1.0.4",
-    "digest": "sha256:bcb3b868a26511d841b2154b0646a556e0c09c772b7ceb243bc6f81b111c07d3"
+    "digest": "sha256:7db1bbf435d0a116154dfada2ec2ef116b5c17fc767b8de02bdcef33a2cb0002"
   },
   "agent": {
     "implementation": {
@@ -93,7 +93,7 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:e84b0a6487dfa759436ea1136b61ea9bf93034a555e30a2f48df5c2f54f79c92"
+    "manifest_digest": "sha256:0bcdee1d79ef6cc71b01dacec720577b21b29845a258950523add89cbd932b16"
   },
-  "plan_digest": "sha256:8d8017af1d05a936e2fff3339481db82491df006101d26892318413c6a8a9b61"
+  "plan_digest": "sha256:86dec53ee6e0f2d575429df75b53f189cd077a34e57a902fd1f21f638b9a1f51"
 }

@@ -12,7 +12,6 @@ candidate, compare outputs.
 from __future__ import annotations
 
 import ast
-from copy import deepcopy
 from contextlib import contextmanager
 import json
 import math
@@ -239,7 +238,6 @@ def get_additional_code(
     prepare_inputs = (
         f"test_cases = list(test_case_input_generator({n}))" if generate_inputs else ""
     )
-    prepare_inputs += "\noriginal_inputs = deepcopy(test_cases)"
     # Input generation consumes randomness only in the reference process.
     # Reset execution seeds after that phase so identical programs see the same
     # random stream, whether inputs were generated or supplied from reference.
@@ -251,14 +249,11 @@ def get_additional_code(
             else f"{main_function_name}(*test_cases[i])"
         )
         return f"""
-from PIL import Image
-import numpy as np
-
 {prepare_inputs}
 def _uenv_outputs():
     for i in range(len(test_cases)):
         {call}
-        yield np.array(Image.open("output.png").convert("RGB"))
+        yield _uenv_read_plot_image("output.png")
 outputs = _uenv_outputs()
 """
 
@@ -321,17 +316,26 @@ def prepare_exec_code(
 def execute_cases(
     exec_code: str, test_case_input_list: list[Any] | None = None
 ):
-    """Yield original inputs and lazy outputs within their execution directory."""
-    local_namespace: dict[str, Any] = {"deepcopy": deepcopy}
+    """Yield inputs before execution and lazy outputs in their working directory.
+
+    The reference entrypoint serializes these inputs before consuming outputs.
+    Candidates receive a private deserialized copy in a separate process, so
+    duplicating the entire input collection here adds no isolation.
+    """
+    if __package__:
+        from .value_codec import read_plot_image
+    else:
+        from value_codec import read_plot_image
+    local_namespace: dict[str, Any] = {"_uenv_read_plot_image": read_plot_image}
     if test_case_input_list is not None:
-        local_namespace["test_cases"] = deepcopy(test_case_input_list)
+        local_namespace["test_cases"] = test_case_input_list
     with tempfile.TemporaryDirectory(prefix="uenv-dscode-") as tmp_dir:
         old_dir = os.getcwd()
         try:
             os.chdir(tmp_dir)
             exec(exec_code, local_namespace)  # noqa: S102 — intentional test execution
             outputs = local_namespace["outputs"]
-            inputs = local_namespace.get("original_inputs", [])
+            inputs = local_namespace["test_cases"]
             yield inputs, outputs
         finally:
             outputs = local_namespace.get("outputs")
@@ -353,6 +357,7 @@ def evaluate_isolated(
     if not callable(run_program):
         raise ValueError("Worker isolated grading program runner required")
     from importlib.resources import files as package_files
+    from collections import ChainMap
     from .exchange import rename_stream, write_stream
 
     source = package_files(__package__)
@@ -364,7 +369,7 @@ def evaluate_isolated(
     def execute(request, expected, payload=None, streams=()):
         output = run_program(
             argv=["python3", "/workspace/program.py", "/workspace/request.json", "/workspace/result.json"],
-            files={**files, **(payload or {}), "request.json": json.dumps(request, allow_nan=False)},
+            files=ChainMap({"request.json": json.dumps(request, allow_nan=False)}, payload or {}, files),
             output_files=["result.json"],
             output_streams=streams,
         )
@@ -409,8 +414,8 @@ def evaluate_isolated(
     comparison, _ = execute(
         {"mode": "compare"},
         {"flags"},
-        payload={**rename_stream(reference_files, "outputs", "reference"),
-                 **rename_stream(candidate_files, "outputs", "candidate")},
+        payload=ChainMap(rename_stream(reference_files, "outputs", "reference"),
+                         rename_stream(candidate_files, "outputs", "candidate")),
     )
     flags = comparison["flags"]
     if not isinstance(flags, list) or any(
@@ -424,6 +429,16 @@ def _allclose(a: Any, b: Any) -> bool:
     try:
         import numpy as np
 
+        if (type(a) is np.ndarray and type(b) is np.ndarray
+                and a.dtype == np.uint8 and b.dtype == np.uint8 and a.shape == b.shape):
+            # For uint8, the default allclose tolerance is at most 0.00255001,
+            # below the smallest nonzero difference (1). Compare bounded chunks
+            # exactly rather than allocating whole-image float temporaries.
+            chunks = np.nditer(
+                [a, b], flags=["external_loop", "buffered", "zerosize_ok"],
+                op_flags=[["readonly"], ["readonly"]], buffersize=1024 * 1024,
+            )
+            return all(np.array_equal(left, right) for left, right in chunks)
         return bool(np.allclose(a, b, equal_nan=True))
     except Exception:
         return False

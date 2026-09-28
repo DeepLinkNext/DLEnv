@@ -15,14 +15,14 @@
   "schemas": [
     {
       "uri": "schemas/Gsm8kInput.schema.json",
-      "digest": "sha256:f4f027d267b37d1968e333f606f8d5709b513094eac465809fd179f7b53014ac",
-      "size_bytes": 443,
+      "digest": "sha256:71d967d36ef08480cd86e7a2708bdc4e57f606ddad87acc14c9e76d2969ea63e",
+      "size_bytes": 425,
       "media_type": "application/schema+json"
     },
     {
       "uri": "schemas/Gsm8kPrivateData.schema.json",
-      "digest": "sha256:d62ddabd53f19a57980bd7068e3b9c553ba7889a6746a42652802843d117b790",
-      "size_bytes": 451,
+      "digest": "sha256:38d1c42d523802eedd40a8bd8950896828fd69538e77178186ff1da3c26e77e7",
+      "size_bytes": 433,
       "media_type": "application/schema+json"
     }
   ],

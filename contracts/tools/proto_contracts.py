@@ -6,7 +6,7 @@ import shutil
 import os
 import sys
 
-LOCAL_DEPENDENCIES = Path(__file__).resolve().parents[1] / '.dependencies'
+LOCAL_DEPENDENCIES = Path(__file__).resolve().parents[2] / '.dependencies'
 if LOCAL_DEPENDENCIES.is_dir():
     sys.path.insert(0, str(LOCAL_DEPENDENCIES))
 

@@ -1,0 +1,26 @@
+{
+  "name": "uenv-console-preview",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 18766 --strictPort",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 18767 --strictPort",
+    "test": "node verify-resources.mjs && node verify-flows.mjs",
+    "extract-source": "node extract-source.mjs"
+  },
+  "dependencies": {
+    "lucide-react": "0.523.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "yaml": "2.8.3"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.18",
+    "@types/react-dom": "18.3.5",
+    "prettier": "^3.7.3",
+    "typescript": "5.8.3",
+    "vite": "7.3.1"
+  }
+}

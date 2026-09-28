@@ -18,8 +18,8 @@ import unittest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
-import deploy_local as deploy
+sys.path.insert(0, str(ROOT))
+import deploy.installer.node as deploy
 
 
 def http_json(url):

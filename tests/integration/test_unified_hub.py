@@ -306,6 +306,7 @@ rate_limit:
             def start(endpoint):
                 return subprocess.run([sys.executable, "-m", "uenv.sdk.component_registry"],
                     input=json.dumps({"operation":"installed", "rootfs":str(rootfs), "backend":{},
+                        "resource_cache":str(self.directory / "worker-files/dataset-resources"),
                         "components":{"datasets":[self.dataset]},
                         "hub":{"endpoint":endpoint}}),
                     text=True, capture_output=True, timeout=60)

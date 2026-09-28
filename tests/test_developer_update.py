@@ -9,9 +9,10 @@ import unittest
 from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
 sys.path.insert(0,str(ROOT / "scripts"))
 import update_dev
-from release_files import write_checksums
+from deploy.installer.release_files import write_checksums
 
 
 class DeveloperUpdateTests(unittest.TestCase):

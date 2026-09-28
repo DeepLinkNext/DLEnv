@@ -4,14 +4,16 @@
 
 三个服务的集中 YAML 位于 [config/](config/README.md)。集群安装沿用其中的端口和资源设置，根据拓扑生成各节点配置；相对主机路径按安装目录解析。配置格式与维护范围见配置目录中的说明。
 
-平台构建与安装使用根目录 Makefile 和 scripts/build_release.py、scripts/install_release.py。
+部署实现位于 [installer/](installer/README.md)，离线角色环境准备位于 [runtime/](runtime/README.md)。根目录 `install.sh` 是安装入口，`installer/cli.py` 负责命令解析，`installer/cluster.py` 和 `installer/node.py` 分别负责集群协调和单节点操作。
+
+平台发行构建使用根目录 Makefile 和 `scripts/build_release.py`，程序安装由 `installer/release.py` 负责。
 发行包提供 uenv-server、uenv-worker、uenv-hub 三个服务程序。
 
 Server 和 Worker 的服务启动均使用 --config <deployment.yaml>。systemd/ 中的服务文件直接启动这两个入口。
 Hub 使用 --config /etc/uenv/hub.yaml。这些文件是部署模板；安装服务前必须填写本机地址、证书和存储路径。
 任务的 Agent、Backend、Model、Tools、Limits 仍只由 RunSpec 指定，部署文件不覆盖任务配置。
 
-Worker 的 Python Host 随 uenv-worker-python wheel 安装，隔离运行库由 scripts/prepare_runtime.py 准备；
+Worker 的 Python Host 随 uenv-worker-python wheel 安装，隔离运行库由 deploy/runtime/prepare_runtime.py 准备；
 它属于 Worker 内部实现，不单独启动一个服务。SDK 提供作者接口，Bridge 提供 uenv 命令及 UEnvClient。
 维护 Worker 前使用现有排空流程，等待任务、结果上报和清理全部确认。安装器不读取 Worker 数据库。
 

@@ -5,7 +5,7 @@ all: build
 
 # Rust and Python wire types and schemas derive from contracts/proto/uenv/v1.
 contracts:
-	$(PYTHON) scripts/build_contracts.py
+	$(PYTHON) contracts/tools/build_contracts.py
 
 build:
 	cargo build --workspace --locked

@@ -1,4 +1,5 @@
 """Both author entry points share file/command behavior without sharing files."""
+import base64
 import hashlib
 from pathlib import Path
 import tempfile
@@ -21,9 +22,10 @@ class WorkspaceContractTests(unittest.TestCase):
                 if operation == "write":
                     if params["offset"] == 0:
                         content.clear()
-                    content.extend(params["content"])
+                    content.extend(base64.b64decode(params["content"], validate=True))
                 if operation == "read":
-                    return {"content": list(content[params["offset"]:params["offset"] + 256*1024])}
+                    chunk = content[params["offset"]:params["offset"] + 256*1024]
+                    return {"content": base64.b64encode(chunk).decode("ascii")}
             with RemoteWorkspace(request) as remote:
                 for workspace in (local, remote):
                     data = b"a" * (1024*1024 + 7)

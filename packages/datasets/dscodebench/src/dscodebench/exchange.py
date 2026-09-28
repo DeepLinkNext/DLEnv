@@ -5,8 +5,12 @@ keep each file below its limit; no archive paths or executable objects are read.
 """
 
 import hashlib
+import bisect
+import io
 import json
 import zlib
+from collections.abc import Mapping
+from pathlib import Path
 
 CHUNK_BYTES = 8 * 1024 * 1024
 MAX_CHUNKS = 1024
@@ -47,28 +51,59 @@ def _manifest(content):
     return chunks
 
 
-def write_stream(chunks, write_file, prefix):
-    parts, pending = [], bytearray()
+class ChunkWriter:
+    """File-like writer over the same bounded, authenticated chunk format."""
+    def __init__(self, write_file, prefix):
+        _name(prefix)
+        self.write_file, self.prefix = write_file, prefix
+        self.parts, self.pending = [], bytearray()
+        self.position, self.finished = 0, False
 
-    def flush():
-        if len(parts) >= MAX_CHUNKS:
+    def _flush_chunk(self):
+        if len(self.parts) >= MAX_CHUNKS:
             raise ValueError("Grading stream limit")
-        packed = zlib.compress(pending, level=1)
-        write_file(_name(prefix, len(parts)), packed)
-        parts.append({"size": len(packed), "raw_size": len(pending), "sha256": hashlib.sha256(packed).hexdigest()})
-        pending.clear()
+        packed = zlib.compress(self.pending, level=1)
+        self.write_file(_name(self.prefix, len(self.parts)), packed)
+        self.parts.append({"size": len(packed), "raw_size": len(self.pending), "sha256": hashlib.sha256(packed).hexdigest()})
+        self.pending.clear()
 
-    for block in chunks:
-        view = memoryview(block)
+    def write(self, block):
+        if self.finished:
+            raise ValueError("Grading stream already finished")
+        view = memoryview(block).cast("B")
+        count = len(view)
+        if self.position + count > MAX_CHUNKS * CHUNK_BYTES:
+            raise ValueError("Grading stream limit")
         while view:
-            length = min(len(view), CHUNK_BYTES - len(pending))
-            pending.extend(view[:length])
+            length = min(len(view), CHUNK_BYTES - len(self.pending))
+            self.pending.extend(view[:length])
             view = view[length:]
-            if len(pending) == CHUNK_BYTES:
-                flush()
-    if pending:
-        flush()
-    write_file(_name(prefix), json.dumps({"version": 1, "chunks": parts}).encode())
+            if len(self.pending) == CHUNK_BYTES:
+                self._flush_chunk()
+        self.position += count
+        return count
+
+    def tell(self):
+        return self.position
+
+    def flush(self):
+        # Serializers may flush; finish alone commits the final manifest.
+        pass
+
+    def finish(self):
+        if self.finished:
+            raise ValueError("Grading stream already finished")
+        if self.pending:
+            self._flush_chunk()
+        self.write_file(_name(self.prefix), json.dumps({"version": 1, "chunks": self.parts}).encode())
+        self.finished = True
+
+
+def write_stream(chunks, write_file, prefix):
+    writer = ChunkWriter(write_file, prefix)
+    for block in chunks:
+        writer.write(block)
+    writer.finish()
 
 
 def _read_chunk(read_file, prefix, index, part):
@@ -78,31 +113,128 @@ def _read_chunk(read_file, prefix, index, part):
     return content
 
 
+def _decode_chunk(read_file, prefix, index, part):
+    content = _read_chunk(read_file, prefix, index, part)
+    decoder = zlib.decompressobj()
+    raw = decoder.decompress(content, CHUNK_BYTES + 1)
+    if len(raw) != part["raw_size"] or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise ValueError("Invalid compressed grading chunk")
+    return raw
+
+
 def read_stream(read_file, prefix):
     for index, part in enumerate(_manifest(read_file(_name(prefix)))):
-        content = _read_chunk(read_file, prefix, index, part)
-        decoder = zlib.decompressobj()
-        raw = decoder.decompress(content, CHUNK_BYTES + 1)
-        if len(raw) != part["raw_size"] or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
-            raise ValueError("Invalid compressed grading chunk")
-        yield raw
+        yield _decode_chunk(read_file, prefix, index, part)
 
 
-def collect_stream(read_file, prefix):
-    """Copy opaque data through Scorer without decoding candidate objects."""
-    manifest = read_file(_name(prefix))
-    result = {_name(prefix): manifest}
-    for index, part in enumerate(_manifest(manifest)):
-        result[_name(prefix, index)] = _read_chunk(read_file, prefix, index, part)
-    return result
+class ChunkReader(io.RawIOBase):
+    """Seek within validated chunks, retaining only the currently read chunk.
+
+    Trusted input serializers need seek/readinto; candidate output comparison
+    continues to use the data-only sequential read_stream/read_values path.
+    """
+    def __init__(self, read_file, prefix, *, start=0):
+        self.read_file, self.prefix = read_file, prefix
+        self.parts = _manifest(read_file(_name(prefix)))
+        self.offsets = [0]
+        for part in self.parts:
+            self.offsets.append(self.offsets[-1] + part["raw_size"])
+        if type(start) is not int or not 0 <= start <= self.offsets[-1]:
+            raise ValueError("Invalid grading stream start")
+        self.start, self.position = start, 0
+        self.size = self.offsets[-1] - start
+        self.cached_index, self.cached = None, b""
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.position
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        self._checkClosed()
+        if type(offset) is not int:
+            raise TypeError("Grading stream seek requires an integer")
+        if whence not in (io.SEEK_SET, io.SEEK_CUR, io.SEEK_END):
+            raise ValueError("Invalid seek mode")
+        position = offset + (0 if whence == io.SEEK_SET else self.position if whence == io.SEEK_CUR else self.size)
+        if not 0 <= position <= self.size:
+            raise ValueError("Grading stream seek out of bounds")
+        self.position = position
+        return position
+
+    def read(self, size=-1):
+        self._checkClosed()
+        size = self.size - self.position if size < 0 else min(size, self.size - self.position)
+        if size > MAX_VALUE_BYTES:
+            raise ValueError("Grading stream read limit")
+        result = bytearray(size)
+        self.readinto(result)
+        return bytes(result)
+
+    def readinto(self, buffer):
+        self._checkClosed()
+        view = memoryview(buffer).cast("B")
+        if len(view) > MAX_VALUE_BYTES:
+            raise ValueError("Grading stream read limit")
+        count = min(len(view), self.size - self.position)
+        copied = 0
+        while copied < count:
+            absolute = self.start + self.position
+            index = bisect.bisect_right(self.offsets, absolute) - 1
+            if index != self.cached_index:
+                self.cached = _decode_chunk(self.read_file, self.prefix, index, self.parts[index])
+                self.cached_index = index
+            begin = absolute - self.offsets[index]
+            length = min(count - copied, len(self.cached) - begin)
+            view[copied:copied + length] = self.cached[begin:begin + length]
+            copied += length
+            self.position += length
+        return count
+
+
+class StreamFiles(Mapping):
+    """Validated file names with lazy chunk reads, never a complete bytes dict."""
+    def __init__(self, read_file, prefix):
+        self.read_file, self.prefix = read_file, prefix
+        self.manifest = read_file(_name(prefix))
+        self.parts = _manifest(self.manifest)
+        self.indices = {_name(prefix, i): i for i in range(len(self.parts))}
+
+    def __iter__(self):
+        yield _name(self.prefix)
+        yield from self.indices
+
+    def __len__(self):
+        return 1 + len(self.parts)
+
+    def __getitem__(self, name):
+        if name == _name(self.prefix):
+            return self.manifest
+        index = self.indices[name]
+        return _read_chunk(self.read_file, self.prefix, index, self.parts[index])
+
+
+def spool_stream(read_file, directory, prefix):
+    """Copy validated chunks to the protected Scorer's scoped temporary files.
+
+    No second backend workspace or persistent artifact is opened. The caller's
+    TemporaryDirectory owns cleanup; on Worker this remains private tmpfs under
+    the attempt's aggregate memory quota, not an exemption from that quota.
+    """
+    directory = Path(directory)
+    files = StreamFiles(read_file, prefix)
+    for name, content in files.items():
+        (directory / name).write_bytes(content)
+    return StreamFiles(lambda name: (directory / name).read_bytes(), prefix)
 
 
 def rename_stream(files, source, target):
-    manifest = files[_name(source)]
-    result = {_name(target): manifest}
-    for index, part in enumerate(_manifest(manifest)):
-        result[_name(target, index)] = _read_chunk(files.__getitem__, source, index, part)
-    return result
+    _name(source)
+    return StreamFiles(lambda name: files[source + name[len(target):]], target)
 
 
 def value_records(values):
