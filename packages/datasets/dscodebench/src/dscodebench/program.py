@@ -10,7 +10,7 @@ import types
 from pathlib import Path
 
 import test_runner as runner
-from value_codec import decode, encode, encode_plot_image, scipy_distributions, scipy_distribution_name
+from value_codec import decode, encode, encode_plot_image, scipy_distributions, scipy_distribution_name, type_module_name
 from exchange import ChunkReader, ChunkWriter, write_stream, read_stream, value_records, read_values
 
 
@@ -165,7 +165,7 @@ def trusted_input_pickle():
             np = sys.modules.get("numpy")
             if np is not None and value is np.random.mtrand._rand:
                 return restore_numpy_random_state, (value.get_state(),)
-            if type(value).__module__.startswith("scipy.stats."):
+            if type_module_name(type(value)).startswith("scipy.stats."):
                 name = scipy_distribution_name(value)
                 if name is not None:
                     # Native state restores RNG/custom attributes while pickle's

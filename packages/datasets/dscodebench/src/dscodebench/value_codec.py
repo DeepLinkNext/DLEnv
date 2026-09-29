@@ -15,9 +15,9 @@ import weakref
 from dataclasses import dataclass, fields, is_dataclass
 
 if __package__:
-    from .exchange import MAX_VALUE_BYTES
+    from .exchange import MAX_NESTING, MAX_VALUE_BYTES
 else:
-    from exchange import MAX_VALUE_BYTES
+    from exchange import MAX_NESTING, MAX_VALUE_BYTES
 
 
 @dataclass(frozen=True)
@@ -104,6 +104,12 @@ def normalize_keras_config(value):
     return value
 
 
+def type_module_name(value_type):
+    """Only a real module string identifies a supported scientific type."""
+    module = getattr(value_type, "__module__", None)
+    return module if isinstance(module, str) else ""
+
+
 def encode(value):
     if value is None or type(value) in (bool, int, str):
         return value
@@ -133,16 +139,16 @@ def encode(value):
             "type": "timedelta",
             "value": [value.days, value.seconds, value.microseconds],
         }
-    module = type(value).__module__.split(".")[0]
+    module = type_module_name(type(value)).split(".")[0]
     # Estimators can be defined by another library (e.g. LightGBM) or by the
     # solution. Follow their base classes rather than the concrete module name.
     # The guard keeps unrelated scientific values independent of sklearn.
-    if any(base.__module__ == "sklearn.base" for base in type(value).__mro__):
+    if any(type_module_name(base) == "sklearn.base" for base in type(value).__mro__):
         from sklearn.base import BaseEstimator
 
         if isinstance(value, BaseEstimator):
             return {"type": "sklearn_estimator", "value": {
-                "class": type(value).__module__ + "." + type(value).__qualname__,
+                "class": type_module_name(type(value)) + "." + type(value).__qualname__,
                 "params": str(value.get_params()),
             }}
     if module in ("keras", "tensorflow"):
@@ -185,12 +191,21 @@ def encode(value):
                 }
             if array.dtype.fields or array.dtype.kind not in "biufcmMSU":
                 raise TypeError("Unsupported numpy dtype")
+            raw = memoryview(np.ascontiguousarray(array).view(np.uint8)).cast("B") if array.size else memoryview(b"")
+            # Inline tiny NumPy scalar bytes as bounded base64 metadata. The
+            # official numpy32 result contains thousands of 8-byte scalars;
+            # making each one a stream buffer exhausted MAX_BUFFERS at 35 KiB.
+            # Keep arrays and large scalars in the existing bounded buffer path.
+            if isinstance(value, np.generic) and len(raw) <= 64:
+                payload = base64.b64encode(raw).decode("ascii")
+            else:
+                payload = raw
             return {
                 "type": "ndarray",
                 "scalar": isinstance(value, np.generic),
                 "dtype": array.dtype.str,
                 "shape": list(array.shape),
-                "value": memoryview(np.ascontiguousarray(array).view(np.uint8)).cast("B") if array.size else memoryview(b""),
+                "value": payload,
             }
         if module == "pandas":
             import pandas as pd
@@ -267,15 +282,15 @@ def encode(value):
                     # A clone with the same class/name is not the module object.
                     identity = _DISTRIBUTION_IDENTITIES.setdefault(value, "local:" + uuid.uuid4().hex)
                 return {"type": "scipy_distribution", "value": {
-                    "class": type(value).__module__ + "." + type(value).__qualname__,
+                    "class": type_module_name(type(value)) + "." + type(value).__qualname__,
                     "identity": identity,
                 }}
 
             # Dataclass statistical results use field equality upstream. Retain
             # the record identity and every field as data, never load its class.
-            if type(value).__module__.startswith("scipy.stats.") and is_dataclass(value):
+            if type_module_name(type(value)).startswith("scipy.stats.") and is_dataclass(value):
                 return {"type": "scipy_record", "value": encode((
-                    type(value).__module__ + "." + type(value).__qualname__,
+                    type_module_name(type(value)) + "." + type(value).__qualname__,
                     {field.name: getattr(value, field.name) for field in fields(value)},
                 ))}
 
@@ -300,7 +315,7 @@ def encode(value):
 
 
 def decode(value, depth=0):
-    if depth > 100:
+    if depth > MAX_NESTING:
         raise ValueError("Test value nesting limit")
     if value is None or type(value) in (bool, int, float, str):
         return value
@@ -414,6 +429,13 @@ def decode(value, depth=0):
         if dtype.fields or dtype.kind not in "biufcmMSU" or dtype.itemsize == 0:
             raise ValueError("Unsupported numpy dtype")
         shape = value["shape"]
+        if value["scalar"] and isinstance(data, str):
+            if len(data) > 128:
+                raise ValueError("Invalid numpy scalar buffer")
+            try:
+                data = base64.b64decode(data, validate=True)
+            except (ValueError, base64.binascii.Error) as error:
+                raise ValueError("Invalid numpy scalar buffer") from error
         if (not isinstance(shape, list) or len(shape) > 32
                 or any(type(n) is not int or n < 0 for n in shape)
                 or type(value["scalar"]) is not bool

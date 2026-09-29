@@ -20,6 +20,9 @@ MANIFEST_BYTES = 256 * 1024
 # Bound the complete result, not each array; two comparison values fit task memory.
 MAX_VALUE_BYTES = 512 * 1024 * 1024
 MAX_BUFFERS = 1024
+# 200 official LightGBM41 references reach depth 134. Keep a finite bound
+# above that shape while rejecting excessively nested stream metadata.
+MAX_NESTING = 256
 PREFIXES = {"inputs", "outputs", "reference", "candidate"}
 
 
@@ -311,7 +314,7 @@ def read_values(chunks):
 
         def restore(value, depth=0):
             nonlocal index
-            if depth > 100:
+            if depth > MAX_NESTING:
                 raise ValueError("Test value nesting limit")
             if isinstance(value, list):
                 return [restore(v, depth + 1) for v in value]
