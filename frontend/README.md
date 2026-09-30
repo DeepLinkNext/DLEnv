@@ -1,6 +1,6 @@
 # UEnv Console
 
-新版系统的前端代码，目录为仓库根目录下的 `frontend/`。使用 React、TypeScript 和 Vite，目前保留离线演示模式，尚未接入后端。
+新版系统的前端代码，目录为仓库根目录下的 `frontend/`。使用 React、TypeScript 和 Vite。数据集、智能体／工具版本、集群页面已增加真实只读查询；其余任务创建、训练、资源发布和 Worker 启用仍为明确标识的离线演示。完整控制台接入尚未完成。
 
 ## 安装、开发和构建
 
@@ -24,6 +24,22 @@ npm run preview
 
 `npm run build` 先检查 TypeScript，再生成 `dist/`。不要直接打开源码 `index.html`；应使用 Vite 开发或构建预览服务。普通安装、构建不需要 Python、Rust、GPU 或 UEnv 服务。
 
+## 连接真实只读查询
+
+先在已有 UEnv Python 环境启动 Bridge。下面使用仓库单机模板端口；地址分别属于任务服务、Hub 和 Server 管理 HTTP 服务，不能互换：
+
+```sh
+uenv-web --endpoint http://127.0.0.1:19100 --hub http://127.0.0.1:19120 --metrics-endpoint http://127.0.0.1:19130
+```
+
+再运行本目录的 `npm run dev` 或 `npm run preview`。Vite 将同域 `/api` 转发到 `http://127.0.0.1:8090`，保留 Host 以匹配 Bridge 的 Origin 检查。开发服务器与 Bridge 不在同机时，在前端的 `.env.local` 中设置 `UENV_WEB_TARGET` 为开发服务器可访问的 Bridge 地址（由管理员通过安全代理暴露）；它是开发代理配置，不是浏览器任意选址功能。生产静态站点也需要对应的同域代理、HTTPS 和访问控制。
+
+数据集页默认实时查询，支持搜索、服务端分页、固定发布清单与公开样本。样本接口不返回 private_data。智能体／工具页按明确的包 ID 查询真实发布版本，尚无全量组件发现接口，不将示例目录冒充库存。集群页返回完整 WorkerStatus 快照并按 20 行展示；尚未实现 Server 端 Worker 分页和筛选。单个管理响应限制 32 MiB，超限明确报错。
+
+读取失败、服务未配置或响应格式不匹配时显示错误，不降级为演示数据。缺失心跳不补造零负载；组件与数据身份保留原始摘要，不凭 ID 前缀猜测类型。
+
+各查询页的“离线功能预览”保留原演示流程。运行、训练、数据集旧详情路由、开发编辑器、发布和启用按钮仍为演示；它们不会因只读查询接通而产生真实任务或部署修改。
+
 ## 页面范围
 
 - **运行**：统一展示任务概况、评测、轨迹采集和训练；创建任务、查询演示状态、查看结果和导出。任务类型在入口选择一次。
@@ -45,6 +61,7 @@ npm run preview
 | `src/ComponentSource.tsx` | 共享的完整源码查看器 |
 | `src/ResourceDelivery.tsx` | 本地发布记录和 Worker 启用流程 |
 | `src/Cluster.tsx`、`src/Workers.tsx` | 只读集群与共享分页表格 |
+| `src/api.ts` | 同域只读请求、消费字段校验与错误处理；不保存业务状态 |
 | `src/domain.ts` | 资源目录、配置检查、资源身份和演示数据 |
 | `src/store.tsx` | 浏览器状态持久化和模拟操作进度 |
 | `src/Workflows.tsx`、`src/ui.tsx` | 通用流程、表单及展示组件 |
@@ -73,8 +90,17 @@ npm run extract-source -- /path/to/uenv_refactored
 
 ## 检查与边界
 
-`npm test` 检查 Worker 资源追加、幂等和旧记录迁移，以及数据导入、资源选择、YAML 错误拒绝、数据集同步、训练配置保存与采样沿用。`verification/workers-scale.html` 在开发服务中使用独立内存数据检查一万台 Worker，不修改工作空间状态。
+`npm test` 还通过 `verify-api.mjs` 检查真实请求的分页、身份一致性、异常、取消和 Worker 缺失心跳；原有验证继续检查 Worker 资源追加、幂等和旧记录迁移，以及数据导入、资源选择、YAML 错误拒绝、数据集同步、训练配置保存与采样沿用。`verification/workers-scale.html` 在开发服务中使用独立内存数据检查一万台 Worker，不修改工作空间状态。
 
-当前运行数量、评分、轨迹、训练指标和节点状态均为演示数据。按钮不会向真实 Hub 发布，不启用真实 Worker，不调用模型，也不启动训练。文件选择不会上传，导出不包含真实轨迹归档、附件或模型权重。前端检查不替代后端完整校验。
+运行、训练及离线预览中的运行数量、评分、轨迹、指标和节点状态为演示数据；实时查询页以服务响应为准。按钮不会向真实 Hub 发布，不启用真实 Worker，不调用模型，也不启动训练。文件选择不会上传，导出不包含真实轨迹归档、附件或模型权重。前端检查不替代后端完整校验。
 
 `DESIGN.md` 记录页面职责；`VERIFICATION.md` 保留各轮验证记录，其中历史功能不代表当前仍有入口。`node_modules/`、缓存和 `dist/` 由本目录 `.gitignore` 排除。
+
+
+后端回归沿用 `tests/test_web_bridge.py`，新增 `tests/test_web_catalog.py` 覆盖 Hub 调用复用、公开样本过滤、错误码、Schema 错误和管理响应校验。在仓库已安装 SDK／Bridge 的 Python 环境中执行：
+
+```sh
+python -m unittest tests.test_web_bridge tests.test_web_catalog
+```
+
+这些是 HTTP／SDK 边界回归，不能替代真实 Hub、Server、Worker 的部署联调。当前改动不增加 package 或第三方依赖，不修改任务执行、发布、训练或节点维护主链路。

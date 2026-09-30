@@ -1,3 +1,7 @@
+import {
+  datasetKey, getDatasetManifest, getSamples, listDatasets, listPackageReleases,
+} from "./api";
+import type { DatasetPage, DatasetSummary, JsonObject, PublicSample, ReleasePage } from "./api";
 import { ComponentSource } from "./ComponentSource";
 import {
   importedPublications,
@@ -48,7 +52,7 @@ import {
   YamlView,
 } from "./ui";
 import { Workflow, WorkflowSpec } from "./Workflows";
-export function Datasets() {
+function DatasetPreview() {
   const { setPublications } = useStore();
   const [query, setQuery] = useState(""),
     [category, setCategory] = useState("全部"),
@@ -431,7 +435,7 @@ const componentCards = [
     color: "orange",
   },
 ];
-export function ComponentCatalog({ kind }: { kind: "agent" | "tool" }) {
+function ComponentPreview({ kind }: { kind: "agent" | "tool" }) {
   const label = kind === "agent" ? "智能体" : "工具";
   const base = kind === "agent" ? "/agents" : "/tools";
   const declarations = kind === "agent" ? sources.agents : sources.tools;
@@ -812,4 +816,184 @@ export function ComponentEditor({
       {flow && <Workflow spec={flow} onClose={() => setFlow(null)} />}
     </>
   );
+}
+
+
+// The live queries do not use the preview store or synthesize publication IDs.
+// Authoring/delivery remain available only in the explicitly labelled preview.
+export function Datasets() {
+  const [mode, setMode] = useState("live");
+  return <>
+    <Tabs value={mode} onChange={setMode} items={[
+      { id: "live", label: "Hub 实时查询" },
+      { id: "preview", label: "离线功能预览" },
+    ]} />
+    {mode === "live" ? <DatasetBrowser /> : <DatasetPreview />}
+  </>;
+}
+function DatasetBrowser() {
+  const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
+  const [offsets, setOffsets] = useState([0]);
+  const [refresh, setRefresh] = useState(0);
+  const [page, setPage] = useState<DatasetPage | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [selected, setSelected] = useState<DatasetSummary | null>(null);
+  const offset = offsets[offsets.length - 1];
+  useEffect(() => {
+    const controller = new AbortController();
+    setPage(null); setError(""); setLoading(true);
+    listDatasets(query, offset, 20, controller.signal).then(value => {
+      if (!controller.signal.aborted) setPage(value);
+    }).catch(error => {
+      if (!controller.signal.aborted) setError(error instanceof Error ? error.message : "数据查询失败");
+    }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [query, offset, refresh]);
+  const searchNow = () => { setQuery(search.trim()); setOffsets([0]); setRefresh(n => n + 1); };
+  return <>
+    <PageHead title="数据集" description="查询真实 Hub 数据版本、划分、发布清单和公开样本。" />
+    <Notice>此页只读真实 Hub。数据导入、项目发布与 Worker 启用尚未接入，位于单独的离线预览中。</Notice>
+    <Panel>
+      <div className="table-toolbar">
+        <SearchBox value={search} onChange={setSearch} placeholder="按数据集 ID 搜索" />
+        <Button onClick={searchNow} disabled={loading}>查询</Button>
+        <Button onClick={() => setRefresh(n => n + 1)} disabled={loading}>刷新</Button>
+      </div>
+      {loading && <p className="padded" role="status">正在查询 Hub…</p>}
+      {error && <Notice>{error} 本页未使用演示数据替代。<Button onClick={() => setRefresh(n => n + 1)}>重试</Button></Notice>}
+      {page && <>
+        <div className="table-wrap"><table aria-label="Hub 数据版本"><thead><tr>
+          <th>数据集 ID</th><th>固定版本</th><th>划分 / 子集</th><th>样本数</th><th>操作</th>
+        </tr></thead><tbody>{page.datasets.map(row => <tr key={datasetKey(row.dataset)}>
+          <td>{row.dataset.id}</td>
+          <td><code title={row.dataset.revision}>{row.dataset.revision.slice(0, 24)}{row.dataset.revision.length > 24 ? "…" : ""}</code></td>
+          <td>{row.dataset.split}{row.dataset.subset ? ` / ${row.dataset.subset}` : ""}</td>
+          <td>{number(row.sample_count)}</td>
+          <td><Button onClick={() => setSelected(row)}>清单与样本</Button></td>
+        </tr>)}</tbody></table></div>
+        {!page.datasets.length && <Empty title="Hub 没有返回匹配的数据版本" />}
+        <div className="table-footer">
+          <span>第 {offsets.length} 页 · 本页 {page.datasets.length} 个数据版本</span>
+          <div>
+            <Button disabled={offsets.length === 1 || loading} onClick={() => setOffsets(v => v.slice(0, -1))}>上一页</Button>
+            <Button disabled={page.next_offset === undefined || loading} onClick={() => {
+              if (page.next_offset !== undefined) setOffsets(v => [...v, page.next_offset!]);
+            }}>下一页</Button>
+          </div>
+        </div>
+      </>}
+    </Panel>
+    {selected && <LiveDatasetDetail key={datasetKey(selected.dataset)} row={selected} onClose={() => setSelected(null)} />}
+  </>;
+}
+function LiveDatasetDetail({ row, onClose }: { row: DatasetSummary; onClose: () => void }) {
+  const [tab, setTab] = useState("samples");
+  const [offset, setOffset] = useState(0);
+  const [attempt, setAttempt] = useState(0);
+  const [samples, setSamples] = useState<PublicSample[] | null>(null);
+  const [manifest, setManifest] = useState<JsonObject | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    const controller = new AbortController();
+    setError(""); setLoading(true); setSamples(null); setManifest(null);
+    const read = async () => {
+      if (tab === "samples") {
+        const value = await getSamples(row.dataset, offset, 20, controller.signal);
+        if (!controller.signal.aborted) setSamples(value);
+      } else {
+        const value = await getDatasetManifest(row.dataset, controller.signal);
+        if (!controller.signal.aborted) setManifest(value);
+      }
+    };
+    read().catch(error => {
+      if (!controller.signal.aborted) setError(error instanceof Error ? error.message : "读取失败");
+    }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [row.dataset, offset, tab, attempt]);
+  return <Modal wide title={row.dataset.id} onClose={onClose} footer={<Button onClick={onClose}>关闭</Button>}>
+    <div className="review-grid">
+      <div><small>固定版本</small><code>{row.dataset.revision}</code></div>
+      <div><small>数据划分</small><b>{row.dataset.split}{row.dataset.subset ? ` / ${row.dataset.subset}` : ""}</b></div>
+    </div>
+    <Tabs value={tab} onChange={setTab} items={[{ id: "samples", label: "公开样本" }, { id: "manifest", label: "发布清单" }]} />
+    <Notice>这里只读取公开任务输入；评分材料不会由此接口返回。发布清单来自该固定版本，并非静态源码快照。</Notice>
+    {loading && <p role="status">正在读取…</p>}
+    {error && <Notice>{error}<Button onClick={() => setAttempt(n => n + 1)}>重试</Button></Notice>}
+    {manifest && <YamlView value={manifest} name="dataset-manifest.yaml" />}
+    {samples && <>
+      {samples.map(sample => <Panel key={sample.task.sample_id} title={sample.task.sample_id}>
+        <div className="padded"><YamlView value={sample.task.input} name="task-input.yaml" /></div>
+      </Panel>)}
+      {!samples.length && <Empty title="本页无公开样本" />}
+      <div className="table-footer">
+        <span>{samples.length ? offset + 1 : 0}–{offset + samples.length} / {number(row.sample_count)} 条</span>
+        <div>
+          <Button disabled={loading || offset === 0} onClick={() => setOffset(v => Math.max(0, v - 20))}>上一页</Button>
+          <Button disabled={loading || samples.length < 20 || offset + samples.length >= row.sample_count} onClick={() => setOffset(v => v + 20)}>下一页</Button>
+        </div>
+      </div>
+    </>}
+  </Modal>;
+}
+export function ComponentCatalog({ kind }: { kind: "agent" | "tool" }) {
+  const [mode, setMode] = useState("live");
+  return <>
+    <Tabs value={mode} onChange={setMode} items={[{ id: "live", label: "Hub 版本查询" }, { id: "preview", label: "离线功能预览" }]} />
+    {mode === "live" ? <PackageBrowser key={kind} kind={kind} /> : <ComponentPreview kind={kind} />}
+  </>;
+}
+function PackageBrowser({ kind }: { kind: "agent" | "tool" }) {
+  const [id, setId] = useState("");
+  const [query, setQuery] = useState("");
+  const [offsets, setOffsets] = useState([0]);
+  const [refresh, setRefresh] = useState(0);
+  const [page, setPage] = useState<ReleasePage | null>(null);
+  const [selected, setSelected] = useState<JsonObject | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const offset = offsets[offsets.length - 1];
+  useEffect(() => {
+    const controller = new AbortController();
+    setPage(null); setError("");
+    if (!query) return () => controller.abort();
+    setLoading(true);
+    listPackageReleases(query, offset, 20, controller.signal).then(value => {
+      if (!controller.signal.aborted) setPage(value);
+    }).catch(error => {
+      if (!controller.signal.aborted) setError(error instanceof Error ? error.message : "版本查询失败");
+    }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [query, offset, refresh]);
+  return <>
+    <PageHead title={kind === "agent" ? "智能体版本" : "工具版本"} description="按已知代码包 ID 查询 Hub 发布版本。" />
+    <Notice>当前接入的是按包 ID 查询版本，不是全量组件目录。返回清单保留原始包类型；不根据 ID 前缀推断类型。源码编辑、发布与启用仍在离线预览中。</Notice>
+    <Panel>
+      <div className="table-toolbar">
+        <Field label="代码包 ID"><input value={id} onChange={event => setId(event.target.value)} maxLength={256}
+          placeholder={kind === "agent" ? "例如 agents/plain" : "例如 tools/arithmetic"} /></Field>
+        <Button disabled={loading || !id.trim()} onClick={() => { setQuery(id.trim()); setOffsets([0]); setRefresh(v => v + 1); }}>查询</Button>
+      </div>
+      {loading && <p className="padded" role="status">正在查询发布版本…</p>}
+      {error && <Notice>{error}<Button onClick={() => setRefresh(v => v + 1)}>重试</Button></Notice>}
+      {page && <>
+        <div className="table-wrap"><table aria-label="Hub 代码版本"><thead><tr><th>包 ID</th><th>版本</th><th>操作</th></tr></thead>
+          <tbody>{page.releases.map(release => <tr key={JSON.stringify([release.id, release.version])}>
+            <td>{release.id}</td><td>{release.version}</td><td><Button onClick={() => setSelected(release.manifest)}>查看发布清单</Button></td>
+          </tr>)}</tbody></table></div>
+        {!page.releases.length && <Empty title="Hub 没有返回该包的发布版本" />}
+        <div className="table-footer"><span>第 {offsets.length} 页 · 本页 {page.releases.length} 个版本</span><div>
+          <Button disabled={loading || offsets.length === 1} onClick={() => setOffsets(v => v.slice(0, -1))}>上一页</Button>
+          <Button disabled={loading || page.next_offset === undefined} onClick={() => {
+            if (page.next_offset !== undefined) setOffsets(v => [...v, page.next_offset!]);
+          }}>下一页</Button>
+        </div></div>
+      </>}
+    </Panel>
+    {selected && <Modal wide title="Hub 发布清单" onClose={() => setSelected(null)}>
+      <YamlView value={selected} name="package-manifest.yaml" />
+    </Modal>}
+  </>;
 }

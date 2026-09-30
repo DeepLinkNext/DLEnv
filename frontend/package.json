@@ -7,7 +7,7 @@
     "dev": "vite --host 127.0.0.1 --port 18766 --strictPort",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 18767 --strictPort",
-    "test": "node verify-resources.mjs && node verify-flows.mjs",
+    "test": "node verify-resources.mjs && node verify-flows.mjs && node verify-api.mjs",
     "extract-source": "node extract-source.mjs"
   },
   "dependencies": {
