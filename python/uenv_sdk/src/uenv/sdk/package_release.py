@@ -40,17 +40,76 @@ from .schema_registry import SchemaRegistry, canonical_bytes
 
 WHEEL_MEDIA_TYPE = "application/vnd.python.wheel"
 BINDINGS_NAME = "uenv_models.json"
+SOURCE_MEDIA_TYPE = "application/vnd.uenv.source+zip"
+_SOURCE_EXCLUDES = {".git", ".venv", "venv", "node_modules", "__pycache__", "build", "dist", ".pytest_cache"}
+
+
+def _source_file(path):
+    return not (any(part in _SOURCE_EXCLUDES or part.endswith((".egg-info", ".dist-info")) for part in path.parts)
+                or path.name == ".env" or path.name.startswith(".env.")
+                or path.suffix in {".pyc", ".pyo", ".pem", ".key"})
+
+
+def write_source_archive(directory, destination):
+    """Snapshot selected author files, excluding local caches and credential files."""
+    root = Path(directory)
+    size = 0
+    count = 0
+    with zipfile.ZipFile(destination, "x", compression=zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(root.rglob("*")):
+            relative = path.relative_to(root)
+            if not _source_file(relative):
+                continue
+            if path.is_symlink():
+                raise ValueError("SOURCE_SYMLINK_NOT_ALLOWED")
+            if not path.is_file():
+                continue
+            size += path.stat().st_size
+            count += 1
+            if size > 16 * 1024 * 1024 or count > 1024:
+                raise ValueError("PACKAGE_SOURCE_TOO_LARGE")
+            info = zipfile.ZipInfo(relative.as_posix())
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, path.read_bytes())
+
+
+def read_source_archive(path):
+    """Decode bounded textual source for the editor, never extract remote paths."""
+    output, total, seen = {}, 0, set()
+    with zipfile.ZipFile(path) as archive:
+        entries = archive.infolist()
+        if len(entries) > 1024:
+            raise ValueError("PACKAGE_SOURCE_TOO_LARGE")
+        for entry in entries:
+            name = entry.filename
+            relative = PurePosixPath(name)
+            if (entry.is_dir() or relative.is_absolute() or ".." in relative.parts
+                    or "\\" in name or relative.as_posix() != name
+                    or stat.S_ISLNK(entry.external_attr >> 16) or name in seen):
+                raise ValueError("INVALID_SOURCE_ARCHIVE")
+            seen.add(name)
+            total += entry.file_size
+            if total > 16 * 1024 * 1024:
+                raise ValueError("PACKAGE_SOURCE_TOO_LARGE")
+            try:
+                output[name] = archive.read(entry).decode("utf-8")
+            except UnicodeDecodeError:
+                # Source archives may contain legitimate non-text package data.
+                # The editor does not pretend such bytes are editable source.
+                continue
+    return output
 
 
 @contextmanager
-def publication_python(requirements):
+def publication_python(requirements, *, environment=None):
     """Prepare dependencies for trusted author code without modifying the caller's environment."""
     import venv
     with tempfile.TemporaryDirectory(prefix="uenv-author-") as temporary:
         root = Path(temporary)
         venv.EnvBuilder(with_pip=True, system_site_packages=True).create(root / "venv")
         python = root / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        env = dict(os.environ)
+        env = dict(os.environ if environment is None else environment)
         # The publication process uses this exact SDK, including in source checkouts.
         import site
         local_site = root / "venv" / ("Lib/site-packages" if os.name == "nt" else f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages")
@@ -68,7 +127,7 @@ def publication_python(requirements):
         yield python, env
 
 
-def build_source_release(directory, destination):
+def build_source_release(directory, destination, *, environment=None):
     """Build author source with its declared dependencies in a temporary environment."""
     import tomllib
     source = Path(directory).resolve()
@@ -76,7 +135,7 @@ def build_source_release(directory, destination):
     if "dependencies" in project.get("project", {}).get("dynamic", []):
         raise ValueError("Publication requires explicit project.dependencies in pyproject.toml")
     requirements = project.get("build-system", {}).get("requires", []) + project.get("project", {}).get("dependencies", [])
-    with publication_python(requirements) as (python, env):
+    with publication_python(requirements, environment=environment) as (python, env):
         with tempfile.TemporaryDirectory(prefix="uenv-build-result-") as temporary:
             result = Path(temporary) / "component.json"
             subprocess.run([str(python), "-c",
@@ -232,39 +291,25 @@ def build_release(package_directory, output):
     if output.exists():
         raise FileExistsError(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    package = load_package(source)  # Explicitly trusted author-side operation.
     with tempfile.TemporaryDirectory(
         prefix=".uenv-build-", dir=output.parent
-    ) as temporary:
+    ) as temporary, tempfile.TemporaryDirectory(prefix=".uenv-source-") as frozen:
         stage = Path(temporary)
-        code = stage / "code"
-        code.mkdir()
+        source_archive = stage / "source.zip"
+        write_source_archive(source, source_archive)
+        # Build and inspect one frozen input, not a changing author checkout.
+        # This archive was generated above: paths and links were checked there.
+        with zipfile.ZipFile(source_archive) as archive:
+            archive.extractall(frozen)
         result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "wheel",
-                "--no-deps",
-                "--no-build-isolation",
-                "--disable-pip-version-check",
-                "--wheel-dir",
-                str(code),
-                str(source),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
+            [sys.executable, "-c",
+             "import sys; from uenv.sdk.package_release import _build_frozen_release; "
+             "_build_frozen_release(*sys.argv[1:])", frozen, str(stage)],
+            capture_output=True, text=True, timeout=180,
         )
         if result.returncode:
-            raise ValueError("WHEEL_BUILD_FAILED: " + result.stderr[-4000:])
-        wheels = list(code.glob("*.whl"))
-        if len(wheels) != 1:
-            raise ValueError("EXPECTED_ONE_CODE_WHEEL")
-        _add_model_bindings(wheels[0], package["declaration"].get("models", {}))
-        manifest = build_manifest(package, stage)
-        manifest["artifacts"] = [_artifact(wheels[0], stage, WHEEL_MEDIA_TYPE)]
-        (stage / "manifest.json").write_bytes(canonical_bytes(manifest))
+            raise ValueError("PACKAGE_BUILD_FAILED: " + result.stderr[-4000:])
+        manifest = json.loads((stage / "manifest.json").read_bytes())
         component = {
             "id": manifest["id"],
             "version": manifest["version"],
@@ -276,6 +321,42 @@ def build_release(package_directory, output):
             raise FileExistsError(output)
     return component
 
+
+
+def _build_frozen_release(source, stage):
+    """Inspect frozen author modules in a fresh process, preserving loader checks."""
+    source, stage = Path(source), Path(stage)
+    source_archive = stage / "source.zip"
+    package = load_package(source)  # Explicitly trusted author-side operation.
+    code = stage / "code"
+    code.mkdir()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "wheel",
+            "--no-deps",
+            "--no-build-isolation",
+            "--disable-pip-version-check",
+            "--wheel-dir",
+            str(code),
+            str(source),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode:
+        raise ValueError("WHEEL_BUILD_FAILED: " + result.stderr[-4000:])
+    wheels = list(code.glob("*.whl"))
+    if len(wheels) != 1:
+        raise ValueError("EXPECTED_ONE_CODE_WHEEL")
+    _add_model_bindings(wheels[0], package["declaration"].get("models", {}))
+    manifest = build_manifest(package, stage)
+    manifest["artifacts"] = [_artifact(wheels[0], stage, WHEEL_MEDIA_TYPE),
+                             _artifact(source_archive, stage, SOURCE_MEDIA_TYPE)]
+    (stage / "manifest.json").write_bytes(canonical_bytes(manifest))
 
 def verify_release(directory, component):
     """Verify all bytes and schemas without importing dataset code."""

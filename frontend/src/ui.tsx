@@ -610,7 +610,7 @@ export function Trend({
       className="trend"
       viewBox={`0 0 ${w} ${h}`}
       role="img"
-      aria-label="演示数据趋势图"
+      aria-label="已读取指标记录趋势图"
     >
       {[0, 1, 2, 3].map((i) => (
         <line

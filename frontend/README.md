@@ -1,10 +1,10 @@
 # UEnv Console
 
-新版系统的前端代码，目录为仓库根目录下的 `frontend/`。使用 React、TypeScript 和 Vite。数据集、智能体／工具版本、集群页面已增加真实只读查询；其余任务创建、训练、资源发布和 Worker 启用仍为明确标识的离线演示。完整控制台接入尚未完成。
+`frontend/` 是完整 React 控制台。任务创建、取消、结果和轨迹导出，代码与数据发布，Worker 资源启用，模型凭据交付，以及 Ray／VeRL 训练管理均调用真实后端。操作中心读取服务端持久记录。连接失败、权限不足或未配置某项能力时显示错误，不使用演示数据代替。
 
-## 安装、开发和构建
+## 构建与启动
 
-需要 Node.js 20.19+ 或 22.12+，以及 npm。下面从仓库根目录执行：
+在本仓库根目录执行：
 
 ```sh
 cd frontend
@@ -14,93 +14,112 @@ npm run build
 npm run dev
 ```
 
-开发地址为 `http://127.0.0.1:18766/#/runs`。预览生产构建使用：
+项目锁定依赖；CI 使用 Node.js 22.16.0。开发地址为 `http://127.0.0.1:18766/#/runs`，`npm run preview` 使用本机 18767 端口。生产构建输出到 `dist/`，不需要在浏览器中安装 Python 或训练框架。
+
+控制台 HTTP 服务在 Linux 管理节点运行，使用本次版本的 SDK／Bridge。Server、Hub 和受管节点安装器也需同步更新；旧 Server 没有新增的 `GetRunSpec`、Worker 分页，旧 Hub 没有全量代码目录接口时，将明确报错。
+
+先准备私有管理目录和令牌：
 
 ```sh
-npm run preview
+umask 077
+mkdir -p "$HOME/.config/uenv-console"
+python -c 'import secrets; print(secrets.token_urlsafe(48))' \
+  > "$HOME/.config/uenv-console/admin.token"
 ```
 
-预览地址为 `http://127.0.0.1:18767/#/runs`。两个服务默认仅监听本机；本目录的迁入不会自动启动服务或开放端口。Windows PowerShell 如限制脚本执行，可使用 `npm.cmd`。
+在同一目录创建 `console.yaml`。路径由管理员填写，相对路径以这个配置文件所在目录为基准。下面的 `/opt/...` 为需要替换的示例位置：
 
-`npm run build` 先检查 TypeScript，再生成 `dist/`。不要直接打开源码 `index.html`；应使用 Vite 开发或构建预览服务。普通安装、构建不需要 Python、Rust、GPU 或 UEnv 服务。
+```yaml
+token_file: ./admin.token
+publication_enabled: true
+# 完整发行目录或本版本源码目录，含 deploy/installer 和 examples/verl。
+release_directory: /opt/uenv-release
+# 已完成部署且由现有安装器管理的集群配置。
+cluster_config: /opt/uenv-release/deploy/config/cluster-local.yaml
+# 已装好现有安装器依赖的 Python，不由浏览器指定。
+deployment_python: /opt/uenv-controller/bin/python
+training:
+  # 已按 examples/verl/README.md 准备的训练环境。
+  python: /opt/verl-env/bin/python
+  ray_endpoint: http://127.0.0.1:8265
+  # 管理进程和训练节点必须以相同路径、兼容用户权限访问它。
+  shared_directory: /shared/uenv-console-training
+```
 
-## 连接真实只读查询
-
-先在已有 UEnv Python 环境启动 Bridge。下面使用仓库单机模板端口；地址分别属于任务服务、Hub 和 Server 管理 HTTP 服务，不能互换：
+运行 HTTP 服务；以下端口来自仓库单机配置：
 
 ```sh
-uenv-web --endpoint http://127.0.0.1:19100 --hub http://127.0.0.1:19120 --metrics-endpoint http://127.0.0.1:19130
+uenv-web --endpoint http://127.0.0.1:19100 \
+  --hub http://127.0.0.1:19120 \
+  --metrics-endpoint http://127.0.0.1:19130 \
+  --state-dir "$HOME/.local/state/uenv/web" \
+  --console-config "$HOME/.config/uenv-console/console.yaml"
 ```
 
-再运行本目录的 `npm run dev` 或 `npm run preview`。Vite 将同域 `/api` 转发到 `http://127.0.0.1:8090`，保留 Host 以匹配 Bridge 的 Origin 检查。开发服务器与 Bridge 不在同机时，在前端的 `.env.local` 中设置 `UENV_WEB_TARGET` 为开发服务器可访问的 Bridge 地址（由管理员通过安全代理暴露）；它是开发代理配置，不是浏览器任意选址功能。生产静态站点也需要对应的同域代理、HTTPS 和访问控制。
+默认监听 `127.0.0.1:8090`。Vite 将同域 `/api` 转发到它并保留 Host。开发代理目标可用 `UENV_WEB_TARGET` 配置；它不是浏览器任意访问服务器的入口。生产站点由静态服务器提供 `dist/`，同域代理 `/api/`，保留原始 Host，并配置 HTTPS、访问控制和上传大小上限。256 MiB 上传需要代理提供相应大小与超时预算。
 
-数据集页默认实时查询，支持搜索、服务端分页、固定发布清单与公开样本。样本接口不返回 private_data。智能体／工具页按明确的包 ID 查询真实发布版本，尚无全量组件发现接口，不将示例目录冒充库存。集群页返回完整 WorkerStatus 快照并按 20 行展示；尚未实现 Server 端 Worker 分页和筛选。单个管理响应限制 32 MiB，超限明确报错。
+在页面“工作空间设置”中输入 `admin.token` 的内容，应用到当前标签页。令牌只保留在内存；刷新后重新提供，不进入任务配置、浏览器存储或导出文件。管理令牌文件权限为 0600，支持原子替换后轮换。来源检查继续保留，但不代替身份认证。
 
-读取失败、服务未配置或响应格式不匹配时显示错误，不降级为演示数据。缺失心跳不补造零负载；组件与数据身份保留原始摘要，不凭 ID 前缀猜测类型。
+只有当前要提供的管理能力才需配置：省略 `training` 关闭训练管理，省略集群配置关闭资源启用和凭据交付，`publication_enabled: false` 关闭构建／发布。查询已有任务与资源继续使用原客户端连接。未配置的能力返回明确错误，不执行本地模拟。
 
-各查询页的“离线功能预览”保留原演示流程。运行、训练、数据集旧详情路由、开发编辑器、发布和启用按钮仍为演示；它们不会因只读查询接通而产生真实任务或部署修改。
+## 使用流程
 
-## 页面范围
+### 创建任务、读取结果和导出
 
-- **运行**：统一展示任务概况、评测、轨迹采集和训练；创建任务、查询演示状态、查看结果和导出。任务类型在入口选择一次。
-- **数据集、智能体、工具**：分别管理资源，查看完整包源码，从模板编辑和发布，在 Worker 启用。新发布资源可用于创建任务，数据导入会保存各划分的演示发布记录。
-- **训练**：保存 VeRL 配方和 UEnv 任务配置，后续演示采样沿用已保存配置。
-- **集群**：只读查看 Worker 状态、容量和分类资源；列表分页，槽位用数字和比例条展示。
-- **使用指南**：新标签页打开 <https://uenv.io>。
+从运行页创建评测或轨迹采集，选择 Hub 中真实固定的数据 revision／split／subset、智能体和工具版本。填写模型端点、模型名、预算与执行参数，调用后端校验后提交。模板只提供配置起点，不能代替已发布资源或已准备的 Worker。
 
-不提供集群部署、高级维护、服务配置、独立预取、训练框架接入或结果导入操作。已有 Hub 资源直接启用，不要求重复发布。
+后端复用 `prepare_hub()`／`prepare()` 与 `submit_prepared()`。浏览器提交前保留请求身份；Bridge 在提交前保存完整 BatchRequest。回执丢失或 Web 重启后重用原 batch、episode 和 request 标识，由 Server 判断是否已接纳。同一键配不同输入返回 409，未知接纳状态不重新准备任务。
 
-## 源码与状态归属
+运行列表、状态、原配置和结果来自 Server；刷新不依赖浏览器任务库存。缺失元数据保持缺失。超时计入已结束，取消请求先保持取消中，实际终态来自 Server。轨迹使用结果中的完整 Episode／attempt 身份，并由原文件读取边界核验。
 
-| 文件 | 职责 |
-| --- | --- |
-| `src/main.tsx` | 路由、导航、搜索和操作中心 |
-| `src/Runs.tsx` | 任务列表、任务配置、运行详情、轨迹和导出 |
-| `src/Training.tsx` | 训练配方、会话和采样批次 |
-| `src/Resources.tsx` | 资源列表、数据导入和项目编辑 |
-| `src/ComponentSource.tsx` | 共享的完整源码查看器 |
-| `src/ResourceDelivery.tsx` | 本地发布记录和 Worker 启用流程 |
-| `src/Cluster.tsx`、`src/Workers.tsx` | 只读集群与共享分页表格 |
-| `src/api.ts` | 同域只读请求、消费字段校验与错误处理；不保存业务状态 |
-| `src/domain.ts` | 资源目录、配置检查、资源身份和演示数据 |
-| `src/store.tsx` | 浏览器状态持久化和模拟操作进度 |
-| `src/Workflows.tsx`、`src/ui.tsx` | 通用流程、表单及展示组件 |
+ZIP 导出复用已有导出器，可选包含授权附件；部分轨迹或附件失败记录在 `index.json` 并在页面提示。导出是读取期间的快照，运行中的后续结果可能不包含在本次文件中。网页目录输出预算为 256 MiB，大规模归档继续使用现有 CLI，不另造文件读取路径。
 
-任务、发布记录和 Worker 启用结果保存在当前浏览器的 localStorage；项目草稿单独保存。模型 API Key 仅用于当前表单演示，不写入任务配置、不导出、不发送。
+### 发布代码、发布数据与启用资源
 
-## 更新源码快照
+代码目录按 Hub 包声明的角色发现所有版本，不根据 ID 前缀猜测类型。开发页使用仓库随附的教学模板，编辑 `pyproject.toml` 与对应 `package.yaml`、`agent.yaml` 或 `tools.yaml`，声明中的版本须保持一致。也可上传单个作者项目 ZIP。
 
-`src/generated/source.json` 和 `public/` 中的组件源码、手册及来源清单是已提交的静态快照，普通构建直接使用它们。首次迁入的快照来自 2026-09-27 审阅的系统源码，不代表实时 Hub 库存。
+构建和声明校验复用 SDK。SDK 将作者文件冻结后，在独立构建进程内生成 wheel、模型绑定和源码归档。两者来自同一份输入；缓存、`.env`、常见私钥文件和符号链接不作为可发布源码。发布版本不可变；同 ID／版本内容不同需要提升版本，不覆盖 Hub 记录。
 
-需要主动更新快照时，在 `frontend/` 中执行：
+已发布源码按固定摘要读取。旧版本缺少源码归档时明确显示缺失，不用当前仓库文件冒充旧版本源码。代码项目自身也不应包含凭据或无关原始数据。源码编辑器仅编辑文本；包含二进制包数据的项目应上传完整 ZIP，避免用文本视图重新发布而丢失文件。
 
-```sh
-npm run extract-source
-npm test
-npm run build
-```
+数据发布单独选择已经发布的数据集代码，再上传包含 `dataset.yaml` 和原始数据文件的 ZIP。划分解析、Adapter 转换、schema 检查和固定 revision 生成复用现有 SDK。完成转换的分区产物在失败时保留，重试重新上传同一份数据，不重新执行已完成的转换。ZIP 不接受路径穿越、符号链接或重复文件名。
 
-提取脚本默认读取父目录中的 UEnv 源码。也可以指定另一个已审阅的源码根目录：
+发布成功后，或在已有版本的详情中，选择目标 Worker 启用。请求只携带固定资源身份、受管 Worker ID 和已有 process profile。部署模块读取真实配置，复用预检、排空、配置更新及恢复；页面不提交完整节点配置或 shell 命令。共享配置会为被选实例建立独立配置来源，保留其他实例和容量。重复启用不重复追加资源，逐节点报告部分成功与失败。
 
-```sh
-npm run extract-source -- /path/to/uenv_refactored
-```
+集群应已经通过本版本安装器维护，SSH 主机密钥信任和 sudo 授权也应预先完成。Web 使用现有非交互部署连接；权限、运行时或 profile 缺失时返回准备条件错误，不自动安装新的集群或运行时。
 
-提取会更新生成文件；检查差异后与代码一起纳入版本管理。源码浏览覆盖包内文件，不展开第三方依赖；发布的新项目保存发布时的文件副本。已提交快照使前端构建不依赖原作者机器路径。
+### 模型凭据
 
-## 检查与边界
+模型表单可登记 API Key。密钥经单独接口交给安装器，由已有 `model_credentials_file` 路径交付执行侧；运行配置只使用真实 `credential_ref`。密钥不进入普通操作数据库、命令行参数或导出，受管私有凭据文件保留已有条目并原子更新。
 
-`npm test` 还通过 `verify-api.mjs` 检查真实请求的分页、身份一致性、异常、取消和 Worker 缺失心跳；原有验证继续检查 Worker 资源追加、幂等和旧记录迁移，以及数据导入、资源选择、YAML 错误拒绝、数据集同步、训练配置保存与采样沿用。`verification/workers-scale.html` 在开发服务中使用独立内存数据检查一万台 Worker，不修改工作空间状态。
+所有候选 Worker 交付完成后才允许使用该控制台凭据提交。部分交付失败可在操作中心核对并重试。新节点由原安装启动流程在 Worker 启动前同步；已登记凭据也可再次同步确认覆盖。受管拓扑之外的节点不能被当作已交付成功。
 
-运行、训练及离线预览中的运行数量、评分、轨迹、指标和节点状态为演示数据；实时查询页以服务响应为准。按钮不会向真实 Hub 发布，不启用真实 Worker，不调用模型，也不启动训练。文件选择不会上传，导出不包含真实轨迹归档、附件或模型权重。前端检查不替代后端完整校验。
+### 训练
 
-`DESIGN.md` 记录页面职责；`VERIFICATION.md` 保留各轮验证记录，其中历史功能不代表当前仍有入口。`node_modules/`、缓存和 `dist/` 由本目录 `.gitignore` 排除。
+训练环境按 [VeRL 接入指南](../examples/verl/README.md) 准备，Ray 集群由管理员启动。训练 Python 中的 SDK／Bridge 也需更新到本次代码；同版本 wheel 更新时须确认实际重装，而不是被 pip 当作已安装跳过。普通 Web 环境不安装 Torch、vLLM 或另一份 Ray。
 
+页面编辑 UEnv 任务配置与现有同步／全异步 VeRL 配方。模型、AgentLoop 配置和共享输出路径必须从训练节点可达。多机训练的网关监听／公布地址和 TLS 仍使用现有 VeRL 配方字段。当前配方只选训练输入，保持验证关闭；不能把训练分区静默当作留出验证集。
 
-后端回归沿用 `tests/test_web_bridge.py`，新增 `tests/test_web_catalog.py` 覆盖 Hub 调用复用、公开样本过滤、错误码、Schema 错误和管理响应校验。在仓库已安装 SDK／Bridge 的 Python 环境中执行：
+后端用 `prepare_training()` 准备输入，使用固定提交 ID 调用 Ray Jobs，并启动原 VeRL 入口。提交操作完成只表示 Ray 接纳，不表示训练完成。回执丢失时查询原 ID；已经记录提交意图而 Ray 记录缺失时保持待核对，不自动再启动 GPU 作业。浏览器刷新只恢复原请求。
 
-```sh
-python -m unittest tests.test_web_bridge tests.test_web_catalog
-```
+详情读取 Ray 状态、VeRL 原生文件指标和驱动日志，以增量游标读取，残缺末行等待后续写入。缺失指标不补零或生成曲线。采样批次来自 AgentLoop 的 `run-*.json`；检查点受 VeRL 保存完成标记约束，下载元数据只包含真实位置，不复制模型权重。
 
-这些是 HTTP／SDK 边界回归，不能替代真实 Hub、Server、Worker 的部署联调。当前改动不增加 package 或第三方依赖，不修改任务执行、发布、训练或节点维护主链路。
+停止请求由 Ray 执行，并等待实际终态。勾选同时取消采样后，后端在训练停止产生新索引后核对采样 Run 并请求取消；该流程不依赖浏览器保持打开。训练轨迹导出与 CLI 共享索引读取和已有结果导出器。
+
+## 状态归属、恢复与资源约束
+
+Server 持有任务与执行状态，Hub 持有发布，Worker 上报资源准备，安装器持有配置与恢复，Ray／VeRL 持有训练进程和输出。控制台 SQLite 只记录幂等请求、必要关联、上传及操作结果，不复制调度账本或模型库存。
+
+工作目录默认 `~/.local/state/uenv/web`，权限 0700，数据库权限 0600。一个目录只运行一个 Web 实例，并绑定 Server、Hub、部署和训练目标。变更目标使用新的工作目录，不通过删除旧记录解决未知操作。确认任务接纳后清除数据库中的 prepared 样本正文；成功发布的暂存产物清理，未确认操作保留固定产物用于重试。
+
+操作中心的 `unknown` 表示外部结果尚未确认，和明确失败不同；按原身份核对，不自动重新执行所有写操作。原始 JSON 请求上限 16 MiB，单个 prepared 请求上限 64 MiB，数据库约 256 MiB；ZIP 上传及解压各上限 256 MiB，上传总额 1 GiB，源码归档上限 16 MiB／1024 文件。单实例并发操作有界。上传可在不再被未完成操作引用时显式删除。
+
+集群页面向 Server 请求有界分页和筛选，汇总来自同一快照且覆盖全部节点。Server 仍扫描原节点投影来计算动态就绪信息；这不是新的数据库索引优化。就绪、最近心跳空闲和未释放预约分别展示，不能互相替代。
+
+## 安全与验证边界
+
+控制台面向可信内部团队。代码发布会执行作者构建代码，属于管理权限；依赖虚拟环境与精简环境变量不等于 OS 安全沙箱。Web 应以受控非 root 身份运行，节点维护继续通过管理员已授权的安装器连接取得权限，不为任意作者开放宿主机执行能力。
+
+已移除本地模拟任务、发布、Worker 库存和定时器推进操作，以及不再被使用的预览流程组件。静态内容仅用于教学模板与手册；旧浏览器演示记录不迁移成真实任务。
+
+职责与测试入口见 [DESIGN.md](DESIGN.md)、[VERIFICATION.md](VERIFICATION.md)。HTTP／SDK 模拟边界测试和前端构建不能替代原生 Rust 服务、真实节点维护和 GPU 训练验收；部署和生产操作需要使用实际运行环境验证。

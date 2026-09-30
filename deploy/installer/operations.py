@@ -12,7 +12,7 @@ from deploy.installer import node
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("inspect", "recover", "configure", "worker", "publish"))
+    parser.add_argument("operation", choices=("inspect", "recover", "configure", "worker", "publish", "credentials"))
     parser.add_argument("--prefix", required=True, type=Path)
     parser.add_argument("--endpoint")
     args = parser.parse_args(argv)
@@ -23,6 +23,8 @@ def main(argv=None):
         result = node.recover_installed_configuration(home)
     elif args.operation == "configure":
         result = node.update_configuration(home, **json.load(sys.stdin))
+    elif args.operation == "credentials":
+        result = node.register_model_credential(home, **json.load(sys.stdin))
     elif args.operation == "worker":
         result = node.worker_maintenance(home, **json.load(sys.stdin))
     else:

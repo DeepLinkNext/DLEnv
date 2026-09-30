@@ -5,6 +5,7 @@ import warnings
 
 from uenv.v1 import common_pb2 as uenv_dot_v1_dot_common__pb2
 from uenv.v1 import execution_pb2 as uenv_dot_v1_dot_execution__pb2
+from uenv.v1 import run_pb2 as uenv_dot_v1_dot_run__pb2
 from uenv.v1 import services_pb2 as uenv_dot_v1_dot_services__pb2
 
 GRPC_GENERATED_VERSION = '1.80.0'
@@ -48,6 +49,11 @@ class EpisodeServiceStub(object):
                 '/uenv.v1.EpisodeService/GetRunStatus',
                 request_serializer=uenv_dot_v1_dot_services__pb2.RunQuery.SerializeToString,
                 response_deserializer=uenv_dot_v1_dot_services__pb2.RunStatus.FromString,
+                _registered_method=True)
+        self.GetRunSpec = channel.unary_unary(
+                '/uenv.v1.EpisodeService/GetRunSpec',
+                request_serializer=uenv_dot_v1_dot_services__pb2.RunQuery.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_run__pb2.RunSpec.FromString,
                 _registered_method=True)
         self.CancelRun = channel.unary_unary(
                 '/uenv.v1.EpisodeService/CancelRun',
@@ -96,6 +102,13 @@ class EpisodeServiceServicer(object):
 
     def GetRunStatus(self, request, context):
         """查询一个 run 中各调度状态的 episode 数量。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetRunSpec(self, request, context):
+        """读取已保存的唯一运行配置；不重新准备任务或读取私有样本。
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -155,6 +168,11 @@ def add_EpisodeServiceServicer_to_server(servicer, server):
                     servicer.GetRunStatus,
                     request_deserializer=uenv_dot_v1_dot_services__pb2.RunQuery.FromString,
                     response_serializer=uenv_dot_v1_dot_services__pb2.RunStatus.SerializeToString,
+            ),
+            'GetRunSpec': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetRunSpec,
+                    request_deserializer=uenv_dot_v1_dot_services__pb2.RunQuery.FromString,
+                    response_serializer=uenv_dot_v1_dot_run__pb2.RunSpec.SerializeToString,
             ),
             'CancelRun': grpc.unary_unary_rpc_method_handler(
                     servicer.CancelRun,
@@ -244,6 +262,33 @@ class EpisodeService(object):
             '/uenv.v1.EpisodeService/GetRunStatus',
             uenv_dot_v1_dot_services__pb2.RunQuery.SerializeToString,
             uenv_dot_v1_dot_services__pb2.RunStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetRunSpec(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.EpisodeService/GetRunSpec',
+            uenv_dot_v1_dot_services__pb2.RunQuery.SerializeToString,
+            uenv_dot_v1_dot_run__pb2.RunSpec.FromString,
             options,
             channel_credentials,
             insecure,

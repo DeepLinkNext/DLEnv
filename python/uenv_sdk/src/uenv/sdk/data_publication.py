@@ -105,18 +105,21 @@ def build_dataset_directory(directory, implementation_release, destination, decl
         raise ValueError("Data directory changed during publication")
 
 
-def publish_dataset_directory(hub, directory, component):
-    """Publish data with existing Hub code, without requiring or rebuilding its source."""
+def prepare_dataset_directory(hub, directory, component, destination, *, environment=None):
+    """Build fixed partitions once; retain bytes for upload retries without rerunning an Adapter."""
     import subprocess
-    import sys
-    from .package_release import publication_python, verify_release, _file_digest
+    from .package_release import publication_python, verify_release, _file_digest, _commit_directory
     SchemaRegistry.bundled().validate("ResolvedComponent", component)
     declaration = Path(directory).resolve() / "dataset.yaml"
     declaration_digest = _file_digest(declaration)[0]
     _, partitions = read_dataset_directory(directory)
     if _file_digest(declaration)[0] != declaration_digest:
         raise ValueError("Data declaration changed during publication")
-    with tempfile.TemporaryDirectory(prefix="uenv-data-") as temporary:
+    destination = Path(destination).absolute()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        raise FileExistsError(destination)
+    with tempfile.TemporaryDirectory(prefix=".uenv-data-", dir=destination.parent) as temporary:
         root = Path(temporary)
         implementation, resolved = hub.install_package(component, root / "packages")
         if resolved != component:
@@ -125,17 +128,40 @@ def publish_dataset_directory(hub, directory, component):
         requirements = [str(wheel)]
         if any(p.suffix.lower() == ".parquet" for partition in partitions for p in partition.files):
             requirements.append("uenv-sdk[parquet]")
-        with publication_python(requirements) as (python, env):
+        with publication_python(requirements, environment=environment) as (python, env):
             subprocess.run([str(python), "-c",
                 "import sys; from uenv.sdk.data_publication import build_dataset_directory; "
                 "build_dataset_directory(*sys.argv[1:])", str(Path(directory).resolve()),
-                str(implementation), str(root / "data"), declaration_digest], env=env, check=True, stdout=sys.stderr)
-        bundles = [root / "data" / str(i) for i in range(len(partitions))]
-        releases = [dataset_catalog(bundle)["datasets"][0] for bundle in bundles]
-        if any(release["manifest"]["dataset_package"] != component for release in releases):
-            raise ValueError("DATASET_PACKAGE_MISMATCH")
-        return [_publish_dataset_release(hub, bundle, release, publish_code=False)
-                for bundle, release in zip(bundles, releases)]
+                str(implementation), str(root / "data"), declaration_digest],
+                env=env, check=True, stdout=sys.stderr, timeout=3600)
+        for i in range(len(partitions)):
+            release = dataset_catalog(root / "data" / str(i))["datasets"][0]
+            if release["manifest"]["dataset_package"] != component:
+                raise ValueError("DATASET_PACKAGE_MISMATCH")
+        if not _commit_directory(root / "data", destination):
+            raise FileExistsError(destination)
+    return [str(i) for i in range(len(partitions))]
+
+
+def publish_prepared_directory(hub, directory, component):
+    """Retry publication of complete immutable partition bundles, including partial success."""
+    root = Path(directory)
+    bundles = sorted(root.iterdir(), key=lambda p: int(p.name) if p.name.isdecimal() else -1)
+    if not bundles or any(not p.name.isdecimal() or not p.is_dir() or p.is_symlink() for p in bundles):
+        raise ValueError("Invalid prepared dataset directory")
+    releases = [dataset_catalog(bundle)["datasets"][0] for bundle in bundles]
+    if any(release["manifest"]["dataset_package"] != component for release in releases):
+        raise ValueError("DATASET_PACKAGE_MISMATCH")
+    return [_publish_dataset_release(hub, bundle, release, publish_code=False)
+            for bundle, release in zip(bundles, releases)]
+
+
+def publish_dataset_directory(hub, directory, component):
+    """Publish data with existing Hub code, without requiring or rebuilding its source."""
+    with tempfile.TemporaryDirectory(prefix="uenv-data-") as temporary:
+        prepared = Path(temporary) / "data"
+        prepare_dataset_directory(hub, directory, component, prepared)
+        return publish_prepared_directory(hub, prepared, component)
 
 
 def build_dataset_release(

@@ -22,6 +22,7 @@ use tokio_util::io::StreamReader;
 
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
+        .route("/packages/list", post(list_packages))
         .route("/releases/list", post(list_releases))
         .route("/data/list", post(list_datasets))
         .route("/packages/publish", post(publish_package))
@@ -51,6 +52,9 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(super::cors::build_cors(&state.config.cors))
         .with_state(state)
+}
+async fn list_packages(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+    Ok(Json(s.registry.list_packages(&v).await?))
 }
 async fn list_releases(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
     Ok(Json(s.registry.list_releases(&v).await?))

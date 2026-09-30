@@ -21,7 +21,7 @@ import {
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Cluster } from "./Cluster";
-import { Config, datasets, go, sources } from "./domain";
+import { Config, go, sources } from "./domain";
 import {
   ComponentEditor,
   ComponentCatalog,
@@ -30,6 +30,7 @@ import {
 } from "./Resources";
 import { Episode, RunDetail, Runs, RunWizard } from "./Runs";
 import { Store, useStore } from "./store";
+import { OperationStatus } from "./ResourceDelivery";
 import "./styles.css";
 import { TrainingDetail, TrainingNew } from "./Training";
 import {
@@ -132,7 +133,21 @@ function Help() {
   );
 }
 function App() {
-  const { operations, toast, reset, runs, training } = useStore();
+  const {
+    operations,
+    toast,
+    notify,
+    operationError,
+    refreshOperations,
+    operationOffset,
+    nextOperationOffset,
+    setOperationOffset,
+    capabilities,
+    capabilityError,
+    setToken,
+    tokenPresent,
+  } = useStore();
+  const [tokenInput, setTokenInput] = useState("");
   const [route, setRoute] = useState(location.hash.slice(1) || "/runs"),
     [drawer, setDrawer] = useState(false),
     [search, setSearch] = useState(false),
@@ -196,6 +211,13 @@ function App() {
   useEffect(() => {
     document.title = `UEnv · ${title}`;
   }, [title]);
+  const routeIdentity = (part: string | undefined) => {
+    try {
+      return decodeURIComponent(part || "");
+    } catch {
+      return "";
+    }
+  };
   let view: React.ReactNode;
   if (page === "runs")
     view =
@@ -205,16 +227,20 @@ function App() {
         ) : parts[2] === "integration" ? (
           <Runs key={route} />
         ) : parts[2] ? (
-          <TrainingDetail key={route} id={parts[2]} />
+          <TrainingDetail key={route} id={routeIdentity(parts[2])} />
         ) : (
           <Runs key={route} />
         )
       ) : parts[1] === "new" ? (
         <RunWizard key={route} />
       ) : parts[2] === "episodes" ? (
-        <Episode key={route} runId={parts[1]} n={Number(parts[3]) || 1} />
+        <Episode
+          key={route}
+          runId={routeIdentity(parts[1])}
+          id={routeIdentity(parts[3])}
+        />
       ) : parts[1] ? (
-        <RunDetail key={route} id={parts[1]} />
+        <RunDetail key={route} id={routeIdentity(parts[1])} />
       ) : (
         <Runs key={route} />
       );
@@ -225,7 +251,7 @@ function App() {
       ) : parts[1] ? (
         <DatasetDetail key={route} id={parts[1]} />
       ) : (
-        <Datasets />
+        <Datasets key={route} />
       );
   else if (page === "agents" || page === "tools")
     view =
@@ -236,7 +262,7 @@ function App() {
         />
       ) : (
         <ComponentCatalog
-          key={page}
+          key={route}
           kind={page === "agents" ? "agent" : "tool"}
         />
       );
@@ -268,7 +294,7 @@ function App() {
           <span className="workspace-icon">研</span>
           <span>
             <b>{connectionConfig.name}</b>
-            <small>本地演示空间</small>
+            <small>管理入口 /api</small>
           </span>
           <ChevronDown size={14} />
         </button>
@@ -283,16 +309,6 @@ function App() {
               <a className={page === n.id ? "active" : ""} href={`#/${n.id}`}>
                 <n.icon size={18} />
                 <span>{n.label}</span>
-                {n.id === "runs" && (
-                  <small>
-                    {runs.filter(
-                      (r) =>
-                        r.state === "dispatched" &&
-                        !training.some((t) => t.runIds.includes(r.id)),
-                    ).length +
-                      training.filter((t) => t.state === "running").length}
-                  </small>
-                )}
               </a>
             </React.Fragment>
           ))}
@@ -359,12 +375,12 @@ function App() {
           <div className="topbar-actions">
             <button className="global-search" onClick={() => setSearch(true)}>
               <Search size={15} />
-              <span>搜索任务与资源</span>
+              <span>定位任务与资源</span>
               <kbd>Ctrl K</kbd>
             </button>
             <span className="demo-pill">
               <span />
-              演示模式
+              真实后端
             </span>
             <button
               className={`operation-button ${drawer ? "active" : ""}`}
@@ -372,7 +388,7 @@ function App() {
               aria-label="操作中心"
             >
               <Clock size={18} />
-              {operations.some((o) => o.status === "running") && <i />}
+              {operations.some((o) => o.state === "running") && <i />}
             </button>
             <span className="avatar">研</span>
           </div>
@@ -380,14 +396,14 @@ function App() {
         <main key={page}>{view}</main>
         <footer className="app-footer">
           <span>UEnv Console</span>
-          <span>前端预览 · 未连接后端</span>
+          <span>任务、资源与训练状态来自后端服务</span>
         </footer>
       </div>
       {toast && (
         <div className="toast" role="status">
           <CheckCircle2 size={17} />
           {toast}
-          <button aria-label="关闭提示" onClick={() => {}} />
+          <button aria-label="关闭提示" onClick={() => notify("")} />
         </div>
       )}
       {drawer && (
@@ -404,86 +420,91 @@ function App() {
               </Button>
             </div>
             <p className="padded muted small">
-              当前浏览器的模拟执行记录。关闭标签页会中断未完成的演示。
+              操作记录保存在服务端。界面刷新不改变任务执行，成功状态由所属模块确认。
             </p>
-            {operations.length ? (
-              operations.map((o) => (
-                <div className="operation-item" key={o.id}>
-                  <div>
-                    <b>{o.title}</b>
-                    <Badge
-                      value={o.status === "running" ? "dispatched" : o.status}
-                    />
-                  </div>
-                  <p>{o.detail}</p>
-                  <Progress value={o.at} total={o.steps.length} />
-                  <ol>
-                    {o.steps.map((s, i) => (
-                      <li className={i < o.at ? "done" : ""} key={s}>
-                        {i < o.at ? (
-                          <CheckCircle2 size={13} />
-                        ) : (
-                          <Clock size={13} />
-                        )}{" "}
-                        {s}
-                      </li>
-                    ))}
-                  </ol>
-                  <small>{o.created} · 演示操作</small>
-                </div>
-              ))
-            ) : (
-              <Empty
-                title="还没有操作记录"
-                detail="数据准备、发布、导出和部署操作会出现在这里。"
-              />
+            {!tokenPresent && (
+              <Notice>查看管理操作需要在工作空间设置中提供管理令牌。</Notice>
             )}
+            {operationError && <Notice tone="red">{operationError}</Notice>}
+            <Button
+              onClick={() => {
+                setDrawer(false);
+                go("/runs?tab=submissions");
+              }}
+            >
+              查看任务提交记录
+            </Button>
+            <Button onClick={refreshOperations}>刷新</Button>
+            {operations.map((operation) => (
+              <OperationStatus
+                key={operation.id}
+                operation={operation}
+                onRefresh={refreshOperations}
+              />
+            ))}
+            {tokenPresent && !operations.length && !operationError && (
+              <Empty title="本页暂无操作" />
+            )}
+            <div className="padded">
+              <Button
+                disabled={operationOffset === 0}
+                onClick={() =>
+                  setOperationOffset(Math.max(0, operationOffset - 20))
+                }
+              >
+                上一页
+              </Button>
+              <Button
+                disabled={nextOperationOffset === undefined}
+                onClick={() => setOperationOffset(nextOperationOffset!)}
+              >
+                下一页
+              </Button>
+            </div>
           </aside>
         </>
       )}
       {search && (
-        <Modal title="搜索任务与资源" onClose={() => setSearch(false)}>
+        <Modal title="定位任务与资源" onClose={() => setSearch(false)}>
           <SearchBox
             value={q}
             onChange={setQ}
             placeholder="输入任务或数据集名称"
           />
+          <Notice>
+            输入完整运行 ID 可直接查询；资源按关键词打开对应的真实目录。
+          </Notice>
           <div className="search-results">
-            {[
-              ...runs.map((r) => ({
-                label: r.name,
-                sub: r.id,
-                path: "/runs/" + r.id,
-              })),
-              ...training.map((t) => ({
-                label: t.name,
-                sub: `训练 · ${t.id}`,
-                path: "/runs/training/" + t.id,
-              })),
-              ...datasets.map((d) => ({
-                label: d.name,
-                sub: "数据集",
-                path: "/datasets/" + d.id,
-              })),
-            ]
-              .filter((x) =>
-                `${x.label} ${x.sub}`.toLowerCase().includes(q.toLowerCase()),
-              )
-              .slice(0, 10)
-              .map((x) => (
+            {q.trim() &&
+              [
+                {
+                  label: "按 ID 查询运行",
+                  path: "/runs/" + encodeURIComponent(q.trim()),
+                },
+                {
+                  label: "搜索数据集",
+                  path: "/datasets?search=" + encodeURIComponent(q.trim()),
+                },
+                {
+                  label: "搜索智能体",
+                  path: "/agents?search=" + encodeURIComponent(q.trim()),
+                },
+                {
+                  label: "搜索工具",
+                  path: "/tools?search=" + encodeURIComponent(q.trim()),
+                },
+              ].map((item) => (
                 <button
-                  key={x.path}
+                  key={item.path}
                   onClick={() => {
-                    go(x.path);
+                    go(item.path);
                     setSearch(false);
                   }}
                 >
                   <Search size={16} />
-                  <div>
-                    <b>{x.label}</b>
-                    <small>{x.sub}</small>
-                  </div>
-                  <ArrowRight size={15} />
+                  <span>
+                    {item.label}：{q.trim()}
+                  </span>
                 </button>
               ))}
           </div>
@@ -493,22 +514,48 @@ function App() {
         <Modal
           title="工作空间设置"
           onClose={() => setConnection(false)}
-          footer={
-            <>
-              <Button
-                onClick={() => {
-                  if (confirm("重置演示运行、训练和操作记录？")) reset();
-                }}
-              >
-                重置演示数据
-              </Button>
-              <Button variant="primary" onClick={() => setConnection(false)}>
-                保存预览设置
-              </Button>
-            </>
-          }
+          footer={<Button onClick={() => setConnection(false)}>关闭</Button>}
         >
-          <Notice>当前为离线前端预览。</Notice>
+          <Notice>
+            服务连接与管理目标由后端配置。令牌仅保留在当前标签页内存，不保存到浏览器存储、任务配置或导出文件。
+          </Notice>
+          {capabilityError && <Notice tone="red">{capabilityError}</Notice>}
+          {capabilities && (
+            <p>
+              任务提交：{capabilities.submissions ? "已配置" : "未配置"}；发布：
+              {capabilities.publication ? "已配置" : "未启用"}；节点维护：
+              {capabilities.deployment ? "已配置" : "未配置"}；训练：
+              {capabilities.training ? "已配置" : "未配置"}。
+            </p>
+          )}
+          <label>
+            管理令牌
+            <input
+              type="password"
+              autoComplete="off"
+              value={tokenInput}
+              onChange={(event) => setTokenInput(event.target.value)}
+            />
+          </label>
+          <Button
+            onClick={() => {
+              setToken(tokenInput);
+              setTokenInput("");
+              refreshOperations();
+            }}
+          >
+            应用到当前标签页
+          </Button>
+          <Button
+            disabled={!tokenPresent}
+            onClick={() => {
+              setToken("");
+              setTokenInput("");
+            }}
+          >
+            清除令牌
+          </Button>
+          {tokenPresent && <p>已提供令牌，每次请求仍由服务端校验权限。</p>}
           <ConfigEditor
             value={connectionConfig}
             onChange={setConnectionConfig}

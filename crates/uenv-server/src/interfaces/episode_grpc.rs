@@ -57,6 +57,23 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         .map_err(|_| Status::internal("RUN_LIST_TASK_FAILED"))?
     }
 
+    async fn get_run_spec(
+        &self,
+        request: Request<pb::RunQuery>,
+    ) -> Result<Response<pb::RunSpec>, Status> {
+        let application = self.application.clone();
+        let message = request.into_inner();
+        tokio::task::spawn_blocking(move || {
+            let query = wire::to_json("RunQuery", &message, &application.schema).map_err(status)?;
+            let (result, schema) = application.run_spec(&query).map_err(status)?;
+            wire::from_json("RunSpec", &result, &schema)
+                .map(Response::new)
+                .map_err(status)
+        })
+        .await
+        .map_err(|_| Status::internal("RUN_SPEC_TASK_FAILED"))?
+    }
+
     async fn get_run_status(
         &self,
         request: Request<pb::RunQuery>,

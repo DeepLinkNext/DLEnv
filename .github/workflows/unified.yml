@@ -27,7 +27,9 @@ jobs:
         run: |
           python -m pip install setuptools wheel
           python -m pip install -c scripts/requirements-runtime.txt -e python/uenv_sdk -e 'python/uenv_bridge[web]'
-          python -m unittest tests.test_web_bridge tests.test_web_catalog
+          python -m pip install -r deploy/installer/requirements-deployment.txt
+          python -m unittest tests.test_web_bridge tests.test_web_catalog tests.test_web_runs tests.test_public_config_export tests.test_bridge_dataset_selection tests.test_web_management tests.test_verl_jobs tests.test_console_deployment tests.test_dataset_publication tests.test_component_boundaries tests.test_client_settings tests.test_installer_operations tests.test_configuration_update
+          python -m unittest discover -s python/uenv_sdk/tests
   contracts-and-runtime:
     runs-on: ubuntu-24.04
     env:
@@ -49,12 +51,12 @@ jobs:
         run: |
           python contracts/tools/build_contracts.py
           git diff --exit-code -- contracts python/uenv_sdk/src/uenv/v1 python/uenv_sdk/src/uenv/sdk/resources docs/generated
+      - name: Unified runtime and preserved Rust rules
+        run: cargo test --locked --workspace --lib --tests
       - name: Python and release boundary regression
         run: |
           python -m unittest discover -s python/uenv_sdk/tests
           python -m unittest discover -s python/uenv_worker/tests
           python -m unittest discover -s tests -p 'test_*.py'
-      - name: Unified runtime and preserved Rust rules
-        run: cargo test --locked --workspace --lib --tests
 # Privileged Process/Docker/Podman, systemd, real OpenHands and Trainer tests
 # require the dedicated integration host. This job is not their acceptance.

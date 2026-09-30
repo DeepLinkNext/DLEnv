@@ -399,3 +399,24 @@ fn legacy_user_ownership_migrates_without_losing_tasks_or_verified_uploads() {
         );
     }
 }
+
+#[test]
+fn run_spec_reads_original_configuration_and_survives_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let batch = fixture("batch_request");
+    let plan = fixture("execution_plan");
+    let path = temp.path().join("server.db");
+    let mut server = EpisodeRepository::open(&path, 10).unwrap();
+    server
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let run_id = batch["run_spec"]["run_id"].as_str().unwrap();
+    assert_eq!(server.run_spec(run_id).unwrap(), batch["run_spec"]);
+    drop(server);
+    let server = EpisodeRepository::open(&path, 10).unwrap();
+    let actual = server.run_spec(run_id).unwrap();
+    schema.validate("RunSpec", &actual).unwrap();
+    assert_eq!(actual, batch["run_spec"]);
+    assert_eq!(server.run_spec("missing").unwrap_err().code, "RUN_NOT_FOUND");
+}

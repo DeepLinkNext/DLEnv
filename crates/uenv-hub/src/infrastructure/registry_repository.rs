@@ -38,6 +38,22 @@ pub(crate) async fn list_datasets(pool: &SqlitePool, query: &Value) -> Result<Ve
         .collect()
 }
 
+pub(crate) async fn list_packages(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
+    let role = query["role"].as_str();
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM unified_releases WHERE kind='package'
+         AND instr(lower(id), lower(?))>0
+         AND (? IS NULL OR CASE
+           WHEN json_type(body,'$.entrypoints.environment')='text' THEN 'dataset'
+           WHEN json_type(body,'$.entrypoints.agent')='text' THEN 'agent'
+           ELSE 'tools' END=?)
+         ORDER BY id,revision LIMIT ? OFFSET ?",
+    ).bind(query["search"].as_str().unwrap_or(""))
+     .bind(role).bind(role).bind(query["limit"].as_i64().unwrap()+1)
+     .bind(query["offset"].as_i64().unwrap()).fetch_all(pool).await?;
+    rows.into_iter().map(|body| Ok(serde_json::from_str(&body)?)).collect()
+}
+
 pub(crate) async fn list(
     pool: &SqlitePool,
     kind: &str,
@@ -212,4 +228,32 @@ pub async fn repair_image_identity(pool: &SqlitePool, reference: &str, platform:
         return Err(crate::domain::registry::invalid("IMAGE_IMPORT_CHANGED_RETRY"));
     }
     Ok(corrected)
+}
+
+
+#[cfg(test)]
+mod catalogue_tests {
+    use super::*;
+    #[tokio::test]
+    async fn package_directory_uses_declared_roles_and_literal_search() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE unified_releases(kind TEXT,id TEXT,revision TEXT,body TEXT)").execute(&pool).await.unwrap();
+        for (id,version,entries) in [("misleading/tools", "1",serde_json::json!({"agent":"x:Y"})),
+            ("misleading/tools", "2",serde_json::json!({"agent":"x:Y"})),
+            ("data%literal", "1",serde_json::json!({"environment":"x:Y"})),
+            ("other", "1",serde_json::json!({"tools":{"a":"x:Y"}}))] {
+            sqlx::query("INSERT INTO unified_releases VALUES('package',?,?,?)").bind(id).bind(version)
+                .bind(serde_json::json!({"id":id,"version":version,"entrypoints":entries}).to_string()).execute(&pool).await.unwrap();
+        }
+        let page=list_packages(&pool,&serde_json::json!({"role":"agent","search":"tools","offset":0,"limit":1})).await.unwrap();
+        assert_eq!(page.len(),2); // one look-ahead row, trimmed by Registry
+        assert_eq!(page[0]["version"],"1");
+        let tail=list_packages(&pool,&serde_json::json!({"role":"agent","offset":1,"limit":1})).await.unwrap();
+        assert_eq!(tail.len(),1);
+        assert_eq!(tail[0]["version"],"2");
+        let literal=list_packages(&pool,&serde_json::json!({"search":"%","offset":0,"limit":10})).await.unwrap();
+        assert_eq!(literal.len(),1);
+        assert_eq!(literal[0]["id"],"data%literal");
+        assert!(list_packages(&pool,&serde_json::json!({"search":"' OR 1=1 --","offset":0,"limit":10})).await.unwrap().is_empty());
+    }
 }

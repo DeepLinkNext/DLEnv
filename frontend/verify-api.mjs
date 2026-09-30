@@ -1,138 +1,627 @@
-import fs from 'node:fs';
-import vm from 'node:vm';
-import assert from 'node:assert/strict';
-import ts from 'typescript';
+import fs from "node:fs";
+import vm from "node:vm";
+import assert from "node:assert/strict";
+import ts from "typescript";
 
 // Match the existing verify-resources/verify-flows setup: no new test framework.
-const compiled = ts.transpileModule(fs.readFileSync('src/api.ts', 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+const compiled = ts.transpileModule(fs.readFileSync("src/api.ts", "utf8"), {
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2022,
+  },
 }).outputText;
 let response;
 let calls = [];
 const context = {
-  exports: {}, URLSearchParams,
-  fetch: async (url, options) => { calls.push({ url, options }); return typeof response === 'function' ? response(url, options) : response; },
+  exports: {},
+  URLSearchParams,
+  fetch: async (url, options) => {
+    calls.push({ url, options });
+    return typeof response === "function" ? response(url, options) : response;
+  },
 };
 vm.runInNewContext(compiled, context);
 const api = context.exports;
-const dataset = { id: 'data/a &b', revision: 'sha256:' + 'a'.repeat(64), split: 'test', subset: '' };
-const component = { id: 'agents/plain', version: '1.0.0', digest: 'sha256:' + 'b'.repeat(64) };
-const plain = value => JSON.parse(JSON.stringify(value));
-function reply(data, status = 200, type = 'application/json; charset=utf-8') {
-  response = { ok: status >= 200 && status < 300, status, headers: { get: () => type }, json: async () => data };
+const dataset = {
+  id: "data/a &b",
+  revision: "sha256:" + "a".repeat(64),
+  split: "test",
+  subset: "",
+};
+const component = {
+  id: "agents/plain",
+  version: "1.0.0",
+  digest: "sha256:" + "b".repeat(64),
+};
+const plain = (value) => JSON.parse(JSON.stringify(value));
+function reply(data, status = 200, type = "application/json; charset=utf-8") {
+  response = {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => type },
+    json: async () => data,
+  };
   calls = [];
 }
 const tests = [];
 const test = (name, action) => tests.push({ name, action });
 
-test('dataset queries encode identifiers and preserve the server cursor', async () => {
+test("dataset queries encode identifiers and preserve the server cursor", async () => {
   reply({ datasets: [{ dataset, sample_count: 5 }], next_offset: 3 });
   const signal = new AbortController().signal;
-  const page = await api.listDatasets('a & b/#', 2, 1, signal);
-  const url = new URL(calls[0].url, 'https://console.invalid');
-  assert.equal(url.searchParams.get('search'), 'a & b/#');
-  assert.equal(url.searchParams.get('offset'), '2');
+  const page = await api.listDatasets("a & b/#", 2, 1, signal);
+  const url = new URL(calls[0].url, "https://console.invalid");
+  assert.equal(url.searchParams.get("search"), "a & b/#");
+  assert.equal(url.searchParams.get("offset"), "2");
   assert.equal(calls[0].options.signal, signal);
-  assert.equal(calls[0].options.cache, 'no-store');
-  assert.equal(calls[0].options.credentials, 'same-origin');
+  assert.equal(calls[0].options.cache, "no-store");
+  assert.equal(calls[0].options.credentials, "same-origin");
   assert.equal(page.next_offset, 3);
   assert.deepEqual(plain(page.datasets[0].dataset), dataset);
 });
-test('a successful empty page is different from a failed request', async () => {
+test("a successful empty page is different from a failed request", async () => {
   reply({ datasets: [] });
-  assert.equal((await api.listDatasets('')).datasets.length, 0);
-  reply({ error: 'SECRET_VALUE' }, 503);
-  await assert.rejects(api.listDatasets(''), error => error.status === 503 && !error.message.includes('SECRET_VALUE'));
-  assert.equal(calls.length, 1, 'no implicit retries');
+  assert.equal((await api.listDatasets("")).datasets.length, 0);
+  reply({ error: "SECRET_VALUE" }, 503);
+  await assert.rejects(
+    api.listDatasets(""),
+    (error) => error.status === 503 && !error.message.includes("SECRET_VALUE"),
+  );
+  assert.equal(calls.length, 1, "no implicit retries");
 });
-test('an HTML proxy response or malformed JSON is not treated as an empty page', async () => {
-  reply('<html>frontend</html>', 200, 'text/html');
-  await assert.rejects(api.listDatasets(''), error => error.status === 502);
+test("an HTML proxy response or malformed JSON is not treated as an empty page", async () => {
+  reply("<html>frontend</html>", 200, "text/html");
+  await assert.rejects(api.listDatasets(""), (error) => error.status === 502);
   reply(null);
-  response.json = async () => { throw new SyntaxError('invalid'); };
-  await assert.rejects(api.listDatasets(''), error => error.status === 502);
+  response.json = async () => {
+    throw new SyntaxError("invalid");
+  };
+  await assert.rejects(api.listDatasets(""), (error) => error.status === 502);
 });
-test('unsafe counts, duplicate identities and invalid cursors are rejected', async () => {
+test("unsafe counts, duplicate identities and invalid cursors are rejected", async () => {
   for (const page of [
     { datasets: [{ dataset, sample_count: -1 }] },
     { datasets: [{ dataset, sample_count: Number.MAX_SAFE_INTEGER + 1 }] },
     { datasets: [{ dataset, sample_count: 1 }], next_offset: 0 },
     { datasets: [], next_offset: 1 },
-    { datasets: [{ dataset, sample_count: 1 }, { dataset, sample_count: 1 }] },
+    {
+      datasets: [
+        { dataset, sample_count: 1 },
+        { dataset, sample_count: 1 },
+      ],
+    },
   ]) {
     reply(page);
-    await assert.rejects(api.listDatasets(''), error => error.status === 502);
+    await assert.rejects(api.listDatasets(""), (error) => error.status === 502);
   }
 });
-test('invalid pagination is rejected before any network request', async () => {
+test("invalid pagination is rejected before any network request", async () => {
   reply({ datasets: [] });
-  await assert.rejects(api.listDatasets('', -1), error => error.status === 400);
-  await assert.rejects(api.listDatasets('', 0, 101), error => error.status === 400);
+  await assert.rejects(
+    api.listDatasets("", -1),
+    (error) => error.status === 400,
+  );
+  await assert.rejects(
+    api.listDatasets("", 0, 101),
+    (error) => error.status === 400,
+  );
   assert.equal(calls.length, 0);
 });
-test('public sample identity is fixed and private material is never accepted', async () => {
-  const row = { task: { dataset, sample_id: 's1', input: { schema_ref: 'example', data: { question: '2+2' } } } };
+test("public sample identity is fixed and private material is never accepted", async () => {
+  const row = {
+    task: {
+      dataset,
+      sample_id: "s1",
+      input: { schema_ref: "example", data: { question: "2+2" } },
+    },
+  };
   reply([row]);
   assert.deepEqual(plain(await api.getSamples(dataset)), [row]);
   assert.deepEqual(JSON.parse(calls[0].options.body).dataset, dataset);
-  reply([{ ...row, private_data: { answer: 'secret' } }]);
-  await assert.rejects(api.getSamples(dataset), error => error.status === 502);
-  reply([{ task: { ...row.task, dataset: { ...dataset, split: 'train' } } }]);
-  await assert.rejects(api.getSamples(dataset), error => error.status === 502);
+  reply([{ ...row, private_data: { answer: "secret" } }]);
+  await assert.rejects(
+    api.getSamples(dataset),
+    (error) => error.status === 502,
+  );
+  reply([{ task: { ...row.task, dataset: { ...dataset, split: "train" } } }]);
+  await assert.rejects(
+    api.getSamples(dataset),
+    (error) => error.status === 502,
+  );
 });
-test('dataset manifests must preserve the selected data identity and pinned code', async () => {
+test("dataset manifests must preserve the selected data identity and pinned code", async () => {
   reply({ dataset, dataset_package: component });
-  assert.deepEqual(plain(await api.getDatasetManifest(dataset)).dataset, dataset);
-  reply({ dataset: { ...dataset, revision: 'other' }, dataset_package: component });
-  await assert.rejects(api.getDatasetManifest(dataset), error => error.status === 502);
+  assert.deepEqual(
+    plain(await api.getDatasetManifest(dataset)).dataset,
+    dataset,
+  );
+  reply({
+    dataset: { ...dataset, revision: "other" },
+    dataset_package: component,
+  });
+  await assert.rejects(
+    api.getDatasetManifest(dataset),
+    (error) => error.status === 502,
+  );
 });
-test('package queries preserve the requested ID without inventing a catalog', async () => {
-  reply({ releases: [{ id: component.id, version: component.version, roles: ['agent'] }] });
+test("package queries preserve the requested ID without inventing a catalog", async () => {
+  reply({
+    releases: [
+      { id: component.id, version: component.version, roles: ["agent"] },
+    ],
+  });
   const page = await api.listPackageReleases(component.id);
   assert.equal(page.releases[0].id, component.id);
-  assert.equal(new URL(calls[0].url, 'https://console.invalid').searchParams.get('kind'), 'package');
-  reply({ releases: [{ id: 'other', version: '1' }] });
-  await assert.rejects(api.listPackageReleases(component.id), error => error.status === 502);
+  assert.equal(
+    new URL(calls[0].url, "https://console.invalid").searchParams.get("kind"),
+    "package",
+  );
+  reply({ releases: [{ id: "other", version: "1" }] });
+  await assert.rejects(
+    api.listPackageReleases(component.id),
+    (error) => error.status === 502,
+  );
 });
 const worker = {
-  registration: { worker_id: 'w1', endpoint: 'http://worker:19110', capacity: 2,
-    capabilities: [], components: [component], datasets: [],
-    resource_capacity: { cpu_cores: 1, memory_bytes: 1024, disk_bytes: 1024, process_limit: 16 } },
-  seen_at_ms: 10, draining: false, ready: true, reservations: [],
+  registration: {
+    worker_id: "w1",
+    endpoint: "http://worker:19110",
+    capacity: 2,
+    capabilities: [],
+    components: [component],
+    datasets: [],
+    resource_capacity: {
+      cpu_cores: 1,
+      memory_bytes: 1024,
+      disk_bytes: 1024,
+      process_limit: 16,
+    },
+  },
+  seen_at_ms: 10,
+  draining: false,
+  ready: true,
+  reservations: [],
 };
-test('missing heartbeats are not converted to a fictitious zero load', async () => {
+test("missing heartbeats are not converted to a fictitious zero load", async () => {
   reply([worker]);
   const result = await api.getWorkers();
   assert.equal(result[0].heartbeat, undefined);
   assert.equal(result[0].ready, true);
   assert.deepEqual(plain(result[0].registration.components), [component]);
 });
-test('worker readiness does not imply free slots', async () => {
-  reply([{ ...worker, heartbeat: { worker_id: 'w1', timestamp_ms: 9, available_slots: 0, preparation_ready: true, draining: false, active_leases: [] } }]);
+test("worker readiness does not imply free slots", async () => {
+  reply([
+    {
+      ...worker,
+      heartbeat: {
+        worker_id: "w1",
+        timestamp_ms: 9,
+        available_slots: 0,
+        preparation_ready: true,
+        draining: false,
+        active_leases: [],
+      },
+    },
+  ]);
   const [result] = await api.getWorkers();
   assert.equal(result.ready, true);
   assert.equal(result.heartbeat.available_slots, 0);
 });
-test('duplicate workers and inconsistent heartbeat identity/capacity are rejected', async () => {
+test("duplicate workers and inconsistent heartbeat identity/capacity are rejected", async () => {
   reply([worker, worker]);
-  await assert.rejects(api.getWorkers(), error => error.status === 502);
+  await assert.rejects(api.getWorkers(), (error) => error.status === 502);
   for (const heartbeat of [
-    { worker_id: 'other', timestamp_ms: 9, available_slots: 0, preparation_ready: true, draining: false, active_leases: [] },
-    { worker_id: 'w1', timestamp_ms: 9, available_slots: 3, preparation_ready: true, draining: false, active_leases: [] },
+    {
+      worker_id: "other",
+      timestamp_ms: 9,
+      available_slots: 0,
+      preparation_ready: true,
+      draining: false,
+      active_leases: [],
+    },
+    {
+      worker_id: "w1",
+      timestamp_ms: 9,
+      available_slots: 3,
+      preparation_ready: true,
+      draining: false,
+      active_leases: [],
+    },
   ]) {
     reply([{ ...worker, heartbeat }]);
-    await assert.rejects(api.getWorkers(), error => error.status === 502);
+    await assert.rejects(api.getWorkers(), (error) => error.status === 502);
   }
 });
-test('aborts propagate unchanged without a retry or fallback', async () => {
-  const cancelled = new DOMException('aborted', 'AbortError');
-  response = () => { throw cancelled; };
+test("aborts propagate unchanged without a retry or fallback", async () => {
+  const cancelled = new DOMException("aborted", "AbortError");
+  response = () => {
+    throw cancelled;
+  };
   calls = [];
-  await assert.rejects(api.getWorkers(new AbortController().signal), error => error === cancelled);
+  await assert.rejects(
+    api.getWorkers(new AbortController().signal),
+    (error) => error === cancelled,
+  );
   assert.equal(calls.length, 1);
 });
+const runStatus = {
+  run_id: "run/a &b",
+  cancellation_requested: false,
+  counts: [
+    { state: "queued", episode_count: 1 },
+    { state: "completed", episode_count: 2 },
+    { state: "timeout", episode_count: 1 },
+  ],
+};
+const accepted = {
+  id: "request-id-001",
+  name: "Test",
+  state: "accepted",
+  created_at_ms: 12,
+  run_id: runStatus.run_id,
+  receipt: { batch_id: "batch-id", episode_ids: ["episode-1"] },
+};
+test("run progress includes timeout and cancellation never fabricates a terminal state", () => {
+  const progress = api.runProgress(api.readRunStatus(runStatus));
+  assert.equal(progress.total, 4);
+  assert.equal(progress.ended, 3);
+  assert.equal(progress.state, "queued");
+  assert.equal(
+    api.runProgress({ ...runStatus, cancellation_requested: true }).state,
+    "cancel_requested",
+  );
+  assert.equal(
+    api.runProgress({
+      ...runStatus,
+      counts: [{ state: "timeout", episode_count: 1 }],
+    }).state,
+    "timeout",
+  );
+  for (const counts of [
+    [{ state: "invented", episode_count: 1 }],
+    [{ state: "queued", episode_count: -1 }],
+    [
+      { state: "queued", episode_count: 1 },
+      { state: "queued", episode_count: 2 },
+    ],
+  ]) {
+    assert.throws(
+      () => api.readRunStatus({ ...runStatus, counts }),
+      (error) => error.status === 502,
+    );
+  }
+});
+test("run lists and details validate real identities and paginate without guessing metadata", async () => {
+  reply({ runs: [runStatus], next_offset: 1 });
+  assert.equal((await api.listRuns(0, 1)).next_offset, 1);
+  reply(runStatus);
+  assert.equal((await api.getRun(runStatus.run_id)).run_id, runStatus.run_id);
+  assert.ok(calls[0].url.includes("run%2Fa%20%26b"));
+  reply({ ...runStatus, run_id: "another" });
+  await assert.rejects(
+    api.getRun(runStatus.run_id),
+    (error) => error.status === 502,
+  );
+  reply({ run_spec: { run_id: "another" } });
+  await assert.rejects(
+    api.getRunConfiguration(runStatus.run_id),
+    (error) => error.status === 502,
+  );
+});
+test("submission sends the same idempotency key and full original public configuration once", async () => {
+  const run = { purpose: "evaluation", dataset };
+  reply(accepted, 202);
+  const actual = await api.submitRun(run, "Test", accepted.id);
+  assert.equal(actual.run_id, runStatus.run_id);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].options.headers["Idempotency-Key"], accepted.id);
+  assert.deepEqual(JSON.parse(calls[0].options.body), { run, name: "Test" });
+  reply({ ...accepted, id: "wrong-request" });
+  await assert.rejects(
+    api.getSubmission(accepted.id),
+    (error) => error.status === 502,
+  );
+});
+test("accepted submission requires a real run ID and batch receipt", async () => {
+  for (const value of [
+    { ...accepted, run_id: undefined },
+    { ...accepted, receipt: undefined },
+    {
+      ...accepted,
+      receipt: { batch_id: "batch", episode_ids: ["duplicate", "duplicate"] },
+    },
+  ]) {
+    reply(value);
+    await assert.rejects(
+      api.getSubmission(accepted.id),
+      (error) => error.status === 502,
+    );
+  }
+  reply({
+    ...accepted,
+    receipt: undefined,
+    state: "unknown",
+    error: "DEADLINE_EXCEEDED",
+  });
+  assert.equal((await api.retrySubmission(accepted.id)).state, "unknown");
+  assert.ok(calls[0].url.endsWith("/retry"));
+  assert.equal(calls[0].options.body, "{}");
+});
+test("cancellation requires accepted=true and does not rewrite run status", async () => {
+  reply({ accepted: false });
+  await assert.rejects(
+    api.cancelRun(runStatus.run_id),
+    (error) => error.status === 409,
+  );
+  reply({ accepted: true });
+  await api.cancelRun(runStatus.run_id);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].url.endsWith("/cancel"));
+});
+const episode = {
+  run_id: runStatus.run_id,
+  episode_id: "episode/a",
+  attempt_id: 1,
+  dataset,
+  sample_id: "sample-1",
+  execution_status: "timeout",
+  finished_at_ms: 123,
+  usage: {},
+  cleanup_status: "completed",
+};
+test("result cursors are strictly increasing and preserve unscored results", async () => {
+  reply([{ sequence: 5, result: episode }]);
+  const events = await api.getResults(
+    runStatus.run_id,
+    4,
+    20,
+    undefined,
+    episode.episode_id,
+  );
+  assert.equal(events[0].result.score, undefined);
+  assert.deepEqual(plain(events[0].result.document), episode);
+  assert.ok(calls[0].url.includes("episode_id=episode%2Fa"));
+  for (const values of [
+    [{ sequence: 4, result: episode }],
+    [
+      { sequence: 6, result: episode },
+      { sequence: 5, result: episode },
+    ],
+    [{ sequence: 5, result: { ...episode, run_id: "wrong" } }],
+  ]) {
+    reply(values);
+    await assert.rejects(
+      api.getResults(runStatus.run_id, 4),
+      (error) => error.status === 502,
+    );
+  }
+});
+test("trajectory retrieval sends the complete result and verifies attempt identity", async () => {
+  const result = { ...episode, trajectory_ref: { uri: "uenv-file://x" } };
+  reply([{ sequence: 1, result }]);
+  const item = (await api.getResults(runStatus.run_id))[0].result;
+  reply({
+    manifest: {
+      run_id: result.run_id,
+      episode_id: result.episode_id,
+      attempt_id: 1,
+    },
+    events: [],
+  });
+  await api.getTrajectory(item);
+  assert.deepEqual(JSON.parse(calls[0].options.body), { result });
+  reply({
+    manifest: {
+      run_id: result.run_id,
+      episode_id: result.episode_id,
+      attempt_id: 2,
+    },
+    events: [],
+  });
+  await assert.rejects(
+    api.getTrajectory(item),
+    (error) => error.status === 502,
+  );
+});
+test("package manifests retain the selected version and refuse identity changes", async () => {
+  reply({
+    component,
+    manifest: { id: component.id, entrypoints: { agent: "agents:run" } },
+  });
+  assert.equal(
+    (await api.getPackage({ id: component.id, version: component.version }))
+      .component.digest,
+    component.digest,
+  );
+  reply({ component: { ...component, version: "other" }, manifest: {} });
+  await assert.rejects(
+    api.getPackage({ id: component.id, version: component.version }),
+    (error) => error.status === 502,
+  );
+});
+test("export keeps partial-failure metadata instead of reporting universal success", async () => {
+  const blob = new Blob(["zip"]);
+  response = {
+    ok: true,
+    status: 200,
+    headers: {
+      get: (name) => (name === "Content-Type" ? "application/zip" : "true"),
+    },
+    blob: async () => blob,
+  };
+  const result = await api.exportRun(runStatus.run_id, true);
+  assert.equal(result.partial, true);
+  assert.equal(result.blob, blob);
+  reply({}, 507);
+  await assert.rejects(
+    api.exportRun(runStatus.run_id, false),
+    (error) => error.status === 507,
+  );
+});
+
+const operation = (kind, result, state = "succeeded") => ({
+  id: "operation-abc",
+  kind,
+  state,
+  stage: "finished",
+  created_at_ms: 1,
+  updated_at_ms: 2,
+  ...(result === undefined ? {} : { result }),
+});
+test("management writes carry in-memory authorization and a fixed request identity", async () => {
+  api.setManagementToken("token-for-test-only");
+  reply(
+    operation("package_publish", { component, role: "agent", published: true }),
+  );
+  const result = await api.publishPackage(
+    { role: "agent", files: { "agent.py": "original" } },
+    "operation-abc",
+  );
+  assert.equal(result.state, "succeeded");
+  assert.equal(
+    calls[0].options.headers.Authorization,
+    "Bearer token-for-test-only",
+  );
+  assert.equal(calls[0].options.headers["Idempotency-Key"], "operation-abc");
+  assert.equal(JSON.parse(calls[0].options.body).files["agent.py"], "original");
+  api.setManagementToken("");
+});
+test("a write cannot accept another operation kind or identity", async () => {
+  reply(operation("training", undefined, "running"));
+  await assert.rejects(
+    api.publishPackage({ role: "agent", files: {} }, "operation-abc"),
+  );
+  reply({
+    ...operation("package_publish", {
+      component,
+      role: "agent",
+      published: true,
+    }),
+    id: "other-operation",
+  });
+  await assert.rejects(
+    api.publishPackage({ role: "agent", files: {} }, "operation-abc"),
+  );
+});
+test("worker delivery distinguishes partial failure from success and rejects empty reports", () => {
+  const workers = [{ worker_id: "one", state: "failed", error: "CONFLICT" }];
+  assert.throws(() =>
+    api.readOperation(operation("resource_enable", { workers })),
+  );
+  assert.throws(() =>
+    api.readOperation(operation("resource_enable", { workers: [] })),
+  );
+  const result = api.readOperation(
+    operation("resource_enable", { workers }, "partial_failed"),
+  );
+  assert.equal(result.result.workers[0].error, "CONFLICT");
+});
+test("published data must contain distinct fixed partitions", () => {
+  assert.throws(() =>
+    api.readOperation(
+      operation("dataset_publish", { component, datasets: [dataset, dataset] }),
+    ),
+  );
+  assert.throws(() =>
+    api.readOperation(
+      operation("dataset_publish", { component, datasets: [] }),
+    ),
+  );
+  assert.deepEqual(
+    plain(
+      api.readOperation(
+        operation("dataset_publish", { component, datasets: [dataset] }),
+      ).result.datasets,
+    ),
+    [dataset],
+  );
+});
+test("package source identity is pinned and does not fall back to a template", async () => {
+  reply({ component, files: { "agent.py": "source" } });
+  assert.equal((await api.getPackageSource(component))["agent.py"], "source");
+  reply({
+    component: { ...component, digest: "sha256:" + "c".repeat(64) },
+    files: {},
+  });
+  await assert.rejects(api.getPackageSource(component));
+});
+test("package discovery paginates across ids without guessing roles from names", async () => {
+  reply({
+    releases: [
+      { id: "unusual-name", version: "1", entrypoints: { agent: "x:Y" } },
+    ],
+    next_offset: 1,
+  });
+  const page = await api.listPackages("agent", "%", 0, 1);
+  assert.equal(page.releases[0].id, "unusual-name");
+  const url = new URL(calls[0].url, "https://console.invalid");
+  assert.equal(url.searchParams.get("role"), "agent");
+  assert.equal(url.searchParams.get("search"), "%");
+});
+test("operation pages reject duplicated identities and impossible cursors", async () => {
+  const value = operation("training", undefined, "running");
+  reply({ operations: [value, value] });
+  await assert.rejects(api.listOperations());
+  reply({ operations: [value], next_offset: 0 });
+  await assert.rejects(api.listOperations());
+});
+test("Ray execution state is separate from training submission success", async () => {
+  const job = {
+    submission_id: "operation-abc",
+    state: "RUNNING",
+    start_time_ms: 1,
+    end_time_ms: null,
+  };
+  reply({
+    operation: operation("training", job),
+    name: "actual",
+    mode: "sync",
+    run: { purpose: "training" },
+    trainer: {},
+    job,
+  });
+  const result = await api.getTraining("operation-abc");
+  assert.equal(result.operation.state, "succeeded");
+  assert.equal(result.job.state, "RUNNING");
+});
+test("Worker pages preserve global summaries and forward server-side filters", async () => {
+  reply({
+    workers: [],
+    matched_count: 0,
+    total_workers: 50,
+    ready_workers: 20,
+    missing_heartbeat: 5,
+    capacity: 100,
+  });
+  const page = await api.getWorkerPage("selected", "ready", 0, 20);
+  assert.equal(page.total_workers, 50);
+  assert.equal(page.workers.length, 0);
+  const url = new URL(calls[0].url, "https://console.invalid");
+  assert.equal(url.pathname, "/api/workers/page");
+  assert.equal(url.searchParams.get("state"), "ready");
+  reply({
+    workers: [],
+    matched_count: 10,
+    total_workers: 5,
+    ready_workers: 0,
+    missing_heartbeat: 0,
+    capacity: 10,
+  });
+  await assert.rejects(api.getWorkerPage());
+  reply({
+    workers: [],
+    matched_count: 0,
+    total_workers: 0,
+    ready_workers: 0,
+    missing_heartbeat: 0,
+    capacity: 0,
+    next_offset: 1,
+  });
+  await assert.rejects(api.getWorkerPage());
+});
+
 for (const { name, action } of tests) {
   await action();
-  console.log('PASS: ' + name);
+  console.log("PASS: " + name);
 }
 console.log(`${tests.length} API boundary tests passed`);

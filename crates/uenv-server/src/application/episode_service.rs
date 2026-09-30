@@ -268,6 +268,26 @@ impl EpisodeApplication {
         Ok(response)
     }
 
+    pub fn run_spec(&self, request: &Value) -> Result<(Value, ContractSchema)> {
+        self.schema.validate("RunQuery", request)?;
+        let result = self
+            .repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .run_spec(string(request, "run_id")?)?;
+        // Release the database lock before resolving pinned package schemas.
+        let schema = if let Some(source) = &self.metadata {
+            self.metadata_cache
+                .selected(source, &result, &[])?
+                .schema
+                .clone()
+        } else {
+            (*self.schema).clone()
+        };
+        schema.validate("RunSpec", &result)?;
+        Ok((result, schema))
+    }
+
     pub fn run_status(&self, request: &Value) -> Result<Value> {
         self.schema.validate("RunQuery", request)?;
         let result = self

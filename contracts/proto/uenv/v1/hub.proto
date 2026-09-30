@@ -93,3 +93,12 @@ message DatasetExecutionIndex {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：数据执行索引】发布时自动生成并验证\"}";
   repeated DatasetSampleEntry samples = 1 [(required) = true, (field_rule) = "{\"description\": \"【功能：数据执行索引】samples\", \"minItems\": 1}"];
 }
+
+// Discover packages without a known ID; immutable manifests remain the source.
+message HubPackageListQuery {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 组件目录】客户端按角色与搜索词查询已发布代码版本\"}";
+  optional string role = 1 [(field_rule) = "{\"enum\":[\"dataset\",\"agent\",\"tools\"],\"description\":\"【功能：Hub 组件目录】按包声明入口筛选，不能根据 ID 前缀判断。\"}"];
+  optional string search = 2 [(field_rule) = "{\"maxLength\":256,\"description\":\"【功能：Hub 组件目录】按包 ID 字面子串搜索\"}"];
+  optional int64 offset = 3 [(required) = true, (field_rule) = "{\"minimum\":0,\"maximum\":9223372036854775807,\"description\":\"【功能：Hub 组件目录】分页起点\"}"];
+  optional int64 limit = 4 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":100,\"description\":\"【功能：Hub 组件目录】有界页大小\"}"];
+}

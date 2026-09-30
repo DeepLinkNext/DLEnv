@@ -27,6 +27,20 @@ pub struct Registry {
     image_import: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 impl Registry {
+    pub async fn list_packages(&self, query: &Value) -> Result<Value> {
+        contract("HubPackageListQuery", query)?;
+        let mut rows = repository::list_packages(&self.pool, query).await?;
+        let limit = query["limit"].as_i64().unwrap();
+        let more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let mut page = json!({"releases": rows});
+        if more {
+            page["next_offset"] = json!(query["offset"].as_i64().unwrap()
+                .checked_add(limit).ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?);
+        }
+        contract("HubReleasePage", &page)?;
+        Ok(page)
+    }
     pub async fn list_datasets(&self, query: &Value) -> Result<Value> {
         contract("HubDatasetQuery", query)?;
         let mut rows = repository::list_datasets(&self.pool, query).await?;

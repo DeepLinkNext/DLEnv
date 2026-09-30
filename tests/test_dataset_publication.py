@@ -70,6 +70,26 @@ class DatasetPublicationTests(unittest.TestCase):
         cls.source = fixture / "source.jsonl"
         cls.snapshot = build_dataset_release(cls.package, cls.dataset, cls.source, cls.bundle)
 
+    def test_prepared_directory_retry_never_rebuilds_code_or_normalizes_again(self):
+        from uenv.sdk.data_publication import publish_prepared_directory
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/"prepared"; root.mkdir()
+            shutil.copytree(self.bundle,root/"0")
+            component=self.snapshot["manifest"]["dataset_package"]
+            hub=RecordingHub()
+            with patch("uenv.sdk.data_publication.build_dataset_release",side_effect=AssertionError("must reuse frozen input")):
+                first=publish_prepared_directory(hub,root,component)
+                second=publish_prepared_directory(hub,root,component)
+            self.assertEqual(first,second)
+            self.assertNotIn("package",hub.events)
+            self.assertEqual(hub.events.count("manifest"),2)
+            self.assertEqual(first[0]["data"]["dataset"],self.dataset)
+            different={**component,"digest":"sha256:"+"f"*64}
+            before=len(hub.events)
+            with self.assertRaisesRegex(ValueError,"MISMATCH"):
+                publish_prepared_directory(hub,root,different)
+            self.assertEqual(len(hub.events),before)
+
     def test_images_share_blob_publication_and_offline_worker_cache(self):
         from uenv.sdk.component_registry import prepare_components, builtin_backends
         from uenv.sdk.data_preparation import validate_dataset_releases

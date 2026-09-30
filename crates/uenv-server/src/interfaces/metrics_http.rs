@@ -2,7 +2,7 @@
 use crate::domain::monitoring::SchedulingMetrics;
 use crate::domain::ports::SharedEpisodeRepository;
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -15,38 +15,84 @@ pub fn router(repository: SharedEpisodeRepository) -> Router {
     Router::new()
         .route("/metrics", get(metrics))
         .route("/workers", get(workers))
+        .route("/workers/page", get(workers_page))
         .with_state(MetricsState { repository })
 }
 
+fn worker_snapshot(repository: &SharedEpisodeRepository) -> uenv_contracts::Result<Vec<serde_json::Value>> {
+    let repository = repository.lock()
+        .map_err(|_| uenv_contracts::ControlError::new("DATABASE_LOCK_POISONED"))?;
+    use uenv_common::ports::{Clock, SystemClock};
+    let now = SystemClock.unix_time_ms();
+    repository.workers()?.into_iter().map(|worker| {
+        let ready = crate::domain::worker_capacity::current_capacity(&worker, now)?.is_some();
+        let reservations: Vec<_> = worker["reservations"].as_array().into_iter().flatten().map(|dispatch| {
+            let plan = &dispatch["plan"];
+            serde_json::json!({"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],
+                              "run_id":plan["run_id"],"deadline_at_ms":plan["deadline_at_ms"]})
+        }).collect();
+        let mut value = serde_json::json!({"registration":worker["registration"],
+            "seen_at_ms":worker["seen_at_ms"], "ready":ready,
+            "draining":worker["draining"] == true || worker["heartbeat"]["draining"] == true,
+            "reservations":reservations});
+        if !worker["heartbeat"].is_null() { value["heartbeat"] = worker["heartbeat"].clone(); }
+        uenv_contracts::ContractSchema::bundled().validate("WorkerStatus", &value)?;
+        Ok(value)
+    }).collect()
+}
+
 async fn workers(State(state): State<MetricsState>) -> axum::response::Response {
-    let snapshot = tokio::task::spawn_blocking(move || {
-        let repository = state.repository.lock()
-            .map_err(|_| uenv_contracts::ControlError::new("DATABASE_LOCK_POISONED"))?;
-        use uenv_common::ports::{Clock, SystemClock};
-        let now = SystemClock.unix_time_ms();
-        repository.workers()?.into_iter().map(|worker| {
-            let ready = crate::domain::worker_capacity::current_capacity(&worker, now)?.is_some();
-            let reservations: Vec<_> = worker["reservations"].as_array().into_iter().flatten().map(|dispatch| {
-                let plan = &dispatch["plan"];
-                serde_json::json!({"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],
-                                  "run_id":plan["run_id"],"deadline_at_ms":plan["deadline_at_ms"]})
-            }).collect();
-            let mut value = serde_json::json!({"registration":worker["registration"],
-                "seen_at_ms":worker["seen_at_ms"], "ready":ready,
-                "draining":worker["draining"] == true || worker["heartbeat"]["draining"] == true,
-                "reservations":reservations});
-            if !worker["heartbeat"].is_null() { value["heartbeat"] = worker["heartbeat"].clone(); }
-            uenv_contracts::ContractSchema::bundled().validate("WorkerStatus", &value)?;
-            Ok(value)
-        }).collect::<uenv_contracts::Result<Vec<_>>>()
-    }).await;
-    match snapshot {
-        Ok(Ok(value)) => (
-            [(axum::http::header::CACHE_CONTROL, "no-store")],
-            axum::Json(value),
-        )
-            .into_response(),
+    match tokio::task::spawn_blocking(move || worker_snapshot(&state.repository)).await {
+        Ok(Ok(value)) => ([(axum::http::header::CACHE_CONTROL, "no-store")], axum::Json(value)).into_response(),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "WORKER_STATUS_UNAVAILABLE").into_response(),
+    }
+}
+
+async fn workers_page(State(state): State<MetricsState>, Query(fields): Query<Vec<(String, String)>>) -> axum::response::Response {
+    let mut query = serde_json::json!({"search":"", "state":"all", "offset":0, "limit":20});
+    let mut seen = std::collections::BTreeSet::new();
+    for (key, value) in fields {
+        if !seen.insert(key.clone()) || !["search", "state", "offset", "limit"].contains(&key.as_str()) {
+            return (StatusCode::BAD_REQUEST, "INVALID_WORKER_QUERY").into_response();
+        }
+        query[&key] = if ["offset", "limit"].contains(&key.as_str()) {
+            match value.parse::<i64>() {
+                Ok(value) => serde_json::json!(value),
+                Err(_) => return (StatusCode::BAD_REQUEST, "INVALID_WORKER_QUERY").into_response(),
+            }
+        } else { serde_json::json!(value) };
+    }
+    if uenv_contracts::ContractSchema::bundled().validate("WorkerPageQuery", &query).is_err() {
+        return (StatusCode::BAD_REQUEST, "INVALID_WORKER_QUERY").into_response();
+    }
+    let page = tokio::task::spawn_blocking(move || {
+        let mut rows = worker_snapshot(&state.repository)?;
+        let mut page = serde_json::json!({"total_workers":rows.len(),
+            "ready_workers":rows.iter().filter(|w| w["ready"] == true).count(),
+            "missing_heartbeat":rows.iter().filter(|w| w["heartbeat"].is_null()).count()});
+        let capacity = rows.iter().try_fold(0_u64, |total, row| {
+            total.checked_add(row["registration"]["capacity"].as_u64().unwrap_or(0))
+        }).ok_or_else(|| uenv_contracts::ControlError::new("WORKER_CAPACITY_OVERFLOW"))?;
+        page["capacity"] = serde_json::json!(capacity);
+        let search = query["search"].as_str().unwrap().to_lowercase();
+        let filter = query["state"].as_str().unwrap();
+        rows.retain(|w| w["registration"]["worker_id"].as_str().unwrap_or("").to_lowercase().contains(&search)
+            && match filter { "ready" => w["ready"] == true, "unready" => w["ready"] != true,
+                              "draining" => w["draining"] == true, _ => true });
+        rows.sort_by(|a,b| a["registration"]["worker_id"].as_str().cmp(&b["registration"]["worker_id"].as_str()));
+        let count = rows.len();
+        let offset = usize::try_from(query["offset"].as_u64().unwrap()).unwrap_or(usize::MAX);
+        let limit = query["limit"].as_u64().unwrap() as usize;
+        page["matched_count"] = serde_json::json!(count);
+        let selected: Vec<_> = rows.into_iter().skip(offset).take(limit).collect();
+        if offset.saturating_add(selected.len()) < count { page["next_offset"] = serde_json::json!(offset + selected.len()); }
+        page["workers"] = serde_json::json!(selected);
+        uenv_contracts::ContractSchema::bundled().validate("WorkerPage", &page)?;
+        Ok::<_, uenv_contracts::ControlError>(page)
+    }).await;
+    match page {
+        Ok(Ok(page)) => ([(axum::http::header::CACHE_CONTROL,"no-store")], axum::Json(page)).into_response(),
+        _ => (StatusCode::SERVICE_UNAVAILABLE,"WORKER_STATUS_UNAVAILABLE").into_response(),
     }
 }
 
@@ -182,6 +228,20 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response[0]["ready"], expected, "{response}");
+        }
+        let page: serde_json::Value = client.get(format!("http://{address}/workers/page?state=draining&limit=1"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(page["workers"].as_array().unwrap().len(),1);
+        assert_eq!(page["total_workers"],1);
+        assert_eq!(page["matched_count"],1);
+        assert_eq!(page["capacity"],1);
+        assert!(page.get("next_offset").is_none());
+        let empty: serde_json::Value = client.get(format!("http://{address}/workers/page?search=absent"))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(empty["matched_count"],0);
+        assert_eq!(empty["total_workers"],1);
+        for query in ["limit=0", "limit=101", "offset=-1", "state=invalid", "limit=1&limit=2", "host=other"] {
+            assert_eq!(client.get(format!("http://{address}/workers/page?{query}")).send().await.unwrap().status(),StatusCode::BAD_REQUEST);
         }
         server.abort();
         let _ = server.await;

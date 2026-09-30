@@ -299,6 +299,37 @@ def copy_secret(source, destination):
         atomic(destination, source)
 
 
+def register_model_credential(home, reference, secret):
+    """Update only the installed credential store; preserve keys and ownership."""
+    if (not isinstance(reference, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", reference)
+            or not isinstance(secret, str) or not 1 <= len(secret) <= 16384
+            or any(c in secret for c in "\r\n\0")):
+        raise ValueError("INVALID_MODEL_CREDENTIAL")
+    with deployment_lock(home):
+        state = read(home / "deployment-state.json")
+        check_units(state)
+        check_configuration(state)
+        release = Path(state["active"]["release"])
+        values = content(release, "configurations", {"directory": str(home / "config"), "roles": ["worker"]})
+        configured = values["worker"]["runtime"].get("model_credentials_file")
+        if not configured:
+            raise ValueError("MODEL_CREDENTIALS_NOT_CONFIGURED")
+        path = owned_path(home, configured, "credentials")
+        info = path.stat()
+        if not path.is_file() or info.st_size > 1024 * 1024 or info.st_mode & 0o077:
+            raise ValueError("MODEL_CREDENTIAL_STORE_NOT_PRIVATE")
+        values = read(path)
+        if not isinstance(values, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in values.items()):
+            raise ValueError("INVALID_MODEL_CREDENTIAL_STORE")
+        if reference in values and values[reference] != secret:
+            raise ValueError("CREDENTIAL_REFERENCE_CONFLICT")
+        if reference not in values:
+            values[reference] = secret
+            write_json(path, values)
+            own(path, (info.st_uid, info.st_gid), 0o600)
+        return {"credential_ref": reference, "present": True}
+
+
 def prepare_model_credentials(home, worker, identity):
     value = worker["runtime"].get("model_credentials_file")
     if not value:

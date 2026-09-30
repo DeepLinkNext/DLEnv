@@ -1,344 +1,589 @@
-import { mergePublications, publicationDatasetId, go } from "./domain";
+import { useEffect, useRef, useState } from "react";
 import { ComponentSource } from "./ComponentSource";
-import { useMemo, useState } from "react";
-import { WorkerTable } from "./Workers";
-import {
-  ResourcePublication,
-  resourceKey,
-  hasResource,
-  enableResource,
-} from "./domain";
+import type { ResourcePublication } from "./domain";
 import { useStore } from "./store";
-import { Badge, Button, Field, Modal, Notice, Validation } from "./ui";
+import * as api from "./api";
+import {
+  Badge,
+  Button,
+  Empty,
+  Field,
+  Modal,
+  Notice,
+  Panel,
+  YamlView,
+} from "./ui";
 
-// A shared preview of package/data publication and component preparation.
-// These steps do not invoke Hub APIs or change Worker deployment configuration.
+const errorText = (error: unknown) =>
+  error instanceof Error ? error.message : "操作失败。";
+const stages: Record<string, string> = {
+  received: "请求已登记",
+  building: "构建并校验代码包",
+  publishing: "发布固定代码版本",
+  preparing_data: "转换并校验数据",
+  publishing_data: "发布固定数据版本",
+  applying_configuration: "应用节点配置并检查准备状态",
+  delivering_credential: "交付模型凭据",
+  preparing_and_submitting: "准备训练输入并提交 Ray",
+  submitted: "Ray 已接纳提交",
+  finished: "处理完成",
+};
+
+// Three current callers (editor, publication and credentials) query the same
+// durable operation. This hook does not advance or persist business status.
+export function useOperation(id: string) {
+  const [operation, setOperation] = useState<api.Operation>(),
+    [error, setError] = useState(""),
+    [revision, setRevision] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    setOperation(undefined);
+    setError("");
+    if (!id) return () => controller.abort();
+    async function read() {
+      let again = true;
+      try {
+        const value = await api.getOperation(id, controller.signal);
+        if (!controller.signal.aborted) {
+          setOperation(value);
+          setError("");
+          again = value.state === "running";
+        }
+      } catch (e) {
+        if (!controller.signal.aborted) setError(errorText(e));
+      }
+      if (again && !controller.signal.aborted) timer = setTimeout(read, 2500);
+    }
+    void read();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [id, revision]);
+  return { operation, error, refresh: () => setRevision((v) => v + 1) };
+}
+
+export function OperationStatus({
+  operation,
+  onRefresh,
+}: {
+  operation: api.Operation;
+  onRefresh: () => void;
+}) {
+  const [busy, setBusy] = useState(false),
+    [error, setError] = useState("");
+  const deliveries =
+    operation.kind === "resource_enable" ||
+    operation.kind === "credential_register"
+      ? operation.result?.workers
+      : undefined;
+  return (
+    <Panel
+      title={api.operationLabels[operation.kind]}
+      extra={
+        <Badge
+          value={operation.state}
+          label={api.operationStates[operation.state]}
+        />
+      }
+    >
+      <div className="padded">
+        <code>{operation.id}</code>
+        <p>{stages[operation.stage] || operation.stage}</p>
+        {operation.error && <Notice tone="red">{operation.error}</Notice>}
+        {operation.state === "unknown" && (
+          <Notice>
+            连接或进程中断，尚不能确定外部操作结果。核对使用原操作身份和固定产物，不创建替代任务。
+          </Notice>
+        )}
+        {operation.kind === "training" && operation.state === "succeeded" && (
+          <Notice>
+            这里确认的是训练提交已接纳；训练是否完成以训练详情中的 Ray
+            状态为准。
+          </Notice>
+        )}
+        {deliveries && (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Worker</th>
+                  <th>结果</th>
+                  <th>说明</th>
+                </tr>
+              </thead>
+              <tbody>
+                {deliveries.map((worker) => (
+                  <tr key={worker.worker_id}>
+                    <td>{worker.worker_id}</td>
+                    <td>{worker.state === "succeeded" ? "已确认" : "失败"}</td>
+                    <td>{worker.error || "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {error && <Notice tone="red">{error}</Notice>}
+        {(["failed", "partial_failed", "unknown"].includes(operation.state) ||
+          (operation.kind === "credential_register" &&
+            operation.state === "succeeded")) && (
+          <Button
+            disabled={busy}
+            onClick={async () => {
+              if (busy) return;
+              setBusy(true);
+              setError("");
+              try {
+                await api.retryOperation(operation.id);
+                onRefresh();
+              } catch (e) {
+                setError(errorText(e));
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            {busy ? "核对中…" : "核对并重试原操作"}
+          </Button>
+        )}
+      </div>
+    </Panel>
+  );
+}
+
 export function ResourceDelivery({
   resource,
-  published = false,
-  datasetPartitions,
+  component,
   onClose,
 }: {
   resource: ResourcePublication;
-  published?: boolean;
-  datasetPartitions?: ResourcePublication[];
+  component?: api.ResolvedComponent;
   onClose: () => void;
 }) {
-  const { workers, setWorkers, setPublications, operate, operations } =
-    useStore();
-  const [dataId, setDataId] = useState(
-    resource.data?.id || resource.id.replace(/^datasets\//, ""),
+  const { notify } = useStore();
+  const role: api.PackageRole =
+    resource.kind === "tool" ? "tools" : resource.kind;
+  const [released, setReleased] = useState(component);
+  const [data, setData] = useState<api.DatasetRef | undefined>(
+    resource.data && {
+      id: resource.data.id,
+      revision: resource.data.revision,
+      split: resource.data.split,
+      subset: resource.data.subset,
+    },
   );
-  const [split, setSplit] = useState(resource.data?.split || "test");
-  const [subset, setSubset] = useState(resource.data?.subset || "");
-  const [count, setCount] = useState(resource.data?.count || 1);
-  const [directory, setDirectory] = useState("./data");
-  const [targets, setTargets] = useState<string[]>([]);
-  const [released, setReleased] = useState<ResourcePublication | null>(
-    published ? resource : null,
-  );
+  const [partitions, setPartitions] = useState<api.DatasetRef[]>([]);
+  const [codeUpload, setCodeUpload] = useState<api.UploadedFile>(),
+    [dataUpload, setDataUpload] = useState<api.UploadedFile>();
+  const [targets, setTargets] = useState<api.DeploymentTargets>(),
+    [selected, setSelected] = useState<string[]>([]),
+    [profiles, setProfiles] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false),
+    [error, setError] = useState(""),
+    [targetError, setTargetError] = useState(""),
+    [targetAttempt, setTargetAttempt] = useState(0);
   const [operationId, setOperationId] = useState("");
-  const operation = operations.find((o) => o.id === operationId);
-  const busy = operation?.status === "running";
-  const pendingTargets = useMemo(() => {
-    if (!released) return [];
-    const ids = new Set(targets);
-    return workers
-      .filter(
-        (w) =>
-          ids.has(w.id) && w.state === "ready" && !hasResource(w, released),
-      )
-      .map((w) => w.id);
-  }, [workers, targets, released]);
-  const errors = [
-    ...(!resource.id || !resource.version
-      ? ["项目声明需要包含组件标识和版本。"]
-      : []),
-    ...(resource.kind === "dataset" &&
-    (!dataId.trim() ||
-      !split.trim() ||
-      !directory.trim() ||
-      !Number.isInteger(count) ||
-      count <= 0)
-      ? ["请填写数据名称、划分、来源目录和正整数样本数。"]
-      : []),
-  ];
-  const release = () => {
-    // Demo data revisions are deliberately not presented as real Hub digests.
-    const next: ResourcePublication = {
-      ...resource,
-      ...(resource.kind === "dataset"
-        ? {
-            data: {
-              id: dataId.trim(),
-              count,
-              split: split.trim(),
-              subset: subset.trim(),
-              revision:
-                resource.data?.revision || `demo-revision-${Date.now()}`,
-            },
-          }
-        : {}),
-    };
-    setOperationId(
-      operate(
-        "发布到 Hub",
-        resource.kind === "dataset"
-          ? [
-              "检查代码包声明",
-              "构建并发布代码包（演示）",
-              "转换并校验数据",
-              "发布数据版本（演示）",
-            ]
-          : ["检查组件声明", "构建组件包", "发布固定版本（演示）"],
-        `${next.id}@${next.version}`,
-        () => {
-          setPublications((items) => mergePublications(items, [next]));
-          setReleased(next);
-        },
-      ),
-    );
-  };
-  const enable = () => {
-    if (!released || !pendingTargets.length || busy) return;
-    const selectedTargets = new Set(pendingTargets);
-    setOperationId(
-      operate(
-        "在 Worker 启用",
-        [
-          "读取目标节点已有组件",
-          "追加所选资源",
-          "准备资源（演示）",
-          "检查准备结果（演示）",
-        ],
-        `${released.id}@${released.version} → ${selectedTargets.size} 个 Worker`,
-        () => {
-          setWorkers((items) =>
-            items.map((w) =>
-              selectedTargets.has(w.id) ? enableResource(w, released) : w,
-            ),
-          );
-          setTargets([]);
-        },
-      ),
-    );
-  };
+  const {
+    operation,
+    error: operationError,
+    refresh,
+  } = useOperation(operationId);
+  // Reuse the HTTP id for the same input after a lost response. A synchronous
+  // ref lock also covers double clicks before React has committed busy=true.
+  const pending = useRef<{ input: string; id: string }>();
+  const submitting = useRef(false);
+  const blocked = busy || operation?.state === "running";
+  const commonProfiles =
+    targets?.workers
+      .filter((w) => selected.includes(w.worker_id))
+      .reduce<
+        string[] | undefined
+      >((values, worker) => (values === undefined ? worker.process_profiles : values.filter((p) => worker.process_profiles.includes(p))), undefined) ||
+    [];
+  useEffect(() => {
+    if (!released) return;
+    const controller = new AbortController();
+    setTargetError("");
+    api
+      .getDeploymentTargets(controller.signal)
+      .then(setTargets)
+      .catch((e) => {
+        if (!controller.signal.aborted) setTargetError(errorText(e));
+      });
+    return () => controller.abort();
+  }, [released, targetAttempt]);
+  useEffect(() => {
+    if (operation?.state !== "succeeded") return;
+    if (operation.kind === "package_publish" && operation.result)
+      setReleased(operation.result.component);
+    if (operation.kind === "dataset_publish" && operation.result) {
+      setReleased(operation.result.component);
+      setPartitions(operation.result.datasets);
+      setData(operation.result.datasets[0]);
+    }
+  }, [operation]);
+  async function perform(
+    input: unknown,
+    run: (key: string) => Promise<api.Operation>,
+  ) {
+    if (submitting.current || blocked) return;
+    submitting.current = true;
+    setBusy(true);
+    setError("");
+    const encoded = JSON.stringify(input);
+    if (pending.current?.input !== encoded)
+      pending.current = { input: encoded, id: crypto.randomUUID() };
+    const key = pending.current.id;
+    try {
+      await run(key);
+      setOperationId(key);
+      refresh();
+      notify("操作已登记，执行结果以服务端记录为准。");
+    } catch (e) {
+      setError(errorText(e));
+      setOperationId(key);
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
+  }
+  async function upload(file: File | undefined, forData: boolean) {
+    if (!file || blocked) return;
+    setBusy(true);
+    setError("");
+    try {
+      const value = await api.uploadArchive(file);
+      if (forData) setDataUpload(value);
+      else setCodeUpload(value);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
     <Modal
       wide
-      title={released ? "在 Worker 启用" : "发布到 Hub"}
+      title={released ? "发布数据与启用资源" : "发布代码包"}
       onClose={onClose}
-      footer={
-        <>
-          <Button onClick={onClose}>关闭</Button>
-          {!released ? (
-            <Button
-              variant="primary"
-              disabled={busy || !!errors.length}
-              onClick={release}
-            >
-              发布到 Hub（演示）
-            </Button>
-          ) : (
-            <Button
-              variant="primary"
-              disabled={busy || !pendingTargets.length}
-              onClick={enable}
-            >
-              在 Worker 启用（演示）
-            </Button>
-          )}
-        </>
-      }
+      footer={<Button onClick={onClose}>关闭</Button>}
     >
       <Notice>
-        {released
-          ? "选择要启用此版本的 Worker。当前为离线预览，操作仅保存到浏览器，不修改真实节点。"
-          : "离线演示：不会上传文件或修改真实节点。发布后可选择 Worker 启用。"}
+        发布产生 Hub
+        固定版本；启用通过已有安装器更新指定节点。代码构建会执行作者代码，仅限具备管理权限的可信作者。
       </Notice>
+      {error && <Notice tone="red">{error}</Notice>}
       <div className="review-grid">
         <div>
-          <small>组件</small>
-          <b>{resource.id}</b>
+          <small>类型</small>
+          <b>{role}</b>
         </div>
         <div>
           <small>代码版本</small>
-          <b>{resource.version}</b>
+          <code>
+            {released
+              ? `${released.id}@${released.version}`
+              : resource.id
+                ? `${resource.id}@${resource.version}`
+                : "上传后读取声明"}
+          </code>
         </div>
       </div>
-      {!released && resource.kind === "dataset" && (
-        <div className="form-grid">
-          <Field label="数据名称">
-            <input
-              value={dataId}
-              onChange={(e) => setDataId(e.target.value)}
-              disabled={busy}
-            />
-          </Field>
-          <Field label="数据来源目录">
-            <input
-              value={directory}
-              onChange={(e) => setDirectory(e.target.value)}
-              disabled={busy}
-            />
-          </Field>
-          <Field label="数据划分">
-            <input
-              value={split}
-              onChange={(e) => setSplit(e.target.value)}
-              disabled={busy}
-            />
-          </Field>
-          <Field
-            label="样本数（本地演示）"
-            hint="仅用于前端任务范围展示；未读取真实数据文件。"
-          >
-            <input
-              type="number"
-              min={1}
-              step={1}
-              value={count}
-              onChange={(e) => setCount(Number(e.target.value))}
-              disabled={busy}
-            />
-          </Field>
-          <Field label="子集（可选）">
-            <input
-              value={subset}
-              onChange={(e) => setSubset(e.target.value)}
-              disabled={busy}
-            />
-          </Field>
-        </div>
-      )}
-      {!released && <Validation errors={errors} />}
-      {released && (
-        <>
-          <p>
-            <Badge value="ready" label="已发布（演示）" />
-          </p>
-          {datasetPartitions && (
-            <Field label="启用的数据划分">
-              <select
-                value={resourceKey(released)}
-                disabled={busy}
-                onChange={(event) => {
-                  const next = datasetPartitions.find(
-                    (r) => resourceKey(r) === event.target.value,
-                  );
-                  if (next) {
-                    setReleased(next);
-                    setTargets([]);
-                  }
-                }}
+      {released && <p className="mono small">{released.digest}</p>}
+      {!released && (
+        <Panel title="代码来源">
+          <div className="padded">
+            {resource.files ? (
+              <ComponentSource id={resource.id} files={resource.files} />
+            ) : (
+              <Field
+                label="代码项目 ZIP"
+                hint="项目应包含 pyproject.toml 及 package.yaml、agent.yaml 或 tools.yaml。"
               >
-                {datasetPartitions.map((r) => (
-                  <option key={resourceKey(r)} value={resourceKey(r)}>
-                    {r.data!.split}
-                    {r.data!.subset ? ` / ${r.data!.subset}` : ""}
-                  </option>
-                ))}
-              </select>
+                <input
+                  type="file"
+                  accept=".zip"
+                  disabled={blocked}
+                  onChange={(e) => void upload(e.target.files?.[0], false)}
+                />
+              </Field>
+            )}
+            {codeUpload && (
+              <p>
+                已上传：{codeUpload.name} · {codeUpload.size_bytes} 字节
+                <Button
+                  disabled={blocked}
+                  onClick={async () => {
+                    try {
+                      await api.deleteUpload(codeUpload.id);
+                      setCodeUpload(undefined);
+                    } catch (e) {
+                      setError(errorText(e));
+                    }
+                  }}
+                >
+                  删除上传
+                </Button>
+              </p>
+            )}
+            <Button
+              variant="primary"
+              disabled={blocked || (!resource.files && !codeUpload)}
+              onClick={() => {
+                const input: api.AuthorInput = resource.files
+                  ? { role, files: resource.files }
+                  : { role, upload_id: codeUpload!.id };
+                void perform(input, (key) => api.publishPackage(input, key));
+              }}
+            >
+              构建并发布代码
+            </Button>
+          </div>
+        </Panel>
+      )}
+      {released && role === "dataset" && (
+        <Panel title="固定数据版本">
+          <div className="padded">
+            <Notice>
+              上传包含 dataset.yaml 和原始数据文件的 ZIP。Adapter
+              转换、划分校验和版本生成由已发布的数据集代码负责。
+            </Notice>
+            <Field label="数据目录 ZIP">
+              <input
+                type="file"
+                accept=".zip"
+                disabled={blocked}
+                onChange={(e) => void upload(e.target.files?.[0], true)}
+              />
             </Field>
-          )}
-          {released.data && (
-            <p className="muted">
-              数据：{released.data.id} / {released.data.split} ·{" "}
-              {released.data.revision}
-            </p>
-          )}
-          <h3>选择 Worker</h3>
-          <p className="muted">仅追加所选资源，保留节点已有组件与容量配置。</p>
-          <WorkerTable
-            workers={workers}
-            selection={{
-              resource: released,
-              ids: targets,
-              onChange: setTargets,
-              disabled: busy,
-            }}
-          />
-        </>
+            {dataUpload && (
+              <p>
+                已上传：{dataUpload.name}
+                <Button
+                  disabled={blocked}
+                  onClick={async () => {
+                    try {
+                      await api.deleteUpload(dataUpload.id);
+                      setDataUpload(undefined);
+                    } catch (e) {
+                      setError(errorText(e));
+                    }
+                  }}
+                >
+                  删除上传
+                </Button>
+              </p>
+            )}
+            <Button
+              disabled={blocked || !dataUpload}
+              onClick={() =>
+                void perform(
+                  { upload_id: dataUpload!.id, component: released },
+                  (key) => api.publishDataset(dataUpload!.id, released, key),
+                )
+              }
+            >
+              准备并发布数据
+            </Button>
+            {partitions.length > 0 && (
+              <Field label="选择已发布划分">
+                <select
+                  value={data ? api.datasetKey(data) : ""}
+                  disabled={blocked}
+                  onChange={(e) =>
+                    setData(
+                      partitions.find(
+                        (p) => api.datasetKey(p) === e.target.value,
+                      ),
+                    )
+                  }
+                >
+                  {partitions.map((p) => (
+                    <option key={api.datasetKey(p)} value={api.datasetKey(p)}>
+                      {p.id} / {p.split} {p.subset}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            )}
+            {data && <YamlView value={data} name="dataset-reference.yaml" />}
+          </div>
+        </Panel>
+      )}
+      {released && (
+        <Panel title="在 Worker 启用">
+          <div className="padded">
+            {targetError && (
+              <Notice tone="red">
+                {targetError}
+                <Button onClick={() => setTargetAttempt((n) => n + 1)}>
+                  重新读取受管节点
+                </Button>
+              </Notice>
+            )}
+            {targets && (
+              <>
+                {!targets.workers.length && (
+                  <Empty title="部署配置中没有受管 Worker" />
+                )}
+                {targets.workers.map((worker) => (
+                  <label className="toggle-row" key={worker.worker_id}>
+                    <input
+                      type="checkbox"
+                      disabled={blocked}
+                      checked={selected.includes(worker.worker_id)}
+                      onChange={(e) => {
+                        setSelected((values) =>
+                          e.target.checked
+                            ? [...values, worker.worker_id]
+                            : values.filter((v) => v !== worker.worker_id),
+                        );
+                        setProfiles([]);
+                      }}
+                    />
+                    <span>
+                      {worker.worker_id} · {worker.node}
+                    </span>
+                  </label>
+                ))}
+                {role === "dataset" && (
+                  <Field
+                    label="已有 process profile（可选）"
+                    hint="只选择所有目标节点已有的 profile；镜像类数据无需在此新增运行环境。"
+                  >
+                    <select
+                      multiple
+                      disabled={blocked}
+                      value={profiles}
+                      onChange={(e) =>
+                        setProfiles(
+                          Array.from(
+                            e.target.selectedOptions,
+                            (option) => option.value,
+                          ),
+                        )
+                      }
+                    >
+                      {commonProfiles.map((p) => (
+                        <option key={p}>{p}</option>
+                      ))}
+                    </select>
+                  </Field>
+                )}
+                <Button
+                  variant="primary"
+                  disabled={
+                    blocked || !selected.length || (role === "dataset" && !data)
+                  }
+                  onClick={() => {
+                    const input = {
+                      role,
+                      component: released,
+                      worker_ids: selected,
+                      ...(role === "dataset"
+                        ? {
+                            dataset: data!,
+                            ...(profiles.length
+                              ? { process_profiles: profiles }
+                              : {}),
+                          }
+                        : {}),
+                    };
+                    void perform(input, (key) =>
+                      api.enableResource(input, key),
+                    );
+                  }}
+                >
+                  启用所选固定版本
+                </Button>
+              </>
+            )}
+          </div>
+        </Panel>
+      )}
+      {operationError && (
+        <Notice tone="red">
+          {operationError}
+          <Button onClick={refresh}>查询原操作</Button>
+        </Notice>
       )}
       {operation && (
-        <p role="status">
-          {operation.status === "running"
-            ? `${operation.steps[Math.min(operation.at, operation.steps.length - 1)]}…`
-            : operation.status === "success"
-              ? `${operation.title}已完成（演示）`
-              : "操作未完成，请重试"}
-        </p>
+        <OperationStatus operation={operation} onRefresh={refresh} />
       )}
     </Modal>
   );
 }
 
-export function PublishedResources({
-  kind,
+export function CredentialRegistration({
+  onRegistered,
 }: {
-  kind: ResourcePublication["kind"];
+  onRegistered: (reference: string) => void;
 }) {
-  const { publications } = useStore();
-  const [selected, setSelected] = useState<ResourcePublication | null>(null);
-  const [source, setSource] = useState<ResourcePublication | null>(null);
-  const list = publications.filter((r) => r.kind === kind);
-  if (!list.length) return null;
+  const [secret, setSecret] = useState(""),
+    [id, setId] = useState(""),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState("");
+  const pending = useRef<{ secret: string; id: string }>();
+  const { operation, error: queryError, refresh } = useOperation(id);
+  useEffect(() => {
+    if (
+      operation?.kind === "credential_register" &&
+      operation.state === "succeeded" &&
+      operation.result
+    ) {
+      onRegistered(operation.result.credential_ref);
+      setSecret("");
+      pending.current = undefined;
+    }
+  }, [operation]);
   return (
-    <section className="panel padded">
-      <h3>已发布资源（演示）</h3>
-      {list.map((r) => (
-        <div className="attention-row" key={resourceKey(r)}>
-          <div>
-            <b>
-              {r.id} · {r.version}
-            </b>
-            <small>
-              {r.data
-                ? `${r.data.id} / ${r.data.split} · ${r.data.revision}`
-                : "Hub 发布记录"}
-            </small>
-          </div>
-          <div className="actions">
-            <Button onClick={() => setSource(r)}>查看源码</Button>
-            {r.kind === "dataset" && r.data && (
-              <Button
-                onClick={() =>
-                  go(
-                    `/runs/new?purpose=evaluation&dataset=${encodeURIComponent(publicationDatasetId(r))}`,
-                  )
-                }
-              >
-                创建评测
-              </Button>
-            )}
-            <Button onClick={() => setSelected(r)}>在 Worker 启用</Button>
-          </div>
-        </div>
-      ))}
-      {source && (
-        <Modal
-          wide
-          title={`${source.id} · ${source.version}`}
-          onClose={() => setSource(null)}
+    <Panel title="登记并交付模型密钥">
+      <div className="padded">
+        <Notice>
+          密钥只在内存表单及受管凭据文件中处理；配置只保存后端确认后的
+          credential_ref。需要管理权限和覆盖候选 Worker 的受管部署。
+        </Notice>
+        <Field label="API Key">
+          <input
+            type="password"
+            autoComplete="off"
+            disabled={busy || operation?.state === "running"}
+            value={secret}
+            onChange={(e) => setSecret(e.target.value)}
+          />
+        </Field>
+        <Button
+          disabled={!secret || busy || operation?.state === "running"}
+          onClick={async () => {
+            if (busy || !secret) return;
+            setBusy(true);
+            setError("");
+            if (pending.current?.secret !== secret)
+              pending.current = { secret, id: crypto.randomUUID() };
+            const key = pending.current.id;
+            try {
+              await api.registerCredential(secret, key);
+              setId(key);
+              refresh();
+            } catch (e) {
+              setError(errorText(e));
+              setId(key);
+            } finally {
+              setBusy(false);
+            }
+          }}
         >
-          {source.files ? (
-            <ComponentSource id={resourceKey(source)} files={source.files} />
-          ) : source.recipe ? (
-            <ComponentSource id={`dataset-${source.recipe}`} />
-          ) : (
-            <Notice>
-              此旧版演示记录未保存源码。重新从开发页面发布后，可查看该版本的文件。
-            </Notice>
-          )}
-        </Modal>
-      )}
-      {selected && (
-        <ResourceDelivery
-          resource={selected}
-          published
-          onClose={() => setSelected(null)}
-        />
-      )}
-    </section>
+          登记到受管 Worker
+        </Button>
+        {(error || queryError) && (
+          <Notice tone="red">{error || queryError}</Notice>
+        )}
+        {operation && (
+          <OperationStatus operation={operation} onRefresh={refresh} />
+        )}
+      </div>
+    </Panel>
   );
 }

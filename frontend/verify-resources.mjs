@@ -19,63 +19,60 @@ const context = {
 };
 vm.runInNewContext(compiled, context);
 const d = context.exports;
-const resource = { kind: "tool", id: "tools/arithmetic", version: "1.0.2" };
-const original = d.initialWorkers[0];
-const enabled = d.enableResource(original, resource);
-assert.equal(enabled.components.length, original.components.length + 1);
-assert.equal(enabled.capacity, original.capacity);
-assert.equal(enabled.available, original.available);
-assert.deepEqual(enabled.components.slice(0, -1), original.components);
-assert.equal(
-  d.enableResource(enabled, resource),
-  enabled,
-  "repeated enable must be idempotent",
-);
-assert.equal(
-  d.enableResource(d.initialWorkers[3], resource),
-  d.initialWorkers[3],
-  "unready worker must not change",
-);
-assert.equal(
-  d.hasResource(d.initialWorkers[2], resource),
-  true,
-  "legacy arithmetic must be recognized",
-);
-assert.equal(d.hasResource(enabled, { ...resource, version: "2.0.0" }), false);
-assert.equal(d.hasResource(enabled, { ...resource, kind: "agent" }), false);
-const dataset = d.datasetResource(d.datasets[0]);
-const withData = d.enableResource(enabled, dataset);
-assert.equal(d.hasResource(withData, dataset), true);
-assert.equal(
-  d.hasResource(withData, {
-    ...dataset,
-    data: { ...dataset.data, split: "different" },
-  }),
-  false,
-);
-assert.equal(
-  d.hasResource(withData, {
-    ...dataset,
-    data: { ...dataset.data, revision: "different" },
-  }),
-  false,
-);
-const published = {
-  kind: "dataset",
-  id: "datasets/custom",
-  version: "0.1.0",
-  data: { id: "custom", revision: "demo-1", split: "test", subset: "" },
-};
-assert.equal(d.legacyResource("custom@demo-1/test", [published]), published);
-assert.equal(d.legacyResource("plain").kind, "agent");
-assert.equal(d.legacyResource("gsm8k").kind, "dataset");
-assert.equal(
-  d.legacyResource("gsm8k").data,
-  undefined,
-  "legacy alias must not invent a data revision",
-);
-assert.equal(d.legacyResource("unrecognized").id, "unrecognized");
-assert.equal(d.legacyResource("unrecognized").kind, "unknown");
+for (const name of [
+  "initialWorkers",
+  "initialRuns",
+  "initialTraining",
+  "enableResource",
+  "hasResource",
+  "importedPublications",
+  "mergePublications",
+])
+  assert.equal(
+    d[name],
+    undefined,
+    name + " must not remain a production business-state path",
+  );
+for (const [id, example] of Object.entries(d.sources.examples)) {
+  for (const purpose of ["evaluation", "trajectory_collection", "training"]) {
+    const cfg = d.makeConfig(id, purpose);
+    assert.equal(cfg.purpose, purpose);
+    assert.equal(
+      cfg.dataset.revision,
+      "",
+      "templates do not invent published revisions",
+    );
+    assert.equal(cfg.model.credential_ref, "");
+    assert.equal(d.configShapeErrors(cfg).length, 0);
+    cfg.limits.total_timeout_ms = 1;
+    assert.notEqual(
+      d.makeConfig(id, purpose).limits.total_timeout_ms,
+      1,
+      "each draft owns its copy",
+    );
+  }
+}
+for (const value of [null, [], { tools: {} }])
+  assert.ok(d.configShapeErrors(value).length);
+const files = [
+  "store.tsx",
+  "Runs.tsx",
+  "Training.tsx",
+  "Resources.tsx",
+  "ResourceDelivery.tsx",
+  "main.tsx",
+];
+for (const file of files) {
+  const src = fs.readFileSync("src/" + file, "utf8");
+  assert.ok(
+    !/演示新增|启动演示|发布到 Hub（演示）|在 Worker 启用（演示）|initialRuns|initialWorkers|initialTraining/.test(
+      src,
+    ),
+    file,
+  );
+}
+assert.ok(!fs.existsSync("src/Workflows.tsx"));
+assert.ok(!fs.existsSync("src/Workers.tsx"));
 console.log(
-  "PASS: enable persistence payload, idempotence, readiness, version/partition identity, legacy resource classification and preservation",
+  "PASS: editing templates are not published inventories; draft copies and schema guards remain; fake task, publication, training and Worker mutation paths are removed.",
 );

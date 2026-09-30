@@ -53,6 +53,7 @@ pub trait EpisodeRepository: Send {
     fn cancel_run(&mut self, run_id: &str, now: u64) -> Result<()>;
     fn run_ids(&self, limit: usize, offset: usize) -> Result<Vec<String>>;
     fn run_status(&self, run_id: &str) -> Result<Value>;
+    fn run_spec(&self, run_id: &str) -> Result<Value>;
     fn statuses(&self, run_id: &str) -> Result<Vec<(String, String)>>;
     fn results(&self, run_id: &str) -> Result<Vec<Value>>;
     fn reserve(

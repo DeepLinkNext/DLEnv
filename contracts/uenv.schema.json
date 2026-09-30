@@ -2906,6 +2906,43 @@
         "samples"
       ]
     },
+    "HubPackageListQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：Hub 组件目录】客户端按角色与搜索词查询已发布代码版本",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": [
+            "dataset",
+            "agent",
+            "tools"
+          ],
+          "description": "【功能：Hub 组件目录】按包声明入口筛选，不能根据 ID 前缀判断。"
+        },
+        "search": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "【功能：Hub 组件目录】按包 ID 字面子串搜索"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "description": "【功能：Hub 组件目录】分页起点"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "【功能：Hub 组件目录】有界页大小"
+        }
+      },
+      "required": [
+        "offset",
+        "limit"
+      ]
+    },
     "CompanionContainer": {
       "type": "object",
       "description": "【功能：工具配套容器】工具包作者声明，Worker 读取并创建同一 attempt 的配套服务；多个已选工具的声明必须一致",
@@ -3601,6 +3638,99 @@
         }
       },
       "required": []
+    },
+    "WorkerPageQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：Worker 分页查询】管理页面按节点 ID 和就绪状态查询",
+      "properties": {
+        "search": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "【功能：Worker 分页查询】节点 ID 字面子串"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "all",
+            "ready",
+            "unready",
+            "draining"
+          ],
+          "description": "【功能：Worker 分页查询】按 Server 就绪与排空投影筛选"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807,
+          "description": "【功能：Worker 分页查询】稳定节点 ID 顺序中的分页起点"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "【功能：Worker 分页查询】单页返回上限"
+        }
+      },
+      "required": [
+        "search",
+        "state",
+        "offset",
+        "limit"
+      ]
+    },
+    "WorkerPage": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：Worker 分页查询】有界页面及同一快照的全局汇总",
+      "properties": {
+        "workers": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/WorkerStatus"
+          },
+          "maxItems": 100,
+          "description": "【功能：Worker 分页查询】复用现行节点状态投影"
+        },
+        "next_offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 分页查询】存在后续匹配节点时返回"
+        },
+        "matched_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 分页查询】筛选后的节点总数"
+        },
+        "total_workers": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 分页查询】全部已注册节点数，不受筛选影响"
+        },
+        "ready_workers": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 分页查询】全部节点中当前就绪数"
+        },
+        "missing_heartbeat": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 分页查询】全部节点中尚无心跳数"
+        },
+        "capacity": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 分页查询】全部注册槽位总量，不代表空闲量"
+        }
+      },
+      "required": [
+        "workers",
+        "matched_count",
+        "total_workers",
+        "ready_workers",
+        "missing_heartbeat",
+        "capacity"
+      ]
     },
     "StateEvent": {
       "type": "object",

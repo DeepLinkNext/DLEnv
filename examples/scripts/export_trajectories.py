@@ -7,21 +7,7 @@ from pathlib import Path
 from uenv.bridge import UEnvClient
 from uenv.sdk.hub import HubClient
 from uenv.bridge.client_settings import load_client_settings
-from uenv.bridge.result_export import export_results, iter_run_results
-
-
-def training_results(client, directory):
-    # The trainer saves runs before submission, including batches whose update fails.
-    runs = sorted(directory.glob("run-*.json"))
-    if not runs:
-        raise ValueError("No training batch run files found")
-    seen = set()
-    for path in runs:
-        run_id = json.loads(path.read_text(encoding="utf-8"))["run_id"]
-        if run_id in seen:
-            raise ValueError("Duplicate training run ID")
-        seen.add(run_id)
-        yield from iter_run_results(client, run_id)
+from uenv.bridge.result_export import export_results, training_results
 
 
 def main(argv=None):

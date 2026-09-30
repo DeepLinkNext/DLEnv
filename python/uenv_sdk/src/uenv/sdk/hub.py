@@ -293,6 +293,44 @@ class HubClient:
             raise ValueError("Invalid Hub dataset cursor")
         return page
 
+    def list_packages(self, *, role=None, search="", offset=0, limit=100):
+        """Discover immutable code releases using their declared role, not ID prefixes."""
+        from .package_loader import package_role
+        query = {"search": search, "offset": offset, "limit": limit}
+        if role is not None:
+            query["role"] = role
+        self._registry.validate("HubPackageListQuery", query)
+        page = self._json("/packages/list", query)
+        self._registry.validate("HubReleasePage", page)
+        identities = set()
+        for manifest in page["releases"]:
+            self._registry.validate("PackageManifest", manifest)
+            if role is not None and package_role(manifest) != role:
+                raise ValueError("Hub package role mismatch")
+            identity = manifest["id"], manifest["version"]
+            if identity in identities:
+                raise ValueError("Duplicate Hub package identity")
+            identities.add(identity)
+        if len(page["releases"]) > limit or ("next_offset" in page and (
+                not page["releases"] or page["next_offset"] != offset + len(page["releases"]))):
+            raise ValueError("Invalid Hub package cursor")
+        return page
+
+    def package_sources(self, component):
+        """Read the fixed source artifact; old releases without it are explicit."""
+        from .package_release import SOURCE_MEDIA_TYPE, read_source_archive
+        manifest, resolved = self.package(component)
+        references = [ref for ref in manifest["artifacts"] if ref["media_type"] == SOURCE_MEDIA_TYPE]
+        if len(references) != 1:
+            raise FileNotFoundError("PACKAGE_SOURCE_UNAVAILABLE")
+        reference = references[0]
+        if reference["size_bytes"] > 16 * 1024 * 1024:
+            raise ValueError("PACKAGE_SOURCE_TOO_LARGE")
+        with tempfile.TemporaryDirectory(prefix="uenv-source-read-") as temporary:
+            path = Path(temporary) / "source.zip"
+            self._download({"package": resolved, "artifact": reference}, path)
+            return {"component": resolved, "files": read_source_archive(path)}
+
     def list_releases(self, kind, id, *, offset=0, limit=100):
         query = dict(kind=kind, id=id, offset=offset, limit=limit)
         registry = self._registry

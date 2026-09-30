@@ -16,7 +16,7 @@ class WebBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.client = Mock()
         self.client.__enter__ = Mock(return_value=self.client)
         self.client.__exit__ = Mock(return_value=False)
-        self.client.submit.return_value = {"run_id": "run-a", "episode_ids": ["e1"]}
+        self.client.submit.return_value = {"batch_id": "batch-a", "episode_ids": ["e1"]}
         self.client.list_runs.return_value = {"runs": []}
         self.client.run_status.return_value = {"run_id": "run-a", "counts": []}
         self.client.results.return_value = [

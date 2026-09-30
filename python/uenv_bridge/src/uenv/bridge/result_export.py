@@ -25,20 +25,65 @@ def iter_run_results(client, run_id):
             yield event["result"]
 
 
-def export_results(client, results, output, *, attachments=False):
+def training_run_ids(directory):
+    """Read immutable AgentLoop indices, never caller-provided arbitrary file URLs."""
+    directory = Path(directory)
+    if directory.is_symlink():
+        raise ValueError("INVALID_TRAINING_RUN_DIRECTORY")
+    seen = set()
+    for path in sorted(directory.glob("run-*.json")):
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+            raise ValueError("INVALID_TRAINING_RUN_INDEX")
+        # The existing CLI also accepts ordinal file names. The stored run_id
+        # is the identity; filenames never become result access grants.
+        row = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(row, dict) or set(row) != {"run_id"}
+                or not isinstance(row["run_id"], str) or not 1 <= len(row["run_id"]) <= 256
+                or row["run_id"] in seen):
+            raise ValueError("INVALID_TRAINING_RUN_INDEX")
+        seen.add(row["run_id"])
+        yield row["run_id"]
+
+
+def training_results(client, directory):
+    """Export every indexed training Run through the same authorized result reader."""
+    count = 0
+    for run_id in training_run_ids(directory):
+        count += 1
+        yield from iter_run_results(client, run_id)
+    if not count:
+        raise ValueError("NO_TRAINING_RUN_INDICES")
+
+
+def export_results(client, results, output, *, attachments=False, max_bytes=None):
     """Create a new archive directory. Record partial/failed episodes independently.
 
     O(events + references) work per episode; digest sets only deduplicate within
     that episode, preserve each episode's file-reference checks.
     """
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0):
+        raise ValueError("max_bytes must be a positive integer")
+    used = 0
+
+    def reserve(size):
+        nonlocal used
+        if max_bytes is not None and size > max_bytes - used:
+            raise OverflowError("EXPORT_SIZE_LIMIT")
+        used += size
+
     root = Path(output).absolute()
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     report = {"episodes": [], "exit_code": 0}
 
     def write(path, value):
-        with path.open("x", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            stream.write("\n")
+        encoder = json.JSONEncoder(ensure_ascii=False, indent=2, allow_nan=False)
+        with path.open("xb") as stream:
+            for text in encoder.iterencode(value):
+                chunk = text.encode("utf-8")
+                reserve(len(chunk))
+                stream.write(chunk)
+            reserve(1)
+            stream.write(b"\n")
 
     # Directory names are locally generated; neither remote IDs nor URIs become paths.
     for number, result in enumerate(results):
@@ -55,7 +100,9 @@ def export_results(client, results, output, *, attachments=False):
             write(directory / "manifest.json", manifest)
             with (directory / "events.jsonl").open("x", encoding="utf-8") as stream:
                 for event in events:
-                    stream.write(json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n")
+                    line = json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n"
+                    reserve(len(line.encode("utf-8")))
+                    stream.write(line)
             entry["trajectory_status"] = manifest["trajectory_status"]
             if manifest["trajectory_status"] != "final_complete":
                 report["exit_code"] = 1
@@ -70,6 +117,8 @@ def export_results(client, results, output, *, attachments=False):
                     item = {"reference": reference}
                     entry["files"].append(item)
                     try:
+                        # Refuse oversized downloads before allocating their bytes.
+                        reserve(reference["size_bytes"])
                         data = client.read_result_file(result, reference)
                         if len(data) != reference["size_bytes"] or "sha256:" + hashlib.sha256(data).hexdigest() != reference["digest"]:
                             raise ValueError("Artifact integrity mismatch")
@@ -77,9 +126,13 @@ def export_results(client, results, output, *, attachments=False):
                         with (directory / filename).open("xb") as stream:
                             stream.write(data)
                         item["path"] = filename
+                    except OverflowError:
+                        raise
                     except Exception as error:
                         item["error"] = type(error).__name__
                         report["exit_code"] = 1
+        except OverflowError:
+            raise
         except Exception as error:
             # Do not persist transport exception text that may contain credentials.
             entry["errors"].append(type(error).__name__)
@@ -89,7 +142,9 @@ def export_results(client, results, output, *, attachments=False):
         # Replace only our own index; a partial export retains completed evidence.
         temporary = root / ".index.json.tmp"
         write(temporary, report)
+        previous_size = write_path.stat().st_size if write_path.exists() else 0
         temporary.replace(write_path)
+        used -= previous_size
     if not report["episodes"]:
         write(root / "index.json", report)
     return report

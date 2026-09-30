@@ -1080,6 +1080,16 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .map_err(db_error)
     }
 
+    fn run_spec(&self, run_id: &str) -> Result<Value> {
+        let record: Option<String> = self
+            .db
+            .query_row("SELECT spec FROM runs WHERE run_id=?", [run_id], |row| row.get(0))
+            .optional()
+            .map_err(db_error)?;
+        let spec = record.ok_or_else(|| ControlError::new("RUN_NOT_FOUND"))?;
+        decode(spec)
+    }
+
     fn run_status(&self, run_id: &str) -> Result<Value> {
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         let record: Option<bool> = tx

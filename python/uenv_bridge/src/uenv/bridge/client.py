@@ -554,6 +554,26 @@ class UEnvClient:
             self.registry,
         )
 
+    def run_spec(self, run_id):
+        """Read Server's immutable configuration, also for runs from other clients."""
+        message = self.stub.GetRunSpec(
+            encode({"run_id": run_id}, services_pb2.RunQuery, self.registry),
+            timeout=self.rpc_timeout,
+        )
+        if self.hub is not None:
+            # Resolve only schema-bearing identities before decoding TypedConfig.
+            # No task data is fetched and no configuration is re-expanded.
+            selection = {
+                "dataset_package": decode(message.dataset_package, self.registry),
+                "agent": {"implementation": decode(message.agent.implementation, self.registry)},
+                "tools": [{"implementation": decode(tool.implementation, self.registry)} for tool in message.tools],
+            }
+            self._load_metadata(selection, [])
+        value = decode(message, self.registry)
+        if value["run_id"] != run_id:
+            raise ValueError("Run configuration identity mismatch")
+        return value
+
     def run_status(self, run_id):
         """Return authoritative state counts without downloading trajectories."""
         return decode(

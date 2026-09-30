@@ -3,6 +3,7 @@ import vm from "node:vm";
 import path from "node:path";
 import assert from "node:assert/strict";
 import ts from "typescript";
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const cache = new Map();
@@ -18,6 +19,8 @@ let state = {
 const notices = [];
 const storage = new Map();
 const location = { hash: "#/runs/new?purpose=evaluation" };
+let effectsEnabled = false;
+let effects = [];
 const React = {
   useState(initial) {
     const i = cursor++;
@@ -28,7 +31,25 @@ const React = {
       (v) => (slots[i] = typeof v === "function" ? v(slots[i]) : v),
     ];
   },
-  useEffect() {},
+  useRef(initial) {
+    const i = cursor++;
+    if (!(i in slots)) slots[i] = { current: initial };
+    return slots[i];
+  },
+  useEffect(action, dependencies) {
+    if (!effectsEnabled) return;
+    const i = cursor++,
+      previous = slots[i];
+    if (
+      !previous ||
+      dependencies.some((value, j) => value !== previous.dependencies[j])
+    ) {
+      effects.push(() => {
+        previous?.cleanup?.();
+        slots[i] = { dependencies, cleanup: action() };
+      });
+    }
+  },
   useMemo(fn) {
     return fn();
   },
@@ -88,8 +109,11 @@ function load(name) {
     exports: module.exports,
     require: resolve,
     structuredClone,
+    crypto: { randomUUID },
     URL,
     URLSearchParams,
+    Error,
+    DOMException,
     location,
     localStorage: {
       getItem: (k) => storage.get(k) || null,
@@ -130,9 +154,15 @@ const text = (n) =>
         : "";
 function render(component, props = {}) {
   cursor = 0;
-  return component(props);
+  const tree = component(props);
+  const pending = effects;
+  effects = [];
+  pending.forEach((run) => run());
+  return tree;
 }
 function reset() {
+  for (const slot of slots) slot?.cleanup?.();
+  effects = [];
   slots = [];
   cursor = 0;
 }
@@ -147,240 +177,509 @@ function button(tree, label) {
 function field(tree, label) {
   const n = nodes(
     tree,
-    (n) => n.type === "Field" && n.props.label === label,
+    (n) => n.type === "Field" && n.props?.label === label,
   )[0];
   assert.ok(n, `field ${label}`);
   return n.props.children.props;
 }
 const d = load("domain.ts");
-for (const dataset of d.datasets) {
-  for (const purpose of ["evaluation", "trajectory_collection"]) {
-    const config = d.makeConfig(dataset.id, purpose);
-    assert.equal(d.configErrors(config).length, 0, `${dataset.id} ${purpose}`);
-    assert.ok(d.matchDataset(config, []), `${dataset.id} version and split`);
-  }
-}
-const base = d.makeConfig("gsm8k", "evaluation");
-assert.equal(d.configErrors(base).length, 0);
-for (const malformed of [
-  null,
-  [],
-  { ...base, tools: {} },
-  { ...base, agent: {} },
-  { ...base, backend: {} },
-  { ...base, dataset: { ...base.dataset, sample_ids: {} } },
-])
-  assert.throws(() => d.applyRunConfig(malformed, "evaluation", []));
-assert.throws(() =>
-  d.applyRunConfig(
-    { ...base, purpose: "trajectory_collection" },
-    "evaluation",
-    [],
-  ),
-);
-assert.throws(() =>
-  d.applyRunConfig(
-    { ...base, model: { ...base.model, api_key: "not-a-secret" } },
-    "evaluation",
-    [],
-  ),
-);
-const other = d.makeConfig("pubmedqa", "evaluation");
-assert.equal(d.applyRunConfig(other, "evaluation", []).dataset, "pubmedqa");
 const runs = load("Runs.tsx"),
   resources = load("Resources.tsx"),
   training = load("Training.tsx");
-// Live queries are the default; the retained import flow requires explicit preview.
+let tree;
+const other = d.makeConfig("pubmedqa", "evaluation");
+other.dataset = {
+  id: "pubmedqa-real",
+  revision: "sha256:" + "e".repeat(64),
+  split: "test",
+  subset: "",
+};
+other.agent.implementation = { id: "agents/plain", version: "1.0.0" };
+other.model.model_id = "test-model";
+// The production store has no authority to create tasks, publish or enable nodes.
+context.operate = () => {
+  throw Error("Offline operation path must not be used");
+};
+for (const name of ["setRuns", "setTraining", "setWorkers", "setPublications"])
+  context[name] = () => {
+    throw Error("Business state must come from the backend");
+  };
+context.tokenRevision = 0;
+const runApi = load("api.ts");
+const publishedDataset = {
+  id: "new-live-data",
+  revision: "sha256:" + "d".repeat(64),
+  split: "test",
+  subset: "subset-a",
+};
+const datasetPackage = {
+  id: "datasets/new-live-data",
+  version: "0.1.0",
+  digest: "sha256:" + "c".repeat(64),
+};
+let checkedInputs = [],
+  sentInputs = [],
+  remoteSubmission,
+  finishSubmit;
+runApi.listDatasets = async () => ({
+  datasets: [{ dataset: publishedDataset, sample_count: 8 }],
+});
+runApi.getDatasetManifest = async (selected) => ({
+  dataset: selected,
+  dataset_package: datasetPackage,
+});
+runApi.validateRun = async (run) => {
+  checkedInputs.push(structuredClone(run));
+  return { ...run, run_id: "resolved-preview-id" };
+};
+runApi.getSubmission = async (key) => {
+  if (!remoteSubmission) throw new runApi.ApiError("not found", 404);
+  assert.equal(key, remoteSubmission.id);
+  return remoteSubmission;
+};
+runApi.submitRun = (run, name, key) => {
+  const persisted = JSON.parse(storage.get("uenv-live-run-submission-v1"));
+  assert.equal(
+    persisted.id,
+    key,
+    "identity must be persisted before network submission",
+  );
+  sentInputs.push({ run: structuredClone(run), name, key });
+  remoteSubmission = { id: key, name, state: "submitting", created_at_ms: 1 };
+  return new Promise((resolve) => {
+    finishSubmit = () => {
+      remoteSubmission = {
+        ...remoteSubmission,
+        state: "accepted",
+        run_id: "real-run",
+        receipt: { batch_id: "real-batch", episode_ids: ["real-episode"] },
+      };
+      resolve(remoteSubmission);
+    };
+  });
+};
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+effectsEnabled = true;
 reset();
-let tree = render(resources.Datasets);
-const catalogTabs = nodes(tree, (n) => n.type === "Tabs")[0];
-assert.equal(catalogTabs.props.value, "live");
-assert.equal(nodes(tree, (n) => n.type === "Button" && text(n).includes("导入数据")).length, 0);
-const liveCatalog = nodes(tree, (n) => typeof n.type === "function")[0];
-catalogTabs.props.onChange("preview");
-tree = render(resources.Datasets);
-const previewCatalog = nodes(tree, (n) => typeof n.type === "function")[0];
-assert.ok(previewCatalog);
-assert.notEqual(previewCatalog.type, liveCatalog.type);
-// The existing shallow renderer gives each explicitly rendered component its
-// own hook slots. Render the selected child without exporting test-only symbols.
-reset();
-tree = render(previewCatalog.type, previewCatalog.props);
-button(tree, "导入数据").onClick();
-tree = render(previewCatalog.type, previewCatalog.props);
-const flow = nodes(tree, (n) => n.props?.spec?.title === "准备并发布数据")[0]
-  .props.spec;
-assert.equal(flow.validate(flow.config).length, 0);
-flow.onDone(flow.config);
-assert.ok(state.publications.length > 0);
-const dataset = d.datasetCatalog(state.publications).find((x) => x.publication);
-assert.ok(dataset);
-assert.equal(dataset.splits.length, flow.config.dataset.splits.length);
-const parsed = JSON.parse(JSON.stringify(state.publications));
+tree = render(runs.RunWizard);
+await settle();
+tree = render(runs.RunWizard);
+field(tree, "运行名称").onChange({ target: { value: "Live test" } });
+field(tree, "数据集版本与划分").onChange({
+  target: { value: runApi.datasetKey(publishedDataset) },
+});
+await settle();
+tree = render(runs.RunWizard);
 assert.equal(
-  d.datasetCatalog(parsed).find((x) => x.id === dataset.id).total,
-  dataset.total,
+  field(tree, "数据集版本与划分").value,
+  runApi.datasetKey(publishedDataset),
 );
-// Custom package versions can be selected and enabled without copying source to Workers.
-context.setPublications((items) =>
-  d.mergePublications(items, [
-    {
-      kind: "agent",
-      id: "agents/custom",
-      version: "0.1.0",
-      files: { "agent.py": "original" },
-    },
-    {
-      kind: "tool",
-      id: "tools/custom",
-      version: "0.2.0",
-      files: { "tools.py": "original" },
-    },
-  ]),
-);
-const agent = state.publications.find((r) => r.kind === "agent"),
-  tool = state.publications.find((r) => r.kind === "tool");
-const worker = d.enableResource(d.initialWorkers[0], tool);
-assert.ok(d.hasResource(worker, tool));
-assert.equal(worker.components.at(-1).files, undefined);
-reset();
-tree = render(runs.RunWizard);
-field(tree, "数据集").onChange({ target: { value: dataset.id } });
-tree = render(runs.RunWizard);
-assert.equal(field(tree, "数据集").value, dataset.id);
 button(tree, "下一步").onClick();
 tree = render(runs.RunWizard);
-field(tree, "智能体").onChange({ target: { value: d.resourceKey(agent) } });
+const liveAgent = {
+  id: "agents/custom",
+  version: "0.1.0",
+  digest: "sha256:" + "a".repeat(64),
+};
+const liveTool = {
+  id: "tools/custom",
+  version: "0.2.0",
+  digest: "sha256:" + "b".repeat(64),
+};
+let pickerNode = nodes(tree, (n) => n.props?.label === "选择智能体发布")[0];
+pickerNode.props.onSelect(liveAgent, {
+  entrypoints: { agent: "custom.agent:Runner" },
+});
 tree = render(runs.RunWizard);
-assert.equal(field(tree, "智能体").value, d.resourceKey(agent));
-field(tree, "工具包").onChange({ target: { value: d.resourceKey(tool) } });
+pickerNode = nodes(tree, (n) => n.props?.label === "选择工具包发布")[0];
+pickerNode.props.onSelect(liveTool, {
+  provided_tools: [
+    { implementation: { id: "tools/custom/tools/greet", version: "0.2.0" } },
+  ],
+});
 tree = render(runs.RunWizard);
 field(tree, "包内工具名称").onChange({ target: { value: "greet" } });
 tree = render(runs.RunWizard);
-assert.equal(button(tree, "添加工具").disabled, false);
 button(tree, "添加工具").onClick();
 tree = render(runs.RunWizard);
-const bindings = nodes(
+let bindings = nodes(
   tree,
   (n) => n.type === "ConfigEditor" && n.props.path === "tools",
 )[0].props.value;
 assert.equal(bindings[0].implementation.id, "tools/custom/tools/greet");
-assert.equal(bindings[0].implementation.version, "0.2.0");
-for (let i = 0; i < 3; i++) {
+assert.equal(bindings[0].implementation.digest, liveTool.digest);
+button(tree, "下一步").onClick();
+tree = render(runs.RunWizard);
+let modelEditor = nodes(
+  tree,
+  (n) => n.type === "ConfigEditor" && n.props.path === "model",
+)[0];
+modelEditor.props.onChange({
+  ...modelEditor.props.value,
+  endpoint: "https://model.example/v1",
+  model_id: "test-model",
+  credential_ref: "registered-credential",
+});
+tree = render(runs.RunWizard);
+for (let i = 0; i < 2; i++) {
   button(tree, "下一步").onClick();
   tree = render(runs.RunWizard);
 }
-const submit = nodes(
-  tree,
-  (n) =>
-    n.type === "Button" &&
-    text(n).includes("创建") &&
-    typeof n.props.onClick === "function",
-).at(-1);
-assert.ok(submit);
-assert.ok(!submit.props.disabled);
-submit.props.onClick();
-assert.equal(state.runs[0].dataset, dataset.id);
-assert.equal(state.runs[0].config.agent.implementation.id, agent.id);
 assert.equal(
-  state.runs[0].config.tools[0].implementation.version,
-  tool.version,
+  button(tree, "创建真实运行").disabled,
+  true,
+  "validation is required before submission",
 );
-// Training persists edited UEnv configuration and uses it for later sampling batches.
-reset();
-tree = render(training.TrainingNew);
-let editor = nodes(
-  tree,
-  (n) => n.type === "ConfigEditor" && n.props.value?.purpose === "training",
-)[0];
-const edited = structuredClone(editor.props.value);
-edited.limits.total_timeout_ms = 987654;
-editor.props.onChange(edited);
-tree = render(training.TrainingNew);
-editor = nodes(
-  tree,
-  (n) => n.type === "ConfigEditor" && n.props.value?.purpose === "training",
-)[0];
-editor.props.onChange({ ...edited, purpose: "evaluation" });
-tree = render(training.TrainingNew);
+button(tree, "校验配置与发布版本").onClick();
+await settle();
+tree = render(runs.RunWizard);
+assert.equal(checkedInputs.length, 1);
+assert.equal(button(tree, "创建真实运行").disabled, false);
+const beforeRuns = state.runs.length;
+const createReal = button(tree, "创建真实运行");
+createReal.onClick();
+createReal.onClick();
+await settle();
+tree = render(runs.RunWizard);
 assert.equal(
-  nodes(
-    tree,
-    (n) => n.type === "ConfigEditor" && n.props.value?.purpose === "training",
-  )[0].props.value.purpose,
-  "training",
+  sentInputs.length,
+  1,
+  "double click does not create another identity",
 );
-button(tree, "下一步").onClick();
-tree = render(training.TrainingNew);
-const modelInput = nodes(
-  tree,
-  (n) => n.type === "input" && n.props.value === "???",
-)[0];
-assert.ok(modelInput);
-modelInput.props.onChange({ target: { value: "/models/test" } });
-tree = render(training.TrainingNew);
-button(tree, "下一步").onClick();
-tree = render(training.TrainingNew);
-assert.equal(button(tree, "启动演示训练").disabled, false);
-button(tree, "启动演示训练").onClick();
-assert.equal(state.training[0].runConfig.limits.total_timeout_ms, 987654);
-context.setTraining(JSON.parse(JSON.stringify(state.training)));
-const saved = state.training[0];
+assert.equal(sentInputs[0].run.dataset.revision, publishedDataset.revision);
+assert.equal(sentInputs[0].run.agent.implementation.digest, liveAgent.digest);
+assert.equal(sentInputs[0].run.tools[0].implementation.digest, liveTool.digest);
+assert.equal(sentInputs[0].run.model.credential_ref, "registered-credential");
+assert.equal(
+  state.runs.length,
+  beforeRuns,
+  "the run store must not be modified to simulate acceptance",
+);
+finishSubmit();
+await settle();
+tree = render(runs.RunWizard);
+await settle();
+tree = render(runs.RunWizard);
+assert.ok(button(tree, "查看真实运行"));
+const originalKey = sentInputs[0].key;
 reset();
-tree = render(training.TrainingDetail, { id: saved.id });
-const tabs = nodes(tree, (n) => n.type === "Tabs")[0];
-tabs.props.onChange("runs");
-tree = render(training.TrainingDetail, { id: saved.id });
-button(tree, "演示新增采样批次").onClick();
-assert.equal(state.runs[0].config.limits.total_timeout_ms, 987654);
+tree = render(runs.RunWizard);
+await settle();
+tree = render(runs.RunWizard);
+assert.equal(
+  sentInputs.length,
+  1,
+  "refresh only queries persisted submission status",
+);
+assert.equal(
+  JSON.parse(storage.get("uenv-live-run-submission-v1")).id,
+  originalKey,
+);
+assert.ok(button(tree, "查看真实运行"));
+button(tree, "开始另一条运行").onClick();
+tree = render(runs.RunWizard);
+assert.equal(storage.has("uenv-live-run-submission-v1"), false);
+reset();
+effectsEnabled = false;
 
-// YAML UI applies both config and identity, and leaves prior state intact on rejection.
+// YAML applies a new dataset identity even when it is outside the current page,
+// while shape errors / inline secrets leave the last valid input unchanged.
 location.hash = "#/runs/new?purpose=evaluation";
+effectsEnabled = true;
 reset();
+tree = render(runs.RunWizard);
+await settle();
 tree = render(runs.RunWizard);
 button(tree, "配置 YAML").onClick();
 tree = render(runs.RunWizard);
 let yaml = nodes(tree, (n) => n.type === "YamlView" && n.props.editable)[0];
 yaml.props.onApply(other);
 tree = render(runs.RunWizard);
-assert.equal(field(tree, "数据集").value, "pubmedqa");
+assert.equal(
+  field(tree, "数据集版本与划分").value,
+  runApi.datasetKey(other.dataset),
+);
 yaml = nodes(tree, (n) => n.type === "YamlView" && n.props.editable)[0];
 yaml.props.onApply({ ...other, tools: {} });
 tree = render(runs.RunWizard);
-assert.equal(field(tree, "数据集").value, "pubmedqa");
-assert.ok(notices.at(-1).includes("tools"));
-// Publishing snapshots source and enabling writes real local Worker state.
-const delivery = load("ResourceDelivery.tsx");
-context.setWorkers([d.initialWorkers[0]]);
-const authored = {
-  kind: "dataset",
-  id: "datasets/new-demo",
-  version: "0.1.0",
-  files: { "adapter.py": "before edit" },
+assert.equal(
+  field(tree, "数据集版本与划分").value,
+  runApi.datasetKey(other.dataset),
+);
+assert.ok(text(tree).includes("tools"));
+yaml.props.onApply({
+  ...other,
+  model: { ...other.model, api_key: "never-save-this-secret" },
+});
+tree = render(runs.RunWizard);
+assert.ok(text(tree).includes("credential_ref"));
+assert.ok(
+  !storage.get("uenv-live-run-draft-v1").includes("never-save-this-secret"),
+);
+// Rejected validation must not enable the real submission action.
+runApi.validateRun = async () => {
+  throw new runApi.ApiError("invalid live config", 400);
 };
+for (let i = 0; i < 4; i++) {
+  button(tree, "下一步").onClick();
+  tree = render(runs.RunWizard);
+}
+button(tree, "校验配置与发布版本").onClick();
+await settle();
+tree = render(runs.RunWizard);
+assert.equal(button(tree, "创建真实运行").disabled, true);
+assert.ok(text(tree).includes("invalid live config"));
+reset();
+effectsEnabled = false;
+
+// Publication becomes enableable only after a confirmed Hub result.
+const delivery = load("ResourceDelivery.tsx");
+effectsEnabled = true;
+const authored = {
+  kind: "agent",
+  id: "agents/custom",
+  version: "1.0.0",
+  files: { "agent.py": "original source" },
+};
+let remoteOperation,
+  publishInputs = [],
+  enableInputs = [];
+runApi.publishPackage = async (input, key) => {
+  publishInputs.push({ input: structuredClone(input), key });
+  remoteOperation = {
+    id: key,
+    kind: "package_publish",
+    state: "running",
+    stage: "building",
+    created_at_ms: 1,
+    updated_at_ms: 1,
+  };
+  return remoteOperation;
+};
+runApi.getOperation = async (id) => {
+  assert.equal(id, remoteOperation.id);
+  return remoteOperation;
+};
+runApi.getDeploymentTargets = async () => ({
+  workers: [{ worker_id: "worker-1", node: "one", process_profiles: [] }],
+  server: "http://server",
+  hub: "http://hub",
+});
 reset();
 tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
-field(tree, "样本数（本地演示）").onChange({ target: { value: "23" } });
+const publishButton = button(tree, "构建并发布代码");
+publishButton.onClick();
+publishButton.onClick();
+await settle();
 tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
-button(tree, "发布到 Hub（演示）").onClick();
+await settle();
 tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
-const published = state.publications.find((p) => p.id === authored.id);
-assert.equal(published.data.count, 23);
-authored.files["adapter.py"] = "after edit";
-assert.equal(published.files["adapter.py"], "before edit");
-const picker = nodes(tree, (n) => n.props?.selection?.onChange)[0];
-picker.props.selection.onChange([state.workers[0].id]);
-tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
-assert.equal(button(tree, "在 Worker 启用（演示）").disabled, false);
-button(tree, "在 Worker 启用（演示）").onClick();
-assert.ok(d.hasResource(state.workers[0], published));
-const custom = d
-  .datasetCatalog(state.publications)
-  .find((x) => x.publication?.id === authored.id);
+assert.equal(publishInputs.length, 1);
+assert.equal(publishInputs[0].input.files["agent.py"], "original source");
 assert.equal(
-  d.makeConfig(custom.id, "evaluation", state.publications).dataset.id,
-  published.data.id,
+  nodes(
+    tree,
+    (n) => n.type === "Button" && text(n).includes("启用所选固定版本"),
+  ).length,
+  0,
 );
+remoteOperation = {
+  ...remoteOperation,
+  state: "succeeded",
+  result: { component: liveAgent, role: "agent", published: true },
+};
+const statusNode = nodes(tree, (n) => n.props?.operation)[0];
+statusNode.props.onRefresh();
+tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
+await settle();
+tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
+await settle();
+tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
+await settle();
+tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
+assert.ok(button(tree, "启用所选固定版本").disabled);
+nodes(
+  tree,
+  (n) => n.type === "input" && n.props.type === "checkbox",
+)[0].props.onChange({ target: { checked: true } });
+tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
+runApi.enableResource = async (input, key) => {
+  enableInputs.push(structuredClone(input));
+  return (remoteOperation = {
+    id: key,
+    kind: "resource_enable",
+    state: "running",
+    stage: "applying_configuration",
+    created_at_ms: 1,
+    updated_at_ms: 1,
+  });
+};
+button(tree, "启用所选固定版本").onClick();
+await settle();
+assert.equal(enableInputs.length, 1);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(enableInputs[0].component)),
+  liveAgent,
+);
+assert.deepEqual(Array.from(enableInputs[0].worker_ids), ["worker-1"]);
+reset();
+const partial = {
+  id: "partial-operation",
+  kind: "resource_enable",
+  state: "partial_failed",
+  stage: "finished",
+  created_at_ms: 1,
+  updated_at_ms: 1,
+  result: {
+    workers: [{ worker_id: "worker-1", state: "failed", error: "CONFLICT" }],
+  },
+};
+tree = render(delivery.OperationStatus, { operation: partial, onRefresh() {} });
+assert.ok(text(tree).includes("CONFLICT"));
+assert.ok(button(tree, "核对并重试原操作"));
+
+// Training submits real edited configs once and never declares the Ray job done.
+reset();
+runApi.getTrainingTemplate = async () => structuredClone(d.sources.verl.sync);
+let trainingInputs = [];
+runApi.createTraining = async (input, key) => {
+  trainingInputs.push({ input: structuredClone(input), key });
+  return {
+    id: key,
+    kind: "training",
+    state: "running",
+    stage: "received",
+    created_at_ms: 1,
+    updated_at_ms: 1,
+  };
+};
+location.hash = "#/runs/training/new";
+tree = render(training.TrainingNew);
+await settle();
+tree = render(training.TrainingNew);
+field(tree, "共享模型路径").onChange({ target: { value: "/shared/model" } });
+tree = render(training.TrainingNew);
+let runEditor = nodes(
+  tree,
+  (n) => n.type === "YamlView" && n.props.value?.purpose === "training",
+)[0];
+const updated = structuredClone(runEditor.props.value);
+updated.limits.total_timeout_ms = 987654;
+updated.dataset = publishedDataset;
+updated.agent.implementation = liveAgent;
+runEditor.props.onApply(updated);
+tree = render(training.TrainingNew);
+runEditor = nodes(
+  tree,
+  (n) => n.type === "YamlView" && n.props.value?.purpose === "training",
+)[0];
+runEditor.props.onApply({ ...updated, purpose: "evaluation" });
+tree = render(training.TrainingNew);
+assert.equal(
+  nodes(
+    tree,
+    (n) => n.type === "YamlView" && n.props.value?.purpose === "training",
+  )[0].props.value.purpose,
+  "training",
+);
+const start = button(tree, "启动真实训练");
+start.onClick();
+start.onClick();
+await settle();
+assert.equal(trainingInputs.length, 1);
+assert.equal(trainingInputs[0].input.run.limits.total_timeout_ms, 987654);
+assert.equal(
+  trainingInputs[0].input.trainer.actor_rollout_ref.model.path,
+  "/shared/model",
+);
+assert.ok(location.hash.includes(trainingInputs[0].key));
+reset();
+const pendingTraining = "training-lost-reply";
+storage.set("uenv-pending-training-v1", pendingTraining);
+runApi.getOperation = async (id) => {
+  assert.equal(id, pendingTraining);
+  return {
+    id,
+    kind: "training",
+    state: "unknown",
+    stage: "preparing_and_submitting",
+    created_at_ms: 1,
+    updated_at_ms: 1,
+  };
+};
+tree = render(training.TrainingNew);
+await settle();
+tree = render(training.TrainingNew);
+assert.equal(
+  trainingInputs.length,
+  1,
+  "refresh only reads the original training operation",
+);
+assert.ok(button(tree, "启动真实训练").disabled);
+assert.ok(button(tree, "查看原训练"));
+button(tree, "创建另一份训练（保留原任务）").onClick();
+tree = render(training.TrainingNew);
+assert.equal(storage.has("uenv-pending-training-v1"), false);
+reset();
+const job = {
+  submission_id: "real-training",
+  state: "RUNNING",
+  start_time_ms: 1,
+  end_time_ms: null,
+};
+const detail = {
+  name: "Live training",
+  mode: "sync",
+  run: updated,
+  trainer: d.sources.verl.sync,
+  operation: {
+    id: "real-training",
+    kind: "training",
+    state: "succeeded",
+    stage: "submitted",
+    created_at_ms: 1,
+    updated_at_ms: 1,
+    result: job,
+  },
+  job,
+};
+runApi.getTraining = async () => detail;
+runApi.getTrainingOutput = async () => ({
+  records: [],
+  next_offset: 0,
+  reset: false,
+});
+let stopCalls = [];
+runApi.stopTraining = async (id, flag) => {
+  stopCalls.push({ id, flag });
+  return { ...job, stop_requested: true };
+};
+tree = render(training.TrainingDetail, { id: "real-training" });
+await settle();
+tree = render(training.TrainingDetail, { id: "real-training" });
+await settle();
+tree = render(training.TrainingDetail, { id: "real-training" });
+assert.equal(
+  nodes(tree, (n) => n.type === "Trend").length,
+  0,
+  "missing metrics must not create a chart",
+);
+button(tree, "请求停止").onClick();
+await settle();
+tree = render(training.TrainingDetail, { id: "real-training" });
+assert.deepEqual(stopCalls, [{ id: "real-training", flag: true }]);
+assert.ok(
+  nodes(
+    tree,
+    (n) =>
+      n.type === "Metric" &&
+      n.props.label === "Ray 状态" &&
+      n.props.value === "训练运行中",
+  ).length,
+);
+assert.ok(button(tree, "请求停止").disabled);
+reset();
+effectsEnabled = false;
 console.log(
-  "PASS: malformed YAML rejected; dataset identity synchronized; import completion persisted; published dataset/agent/tool selected and submitted; Worker references stay small; training purpose fixed; training configuration survives serialization and sampling.",
+  "PASS: live task selection, validation, idempotency and refresh; publication waits for Hub; deployment uses fixed identity; training uses real requests, preserves configs and does not fabricate termination or metrics.",
 );
