@@ -46,8 +46,14 @@ struct Tls {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() == 3 && args[1] == "--control-resources" {
-        println!("{}", uenv_worker::bootstrap::control_resources(args[2].parse()?)?);
+    if matches!(args.len(), 3 | 4) && args[1] == "--control-resources" {
+        let capacity = args[2].parse()?;
+        let control = if args.len() == 4 {
+            uenv_worker::bootstrap::control_resources_with_workspace(capacity, args[3].parse()?)?
+        } else {
+            uenv_worker::bootstrap::control_resources(capacity)?
+        };
+        println!("{control}");
         return Ok(());
     }
     let check_config = args.last().is_some_and(|arg| arg == "--check-config");
@@ -83,7 +89,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut raw_config: Value = serde_yaml::from_slice(&bytes)?;
     let capacity = raw_config["capacity"].as_u64().ok_or("Worker capacity must be positive")?;
-    let control = uenv_worker::bootstrap::control_resources(capacity)?;
+    let disk_bytes = raw_config["resource_capacity"]["disk_bytes"]
+        .as_u64()
+        .ok_or("Worker disk capacity must be positive")?;
+    let control = uenv_worker::bootstrap::control_resources_with_workspace(capacity, disk_bytes)?;
     if args.len() >= 4 {
         // Older installed launchers supply a JSON budget. Keep accepting the
         // argument for upgrades; configuration capacity is the current owner.

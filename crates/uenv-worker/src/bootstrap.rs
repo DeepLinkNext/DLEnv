@@ -23,6 +23,22 @@ pub fn control_resources(capacity: u64) -> Result<Value> {
     }))
 }
 
+/// Scoring workspaces are bounded tmpfs mounts. Files written through the
+/// Worker workspace RPC are charged to the daemon's memory cgroup, so reserve
+/// the declared aggregate disk budget there as well as the control baseline.
+pub fn control_resources_with_workspace(capacity: u64, disk_bytes: u64) -> Result<Value> {
+    if disk_bytes == 0 {
+        return Err(ControlError::new("INVALID_WORKER_CAPACITY"));
+    }
+    let mut control = control_resources(capacity)?;
+    let memory = control["memory_bytes"]
+        .as_u64()
+        .and_then(|baseline| baseline.checked_add(disk_bytes))
+        .ok_or_else(|| ControlError::new("INVALID_WORKER_CAPACITY"))?;
+    control["memory_bytes"] = json!(memory);
+    Ok(control)
+}
+
 /// Use the production driver, quotas and cleanup before advertising tutorial.
 pub fn probe_runtime(
     settings: &crate::application::managed_executor::RuntimeSettings,

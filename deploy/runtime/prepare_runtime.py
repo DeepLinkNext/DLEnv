@@ -2,9 +2,11 @@
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -70,6 +72,21 @@ def compile_runtime_bytecode(runtime):
          str(runtime / "lib")],
         env=offline_install_env(), check=True, timeout=300,
     )
+
+
+def make_role_runtime_readable(rootfs, runtime, library):
+    """Publish trusted role code for the unprivileged task identity, independent of umask."""
+    for directory in (rootfs / "opt", rootfs / "opt/uenv"):
+        directory.chmod((stat.S_IMODE(directory.stat().st_mode) | 0o555) & ~0o022)
+    for tree in (runtime, library):
+        for path in itertools.chain((tree,), tree.rglob("*")):
+            if path.is_symlink():
+                continue
+            mode = stat.S_IMODE(path.stat().st_mode)
+            if path.is_dir():
+                path.chmod((mode | 0o555) & ~0o022)
+            elif path.is_file():
+                path.chmod((mode | 0o444) & ~0o022)
 
 
 def locked_requirements(path, openhands=False):
@@ -176,6 +193,7 @@ def prepare(rootfs, archive, digest, wheelhouse, openhands=False, *, requirement
             timeout=60,
         )
         compile_runtime_bytecode(runtime)
+        make_role_runtime_readable(rootfs, runtime, library)
         # Only publish after all offline dependency/import checks pass.
         runtime.rename(base / "runtime")
         library.rename(base / "python")

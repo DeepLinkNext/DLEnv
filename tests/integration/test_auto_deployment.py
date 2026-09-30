@@ -71,7 +71,8 @@ class InstalledDeploymentTests(unittest.TestCase):
                 result = subprocess.run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect",
                     "--property=Delegate=cpu memory pids", "--setenv=UENV_INSTALL_ROOT=" + str(home),
                     str(release / "bin/uenv-worker"), "--config", "-", "--delegate-cgroup",
-                    json.dumps(control_resources(release, {"worker_capacity": config["capacity"]})), "--probe-runtime"], input=json.dumps(config),
+                    json.dumps(control_resources(release, {"worker_capacity": config["capacity"],
+                                                         "resource_capacity": config["resource_capacity"]})), "--probe-runtime"], input=json.dumps(config),
                     text=True, capture_output=True, timeout=240)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("COMPONENT_ROLE_LOAD_FAILED", result.stderr)

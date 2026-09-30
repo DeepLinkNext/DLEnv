@@ -414,7 +414,8 @@ def probe_configuration(home, release, generation, settings):
 
 def control_resources(release, settings):
     # The Worker owns this rule; preflight asks the exact binary being installed.
-    result = run([release / "bin/uenv-worker", "--control-resources", str(settings["worker_capacity"])],
+    result = run([release / "bin/uenv-worker", "--control-resources", str(settings["worker_capacity"]),
+                  str(settings["resource_capacity"]["disk_bytes"])],
                  text=True, capture_output=True, timeout=10)
     return json.loads(result.stdout)
 

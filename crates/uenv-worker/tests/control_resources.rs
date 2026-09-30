@@ -1,4 +1,4 @@
-use uenv_worker::bootstrap::control_resources;
+use uenv_worker::bootstrap::{control_resources, control_resources_with_workspace};
 
 #[test]
 fn control_budget_scales_without_host_sized_thread_pools() {
@@ -11,4 +11,16 @@ fn control_budget_scales_without_host_sized_thread_pools() {
     assert_eq!(control_resources(512).unwrap()["cpu_cores"], 8);
     assert!(control_resources(0).is_err());
     assert!(control_resources(u64::MAX).is_err());
+}
+
+#[test]
+fn scoring_tmpfs_is_reserved_in_the_daemon_budget() {
+    let baseline = control_resources(1).unwrap()["memory_bytes"].as_u64().unwrap();
+    let disk = 32 * 1024 * 1024 * 1024;
+    assert_eq!(
+        control_resources_with_workspace(1, disk).unwrap()["memory_bytes"],
+        baseline + disk
+    );
+    assert!(control_resources_with_workspace(1, 0).is_err());
+    assert!(control_resources_with_workspace(1, u64::MAX).is_err());
 }

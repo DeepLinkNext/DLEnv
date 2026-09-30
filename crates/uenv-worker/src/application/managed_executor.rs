@@ -231,26 +231,60 @@ struct RoleBackend {
 impl Backend for RoleBackend {
     fn open(&mut self, b: &Value, _r: Option<&Value>, internet: bool, ms: u64) -> Result<Value> {
         let started = std::time::Instant::now();
-        let session = self.backend.open(b, self.runtime.as_ref(), internet, ms)?;
         let mut task_bootstrap = self.bootstrap.clone();
-        if let Some(spec) = &self.companion {
-            if self.cancel.is_cancelled() {
-                return Err(ControlError::new("EPISODE_CANCELLED"));
-            }
-            let remaining = ms
-                .checked_sub(started.elapsed().as_millis() as u64)
-                .filter(|n| *n > 0)
-                .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?;
-            let endpoint = self.backend.start_companion(spec, remaining)?;
-            task_bootstrap["tool_services"] = json!(
-                self.companion_tools
-                    .iter()
-                    .map(|name| (name.clone(), endpoint.clone()))
-                    .collect::<BTreeMap<_, _>>()
-            );
-        }
+        let agent_slot = self.slots.get("agent").cloned()
+            .ok_or_else(|| ControlError::new("ROLE_NOT_STARTED"))?;
+        let settings = &self.settings;
+        let companion = &self.companion;
+        let companion_tools = &self.companion_tools;
+        let cancel = &self.cancel;
+        let session = self.backend.open_with_workspace_probe(
+            b, self.runtime.as_ref(), internet, ms,
+            |backend, session_id, remaining| {
+                if cancel.is_cancelled() {
+                    return Err(ControlError::new("EPISODE_CANCELLED"));
+                }
+                task_bootstrap["workspace_session_id"] = json!(session_id);
+                if let Some(spec) = companion {
+                    let endpoint = backend.start_companion(spec, remaining)?;
+                    task_bootstrap["tool_services"] = json!(
+                        companion_tools.iter().map(|name| (name.clone(), endpoint.clone()))
+                            .collect::<BTreeMap<_, _>>()
+                    );
+                }
+                let remaining = ms.checked_sub(started.elapsed().as_millis() as u64)
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?;
+                let mut command = backend.role_command(
+                    "agent", &settings.platform_rootfs,
+                    Path::new(string(&task_bootstrap, "package_directory")?),
+                    &settings.role_arguments("uenv.worker.bootstrap:create_agent")?,
+                    &task_bootstrap.to_string(), remaining,
+                )?;
+                let process = RpcProcess::spawn_with_cancellation(&mut command, cancel.clone())?;
+                let probe = process.call("host.workspace_probe", json!({}),
+                    ms.checked_sub(started.elapsed().as_millis() as u64)
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?);
+                match probe {
+                    Ok(value) if value.as_str() == Some(session_id) => {
+                        *agent_slot.borrow_mut() = Some(process);
+                        Ok(session_id.as_bytes().to_vec())
+                    }
+                    Ok(_) => {
+                        process.close();
+                        Err(ControlError::new("BACKEND_WORKSPACE_NOT_VISIBLE"))
+                    }
+                    Err(error) => {
+                        process.close();
+                        Err(error)
+                    }
+                }
+            },
+        )?;
         let encoded = task_bootstrap.to_string();
         for (role, slot) in &self.slots {
+            if role == "agent" { continue; }
             let mut cmd = if role == "model" {
                 // Only the trusted transport gets model credentials/network.
                 let mut c = self.backend.managed_command(&[
@@ -374,7 +408,9 @@ impl Backend for RoleBackend {
         }
         match request {
             ScoringSandboxRequest::Read { path, offset, .. } => {
-                return Ok(json!({"content": self.backend.scoring_read(path, *offset)?}));
+                let content = self.backend.scoring_read(path, *offset)?;
+                return serde_json::to_value(ScoringFileChunk { content })
+                    .map_err(|_| ControlError::new("WORKSPACE_FILE_LIMIT"));
             }
             ScoringSandboxRequest::Write {
                 path,
