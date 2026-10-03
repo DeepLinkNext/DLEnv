@@ -461,7 +461,8 @@ def test_case_input_generator(n):
         self.assertIn("UserWarning: fatal-warning", score["error"])
 
     def test_scientific_programs_do_not_inherit_host_thread_counts(self):
-        variables = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+        variables = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+                     "TF_ENABLE_ONEDNN_OPTS")
         code = "import os\ndef solve(x):\n    assert all(os.environ[k] == '1' for k in " + repr(variables) + ")\n    return x"
         with patch.dict(os.environ, {key: "64" for key in variables}):
             result = self.evaluate(code, "def test_case_input_generator(n): return range(n)", reference=code)

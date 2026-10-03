@@ -2,20 +2,26 @@ import * as api from "./api";
 
 export interface DatasetGroup {
   id: string;
-  versions: { revision: string; partitions: api.DatasetSummary[] }[];
+  versions: {
+    key: string;
+    id: string;
+    revision: string;
+    partitions: api.DatasetSummary[];
+  }[];
   splits: string[];
 }
 
-// Group only complete catalog metadata, never a single page or similar names.
-// Sample payloads and manifests remain lazy reads in the existing detail view.
+// Immutable fixed references can reuse validated package identities across refreshes.
+const bindings = new Map<string, string>();
 export async function readDatasetCatalog(
   signal: AbortSignal,
+  onProgress?: (
+    groups: DatasetGroup[],
+    resolved: number,
+    total: number,
+  ) => void,
 ): Promise<DatasetGroup[]> {
-  const groups = new Map<string, DatasetGroup>();
-  const versions = new Map<
-    string,
-    Map<string, DatasetGroup["versions"][number]>
-  >();
+  const rows: api.DatasetSummary[] = [];
   const seen = new Set<string>();
   let offset: number | undefined = 0;
   while (offset !== undefined) {
@@ -25,22 +31,74 @@ export async function readDatasetCatalog(
       const key = api.datasetKey(row.dataset);
       if (seen.has(key)) throw Error("目录在读取时发生变化，请刷新重试。");
       seen.add(key);
-      const { id, revision, split } = row.dataset;
-      if (!groups.has(id)) {
-        groups.set(id, { id, versions: [], splits: [] });
-        versions.set(id, new Map());
-      }
-      const group = groups.get(id)!;
-      const releases = versions.get(id)!;
-      if (!releases.has(revision)) {
-        const version = { revision, partitions: [] as api.DatasetSummary[] };
-        releases.set(revision, version);
-        group.versions.push(version);
-      }
-      releases.get(revision)!.partitions.push(row);
-      if (!group.splits.includes(split)) group.splits.push(split);
+      rows.push(row);
     }
     offset = page.next_offset;
+  }
+  const report = () =>
+    onProgress?.(
+      groupRows(rows),
+      rows.filter((row) => bindings.has(api.datasetKey(row.dataset))).length,
+      rows.length,
+    );
+  report();
+  // Resolve explicit package ownership; similar publication names are not evidence.
+  let next = 0;
+  let failed = false;
+  await Promise.all(
+    Array.from({ length: Math.min(4, rows.length) }, async () => {
+      while (next < rows.length && !failed) {
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+        const row = rows[next++];
+        const key = api.datasetKey(row.dataset);
+        if (!bindings.has(key)) {
+          try {
+            const component = await api.getDatasetComponent(
+              row.dataset,
+              signal,
+            );
+            if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+            bindings.set(key, component.id);
+            report();
+          } catch (e) {
+            failed = true;
+            throw e;
+          }
+        }
+      }
+    }),
+  );
+  return groupRows(rows);
+}
+
+function groupRows(rows: api.DatasetSummary[]): DatasetGroup[] {
+  const groups = new Map<string, DatasetGroup>();
+  const versions = new Map<
+    string,
+    Map<string, DatasetGroup["versions"][number]>
+  >();
+  for (const row of rows) {
+    const owner = bindings.get(api.datasetKey(row.dataset)) || row.dataset.id;
+    const { id, revision, split } = row.dataset;
+    if (!groups.has(owner)) {
+      groups.set(owner, { id: owner, versions: [], splits: [] });
+      versions.set(owner, new Map());
+    }
+    const group = groups.get(owner)!;
+    const releases = versions.get(owner)!;
+    const key = JSON.stringify([id, revision]);
+    if (!releases.has(key)) {
+      const version = {
+        key,
+        id,
+        revision,
+        partitions: [] as api.DatasetSummary[],
+      };
+      releases.set(key, version);
+      group.versions.push(version);
+    }
+    releases.get(key)!.partitions.push(row);
+    if (!group.splits.includes(split)) group.splits.push(split);
   }
   return [...groups.values()];
 }

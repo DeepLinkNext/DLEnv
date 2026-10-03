@@ -305,6 +305,9 @@ if __name__ == "__main__":
     for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
                      "TF_NUM_INTRAOP_THREADS", "TF_NUM_INTEROP_THREADS"):
         os.environ[variable] = "1"
+    # CPU Conv2D with channels_first (keras_53) requires the oneDNN kernels.
+    # Apply identically to reference and candidate before TensorFlow imports.
+    os.environ["TF_ENABLE_ONEDNN_OPTS"] = "1"
     request = json.loads(Path(sys.argv[1]).read_text())
     with capture_diagnostics():
         result = main(request)

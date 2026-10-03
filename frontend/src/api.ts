@@ -277,6 +277,9 @@ export async function getDatasetManifest(
   component(manifest.dataset_package);
   return manifest;
 }
+export async function getDatasetComponent(reference: DatasetRef, signal?: AbortSignal): Promise<ResolvedComponent> {
+  return component((await getDatasetManifest(reference, signal)).dataset_package);
+}
 export async function getSamples(
   reference: DatasetRef,
   offset = 0,

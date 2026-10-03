@@ -25,7 +25,7 @@ class Gsm8kPromptTests(unittest.TestCase):
         original = deepcopy(source)
         sample = Gsm8kAdapter().normalize(source)
         env = Gsm8kEnvironment(workspace=None, artifacts=None)
-        expected = question + "\n\nLet's think step by step and output the final answer after ####."
+        expected = question + "\n\nPlease solve this problem step by step. Finish with your calculated answer on a separate final line in this format: #### numeric_answer.\nReplace numeric_answer with the number you calculated for this problem. For example, if the calculated answer were 25, the final line would be: #### 25. That number is only a format example; calculate this problem's own answer.\nUse ####, not \\boxed{}. The final line must contain only ####, one space, and the numeric answer. Do not add units, code, or explanation after it."
         for split in ("train", "test"):
             task = TaskSpec(
                 dataset={"id": "gsm8k", "revision": "sha256:" + "0" * 64,

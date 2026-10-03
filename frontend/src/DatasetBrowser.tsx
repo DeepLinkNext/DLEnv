@@ -48,6 +48,7 @@ export function DatasetBrowser({
   const [catalog, setCatalog] = useState<DatasetGroup[]>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState("");
   const [refreshKey, refresh] = useState(0);
   const [page, setPage] = useState(0);
   const [filter, setFilter] = useState("all");
@@ -57,8 +58,14 @@ export function DatasetBrowser({
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
+    setProgress("");
     setError("");
-    readDatasetCatalog(controller.signal)
+    readDatasetCatalog(controller.signal, (groups, resolved, total) => {
+      if (!controller.signal.aborted) {
+        setCatalog(groups);
+        setProgress(`正在整理版本：${resolved} / ${total}`);
+      }
+    })
       .then((value) => {
         if (!controller.signal.aborted) {
           setCatalog(value);
@@ -79,13 +86,21 @@ export function DatasetBrowser({
       : "unclassified";
   const visible = (catalog || []).filter(
     (group) =>
-      (!exactId || group.id === exactId) &&
-      group.id.toLowerCase().includes(search.toLowerCase()) &&
-      (filter === "all" || categoryOf(group.id) === filter),
+      (!exactId ||
+        group.id === exactId ||
+        group.versions.some((v) => v.id === exactId)) &&
+      [group.id, ...group.versions.map((v) => v.id)].some((id) =>
+        id.toLowerCase().includes(search.toLowerCase()),
+      ) &&
+      (filter === "all" ||
+        group.versions.some((v) => categoryOf(v.id) === filter)),
   );
   const pages = Math.max(1, Math.ceil(visible.length / 20));
   const currentPage = Math.min(page, pages - 1);
-  const current = catalog?.find((group) => group.id === selected);
+  const current = catalog?.find(
+    (group) =>
+      group.id === selected || group.versions.some((v) => v.id === selected),
+  );
   function changeCategory(id: string, value: DatasetCategory) {
     const next = { ...categories, [id]: value };
     try {
@@ -141,7 +156,7 @@ export function DatasetBrowser({
         </div>
         {loading && (
           <p className="padded" role="status">
-            {catalog ? "正在刷新目录…" : "正在读取数据集目录…"}
+            {progress || (catalog ? "正在刷新目录…" : "正在读取数据集目录…")}
           </p>
         )}
         {error && (
@@ -169,9 +184,9 @@ export function DatasetBrowser({
                     .map((group) => (
                       <tr key={group.id}>
                         <td>
-                          <strong>{group.id}</strong>
+                          <strong>{group.id.replace(/^datasets\//, "")}</strong>
                         </td>
-                        <td>{group.versions.length} 个版本</td>
+                        <td>{group.versions.length} 个发布版本</td>
                         <td>
                           <div className="dataset-splits">
                             {group.splits.map((split) => (
@@ -179,7 +194,15 @@ export function DatasetBrowser({
                             ))}
                           </div>
                         </td>
-                        <td>{categoryLabels[categoryOf(group.id)]}</td>
+                        <td>
+                          {[
+                            ...new Set(
+                              group.versions.map((v) => categoryOf(v.id)),
+                            ),
+                          ]
+                            .map((c) => categoryLabels[c])
+                            .join("、")}
+                        </td>
                         <td>
                           <Button onClick={() => setSelected(group.id)}>
                             查看版本与划分
@@ -217,8 +240,8 @@ export function DatasetBrowser({
         <DatasetVersions
           key={current.id}
           group={current}
-          category={categoryOf(current.id)}
-          onCategory={(value) => changeCategory(current.id, value)}
+          categoryOf={categoryOf}
+          onCategory={changeCategory}
           onClose={() => setSelected(undefined)}
         />
       )}
@@ -227,21 +250,21 @@ export function DatasetBrowser({
 }
 function DatasetVersions({
   group,
-  category,
+  categoryOf,
   onCategory,
   onClose,
 }: {
   group: DatasetGroup;
-  category: DatasetCategory;
-  onCategory: (value: DatasetCategory) => void;
+  categoryOf: (id: string) => DatasetCategory;
+  onCategory: (id: string, value: DatasetCategory) => void;
   onClose: () => void;
 }) {
   const [revision, setRevision] = useState(
-    group.versions.length === 1 ? group.versions[0].revision : "",
+    group.versions.length === 1 ? group.versions[0].key : "",
   );
   const [selected, setSelected] = useState<api.DatasetSummary>();
   const { notify } = useStore();
-  const version = group.versions.find((value) => value.revision === revision);
+  const version = group.versions.find((value) => value.key === revision);
   if (selected)
     return (
       <DatasetSheet
@@ -253,7 +276,7 @@ function DatasetVersions({
   return (
     <Modal
       wide
-      title={group.id}
+      title={group.id.replace(/^datasets\//, "")}
       onClose={onClose}
       footer={<Button onClick={onClose}>关闭</Button>}
     >
@@ -270,17 +293,21 @@ function DatasetVersions({
               请选择版本（共 {group.versions.length} 个）
             </option>
             {group.versions.map((value) => (
-              <option key={value.revision} value={value.revision}>
-                {shortRevision(value.revision)}… · {value.partitions.length}{" "}
-                个划分 / 子集
+              <option key={value.key} value={value.key}>
+                {value.id} · {shortRevision(value.revision)}… ·{" "}
+                {value.partitions.length} 个划分 / 子集
               </option>
             ))}
           </select>
         </Field>
         <Field label="列表分类" hint="仅保存在此浏览器，不改变 Hub 发布内容。">
           <select
-            value={category}
-            onChange={(e) => onCategory(e.target.value as DatasetCategory)}
+            disabled={!version}
+            value={version ? categoryOf(version.id) : "unclassified"}
+            onChange={(e) =>
+              version &&
+              onCategory(version.id, e.target.value as DatasetCategory)
+            }
           >
             {Object.entries(categoryLabels).map(([key, label]) => (
               <option key={key} value={key}>
@@ -292,6 +319,10 @@ function DatasetVersions({
       </div>
       {version ? (
         <>
+          <p>
+            <strong>发布名称：</strong>
+            {version.id}
+          </p>
           <div className="dataset-revision">
             <code>{version.revision}</code>
             <Button
@@ -322,7 +353,7 @@ function DatasetVersions({
                 {version.partitions.map((row) => (
                   <tr key={api.datasetKey(row.dataset)}>
                     <td>{row.dataset.split}</td>
-                    <td>{row.dataset.subset || "完整划分"}</td>
+                    <td>{row.dataset.subset || "—"}</td>
                     <td>{number(row.sample_count)}</td>
                     <td>
                       <Button onClick={() => setSelected(row)}>

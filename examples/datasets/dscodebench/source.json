@@ -16,7 +16,26 @@
   },
   "raw_count": 1000,
   "accepted_count": 1000,
-  "companions": [],
+  "companions": [
+    {
+      "path": "20news-bydate.tar.gz",
+      "size_bytes": 14464277,
+      "sha256": "8f1b2514ca22a5ade8fbb9cfa5727df95fa587f4c87b786e15c759fa66d95610",
+      "source_url": "https://ndownloader.figshare.com/files/5975967"
+    },
+    {
+      "path": "imdb.npz",
+      "size_bytes": 17464789,
+      "sha256": "69664113be75683a8fe16e3ed0ab59fda8886cb3cd7ada244f7d9544e4676b9f",
+      "source_url": "https://storage.googleapis.com/tensorflow/tf-keras-datasets/imdb.npz"
+    },
+    {
+      "path": "reuters.npz",
+      "size_bytes": 2110848,
+      "sha256": "d6586e694ee56d7a4e65172e12b3e987c03096cb01eab99753921ef915959916",
+      "source_url": "https://storage.googleapis.com/tensorflow/tf-keras-datasets/reuters.npz"
+    }
+  ],
   "splits": {
     "test": {
       "purpose": "evaluation",

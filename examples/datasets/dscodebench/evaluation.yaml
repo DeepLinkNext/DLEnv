@@ -1,7 +1,7 @@
 # examples/datasets/dscodebench/evaluation.yaml
 purpose: evaluation  # 运行用途：评测、轨迹采集或训练
 dataset:  # 选择已发布的数据；不填写 sample_ids，使用该划分的全部样本
-  id: full-dscodebench  # 本页发布的数据名称；使用其他名称发布时同步修改
+  id: full-dscodebench-repaired  # 本页发布的数据名称；使用其他名称发布时同步修改
   revision: REPLACE_WITH_PUBLISHED_REVISION  # 必填：替换为 uenv data info 返回的 sha256: 前缀及完整摘要
   split: test  # 本次使用的真实数据划分
   subset: ''  # 该划分的子集；没有子集时留空

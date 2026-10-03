@@ -19,7 +19,7 @@ packages/datasets/gsm8k/src/gsm8k/
 
 `Gsm8kAdapter.normalize()` 把 `question` 转为公开的 `instruction`，把 `answer` 中 `####` 后的标准答案交给评分器。同一划分内按读取顺序生成缺失的样本编号。
 
-`Gsm8kEnvironment.reset()` 在原始题目末尾追加 `Let's think step by step and output the final answer after ####.`，作为 user 消息交给 Agent；训练、评测和采集共用此提示，运行配置无需重复指定答案格式。Hub 中的原始题目不变。`score_gsm8k()` 提取最终答案并进行精确数值比较，支持整数、小数与分数。
+`Gsm8kEnvironment.reset()` 在原始题目末尾追加统一格式提示：先推理，最后独立一行写 `#### 数字`，不使用 `\boxed{}`，数字后不加单位或说明；提示中的示例数字不作为本题答案，作为 user 消息交给 Agent；训练、评测和采集共用此提示，运行配置无需重复指定答案格式。Hub 中的原始题目不变。`score_gsm8k()` 提取最终答案并进行精确数值比较，支持整数、小数与分数。
 
 `tools.py` 中的 `add`、`subtract`、`multiply`、`divide` 随 GSM8K 代码包发布。工具只接收整数参数；除法返回精确整数或约分后的分数，除零时返回可供智能体修正的提示。
 
@@ -91,22 +91,22 @@ tools:  # 本次允许智能体使用的工具；空列表表示不提供工具
   - name: add  # 模型调用时使用的工具名
     implementation:
       id: datasets/gsm8k/tools/add  # 随 GSM8K 代码包发布的工具
-      version: 1.0.5  # 与已发布的 GSM8K 工具版本一致
+      version: 1.0.7  # 与本示例发布的 GSM8K 工具版本一致
     config: {}  # 该工具无需额外配置
   - name: subtract  # 模型调用时使用的工具名
     implementation:
       id: datasets/gsm8k/tools/subtract  # 随 GSM8K 代码包发布的工具
-      version: 1.0.5  # 与已发布的 GSM8K 工具版本一致
+      version: 1.0.7  # 与本示例发布的 GSM8K 工具版本一致
     config: {}  # 该工具无需额外配置
   - name: multiply  # 模型调用时使用的工具名
     implementation:
       id: datasets/gsm8k/tools/multiply  # 随 GSM8K 代码包发布的工具
-      version: 1.0.5  # 与已发布的 GSM8K 工具版本一致
+      version: 1.0.7  # 与本示例发布的 GSM8K 工具版本一致
     config: {}  # 该工具无需额外配置
   - name: divide  # 模型调用时使用的工具名
     implementation:
       id: datasets/gsm8k/tools/divide  # 随 GSM8K 代码包发布的工具
-      version: 1.0.5  # 与已发布的 GSM8K 工具版本一致
+      version: 1.0.7  # 与本示例发布的 GSM8K 工具版本一致
     config: {}  # 该工具无需额外配置
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: true  # true 启用评分；false 只采集轨迹
@@ -166,22 +166,22 @@ tools:  # 本次允许智能体使用的工具；空列表表示不提供工具
   - name: add  # 模型调用时使用的工具名
     implementation:
       id: datasets/gsm8k/tools/add  # 随 GSM8K 代码包发布的工具
-      version: 1.0.5  # 与已发布的 GSM8K 工具版本一致
+      version: 1.0.7  # 与本示例发布的 GSM8K 工具版本一致
     config: {}  # 该工具无需额外配置
   - name: subtract  # 模型调用时使用的工具名
     implementation:
       id: datasets/gsm8k/tools/subtract  # 随 GSM8K 代码包发布的工具
-      version: 1.0.5  # 与已发布的 GSM8K 工具版本一致
+      version: 1.0.7  # 与本示例发布的 GSM8K 工具版本一致
     config: {}  # 该工具无需额外配置
   - name: multiply  # 模型调用时使用的工具名
     implementation:
       id: datasets/gsm8k/tools/multiply  # 随 GSM8K 代码包发布的工具
-      version: 1.0.5  # 与已发布的 GSM8K 工具版本一致
+      version: 1.0.7  # 与本示例发布的 GSM8K 工具版本一致
     config: {}  # 该工具无需额外配置
   - name: divide  # 模型调用时使用的工具名
     implementation:
       id: datasets/gsm8k/tools/divide  # 随 GSM8K 代码包发布的工具
-      version: 1.0.5  # 与已发布的 GSM8K 工具版本一致
+      version: 1.0.7  # 与本示例发布的 GSM8K 工具版本一致
     config: {}  # 该工具无需额外配置
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: false  # true 启用评分；false 只采集轨迹

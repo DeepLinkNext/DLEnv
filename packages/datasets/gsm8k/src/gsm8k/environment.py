@@ -18,5 +18,5 @@ class Gsm8kEnvironment(Environment):
         # 不修改公开输入或私有答案；通用 Agent 的 system_prompt 无需重复格式要求。
         return Observation(
             input_data.instruction
-            + "\n\nLet's think step by step and output the final answer after ####."
+            + "\n\nPlease solve this problem step by step. Finish with your calculated answer on a separate final line in this format: #### numeric_answer.\nReplace numeric_answer with the number you calculated for this problem. For example, if the calculated answer were 25, the final line would be: #### 25. That number is only a format example; calculate this problem's own answer.\nUse ####, not \\boxed{}. The final line must contain only ####, one space, and the numeric answer. Do not add units, code, or explanation after it."
         )

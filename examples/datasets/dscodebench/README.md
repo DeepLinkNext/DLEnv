@@ -27,10 +27,17 @@ packages/datasets/dscodebench/src/dscodebench/
 以下命令在发行包根目录运行：
 
 ```bash
-python3 examples/datasets/download.py --name dscodebench --output ./dscodebench-data
+python3 examples/datasets/download.py --name dscodebench --output ./dscodebench-raw
+# 准备离线科学库资源需要匹配评分环境的 scikit-learn 版本
+python3 -m pip install scikit-learn==1.6.1
+python3 packages/datasets/dscodebench/src/dscodebench/prepare_source.py --source ./dscodebench-raw --output ./dscodebench-data
 ```
 
 数据来源：[官方页面](https://github.com/ShuyinOuyang/DSCodeBench)。原始输入 1,000 条，当前支持 1,000 条。文件清单及摘要位于 `examples/datasets/dscodebench/source.json`。
+
+本示例发布明确标记的**源数据修正版**，不是未经修改的官方基准。`prepare_source.py` 校验固定原始摘要，保留完整 1,000 条记录和公开题目，并修正三处源材料：pandas_43 的 XGBoost 特征数、sklearn_71 的聚类输入有效域、matplotlib_104 的参考绘图文件输出。测试数量仍为 200，种子仍为 42；输出的 `provenance.json` 记录逐项变更摘要。已有目录不会被覆盖，原始下载文件保留在 `dscodebench-raw`。
+
+20 Newsgroups、IMDB 和 Reuters 资源由同一下载入口校验后装配为私有评分附件；发布继续使用 SDK 的资源上传和摘要校验。评分环境仍需科学库运行时；1.0.11 的评分子进程在导入 TensorFlow 前统一启用 CPU oneDNN，以支持 `channels_first` 卷积。准备成功只表示数据可供发布，不代表已完成模型评测。
 
 | 划分 | 子集 | 用途 | 完整样本数 |
 |---|---|---|---:|
@@ -43,7 +50,7 @@ uenv package publish packages/datasets/dscodebench --output dscodebench-package.
 uenv data publish ./dscodebench-data --package dscodebench-package.json
 ```
 
-发布后通过 `uenv data info full-dscodebench` 查看实际 revision。通用字段和发布规则见[发布代码和数据](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#发布代码和数据)。
+发布后通过 `uenv data info full-dscodebench-repaired` 查看实际 revision。通用字段和发布规则见[发布代码和数据](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#发布代码和数据)。
 
 按[Worker 配置说明](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#在-worker-上启用并验证)在 Worker 上启用已发布数据。运行步骤见[运行评测](../../../docs/user/03-配置与运行任务/3.2-运行评测.md)。
 
@@ -59,7 +66,7 @@ uenv data publish ./dscodebench-data --package dscodebench-package.json
 # examples/datasets/dscodebench/evaluation.yaml
 purpose: evaluation  # 运行用途：评测、轨迹采集或训练
 dataset:  # 选择已发布的数据；不填写 sample_ids，使用该划分的全部样本
-  id: full-dscodebench  # 本页发布的数据名称；使用其他名称发布时同步修改
+  id: full-dscodebench-repaired  # 本页发布的数据名称；使用其他名称发布时同步修改
   revision: REPLACE_WITH_PUBLISHED_REVISION  # 必填：替换为 uenv data info 返回的 sha256: 前缀及完整摘要
   split: test  # 本次使用的真实数据划分
   subset: ''  # 该划分的子集；没有子集时留空
@@ -114,7 +121,7 @@ trajectory_retention_days: 7  # 结果首次接纳后，Server 保存轨迹的�
 # examples/datasets/dscodebench/collection.yaml
 purpose: trajectory_collection  # 运行用途：评测、轨迹采集或训练
 dataset:  # 选择已发布的数据；不填写 sample_ids，使用该划分的全部样本
-  id: full-dscodebench  # 本页发布的数据名称；使用其他名称发布时同步修改
+  id: full-dscodebench-repaired  # 本页发布的数据名称；使用其他名称发布时同步修改
   revision: REPLACE_WITH_PUBLISHED_REVISION  # 必填：替换为 uenv data info 返回的 sha256: 前缀及完整摘要
   split: test  # 本次使用的真实数据划分
   subset: ''  # 该划分的子集；没有子集时留空
