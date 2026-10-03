@@ -15,15 +15,27 @@ pub fn preparation() -> Arc<PrewarmManager> {
         location: InstalledPackage {
             component: release.manifest["dataset_package"].clone(),
             directory: "/unused".into(),
-            native_profiles: Default::default(),
+            native_profiles: std::collections::BTreeSet::from(["native".into()]),
         },
         manifest: json!({"provided_tools":[]}),
         tools: vec![],
     };
     let mut datasets = uenv_common::dataset_catalog::DatasetCatalog::default();
+    let mut selection = release.manifest["dataset"].clone();
+    selection["process_profiles"] = json!(["native"]);
     datasets.insert(release, &schema).unwrap();
-    let settings:RuntimeSettings=serde_json::from_value(json!({"python":"/unused","role_python":"/unused","platform_rootfs":"/unused","session_directory":"/unused","process_profiles":{}})).unwrap();
-    let manager = Arc::new(PrewarmManager::new(settings, &datasets, &[package], &[]).unwrap());
+    // This fixture exercises coordination only; it never launches a process.
+    let mut settings: RuntimeSettings = serde_json::from_value(json!({
+        "python":"/unused", "role_python":"/unused", "platform_rootfs":"/unused",
+        "session_directory":"/unused", "default_process_profile":"native",
+        "process_profiles":{"native":{
+            "rootfs":"/", "bubblewrap":std::env::current_exe().unwrap(), "cgroup_parent":"/"
+        }}
+    })).unwrap();
+    settings.dataset_selections.push(serde_json::from_value(selection).unwrap());
+    let manager = Arc::new(PrewarmManager::new(
+        settings, &datasets, &[package], &["backends/process".into()]
+    ).unwrap());
     manager
         .prepare(&std::sync::atomic::AtomicBool::new(false))
         .unwrap();
