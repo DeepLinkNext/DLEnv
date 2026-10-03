@@ -43,6 +43,46 @@ mod tests {
     }
 
     #[test]
+    fn process_profiles_follow_exact_data_publications_and_reject_ambiguity() {
+        let mut settings: super::super::managed_executor::RuntimeSettings =
+            serde_json::from_value(json!({
+                "python":"/python", "role_python":"/python", "platform_rootfs":"/rootfs",
+                "session_directory":"/sessions", "default_process_profile":"tutorial",
+                "process_profiles":{
+                    "tutorial":{"rootfs":"/tutorial","bubblewrap":"/bwrap","cgroup_parent":"/cgroup"},
+                    "scientific":{"rootfs":"/scientific","bubblewrap":"/bwrap","cgroup_parent":"/cgroup"},
+                    "tensorflow":{"rootfs":"/tensorflow","bubblewrap":"/bwrap","cgroup_parent":"/cgroup"}
+                }
+            })).unwrap();
+        let data = json!({"id":"same-package", "revision":"one", "split":"test", "subset":""});
+        let mut other = data.clone();
+        other["revision"] = json!("two");
+        for (dataset, profile) in [(&data, "scientific"), (&other, "tensorflow")] {
+            let mut selection = dataset.clone();
+            selection["process_profiles"] = json!([profile]);
+            settings.dataset_selections.push(serde_json::from_value(selection).unwrap());
+        }
+        for (dataset, expected) in [(&data, "scientific"), (&other, "tensorflow")] {
+            let plan = json!({"backend":{"implementation":{"id":"backends/process"}}, "task":{"dataset":dataset}});
+            match engine(&settings, &plan).unwrap() {
+                Engine::Process { profile_id, rootfs, .. } => {
+                    assert_eq!(profile_id, expected);
+                    assert_eq!(rootfs, std::path::PathBuf::from(format!("/{expected}")));
+                }
+                _ => panic!("expected process"),
+            }
+        }
+        settings.dataset_selections[0].process_profiles.insert("tensorflow".into());
+        assert_eq!(settings.dataset_process(&data).err().unwrap().code, "AMBIGUOUS_PROCESS_PROFILE");
+        settings.dataset_selections[0].process_profiles.insert("tutorial".into());
+        assert_eq!(settings.dataset_process(&data).unwrap().0, "tutorial");
+        settings.dataset_selections[0].process_profiles.clear();
+        assert_eq!(settings.dataset_process(&data).err().unwrap().code, "NATIVE_PROFILE_NOT_VERIFIED");
+        settings.dataset_selections[0].process_profiles.insert("not-installed".into());
+        assert_eq!(settings.dataset_process(&data).err().unwrap().code, "PROCESS_PROFILE_NOT_INSTALLED");
+    }
+
+    #[test]
     fn readiness_key_matches_python_contract_vector() {
         assert_eq!(
             preparation_key("backends/docker", &image('a')).unwrap(),
@@ -144,7 +184,11 @@ use uenv_runtime::backends::{Engine, HostIsolation};
 pub fn engine(settings: &super::managed_executor::RuntimeSettings, plan: &Value) -> Result<Engine> {
     match string(&plan["backend"]["implementation"], "id")? {
         "backends/process" => {
-            let (id, p) = settings.default_process()?;
+            let (id, p) = if let Some(dataset) = plan["task"].get("dataset") {
+                settings.dataset_process(dataset)?
+            } else {
+                settings.default_process()?
+            };
             Ok(Engine::Process {
                 profile_id: id.into(),
                 rootfs: p.rootfs.clone(),

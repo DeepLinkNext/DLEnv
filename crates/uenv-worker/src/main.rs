@@ -174,6 +174,7 @@ async fn serve(mut config: Config, health_check: bool, check_config: bool, probe
             return Err("Dataset selects an undefined Process profile".into());
         }
     }
+    config.runtime.dataset_selections = config.components.datasets.clone();
     if check_config {
         if config.capacity == 0 {
             return Err("Worker capacity must be positive".into());

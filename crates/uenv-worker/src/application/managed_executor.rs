@@ -60,6 +60,9 @@ pub struct RuntimeSettings {
     /// Derived from selected, verified package manifests at startup.
     #[serde(skip)]
     pub component_packages: Vec<InstalledPackage>,
+    /// Exact data selections from the deployment, not package-wide profile unions.
+    #[serde(skip)]
+    pub dataset_selections: Vec<uenv_common::catalog_loader::DatasetSelection>,
     pub model_credentials_file: Option<PathBuf>,
     #[serde(default)]
     pub prepared_images: Vec<uenv_runtime::images::PreparedImage>,
@@ -558,6 +561,10 @@ impl AttemptExecutor for ManagedExecutor {
                 },
             );
         }
+        let process_profile = match &engine {
+            Engine::Process { profile_id, .. } => Some(profile_id.clone()),
+            _ => None,
+        };
         let backend = LinuxBackend::for_attempt(engine, &self.settings.session_directory, plan)?
             .with_image_archives(self.settings.prepared_images.clone());
         let mut backend = RoleBackend {
@@ -578,7 +585,7 @@ impl AttemptExecutor for ManagedExecutor {
                 plan,
                 &dataset_package.manifest,
                 &dataset_package.location.native_profiles,
-                self.settings.default_process_profile.as_deref(),
+                process_profile.as_deref(),
             )?,
         };
         let mut agent = roles["agent"].clone();
@@ -617,6 +624,38 @@ impl ManagedExecutor {
 }
 
 impl RuntimeSettings {
+    pub fn selected_dataset(&self, dataset: &Value)
+        -> Option<&uenv_common::catalog_loader::DatasetSelection>
+    {
+        self.dataset_selections.iter().find(|entry| {
+            dataset["id"].as_str() == Some(entry.id.as_str())
+                && dataset["revision"].as_str() == Some(entry.revision.as_str())
+                && dataset["split"].as_str() == Some(entry.split.as_str())
+                && dataset["subset"].as_str() == Some(entry.subset.as_str())
+        })
+    }
+
+    /// Prefer a verified default; otherwise require one exact publication profile.
+    pub fn dataset_process(&self, dataset: &Value) -> Result<(&str, &ProcessProfile)> {
+        let selected = self.selected_dataset(dataset)
+            .ok_or_else(|| ControlError::new("DATASET_NOT_INSTALLED"))?;
+        if self.default_process_profile.as_ref()
+            .is_some_and(|id| selected.process_profiles.contains(id))
+        {
+            return self.default_process();
+        }
+        if selected.process_profiles.is_empty() {
+            return Err(ControlError::new("NATIVE_PROFILE_NOT_VERIFIED"));
+        }
+        if selected.process_profiles.len() != 1 {
+            return Err(ControlError::new("AMBIGUOUS_PROCESS_PROFILE"));
+        }
+        let id = selected.process_profiles.iter().next().unwrap();
+        self.process_profiles.get_key_value(id)
+            .map(|(id, profile)| (id.as_str(), profile))
+            .ok_or_else(|| ControlError::new("PROCESS_PROFILE_NOT_INSTALLED"))
+    }
+
     pub fn default_process(&self) -> Result<(&str, &ProcessProfile)> {
         let id = self
             .default_process_profile

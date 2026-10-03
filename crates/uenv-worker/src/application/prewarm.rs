@@ -27,6 +27,48 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     #[test]
+    fn mixed_worker_prepares_container_samples_and_keeps_native_data_imageless() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("engine");
+        std::fs::write(&executable, "#!/bin/sh\necho linux/amd64\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut settings: RuntimeSettings = serde_json::from_value(json!({
+            "python":"/unused", "role_python":"/unused", "platform_rootfs":root.path(),
+            "session_directory":root.path(), "default_process_profile":"native",
+            "process_profiles":{"native":{"rootfs":root.path(),"bubblewrap":executable,"cgroup_parent":root.path()}},
+            "podman":{"executable":executable,"bubblewrap":executable,"cgroup_parent":root.path()}
+        })).unwrap();
+        let native: uenv_common::dataset_catalog::DatasetRelease = serde_json::from_str(
+            include_str!("../../../../tests/fixtures/contracts/episodes/gsm8k/dataset_release.json")
+        ).unwrap();
+        let mut selection = native.manifest["dataset"].clone();
+        selection["process_profiles"] = json!(["native"]);
+        settings.dataset_selections.push(serde_json::from_value(selection).unwrap());
+        let mut container = native.clone();
+        container.manifest["dataset"]["id"] = json!("container-data");
+        container.execution_index["samples"][0]["runtime"] = json!({"image":format!("repo/task@sha256:{:064x}",1)});
+        container.manifest["execution_index"]["digest"] = json!(uenv_contracts::digest(&container.execution_index).unwrap());
+        container.manifest["execution_index"]["size_bytes"] = json!(uenv_contracts::canonical_bytes(&container.execution_index).unwrap().len());
+        let package = VerifiedPackage {
+            location: super::super::package_installation::InstalledPackage {
+                component:native.manifest["dataset_package"].clone(), directory:"/unused".into(),
+                native_profiles:std::collections::BTreeSet::from(["native".into()]),
+            }, manifest:json!({"provided_tools":[]}), tools:vec![],
+        };
+        let mut datasets = DatasetCatalog::default();
+        datasets.insert(native, &uenv_contracts::ContractSchema::bundled()).unwrap();
+        datasets.insert(container, &uenv_contracts::ContractSchema::bundled()).unwrap();
+        let backends = ["backends/process".into(), "backends/podman".into()];
+        let manager = PrewarmManager::new(settings.clone(), &datasets, std::slice::from_ref(&package), &backends).unwrap();
+        assert_eq!(manager.targets.len(), 1);
+        manager.prepare(&AtomicBool::new(false)).unwrap();
+        assert!(manager.is_ready());
+        settings.dataset_selections.clear();
+        assert_eq!(PrewarmManager::new(settings, &datasets, &[package], &backends).err().unwrap().code,
+            "DATASET_SAMPLE_IMAGE_REQUIRED");
+    }
+
+    #[test]
     fn all_images_are_prepared_without_512_truncation_and_eviction_withdraws_readiness() {
         let root = tempfile::tempdir().unwrap();
         let script = root.path().join("engine");
@@ -145,19 +187,30 @@ impl PrewarmManager {
                 .iter()
                 .find(|p| p.location.component == release.manifest["dataset_package"])
                 .ok_or_else(|| ControlError::new("DATASET_PACKAGE_NOT_INSTALLED"))?;
-            for backend in backends {
-                if backend == "backends/process" {
-                    let (id, _) = settings.default_process()?;
-                    if !package.location.native_profiles.contains(id) {
-                        return Err(ControlError::new("NATIVE_PROFILE_NOT_VERIFIED"));
+            let dataset = &release.manifest["dataset"];
+            let native = backends.iter().any(|id| id == "backends/process")
+                && settings.selected_dataset(dataset)
+                    .is_some_and(|entry| !entry.process_profiles.is_empty());
+            if native {
+                let (id, _) = settings.dataset_process(dataset)?;
+                if !package.location.native_profiles.contains(id) {
+                    return Err(ControlError::new("NATIVE_PROFILE_NOT_VERIFIED"));
+                }
+            }
+            let containers = backends.iter()
+                .filter(|id| id.as_str() != "backends/process")
+                .collect::<Vec<_>>();
+            for entry in release.execution_index["samples"].as_array().unwrap() {
+                let runtime = entry.get("runtime").or_else(|| package.manifest.get("runtime"));
+                if let Some(image) = runtime.and_then(|r| r["image"].as_str()) {
+                    if containers.is_empty() && !native {
+                        return Err(ControlError::new("CONTAINER_RUNTIME_NOT_INSTALLED"));
                     }
-                } else {
-                    for entry in release.execution_index["samples"].as_array().unwrap() {
-                        let image = entry["runtime"]["image"]
-                            .as_str()
-                            .ok_or_else(|| ControlError::new("DATASET_SAMPLE_IMAGE_REQUIRED"))?;
+                    for backend in &containers {
                         require(backend, image);
                     }
+                } else if !native {
+                    return Err(ControlError::new("DATASET_SAMPLE_IMAGE_REQUIRED"));
                 }
             }
         }
