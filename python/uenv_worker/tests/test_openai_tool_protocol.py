@@ -3,13 +3,21 @@
 from copy import deepcopy
 import io
 import json
+import os
 from pathlib import Path
+import shutil
+import ssl
+import subprocess
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from uenv.sdk import SchemaRegistry
 from uenv.worker.openai_model_provider import OpenAIModelProvider
+from uenv.worker.rpc import RpcError
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -89,6 +97,52 @@ class OpenAIToolProtocolTests(unittest.TestCase):
                     self.assertEqual(incomplete["raw_response"]["choices"][0]["message"], message)
                 else:
                     self.assertNotIn("raw_response", incomplete)
+
+    @unittest.skipUnless(shutil.which("openssl"), "real TLS test requires openssl")
+    def test_deployment_ca_is_trusted_and_other_ca_is_rejected(self):
+        # Exercise urllib and hostname/certificate verification, not a mocked
+        # SSLContext: a trainer's private HTTPS gateway needs the same CA that
+        # the SDK uses, while unrelated certificates must still be rejected.
+        response = json.dumps(dict(model=self.command["model"]["model_id"],
+            choices=[dict(message=dict(content="166"), finish_reason="stop")],
+            usage=dict(completion_tokens=1))).encode()
+        calls = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                calls.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(response)
+            def log_message(self, *args):
+                pass
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("trusted", "other"):
+                subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost",
+                    "-keyout", str(root / (name + ".key")),
+                    "-out", str(root / (name + ".crt"))], check=True,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(root / "trusted.crt", root / "trusted.key")
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.command["model"]["endpoint"] = f"https://localhost:{server.server_port}/v1"
+            try:
+                with patch.dict(os.environ, UENV_CA_CERT=str(root / "trusted.crt")):
+                    result = self.provider.generate(self.command)
+                    self.assertEqual(result["response"], [dict(kind="text", text="166")])
+                with patch.dict(os.environ, UENV_CA_CERT=str(root / "other.crt")):
+                    with self.assertRaisesRegex(RpcError, "MODEL_TRANSPORT_ERROR"):
+                        self.provider.generate(self.command)
+                self.assertEqual(len(calls), 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
 
 
 if __name__ == "__main__":

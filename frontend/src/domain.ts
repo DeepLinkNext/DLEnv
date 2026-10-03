@@ -1,4 +1,6 @@
+import type * as api from "./api";
 import source from "./generated/source.json";
+import type { Json, JsonObject } from "./api";
 // Dynamic configuration is confined to editors/imports; documents retain the source YAML shape.
 export type Config = Record<string, any>;
 export const sources = source as unknown as {
@@ -13,6 +15,36 @@ export const sources = source as unknown as {
   openhandsNativeTools: string[];
 };
 export type Purpose = "evaluation" | "trajectory_collection" | "training";
+
+export function runDisplay(config: JsonObject) {
+  const object = (value: Json | undefined): JsonObject =>
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? value
+      : {};
+  const text = (value: Json | undefined) =>
+    typeof value === "string" ? value : "";
+  const purposes: Record<Purpose, string> = {
+    training: "训练",
+    evaluation: "评测",
+    trajectory_collection: "轨迹采集",
+  };
+  const purpose = text(config.purpose),
+    dataset = object(config.dataset),
+    component = object(config.dataset_package);
+  return {
+    purpose: Object.hasOwn(purposes, purpose)
+      ? purposes[purpose as Purpose]
+      : "未记录类型",
+    dataset: text(dataset.id) || text(component.id) || "未记录数据集",
+    datasetDetail: text(dataset.id)
+      ? [text(dataset.split), text(dataset.subset), text(dataset.revision)]
+          .filter(Boolean)
+          .join(" · ")
+      : text(component.id)
+        ? `数据集包 · ${text(component.version) || "版本未记录"}`
+        : "",
+  };
+}
 
 // These are editing templates, not a catalogue of published data or deployed code.
 // The live wizard replaces identities with Hub selections before SDK validation.
@@ -55,7 +87,7 @@ export function makeConfig(
 
 export const stateNames: Record<string, string> = {
   queued: "排队中",
-  dispatched: "执行中",
+  dispatched: "已派发",
   completed: "已完成",
   failed: "执行失败",
   cancel_requested: "取消中",
@@ -167,4 +199,68 @@ export function configShapeErrors(c: unknown): string[] {
   )
     errors.push("每个工具必须包含名称、实现 ID、版本和配置对象");
   return errors;
+}
+
+export function trainingStatus(detail?: api.TrainingDetails) {
+  if (detail?.status_error)
+    return { status: "unknown", statusLabel: "状态待确认" };
+  if (detail?.job) {
+    if (
+      detail.job.stop_requested &&
+      ["PENDING", "RUNNING"].includes(detail.job.state)
+    )
+      return { status: "cancel_requested", statusLabel: "停止中" };
+    const states = {
+      PENDING: ["queued", "排队中"],
+      RUNNING: ["dispatched", "训练中"],
+      SUCCEEDED: ["completed", "已完成"],
+      FAILED: ["failed", "训练失败"],
+      STOPPED: ["cancelled", "已停止"],
+    };
+    const [status, statusLabel] = states[detail.job.state];
+    return { status, statusLabel };
+  }
+  const state = detail?.operation.state;
+  if (state === "running")
+    return { status: "queued", statusLabel: "准备与提交中" };
+  if (state === "failed" || state === "partial_failed")
+    return { status: "failed", statusLabel: "提交失败" };
+  return { status: "unknown", statusLabel: "状态待确认" };
+}
+export function summarizeResults(events: api.ResultEvent[], purpose: string) {
+  // Retried episodes are counted once, using their latest saved result.
+  const latest = new Map<string, api.EpisodeResult>();
+  for (const event of [...events].sort((a, b) => a.sequence - b.sequence))
+    latest.set(event.result.episode_id, event.result);
+  const values = [...latest.values()];
+  const scored = values.filter((r) => r.score?.status === "ok");
+  const judged = scored.filter((r) => r.score?.success !== undefined);
+  const passed = judged.filter((r) => r.score?.success === true).length;
+  const abnormal = values.filter(
+    (r) => r.score && r.score.status !== "ok",
+  ).length;
+  const unscored = values.filter((r) => !r.score).length;
+  const time = values.length
+    ? Math.max(...values.map((r) => r.finished_at_ms))
+    : undefined;
+  const outcome =
+    purpose === "trajectory_collection"
+      ? `已保存 ${values.filter((r) => r.trajectory_ref).length} 条轨迹`
+      : judged.length
+        ? `评分通过 ${passed} / ${judged.length}`
+        : scored.length
+          ? `已评分 ${scored.length} 条`
+          : "暂无正常评分";
+  const detail = values.length
+    ? `正常评分 ${scored.length} · 评分异常 ${abnormal} · 未评分 ${unscored}`
+    : "尚无已保存结果";
+  // A published data identity may be recovered from actual results, never
+  // inferred from a code-package ID or the current Hub catalogue.
+  const first = values[0]?.dataset;
+  const dataset =
+    first &&
+    values.every((r) => JSON.stringify(r.dataset) === JSON.stringify(first))
+      ? first
+      : undefined;
+  return { outcome, detail, time, dataset };
 }

@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import subprocess
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -78,3 +79,94 @@ class WorkspaceToolsTests(unittest.TestCase):
         self.context.remaining_timeout_ms = lambda: 0
         with self.assertRaises(ValueError):
             self.execute("terminal", argv=["/bin/true"], cwd=".")
+
+    def test_exact_edit_rejects_ambiguous_missing_and_empty_matches_without_writes(self):
+        path = Path(self.temp.name, "source.py")
+        path.write_bytes(b"value = 1\nvalue = 1\n")
+        original = path.read_bytes()
+        for old in ("", "missing", "value = 1"):
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "EDIT_REQUIRES_"):
+                self.execute("edit_file", path="source.py", old_text=old, new_text="changed")
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_git_generates_applicable_patch_from_actual_edits(self):
+        root = Path(self.temp.name)
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=root, check=True,
+                                  capture_output=True)
+        git("init")
+        path = root / "source.py"
+        path.write_bytes(b"def answer():\n    return 1\n")
+        git("add", "source.py")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base")
+        self.execute("edit_file", path="source.py", old_text="    return 1", new_text="    value = 2\n    return value")
+        self.context.remaining_timeout_ms = lambda: 5000
+        self.context.artifacts = Mock()
+        reference = {"uri": "test-patch", "digest": "sha256:" + "0" * 64,
+                     "size_bytes": 1, "media_type": "text/x-diff"}
+        self.context.artifacts.put_bytes.return_value = reference
+        observation = self.execute("export_git_diff", cwd=".")
+        content, media = self.context.artifacts.put_bytes.call_args.args
+        self.assertEqual(content, git("diff", "--binary", "HEAD", "--").stdout)
+        self.assertEqual(media, "text/x-diff")
+        self.assertEqual(observation.content, [{"kind": "artifact", "artifact": reference}])
+        # Applying to the untouched base proves Git, not the model, owns hunk counts.
+        git("restore", "source.py")
+        subprocess.run(["git", "apply", "-"], cwd=root, input=content, check=True, capture_output=True)
+        self.assertEqual(path.read_bytes(), b"def answer():\n    value = 2\n    return value\n")
+
+    def test_one_call_edits_and_exports_an_applicable_git_artifact(self):
+        root = Path(self.temp.name)
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=root, check=True,
+                                  capture_output=True)
+        git("init")
+        path = root / "source.py"
+        path.write_bytes(b"def answer():\n    return 1\n")
+        git("add", "source.py")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base")
+        original_head = git("rev-parse", "HEAD").stdout
+        original_index = git("ls-files", "--stage").stdout
+        self.context.remaining_timeout_ms = lambda: 5000
+        self.context.artifacts = Mock()
+        reference = {"uri":"one-call-patch", "digest":"sha256:" + "b"*64,
+                     "size_bytes":1, "media_type":"text/x-diff"}
+        self.context.artifacts.put_bytes.return_value = reference
+        answer = self.execute("edit_file_and_export_git_diff", cwd=".",
+                              path="source.py", old_text="    return 1",
+                              new_text="    value = 2\n    return value")
+        content, media = self.context.artifacts.put_bytes.call_args.args
+        self.assertEqual(answer, Observation(reference))
+        self.assertEqual(content, git("diff", "--binary", "HEAD", "--").stdout)
+        self.assertEqual(media, "text/x-diff")
+        self.assertEqual(git("rev-parse", "HEAD").stdout, original_head)
+        self.assertEqual(git("ls-files", "--stage").stdout, original_index)
+        git("restore", "source.py")
+        subprocess.run(["git", "apply", "--check", "-"], cwd=root, input=content,
+                       check=True, capture_output=True)
+        subprocess.run(["git", "apply", "-"], cwd=root, input=content,
+                       check=True, capture_output=True)
+        self.assertEqual(path.read_bytes(), b"def answer():\n    value = 2\n    return value\n")
+
+    def test_one_call_invalid_match_never_exports_or_changes_source(self):
+        path = Path(self.temp.name, "source.py")
+        path.write_bytes(b"same\nsame\n")
+        self.context.artifacts = Mock()
+        for old in ("", "missing", "same"):
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "EDIT_REQUIRES_"):
+                self.execute("edit_file_and_export_git_diff", cwd=".", path="source.py",
+                             old_text=old, new_text="different")
+            self.assertEqual(path.read_bytes(), b"same\nsame\n")
+        self.context.artifacts.put_bytes.assert_not_called()
+
+    def test_one_call_export_failure_is_not_a_successful_patch(self):
+        path = Path(self.temp.name, "source.py")
+        path.write_bytes(b"old\n")
+        self.context.artifacts = Mock()
+        self.context.remaining_timeout_ms = lambda: 5000
+        # This workspace has no Git repository. The edit is real, but export fails.
+        with self.assertRaisesRegex(RuntimeError, "GIT_DIFF_EXPORT_FAILED"):
+            self.execute("edit_file_and_export_git_diff", cwd=".", path="source.py",
+                         old_text="old", new_text="new")
+        self.assertEqual(path.read_bytes(), b"new\n")
+        self.context.artifacts.put_bytes.assert_not_called()

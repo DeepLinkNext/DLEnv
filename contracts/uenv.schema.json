@@ -2448,6 +2448,17 @@
       "additionalProperties": false,
       "description": "【功能：Server 观察 Worker 状态】管理员读取现有 Worker 及预约状态的投影，不建立第二份状态源",
       "properties": {
+        "state": {
+          "type": "string",
+          "enum": [
+            "missing_heartbeat",
+            "offline",
+            "draining",
+            "ready",
+            "unready"
+          ],
+          "description": "【功能：Server 观察 Worker 状态】按 Server 接收时间判定心跳是否超过 15 秒；过期优先于排空。offline 仅表示失联，不断言进程已停止"
+        },
         "ready": {
           "type": "boolean",
           "description": "【功能：Server 观察 Worker 状态】按调度使用的心跳、准备、排空与租约规则计算是否就绪；不表示存在空闲槽位"
@@ -2501,6 +2512,7 @@
         }
       },
       "required": [
+        "state",
         "registration",
         "seen_at_ms",
         "draining",
@@ -2941,6 +2953,615 @@
       "required": [
         "offset",
         "limit"
+      ]
+    },
+    "ManagedRunRegistration": {
+      "type": "object",
+      "description": "【功能：运行管理】冻结受管批次元数据；执行配置仍由 SubmitBatch 接纳",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "description": "【功能：运行管理】现有 Run 身份",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "name": {
+          "type": "string",
+          "description": "【功能：运行管理】用户显示名称",
+          "maxLength": 200
+        },
+        "purpose": {
+          "type": "string",
+          "description": "【功能：运行管理】运行用途",
+          "enum": [
+            "evaluation",
+            "trajectory_collection",
+            "training"
+          ]
+        },
+        "dataset_package": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ComponentRef",
+          "description": "【功能：运行管理】固定数据集代码包"
+        },
+        "datasets": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetRef"
+          },
+          "description": "【功能：运行管理】已准备样本中的固定数据身份",
+          "maxItems": 1000
+        },
+        "planned_episodes": {
+          "type": "integer",
+          "description": "【功能：运行管理】准备后的完整样本数",
+          "minimum": 0
+        },
+        "training_id": {
+          "type": "string",
+          "description": "【功能：运行管理】所属训练；独立 Run 省略",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "run_id",
+        "name",
+        "purpose",
+        "dataset_package",
+        "datasets",
+        "planned_episodes"
+      ]
+    },
+    "TrainingRegistration": {
+      "type": "object",
+      "description": "【功能：运行管理】训练登记不包含 Ray 实现或秘密配置",
+      "additionalProperties": false,
+      "properties": {
+        "training_id": {
+          "type": "string",
+          "description": "【功能：运行管理】稳定训练身份",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "name": {
+          "type": "string",
+          "description": "【功能：运行管理】显示名称",
+          "maxLength": 200
+        },
+        "mode": {
+          "type": "string",
+          "description": "【功能：运行管理】训练模式",
+          "enum": [
+            "sync",
+            "async"
+          ]
+        },
+        "dataset_package": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ComponentRef",
+          "description": "【功能：运行管理】固定代码包"
+        },
+        "datasets": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetRef"
+          },
+          "description": "【功能：运行管理】固定训练数据身份",
+          "maxItems": 1000
+        },
+        "fingerprint": {
+          "type": "string",
+          "description": "【功能：运行管理】训练请求指纹",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "backend_id": {
+          "type": "string",
+          "description": "【功能：运行管理】实际后端作业身份",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "total_steps": {
+          "type": "integer",
+          "description": "【功能：运行管理】明确配置的目标步数",
+          "minimum": 1
+        },
+        "submitted_at_ms": {
+          "type": "integer",
+          "description": "【功能：运行管理】原始提交时间；历史未知时省略",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "training_id",
+        "name",
+        "mode",
+        "dataset_package",
+        "datasets",
+        "fingerprint",
+        "backend_id"
+      ]
+    },
+    "ManagedQuery": {
+      "type": "object",
+      "description": "【功能：运行管理】管理记录身份",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "【功能：运行管理】记录种类",
+          "enum": [
+            "run",
+            "training"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "description": "【功能：运行管理】稳定身份",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ]
+    },
+    "ManagementClaim": {
+      "type": "object",
+      "description": "【功能：运行管理】领取或续租单个推进/观测所有权",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ManagedQuery",
+          "description": "【功能：运行管理】目标"
+        },
+        "owner": {
+          "type": "string",
+          "description": "【功能：运行管理】进程唯一身份",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "target",
+        "owner"
+      ]
+    },
+    "ManagementLease": {
+      "type": "object",
+      "description": "【功能：运行管理】Server 发出的有限管理租约",
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ManagedQuery",
+          "description": "【功能：运行管理】目标"
+        },
+        "owner": {
+          "type": "string",
+          "description": "【功能：运行管理】所有者",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "epoch": {
+          "type": "integer",
+          "description": "【功能：运行管理】递增 fencing 编号",
+          "minimum": 1
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "description": "【功能：运行管理】Server 端到期时间",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "target",
+        "owner",
+        "epoch",
+        "expires_at_ms"
+      ]
+    },
+    "TrainingMetricsSummary": {
+      "type": "object",
+      "description": "【功能：运行管理】仅保存最后有效步及选择的标量指标",
+      "additionalProperties": false,
+      "properties": {
+        "step": {
+          "type": "integer",
+          "description": "【功能：运行管理】训练步数",
+          "minimum": 0
+        },
+        "mean_reward": {
+          "type": "number",
+          "description": "【功能：运行管理】采样平均奖励"
+        },
+        "loss": {
+          "type": "number",
+          "description": "【功能：运行管理】优化损失"
+        }
+      },
+      "required": [
+        "step"
+      ]
+    },
+    "ManagementObservation": {
+      "type": "object",
+      "description": "【功能：运行管理】带租约与顺序的后台观测；错误不替代最后有效值",
+      "additionalProperties": false,
+      "properties": {
+        "lease": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ManagementLease",
+          "description": "【功能：运行管理】当前租约"
+        },
+        "sequence": {
+          "type": "integer",
+          "description": "【功能：运行管理】当前租约内递增顺序",
+          "minimum": 1
+        },
+        "source": {
+          "type": "string",
+          "description": "【功能：运行管理】观测来源",
+          "enum": [
+            "bridge",
+            "ray"
+          ]
+        },
+        "state": {
+          "type": "string",
+          "description": "【功能：运行管理】后端确认的状态",
+          "enum": [
+            "preparing",
+            "queued",
+            "running",
+            "completed",
+            "failed",
+            "cancelled",
+            "unknown"
+          ]
+        },
+        "error": {
+          "type": "string",
+          "description": "【功能：运行管理】有限错误分类；不包含日志正文",
+          "maxLength": 128
+        },
+        "metrics": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TrainingMetricsSummary",
+          "description": "【功能：运行管理】最后有效指标"
+        },
+        "started_at_ms": {
+          "type": "integer",
+          "description": "【功能：运行管理】真实后端开始时间",
+          "minimum": 0
+        },
+        "finished_at_ms": {
+          "type": "integer",
+          "description": "【功能：运行管理】真实后端结束时间",
+          "minimum": 0
+        },
+        "outputs_complete": {
+          "type": "boolean",
+          "description": "【功能：运行管理】输出同步完成"
+        },
+        "sampling_cancelled": {
+          "type": "boolean",
+          "description": "【功能：运行管理】训练后端确认关联采样取消完毕"
+        }
+      },
+      "required": [
+        "lease",
+        "sequence",
+        "source"
+      ]
+    },
+    "ManagedRecord": {
+      "type": "object",
+      "description": "【功能：运行管理】用于管理对账；登记与观测明确分开",
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "run"
+          ],
+          "properties": {
+            "target": {
+              "properties": {
+                "kind": {
+                  "const": "run"
+                }
+              }
+            }
+          },
+          "not": {
+            "required": [
+              "training"
+            ]
+          }
+        },
+        {
+          "required": [
+            "training"
+          ],
+          "properties": {
+            "target": {
+              "properties": {
+                "kind": {
+                  "const": "training"
+                }
+              }
+            }
+          },
+          "not": {
+            "required": [
+              "run"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "target": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ManagedQuery",
+          "description": "【功能：运行管理】身份"
+        },
+        "run": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ManagedRunRegistration",
+          "description": "【功能：运行管理】普通运行登记"
+        },
+        "training": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TrainingRegistration",
+          "description": "【功能：运行管理】训练登记"
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "description": "【功能：运行管理】登记时间；历史缺失省略",
+          "minimum": 0
+        },
+        "stop_requested": {
+          "type": "boolean",
+          "description": "【功能：运行管理】持久化停止意图"
+        },
+        "observation": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ManagementObservation",
+          "description": "【功能：运行管理】最后接纳的观测"
+        },
+        "observed_at_ms": {
+          "type": "integer",
+          "description": "【功能：运行管理】Server 收到观测的时间",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "target",
+        "stop_requested"
+      ]
+    },
+    "RunCatalogQuery": {
+      "type": "object",
+      "description": "【功能：运行管理】后端过滤排序分页，不读取轨迹",
+      "additionalProperties": false,
+      "properties": {
+        "offset": {
+          "type": "integer",
+          "description": "【功能：运行管理】分页位置",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "description": "【功能：运行管理】页大小",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "search": {
+          "type": "string",
+          "description": "【功能：运行管理】名称/身份/数据集搜索",
+          "maxLength": 200
+        },
+        "purpose": {
+          "type": "string",
+          "description": "【功能：运行管理】用途过滤",
+          "enum": [
+            "training",
+            "evaluation",
+            "trajectory_collection"
+          ]
+        },
+        "state": {
+          "type": "string",
+          "description": "【功能：运行管理】统一执行状态过滤",
+          "enum": [
+            "preparing",
+            "queued",
+            "dispatched",
+            "running",
+            "cancel_requested",
+            "completed",
+            "failed",
+            "cancelled",
+            "timeout",
+            "unknown"
+          ]
+        },
+        "sort": {
+          "type": "string",
+          "description": "【功能：运行管理】稳定排序",
+          "enum": [
+            "newest",
+            "oldest",
+            "name"
+          ]
+        },
+        "training_id": {
+          "type": "string",
+          "description": "【功能：运行管理】仅某训练的采样记录",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "offset",
+        "limit",
+        "sort"
+      ]
+    },
+    "RunResultSummary": {
+      "type": "object",
+      "description": "【功能：运行管理】从已接纳 Episode 结果聚合，不推断 reward 的通过语义",
+      "additionalProperties": false,
+      "properties": {
+        "scored": {
+          "type": "integer",
+          "description": "【功能：运行管理】正常评分数量",
+          "minimum": 0
+        },
+        "judged": {
+          "type": "integer",
+          "description": "【功能：运行管理】存在明确 success 的数量",
+          "minimum": 0
+        },
+        "passed": {
+          "type": "integer",
+          "description": "【功能：运行管理】明确 success=true 数量",
+          "minimum": 0
+        },
+        "score_errors": {
+          "type": "integer",
+          "description": "【功能：运行管理】评分异常数量",
+          "minimum": 0
+        },
+        "trajectories": {
+          "type": "integer",
+          "description": "【功能：运行管理】有轨迹数量",
+          "minimum": 0
+        },
+        "mean_reward": {
+          "type": "number",
+          "description": "【功能：运行管理】原始奖励平均值"
+        }
+      },
+      "required": [
+        "scored",
+        "judged",
+        "passed",
+        "score_errors",
+        "trajectories"
+      ]
+    },
+    "RunCatalogItem": {
+      "type": "object",
+      "description": "【功能：运行管理】普通 Run 和训练的共同摘要；类型专用数据保留在登记中",
+      "additionalProperties": false,
+      "properties": {
+        "record": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ManagedRecord",
+          "description": "【功能：运行管理】登记与最后观测"
+        },
+        "purpose": {
+          "type": "string",
+          "description": "【功能：运行管理】用途",
+          "enum": [
+            "training",
+            "evaluation",
+            "trajectory_collection"
+          ]
+        },
+        "state": {
+          "type": "string",
+          "description": "【功能：运行管理】统一执行状态",
+          "enum": [
+            "preparing",
+            "queued",
+            "dispatched",
+            "running",
+            "cancel_requested",
+            "completed",
+            "failed",
+            "cancelled",
+            "timeout",
+            "unknown"
+          ]
+        },
+        "accepted": {
+          "type": "integer",
+          "description": "【功能：运行管理】已接纳 Episode 数",
+          "minimum": 0
+        },
+        "ended": {
+          "type": "integer",
+          "description": "【功能：运行管理】已结束 Episode 数",
+          "minimum": 0
+        },
+        "results": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/RunResultSummary",
+          "description": "【功能：运行管理】业务结果"
+        },
+        "sampling_runs": {
+          "type": "integer",
+          "description": "【功能：运行管理】训练关联 Run 数",
+          "minimum": 0
+        },
+        "stale": {
+          "type": "boolean",
+          "description": "【功能：运行管理】观测是否过期；不能替换真实状态"
+        },
+        "phase": {
+          "type": "string",
+          "description": "【功能：运行管理】执行阶段与结束原因分开",
+          "enum": [
+            "preparing",
+            "queued",
+            "dispatched",
+            "running",
+            "ended",
+            "unknown"
+          ]
+        },
+        "termination_reason": {
+          "type": "string",
+          "description": "【功能：运行管理】仅结束后给出原因",
+          "enum": [
+            "completed",
+            "failed",
+            "cancelled",
+            "timeout"
+          ]
+        }
+      },
+      "required": [
+        "record",
+        "purpose",
+        "state",
+        "accepted",
+        "ended",
+        "results",
+        "sampling_runs",
+        "stale",
+        "phase"
+      ]
+    },
+    "RunCatalogPage": {
+      "type": "object",
+      "description": "【功能：运行管理】分页后的完整摘要",
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/RunCatalogItem"
+          },
+          "description": "【功能：运行管理】当前页"
+        },
+        "total": {
+          "type": "integer",
+          "description": "【功能：运行管理】过滤后总数",
+          "minimum": 0
+        },
+        "next_offset": {
+          "type": "integer",
+          "description": "【功能：运行管理】下一页位置",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "items",
+        "total"
       ]
     },
     "CompanionContainer": {
@@ -3655,7 +4276,10 @@
             "all",
             "ready",
             "unready",
-            "draining"
+            "draining",
+            "online",
+            "offline",
+            "missing_heartbeat"
           ],
           "description": "【功能：Worker 分页查询】按 Server 就绪与排空投影筛选"
         },
@@ -3684,6 +4308,21 @@
       "additionalProperties": false,
       "description": "【功能：Worker 分页查询】有界页面及同一快照的全局汇总",
       "properties": {
+        "online_workers": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 分页查询】心跳未过期的节点数，包括排空或尚未准备完成的节点"
+        },
+        "offline_workers": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 分页查询】曾收到心跳但当前已过期的节点数"
+        },
+        "ready_capacity": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 分页查询】当前可参与调度的就绪节点槽位总量，包括已占用槽位；排除离线和排空节点"
+        },
         "workers": {
           "type": "array",
           "items": {
@@ -3724,6 +4363,9 @@
         }
       },
       "required": [
+        "online_workers",
+        "offline_workers",
+        "ready_capacity",
         "workers",
         "matched_count",
         "total_workers",

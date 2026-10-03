@@ -4,6 +4,7 @@ import re
 import time
 import json
 from uenv.sdk import Scorer, ScoreInput, ScoreResult
+from uenv.sdk.errors import RpcError
 
 
 def _answer(request, scorer):
@@ -100,7 +101,7 @@ class SweVerifiedScorer(Scorer):
         prepare_repository(request.task, workspace, self.copy_artifact)
         report = _run_swe(request, self, workspace, "django" if request.task.input.repo.strip().lower() == "django/django" else "pytest")
         if report["status"] != "ok":
-            raise RuntimeError(report["error"]["code"])
+            raise RpcError(report["error"]["code"])
         workspace.write_file("score-report.json", json.dumps(report["report"]).encode())
         evidence = workspace.export_file("score-report.json", media_type="application/json")
         passed = report["success"]

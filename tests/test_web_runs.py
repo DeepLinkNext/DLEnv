@@ -40,6 +40,8 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         fixture.setUp()
         self.fixture = fixture
         self.batch = deepcopy(fixture.batch)
+        for schema_path in (Path(__file__).resolve().parents[1] / 'tests/fixtures/contracts/packages/gsm8k/schemas').glob('*.json'):
+            fixture.registry.register(json.loads(schema_path.read_text()))
         self.run_id = self.batch['run_spec']['run_id']
         self.receipt = {'batch_id': self.batch['batch_id'], 'episode_ids': [row['episode_id'] for row in self.batch['episodes']]}
         self.client = Mock(registry=fixture.registry)
@@ -47,7 +49,15 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         self.client.__exit__ = Mock(return_value=False)
         self.client.prepare.return_value = self.batch
         self.client.prepare_hub.return_value = self.batch
+        from uenv.bridge.evaluation import window_batch
+        self.first_batch = window_batch(self.batch, 100, 0, len(self.batch['episodes']))
+        self.receipt = {'batch_id': self.first_batch['batch_id'], 'episode_ids': [e['episode_id'] for e in self.first_batch['episodes']]}
         self.client.submit_prepared.return_value = self.receipt
+        self.client.results.return_value = []
+        self.client.management.register_run.return_value = {'stop_requested':False}
+        resolver = patch('uenv.bridge.web.resolve_hub_run', return_value=(self.batch['run_spec'], {}))
+        resolver.start()
+        self.addCleanup(resolver.stop)
         self.client.run_spec.return_value = self.batch['run_spec']
         self.client.run_status.return_value = {'run_id': self.run_id, 'cancellation_requested': False, 'counts': []}
         self.factory = Mock(return_value=self.client)
@@ -87,10 +97,11 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 202)
         item = await self.terminal('accepted')
         self.client.prepare_hub.assert_called_once_with(self.input['run'], hub=self.hub)
-        self.client.submit_prepared.assert_called_once_with(self.batch)
+        await self.wait_batches(1)
+        self.client.submit_prepared.assert_called_once_with(self.first_batch)
         self.client.submit.assert_not_called()
         self.assertEqual(item['run_id'], self.run_id)  # BatchReceipt contains no run_id.
-        self.assertEqual(item['receipt'], self.receipt)
+        self.assertNotIn('receipt', item)  # Management accepted; Server receipt belongs to a later window.
         self.assertNotIn('private_data', json.dumps(item))
         with closing(sqlite3.connect(Path(self.temp.name) / 'submissions.sqlite3')) as db:
             self.assertIsNone(db.execute('SELECT prepared FROM submissions').fetchone()[0])
@@ -105,6 +116,7 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(await response.json(), original)
         self.assertEqual(self.client.prepare_hub.call_count, 1)
+        await self.wait_batches(1)
         self.assertEqual(self.client.submit_prepared.call_count, 1)
 
     async def test_same_key_different_input_conflicts_before_sdk(self):
@@ -134,23 +146,23 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
             release.set()
         await self.terminal('accepted')
 
+    async def wait_batches(self, count):
+        async def wait():
+            while self.client.submit_prepared.call_count < count:
+                await asyncio.sleep(0.02)
+        await asyncio.wait_for(wait(), 5)
+
     async def test_lost_reply_and_restart_replay_the_exact_saved_batch(self):
-        self.client.submit_prepared.side_effect = [LostReply(), self.receipt]
+        self.client.submit_prepared.side_effect = LostReply()
         await self.post()
-        unknown = await self.terminal('unknown')
-        self.assertEqual(unknown['error'], 'DEADLINE_EXCEEDED')
-        self.assertNotIn('secret', json.dumps(unknown))
+        await self.terminal('accepted')
+        await self.wait_batches(1)
         await self.http.close()
+        self.client.submit_prepared.side_effect = None
         self.http = await self.open_http()
-        # New registries restore pinned component schemas, not fresh samples.
-        with patch('uenv.bridge.web.resolve_hub_run', return_value=(self.batch['run_spec'], {})) as resolve:
-            response = await self.http.post('/api/submissions/' + self.key + '/retry', json={})
-            self.assertEqual(response.status, 202)
-            await self.terminal('accepted')
-            resolve.assert_called_once_with(self.batch['run_spec'], self.hub, self.fixture.registry)
+        await self.wait_batches(2)
         self.client.prepare_hub.assert_called_once()
         calls = self.client.submit_prepared.call_args_list
-        self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0].args[0], calls[1].args[0])
         self.assertEqual(calls[1].args[0]['episodes'][0]['request_id'], self.batch['episodes'][0]['request_id'])
 
@@ -168,7 +180,10 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
     async def test_receipt_identity_mismatch_is_not_reported_as_accepted(self):
         self.client.submit_prepared.return_value = {**self.receipt, 'batch_id': 'other'}
         await self.post()
-        await self.terminal('unknown')
+        await self.terminal('accepted')
+        await self.wait_batches(1)
+        with closing(sqlite3.connect(Path(self.temp.name) / 'submissions.sqlite3')) as db:
+            self.assertEqual(db.execute('SELECT next_index FROM run_windows').fetchone()[0], 0)
 
     async def test_standardized_samples_reuse_prepare_not_hub_preparation(self):
         samples = [{'task': {'input': {'question': '2+3?'}}}]

@@ -88,10 +88,10 @@ def evaluation_plan(row):
             raise ValueError("CONFLICTING_SWE_EVALUATION_CONFIGURATION")
         return deepcopy(row["evaluation_plan"])
     if row["repo"].startswith("swesmith/") and row.get("test_patch") is None:
-        from .official import test_command
+        from .official import installation_argv, test_command
         if any(row.get(key) for key in ("test_cmd", "install_cmd", "pre_test_cmd")):
             raise ValueError("SWE_SMITH_PROVIDE_EXPLICIT_EVALUATION_PLAN")
-        return {"setup_argv": [], "pre_test_argv": [],
+        return {"setup_argv": installation_argv(row["repo"]), "pre_test_argv": [],
                 "test_argv": ["bash", "-lc", test_command(row)],
                 "cwd": row["workspace_path"], "timeout_ms": 600000}
     repo = row["repo"].strip().lower()
@@ -209,9 +209,15 @@ def prepare_row(source, adapter):
     # Never derive a mutable tag while preparing an execution request.
     if "setup_argv" in row and row.get("setup_cmd"):
         raise ValueError("CONFLICTING_SWE_PROVISION_CONFIGURATION")
+    default_setup = []
+    if ("setup_argv" not in row and not row.get("setup_cmd")
+            and "evaluation_plan" not in row and row["repo"].startswith("swesmith/")
+            and row.get("test_patch") is None):
+        from .official import installation_argv
+        default_setup = installation_argv(row["repo"])
     row.setdefault(
         "setup_argv",
-        [["bash", "-lc", row["setup_cmd"]]] if row.get("setup_cmd") else [],
+        [["bash", "-lc", row["setup_cmd"]]] if row.get("setup_cmd") else default_setup,
     )
     row["evaluation_plan"] = evaluation_plan(row)
     if row.get("test_patch") is not None:

@@ -10,7 +10,7 @@ agent:
     version: 1.0.2
   config:
     history_policy: full
-    system_prompt: '使用 add 或 multiply 工具辅助计算，再回答题目。最后一行写 #### 数值。'
+    system_prompt: '使用 add 或 multiply 工具辅助计算，再回答题目。'
 tools:
 - name: add
   implementation:

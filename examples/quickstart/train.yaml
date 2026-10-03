@@ -10,7 +10,7 @@ agent:
     version: 1.0.2
   config:
     history_policy: full
-    system_prompt: '最后一行写 #### 数值。'
+    system_prompt: ''  # 解题与答案格式要求由数据集环境提供
 tools: []
 scoring:
   enabled: true

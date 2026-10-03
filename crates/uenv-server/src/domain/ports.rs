@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use uenv_contracts::ContractSchema;
 use uenv_contracts::Result;
 pub type SharedEpisodeRepository = Arc<Mutex<Box<dyn EpisodeRepository>>>;
-pub trait EpisodeRepository: Send {
+pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagementRepository {
     fn storage_identity(&self) -> Result<String>;
     fn retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot>;
     fn scheduling_metrics(&self) -> Result<crate::domain::monitoring::SchedulingMetrics>;

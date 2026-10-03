@@ -37,19 +37,22 @@ def load_console_settings(path):
         return None
     path = Path(path).expanduser().absolute()
     value = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict) or set(value) - {"token_file", "publication_enabled", "release_directory", "cluster_config", "deployment_python", "training"}:
+    if not isinstance(value, dict) or set(value) - {"authentication", "token_file", "publication_enabled", "release_directory", "cluster_config", "deployment_python", "training"}:
         raise ValueError("INVALID_CONSOLE_SETTINGS")
     value = dict(value)
     for key in ("token_file", "release_directory", "cluster_config", "deployment_python"):
         if key in value:
-            value[key] = str((path.parent / value[key]).resolve())
+            target = path.parent / value[key]
+            # Resolving a venv's executable symlink loses its pyvenv.cfg and dependencies.
+            value[key] = os.path.abspath(target) if key == "deployment_python" else str(target.resolve())
     if "training" in value:
         training = value["training"]
         if not isinstance(training, dict) or set(training) != {"python", "ray_endpoint", "shared_directory"}:
             raise ValueError("INVALID_TRAINING_SETTINGS")
         value["training"] = dict(training)
         for key in ("python", "shared_directory"):
-            value["training"][key] = str((path.parent / training[key]).resolve())
+            target = path.parent / training[key]
+            value["training"][key] = os.path.abspath(target) if key == "python" else str(target.resolve())
     return value
 
 
@@ -164,7 +167,10 @@ def _author_directory(state, identifier, body, marker):
 def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                metrics_endpoint=None, state_dir=None, console_settings=None):
     if console_settings is not None:
-        _management_token(console_settings)
+        if console_settings.get("authentication", "token") not in {"token", "loopback"}:
+            raise ValueError("INVALID_CONSOLE_AUTHENTICATION")
+        if console_settings.get("authentication", "token") == "token":
+            _management_token(console_settings)
         if state_dir is None:
             raise ValueError("Management requires a private state directory")
         if type(console_settings.get("publication_enabled", False)) is not bool:
@@ -237,22 +243,28 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     app.cleanup_ctx.append(management_session)
 
     async def reconcile_training_stops():
-        offset = 0
+        from .training_management import TrainingCollector
+        collector = None
         while True:
             await asyncio.sleep(5)
             if journal is None or not console_settings or "training" not in console_settings or len(submissions) >= 8:
                 continue
-            page = journal.list_operations(kind="training", limit=8, offset=offset)
-            offset = page.get("next_offset", 0)
-            for operation in page["operations"]:
-                root = Path(console_settings["training"]["shared_directory"]) / operation["id"]
-                if operation["state"] == "running" or not (root / "stop-request.json").exists() or (root / "stop-settled.json").exists():
+            if collector is None:
+                collector = TrainingCollector(journal, lambda: client_factory(endpoint), training_call)
+            for item in journal.collection_page():
+                operation = journal.get_operation(item["id"])
+                if operation["state"] == "running":
+                    continue
+                if operation["state"] == "unknown" and operation.get("error") == "OPERATION_INTERRUPTED":
+                    if journal.retry_operation(item["id"]):
+                        launch_submission(lambda identifier=item["id"]: perform_operation(identifier))
                     continue
                 try:
-                    await offload(lambda identifier=operation["id"]: training_call("status", identifier))
+                    await offload(lambda item=item: collector.poll(item))
                 except Exception:
                     # Retain the durable intent; live status reports the actual
                     # transport error instead of converting it into completion.
+                    journal.collection_deferred(item["id"])
                     continue
 
     async def submission_lifecycle(application):
@@ -261,14 +273,16 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             from .web_state import SubmissionJournal
             journal = SubmissionJournal(state_dir, endpoint)
             if console_settings is not None:
-                journal.bind_management({"settings": {key: value for key, value in console_settings.items() if key != "token_file"},
+                journal.bind_management({"settings": {key: value for key, value in console_settings.items() if key not in {"token_file", "authentication"}},
                                          "hub": hub.origin.geturl() if hub is not None else None})
         reconciler = asyncio.create_task(reconcile_training_stops())
+        run_reconciler = asyncio.create_task(reconcile_runs())
         try:
             yield
         finally:
             reconciler.cancel()
-            await asyncio.gather(reconciler, return_exceptions=True)
+            run_reconciler.cancel()
+            await asyncio.gather(reconciler, run_reconciler, return_exceptions=True)
             # SDK calls cannot safely be abandoned while their journal is closing.
             if submissions:
                 await asyncio.gather(*submissions, return_exceptions=True)
@@ -279,6 +293,29 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                 journal = None
 
     app.cleanup_ctx.append(submission_lifecycle)
+
+    async def reconcile_runs():
+        from .run_management import RunController
+        manager = None
+        while True:
+            await asyncio.sleep(1)
+            if journal is None:
+                continue
+            if manager is None:
+                manager = RunController(journal)
+            for identifier in journal.window_page():
+                def advance(identifier=identifier):
+                    with client_factory(endpoint, hub=hub) as client:
+                        work = journal.read_window(identifier)
+                        if hub is not None:
+                            resolve_hub_run(work["prepared"]["run_spec"], hub, client.registry)
+                        manager.advance(client, identifier)
+                try:
+                    await offload(advance)
+                except Exception:
+                    # Exact IDs and last committed window remain available for retry.
+                    # Record the bounded failure without declaring execution failed.
+                    journal.window_error(identifier, "WINDOW_ADVANCE_UNAVAILABLE")
 
     async def offload(callback):
         # Cancelling an HTTP request does not stop its synchronous SDK call.
@@ -492,12 +529,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                     restored, _ = resolve_hub_run(prepared["run_spec"], hub, client.registry)
                     if restored != prepared["run_spec"]:
                         raise ValueError("Saved configuration changed")
-                receipt = client.submit_prepared(prepared)
-                client.registry.validate("BatchReceipt", receipt)
-                if (receipt["batch_id"] != prepared["batch_id"]
-                        or receipt["episode_ids"] != [row["episode_id"] for row in prepared["episodes"]]):
-                    raise ValueError("Submission receipt identity mismatch")
-                journal.accepted(identifier, receipt)
+                from .run_management import RunController
+                RunController(journal).accept(client, identifier, prepared, name=journal.get(identifier)["name"])
         except Exception as error:
             journal.failed(identifier, safe_error(error))
 
@@ -515,6 +548,43 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         limit, offset = page_number(request, "limit", 50, 100), page_number(request, "offset", 0)
         registry.validate("RunListRequest", {"limit": limit, "offset": offset})
         return web.json_response(await invoke(request, lambda client: client.list_runs(limit=limit, offset=offset)))
+
+    async def run_catalog(request):
+        query_fields(request, {"limit", "offset", "sort", "search", "purpose", "state", "training_id"})
+        query = {"limit": page_number(request, "limit", 20, 100), "offset": page_number(request, "offset", 0),
+                 "sort": request.query.get("sort", "newest")}
+        query.update({key: request.query[key] for key in ("search", "purpose", "state", "training_id") if request.query.get(key)})
+        registry.validate("RunCatalogQuery", query)
+        return web.json_response(await invoke(request, lambda client: client.management.catalog(**query)))
+
+    async def managed_run(request):
+        query_fields(request, set())
+        body = await request.json()
+        if not isinstance(body, dict) or set(body) - {"prepared", "name", "batch_size"} or "prepared" not in body:
+            raise ValueError("EXPECTED_PREPARED_RUN")
+        state = require_journal()
+        identifier = request.headers.get("Idempotency-Key", "")
+        state.validate_id(identifier)
+        name = body.get("name", "")
+        if not isinstance(name, str) or len(name) > 200:
+            raise ValueError("INVALID_RUN_NAME")
+        prepared = body["prepared"]
+        await credential_ready(prepared["run_spec"])
+        def accept(client):
+            from .run_management import RunController
+            from .training_management import fingerprint
+            if hub is not None:
+                resolved, _ = resolve_hub_run(prepared["run_spec"], hub, client.registry)
+                if resolved != prepared["run_spec"]:
+                    raise ValueError("PREPARED_CONFIG_CHANGED")
+            client.registry.validate("BatchRequest", prepared)
+            try:
+                state.begin(identifier, fingerprint(body), name)
+            except FileExistsError:
+                raise web.HTTPConflict(text="IDEMPOTENCY_CONFLICT") from None
+            RunController(state).accept(client, identifier, prepared, name=name, batch_size=body.get("batch_size", 100))
+            return state.get(identifier)
+        return web.json_response(await invoke(request, accept), status=202)
 
     async def credential_ready(run):
         reference = run.get("model", {}).get("credential_ref", "")
@@ -643,10 +713,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             kind, _ = state.operation_request(identifier)
             if kind != "training":
                 raise web.HTTPNotFound(text="TRAINING_NOT_FOUND")
-            directory = Path(training_settings()["shared_directory"]) / identifier / "runs"
-            if directory.parent.is_symlink():
-                raise web.HTTPBadRequest(text="INVALID_TRAINING_DIRECTORY")
-            read_results = lambda client: training_results(client, directory)
+            read_results = lambda client: training_results(client, training_id=identifier)
         else:
             identifier = request.match_info["run_id"]
             registry.validate("RunQuery", {"run_id": identifier})
@@ -727,11 +794,9 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         registry.validate("RunQuery", {"run_id": request.match_info["run_id"]})
         if request.can_read_body and await request.json() != {}:
             raise ValueError("Cancellation does not take execution parameters")
-        return web.json_response(
-            await invoke(
-                request, lambda client: client.cancel_run(request.match_info["run_id"])
-            )
-        )
+        identifier = request.match_info["run_id"]
+        await invoke(request, lambda client: client.management.stop("run", identifier))
+        return web.json_response({"run_id": identifier, "accepted": True})
 
     async def trajectory(request):
         body = await request.json()
@@ -748,9 +813,19 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     def require_management(request, feature=None):
         if console_settings is None:
             raise web.HTTPServiceUnavailable(text="MANAGEMENT_NOT_CONFIGURED")
-        supplied = request.headers.get("Authorization", "")
-        if len(request.headers.getall("Authorization", [])) != 1 or not hmac.compare_digest(supplied, "Bearer " + _management_token(console_settings)):
-            raise web.HTTPForbidden(text="MANAGEMENT_AUTH_REQUIRED")
+        if console_settings.get("authentication", "token") == "loopback":
+            try:
+                local = ipaddress.ip_address(request.remote).is_loopback
+                host = urlsplit("http://" + request.host).hostname
+                local_host = host == "localhost" or ipaddress.ip_address(host).is_loopback
+            except (ValueError, TypeError):
+                local = local_host = False
+            if not local or not local_host:
+                raise web.HTTPForbidden(text="LOCAL_MANAGEMENT_ONLY")
+        else:
+            supplied = request.headers.get("Authorization", "")
+            if len(request.headers.getall("Authorization", [])) != 1 or not hmac.compare_digest(supplied, "Bearer " + _management_token(console_settings)):
+                raise web.HTTPForbidden(text="MANAGEMENT_AUTH_REQUIRED")
         if feature == "publication" and not console_settings.get("publication_enabled", False):
             raise web.HTTPServiceUnavailable(text="PUBLICATION_NOT_ENABLED")
         if feature == "deployment" and "cluster_config" not in console_settings:
@@ -841,6 +916,10 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                 uncertain = True
                 result = deployment_call("credentials", {**body, **({"secret": secret} if secret is not None else {})})
             elif kind == "training":
+                from .training_management import register_training
+                with client_factory(endpoint, hub=hub) as client:
+                    register_training(client, hub, identifier, body,
+                                      submitted_at_ms=state.get_operation(identifier)["created_at_ms"])
                 state.update_operation(identifier, stage="preparing_and_submitting")
                 uncertain = True
                 result = training_call("create", identifier)
@@ -895,7 +974,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         return web.json_response({"submissions": journal is not None, "management": console_settings is not None,
             "publication": bool(console_settings and console_settings.get("publication_enabled")),
             "deployment": bool(console_settings and "cluster_config" in console_settings),
-            "training": bool(console_settings and "training" in console_settings), "authorization_required": console_settings is not None})
+            "training": bool(console_settings and "training" in console_settings), "authorization_required": bool(console_settings and console_settings.get("authentication", "token") == "token")})
 
     async def packages(request):
         query_fields(request, {"role", "search", "offset", "limit"})
@@ -1091,14 +1170,10 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         return start_operation(request, "training", body)
 
     async def training_list(request):
-        state = require_management(request, "training")
+        require_management(request, "training")
         query_fields(request, {"offset", "limit"})
-        result = state.list_operations(kind="training", limit=page_number(request, "limit", 20, 100), offset=page_number(request, "offset", 0))
-        for operation in result["operations"]:
-            _, body = state.operation_request(operation["id"])
-            operation["name"] = body.get("name", "")
-            operation["mode"] = body["mode"]
-        return web.json_response(result)
+        return web.json_response(await invoke(request, lambda client: client.management.catalog(
+            purpose="training", limit=page_number(request, "limit", 20, 100), offset=page_number(request, "offset", 0))))
 
     async def training_detail(request):
         state = require_management(request, "training")
@@ -1108,13 +1183,20 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         if kind != "training":
             raise web.HTTPNotFound(text="TRAINING_NOT_FOUND")
         result = {"operation": operation, "name": body.get("name", ""), "run": body["run"], "trainer": body["trainer"], "mode": body["mode"]}
-        # During preparation no Ray job is promised. Once submitted, the live
-        # status comes from Ray; never infer completion from a local launch record.
+        # Read the same persisted Ray observation used by the catalog; output
+        # details remain lazy. A failed refresh does not erase a confirmed state.
         if operation["state"] != "running":
             try:
-                result["job"] = await offload(lambda: training_call("status", identifier))
+                from .training_management import training_snapshot
+                record = await invoke(request, lambda client: client.management.get("training", identifier))
+                result.update(training_snapshot(record))
             except Exception as error:
                 result["status_error"] = operation_error(error)
+            try:
+                saved = await offload(lambda: training_call("configuration", identifier))
+                result["execution_config"] = saved["execution_config"]
+            except Exception as error:
+                result["configuration_error"] = operation_error(error)
         return web.json_response(result)
 
     async def stop_training(request):
@@ -1125,6 +1207,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         identifier = request.match_info["training_id"]
         if require_journal().get_operation(identifier)["state"] == "running":
             raise web.HTTPConflict(text="TRAINING_SUBMISSION_IN_PROGRESS")
+        require_journal().request_training_stop(identifier, body["cancel_sampling"])
+        await invoke(request, lambda client: client.management.stop("training", identifier))
         return web.json_response(await offload(lambda: training_call("stop", identifier, body)))
 
     async def training_output(request):
@@ -1134,7 +1218,21 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         if action not in {"metrics", "logs", "checkpoints", "runs"}:
             raise web.HTTPNotFound()
         body = {"offset": page_number(request, "offset", 0), "limit": page_number(request, "limit", 100, 100)}
+        if action == "runs":
+            page = await invoke(request, lambda client: client.management.catalog(
+                training_id=request.match_info["training_id"], **body))
+            return web.json_response({"run_ids": [item["record"]["target"]["id"] for item in page["items"]],
+                                      **({"next_offset": page["next_offset"]} if "next_offset" in page else {})})
         return web.json_response(await offload(lambda: training_call(action, request.match_info["training_id"], body)))
+
+    async def migrate_management(request):
+        state = require_management(request, "training")
+        body = await request.json()
+        if not isinstance(body, dict) or set(body) != {"training_id", "apply"} or type(body["apply"]) is not bool:
+            raise ValueError("EXPECTED_TRAINING_MIGRATION")
+        from .management_migration import migrate_training
+        return web.json_response(await invoke(request, lambda client: migrate_training(
+            state, client, hub, body["training_id"], training_call, apply=body["apply"])))
 
     app.router.add_get("/api/capabilities", capabilities)
     app.router.add_get("/api/packages", packages)
@@ -1173,6 +1271,9 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     app.router.add_post("/api/runs/validate", validate_run)
     app.router.add_get("/api/runs/{run_id}/config", run_config)
     app.router.add_get("/api/runs/{run_id}/export", export_run)
+    app.router.add_get("/api/run-catalog", run_catalog)
+    app.router.add_post("/api/management/migrate-training", migrate_management)
+    app.router.add_post("/api/managed-runs", managed_run)
     app.router.add_get("/api/runs", list_runs)
     app.router.add_post("/api/runs", submit)
     app.router.add_get("/api/runs/{run_id}", status)

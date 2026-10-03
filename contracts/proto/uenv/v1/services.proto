@@ -138,11 +138,14 @@ message AttemptFileChunk {
 message WorkerPageQuery {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Worker 分页查询】管理页面按节点 ID 和就绪状态查询\"}";
   optional string search = 1 [(required) = true, (field_rule) = "{\"maxLength\":256,\"description\":\"【功能：Worker 分页查询】节点 ID 字面子串\"}"];
-  optional string state = 2 [(required) = true, (field_rule) = "{\"enum\":[\"all\",\"ready\",\"unready\",\"draining\"],\"description\":\"【功能：Worker 分页查询】按 Server 就绪与排空投影筛选\"}"];
+  optional string state = 2 [(required) = true, (field_rule) = "{\"enum\":[\"all\",\"ready\",\"unready\",\"draining\",\"online\",\"offline\",\"missing_heartbeat\"],\"description\":\"【功能：Worker 分页查询】按 Server 就绪与排空投影筛选\"}"];
   optional int64 offset = 3 [(required) = true, (field_rule) = "{\"minimum\":0,\"maximum\":9223372036854775807,\"description\":\"【功能：Worker 分页查询】稳定节点 ID 顺序中的分页起点\"}"];
   optional int64 limit = 4 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":100,\"description\":\"【功能：Worker 分页查询】单页返回上限\"}"];
 }
 message WorkerPage {
+  optional int64 online_workers = 8 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 分页查询】心跳未过期的节点数，包括排空或尚未准备完成的节点\"}"];
+  optional int64 offline_workers = 9 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 分页查询】曾收到心跳但当前已过期的节点数\"}"];
+  optional int64 ready_capacity = 10 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 分页查询】当前可参与调度的就绪节点槽位总量，包括已占用槽位；排除离线和排空节点\"}"];
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Worker 分页查询】有界页面及同一快照的全局汇总\"}";
   repeated WorkerStatus workers = 1 [(required) = true, (field_rule) = "{\"maxItems\":100,\"description\":\"【功能：Worker 分页查询】复用现行节点状态投影\"}"];
   optional int64 next_offset = 2 [(field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 分页查询】存在后续匹配节点时返回\"}"];

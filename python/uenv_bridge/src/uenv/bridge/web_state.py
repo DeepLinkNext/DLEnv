@@ -63,6 +63,13 @@ class SubmissionJournal:
                     result TEXT, error TEXT
                 )""")
                 self._db.execute("CREATE INDEX IF NOT EXISTS operations_kind_created ON operations(kind,created_at_ms,id)")
+                self._db.execute("""CREATE TABLE IF NOT EXISTS training_collection (
+                    id TEXT PRIMARY KEY REFERENCES operations(id), cursor INTEGER NOT NULL DEFAULT 0,
+                    complete INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL DEFAULT 0
+                )""")
+                columns = {row[1] for row in self._db.execute("PRAGMA table_info(training_collection)")}
+                if "cancel_sampling" not in columns:
+                    self._db.execute("ALTER TABLE training_collection ADD COLUMN cancel_sampling INTEGER")
                 self._db.execute("UPDATE operations SET state='unknown',error='OPERATION_INTERRUPTED' WHERE state='running'")
                 self._db.execute("""CREATE TABLE IF NOT EXISTS uploads (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, size INTEGER NOT NULL,
@@ -70,6 +77,12 @@ class SubmissionJournal:
                 )""")
                 self._db.execute("CREATE INDEX IF NOT EXISTS submissions_created ON submissions(created_at_ms,id)")
                 self._db.execute("CREATE INDEX IF NOT EXISTS submissions_run ON submissions(run_id)")
+                self._db.execute("""CREATE TABLE IF NOT EXISTS run_windows (
+                    id TEXT PRIMARY KEY REFERENCES submissions(id), prepared TEXT NOT NULL,
+                    batch_size INTEGER NOT NULL, next_index INTEGER NOT NULL DEFAULT 0,
+                    after_sequence INTEGER NOT NULL DEFAULT 0, pending TEXT NOT NULL DEFAULT '[]',
+                    complete INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL DEFAULT 0
+                )""")
                 # Preparation has no submission side effect. Once saved, a request
                 # can have reached Server even when its acknowledgement was lost.
                 self._db.execute("UPDATE submissions SET state='failed', error='PREPARATION_INTERRUPTED' WHERE state='preparing'")
@@ -84,6 +97,72 @@ class SubmissionJournal:
     def validate_id(identifier):
         if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", identifier):
             raise ValueError("Invalid submission identity")
+
+    def collect_training(self, identifier):
+        self.validate_id(identifier)
+        with self._lock, self._db:
+            self._db.execute("INSERT INTO training_collection(id) VALUES (?) ON CONFLICT(id) DO UPDATE SET complete=0", (identifier,))
+
+    def request_training_stop(self, identifier, cancel_sampling):
+        """Commit options before either Server or Ray calls; replay after a crash."""
+        self.validate_id(identifier)
+        with self._lock, self._db:
+            self._db.execute("""INSERT INTO training_collection(id,cancel_sampling) VALUES (?,?)
+                ON CONFLICT(id) DO UPDATE SET complete=0,
+                cancel_sampling=max(coalesce(training_collection.cancel_sampling,0),excluded.cancel_sampling)""",
+                (identifier, int(cancel_sampling)))
+
+    def save_window(self, identifier, prepared, batch_size):
+        content = json.dumps(prepared, sort_keys=True, allow_nan=False)
+        if len(content.encode()) > 64 * 1024 * 1024:
+            raise ValueError("PREPARED_REQUEST_TOO_LARGE")
+        with self._lock, self._db:
+            row = self._db.execute("SELECT prepared,batch_size FROM run_windows WHERE id=?", (identifier,)).fetchone()
+            if row and (row["prepared"] != content or row["batch_size"] != batch_size):
+                raise ValueError("MANAGED_WINDOW_CONFLICT")
+            self._db.execute("INSERT OR IGNORE INTO run_windows(id,prepared,batch_size) VALUES (?,?,?)",
+                             (identifier, content, batch_size))
+            self._db.execute("UPDATE submissions SET state='accepted',run_id=?,error=NULL,prepared=NULL WHERE id=?",
+                             (prepared["run_spec"]["run_id"], identifier))
+
+    def read_window(self, identifier):
+        with self._lock:
+            row = self._db.execute("SELECT * FROM run_windows WHERE id=?", (identifier,)).fetchone()
+            if row is None:
+                raise KeyError(identifier)
+            return {"prepared": json.loads(row["prepared"]), "batch_size": row["batch_size"],
+                    "next_index": row["next_index"], "after": row["after_sequence"], "pending": json.loads(row["pending"])}
+
+    def window_page(self, limit=8):
+        with self._lock:
+            return [r[0] for r in self._db.execute(
+                "SELECT id FROM run_windows WHERE complete=0 ORDER BY checked_at,id LIMIT ?", (limit,))]
+
+    def window_checkpoint(self, identifier, value, *, complete=False):
+        with self._lock, self._db:
+            self._db.execute("UPDATE run_windows SET next_index=?,after_sequence=?,pending=?,complete=?,checked_at=? WHERE id=?",
+                (value["next_index"], value["after"], json.dumps(value["pending"]), int(complete), time.time_ns() // 1_000_000, identifier))
+            self._db.execute("UPDATE submissions SET error=NULL WHERE id=?", (identifier,))
+
+    def window_error(self, identifier, code):
+        with self._lock, self._db:
+            self._db.execute("UPDATE submissions SET error=? WHERE id=?", (code, identifier))
+            self._db.execute("UPDATE run_windows SET checked_at=? WHERE id=?", (time.time_ns() // 1_000_000, identifier))
+
+    def collection_page(self, limit=8):
+        with self._lock:
+            return [dict(row) for row in self._db.execute(
+                "SELECT id,cursor,cancel_sampling FROM training_collection WHERE complete=0 ORDER BY checked_at,id LIMIT ?", (limit,))]
+
+    def collection_checkpoint(self, identifier, cursor, *, complete=False):
+        with self._lock, self._db:
+            self._db.execute("UPDATE training_collection SET cursor=?,complete=?,checked_at=? WHERE id=?",
+                             (cursor, int(complete), int(time.time() * 1000), identifier))
+
+    def collection_deferred(self, identifier):
+        with self._lock, self._db:
+            self._db.execute("UPDATE training_collection SET checked_at=? WHERE id=?",
+                             (time.time_ns() // 1_000_000, identifier))
 
     def _row(self, identifier, *, with_prepared=False):
         self.validate_id(identifier)
@@ -213,6 +292,10 @@ class SubmissionJournal:
             now = time.time_ns() // 1_000_000
             self._db.execute("INSERT INTO operations VALUES(?,?,?,?,?,'received',?,?,NULL,NULL)",
                              (identifier, kind, fingerprint, encoded, "running", now, now))
+            if kind == "training":
+                # The collector must discover the intent even if the process
+                # exits before the background submission starts.
+                self._db.execute("INSERT INTO training_collection(id) VALUES (?)", (identifier,))
             return self.get_operation(identifier), True
 
     def get_operation(self, identifier):

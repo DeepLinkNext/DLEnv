@@ -7,6 +7,7 @@ hydra:
   searchpath: [pkg://verl.trainer.config]
 
 data:
+  apply_chat_template_kwargs: {}  # Model template options; native token-record format remains fixed.
   train_files: [./training-input/samples.jsonl]
   val_files: [./training-input/samples.jsonl]  # Replace with held-out data before enabling validation.
   gen_batch_size: 1
@@ -37,6 +38,9 @@ actor_rollout_ref:
     top_p: 1.0
     top_k: -1
     calculate_log_probs: true
+    multi_turn:
+      enable: false  # UEnv owns tools; this integration still allows only one generation.
+      format: hermes  # Native tool-response parser; use qwen3_coder for Qwen XML tools.
     log_prob_micro_batch_size_per_gpu: 1
     tensor_model_parallel_size: 1
     val_kwargs:

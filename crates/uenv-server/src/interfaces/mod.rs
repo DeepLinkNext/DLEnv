@@ -1,4 +1,5 @@
 pub mod episode_grpc;
+pub mod management_grpc;
 
 pub mod control_grpc;
 

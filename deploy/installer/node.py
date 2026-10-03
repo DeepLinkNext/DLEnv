@@ -237,6 +237,10 @@ def configuration_settings(release, home, settings):
         if "components" not in worker or any(key in worker for key in ("catalog",)):
             raise ValueError("worker.yaml must declare components, not an installation index")
         runtime = worker["runtime"]
+        preparation_ms = runtime.get("preparation", {}).get("total_timeout_ms", 21_600_000)
+        if type(preparation_ms) is not int or preparation_ms <= 0:
+            raise ValueError("Invalid worker.yaml runtime.preparation.total_timeout_ms")
+        settings["worker_preparation_timeout_ms"] = preparation_ms
         profile_id = runtime.get("default_process_profile")
         profile = runtime["process_profiles"].get(profile_id)
         if runtime["process_profiles"] or profile_id is not None:
@@ -440,6 +444,9 @@ def probe_configuration(home, release, generation, settings):
     for profile in runtime.get("process_profiles", {}).values():
         profile["rootfs"] = candidate(profile["rootfs"])
         profile["bubblewrap"] = candidate(profile["bubblewrap"])
+    for name in ("docker", "podman"):
+        if runtime.get(name):
+            runtime[name]["bubblewrap"] = candidate(runtime[name]["bubblewrap"])
     return json.dumps(config)
 
 
@@ -646,6 +653,17 @@ def start_services(state):
             run(["systemctl", "enable", "--now", state["units"][role]])
 
 
+def worker_startup_timeout(settings):
+    # Worker startup includes SDK archive transfer/integrity verification before
+    # its backend probe/prewarm. Respect the declared preparation budget, with
+    # the existing four-minute allowance for bounded isolation/import probes.
+    # The default matches Worker PreparationSettings::default (six hours).
+    milliseconds = settings.get("worker_preparation_timeout_ms", 21_600_000)
+    if type(milliseconds) is not int or milliseconds <= 0:
+        raise ValueError("Invalid Worker preparation timeout")
+    return (milliseconds + 999) // 1000 + 240
+
+
 def prepare_worker(home, release, generation, settings):
     worker_settings = load_configurations(release, settings)[0]["worker"]
     owned_path(home, worker_settings["runtime"]["session_directory"], "state/worker").mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -653,7 +671,7 @@ def prepare_worker(home, release, generation, settings):
     try:
         probe = run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit", probe_unit,
             "--property=Delegate=cpu memory pids", "--setenv=UENV_INSTALL_ROOT=" + str(home), release / "bin/uenv-worker", "--config", "-",
-            "--delegate-cgroup", json.dumps(control_resources(release, settings)), "--probe-runtime"], input=probe_configuration(home, release, generation, settings), text=True, capture_output=True, timeout=240)
+            "--delegate-cgroup", json.dumps(control_resources(release, settings)), "--probe-runtime"], input=probe_configuration(home, release, generation, settings), text=True, capture_output=True, timeout=worker_startup_timeout(settings))
     except BaseException as error:
         # Killing systemd-run does not stop the service and its descendants.
         # Stop only this invocation's unit; --collect may already have removed it.
@@ -891,7 +909,7 @@ def worker_maintenance(home, *, resume=False):
         unit = state["units"]["worker"]
         if resume:
             run(["systemctl", "start", unit])
-            return wait_for(lambda: check_roles(home, state, ["worker"]), timeout=600)
+            return wait_for(lambda: check_roles(home, state, ["worker"]), timeout=worker_startup_timeout(state["settings"]))
         if not active(unit):
             raise ValueError("Refuse maintenance of an inactive Worker")
         # TimeoutStopSec=infinity and KillMode=mixed: only the main process gets
@@ -923,7 +941,7 @@ def recover_configuration(home, state):
     for role in ("hub", "server", "worker"):
         if role in journal["restart"]:
             run(["systemctl", "start", previous["units"][role]])
-            wait_for(lambda: check_roles(home, previous, [role]), timeout=600 if role == "worker" else 90)
+            wait_for(lambda: check_roles(home, previous, [role]), timeout=worker_startup_timeout(previous["settings"]) if role == "worker" else 90)
     write_json(home / "deployment-state.json", previous)
     return previous
 
@@ -992,12 +1010,14 @@ def update_configuration(home, expected, desired, *, check_only=False, worker_pa
                 own(path, (uid, gid), mode)
             state["configuration_hashes"] = configuration_hashes(Path(state["active"]["generation"]))
             state["settings"].update(config_dir=str((home / "config").resolve()), config_hashes={})
+            if "worker" in changed:
+                state["settings"]["worker_preparation_timeout_ms"] = settings["worker_preparation_timeout_ms"]
             state["active"]["settings"] = deepcopy(state["settings"])
             write_json(state_path, state)
             for role in ("hub", "server", "worker"):
                 if role in restart:
                     run(["systemctl", "start", state["units"][role]])
-                    wait_for(lambda: check_roles(home, state, [role]), timeout=600 if role == "worker" else 90)
+                    wait_for(lambda: check_roles(home, state, [role]), timeout=worker_startup_timeout(state["settings"]) if role == "worker" else 90)
             state.pop("configuration_update")
             write_json(state_path, state)
             return {"changed": changed}
@@ -1113,7 +1133,7 @@ def activate_role(home, state, role):
             content(release, "hub", {"release": str(release), "endpoint": endpoint, "publish": False,
                     "components": cfg["components"], "installation_root": str(home)}, env=role_environment(home, state, "worker"))
         run(["systemctl", "enable", "--now", state["units"][role]])
-        wait_for(lambda: check_roles(home, state, [role]), timeout=600 if role == "worker" else 90)
+        wait_for(lambda: check_roles(home, state, [role]), timeout=worker_startup_timeout(state["settings"]) if role == "worker" else 90)
     write_json(home / "deployment-state.json", state)
     if role == "complete":
         return report

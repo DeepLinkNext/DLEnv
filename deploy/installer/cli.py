@@ -13,6 +13,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="Install UEnv on one machine or a cluster; maintain an existing node.")
     parser.add_argument("--cluster", type=Path, help="Required for service installation: deploy/config/cluster-local.yaml or your multi-host YAML")
+    parser.add_argument("--nodes", nargs="+", help="Install/check only these Worker-only topology nodes; keep existing dependency services unchanged")
     parser.add_argument("--bundle", type=Path)
     parser.add_argument("--roles", help=argparse.SUPPRESS)
     parser.add_argument("--cluster-node", action="store_true", help=argparse.SUPPRESS)
@@ -35,7 +36,10 @@ def main(argv=None):
             parser.error("--cluster owns node settings; use its YAML instead of node installation options")
         from deploy.installer.cluster import main as cluster_main
         return cluster_main(["--cluster", str(args.cluster),
-                             "--action", args.action, *(["--yes"] if args.yes else []), *(["--plan"] if args.plan else [])])
+                             "--action", args.action, *(["--yes"] if args.yes else []), *(["--plan"] if args.plan else []),
+                             *(["--nodes", *args.nodes] if args.nodes is not None else [])])
+    if args.nodes is not None:
+        parser.error("--nodes requires --cluster")
     if args.action == "install" and not args.cluster_node and args.mode != "program-only":
         parser.error("--cluster is required for service installation; use --cluster deploy/config/cluster-local.yaml or --cluster deploy/config/cluster-multihost.yaml")
     if args.cluster_node and (not args.roles or not args.config_dir):

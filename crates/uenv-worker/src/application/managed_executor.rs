@@ -294,6 +294,11 @@ impl Backend for RoleBackend {
                     "uenv.worker.bootstrap:create_model".into(),
                 ])?;
                 c.env("UENV_BOOTSTRAP", &encoded);
+                // The trusted model transport uses the deployment CA alongside
+                // system roots. Extension roles do not inherit host trust paths.
+                if let Some(ca) = std::env::var_os("UENV_CA_CERT") {
+                    c.env("UENV_CA_CERT", ca);
+                }
                 if let Some(path) = &self.settings.model_credentials_file {
                     c.env(
                         "UENV_MODEL_CREDENTIALS",

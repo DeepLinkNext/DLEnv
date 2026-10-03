@@ -63,9 +63,14 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.hub.publish_package.return_value = deepcopy(self.component)
         self.hub.list_packages.return_value = {'releases': [self.manifest]}
         self.client = Mock(registry=SchemaRegistry.bundled())
+        self.client.management.get.return_value = {"target":{"id":"training-test-1","kind":"training"},
+            "stop_requested":False,"observation":{"state":"running"}}
         self.client.__enter__ = Mock(return_value=self.client)
         self.client.__exit__ = Mock(return_value=False)
         self.factory = Mock(return_value=self.client)
+        registration = patch('uenv.bridge.training_management.register_training')
+        registration.start()
+        self.addCleanup(registration.stop)
         self.headers = {'Authorization': 'Bearer ' + TOKEN}
         self.sources = {'role': 'agent', 'files': {'pyproject.toml': '[project]\nname="a"\nversion="1"', 'agent.py': 'source-before'}}
         self.targets = {'server': 'http://server', 'hub': 'http://hub', 'workers': [{'name': 'node-1', 'worker_id': 'worker-1', 'process_profiles': []}]}
@@ -78,7 +83,8 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         async def workers_page(request):
             self.worker_page_queries.append(dict(request.query))
             return web.json_response({'workers':self.workers,'matched_count':1,'total_workers':50,
-                'ready_workers':2,'missing_heartbeat':3,'capacity':100})
+                'ready_workers':2,'missing_heartbeat':3,'capacity':100,
+                'online_workers':7,'offline_workers':40,'ready_capacity':4})
         metrics_app.router.add_get('/workers/page',workers_page)
         self.metrics = TestServer(metrics_app)
         await self.metrics.start_server()
@@ -119,8 +125,10 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
             return {'credential_ref': payload['reference'], 'workers': [{'worker_id': 'worker-1', 'state': 'succeeded'}]}
         if action in {'create', 'status', 'stop'}:
             return {'submission_id': payload['id'], 'state': 'RUNNING', 'start_time_ms': 10, 'end_time_ms': None}
+        if action == 'configuration':
+            return {'execution_config': {'source': 'saved_launch_recipe', 'trainer': {'algorithm': {'adv_estimator': 'grpo'}}}}
         if action in {'metrics', 'logs'}:
-            return {'records': [], 'next_offset': 0, 'reset': False}
+            return {'records': [], 'next_offset': 0, 'reset': False, 'has_more': False}
         raise AssertionError(command)
 
     async def post(self, path, body, key='operation-test-1'):
@@ -136,11 +144,26 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         self.fail('Operation did not finish')
 
+    async def test_loopback_management_needs_no_token_and_rejects_external_host(self):
+        await self.http.close()
+        self.settings['authentication'] = 'loopback'
+        self.http = await self.open_http()
+        response = await self.http.get('/api/capabilities')
+        self.assertFalse((await response.json())['authorization_required'])
+        response = await self.http.get('/api/operations')
+        self.assertEqual(response.status, 200, await response.text())
+        response = await self.http.get('/api/operations', headers={'Host': 'outside.example'})
+        self.assertEqual(response.status, 403)
+        response = await self.http.post('/api/uploads', headers={'Origin': 'http://outside.example'})
+        self.assertEqual(response.status, 403)
+
     async def test_worker_page_forwards_bounded_query_and_preserves_global_totals(self):
         response=await self.http.get('/api/workers/page?search=worker&state=unready&offset=0&limit=1')
         self.assertEqual(response.status,200,await response.text())
         value=await response.json()
         self.assertEqual(value['total_workers'],50)
+        self.assertEqual(value['ready_capacity'],4)
+        self.assertEqual(value['offline_workers'],40)
         self.assertEqual(len(value['workers']),1)
         self.assertEqual(self.worker_page_queries,[{'search':'worker','state':'unready','offset':'0','limit':'1'}])
         for query in ('limit=101','offset=-1','state=imaginary','limit=1&limit=2','host=outside'):
@@ -300,8 +323,15 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def test_training_submit_uses_verl_environment_and_fixed_identity(self):
         cfg = template({'release_directory': str(ROOT)}, 'sync')
         cfg['actor_rollout_ref']['model']['path'] = '/shared/model'
+        heldout = self.root / 'training/heldout/input'
+        heldout.mkdir(parents=True, mode=0o700)
+        for directory in (heldout.parent, heldout.parent.parent): directory.chmod(0o700)
+        (heldout / 'samples.jsonl').write_text('{"task":{"sample_id":"validation","dataset":{"id":"data"}}}\n')
+        (heldout / 'train.yaml').write_text('purpose: training\nmodel:\n  model_id: /shared/model\n')
+        for path in heldout.iterdir(): path.chmod(0o600)
+        cfg['data']['val_files'] = [str(heldout / 'samples.jsonl')]
         body = {'run': {'purpose': 'training', 'model': {'model_id': '/shared/model'}}, 'trainer': cfg, 'mode': 'sync', 'name': 'real training'}
-        with patch('uenv.bridge.web.resolve_hub_run', return_value=({}, {})) as resolve:
+        with patch('uenv.bridge.web.resolve_hub_run', return_value=({}, {})) as resolve, patch('uenv.bridge.training_management.register_training'):
             response = await self.post('/api/trainings', body, key='training-test-1')
         self.assertEqual(response.status, 202, await response.text())
         operation = await self.finished('training-test-1')
@@ -314,6 +344,8 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         response = await self.http.get('/api/trainings/training-test-1', headers=self.headers)
         detail = await response.json()
         self.assertEqual(detail['job']['state'], 'RUNNING')
+        self.assertEqual(detail['execution_config']['trainer']['algorithm']['adv_estimator'], 'grpo')
+        self.assertEqual(detail['trainer'], body['trainer'])
         response = await self.post('/api/trainings/training-test-1/stop', {'cancel_sampling': True})
         self.assertEqual(response.status, 200)
         self.assertEqual((await response.json())['state'], 'RUNNING')

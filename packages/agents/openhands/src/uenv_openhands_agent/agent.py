@@ -337,7 +337,10 @@ class OpenHandsIntegration:
                 expected = call["arguments"]
                 if native:
                     expected = self.native_definitions[name].action_from_arguments(
-                        expected
+                        # Official schema validators may consume discriminator
+                        # keys in place. Admission must retain the original
+                        # generated call, not that normalized comparison input.
+                        deepcopy(expected)
                     )
                     matches = expected == arguments
                 else:

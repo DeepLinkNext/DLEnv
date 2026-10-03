@@ -18,6 +18,12 @@ class DscodebenchScorer(Scorer):
             for path, value in files.items():
                 self._remaining()
                 sandbox.write_file(path, value.encode() if isinstance(value, str) else value)
+            for asset in self._scoring_assets:
+                self._remaining()
+                # ArtifactRef's validated digest names the immutable input;
+                # an author cannot choose a path that replaces scoring code.
+                sandbox.write_file("asset-" + asset["digest"].split(":", 1)[1],
+                                   self.read_artifact(asset))
             if self._input_directory is not None and "inputs.manifest.json" in files:
                 # The candidate is the sole consumer of the reference snapshot.
                 # Its complete copy now lives in its own sandbox; comparison
@@ -65,6 +71,7 @@ class DscodebenchScorer(Scorer):
             raise ValueError("DSCODEBENCH_REFERENCE_SOLUTION_REQUIRED")
         plan = private.evaluation_plan
         self._plan = plan
+        self._scoring_assets = private.scoring_assets
         self._deadline = time.monotonic() + plan["timeout_ms"] / 1000
         if plan["test_argv"]:
             raise ValueError("DSCODEBENCH_TEST_ARGV_MUST_BE_EMPTY")

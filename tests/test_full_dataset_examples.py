@@ -101,7 +101,7 @@ class FullDatasetExamplesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed"):
                 self.example.check_sources(spec, raw)
 
-    def test_standard_evaluation_wait_submits_full_split_including_tail(self):
+    def test_direct_evaluation_wait_submits_full_split_including_tail(self):
         from uenv.bridge.cli import main
         from uenv.bridge.evaluation import evaluate_prepared
         calls = []
@@ -126,7 +126,7 @@ class FullDatasetExamplesTests(unittest.TestCase):
             root = Path(temporary)
             (root / "evaluation.yaml").write_text('{"dataset": {}}')
             with patch("uenv.bridge.cli.UEnvClient", Client), patch("uenv.bridge.cli.load_client_settings", return_value=Namespace(server="http://unused", hub="http://unused")):
-                result = main(["--run", str(root / "evaluation.yaml"), "--wait", "--output", str(root / "results.jsonl")])
+                result = main(["--direct", "--run", str(root / "evaluation.yaml"), "--wait", "--output", str(root / "results.jsonl")])
             self.assertEqual(result, 0)
             self.assertEqual(calls, [str(i) for i in range(1319)])
             self.assertEqual(len((root / "results.jsonl").read_text().splitlines()), 1319)

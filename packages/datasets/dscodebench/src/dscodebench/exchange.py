@@ -13,7 +13,9 @@ from collections.abc import Mapping
 from pathlib import Path
 
 CHUNK_BYTES = 8 * 1024 * 1024
-MAX_CHUNKS = 1024
+# Full official 200-case tensor results can exceed 8 GiB before compression.
+# This finite wire bound does not exempt any workspace from its resource quota.
+MAX_CHUNKS = 2048
 MAX_RECORD_BYTES = 64 * 1024 * 1024
 MANIFEST_BYTES = 256 * 1024
 # Official numpy100 returns three arrays totaling up to434,895,552 bytes.

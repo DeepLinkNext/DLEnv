@@ -11,27 +11,27 @@ agent:  # 执行本次任务的智能体
     version: 1.0.2  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
-    system_prompt: '使用 add、subtract、multiply、divide 工具辅助整数计算；工具结果用于推理，最后一行写 #### 数值。'  # 本数据集要求的回答格式，应与评分规则一致
+    system_prompt: '使用 add、subtract、multiply、divide 工具辅助整数计算；工具结果用于推理。'  # 答案格式由 GSM8K 环境追加到题目末尾
 tools:  # 本次允许智能体使用的工具；空列表表示不提供工具
   - name: add  # 模型调用时使用的工具名
     implementation:
       id: datasets/gsm8k/tools/add  # 随 GSM8K 代码包发布的工具
-      version: 1.0.4  # 与已发布的 GSM8K 工具版本一致
+      version: 1.0.5  # 与已发布的 GSM8K 工具版本一致
     config: {}  # 该工具无需额外配置
   - name: subtract  # 模型调用时使用的工具名
     implementation:
       id: datasets/gsm8k/tools/subtract  # 随 GSM8K 代码包发布的工具
-      version: 1.0.4  # 与已发布的 GSM8K 工具版本一致
+      version: 1.0.5  # 与已发布的 GSM8K 工具版本一致
     config: {}  # 该工具无需额外配置
   - name: multiply  # 模型调用时使用的工具名
     implementation:
       id: datasets/gsm8k/tools/multiply  # 随 GSM8K 代码包发布的工具
-      version: 1.0.4  # 与已发布的 GSM8K 工具版本一致
+      version: 1.0.5  # 与已发布的 GSM8K 工具版本一致
     config: {}  # 该工具无需额外配置
   - name: divide  # 模型调用时使用的工具名
     implementation:
       id: datasets/gsm8k/tools/divide  # 随 GSM8K 代码包发布的工具
-      version: 1.0.4  # 与已发布的 GSM8K 工具版本一致
+      version: 1.0.5  # 与已发布的 GSM8K 工具版本一致
     config: {}  # 该工具无需额外配置
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: false  # true 启用评分；false 只采集轨迹

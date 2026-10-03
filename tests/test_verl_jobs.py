@@ -26,6 +26,13 @@ class VeRLJobsTests(unittest.TestCase):
             'server': 'http://server', 'hub': 'http://hub'}
         cfg = jobs.template(self.settings, 'sync')
         cfg['actor_rollout_ref']['model']['path'] = '/shared/model with spaces'
+        validation = self.root / 'shared/heldout/input'
+        validation.mkdir(parents=True, mode=0o700)
+        for directory in (validation.parent, validation.parent.parent): directory.chmod(0o700)
+        (validation / 'samples.jsonl').write_text(json.dumps({'task': {'dataset': {'id': 'dataset', 'split': 'train'}, 'sample_id': 'heldout'}}) + '\n')
+        (validation / 'train.yaml').write_text(yaml.safe_dump({'purpose': 'training', 'model': {'model_id': '/shared/model with spaces'}}))
+        for path in validation.iterdir(): path.chmod(0o600)
+        cfg['data']['val_files'] = [str(validation / 'samples.jsonl')]
         self.body = {'mode': 'sync', 'run': {'purpose': 'training', 'model': {'model_id': cfg['actor_rollout_ref']['model']['path']}}, 'trainer': cfg}
         self.identifier, self.fingerprint = 'training-test-1', 'fingerprint-one'
         self.info = SimpleNamespace(submission_id=self.identifier, metadata={'uenv_fingerprint': self.fingerprint}, status='RUNNING', start_time=12, end_time=None)
@@ -38,7 +45,7 @@ class VeRLJobsTests(unittest.TestCase):
         self.assertEqual(yaml.safe_load(Path(run).read_text())['purpose'], 'training')
         self.assertEqual(yaml.safe_load(Path(config).read_text()), {'server': 'http://server', 'hub': 'http://hub'})
         destination.mkdir()
-        (destination / 'samples.jsonl').write_text('{}\n')
+        (destination / 'samples.jsonl').write_text(json.dumps({'task': {'dataset': {'id': 'dataset', 'split': 'train'}, 'sample_id': 'training'}}) + '\n')
         (destination / 'train.yaml').write_text('purpose: training\n')
 
     def create(self):
@@ -55,10 +62,31 @@ class VeRLJobsTests(unittest.TestCase):
         self.assertEqual(shlex.split(kwargs['entrypoint']), [sys.executable, '-m', 'uenv.bridge.integrations.verl.jobs', 'driver', '--directory', str(root), '--mode', 'sync'])
         cfg = yaml.safe_load((root / 'train.yaml').read_text())
         self.assertEqual(cfg['data']['train_files'], [str(root / 'input/samples.jsonl')])
-        self.assertEqual(cfg['data']['val_files'], [])
+        self.assertEqual(cfg['data']['val_files'], [str(root / 'validation/samples.jsonl')])
+        self.assertEqual(json.loads((root / 'validation/partition-audit.json').read_text())['overlap'], 0)
         self.assertEqual(cfg['trainer']['logger'], ['console', 'file'])
         self.assertEqual(cfg['uenv']['output_dir'], str(root / 'runs'))
         self.assertEqual(kwargs['runtime_env']['env_vars']['VERL_FILE_LOGGER_PATH'], str(root / 'metrics.jsonl'))
+
+    def test_recipe_exposes_bounded_fsdp2_optimizer_offload_without_import_overrides(self):
+        actor = self.body['trainer']['actor_rollout_ref']['actor']
+        actor['strategy'] = 'fsdp2'
+        actor['fsdp_config'].update(optimizer_offload=True, offload_policy=True)
+        model = self.body['trainer']['actor_rollout_ref']['model']
+        model.update(lora_rank=8, lora_alpha=16, target_modules=['q_proj', 'v_proj'])
+        actor['checkpoint']['save_lora_only'] = True
+        self.body['trainer']['actor_rollout_ref']['rollout']['max_num_seqs'] = 2
+        cfg = jobs.validate_config(self.settings, self.body)
+        self.assertEqual(cfg['actor_rollout_ref']['actor']['strategy'], 'fsdp2')
+        self.assertTrue(cfg['actor_rollout_ref']['actor']['fsdp_config']['optimizer_offload'])
+        self.assertTrue(cfg['actor_rollout_ref']['actor']['fsdp_config']['offload_policy'])
+        self.assertEqual(cfg['actor_rollout_ref']['model']['lora_rank'], 8)
+        self.assertEqual(cfg['actor_rollout_ref']['model']['target_modules'], ['q_proj', 'v_proj'])
+        self.assertTrue(cfg['actor_rollout_ref']['actor']['checkpoint']['save_lora_only'])
+        self.assertEqual(cfg['actor_rollout_ref']['rollout']['max_num_seqs'], 2)
+        actor['fsdp_config']['arbitrary_import_path'] = '/operator/code.py'
+        with self.assertRaisesRegex(ValueError, 'UNKNOWN_TRAINING_SETTING'):
+            jobs.validate_config(self.settings, self.body)
 
     def test_lost_submit_reply_never_creates_a_second_job(self):
         self.client.submit_job.side_effect = RuntimeError('response lost')
@@ -70,6 +98,22 @@ class VeRLJobsTests(unittest.TestCase):
         self.client.get_job_info.side_effect = RuntimeError('cluster restarted; old job missing')
         with self.assertRaises(RuntimeError): self.create()
         self.client.submit_job.assert_called_once()
+
+    def test_native_template_options_are_supported_without_opening_other_recipe_keys(self):
+        self.body['trainer']['data']['apply_chat_template_kwargs'] = {'enable_thinking': False}
+        cfg = jobs.validate_config(self.settings, self.body)
+        self.assertEqual(cfg['data']['apply_chat_template_kwargs'], {'enable_thinking': False})
+        for options in ({'return_dict': True}, {'chat_template': 'replacement'}, {'conversation': 'override'},
+                        {'tools': 'override'}, {'enable_thinking': '${oc.env:SECRET}'},
+                        {'options': {'executable': 'pkg://evil'}}, {'temperature': float('nan')}):
+            value = deepcopy(self.body)
+            value['trainer']['data']['apply_chat_template_kwargs'] = options
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                jobs.validate_config(self.settings, value)
+        value = deepcopy(self.body)
+        value['trainer']['data']['arbitrary_import'] = 'pkg://evil'
+        with self.assertRaisesRegex(ValueError, 'UNKNOWN_TRAINING_SETTING'):
+            jobs.validate_config(self.settings, value)
 
     def test_foreign_job_and_changed_request_cannot_reuse_identity(self):
         self.create()
@@ -126,12 +170,13 @@ class VeRLJobsTests(unittest.TestCase):
         (root / 'runs').mkdir()
         (root / 'runs/run-run-a.json').write_text(json.dumps({'run_id': 'run-a'}))
         self.info.status = 'STOPPED'
-        client = Mock(); client.__enter__ = Mock(return_value=client); client.__exit__ = Mock(return_value=False)
+        client = Mock(); client.__enter__ = Mock(return_value=client)
+        client.management.catalog.return_value = {'items':[{'record':{'target':{'kind':'run','id':'run-a'}}}]}; client.__exit__ = Mock(return_value=False)
         with patch('uenv.bridge.client.UEnvClient', return_value=client):
             result = jobs.status(self.settings, self.identifier, self.fingerprint, client_factory=self.factory)
             self.assertTrue(result['sampling_cancelled'])
             jobs.status(self.settings, self.identifier, self.fingerprint, client_factory=self.factory)
-        client.cancel_run.assert_called_once_with('run-a')
+        client.management.stop.assert_called_once_with('run', 'run-a')
 
     def test_incremental_metrics_do_not_consume_incomplete_lines_and_reset_after_truncate(self):
         path = self.root / 'metrics.jsonl'
@@ -141,6 +186,8 @@ class VeRLJobsTests(unittest.TestCase):
         value = jobs.read_output(self.root, 'metrics.jsonl')
         self.assertEqual(value['records'], [{'step': 3, 'data': {'loss': 1.5}}])
         self.assertEqual(value['next_offset'], len(first))
+        self.assertFalse(value['has_more'], 'partial rows wait for a later poll')
+        self.assertTrue(value['incomplete'], 'terminal collection must not seal a partial row')
         with path.open('ab') as stream: stream.write(second[10:] + b'\n')
         value = jobs.read_output(self.root, 'metrics.jsonl', offset=value['next_offset'])
         self.assertEqual(value['records'][0]['step'], 4)
@@ -148,6 +195,32 @@ class VeRLJobsTests(unittest.TestCase):
         value = jobs.read_output(self.root, 'metrics.jsonl', offset=value['next_offset'])
         self.assertTrue(value['reset'])
         self.assertEqual(value['records'][0]['step'], 3)
+
+    def test_short_byte_limited_pages_are_not_end_of_history(self):
+        path = self.root / 'metrics.jsonl'
+        rows = [{'step': i, 'data': {'payload': 'x' * 60000}} for i in range(40)]
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        first = jobs.read_output(self.root, 'metrics.jsonl')
+        self.assertLess(len(first['records']), 100)
+        self.assertTrue(first['has_more'])
+        found = list(first['records'])
+        page = first
+        while page['has_more']:
+            page = jobs.read_output(self.root, 'metrics.jsonl', offset=page['next_offset'])
+            found.extend(page['records'])
+        self.assertEqual([r['step'] for r in found], list(range(40)))
+        self.assertEqual(page['next_offset'], path.stat().st_size)
+
+    def test_execution_configuration_is_saved_recipe_not_current_template(self):
+        self.create()
+        root = Path(self.settings['shared_directory']) / self.identifier
+        saved = yaml.safe_load((root / 'train.yaml').read_text())
+        with patch.object(jobs, 'template', side_effect=AssertionError('must not reconstruct history')):
+            cfg = jobs.configuration(root)
+        self.assertEqual(cfg['execution_config']['source'], 'saved_launch_recipe')
+        self.assertEqual(cfg['execution_config']['trainer'], saved)
+        self.assertEqual(saved['algorithm']['adv_estimator'], 'grpo')
+        self.assertEqual(jobs.configuration(self.root), {'execution_config': None})
 
     def test_output_bounds_indices_and_completed_checkpoint_marker(self):
         (self.root / 'driver.log').write_bytes(b'x' * (65536 + 1) + b'\n')
@@ -177,6 +250,40 @@ class VeRLJobsTests(unittest.TestCase):
     def test_identity_and_shared_directory_safety(self):
         for identifier in ('../escape', '/', 'short'):
             with self.assertRaises(ValueError): jobs._root(self.settings, identifier)
-        parent = Path(self.settings['shared_directory']); parent.mkdir(mode=0o755)
+        parent = Path(self.settings['shared_directory'])
+        parent.chmod(0o755)  # The security fixture must not depend on the runner's umask.
         with self.assertRaises(ValueError): jobs._root(self.settings, self.identifier)
         self.assertFalse((self.root / 'escape').exists())
+
+    def test_validation_must_be_private_prepared_and_nonempty(self):
+        source = Path(self.body['trainer']['data']['val_files'][0])
+        for files in ([], ['relative/samples.jsonl'], [str(self.root / 'samples.jsonl')]):
+            body = deepcopy(self.body); body['trainer']['data']['val_files'] = files
+            with self.assertRaises(ValueError):
+                jobs.create(self.settings, self.identifier, self.fingerprint, body, client_factory=self.factory, prepare=self.prepare)
+        source.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'PRIVATE'): self.create()
+        source.chmod(0o600)
+        source.write_text('')
+        with self.assertRaisesRegex(ValueError, 'EMPTY'): self.create()
+        self.client.submit_job.assert_not_called()
+
+    def test_overlapping_or_duplicate_validation_never_launches_ray(self):
+        source = Path(self.body['trainer']['data']['val_files'][0])
+        record = {'task': {'dataset': {'id': 'dataset', 'split': 'train'}, 'sample_id': 'training'}}
+        source.write_text(json.dumps(record) + '\n')
+        with self.assertRaisesRegex(ValueError, 'OVERLAP'): self.create()
+        source.write_text((json.dumps(record) + '\n') * 2)
+        with self.assertRaisesRegex(ValueError, 'DUPLICATE'): self.create()
+        self.client.submit_job.assert_not_called()
+
+    def test_validation_symlink_or_other_model_is_rejected(self):
+        source = Path(self.body['trainer']['data']['val_files'][0])
+        alias = source.parent / 'alias'; alias.symlink_to(source.parent, target_is_directory=True)
+        self.body['trainer']['data']['val_files'] = [str(alias / 'samples.jsonl')]
+        with self.assertRaisesRegex(ValueError, 'INVALID_VALIDATION'): self.create()
+        self.body['trainer']['data']['val_files'] = [str(source)]
+        (source.parent / 'train.yaml').write_text(yaml.safe_dump({'purpose': 'training', 'model': {'model_id': 'other'}}))
+        with self.assertRaisesRegex(ValueError, 'RUN_MISMATCH'): self.create()
+        self.prepare.assert_not_called()
+        self.client.submit_job.assert_not_called()

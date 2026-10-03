@@ -61,6 +61,9 @@ fn accepted_report(db: &Connection, report: &Value) -> Result<bool> {
     }
 }
 
+mod management;
+use uenv_common::ports::Clock;
+
 pub struct SqliteEpisodeRepository {
     db: Connection,
     capacity: usize,
@@ -153,6 +156,7 @@ impl SqliteEpisodeRepository {
         .map_err(db_error)?;
         db.execute("INSERT INTO server_metadata(key,value) VALUES('storage_identity',?) ON CONFLICT DO NOTHING",
             [uuid::Uuid::new_v4().to_string()]).map_err(db_error)?;
+        management::initialize(&db)?;
         Ok(Self { db, capacity })
     }
 }
@@ -341,6 +345,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         }
         let old_spec = old.map(decode).transpose()?;
         validate_batch_submission(batch, old_spec.as_ref(), schema)?;
+        management::validate_submission(&self.db, batch)?;
         let mut plans = std::collections::BTreeMap::new();
         for episode in uenv_contracts::array(batch, "episodes")? {
             let id = string(episode, "episode_id")?;
@@ -420,6 +425,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             return Err(ControlError::new("RUN_CANCELLED"));
         }
         validate_batch_submission(batch, old_spec.as_ref(), schema)?;
+        management::validate_submission(&tx, batch)?;
         let queued:usize=tx.query_row("SELECT count(*) FROM episodes WHERE state IN ('queued','dispatched','cancel_requested')",[],|r|r.get(0)).map_err(db_error)?;
         let episodes = uenv_contracts::array(batch, "episodes")?;
         let mut added = 0;
@@ -460,6 +466,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             ids.push(id);
         }
         let receipt = json!({"batch_id":batch_id,"episode_ids":ids});
+        management::index_run(&tx, run_id, Some(uenv_common::ports::SystemClock.unix_time_ms()))?;
         tx.execute(
             "INSERT INTO batches VALUES(?,?,?)",
             params![batch_id, hash, encode(&receipt)?],

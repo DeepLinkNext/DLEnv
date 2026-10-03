@@ -177,22 +177,25 @@ const worker = {
       process_limit: 16,
     },
   },
-  seen_at_ms: 10,
+  state: "missing_heartbeat",
+  seen_at_ms: 0,
   draining: false,
-  ready: true,
+  ready: false,
   reservations: [],
 };
 test("missing heartbeats are not converted to a fictitious zero load", async () => {
   reply([worker]);
   const result = await api.getWorkers();
   assert.equal(result[0].heartbeat, undefined);
-  assert.equal(result[0].ready, true);
+  assert.equal(result[0].ready, false);
   assert.deepEqual(plain(result[0].registration.components), [component]);
 });
 test("worker readiness does not imply free slots", async () => {
   reply([
     {
       ...worker,
+      state: "ready",
+      ready: true,
       heartbeat: {
         worker_id: "w1",
         timestamp_ms: 9,
@@ -322,10 +325,9 @@ test("submission sends the same idempotency key and full original public configu
     (error) => error.status === 502,
   );
 });
-test("accepted submission requires a real run ID and batch receipt", async () => {
+test("accepted management requires a run ID; any Server batch receipt is validated independently", async () => {
   for (const value of [
     { ...accepted, run_id: undefined },
-    { ...accepted, receipt: undefined },
     {
       ...accepted,
       receipt: { batch_id: "batch", episode_ids: ["duplicate", "duplicate"] },
@@ -588,6 +590,9 @@ test("Worker pages preserve global summaries and forward server-side filters", a
   reply({
     workers: [],
     matched_count: 0,
+    online_workers: 25,
+    offline_workers: 20,
+    ready_capacity: 40,
     total_workers: 50,
     ready_workers: 20,
     missing_heartbeat: 5,
@@ -595,6 +600,8 @@ test("Worker pages preserve global summaries and forward server-side filters", a
   });
   const page = await api.getWorkerPage("selected", "ready", 0, 20);
   assert.equal(page.total_workers, 50);
+  assert.equal(page.ready_capacity, 40);
+  assert.equal(page.offline_workers, 20);
   assert.equal(page.workers.length, 0);
   const url = new URL(calls[0].url, "https://console.invalid");
   assert.equal(url.pathname, "/api/workers/page");
@@ -602,6 +609,9 @@ test("Worker pages preserve global summaries and forward server-side filters", a
   reply({
     workers: [],
     matched_count: 10,
+    online_workers: 0,
+    offline_workers: 5,
+    ready_capacity: 0,
     total_workers: 5,
     ready_workers: 0,
     missing_heartbeat: 0,
@@ -611,6 +621,9 @@ test("Worker pages preserve global summaries and forward server-side filters", a
   reply({
     workers: [],
     matched_count: 0,
+    online_workers: 0,
+    offline_workers: 0,
+    ready_capacity: 0,
     total_workers: 0,
     ready_workers: 0,
     missing_heartbeat: 0,
@@ -618,6 +631,91 @@ test("Worker pages preserve global summaries and forward server-side filters", a
     next_offset: 1,
   });
   await assert.rejects(api.getWorkerPage());
+});
+
+test("metric continuation uses explicit byte-budget pagination", async () => {
+  reply({
+    records: [{ step: 1, data: {} }],
+    next_offset: 100,
+    reset: false,
+    has_more: true,
+  });
+  assert.equal(
+    (await api.getTrainingOutput("train", "metrics")).has_more,
+    true,
+  );
+  reply({ records: [], next_offset: 100, reset: false, has_more: true });
+  await assert.rejects(api.getTrainingOutput("train", "metrics", 100));
+  reply({ records: [], next_offset: 0, reset: false });
+  await assert.rejects(
+    api.getTrainingOutput("train", "metrics"),
+    "missing continuation contract is not EOF",
+  );
+  const cursors = [],
+    steps = [];
+  await api.readTrainingMetrics(
+    "train",
+    0,
+    new AbortController().signal,
+    (page) => {
+      steps.push(...page.records.map((r) => r.step));
+    },
+    async (_id, _kind, offset) => {
+      cursors.push(offset);
+      return {
+        records: [{ step: offset ? 40 : 18, data: {} }],
+        next_offset: offset ? 200 : 100,
+        reset: false,
+        has_more: !offset,
+      };
+    },
+  );
+  assert.deepEqual(cursors, [0, 100]);
+  assert.deepEqual(steps, [18, 40]);
+});
+
+test("training separates submitted config from saved execution recipe", async () => {
+  reply({
+    operation: operation("training", undefined, "running"),
+    name: "actual",
+    mode: "sync",
+    run: {},
+    trainer: {},
+    execution_config: {
+      source: "saved_launch_recipe",
+      trainer: { algorithm: { adv_estimator: "grpo" } },
+    },
+  });
+  const value = await api.getTraining("operation-abc");
+  assert.equal(value.trainer.algorithm, undefined);
+  assert.equal(value.execution_config.trainer.algorithm.adv_estimator, "grpo");
+});
+
+test("catalog reads one complete page and rejects duplicate identities or mixed records", async () => {
+  const item = {record:{target:{kind:"run",id:"run-1"},run:{name:"Test",datasets:[dataset],dataset_package:component,
+    purpose:"evaluation",planned_episodes:10}},purpose:"evaluation",state:"completed",phase:"ended",termination_reason:"completed",
+    accepted:10,ended:10,results:{scored:10,judged:10,passed:8,score_errors:0,trajectories:10},sampling_runs:0,stale:false};
+  reply({items:[item],total:1001,next_offset:1});
+  const page=await api.listCatalog({offset:0,limit:1,sort:"newest",search:"a & b"});
+  assert.equal(calls.length,1);
+  assert.equal(page.items[0].results.passed,8);
+  assert.equal(new URL(calls[0].url,"https://console.invalid").searchParams.get("search"),"a & b");
+  reply({items:[item,item],total:2});
+  await assert.rejects(()=>api.listCatalog({offset:0,limit:2,sort:"newest"}));
+  reply({items:[{...item,record:{...item.record,training:{}}}],total:1});
+  await assert.rejects(()=>api.listCatalog({offset:0,limit:1,sort:"newest"}));
+  reply({items:[{...item,termination_reason:undefined}],total:1});
+  await assert.rejects(()=>api.listCatalog({offset:0,limit:1,sort:"newest"}));
+});
+
+
+test("offline Worker state stays authoritative despite its last draining heartbeat", async () => {
+  reply([{...worker, state:"offline",ready:false,draining:true}]);
+  const [result]=await api.getWorkers();
+  assert.equal(result.state,"offline");
+  assert.equal(result.draining,true);
+  reply([{...worker,state:"invented"}]);
+  await assert.rejects(api.getWorkers());
 });
 
 for (const { name, action } of tests) {

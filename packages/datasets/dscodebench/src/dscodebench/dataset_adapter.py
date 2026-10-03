@@ -35,6 +35,16 @@ class DscodebenchAdapter(DatasetAdapter):
             if not isinstance(row.get(key), str) or not row[key].strip():
                 raise ValueError("DSCODEBENCH_SOURCE_FIELDS_MUST_BE_NONEMPTY_TEXT")
         materials = {}
+        assets = []
+        for asset in row.get("scoring_assets", []):
+            if isinstance(asset, str):
+                asset = self.store_file(asset)
+            elif isinstance(asset, dict):
+                asset = deepcopy(asset)
+            else:
+                raise TypeError("DSCODEBENCH_SCORING_ASSET_MUST_BE_PATH_OR_ARTIFACT")
+            registry.validate("ArtifactRef", asset)
+            assets.append(asset)
         for original, normalized in (
             ("test_script", "tests"),
             ("ground_truth_code", "reference_solution"),
@@ -64,5 +74,6 @@ class DscodebenchAdapter(DatasetAdapter):
                 num_tests=num_tests,
                 test_seed=test_seed,
                 evaluation_plan=plan,
+                scoring_assets=assets,
             ),
         )

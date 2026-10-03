@@ -8,6 +8,25 @@ def profile(repo):
     return registry.get(repo)
 
 
+def installation_argv(repo):
+    """Install the current checkout using the pinned official repository profile.
+
+    Images contain an installation rooted at /testbed. A copied checkout must
+    be installed again, especially for editable Python packages with src layout.
+    """
+    from swesmith.profiles.python import PythonProfile
+    repository = profile(repo)
+    commands = repository.install_cmds
+    if not commands:
+        return []
+    if not isinstance(commands, list) or any(not isinstance(cmd, str) or not cmd.strip() for cmd in commands):
+        raise ValueError('SWE_SMITH_INVALID_INSTALL_COMMANDS')
+    prefix = 'set -e\n'
+    if isinstance(repository, PythonProfile):
+        prefix += 'source /opt/miniconda3/bin/activate testbed\n'
+    return [['bash', '-lc', prefix + '\n'.join(commands)]]
+
+
 def test_command(row):
     command, _ = profile(row['repo']).get_test_cmd(row)
     # 官方 Mypy 配置以 -k 结尾，但源样本没有该配置期待的 PR test_patch。

@@ -15,6 +15,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Submit and manage unified UEnv runs")
     parser.add_argument("--config", type=Path, help="Client connection YAML")
     parser.add_argument("--endpoint")
+    parser.add_argument("--direct", action="store_true", help="Explicit legacy caller-owned submission; --wait owns its window")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--run", type=Path)
     action.add_argument(
@@ -56,10 +57,12 @@ def main(argv=None):
     )
     parser.add_argument("--wait", action="store_true")
     parser.add_argument("--output", type=Path, help="Write unchanged EpisodeResult JSONL; requires --wait")
-    parser.add_argument("--batch-size", type=int, help="Maximum submitted episodes awaiting results; requires --wait")
+    parser.add_argument("--batch-size", type=int, help="Maximum submitted episodes awaiting results")
     args = parser.parse_args(argv)
-    if (args.output is not None or args.batch_size is not None) and not (args.run and args.wait):
-        parser.error("--output and --batch-size require --run and --wait")
+    if args.output is not None and not (args.run and args.wait):
+        parser.error("--output requires --run and --wait")
+    if args.batch_size is not None and (not args.run or (args.direct and not args.wait)):
+        parser.error("--batch-size requires --run; --direct also requires --wait")
     if args.batch_size is not None and args.batch_size < 1:
         parser.error("--batch-size must be positive")
     try:
@@ -68,6 +71,8 @@ def main(argv=None):
     except ValueError as error:
         parser.error(str(error))
     args.endpoint = connection.server
+    if args.run and not args.direct and not connection.management:
+        parser.error("Managed runs require management in client.yaml; --direct explicitly selects caller-owned submission")
     if args.status is not None or args.cancel_run is not None:
         if any(
             (
@@ -87,7 +92,8 @@ def main(argv=None):
             result = (
                 client.run_status(args.status)
                 if args.status is not None
-                else client.cancel_run(args.cancel_run)
+                else (client.cancel_run(args.cancel_run) if args.direct
+                      else client.management.stop("run", args.cancel_run))
             )
             print(json.dumps(result, ensure_ascii=False))
         return
@@ -199,6 +205,17 @@ def main(argv=None):
                 flush=True,
             )
 
+        if not args.direct:
+            from .management_gateway import ManagementGatewayClient
+            from .evaluation import observe_prepared
+            manager = ManagementGatewayClient(connection.management, token_file=connection.management_token_file)
+            operation = manager.submit_prepared(prepared, batch_size=args.batch_size or 100)
+            print(json.dumps(operation, ensure_ascii=False), file=sys.stderr if args.wait else sys.stdout, flush=True)
+            if args.wait:
+                summary = observe_prepared(client, prepared, output=args.output)
+                print(json.dumps(summary, ensure_ascii=False), file=sys.stderr)
+                return summary["exit_code"]
+            return 0
         if args.wait:
             summary = client.evaluate_prepared(prepared, batch_size=args.batch_size or 100,
                                                output=args.output, on_submitted=print_receipt)

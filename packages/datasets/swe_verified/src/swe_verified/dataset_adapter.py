@@ -2,6 +2,7 @@ import json
 import re
 import shlex
 from copy import deepcopy
+from pathlib import PurePosixPath
 
 from uenv.sdk import DatasetAdapter, PreparedSample
 
@@ -79,6 +80,48 @@ def django_test_modules(test_patch, expected_tests):
     return modules
 
 
+_MATPLOTLIB_BUILD_REQUIREMENTS_BASE = '''import importlib.metadata,sys
+from pip._vendor.packaging.version import Version
+for index,(name,minimum) in enumerate([("certifi","2020.06.20"),("numpy","1.19"),("setuptools_scm","7")]):
+    try:value=importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:sys.exit(101+index*10)
+    if Version(value)<Version(minimum):sys.exit(102+index*10)
+'''
+_MATPLOTLIB36_BUILD_REQUIREMENTS = _MATPLOTLIB_BUILD_REQUIREMENTS_BASE + 'sys.exit(0)\n'
+_MATPLOTLIB37_BUILD_REQUIREMENTS = _MATPLOTLIB_BUILD_REQUIREMENTS_BASE + '''try:import pybind11
+except ImportError:sys.exit(141)
+if Version(pybind11.__version__)<Version("2.6"):sys.exit(142)
+sys.exit(0)
+'''
+
+
+def matplotlib_install_command(version):
+    # The official 3.6 image already contains the pinned build requirements.
+    # Verify them before using its environment; isolated builds otherwise try
+    # to fetch a second dependency environment during scoring.
+    checker = {"3.6": _MATPLOTLIB36_BUILD_REQUIREMENTS, "3.7": _MATPLOTLIB37_BUILD_REQUIREMENTS}[version]
+    return (
+        "python -c " + shlex.quote(checker)
+        + " && python -m pip install --no-build-isolation -e ."
+    )
+
+
+def pytest_test_files(test_patch):
+    """Match the official file-level pytest selection; retain all grading IDs."""
+    if not isinstance(test_patch, str):
+        raise ValueError("SWE_PYTEST_TEST_PATCH_TEXT_REQUIRED")
+    files = list(dict.fromkeys(re.findall(
+        r"^diff --git a/\S+ b/(\S+\.py)$",
+        test_patch, re.MULTILINE,
+    )))
+    if not files or any(
+        PurePosixPath(name).is_absolute() or ".." in PurePosixPath(name).parts
+        or name.startswith("-") for name in files
+    ):
+        raise ValueError("SWE_PYTEST_TEST_FILES_REQUIRED")
+    return files
+
+
 def evaluation_plan(row):
     variant = "verified"
     if "evaluation_plan" in row:
@@ -104,6 +147,8 @@ def evaluation_plan(row):
             "matplotlib/matplotlib": "pip install -e .",
             "pydata/xarray": "pip install -e .",
         }.get(repo)
+        if repo == "matplotlib/matplotlib" and str(row.get("version", "")) in {"3.6", "3.7"}:
+            install = matplotlib_install_command(str(row["version"]))
     # Commands are explicit source instructions, quoted only when building arguments.
     prefix = "" if variant == "pro" else "source /opt/miniconda3/bin/activate testbed; "
     for command in (install,):
@@ -130,6 +175,8 @@ def evaluation_plan(row):
         ):
             argv = ["python", "bin/test", *tests]
         else:
+            if repo in {"matplotlib/matplotlib", "astropy/astropy"}:
+                tests = pytest_test_files(row.get("test_patch"))
             argv = [
                 "python",
                 "-m",

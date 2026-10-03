@@ -2,6 +2,39 @@
 use serde_json::Value;
 use uenv_contracts::{Result, u64_field};
 
+pub const HEARTBEAT_MAX_AGE_MS: u64 = 15_000;
+
+pub fn heartbeat_is_current(snapshot: &Value, now: u64) -> Result<bool> {
+    Ok(!snapshot["heartbeat"].is_null()
+        && now.saturating_sub(u64_field(snapshot, "seen_at_ms")?) <= HEARTBEAT_MAX_AGE_MS)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerState {
+    MissingHeartbeat,
+    Offline,
+    Draining,
+    Ready,
+    Unready,
+}
+
+/// Liveness takes precedence over the last heartbeat's admission flags.
+/// Offline does not assert that the remote process has stopped.
+pub fn current_state(snapshot: &Value, now: u64) -> Result<WorkerState> {
+    if snapshot["heartbeat"].is_null() {
+        Ok(WorkerState::MissingHeartbeat)
+    } else if !heartbeat_is_current(snapshot, now)? {
+        Ok(WorkerState::Offline)
+    } else if snapshot["draining"] == true || snapshot["heartbeat"]["draining"] == true {
+        Ok(WorkerState::Draining)
+    } else if current_capacity(snapshot, now)?.is_some() {
+        Ok(WorkerState::Ready)
+    } else {
+        Ok(WorkerState::Unready)
+    }
+}
+
 pub struct WorkerCapacity<'a> {
     pub registration: &'a Value,
     pub effective_load: u64,
@@ -12,10 +45,9 @@ pub struct WorkerCapacity<'a> {
 pub fn current_capacity(snapshot: &Value, now: u64) -> Result<Option<WorkerCapacity<'_>>> {
     let heartbeat = &snapshot["heartbeat"];
     if snapshot["draining"] == true
-        || heartbeat.is_null()
+        || !heartbeat_is_current(snapshot, now)?
         || heartbeat["preparation_ready"] != true
         || heartbeat["draining"] == true
-        || now.saturating_sub(u64_field(snapshot, "seen_at_ms")?) > 15_000
     {
         return Ok(None);
     }
@@ -83,5 +115,21 @@ mod tests {
         s["heartbeat"]["draining"] = json!(false);
         s["heartbeat"]["active_leases"] = json!(["unknown"]);
         assert!(current_capacity(&s, 100).unwrap().is_none());
+    }
+
+    #[test]
+    fn observed_state_expires_drain_and_recovers_on_new_heartbeat() {
+        let mut s = snapshot();
+        assert_eq!(current_state(&s, 15_100).unwrap(), WorkerState::Ready);
+        s["heartbeat"]["draining"] = json!(true);
+        assert_eq!(current_state(&s, 15_100).unwrap(), WorkerState::Draining);
+        assert_eq!(current_state(&s, 15_101).unwrap(), WorkerState::Offline);
+        s["heartbeat"]["draining"] = json!(false);
+        s["seen_at_ms"] = json!(15_101);
+        assert_eq!(current_state(&s, 15_101).unwrap(), WorkerState::Ready);
+        s["heartbeat"]["preparation_ready"] = json!(false);
+        assert_eq!(current_state(&s, 15_101).unwrap(), WorkerState::Unready);
+        s["heartbeat"] = Value::Null;
+        assert_eq!(current_state(&s, 15_101).unwrap(), WorkerState::MissingHeartbeat);
     }
 }

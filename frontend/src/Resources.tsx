@@ -1,3 +1,5 @@
+import { DatasetBrowser } from "./DatasetBrowser";
+export { DatasetDetail } from "./DatasetBrowser";
 import { useEffect, useRef, useState } from "react";
 import { parse, stringify } from "yaml";
 import {
@@ -49,7 +51,7 @@ export function Datasets() {
         value={tab}
         onChange={setTab}
         items={[
-          { id: "data", label: "数据版本" },
+          { id: "data", label: "数据集" },
           { id: "code", label: "数据集代码与导入" },
         ]}
       />
@@ -64,291 +66,6 @@ export function Datasets() {
         <PackageBrowser role="dataset" />
       )}
     </>
-  );
-}
-export function DatasetDetail({ id }: { id: string }) {
-  return (
-    <DatasetBrowser
-      initialSearch={decodeURIComponent(id)}
-      onImport={() => go("/datasets")}
-    />
-  );
-}
-function DatasetBrowser({
-  initialSearch = "",
-  onImport,
-}: {
-  initialSearch?: string;
-  onImport: () => void;
-}) {
-  const [search, setSearch] = useState(initialSearch),
-    [offsets, setOffsets] = useState([0]),
-    [revision, refresh] = useState(0);
-  const [page, setPage] = useState<api.DatasetPage>(),
-    [selected, setSelected] = useState<api.DatasetSummary>(),
-    [error, setError] = useState(""),
-    [loading, setLoading] = useState(false);
-  const offset = offsets[offsets.length - 1];
-  useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
-    setPage(undefined);
-    setError("");
-    api
-      .listDatasets(search, offset, 20, controller.signal)
-      .then((value) => {
-        if (!controller.signal.aborted) setPage(value);
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted) setError(message(e));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [search, offset, revision]);
-  return (
-    <>
-      <PageHead
-        title="数据集"
-        description="Hub 中真实的固定数据版本、划分与公开样本。"
-        actions={
-          <>
-            <Button onClick={onImport}>导入数据</Button>
-            <Button onClick={() => go("/datasets/new")}>
-              <Plus size={15} />
-              开发数据集代码
-            </Button>
-            <Button onClick={() => refresh((v) => v + 1)}>刷新</Button>
-          </>
-        }
-      />
-      <Panel>
-        <div className="table-toolbar">
-          <SearchBox
-            value={search}
-            onChange={(value) => {
-              setSearch(value);
-              setOffsets([0]);
-            }}
-            placeholder="搜索 Hub 数据集"
-          />
-        </div>
-        {loading && (
-          <p className="padded" role="status">
-            正在查询 Hub…
-          </p>
-        )}
-        {error && (
-          <Notice tone="red">
-            {error}
-            <Button onClick={() => refresh((v) => v + 1)}>重试</Button>
-          </Notice>
-        )}
-        {page && (
-          <>
-            <div className="table-wrap">
-              <table aria-label="Hub 数据集">
-                <thead>
-                  <tr>
-                    <th>数据集</th>
-                    <th>固定版本</th>
-                    <th>划分 / 子集</th>
-                    <th>样本数</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {page.datasets.map((row) => (
-                    <tr key={api.datasetKey(row.dataset)}>
-                      <td>{row.dataset.id}</td>
-                      <td>
-                        <code>{row.dataset.revision}</code>
-                      </td>
-                      <td>
-                        {row.dataset.split} / {row.dataset.subset || "—"}
-                      </td>
-                      <td>{number(row.sample_count)}</td>
-                      <td>
-                        <Button onClick={() => setSelected(row)}>
-                          查看与启用
-                        </Button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            {!page.datasets.length && <Empty title="Hub 未返回匹配数据" />}
-            <div className="table-footer">
-              <span>第 {offsets.length} 页</span>
-              <div>
-                <Button
-                  disabled={loading || offsets.length === 1}
-                  onClick={() => setOffsets((v) => v.slice(0, -1))}
-                >
-                  上一页
-                </Button>
-                <Button
-                  disabled={loading || page.next_offset === undefined}
-                  onClick={() => {
-                    if (page.next_offset !== undefined)
-                      setOffsets((v) => [...v, page.next_offset!]);
-                  }}
-                >
-                  下一页
-                </Button>
-              </div>
-            </div>
-          </>
-        )}
-      </Panel>
-      {selected && (
-        <DatasetSheet row={selected} onClose={() => setSelected(undefined)} />
-      )}
-    </>
-  );
-}
-function DatasetSheet({
-  row,
-  onClose,
-}: {
-  row: api.DatasetSummary;
-  onClose: () => void;
-}) {
-  const [manifest, setManifest] = useState<api.JsonObject>(),
-    [samples, setSamples] = useState<api.PublicSample[]>(),
-    [tab, setTab] = useState("samples"),
-    [offset, setOffset] = useState(0);
-  const [error, setError] = useState(""),
-    [revision, refresh] = useState(0),
-    [delivery, setDelivery] = useState<api.ResolvedComponent>();
-  useEffect(() => {
-    const controller = new AbortController();
-    setError("");
-    setSamples(undefined);
-    Promise.all([
-      api.getDatasetManifest(row.dataset, controller.signal),
-      api.getSamples(row.dataset, offset, 20, controller.signal),
-    ])
-      .then(([data, values]) => {
-        if (!controller.signal.aborted) {
-          setManifest(data);
-          setSamples(values);
-        }
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted) setError(message(e));
-      });
-    return () => controller.abort();
-  }, [row.dataset, offset, revision]);
-  if (delivery)
-    return (
-      <ResourceDelivery
-        resource={{
-          kind: "dataset",
-          id: delivery.id,
-          version: delivery.version,
-          data: { ...row.dataset },
-        }}
-        component={delivery}
-        onClose={() => setDelivery(undefined)}
-      />
-    );
-  return (
-    <Modal
-      wide
-      title={row.dataset.id}
-      onClose={onClose}
-      footer={
-        <>
-          <Button onClick={onClose}>关闭</Button>
-          <Button
-            disabled={!manifest}
-            onClick={async () => {
-              try {
-                const ref = manifest!.dataset_package;
-                if (
-                  !ref ||
-                  typeof ref !== "object" ||
-                  Array.isArray(ref) ||
-                  typeof ref.id !== "string" ||
-                  typeof ref.version !== "string"
-                )
-                  throw Error("发布清单缺少代码身份。");
-                const resolved = await api.getPackage({
-                  id: ref.id,
-                  version: ref.version,
-                });
-                if (resolved.component.digest !== ref.digest)
-                  throw Error("代码摘要与数据发布绑定不一致。");
-                setDelivery(resolved.component);
-              } catch (e) {
-                setError(message(e));
-              }
-            }}
-          >
-            在 Worker 启用
-          </Button>
-        </>
-      }
-    >
-      <YamlView value={row.dataset} name="dataset-reference.yaml" />
-      <Tabs
-        value={tab}
-        onChange={setTab}
-        items={[
-          { id: "samples", label: "公开样本" },
-          { id: "manifest", label: "发布清单" },
-        ]}
-      />
-      <Notice>
-        样本仅展示公开任务输入。评分材料通过已有后端数据准备流程交付，不在此页面返回。
-      </Notice>
-      {error && (
-        <Notice tone="red">
-          {error}
-          <Button onClick={() => refresh((v) => v + 1)}>重试</Button>
-        </Notice>
-      )}
-      {tab === "manifest" && manifest && (
-        <YamlView value={manifest} name="dataset-manifest.yaml" />
-      )}
-      {tab === "samples" && samples && (
-        <>
-          {samples.map((sample) => (
-            <Panel key={sample.task.sample_id} title={sample.task.sample_id}>
-              <div className="padded">
-                <YamlView value={sample.task.input} name="task-input.yaml" />
-              </div>
-            </Panel>
-          ))}
-          {!samples.length && <Empty title="本页无样本" />}
-          <div className="table-footer">
-            <span>
-              {offset + samples.length} / {row.sample_count}
-            </span>
-            <div>
-              <Button
-                disabled={offset === 0}
-                onClick={() => setOffset((v) => Math.max(0, v - 20))}
-              >
-                上一页
-              </Button>
-              <Button
-                disabled={
-                  samples.length < 20 ||
-                  offset + samples.length >= row.sample_count
-                }
-                onClick={() => setOffset((v) => v + 20)}
-              >
-                下一页
-              </Button>
-            </div>
-          </div>
-        </>
-      )}
-    </Modal>
   );
 }
 export function ComponentCatalog({ kind }: { kind: "agent" | "tool" }) {
@@ -576,11 +293,7 @@ function PackageSheet({
           { id: "source", label: "固定版本源码" },
         ]}
       />
-      {error && (
-        <Notice tone="red">
-          {error} 旧发布没有源码归档时，不会使用当前模板冒充该版本。
-        </Notice>
-      )}
+      {error && <Notice tone="red">{error}</Notice>}
       {tab === "manifest" && (
         <YamlView value={release.manifest} name="package-manifest.yaml" />
       )}
@@ -745,7 +458,7 @@ export function ComponentEditor({
         }
       />
       <Notice>
-        构建校验检查作者声明、模型绑定及可发布产物，不冒充真实单样本运行验收。执行验证可在发布并启用后通过运行页完成。
+        构建校验不执行任务。发布并启用后，可在运行页创建任务验证。
       </Notice>
       {error && <Notice tone="red">{error}</Notice>}
       <div className="editor-layout">
@@ -893,59 +606,30 @@ export function PackagePicker({
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
   return (
-    <Panel title={label}>
-      <Field
-        label="搜索代码包"
-        hint="按角色查询真实 Hub 目录，可留空列出全部发布。"
-      >
-        <input
-          value={id}
-          disabled={disabled || busy}
-          onChange={(e) => {
-            setId(e.target.value);
-            setReleases([]);
-            setOffset(0);
-          }}
-        />
-      </Field>
-      <Button
-        disabled={disabled || busy}
-        onClick={async () => {
-          setBusy(true);
-          setError("");
-          try {
-            const page = await api.listPackages(role, id.trim(), 0, 20);
-            setReleases(page.releases);
-            setOffset(page.next_offset);
-          } catch (e) {
-            setError(message(e));
-          } finally {
-            setBusy(false);
-          }
-        }}
-      >
-        {busy ? "查询中…" : "查询发布版本"}
-      </Button>
-      {error && <Notice tone="red">{error}</Notice>}
-      {releases.map((release) => (
-        <div
-          className="wizard-footer"
-          key={JSON.stringify([release.id, release.version])}
-        >
-          <code>
-            {release.id} @ {release.version}
-          </code>
+    <Panel title={label} className="package-picker">
+      <div className="padded form-stack">
+        <div className="package-picker-search">
+          <Field label="搜索代码包">
+            <input
+              value={id}
+              placeholder="输入名称，留空查看全部版本"
+              disabled={disabled || busy}
+              onChange={(e) => {
+                setId(e.target.value);
+                setReleases([]);
+                setOffset(0);
+              }}
+            />
+          </Field>
           <Button
             disabled={disabled || busy}
             onClick={async () => {
               setBusy(true);
               setError("");
               try {
-                const selected = await api.getPackage({
-                  id: release.id,
-                  version: release.version,
-                });
-                onSelect(selected.component, selected.manifest);
+                const page = await api.listPackages(role, id.trim(), 0, 20);
+                setReleases(page.releases);
+                setOffset(page.next_offset);
               } catch (e) {
                 setError(message(e));
               } finally {
@@ -953,30 +637,66 @@ export function PackagePicker({
               }
             }}
           >
-            选择该版本
+            {busy ? "查询中…" : "查询发布版本"}
           </Button>
         </div>
-      ))}
-      {!!releases.length && offset !== undefined && (
-        <Button
-          disabled={disabled || busy}
-          onClick={async () => {
-            setBusy(true);
-            setError("");
-            try {
-              const page = await api.listPackages(role, id.trim(), offset, 20);
-              setReleases(page.releases);
-              setOffset(page.next_offset);
-            } catch (e) {
-              setError(message(e));
-            } finally {
-              setBusy(false);
-            }
-          }}
-        >
-          更多版本
-        </Button>
-      )}
+        {error && <Notice tone="red">{error}</Notice>}
+        {releases.map((release) => (
+          <div
+            className="package-picker-result"
+            key={JSON.stringify([release.id, release.version])}
+          >
+            <code>
+              {release.id} @ {release.version}
+            </code>
+            <Button
+              disabled={disabled || busy}
+              onClick={async () => {
+                setBusy(true);
+                setError("");
+                try {
+                  const selected = await api.getPackage({
+                    id: release.id,
+                    version: release.version,
+                  });
+                  onSelect(selected.component, selected.manifest);
+                } catch (e) {
+                  setError(message(e));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              选择该版本
+            </Button>
+          </div>
+        ))}
+        {!!releases.length && offset !== undefined && (
+          <Button
+            disabled={disabled || busy}
+            onClick={async () => {
+              setBusy(true);
+              setError("");
+              try {
+                const page = await api.listPackages(
+                  role,
+                  id.trim(),
+                  offset,
+                  20,
+                );
+                setReleases(page.releases);
+                setOffset(page.next_offset);
+              } catch (e) {
+                setError(message(e));
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            更多版本
+          </Button>
+        )}
+      </div>
     </Panel>
   );
 }

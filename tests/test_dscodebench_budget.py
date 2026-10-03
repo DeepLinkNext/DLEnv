@@ -48,7 +48,7 @@ class DscodebenchBudgetTests(unittest.TestCase):
                 scorer = DscodebenchScorer(workspace=owner, workspace_factory=Mock(),
                     read_artifact=lambda ref: b"def solve(x): return x", read_trajectory=Mock())
                 private = SimpleNamespace(reference_solution={"uri":"reference"}, tests={"uri":"tests"},
-                    num_tests=200, test_seed=42, evaluation_plan={"timeout_ms":120000,"test_argv":[]})
+                    num_tests=200, test_seed=42, scoring_assets=[], evaluation_plan={"timeout_ms":120000,"test_argv":[]})
                 request = SimpleNamespace(private_data=private, final_answer=[{"kind":"text","text":"def solve(x): return x"}])
                 budgets = []
                 def evaluate(**kwargs):

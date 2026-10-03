@@ -23,6 +23,53 @@ def run(*command):
     subprocess.run(command, cwd=ROOT, check=True)
 
 
+def normalize_role_wheels(wheelhouse, machine):
+    """Keep resolved versions while targeting glibc 2.31 task images.
+
+    The deployment host can be newer than an official task image. A host pip
+    wheel build may therefore choose a manylinux ABI that the task cannot load.
+    Replace only incompatible binary wheels, fail closed when the exact version
+    has no compatible wheel, and record the artifacts that enter the release.
+    """
+    from packaging.utils import parse_wheel_filename
+
+    if machine not in {"x86_64", "aarch64"}:
+        raise ValueError("Unsupported role wheel architecture")
+    minimum = 5 if machine == "x86_64" else 17
+    platforms = [f"manylinux_2_{minor}_{machine}" for minor in range(31, minimum - 1, -1)]
+    platforms.append(f"manylinux2014_{machine}")
+    if machine == "x86_64":
+        platforms.extend(("manylinux2010_x86_64", "manylinux1_x86_64"))
+    allowed = {"any", *platforms}
+    def supported(path):
+        return any(tag.platform in allowed for tag in parse_wheel_filename(path.name)[3])
+
+    records = []
+    for original in sorted(wheelhouse.glob("*.whl")):
+        name, version, _, _ = parse_wheel_filename(original.name)
+        selected = original
+        if not supported(original):
+            with tempfile.TemporaryDirectory(prefix=".role-abi-", dir=wheelhouse) as temporary:
+                run(sys.executable, "-m", "pip", "download", "--no-deps", "--only-binary=:all:",
+                    "--implementation", "cp", "--python-version", "3.12",
+                    "--abi", "cp312", "--abi", "abi3", "--abi", "none",
+                    *(argument for target in platforms for argument in ("--platform", target)),
+                    "--dest", temporary, f"{name}=={version}")
+                candidates = list(Path(temporary).glob("*.whl"))
+                if (len(candidates) != 1 or not supported(candidates[0])
+                        or parse_wheel_filename(candidates[0].name)[:2] != (name, version)):
+                    raise ValueError(f"No exact-version compatible role wheel: {original.name}")
+                selected = wheelhouse / candidates[0].name
+                if selected.exists() and file_digest(selected) != file_digest(candidates[0]):
+                    raise ValueError("Conflicting compatible role wheel")
+                if not selected.exists():
+                    shutil.copy2(candidates[0], selected)
+                original.unlink()
+        records.append({"name": str(name), "version": str(version), "original": original.name,
+                        "selected": selected.name, "sha256": file_digest(selected)})
+    return {"glibc_minimum": [2, 31], "architecture": machine, "wheels": records}
+
+
 def build_environment():
     """Record actual tools even for --skip-build; a channel name is not a version."""
     return {
@@ -171,6 +218,10 @@ def main(argv=None):
                 projects["python/uenv_sdk"],
                 projects["python/uenv_worker"] + "[mcp]",
                 projects["packages/agents/openhands"],
+            )
+            (stage / "role-wheel-compatibility.json").write_text(
+                json.dumps(normalize_role_wheels(stage / "role-wheels", machine), indent=2),
+                encoding="utf-8",
             )
         (stage / "scripts").mkdir()
         shutil.copytree(ROOT / "scripts/stress", stage / "scripts/stress",

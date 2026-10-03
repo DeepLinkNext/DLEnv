@@ -54,13 +54,15 @@ class ClientSettingsTests(unittest.TestCase):
 
     def test_top_level_and_direct_commands_share_status_and_cancel(self):
         for entry, prefix in ((main, ["--config", str(self.config), "run"]), (run, ["--config", str(self.config)])):
-            for action, method in (("--status", "run_status"), ("--cancel-run", "cancel_run")):
-                instance=Mock();getattr(instance, method).return_value={"completed": 1}
+            for action, method in (("--status", "run_status"), ("--cancel-run", "stop")):
+                instance=Mock()
+                target=instance.management if method=="stop" else instance
+                getattr(target, method).return_value={"completed": 1}
                 with patch("uenv.bridge.cli.UEnvClient") as client, redirect_stdout(io.StringIO()):
                     client.return_value.__enter__.return_value=instance
                     entry([*prefix, action, "run-id"])
                     client.assert_called_once_with("http://localhost:19100")
-                    getattr(instance, method).assert_called_once_with("run-id")
+                    getattr(target, method).assert_called_once_with(*(("run","run-id") if method=="stop" else ("run-id",)))
 
     def test_export_uses_same_config_and_creates_output_parent(self):
         results=self.root/'results.jsonl';results.write_text('')
@@ -184,7 +186,7 @@ class ClientSettingsTests(unittest.TestCase):
                                 **item["task"], "execution_status":"completed"}}
 
                 client.results.side_effect = results
-                arguments = ["--config", str(self.config), "run", "--run", str(config)]
+                arguments = ["--config", str(self.config), "run", "--direct", "--run", str(config)]
                 if wait:
                     arguments += ["--wait", "--batch-size", "1"]
                 result_file = self.root / "evaluated.jsonl"
@@ -227,7 +229,7 @@ class ClientSettingsTests(unittest.TestCase):
                 client.submit_prepared.side_effect = RuntimeError("submission rejected")
                 client.evaluate_prepared = MethodType(UEnvClient.evaluate_prepared, client)
                 stdout, stderr = io.StringIO(), io.StringIO()
-                arguments = ["--config", str(self.config), "run", "--run", str(config)]
+                arguments = ["--config", str(self.config), "run", "--direct", "--run", str(config)]
                 if wait:
                     arguments.append("--wait")
                 with patch("uenv.bridge.cli.UEnvClient") as constructor, \
@@ -245,21 +247,29 @@ class ClientSettingsTests(unittest.TestCase):
         from uenv.bridge.client import UEnvClient
         (self.root / "config").mkdir()
         (self.root / "config/evaluation.yaml").write_text("{}")
-        prepared = {"batch_id": "batch", "run_spec": {"run_id": "run"},
+        prepared = {"batch_id": "batch", "run_spec": {"run_id": "run", "purpose": "evaluation",
+                    "dataset_package": {"id": "datasets/example", "version": "1.0.0"},
+                    "limits": {"total_timeout_ms": 600000}},
                     "episodes": [{"episode_id": "one", "task": {"sample_id": "task", "dataset": {"id": "example", "revision": "v1", "split": "test", "subset": ""}}}]}
         client = Mock()
+        from uenv.bridge.management_client import run_registration
+        client.management.get.return_value = {"target": {"kind": "run", "id": "run"},
+            "run": run_registration(prepared), "stop_requested": False}
         client.prepare_hub.return_value = prepared
         client.results.return_value = [{"sequence": 1, "result": {"episode_id": "one",
             "sample_id": "task", "dataset": {"id": "example", "revision": "v1", "split": "test", "subset": ""}, "run_id": "run", "execution_status": "completed"}}]
         client.iter_results = MethodType(UEnvClient.iter_results, client)
         client.evaluate_prepared = lambda request, **kwargs: evaluate_prepared(client, request, **kwargs)
         with patch("uenv.bridge.UEnvClient") as constructor, \
+             patch("uenv.bridge.management_gateway.ManagementGatewayClient") as gateway, \
              patch("sys.argv", ["evaluate.py", "--directory", str(self.root), "--config", str(self.config)]), \
-             patch("uenv.bridge.client.time.monotonic", side_effect=[0, 601]), redirect_stdout(io.StringIO()):
+             patch("uenv.bridge.client.time.monotonic", side_effect=[0, 0, 601]), redirect_stdout(io.StringIO()):
             constructor.return_value.__enter__.return_value = client
             runpy.run_path(str(ROOT / "examples/scripts/evaluate.py"), run_name="__main__")
         result = json.loads((self.root / "results/evaluation-python.jsonl").read_text())
         self.assertEqual(result["execution_status"], "completed")
+        gateway.return_value.submit_prepared.assert_called_once_with(prepared,batch_size=100)
+        client.submit_prepared.assert_not_called()
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'Installed Linux filesystem semantics')

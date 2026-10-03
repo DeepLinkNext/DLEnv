@@ -3,14 +3,27 @@ from collections import Counter
 from copy import deepcopy
 import json
 import math
+import time
+import grpc
 from uuid import NAMESPACE_URL, uuid5
 from pathlib import Path
 
 from .result_reader import ResultReader
 
 
+def window_batch(prepared, batch_size, start, size):
+    """Stable batch membership shared by direct evaluation and durable management."""
+    chunk = {key: deepcopy(value) for key, value in prepared.items() if key != "episodes"}
+    chunk["batch_id"] = str(uuid5(NAMESPACE_URL,
+        prepared["batch_id"] + ":window:" + str(batch_size) + ":" + str(start)))
+    chunk["episodes"] = deepcopy(prepared["episodes"][start:start + size])
+    for index, episode in enumerate(chunk["episodes"]):
+        episode["batch_id"], episode["sample_index"] = chunk["batch_id"], index
+    return chunk
+
+
 def evaluate_prepared(client, prepared, *, batch_size=100, output=None, timeout=None,
-                      on_submitted=None):
+                      on_submitted=None, _observe_only=False):
     """Return summary; optionally stream unchanged EpisodeResult JSONL to a file.
 
     By default wait for terminal results, including time spent in the queue.
@@ -23,7 +36,16 @@ def evaluate_prepared(client, prepared, *, batch_size=100, output=None, timeout=
     """
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
-    reader = ResultReader(client, prepared, timeout=timeout)
+    next_check = 0
+    def check_managed_stop():
+        nonlocal next_check
+        if time.monotonic() >= next_check:
+            next_check = time.monotonic() + 2
+            record = client.management.get("run", prepared["run_spec"]["run_id"])
+            if record["stop_requested"]:
+                raise InterruptedError("Managed run stopped; any received results remain in the output file")
+    reader = ResultReader(client, prepared, timeout=timeout,
+                          on_idle=check_managed_stop if _observe_only else None)
     counts, rewards, score_errors = Counter(), [], 0
     if output is not None:
         Path(output).parent.mkdir(parents=True, exist_ok=True)
@@ -31,22 +53,17 @@ def evaluate_prepared(client, prepared, *, batch_size=100, output=None, timeout=
     try:
         episodes = prepared["episodes"]
         def submit(start, size):
-            chunk = {key: deepcopy(value) for key, value in prepared.items() if key != "episodes"}
-            # Initial fill and subsequent single-episode batches have stable
-            # membership even when completions arrive in a different order.
-            chunk["batch_id"] = str(uuid5(NAMESPACE_URL,
-                prepared["batch_id"] + ":window:" + str(batch_size) + ":" + str(start)))
-            chunk["episodes"] = deepcopy(episodes[start:start + size])
-            for index, episode in enumerate(chunk["episodes"]):
-                episode["batch_id"] = chunk["batch_id"]
-                episode["sample_index"] = index
+            chunk = window_batch(prepared, batch_size, start, size)
             receipt = client.submit_prepared(chunk)
             reader.activate(e["episode_id"] for e in chunk["episodes"])
             if start == 0 and on_submitted is not None:
                 on_submitted(receipt)
 
         submitted = min(batch_size, len(episodes))
-        if submitted:
+        if _observe_only:
+            submitted = len(episodes)
+            reader.activate(e["episode_id"] for e in episodes)
+        elif submitted:
             submit(0, submitted)
         for result in reader:
             counts[result["execution_status"]] += 1
@@ -80,3 +97,45 @@ def evaluate_prepared(client, prepared, *, batch_size=100, output=None, timeout=
     finally:
         if stream:
             stream.close()
+
+
+def observe_prepared(client, prepared, *, output=None, timeout=None):
+    """Observe only; disconnecting never stops management or submits a new batch."""
+    # Durable registration precedes the background controller's first SubmitBatch.
+    # Wait only for that confirmed registration, never for an arbitrary missing Run.
+    from .management_client import run_registration
+
+    client.registry.validate("BatchRequest", prepared)
+    run_id = prepared["run_spec"]["run_id"]
+    registration = run_registration(prepared)
+    started = time.monotonic()
+    initial_budget = min(60.0, prepared["run_spec"]["limits"]["total_timeout_ms"] / 1000)
+    if timeout is not None:
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("wait limits must be positive and finite")
+        initial_budget = min(initial_budget, timeout)
+    deadline = started + initial_budget
+    while True:
+        record = client.management.get("run", run_id)
+        if record["stop_requested"]:
+            raise InterruptedError("Managed run stopped; any received results remain in the output file")
+        actual = record.get("run", {})
+        if (record.get("target") != {"kind": "run", "id": run_id}
+                or any(actual.get(key) != value for key, value in registration.items() if key != "name")):
+            raise ValueError("Managed run registration does not match prepared request")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Managed Run initial submission wait timed out; execution was not cancelled")
+        try:
+            client.run_status(run_id)
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.NOT_FOUND or error.details() != "RUN_NOT_FOUND":
+                raise
+            if record.get("observation", {}).get("state") in {"failed", "cancelled", "completed"}:
+                raise RuntimeError("Managed run ended before initial episode submission")
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+        else:
+            break
+    remaining = None if timeout is None else timeout - (time.monotonic() - started)
+    if remaining is not None and remaining <= 0:
+        raise TimeoutError("Managed Run initial submission wait timed out; execution was not cancelled")
+    return evaluate_prepared(client, prepared, output=output, timeout=remaining, _observe_only=True)

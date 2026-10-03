@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from unittest.mock import MagicMock
 from types import SimpleNamespace
 import sys
 
@@ -15,10 +16,52 @@ load_package(ROOT / "packages/datasets/swe_smith")
 from swe_smith.dataset_adapter import SweSmithAdapter, prepare_row
 from swe_smith.scorer import scoring_base
 from swe_smith.official import grade
+from swe_smith.official import installation_argv
 import swe_smith.scorer as scoring
+from uenv.sdk.errors import RpcError
 
 
 class SweSmithPublicationTests(unittest.TestCase):
+    def test_official_checkout_installs_in_environment_and_after_candidate(self):
+        row = {"instance_id": "pytest-dev__iniconfig.16793ead.example", "repo": "swesmith/pytest-dev__iniconfig.16793ead",
+               "base_commit": "a" * 40, "problem_statement": "fix", "FAIL_TO_PASS": ["test_a.py::test_a"],
+               "PASS_TO_PASS": []}
+        prepared = prepare_row(row, SweSmithAdapter())
+        setup = installation_argv(row["repo"])
+        self.assertIn('source /opt/miniconda3/bin/activate testbed', setup[0][2])
+        self.assertIn('python -m pip install -e .', setup[0][2])
+        self.assertEqual(prepared['setup_argv'], setup)
+        self.assertEqual(prepared['evaluation_plan']['setup_argv'], setup)
+        self.assertEqual(prepared['evaluation_plan']['cwd'], '/workspace/repo')
+        self.assertNotIn('cd /testbed', setup[0][2])
+        self.assertEqual(prepared['FAIL_TO_PASS'], row['FAIL_TO_PASS'])
+
+    def test_explicit_preparation_and_scoring_plan_are_not_overwritten(self):
+        setup = [['python', 'prepare.py']]
+        plan = {'setup_argv': [['python', 'build.py']], 'test_argv': ['python', 'tests.py'],
+                'cwd': '/workspace/repo', 'timeout_ms': 1000}
+        row = {'instance_id': 'custom', 'repo': 'swesmith/custom', 'base_commit': 'a' * 40,
+               'problem_statement': 'fix', 'FAIL_TO_PASS': ['test_a'], 'PASS_TO_PASS': [],
+               'setup_argv': setup, 'evaluation_plan': plan}
+        prepared = prepare_row(row, SweSmithAdapter())
+        self.assertEqual(prepared['setup_argv'], setup)
+        self.assertEqual(prepared['evaluation_plan'], plan)
+        self.assertEqual(row['setup_argv'], setup)
+
+    def test_infrastructure_errors_preserve_stable_category(self):
+        workspace = MagicMock()
+        scorer = scoring.SweSmithScorer(workspace=workspace, workspace_factory=MagicMock(),
+            read_artifact=MagicMock(), read_trajectory=MagicMock(), copy_artifact=MagicMock())
+        request = SimpleNamespace(task=SimpleNamespace(input=SimpleNamespace(repo='swesmith/example')))
+        for code in ('TEST_EXECUTION_REPOSITORY_SETUP_FAILED', 'SWE_SMITH_TEST_RESTORE_FAILED', 'TEST_EXECUTION_PRE_TEST_FAILED'):
+            with self.subTest(code=code), patch.object(scoring, 'prepare_repository'), patch.object(
+                    scoring, '_run_swe', return_value=scoring._error(code, {'private': 'not-for-transport'})):
+                with self.assertRaises(RpcError) as raised:
+                    scorer.score(request)
+                self.assertEqual(raised.exception.code, code)
+                self.assertNotIn('not-for-transport', str(raised.exception))
+        workspace.export_file.assert_not_called()
+
     def test_read_rows_filters_only_empty_and_uses_locked_versions(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -80,7 +123,11 @@ class SweSmithPublicationTests(unittest.TestCase):
             base = git("rev-parse", "HEAD").decode().strip()
             (repo / "calc.py").write_text("def answer(): return 1\n")
             submission = git("diff").decode()
-            for name, answer, expected in (("fixed", submission, True), ("empty", "", False)):
+            broken = submission.replace('@@ -1 +1 @@', '@@ -1,9 +1,9 @@')
+            for name, answer, expected in (("fixed", submission, True),
+                                            ("missing_newline", submission.rstrip('\n'), True),
+                                            ("bad_hunk", broken, False),
+                                            ("empty", "", False)):
                 workspace = root / name; workspace.mkdir(); cwd = str(workspace / "repo")
                 def run(argv, *args, cwd=None):
                     result = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=10)
@@ -104,6 +151,10 @@ class SweSmithPublicationTests(unittest.TestCase):
                 self.assertEqual(result["status"], "ok", result)
                 self.assertEqual(result["success"], expected, result)
                 self.assertFalse((repo / "test_fix.py").exists())
+                self.assertEqual(request.final_answer[0]['text'], answer)
+                if name == 'bad_hunk':
+                    self.assertEqual(result['report']['reason'], 'candidate_patch_rejected')
+                    self.assertEqual(result['tests_run'], 0)
 
 
 if __name__ == '__main__':

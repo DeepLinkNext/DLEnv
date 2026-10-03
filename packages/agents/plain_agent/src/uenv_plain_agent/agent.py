@@ -18,6 +18,12 @@ class PlainAgent(AgentRunner):
             raise ValueError("UNSUPPORTED_PLAIN_AGENT_CONFIGURATION") from error
         super().__init__(config)
 
+    def prepare(self, context, bindings, native_factories, python_definitions, workspace, model_id):
+        final_tool = self.config["final_answer_tool"]
+        if final_tool and final_tool not in {binding["name"] for binding in bindings}:
+            raise ValueError("FINAL_ANSWER_TOOL_NOT_SELECTED")
+        return {}
+
     async def run(self, context):
         base_messages = []
         if self.config["system_prompt"]:
@@ -47,6 +53,10 @@ class PlainAgent(AgentRunner):
                     raise ValueError("PLAIN_AGENT_REQUIRES_FINAL_ANSWER_OR_TOOL_CALLS")
                 # ToolCall is normalized and checked by Worker before reaching Agent.
                 calls = deepcopy(generation["tool_calls"])
+                final_tool = self.config["final_answer_tool"]
+                # Finishing must not silently discard later model-requested actions.
+                if final_tool and any(call["name"] == final_tool for call in calls[:-1]):
+                    raise ValueError("FINAL_ANSWER_TOOL_MUST_BE_LAST")
                 exchange = [
                     {"role": "assistant", "content": last_response, "tool_calls": calls}
                 ]
@@ -54,6 +64,10 @@ class PlainAgent(AgentRunner):
                     exchange[0]["reasoning_content"] = generation["reasoning_content"]
                 for call in calls:
                     observation = await context.call_tool(deepcopy(call))
+                    if final_tool and call["name"] == final_tool:
+                        # The actual admitted tool result is the answer, not a
+                        # synthetic model generation. Token/logprob records stay intact.
+                        return deepcopy(observation.content)
                     exchange.append(
                         {
                             "role": "tool",

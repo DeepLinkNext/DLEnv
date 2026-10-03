@@ -11,7 +11,7 @@
 
 两份训练配置相互独立，只需修改和使用所选的一份。`agent-loop.yaml` 是插件注册文件，通常无需修改。
 
-当前原生配方接受 PlainAgent、文本模型、`tools: []`、`max_generations: 1`，拒绝多轮工具和多模态输入。数据集训练模板可以表达更多任务，但不能直接据此认为当前 VeRL 配方已支持这些任务。
+当前原生配方接受 PlainAgent、文本消息与 `max_generations: 1`。无工具行为不变；配置工具时，使用模型对应的 `actor_rollout_ref.rollout.multi_turn.format: qwen3_coder` 解析同一次真实生成中的调用，再由 Worker 校验和执行。截断或未闭合的工具输出不执行。工具结果可以作为最终产物，但不替换生成 token/logprob。尚不接受多轮生成或多模态输入。
 
 ## 准备与运行
 

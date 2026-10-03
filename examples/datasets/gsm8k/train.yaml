@@ -11,7 +11,7 @@ agent:  # 执行本次任务的智能体
     version: 1.0.2  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
-    system_prompt: '解答数学题，最后一行写 #### 数值。'  # 本数据集要求的回答格式，应与评分规则一致
+    system_prompt: ''  # GSM8K 环境在题目末尾提供解题与答案格式要求
 tools: []  # 当前 VeRL 接入使用单轮文本回答，不调用工具
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: true  # true 启用评分；false 只采集轨迹

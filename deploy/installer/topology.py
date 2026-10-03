@@ -42,6 +42,7 @@ class Node:
     install_dir: str
     configs: dict
     publish_client_command: bool = True
+    staging_directory: str | None = None
 
 
 @dataclass
@@ -124,7 +125,7 @@ def load_cluster(path, release_root):
         identifier(key)
         row = mapping(
             row,
-            ["address", "connection", "ssh", "install_dir", "configs", "publish_client_command"],
+            ["address", "connection", "ssh", "install_dir", "configs", "publish_client_command", "staging_directory"],
             key,
         )
         publish_client_command = row.get("publish_client_command", True)
@@ -160,6 +161,14 @@ def load_cluster(path, release_root):
                     absolute(base, Path(settings[field]).expanduser())
                 )
         prefix = row.get("install_dir", raw.get("install_dir", "/opt/uenv"))
+        staging_directory = row.get("staging_directory")
+        if "staging_directory" in row and (
+            not isinstance(staging_directory, str)
+            or not re.fullmatch(r"/[A-Za-z0-9_./-]+", staging_directory)
+            or ".." in PurePosixPath(staging_directory).parts
+            or len(PurePosixPath(staging_directory).parts) < 3
+        ):
+            raise ValueError("Dedicated absolute staging directory required")
         if (
             not isinstance(prefix, str)
             or not re.fullmatch(r"/[A-Za-z0-9_./-]+", prefix)
@@ -215,6 +224,7 @@ def load_cluster(path, release_root):
                 prefix,
                 configs,
                 publish_client_command,
+                staging_directory,
             )
         )
     external = raw.get("external_hub")

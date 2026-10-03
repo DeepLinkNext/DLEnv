@@ -21,6 +21,63 @@ from deploy.installer.release import release_directory, platform_wheels, main as
 
 
 class ReleaseVerification(unittest.TestCase):
+    def test_role_wheel_policy_keeps_pure_and_compatible_binary_wheels(self):
+        from build_release import normalize_role_wheels
+        names = ["pure-1.0-py3-none-any.whl", "native-1.0-cp312-cp312-manylinux_2_31_x86_64.whl",
+                 "legacy-1.0-cp311-abi3-manylinux2014_x86_64.whl"]
+        with tempfile.TemporaryDirectory() as temp, patch("build_release.run") as command:
+            root = Path(temp)
+            for name in names:
+                (root / name).write_bytes(b"unchanged")
+            result = normalize_role_wheels(root, "x86_64")
+            command.assert_not_called()
+            self.assertEqual(result["glibc_minimum"], [2, 31])
+            self.assertEqual({x["selected"] for x in result["wheels"]}, set(names))
+
+    def test_role_wheel_policy_replaces_only_abi_not_resolved_version(self):
+        from build_release import normalize_role_wheels
+        old = "cryptography-50.0.1-cp311-abi3-manylinux_2_34_x86_64.whl"
+        new = "cryptography-50.0.1-cp311-abi3-manylinux_2_28_x86_64.whl"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / old).write_bytes(b"old ABI")
+            def download(*args):
+                self.assertIn("--only-binary=:all:", args)
+                self.assertIn("--no-deps", args)
+                self.assertEqual(args[-1], "cryptography==50.0.1")
+                self.assertIn("manylinux_2_31_x86_64", args)
+                self.assertNotIn("manylinux_2_34_x86_64", args)
+                (Path(args[args.index("--dest") + 1]) / new).write_bytes(b"compatible ABI")
+            with patch("build_release.run", side_effect=download):
+                result = normalize_role_wheels(root, "x86_64")
+            self.assertFalse((root / old).exists())
+            self.assertEqual((root / new).read_bytes(), b"compatible ABI")
+            self.assertEqual(result["wheels"][0]["version"], "50.0.1")
+            self.assertEqual(result["wheels"][0]["original"], old)
+
+    def test_role_wheel_policy_rejects_missing_wrong_version_and_wrong_architecture(self):
+        from build_release import normalize_role_wheels
+        old = "native-1.0-cp311-abi3-manylinux_2_34_x86_64.whl"
+        for replacement in (None, "native-2.0-cp311-abi3-manylinux_2_28_x86_64.whl",
+                            "native-1.0-cp311-abi3-manylinux_2_28_aarch64.whl",
+                            "native-1.0-cp311-abi3-linux_x86_64.whl",
+                            "native-1.0-cp311-abi3-manylinux_2_34_x86_64.whl"):
+            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root / old).write_bytes(b"original")
+                def download(*args):
+                    if replacement:
+                        (Path(args[args.index("--dest") + 1]) / replacement).write_bytes(b"invalid")
+                with patch("build_release.run", side_effect=download), self.assertRaisesRegex(ValueError, "compatible role wheel"):
+                    normalize_role_wheels(root, "x86_64")
+                self.assertEqual((root / old).read_bytes(), b"original")
+                self.assertEqual(list(root.iterdir()), [root / old])
+
+    def test_role_wheel_policy_rejects_unsupported_architecture(self):
+        from build_release import normalize_role_wheels
+        with tempfile.TemporaryDirectory() as temp, self.assertRaisesRegex(ValueError, "architecture"):
+            normalize_role_wheels(Path(temp), "unknown")
+
     def test_archive_contains_usable_dataset_sources_without_build_cache(self):
         import build_release
 

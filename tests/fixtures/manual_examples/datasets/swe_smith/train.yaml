@@ -10,7 +10,7 @@ agent:
     version: 1.0.2
   config:
     history_policy: full
-    system_prompt: 只返回可被 git apply 应用的 unified diff，不使用 Markdown 围栏。
+    system_prompt: ""
 tools: []
 scoring:
   enabled: true

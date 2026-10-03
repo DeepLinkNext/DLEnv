@@ -28,3 +28,6 @@ class DscodebenchPrivateData(UEnvModel):
     evaluation_plan: Annotated[
         EvaluationPlan, Field("Only test execution configuration")
     ]
+    scoring_assets: Annotated[
+        list[ArtifactRef], Field("Versioned offline inputs staged in each private scoring workspace")
+    ] = []

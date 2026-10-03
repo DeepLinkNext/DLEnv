@@ -26,9 +26,10 @@ export function Store({ children }: { children: React.ReactNode }) {
     [revision, setRevision] = useState(0);
   const [capabilities, setCapabilities] = useState<api.Capabilities>(),
     [capabilityError, setCapabilityError] = useState("");
-  const [tokenPresent, setTokenPresent] = useState(false),
+  const [enteredToken, setTokenPresent] = useState(false),
     [tokenRevision, setTokenRevision] = useState(0),
     [toast, notify] = useState("");
+  const tokenPresent = enteredToken || Boolean(capabilities?.management && !capabilities.authorization_required);
   useEffect(() => {
     const controller = new AbortController();
     api

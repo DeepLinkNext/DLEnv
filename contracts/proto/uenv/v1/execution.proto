@@ -176,6 +176,7 @@ message ResultEvent {
 }
 
 message WorkerStatus {
+  optional string state = 7 [(required) = true, (field_rule) = "{\"enum\":[\"missing_heartbeat\",\"offline\",\"draining\",\"ready\",\"unready\"],\"description\":\"【功能：Server 观察 Worker 状态】按 Server 接收时间判定心跳是否超过 15 秒；过期优先于排空。offline 仅表示失联，不断言进程已停止\"}"];
   optional bool ready = 6 [json_name = "ready", (field_rule) = "{\"description\":\"【功能：Server 观察 Worker 状态】按调度使用的心跳、准备、排空与租约规则计算是否就绪；不表示存在空闲槽位\"}"];
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Server 观察 Worker 状态】管理员读取现有 Worker 及预约状态的投影，不建立第二份状态源\"}";
   optional WorkerRegistration registration = 1 [json_name = "registration", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 观察 Worker 状态】Server 返回 Worker 最近一次有效注册信息；运维端据此查看地址、容量和能力\"}"];

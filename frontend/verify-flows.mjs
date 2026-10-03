@@ -120,7 +120,7 @@ function load(name) {
       setItem: (k, v) => storage.set(k, v),
       removeItem: (k) => storage.delete(k),
     },
-    window: { scrollTo() {} },
+    window: { scrollTo() {}, setTimeout, clearTimeout },
     console,
     AbortController,
     setTimeout,
@@ -399,6 +399,12 @@ assert.equal(
   field(tree, "数据集版本与划分").value,
   runApi.datasetKey(other.dataset),
 );
+assert.equal(
+  nodes(tree, (n) => n.type === "YamlView" && n.props.editable).length,
+  0,
+);
+button(tree, "配置 YAML").onClick();
+tree = render(runs.RunWizard);
 yaml = nodes(tree, (n) => n.type === "YamlView" && n.props.editable)[0];
 yaml.props.onApply({ ...other, tools: {} });
 tree = render(runs.RunWizard);
@@ -568,12 +574,20 @@ updated.limits.total_timeout_ms = 987654;
 updated.dataset = publishedDataset;
 updated.agent.implementation = liveAgent;
 runEditor.props.onApply(updated);
+assert.equal(
+  JSON.parse(storage.get("uenv-training-run-draft")).limits.total_timeout_ms,
+  987654,
+);
 tree = render(training.TrainingNew);
 runEditor = nodes(
   tree,
   (n) => n.type === "YamlView" && n.props.value?.purpose === "training",
 )[0];
 runEditor.props.onApply({ ...updated, purpose: "evaluation" });
+assert.equal(
+  JSON.parse(storage.get("uenv-training-run-draft")).purpose,
+  "training",
+);
 tree = render(training.TrainingNew);
 assert.equal(
   nodes(
@@ -582,6 +596,33 @@ assert.equal(
   )[0].props.value.purpose,
   "training",
 );
+for (let i = 0; i < 3; i++) {
+  button(tree, "下一步").onClick();
+  tree = render(training.TrainingNew);
+}
+runEditor.props.onDirtyChange(true);
+tree = render(training.TrainingNew);
+assert.ok(button(tree, "下一步").disabled);
+button(tree, "上一步").onClick();
+tree = render(training.TrainingNew);
+assert.equal(field(tree, "共享模型路径").value, "/shared/model");
+button(tree, "下一步").onClick();
+tree = render(training.TrainingNew);
+assert.ok(
+  button(tree, "下一步").disabled,
+  "returning to parameters retains unapplied edits",
+);
+runEditor.props.onDirtyChange(false);
+tree = render(training.TrainingNew);
+button(tree, "下一步").onClick();
+tree = render(training.TrainingNew);
+runEditor.props.onDirtyChange(true);
+tree = render(training.TrainingNew);
+assert.ok(button(tree, "启动真实训练").disabled);
+button(tree, "启动真实训练").onClick();
+assert.equal(trainingInputs.length, 0);
+runEditor.props.onDirtyChange(false);
+tree = render(training.TrainingNew);
 const start = button(tree, "启动真实训练");
 start.onClick();
 start.onClick();
@@ -615,6 +656,10 @@ assert.equal(
   1,
   "refresh only reads the original training operation",
 );
+for (let i = 0; i < 4; i++) {
+  button(tree, "下一步").onClick();
+  tree = render(training.TrainingNew);
+}
 assert.ok(button(tree, "启动真实训练").disabled);
 assert.ok(button(tree, "查看原训练"));
 button(tree, "创建另一份训练（保留原任务）").onClick();
@@ -632,6 +677,10 @@ const detail = {
   mode: "sync",
   run: updated,
   trainer: d.sources.verl.sync,
+  execution_config: {
+    source: "saved_launch_recipe",
+    trainer: d.sources.verl.sync,
+  },
   operation: {
     id: "real-training",
     kind: "training",
@@ -648,7 +697,9 @@ runApi.getTrainingOutput = async () => ({
   records: [],
   next_offset: 0,
   reset: false,
+  has_more: false,
 });
+runApi.getTrainingCheckpoints = async () => [];
 let stopCalls = [];
 runApi.stopTraining = async (id, flag) => {
   stopCalls.push({ id, flag });
@@ -664,7 +715,14 @@ assert.equal(
   0,
   "missing metrics must not create a chart",
 );
-button(tree, "请求停止").onClick();
+button(tree, "停止训练").onClick();
+tree = render(training.TrainingDetail, { id: "real-training" });
+assert.equal(
+  stopCalls.length,
+  0,
+  "opening the stop dialog does not stop a job",
+);
+button(tree, "确认停止").onClick();
 await settle();
 tree = render(training.TrainingDetail, { id: "real-training" });
 assert.deepEqual(stopCalls, [{ id: "real-training", flag: true }]);
@@ -672,14 +730,654 @@ assert.ok(
   nodes(
     tree,
     (n) =>
-      n.type === "Metric" &&
-      n.props.label === "Ray 状态" &&
-      n.props.value === "训练运行中",
+      n.type === "Badge" &&
+      n.props.value === "cancel_requested" &&
+      n.props.label === "停止中",
   ).length,
 );
-assert.ok(button(tree, "请求停止").disabled);
+assert.ok(button(tree, "停止中…").disabled);
 reset();
+let overviewMetricReads = 0,
+  checkpointReads = 0;
+runApi.getTraining = async () => ({
+  ...detail,
+  job: { ...job, state: "SUCCEEDED", end_time_ms: 120001 },
+});
+runApi.getTrainingOutput = async (_id, kind) => {
+  if (kind === "logs")
+    return {
+      records: ["actual log"],
+      next_offset: 1,
+      reset: false,
+      has_more: false,
+    };
+  overviewMetricReads++;
+  return {
+    records: [
+      { step: 3, data: { "critic/rewards/mean": 0.2, "actor/loss": 0.1 } },
+      { step: 20, data: { "critic/rewards/mean": 0.5, "actor/loss": 0.02 } },
+    ],
+    next_offset: 2,
+    reset: false,
+    has_more: false,
+  };
+};
+runApi.getTrainingCheckpoints = async () => {
+  checkpointReads++;
+  return [{ step: 20, path: "/shared/checkpoint-20" }];
+};
+tree = render(training.TrainingDetail, { id: "real-training" });
+await settle();
+tree = render(training.TrainingDetail, { id: "real-training" });
+await settle();
+tree = render(training.TrainingDetail, { id: "real-training" });
+assert.equal(
+  nodes(tree, (n) => n.type === "Button" && text(n) === "停止训练").length,
+  0,
+  "completed training has no stop action",
+);
+const overviewProgress = nodes(
+  tree,
+  (n) => n.type === "Metric" && n.props.label === "训练进度",
+)[0].props.value;
+assert.ok(overviewProgress.includes("20"));
+assert.equal(
+  nodes(tree, (n) => n.type === "Metric" && n.props.label === "最新检查点")[0]
+    .props.value,
+  "第 20 步",
+);
+const tabs = nodes(tree, (n) => n.type === "Tabs")[0];
+tabs.props.onChange("logs");
+tree = render(training.TrainingDetail, { id: "real-training" });
+await settle();
+tree = render(training.TrainingDetail, { id: "real-training" });
+assert.equal(
+  nodes(tree, (n) => n.type === "Metric" && n.props.label === "训练进度")[0]
+    .props.value,
+  overviewProgress,
+  "switching tabs preserves summary metrics",
+);
+assert.equal(
+  overviewMetricReads,
+  1,
+  "tab switches do not restart metric history reads",
+);
+assert.equal(checkpointReads, 1, "checkpoints are independent of tabs");
+assert.ok(text(tree).includes("actual log"));
+reset();
+const segments = training.metricSegments(
+  [
+    { step: 1, data: { reward: 0 } },
+    { step: 7, data: { reward: 1 } },
+    { step: 8, data: {} },
+    { step: 20, data: { reward: 0.5 } },
+  ],
+  "reward",
+);
+assert.equal(segments.length, 2, "missing values break the curve");
+assert.deepEqual(
+  Array.from(segments[0], (p) => p.step),
+  [1, 7],
+);
+tree = render(training.TrainingChart, {
+  records: [
+    { step: 1, data: { reward: 0 } },
+    { step: 7, data: { reward: 1 } },
+    { step: 20, data: { reward: 0.5 } },
+  ],
+  name: "reward",
+});
+const circles = nodes(tree, (n) => n.type === "circle");
+assert.equal(circles.length, 3);
+assert.ok(
+  Math.abs(
+    (circles[1].props.cx - circles[0].props.cx) /
+      (circles[2].props.cx - circles[0].props.cx) -
+      6 / 19,
+  ) < 0.001,
+  "chart positions use actual steps, not record indices",
+);
+assert.ok(
+  nodes(tree, (n) => n.type === "title").some(
+    (n) => n.props.children.flat().join("") === "第 7 步：1",
+  ),
+);
+assert.equal(training.durationText(1000, 121000), "0 小时 2 分 0 秒");
+assert.equal(training.durationText(1000, null), "未记录");
+reset();
+// One presentation reads real training state, folds only proven children, then
+// filters/sorts the complete metadata set before UI pagination.
+const runList = load("RunList.tsx");
+context.capabilities = { training: true };
+context.tokenPresent = true;
+location.hash = "#/runs";
+tree = render(runs.Runs);
+assert.equal(nodes(tree, (n) => n.type === runList.RunList).length, 1);
+assert.deepEqual(
+  Array.from(nodes(tree, (n) => n.type === "Tabs")[0].props.items, (x) => x.id),
+  ["runs", "submissions"],
+);
+button(tree, "创建运行").onClick();
+tree = render(runs.Runs);
+button(tree, "训练").onClick();
+assert.ok(location.hash.endsWith("/runs/new?purpose=training"));
+reset();
+context.capabilities = { training: false };
+tree = render(runs.Runs);
+button(tree, "创建运行").onClick();
+tree = render(runs.Runs);
+assert.ok(button(tree, "训练").disabled);
+reset();
+
+const listedTraining = {
+  name: "GSM8K training",
+  mode: "sync",
+  operation: {
+    id: "train-main",
+    kind: "training",
+    state: "succeeded",
+    stage: "submitted",
+    created_at_ms: 100,
+    updated_at_ms: 100,
+  },
+};
+const trainingDetail = {
+  ...listedTraining,
+  run: { purpose: "training", dataset: publishedDataset },
+  trainer: { trainer: { total_training_steps: 20 } },
+  execution_config: {
+    source: "saved_launch_recipe",
+    trainer: { trainer: { total_training_steps: 20 } },
+  },
+  job: {
+    submission_id: "train-main",
+    state: "SUCCEEDED",
+    start_time_ms: 100,
+    end_time_ms: 200,
+  },
+};
+assert.equal(d.trainingStatus(trainingDetail).status, "completed");
+assert.equal(
+  d.trainingStatus({ ...trainingDetail, job: undefined }).status,
+  "unknown",
+  "accepted is not completed",
+);
+assert.equal(
+  d.trainingStatus({ ...trainingDetail, status_error: "Ray unavailable" })
+    .status,
+  "unknown",
+  "stale job must not mask a failed status read",
+);
+assert.equal(
+  d.trainingStatus({
+    ...trainingDetail,
+    job: { ...trainingDetail.job, state: "RUNNING", stop_requested: true },
+  }).status,
+  "cancel_requested",
+);
+
+const statusFor = (id) => ({
+  run_id: id,
+  cancellation_requested: false,
+  counts: [{ state: "completed", episode_count: 1 }],
+});
+const resultFor = (id, success = false) => ({
+  sequence: 1,
+  result: {
+    run_id: id,
+    episode_id: id + "-episode",
+    attempt_id: 1,
+    dataset: publishedDataset,
+    sample_id: id,
+    execution_status: "completed",
+    finished_at_ms: 300,
+    score: { status: "ok", reward: 0, success },
+    document: {},
+  },
+});
+// The list projects one Server page, without reading Ray, metrics or per-run results.
+const commonCatalog = {
+  purpose: "training",
+  state: "completed",
+  accepted: 0,
+  ended: 0,
+  sampling_runs: 64,
+  stale: false,
+  results: {
+    scored: 0,
+    judged: 0,
+    passed: 0,
+    score_errors: 0,
+    trajectories: 0,
+  },
+  record: {
+    target: { kind: "training", id: "train-main" },
+    training: {
+      name: "GSM8K training",
+      mode: "sync",
+      total_steps: 20,
+      datasets: [publishedDataset],
+      dataset_package: { id: "datasets/gsm8k", version: "1.0.4" },
+    },
+    created_at_ms: 100,
+    observation: {
+      state: "completed",
+      metrics: { step: 20, mean_reward: 0.4688 },
+      finished_at_ms: 300,
+    },
+  },
+};
+const actualTraining = runList.catalogItem(commonCatalog);
+assert.equal(actualTraining.progress.value, 20);
+assert.equal(actualTraining.progress.total, 20);
+assert.equal(actualTraining.status, "completed");
+assert.ok(actualTraining.outcome.includes("0.4688"));
+assert.equal(actualTraining.timeLabel, "结束");
+const staleTraining = runList.catalogItem({ ...commonCatalog, stale: true });
+assert.equal(staleTraining.status, "completed");
+assert.ok(staleTraining.attention.includes("观测已过期"));
+const evalCatalog = {
+  ...commonCatalog,
+  purpose: "evaluation",
+  accepted: 100,
+  ended: 100,
+  sampling_runs: 0,
+  results: {
+    scored: 100,
+    judged: 100,
+    passed: 80,
+    score_errors: 0,
+    trajectories: 100,
+  },
+  record: {
+    target: { kind: "run", id: "eval-run" },
+    run: {
+      name: "GSM8K evaluation",
+      purpose: "evaluation",
+      planned_episodes: 100,
+      datasets: [publishedDataset],
+      dataset_package: { id: "datasets/gsm8k", version: "1.0.4" },
+    },
+  },
+};
+const evalItem = runList.catalogItem(evalCatalog);
+assert.ok(evalItem.outcome.includes("80 / 100"));
+assert.equal(evalItem.time, undefined, "missing history time is not invented");
+const orphanItem = runList.catalogItem({
+  ...evalCatalog,
+  purpose: "training",
+  record: {
+    ...evalCatalog.record,
+    target: { kind: "run", id: "orphan-run" },
+    run: { ...evalCatalog.record.run, purpose: "training" },
+  },
+});
+const catalogue = { items: [actualTraining, evalItem, orphanItem] };
+const retry = resultFor("retry", true);
+retry.sequence = 2;
+retry.result.attempt_id = 2;
+assert.ok(
+  d
+    .summarizeResults([resultFor("retry", false), retry], "evaluation")
+    .outcome.includes("1 / 1"),
+  "retry result is counted once",
+);
+assert.equal(
+  d.summarizeResults(
+    [{ ...retry, result: { ...retry.result, score: undefined } }],
+    "evaluation",
+  ).outcome,
+  "暂无正常评分",
+);
+
+tree = render(runList.RunListRow, { item: actualTraining });
+assert.equal(nodes(tree, (n) => n.type === "td").length, 8);
+assert.equal(
+  nodes(tree, (n) => n.type === "Badge")[0].props.value,
+  "completed",
+);
+assert.equal(
+  nodes(tree, (n) => n.type === "Progress")[0].props.label,
+  false,
+  "progress count must appear once",
+);
+assert.ok(
+  nodes(tree, (n) => n.type === "a").some((n) =>
+    n.props.href.endsWith("?tab=runs"),
+  ),
+);
+reset();
+tree = render(runList.RunListRow, {
+  item: {
+    ...evalItem,
+    config: {
+      purpose: "evaluation",
+      dataset_package: { id: "datasets/gsm8k", version: "1.0.4" },
+    },
+  },
+});
+assert.ok(text(tree).includes("数据版本未记录"));
+assert.ok(text(tree).includes("仅保存了数据集包"));
+reset();
+tree = render(runList.RunListRow, {
+  item: catalogue.items.find((x) => x.id === "orphan-run"),
+});
+assert.ok(text(tree).includes("未关联训练作业"));
+reset();
+// Progress stages remain separate from termination reasons and grading.
+const progressText = (node) =>
+  typeof node === "number" || typeof node === "string"
+    ? String(node)
+    : Array.isArray(node)
+      ? node.map(progressText).join("")
+      : node && typeof node === "object"
+        ? progressText(node.props?.children)
+        : "";
+assert.equal(d.stateNames.dispatched, "已派发");
+const mixedProgress = {
+  run_id: "phase-run",
+  cancellation_requested: true,
+  counts: [
+    { state: "queued", episode_count: 2 },
+    { state: "dispatched", episode_count: 3 },
+    { state: "cancel_requested", episode_count: 1 },
+    { state: "completed", episode_count: 4 },
+    { state: "failed", episode_count: 2 },
+    { state: "timeout", episode_count: 1 },
+    { state: "cancelled", episode_count: 1 },
+  ],
+};
+const phaseValues = (overview) =>
+  Object.fromEntries(
+    nodes(overview, (node) => node.type === "Metric").map((node) => [
+      node.props.label,
+      node.props.value,
+    ]),
+  );
+tree = render(runs.RunProgressOverview, { status: mixedProgress });
+assert.deepEqual(phaseValues(tree), {
+  排队: 2,
+  已派发: 4,
+  执行结束: 8,
+  正常完成: 4,
+  执行失败: 2,
+  超时: 1,
+  已取消: 1,
+});
+const dispatchedMetric = nodes(
+  tree,
+  (node) => node.type === "Metric" && node.props.label === "已派发",
+)[0];
+assert.ok(progressText(dispatchedMetric.props.sub).includes("其中取消中 1"));
+assert.ok(
+  nodes(
+    tree,
+    (node) => node.type === "Badge" && node.props.value === "cancel_requested",
+  ).length,
+);
+reset();
+tree = render(runs.RunProgressOverview, {
+  status: { ...mixedProgress, cancellation_requested: false, counts: [] },
+});
+assert.ok(Object.values(phaseValues(tree)).every((value) => value === 0));
+assert.ok(
+  nodes(tree, (node) => node.type === "Badge" && node.props.value === "empty")
+    .length,
+);
+reset();
+tree = render(runs.RunProgressOverview, {
+  status: {
+    ...mixedProgress,
+    counts: [{ state: "cancel_requested", episode_count: 3 }],
+  },
+});
+assert.equal(phaseValues(tree).已派发, 3);
+assert.equal(phaseValues(tree).执行结束, 0);
+assert.equal(
+  phaseValues(tree).已取消,
+  0,
+  "cancellation request is not a terminal result",
+);
+reset();
+tree = render(runs.RunProgressOverview, {
+  status: {
+    ...mixedProgress,
+    cancellation_requested: false,
+    counts: [{ state: "timeout", episode_count: 2 }],
+  },
+});
+assert.equal(
+  phaseValues(tree).已派发,
+  0,
+  "a pre-dispatch timeout does not imply Worker execution",
+);
+assert.equal(phaseValues(tree).执行结束, 2);
+assert.equal(phaseValues(tree).超时, 2);
+reset();
+
+runApi.getRun = async () => mixedProgress;
+runApi.getRunConfiguration = async (id) => ({
+  name: "Mixed outcomes",
+  run_spec: { ...other, run_id: id },
+});
+const pageScores = [
+  { status: "ok", reward: 0 },
+  { status: "ok", reward: 0, success: false },
+  { status: "ok", reward: 1, success: true },
+  { status: "error" },
+  undefined,
+];
+runApi.getResults = async (id, cursor, limit) => {
+  assert.equal(id, mixedProgress.run_id);
+  assert.equal(cursor, 0);
+  assert.equal(limit, 20);
+  return pageScores.map((score, i) => ({
+    sequence: i + 1,
+    result: {
+      run_id: id,
+      episode_id: `episode-${i}`,
+      attempt_id: 1,
+      sample_id: `sample-${i}`,
+      execution_status: i === 4 ? "failed" : "completed",
+      finished_at_ms: 1,
+      score,
+    },
+  }));
+};
+tree = render(runs.RunDetail, { id: mixedProgress.run_id });
+await settle();
+tree = render(runs.RunDetail, { id: mixedProgress.run_id });
+assert.ok(
+  nodes(
+    tree,
+    (node) =>
+      node.type === runs.RunProgressOverview &&
+      node.props.status === mixedProgress,
+  ).length,
+);
+assert.ok(
+  nodes(
+    tree,
+    (node) => node.type === "Panel" && node.props.title === "样本与评分结果",
+  ).length,
+);
+const scoreSummary = nodes(
+  tree,
+  (node) => node.props?.className === "run-score-summary",
+)[0];
+assert.equal(
+  progressText(scoreSummary),
+  "当前页 5 条结果正常评分 3评分异常 1未评分 1",
+);
+const scoreCounts = nodes(scoreSummary, (node) => node.type === "b").map(
+  (node) => node.props.children,
+);
+assert.deepEqual(
+  scoreCounts,
+  [3, 1, 1],
+  "grading counts describe the current page, not all 14 episodes",
+);
+assert.equal(
+  nodes(scoreSummary, (node) => node.type === "span")[0].props.children[1],
+  5,
+);
+const scoreRows = nodes(tree, (node) => node.type === "tr").slice(1);
+assert.equal(
+  progressText(nodes(scoreRows[0], (node) => node.type === "td")[2]),
+  "已评分 · reward 0",
+  "zero reward alone does not imply failure",
+);
+assert.ok(
+  text(nodes(scoreRows[1], (node) => node.type === "td")[2]).startsWith(
+    "未通过",
+  ),
+);
+assert.ok(
+  text(nodes(scoreRows[2], (node) => node.type === "td")[2]).startsWith("通过"),
+);
+assert.equal(
+  text(nodes(scoreRows[3], (node) => node.type === "td")[2]),
+  "评分异常",
+);
+assert.equal(
+  text(nodes(scoreRows[4], (node) => node.type === "td")[2]),
+  "未评分",
+);
+reset();
+
 effectsEnabled = false;
+// YAML actions use the visible edit, report failures, and never submit implicitly.
+const ui = load("ui.tsx");
+let editedConfig = { steps: 3 },
+  editorDirty = false,
+  editorAccepted = 0;
+const editorProps = () => ({
+  value: editedConfig,
+  editable: true,
+  onDirtyChange: (value) => {
+    editorDirty = value;
+  },
+  onApply: (value) => {
+    if (value.steps < 1) return false;
+    editedConfig = value;
+    editorAccepted++;
+  },
+});
+const editorButton = (tree, label) =>
+  nodes(tree, (n) => n.type === ui.Button && text(n).includes(label))[0].props;
+tree = render(ui.YamlView, editorProps());
+nodes(tree, (n) => n.type === "textarea")[0].props.onChange({
+  target: { value: "steps: 4\n" },
+});
+assert.equal(editorDirty, true);
+tree = render(ui.YamlView, editorProps());
+let downloadedEdit;
+d.download = (_name, content) => {
+  downloadedEdit = content;
+};
+editorButton(tree, "下载 YAML").onClick();
+assert.equal(downloadedEdit, "steps: 4\n");
+assert.equal(editorAccepted, 0);
+editorButton(tree, "确认修改").onClick();
+assert.equal(editedConfig.steps, 4);
+assert.equal(editorDirty, false);
+tree = render(ui.YamlView, editorProps());
+assert.ok(text(tree).includes("修改已应用"));
+for (const invalid of ["steps: [", "steps: 0\n"]) {
+  nodes(tree, (n) => n.type === "textarea")[0].props.onChange({
+    target: { value: invalid },
+  });
+  tree = render(ui.YamlView, editorProps());
+  editorButton(tree, "确认修改").onClick();
+  tree = render(ui.YamlView, editorProps());
+  assert.equal(editedConfig.steps, 4);
+  assert.equal(editorAccepted, 1);
+  assert.equal(editorDirty, true);
+  assert.ok(nodes(tree, (n) => n.props.className === "error-text").length);
+}
+reset();
 console.log(
   "PASS: live task selection, validation, idempotency and refresh; publication waits for Hub; deployment uses fixed identity; training uses real requests, preserves configs and does not fabricate termination or metrics.",
 );
+
+
+// Cluster consumes the Server's current state, rather than stale drain flags.
+reset();
+effectsEnabled = true;
+const cluster = load("Cluster.tsx");
+const clusterWorker = {registration:{worker_id:"stopped",endpoint:"http://worker",capacity:3},
+  state:"offline",ready:false,draining:true,seen_at_ms:1,
+  heartbeat:{available_slots:3},reservations:[]};
+runApi.getWorkerPage = async () => ({workers:[clusterWorker],total_workers:8,online_workers:3,
+  offline_workers:5,ready_workers:3,capacity:13,ready_capacity:5,missing_heartbeat:0,matched_count:1});
+render(cluster.Cluster);
+await new Promise(resolve => setTimeout(resolve, 0));
+tree = render(cluster.Cluster);
+const workerRow = nodes(tree, n => n.type === "tr" && text(n).includes("stopped"))[0];
+assert.ok(text(workerRow).includes("离线"));
+assert.ok(!text(workerRow).includes("排空中"));
+assert.ok(text(workerRow).includes("—"));
+assert.equal(nodes(tree,n => n.type === "Metric" && n.props.label === "可调度槽位总量")[0].props.value,"5");
+reset();
+effectsEnabled = false;
+console.log("PASS: offline Worker is not rendered as draining or with stale free slots; capacity uses the global ready summary.");
+
+// Dataset catalog grouping crosses transport pages and never guesses a family or recommendation.
+const catalogModule = load("datasetCatalog.ts");
+const datasetViews = load("DatasetBrowser.tsx");
+const refA = { id: "full-gsm8k", revision: "sha256:" + "a".repeat(64), split: "train", subset: "" };
+const refB = { ...refA, split: "test" };
+const refC = { ...refB, revision: "sha256:" + "b".repeat(64) };
+const refD = { ...refB, id: "full-gsm8k-probe" };
+const rows = [refA, refB, refC, refD].map((dataset, i) => ({ dataset, sample_count: [7473, 1319, 1319, 1][i] }));
+const catalogCalls = [];
+runApi.listDatasets = async (_search, offset) => {
+  catalogCalls.push(offset);
+  return offset === 0 ? { datasets: rows.slice(0, 1), next_offset: 1 } : { datasets: rows.slice(1) };
+};
+const grouped = await catalogModule.readDatasetCatalog(new AbortController().signal);
+assert.deepEqual(catalogCalls, [0, 1]);
+assert.equal(grouped.length, 2);
+assert.equal(grouped[0].versions.length, 2);
+assert.equal(grouped[0].versions[0].partitions.length, 2);
+assert.equal(grouped[1].id, "full-gsm8k-probe");
+runApi.listDatasets = async (_search, offset) => {
+  if (offset) throw Error("second page unavailable");
+  return { datasets: rows.slice(0, 1), next_offset: 1 };
+};
+await assert.rejects(catalogModule.readDatasetCatalog(new AbortController().signal), /second page/);
+runApi.listDatasets = async (_search, offset) => offset ? { datasets: rows.slice(0, 1) } : { datasets: rows.slice(0, 1), next_offset: 1 };
+await assert.rejects(catalogModule.readDatasetCatalog(new AbortController().signal), /目录在读取时发生变化/);
+runApi.listDatasets = async () => ({ datasets: rows });
+effectsEnabled = true;
+reset();
+render(datasetViews.DatasetBrowser, {onImport() {}});
+await new Promise(resolve => setTimeout(resolve, 0));
+tree = render(datasetViews.DatasetBrowser, {onImport() {}});
+assert.equal(nodes(tree, n => n.type === "tbody")[0].props.children.length, 2);
+assert.equal(nodes(tree, n => n.type === "td" && text(n).includes("个版本"))[0].props.children[0], 2);
+assert.ok(!text(tree).includes(refA.revision));
+button(tree, "查看版本与划分").onClick();
+tree = render(datasetViews.DatasetBrowser, {onImport() {}});
+const versionNode = nodes(tree, n => typeof n.type === "function" && n.type.name === "DatasetVersions")[0];
+reset();
+tree = render(versionNode.type, versionNode.props);
+assert.equal(field(tree, "数据版本").value, "");
+assert.equal(nodes(tree, n => n.type === "table").length, 0);
+field(tree, "数据版本").onChange({target: {value: refA.revision}});
+tree = render(versionNode.type, versionNode.props);
+assert.equal(nodes(tree, n => n.type === "tbody")[0].props.children.length, 2);
+assert.ok(text(tree).includes("7,473"));
+button(tree, "查看样本与启用").onClick();
+tree = render(versionNode.type, versionNode.props);
+assert.equal(tree.props.row.dataset.revision, refA.revision);
+assert.equal(tree.props.row.dataset.split, "train");
+tree.props.onClose();
+tree = render(versionNode.type, versionNode.props);
+assert.equal(field(tree, "数据版本").value, refA.revision);
+catalogModule.saveDatasetCategories({[refD.id]: "validation"});
+assert.equal(catalogModule.readDatasetCategories()[refD.id], "validation");
+assert.equal(catalogModule.readDatasetCategories()[refA.id], undefined);
+reset();
+effectsEnabled = false;
+console.log("PASS: dataset identity grouping across pages, failure propagation, explicit version selection, partition identity and local classification.");

@@ -8,11 +8,22 @@ dataset:  # 选择已发布的数据；不填写 sample_ids，使用该划分的
 agent:  # 执行本次任务的智能体
   implementation:
     id: agents/plain  # PlainAgent：根据下面的提示词调用模型和已配置工具
-    version: 1.0.2  # 使用已发布的智能体版本
+    version: 1.0.3  # 支持将指定工具的真实产物作为最终答案
   config:
     history_policy: full  # 每次生成携带完整交互历史
-    system_prompt: 只返回可被 git apply 应用的 unified diff，不使用 Markdown 围栏。  # 本数据集要求的回答格式，应与评分规则一致
-tools: []  # 本次允许智能体使用的工具；空列表表示不提供工具
+    system_prompt: >-
+      Repair the issue using the supplied public source excerpts. In a single response,
+      call submit_patch once with path, old_text, new_text and cwd. Copy old_text
+      verbatim from the supplied source; it must be nonempty and occur exactly once.
+      Include workspace_path in path and use it as cwd. This call edits one existing
+      file and exports its real Git diff. Do not handwrite a diff or change tests.
+    final_answer_tool: submit_patch  # 提交该工具返回的实际补丁附件，不再生成一次回答
+tools:
+- name: submit_patch
+  implementation:
+    id: tools/workspace/tools/edit_file_and_export_git_diff
+    version: 1.0.2
+  config: {}
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: true  # true 启用评分；false 只采集轨迹
 backend:  # 单条任务的执行环境及资源预算
@@ -39,7 +50,7 @@ limits:  # 每条任务的执行预算
   total_timeout_ms: 3600000  # 总超时，单位毫秒；包含排队、执行和评分
   finalize_reserve_ms: 1800000  # 为结果保存和可选评分预留的毫秒数，计入总超时
   max_generations: 1  # 最多发起多少次模型生成；失败调用也计数
-  max_tool_calls: 0  # 最多接受多少次工具调用；0 表示不调用工具
+  max_tool_calls: 1  # 一次精确编辑并导出补丁；不提供多文件编辑或多轮纠错
   max_total_output_tokens: 4096  # 整条任务累计生成的 token 上限
 retry:  # 任务基础设施失败时的重试设置
   max_attempts: 1  # 含首次执行的最大尝试次数；1 表示不重试

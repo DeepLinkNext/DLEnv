@@ -25,14 +25,16 @@ fn worker_snapshot(repository: &SharedEpisodeRepository) -> uenv_contracts::Resu
     use uenv_common::ports::{Clock, SystemClock};
     let now = SystemClock.unix_time_ms();
     repository.workers()?.into_iter().map(|worker| {
-        let ready = crate::domain::worker_capacity::current_capacity(&worker, now)?.is_some();
+        use crate::domain::worker_capacity::{WorkerState, current_state};
+        let state = current_state(&worker, now)?;
+        let ready = state == WorkerState::Ready;
         let reservations: Vec<_> = worker["reservations"].as_array().into_iter().flatten().map(|dispatch| {
             let plan = &dispatch["plan"];
             serde_json::json!({"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],
                               "run_id":plan["run_id"],"deadline_at_ms":plan["deadline_at_ms"]})
         }).collect();
         let mut value = serde_json::json!({"registration":worker["registration"],
-            "seen_at_ms":worker["seen_at_ms"], "ready":ready,
+            "seen_at_ms":worker["seen_at_ms"], "ready":ready, "state":state,
             "draining":worker["draining"] == true || worker["heartbeat"]["draining"] == true,
             "reservations":reservations});
         if !worker["heartbeat"].is_null() { value["heartbeat"] = worker["heartbeat"].clone(); }
@@ -69,7 +71,13 @@ async fn workers_page(State(state): State<MetricsState>, Query(fields): Query<Ve
         let mut rows = worker_snapshot(&state.repository)?;
         let mut page = serde_json::json!({"total_workers":rows.len(),
             "ready_workers":rows.iter().filter(|w| w["ready"] == true).count(),
+            "online_workers":rows.iter().filter(|w| matches!(w["state"].as_str(), Some("ready" | "unready" | "draining"))).count(),
+            "offline_workers":rows.iter().filter(|w| w["state"] == "offline").count(),
             "missing_heartbeat":rows.iter().filter(|w| w["heartbeat"].is_null()).count()});
+        let ready_capacity = rows.iter().filter(|w| w["ready"] == true).try_fold(0_u64, |total, row| {
+            total.checked_add(row["registration"]["capacity"].as_u64().unwrap_or(0))
+        }).ok_or_else(|| uenv_contracts::ControlError::new("WORKER_CAPACITY_OVERFLOW"))?;
+        page["ready_capacity"] = serde_json::json!(ready_capacity);
         let capacity = rows.iter().try_fold(0_u64, |total, row| {
             total.checked_add(row["registration"]["capacity"].as_u64().unwrap_or(0))
         }).ok_or_else(|| uenv_contracts::ControlError::new("WORKER_CAPACITY_OVERFLOW"))?;
@@ -78,7 +86,8 @@ async fn workers_page(State(state): State<MetricsState>, Query(fields): Query<Ve
         let filter = query["state"].as_str().unwrap();
         rows.retain(|w| w["registration"]["worker_id"].as_str().unwrap_or("").to_lowercase().contains(&search)
             && match filter { "ready" => w["ready"] == true, "unready" => w["ready"] != true,
-                              "draining" => w["draining"] == true, _ => true });
+                              "online" => matches!(w["state"].as_str(), Some("ready" | "unready" | "draining")),
+                              "draining" | "offline" | "missing_heartbeat" => w["state"] == filter, _ => true });
         rows.sort_by(|a,b| a["registration"]["worker_id"].as_str().cmp(&b["registration"]["worker_id"].as_str()));
         let count = rows.len();
         let offset = usize::try_from(query["offset"].as_u64().unwrap()).unwrap_or(usize::MAX);
@@ -201,11 +210,12 @@ mod tests {
             .unwrap()
             .register_worker(&registration)
             .unwrap();
-        for (age, prepared, draining, expected) in [
-            (0, true, false, true),
-            (20_000, true, false, false),
-            (0, false, false, false),
-            (0, true, true, false),
+        for (age, prepared, draining, expected, observed) in [
+            (0, true, false, true, "ready"),
+            (20_000, true, false, false, "offline"),
+            (20_000, true, true, false, "offline"),
+            (0, false, false, false, "unready"),
+            (0, true, true, false, "draining"),
         ] {
             let now = SystemClock.unix_time_ms();
             test_repository
@@ -228,18 +238,45 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response[0]["ready"], expected, "{response}");
+            assert_eq!(response[0]["state"], observed, "{response}");
+        }
+        // Historical drain flags must not count as current draining or capacity.
+        for (id, capacity, age) in [("offline-test", 1, Some(20_000)), ("live-test", 2, Some(0)), ("new-test", 1, None)] {
+            let mut r = registration.clone();
+            r["worker_id"] = json!(id);
+            r["capacity"] = json!(capacity);
+            let mut repo = test_repository.lock().unwrap();
+            repo.register_worker(&r).unwrap();
+            if let Some(age) = age {
+                let now = SystemClock.unix_time_ms();
+                repo.heartbeat_worker(&json!({"worker_id":id,"available_slots":capacity,
+                    "preparation_ready":true,"active_leases":[],"draining":age > 0,"timestamp_ms":now}),now-age).unwrap();
+            }
         }
         let page: serde_json::Value = client.get(format!("http://{address}/workers/page?state=draining&limit=1"))
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(page["workers"].as_array().unwrap().len(),1);
-        assert_eq!(page["total_workers"],1);
+        assert_eq!(page["total_workers"],4);
+        assert_eq!(page["online_workers"],2);
+        assert_eq!(page["offline_workers"],1);
+        assert_eq!(page["missing_heartbeat"],1);
+        assert_eq!(page["ready_capacity"],2);
         assert_eq!(page["matched_count"],1);
-        assert_eq!(page["capacity"],1);
+        assert_eq!(page["capacity"],5);
         assert!(page.get("next_offset").is_none());
         let empty: serde_json::Value = client.get(format!("http://{address}/workers/page?search=absent"))
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(empty["matched_count"],0);
-        assert_eq!(empty["total_workers"],1);
+        assert_eq!(empty["total_workers"],4);
+        assert_eq!(empty["ready_capacity"],2);
+        for (filter, count) in [("offline",1),("online",2),("missing_heartbeat",1),("unready",3)] {
+            let page: serde_json::Value = client.get(format!("http://{address}/workers/page?state={filter}&limit=1"))
+                .send().await.unwrap().json().await.unwrap();
+            assert_eq!(page["matched_count"],count);
+            assert_eq!(page["ready_capacity"],2);
+            assert_eq!(page["workers"].as_array().unwrap().len(),1);
+            if count > 1 { assert_eq!(page["next_offset"],1); }
+        }
         for query in ["limit=0", "limit=101", "offset=-1", "state=invalid", "limit=1&limit=2", "host=other"] {
             assert_eq!(client.get(format!("http://{address}/workers/page?{query}")).send().await.unwrap().status(),StatusCode::BAD_REQUEST);
         }

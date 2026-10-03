@@ -20,7 +20,9 @@ packages/datasets/swe_smith/src/swe_smith/
 
 `SweSmithEnvironment.reset()` 调用 `prepare_repository()`，把任务仓库恢复到固定提交。`SweSmithScorer.score()` 通过 `self.workspace` 使用系统提供的独立评分工作区，从原始材料准备仓库后应用最终补丁、执行测试并生成评分。
 
-`models.py` 定义公开输入和评分材料的类型。本示例使用 PlainAgent 直接生成候选补丁，`tools: []`；若改用工作区工具或其他智能体，按实际组件配置工具。
+从数据集包 1.0.4 起，默认任务准备与补丁评分使用固定官方 profile 的安装命令，把仓库依赖绑定到当前工作区，避免测试仍导入镜像中 `/testbed` 的原始代码。旧 revision 中的准备命令不会自动更新；升级时需用同一原始数据重新发布，并在 Worker 上启用新的代码包和数据 revision。
+
+`models.py` 定义公开输入和评分材料的类型。训练示例使用 PlainAgent 1.0.3、工作区工具 1.0.2 和数据集包 1.0.5：模型一次生成一个 submit_patch 工具调用，在一个现有文件中完成一次精确替换，并由同一工具调用返回 Git 生成的最终补丁附件。工具结果不替换原模型 token 或 logprob，评分规则不变。采集示例仍保留无工具的直接补丁方式。
 
 ## 获取完整输入
 
@@ -46,11 +48,15 @@ python3 packages/datasets/swe_smith/src/swe_smith/prepare_source.py ./swe-smith-
   --output ./swe-smith-data/data/uenv-source-lock.json
 ```
 
-生成器只解析提交和镜像摘要，不拉取镜像。发布数据时，Hub 根据固定镜像引用拉取并保存归档。Worker 的评分依赖由代码包声明，发布工具自动准备所需 Python 依赖。
+生成器只解析提交和镜像摘要，不拉取镜像。发布数据时，Hub 根据固定镜像引用拉取并保存归档。发布工具在作者环境准备代码包声明的 Python 依赖，不会将这些依赖自动安装到 Worker 的隔离角色运行库。
+
+Smith 的角色运行库还必须包含 `swesmith[validate]==0.0.9`、`swebench==4.1.0` 及其传递依赖，并通过 `swesmith.profiles` 导入检查。仅准备任务镜像或在发布客户端安装依赖不满足评分要求；缺库会在进入官方评分逻辑时报错。完整依赖锁、离线运行库构建与切换步骤见[自定义部署与源码构建](../../../docs/user/维护者说明/自定义部署与源码构建.md)。
 
 ## 发布代码和数据
 
 ```bash
+uenv package publish packages/agents/plain_agent --output plain-agent-package.json
+uenv package publish packages/tools/workspace --output workspace-tools-package.json
 uenv package publish packages/datasets/swe_smith --output swe_smith-package.json
 uenv data publish ./swe-smith-data --package swe_smith-package.json
 ```
@@ -83,7 +89,7 @@ agent:  # 执行本次任务的智能体
     version: 1.0.2  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
-    system_prompt: 只返回可被 git apply 应用的 unified diff，不使用 Markdown 围栏。  # 本数据集要求的回答格式，应与评分规则一致
+    system_prompt: ""  # 补丁格式和公开源码摘录由数据集 Environment 提供
 tools: []  # 本次允许智能体使用的工具；空列表表示不提供工具
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: false  # true 启用评分；false 只采集轨迹
@@ -135,11 +141,22 @@ dataset:  # 选择已发布的数据；不填写 sample_ids，使用该划分的
 agent:  # 执行本次任务的智能体
   implementation:
     id: agents/plain  # PlainAgent：根据下面的提示词调用模型和已配置工具
-    version: 1.0.2  # 使用已发布的智能体版本
+    version: 1.0.3  # 支持将指定工具的真实产物作为最终答案
   config:
     history_policy: full  # 每次生成携带完整交互历史
-    system_prompt: 只返回可被 git apply 应用的 unified diff，不使用 Markdown 围栏。  # 本数据集要求的回答格式，应与评分规则一致
-tools: []  # 本次允许智能体使用的工具；空列表表示不提供工具
+    system_prompt: >-
+      Repair the issue using the supplied public source excerpts. In a single response,
+      call submit_patch once with path, old_text, new_text and cwd. Copy old_text
+      verbatim from the supplied source; it must be nonempty and occur exactly once.
+      Include workspace_path in path and use it as cwd. This call edits one existing
+      file and exports its real Git diff. Do not handwrite a diff or change tests.
+    final_answer_tool: submit_patch  # 提交该工具返回的实际补丁附件，不再生成一次回答
+tools:
+- name: submit_patch
+  implementation:
+    id: tools/workspace/tools/edit_file_and_export_git_diff
+    version: 1.0.2
+  config: {}
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: true  # true 启用评分；false 只采集轨迹
 backend:  # 单条任务的执行环境及资源预算
@@ -166,15 +183,17 @@ limits:  # 每条任务的执行预算
   total_timeout_ms: 3600000  # 总超时，单位毫秒；包含排队、执行和评分
   finalize_reserve_ms: 1800000  # 为结果保存和可选评分预留的毫秒数，计入总超时
   max_generations: 1  # 最多发起多少次模型生成；失败调用也计数
-  max_tool_calls: 0  # 最多接受多少次工具调用；0 表示不调用工具
+  max_tool_calls: 1  # 一次精确编辑并导出补丁；不提供多文件编辑或多轮纠错
   max_total_output_tokens: 4096  # 整条任务累计生成的 token 上限
 retry:  # 任务基础设施失败时的重试设置
   max_attempts: 1  # 含首次执行的最大尝试次数；1 表示不重试
   initial_backoff_ms: 500  # 允许重试时的初始等待，单位毫秒
   max_backoff_ms: 5000  # 允许重试时的最长等待，单位毫秒
 trajectory_retention_days: 7  # 结果首次接纳后，Server 保存轨迹的天数
-training:  # 训练框架消费任务结果时的要求
+training:
   require_token_trace: true  # 训练结果必须包含真实 token 与 logprob
 ```
 
 本数据集提供训练划分；轨迹采集的提交与结果读取见[轨迹采集](../../../docs/user/03-配置与运行任务/3.3-以轨迹采集为目的运行任务.md)。训练配置由训练框架接入流程读取，启动方式见[强化学习训练](../../../docs/user/03-配置与运行任务/3.4-使用VeRL训练.md)。
+
+此训练配置只支持一次生成、一次工具调用内的单文件精确替换和补丁导出，不提供多文件编辑、多轮检索和纠错。VeRL 模型需要支持 Qwen 工具协议；在所选 VeRL 配方的 `actor_rollout_ref.rollout.multi_turn.format` 填写 `qwen3_coder`。Worker 必须启用上述 Agent、工具、数据集版本。精确编辑遇到空匹配、缺失或重复匹配会报错并停止；不会猜测替换位置。Git 导出涵盖相对 HEAD 的已跟踪文件变化，新文件需先显式加入索引；此示例只提供现有文件编辑。

@@ -22,6 +22,7 @@ from deploy.installer.topology import load_cluster, effective_configs, check_hos
 from deploy.installer.content import yaml
 from deploy.installer.state import atomic, write_json, deployment_lock
 from deploy.installer.configuration import configuration_changes
+from deploy.installer.node import worker_startup_timeout
 from deploy.installer.release import release_directory, validate_release
 from deploy.installer.release_files import file_digest, payload_files
 from deploy.installer.ssh import connection
@@ -31,7 +32,7 @@ from deploy.installer.tls import certificates
 def stage_path(client, cluster, node):
     # Names are validated before reaching the shell. Never accept a target path
     # supplied by a remote response without checking its canonical ownership.
-    cache = client.run(
+    cache = node.staging_directory or client.run(
         ["sh", "-c", 'printf %s "${XDG_CACHE_HOME:-$HOME/.cache}"']
     )
     root = PurePosixPath(cache)
@@ -188,6 +189,54 @@ def installed_node(client, node):
     return json.loads(output)
 
 
+def installed_configuration(client, node):
+    """Read untouched dependency configuration through its installed helpers.
+
+    A scoped Worker install does not maintain the dependency's service units.
+    Configuration integrity remains mandatory; live registration is verified
+    against Server at the end. The installed release owns its configuration
+    format, including on nodes using an older release than the new Worker.
+    """
+    script = '''import json, sys
+from pathlib import Path
+home = Path(sys.argv[1])
+sys.path.insert(0, str((home / "current").resolve()))
+from deploy.installer.node import safe_home, read, check_configuration, content
+from deploy.installer.release_files import file_digest
+home = safe_home(home)
+state = read(home / "deployment-state.json")
+if state.get("home") != str(home) or state.get("format") != 1:
+    raise ValueError("Deployment journal identity/version mismatch")
+if state.get("configuration_update"):
+    raise ValueError("Untouched node has an interrupted configuration update")
+check_configuration(state)
+release = (home / "current").resolve()
+print(json.dumps({"step": state.get("current_step"),
+    "release": file_digest(release / "SHA256SUMS"),
+    "publish_client_command": state["settings"].get("publish_client_command", True),
+    "configs": content(release, "configurations", {"directory": str(home / "config"),
+        "roles": list(state["units"])})}))
+'''
+    output = client.run(["sh", "-c",
+        'if test -f "$1/deployment-state.json" && test -x "$1/current/venv/bin/python"; then '
+        'exec "$1/current/venv/bin/python" -I -B -c "$2" "$1"; else printf null; fi',
+        "uenv-config-inspect", node.install_dir, script], root=True)
+    return json.loads(output)
+
+
+def selected_worker_nodes(cluster, names):
+    if names is None:
+        return None
+    if not names or len(set(names)) != len(names):
+        raise ValueError("--nodes requires distinct topology node names")
+    known = {node.name: node for node in cluster.nodes}
+    if set(names) - known.keys():
+        raise ValueError("--nodes contains an unknown topology node")
+    if any(set(known[name].roles) != {"worker"} for name in names):
+        raise ValueError("--nodes currently selects Worker-only nodes; use the full cluster command for other roles")
+    return set(names)
+
+
 def node_operation(client, node, operation, request=None):
     return json.loads(client.run([
         node.install_dir + "/current/venv/bin/python", "-I", "-B",
@@ -240,7 +289,8 @@ def check_hosts(cluster, inventories):
             raise ValueError('Combined Worker memory exceeds host capacity: ' + ', '.join(n.name for n in group))
 
 
-def execute(cluster, source, state_dir, *, check=False, interactive=True):
+def execute(cluster, source, state_dir, *, check=False, interactive=True, nodes=None):
+    scoped_nodes = selected_worker_nodes(cluster, nodes)
     credential_cache = {}
     clients = {}
     stages = {}
@@ -272,9 +322,13 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
                         known_hosts=state_dir / "known_hosts",
                     )
                 )
-            observed = {n.name: installed_node(clients[n.name], n) for n in cluster.nodes}
+            observed = {n.name: (installed_configuration(clients[n.name], n)
+                                if scoped_nodes is not None and n.name not in scoped_nodes
+                                else installed_node(clients[n.name], n)) for n in cluster.nodes}
             for node in cluster.nodes:
                 if observed[node.name] and observed[node.name].get("configuration_update"):
+                    if scoped_nodes is not None and node.name not in scoped_nodes:
+                        raise ValueError(f"Node {node.name} outside --nodes requires recovery")
                     if check:
                         raise ValueError("Configuration update was interrupted; repeat the install command to recover")
                     recover_node_configuration(clients[node.name], node)
@@ -284,6 +338,8 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
             if check and report.get("paused_workers"):
                 raise ValueError("An interrupted update left Workers paused; repeat the install command to recover")
             for name in list(report.get("paused_workers", [])):
+                if scoped_nodes is not None and name not in scoped_nodes:
+                    raise ValueError(f"Paused node {name} outside --nodes requires recovery")
                 node = next(n for n in cluster.nodes if n.name == name)
                 maintain_worker_node(clients[name], node, resume=True)
                 observed[name] = installed_node(clients[name], node)
@@ -297,6 +353,15 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
             check_hosts(cluster, inventories)
             for node in cluster.nodes:
                 installed = observed[node.name]
+                if scoped_nodes is not None and node.name not in scoped_nodes:
+                    if not installed or installed.get("step") != "complete":
+                        raise ValueError(f"Node {node.name} outside --nodes must already be installed")
+                    if installed.get("publish_client_command", True) != node.publish_client_command:
+                        raise ValueError(f"Node {node.name} outside --nodes has a different installation setting")
+                    if configuration_changes(installed["configs"], effective_configs(cluster, node)):
+                        raise ValueError(f"Node {node.name} configuration change is outside --nodes")
+                    print(f"PRESERVED {node.name}", flush=True)
+                    continue
                 if installed:
                     if ("publish_client_command" in installed
                             and installed["publish_client_command"] != node.publish_client_command):
@@ -371,11 +436,19 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
 
                     def start(node):
                         print(f"START {node.name}/{role}", flush=True)
+                        options = {"root": True}
                         if role == "worker":
                             deliver_registered_credentials(clients[node.name], node, state_dir)
+                            preparation = node.configs["worker"]["runtime"].get("preparation", {})
+                            limits = ({"worker_preparation_timeout_ms": preparation["total_timeout_ms"]}
+                                      if "total_timeout_ms" in preparation else {})
+                            # Activation runs archive preparation/probing, then
+                            # waits for service prewarm. Neither should be cut
+                            # short by the transport's default 30-minute limit.
+                            options["timeout"] = 2 * worker_startup_timeout(limits) + 600
                         clients[node.name].run(
                             node_command(node, stages[node.name], cluster, phase=role),
-                            root=True,
+                            **options,
                         )
 
                     selected = [n for n in pending if role in n.roles]
@@ -420,6 +493,8 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
                     raise ValueError(verified["health_error"])
                 verified_nodes[node.name] = verified["report"]
             for node in cluster.nodes:
+                if scoped_nodes is not None and node.name not in scoped_nodes:
+                    continue
                 if node.name in verified_nodes:
                     output = verified_nodes[node.name]
                 else:
@@ -448,6 +523,10 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True):
             report["server"] = cluster.endpoint("server")
             report["hub"] = cluster.endpoint("hub")
             report["state"] = "ready"
+            if scoped_nodes is not None:
+                report["checked_nodes"] = sorted(scoped_nodes)
+            else:
+                report.pop("checked_nodes", None)
             write_json(old, report)
             return report
     except BaseException as error:
@@ -674,10 +753,13 @@ def deliver_registered_credentials(client, node, state_dir):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cluster", required=True, type=Path)
+    parser.add_argument("--nodes", nargs="+", help="Limit installation/check to Worker-only topology nodes")
     parser.add_argument("--action", choices=("install", "check", "targets", "enable", "credentials"), default="install")
     parser.add_argument("--plan", action="store_true")
     parser.add_argument("--yes", action="store_true")
     args = parser.parse_args(argv)
+    if args.nodes is not None and args.action not in {"install", "check"}:
+        parser.error("--nodes is only supported for install/check")
     if args.action in {"targets", "enable", "credentials"}:
         if args.action == "targets":
             result = management_targets(load_cluster(args.cluster, ROOT))
@@ -688,6 +770,7 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False))
         return
     cluster = load_cluster(args.cluster, ROOT)
+    selected = selected_worker_nodes(cluster, args.nodes)
     plan = {
         "cluster": cluster.name,
         "nodes": [
@@ -703,6 +786,9 @@ def main(argv=None):
         "server": cluster.endpoint("server"),
         "hub": cluster.endpoint("hub"),
     }
+    if selected is not None:
+        plan["selected_nodes"] = sorted(selected)
+        plan["preserved_nodes"] = sorted(n.name for n in cluster.nodes if n.name not in selected)
     print(json.dumps(plan, ensure_ascii=False, indent=2))
     if args.plan:
         return
@@ -724,9 +810,10 @@ def main(argv=None):
             state,
             check=args.action == "check",
             interactive=sys.stdin.isatty(),
+            nodes=args.nodes,
         )
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    print("UEnv 集群部署检查通过。")
+    print("UEnv 所选 Worker 部署检查通过。" if selected is not None else "UEnv 集群部署检查通过。")
 
 
 if __name__ == "__main__":

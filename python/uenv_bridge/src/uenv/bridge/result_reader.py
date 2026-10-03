@@ -12,7 +12,7 @@ class ResultReader:
     can encounter their old results before it resubmits their child batch.
     """
 
-    def __init__(self, client, prepared, *, timeout, poll_interval=0.2, stop_event=None):
+    def __init__(self, client, prepared, *, timeout, poll_interval=0.2, stop_event=None, on_idle=None):
         if (timeout is not None and (
             type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0
         )) or not math.isfinite(poll_interval) or poll_interval <= 0:
@@ -27,6 +27,7 @@ class ResultReader:
         self.timeout = timeout
         self.poll_interval = poll_interval
         self.stop_event = stop_event
+        self.on_idle = on_idle
         self.active = {}
         self.ready = {}
         self.cursor = 0
@@ -77,6 +78,8 @@ class ResultReader:
                 if episode_id in self.active:
                     yield self._take(episode_id)
             if self.active and not self.ready.keys() & self.active.keys():
+                if self.on_idle is not None:
+                    self.on_idle()
                 deadlines = [value for value in self.active.values() if value is not None]
                 delay = self.poll_interval if not deadlines else min(
                     self.poll_interval, max(0, min(deadlines) - time.monotonic())

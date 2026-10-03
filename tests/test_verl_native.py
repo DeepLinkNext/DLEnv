@@ -52,6 +52,10 @@ class SamplingTests(unittest.IsolatedAsyncioTestCase):
         invalid = {**run, 'limits': {**run['limits'], 'max_generations': 2}}
         with self.assertRaisesRegex(ValueError, 'max_generations: 1'):
             validate_run(invalid)
+        # A single tool generation is eligible; Worker owns execution/admission.
+        validate_run({**run, 'tools': [{'implementation': {'id': 'tools/workspace'}}]})
+        with self.assertRaisesRegex(ValueError, 'PlainAgent'):
+            validate_run({**run, 'agent': {'implementation': {'id': 'agents/openhands'}}})
 
     def setUp(self):
         self.tokenizer = SimpleNamespace(is_fast=True, chat_template="template", special_tokens_map={},
@@ -86,6 +90,149 @@ class SamplingTests(unittest.IsolatedAsyncioTestCase):
         await self.sampler.generate(self.request)
         self.assertEqual(self.manager.generate.call_args.kwargs["sampling_params"]["max_tokens"], 4)
 
+    async def test_chat_template_uses_actual_ids_when_default_returns_an_encoding(self):
+        def tokenize(messages, *, tokenize, add_generation_prompt, return_dict=True):
+            return {"input_ids": [10, 11], "attention_mask": [1, 1]} if return_dict else [10, 11]
+        self.tokenizer.apply_chat_template.side_effect = tokenize
+        response = await self.sampler.generate(self.request)
+        self.assertEqual(response["input_token_ids"], [10, 11])
+        self.assertEqual(self.manager.generate.call_args.kwargs["prompt_ids"], [10, 11])
+
+    async def test_invalid_tokenizer_ids_fail_before_native_sampling(self):
+        for value in ({"input_ids": [10]}, ["input_ids"], [10.0], [True], [-1]):
+            with self.subTest(value=value):
+                self.tokenizer.apply_chat_template.return_value = value
+                with self.assertRaisesRegex(ValueError, "nonnegative integer token IDs"):
+                    await self.sampler.generate(self.request)
+        self.manager.generate.assert_not_awaited()
+
+    async def test_template_settings_change_actual_prompt_without_changing_output_records(self):
+        def tokenize(messages, *, tokenize, add_generation_prompt, return_dict, enable_thinking=True):
+            return [10, 11] if enable_thinking else [10, 14, 15]
+        self.tokenizer.apply_chat_template.side_effect = tokenize
+        options = {"enable_thinking": False}
+        sampler = VerlSampler(self.manager, self.tokenizer, identity=self.sampler.identity,
+            model_id="model", prompt_length=4, response_length=8,
+            sampling_params=self.sampler.sampling_params, chat_template_kwargs=options)
+        options["enable_thinking"] = True
+        response = await sampler.generate(self.request)
+        self.assertEqual(response["input_token_ids"], [10, 14, 15])
+        self.assertEqual(self.manager.generate.call_args.kwargs["prompt_ids"], [10, 14, 15])
+        self.assertNotIn("enable_thinking", self.manager.generate.call_args.kwargs["sampling_params"])
+        self.assertEqual(response["output_token_ids"], self.output.token_ids)
+        self.assertEqual(response["output_logprobs"], self.output.log_probs)
+        self.assertEqual(response["loss_mask"], [1, 1])
+        self.assertEqual(response["choices"][0]["message"]["content"], "answer")
+
+    def test_template_settings_cannot_override_training_token_format(self):
+        for field in ["tokenize", "add_generation_prompt", "return_dict", "return_tensors"]:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "token-record format"):
+                VerlSampler(self.manager, self.tokenizer, identity=self.sampler.identity,
+                    model_id="model", prompt_length=4, response_length=8,
+                    sampling_params=self.sampler.sampling_params, chat_template_kwargs={field: True})
+
+    async def test_invalid_native_token_ids_are_not_coerced_into_training_records(self):
+        for tokens in ([12.0, 13], [True, 13], [-1, 13]):
+            with self.subTest(tokens=tokens):
+                self.output.token_ids = tokens
+                with self.assertRaisesRegex(ValueError, "incomplete generation"):
+                    await self.sampler.generate(self.request)
+
+    async def test_text_only_boundary_rejects_multimodal_content_before_generation(self):
+        for request in ({**self.request, "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": "image"}]}]},):
+            with self.assertRaisesRegex(ValueError, "text messages"):
+                await self.sampler.generate(request)
+        self.manager.generate.assert_not_awaited()
+
+    def tool_dependencies(self):
+        parser = SimpleNamespace(extract_tool_calls=AsyncMock(return_value=(None, [
+            SimpleNamespace(name="edit_file", arguments='{"path":"main.py"}', tool_call_id="native-call-1")
+        ])))
+        parsers = ModuleType("verl.experimental.agent_loop.tool_parser")
+        parsers.ToolParser = SimpleNamespace(get_tool_parser=Mock(return_value=parser))
+        schemas = ModuleType("verl.tools.schemas")
+        schemas.OpenAIFunctionToolSchema = SimpleNamespace(model_validate=Mock(side_effect=deepcopy))
+        return parser, parsers, patch.dict(sys.modules, {parsers.__name__: parsers, schemas.__name__: schemas})
+
+    def tool_request(self):
+        return {**self.request, "tools": [{"type": "function", "function": {
+            "name": "edit_file", "description": "Edit a selected public file",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+        }}]}
+
+    async def test_native_tool_projection_preserves_tokens_and_uses_real_tool_template(self):
+        parser, parsers, dependency_patch = self.tool_dependencies()
+        self.sampler.tool_parser_format = "qwen3_coder"
+        self.tokenizer.decode.return_value = "<tool_call><function=edit_file></function></tool_call>"
+        request = self.tool_request()
+        with dependency_patch:
+            response = await self.sampler.generate(request)
+        parsers.ToolParser.get_tool_parser.assert_called_once_with("qwen3_coder", self.tokenizer)
+        parser.extract_tool_calls.assert_awaited_once_with(self.output.token_ids, request["tools"])
+        self.assertEqual(self.tokenizer.apply_chat_template.call_args.kwargs["tools"], request["tools"])
+        self.assertNotIn("tools", self.manager.generate.call_args.kwargs["sampling_params"])
+        message = response["choices"][0]["message"]
+        self.assertIsNone(message["content"])
+        self.assertEqual(message["tool_calls"][0]["id"], "native-call-1")
+        self.assertEqual(message["tool_calls"][0]["function"], {"name": "edit_file", "arguments": '{"path":"main.py"}'})
+        self.assertEqual(response["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(response["output_token_ids"], self.output.token_ids)
+        self.assertEqual(response["output_logprobs"], self.output.log_probs)
+        self.assertEqual(response["loss_mask"], [1, 1])
+        self.assertEqual(response["parameter_version"], 5)
+        self.assertEqual(response["usage"]["completion_tokens"], 2)
+
+    async def test_length_or_unclosed_tool_output_is_retained_without_executable_calls(self):
+        for reason, text in [("length", "<tool_call><function=edit_file></function></tool_call>"),
+                             ("completed", "<tool_call><function=edit_file></function>"),
+                             ("completed", "</tool_call><tool_call>"),
+                             ("completed", "<tool_call><tool_call></tool_call></tool_call>")]:
+            with self.subTest(reason=reason):
+                parser, _, dependency_patch = self.tool_dependencies()
+                self.sampler.tool_parser_format = "qwen3_coder"
+                self.output.stop_reason = reason
+                self.tokenizer.decode.return_value = text
+                with dependency_patch:
+                    response = await self.sampler.generate(self.tool_request())
+                parser.extract_tool_calls.assert_not_awaited()
+                self.assertNotIn("tool_calls", response["choices"][0]["message"])
+                self.assertEqual(response["choices"][0]["message"]["content"], text)
+                self.assertEqual(response["choices"][0]["finish_reason"], reason)
+                self.assertEqual(response["output_token_ids"], self.output.token_ids)
+
+    async def test_tool_parser_unknown_format_fails_before_native_sampling(self):
+        _, parsers, dependency_patch = self.tool_dependencies()
+        parsers.ToolParser.get_tool_parser.side_effect = ValueError("Unknown tool parser")
+        self.sampler.tool_parser_format = "not-a-parser"
+        with dependency_patch, self.assertRaisesRegex(ValueError, "Unsupported VeRL tool parser format: not-a-parser"):
+            await self.sampler.generate(self.tool_request())
+        self.manager.generate.assert_not_awaited()
+
+    async def test_tool_call_id_is_assigned_only_to_parsed_native_call(self):
+        parser, _, dependency_patch = self.tool_dependencies()
+        self.sampler.tool_parser_format = "qwen3_coder"
+        parser.extract_tool_calls.return_value[1][0].tool_call_id = None
+        with dependency_patch:
+            response = await self.sampler.generate(self.tool_request())
+        self.assertTrue(response["choices"][0]["message"]["tool_calls"][0]["id"])
+
+    async def test_tool_capable_prompt_can_still_return_text_without_fabricated_calls(self):
+        parser, _, dependency_patch = self.tool_dependencies()
+        self.sampler.tool_parser_format = "qwen3_coder"
+        parser.extract_tool_calls.return_value = ("answer", [])
+        with dependency_patch:
+            response = await self.sampler.generate(self.tool_request())
+        self.assertNotIn("tool_calls", response["choices"][0]["message"])
+        self.assertEqual(response["choices"][0]["finish_reason"], "completed")
+        self.assertEqual(response["output_token_ids"], self.output.token_ids)
+
+    def test_recipes_expose_one_framework_parser_setting_without_enabling_multi_turn(self):
+        import yaml
+        root = Path(__file__).resolve().parents[1]
+        for mode in ("sync", "async"):
+            recipe = yaml.safe_load((root/f"examples/verl/verl_{mode}.yaml").read_text())
+            self.assertEqual(recipe["actor_rollout_ref"]["rollout"]["multi_turn"], {"enable": False, "format": "hermes"})
+
     async def test_rejects_missing_version_aborts_and_invalid_logprobs(self):
         for field, value in [("extra_fields", {}), ("stop_reason", "aborted"), ("log_probs", None),
                              ("log_probs", [float("nan"), 0]), ("token_ids", [])]:
@@ -97,7 +244,7 @@ class SamplingTests(unittest.IsolatedAsyncioTestCase):
                 setattr(self.output, field, old)
 
     async def test_rejects_unsupported_input_before_sampling(self):
-        for change in ({"model": "other"}, {"tools": [{"name": "tool"}]}, {"max_tokens": 9},
+        for change in ({"model": "other"}, {"max_tokens": 9},
                        {"messages": [{"role": "user", "content": []}]}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 await self.sampler.generate({**self.request, **change})
@@ -138,6 +285,7 @@ class WorkerPreparationTests(unittest.IsolatedAsyncioTestCase):
         class AgentLoopBase:
             def __init__(self, **values):
                 self.__dict__.update(values)
+                self.apply_chat_template_kwargs = self.config.data.get("apply_chat_template_kwargs", {})
 
         native.AgentLoopBase = AgentLoopBase
         path = "uenv.bridge.integrations.verl.agent_loop"
@@ -161,6 +309,7 @@ class WorkerPreparationTests(unittest.IsolatedAsyncioTestCase):
         self.settings = dict(run_spec_path="train.yaml", output_dir=self.directory.name,
                              listen_host="127.0.0.1", advertise_host="127.0.0.1", timeout=30)
         self.config = OmegaConf.create(dict(uenv=self.settings,
+            data=dict(apply_chat_template_kwargs={"enable_thinking": False}),
             actor_rollout_ref=dict(model=dict(path="model"))))
         self.tokenizer = SimpleNamespace(is_fast=True, chat_template="template", special_tokens_map={},
                                         backend_tokenizer=SimpleNamespace(to_str=lambda: "vocabulary"))
@@ -171,10 +320,20 @@ class WorkerPreparationTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(self.module, "load_client_settings",
                                       return_value=SimpleNamespace(hub="http://127.0.0.1:1", server="http://127.0.0.1:2")))
 
-    def loop(self, manager):
+    def loop(self, manager, processor=None):
         return self.module.UEnvAgentLoop(config=self.config, server_manager=manager,
-                                        tokenizer=self.tokenizer, processor=None,
+                                        tokenizer=self.tokenizer, processor=processor,
                                         rollout_config=SimpleNamespace(prompt_length=8, response_length=8))
+
+    async def test_text_model_with_processor_keeps_tokenizer_owned_preparation(self):
+        class Manager:
+            pass
+        manager = Manager()
+        processor = SimpleNamespace(chat_template="multimodal template")
+        loop = self.loop(manager, processor=processor)
+        self.assertIs(loop.processor, processor)
+        self.assertEqual(loop.preparation.tokenizer.chat_template, "template")
+        self.assertEqual(processor.chat_template, "multimodal template")
 
     async def test_worker_reuses_snapshot_and_releases_it_with_owner(self):
         import gc
@@ -251,6 +410,7 @@ class WorkerPreparationTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(preparation, "resolve", new=AsyncMock(return_value=(template, index, registry))), \
              patch.object(self.module, "ModelGateway", side_effect=gateways), \
              patch.object(self.module, "UEnvClient", side_effect=clients) as make_client, \
+             patch.object(self.module, "VerlSampler", wraps=self.module.VerlSampler) as make_sampler, \
              patch.object(self.module.VerlAdapter, "run_batch", side_effect=batch):
             outputs = await asyncio.gather(*[
                 loop.run(dict(temperature=t, top_p=1, logprobs=True), task={"dataset": self.dataset})
@@ -265,6 +425,9 @@ class WorkerPreparationTests(unittest.IsolatedAsyncioTestCase):
         for call in make_client.call_args_list:
             self.assertNotIn("hub", call.kwargs)
             self.assertIs(call.kwargs["index"], index)
+        for call in make_sampler.call_args_list:
+            self.assertEqual(call.kwargs["chat_template_kwargs"], {"enable_thinking": False})
+            self.assertNotIn("enable_thinking", call.kwargs["sampling_params"])
 
 
 class CompatibilityTests(unittest.TestCase):

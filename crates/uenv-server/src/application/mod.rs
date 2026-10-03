@@ -1,5 +1,6 @@
 pub mod control_plane;
 pub mod episode_service;
+pub mod run_management;
 pub mod placement_scheduler;
 pub mod worker_registry;
 

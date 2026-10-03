@@ -197,10 +197,10 @@ function App() {
         route.split("?")[0],
       )
     ) {
-      location.replace("#/runs?type=training");
+      location.replace("#/runs");
       return;
     }
-    if (route === "/training") location.replace("#/runs?type=training");
+    if (route === "/training") location.replace("#/runs");
     else if (route.startsWith("/training/")) location.replace("#/runs" + route);
   }, [route]);
   const parts = route.split("?")[0].split("/").filter(Boolean),
@@ -232,7 +232,12 @@ function App() {
           <Runs key={route} />
         )
       ) : parts[1] === "new" ? (
-        <RunWizard key={route} />
+        new URLSearchParams(route.split("?")[1]).get("purpose") ===
+        "training" ? (
+          <TrainingNew key={route} />
+        ) : (
+          <RunWizard key={route} />
+        )
       ) : parts[2] === "episodes" ? (
         <Episode
           key={route}
@@ -517,7 +522,9 @@ function App() {
           footer={<Button onClick={() => setConnection(false)}>关闭</Button>}
         >
           <Notice>
-            服务连接与管理目标由后端配置。令牌仅保留在当前标签页内存，不保存到浏览器存储、任务配置或导出文件。
+            服务连接与管理目标由后端配置。
+            {capabilities?.authorization_required &&
+              "令牌仅保留在当前标签页内存，不保存到浏览器存储、任务配置或导出文件。"}
           </Notice>
           {capabilityError && <Notice tone="red">{capabilityError}</Notice>}
           {capabilities && (
@@ -528,34 +535,38 @@ function App() {
               {capabilities.training ? "已配置" : "未配置"}。
             </p>
           )}
-          <label>
-            管理令牌
-            <input
-              type="password"
-              autoComplete="off"
-              value={tokenInput}
-              onChange={(event) => setTokenInput(event.target.value)}
-            />
-          </label>
-          <Button
-            onClick={() => {
-              setToken(tokenInput);
-              setTokenInput("");
-              refreshOperations();
-            }}
-          >
-            应用到当前标签页
-          </Button>
-          <Button
-            disabled={!tokenPresent}
-            onClick={() => {
-              setToken("");
-              setTokenInput("");
-            }}
-          >
-            清除令牌
-          </Button>
-          {tokenPresent && <p>已提供令牌，每次请求仍由服务端校验权限。</p>}
+          {capabilities?.authorization_required && (
+            <>
+              <label>
+                管理令牌
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={tokenInput}
+                  onChange={(event) => setTokenInput(event.target.value)}
+                />
+              </label>
+              <Button
+                onClick={() => {
+                  setToken(tokenInput);
+                  setTokenInput("");
+                  refreshOperations();
+                }}
+              >
+                应用到当前标签页
+              </Button>
+              <Button
+                disabled={!tokenPresent}
+                onClick={() => {
+                  setToken("");
+                  setTokenInput("");
+                }}
+              >
+                清除令牌
+              </Button>
+              {tokenPresent && <p>已提供令牌，每次请求仍由服务端校验权限。</p>}
+            </>
+          )}
           <ConfigEditor
             value={connectionConfig}
             onChange={setConnectionConfig}

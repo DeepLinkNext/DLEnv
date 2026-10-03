@@ -52,6 +52,27 @@ class ClusterTests(unittest.TestCase):
         path.write_text(yaml.safe_dump(raw or self.raw), encoding="utf-8")
         return load_cluster(path, ROOT)
 
+    def test_explicit_staging_directory_keeps_realpath_check(self):
+        raw = deepcopy(self.raw)
+        raw['hosts']['server']['staging_directory'] = '/data/yanziyi/staging'
+        cluster = self.load(raw)
+        node = next(n for n in cluster.nodes if n.name == 'server')
+        target = '/data/yanziyi/staging/uenv-clusters/test/server'
+        client = Mock()
+        client.run.side_effect = ['', target + '\n', '']
+        self.assertEqual(cluster_entry.stage_path(client, cluster, node), target)
+        self.assertEqual(client.run.call_args_list[0].args[0], ['mkdir', '-p', '--', target])
+        client.run.side_effect = ['', '/elsewhere\n']
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            cluster_entry.stage_path(client, cluster, node)
+
+    def test_explicit_staging_directory_rejects_unsafe_values(self):
+        for value in (None, 1, '', 'relative', '/', '/data', '/data/../tmp', '/data/user\n'):
+            raw = deepcopy(self.raw)
+            raw['hosts']['server']['staging_directory'] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'staging directory'):
+                self.load(raw)
+
     def test_staging_uses_target_cache_and_retains_ownership_checks(self):
         cluster = self.load()
         node = cluster.nodes[0]
@@ -362,7 +383,7 @@ class ClusterTests(unittest.TestCase):
         self.assertNotIn("secret", command)
         self.assertEqual(data, b'secret\n{"value":1}')
 
-    def execute_fixture(self, *, failure=None, check=False, raw=None):
+    def execute_fixture(self, *, failure=None, check=False, raw=None, nodes=None, dependency_overrides=None, timeouts=None):
         raw = raw or {
             "name": "test",
             "hosts": {
@@ -387,6 +408,8 @@ class ClusterTests(unittest.TestCase):
                 else:
                     phase = "check"
                 events.append((self.name, phase))
+                if timeouts is not None and phase == 'worker':
+                    timeouts.append(kwargs.get('timeout', 1800))
                 if failure == (self.name, phase):
                     raise RuntimeError("fixture failure")
                 node = next(n for n in cluster.nodes if n.name == self.name)
@@ -410,10 +433,17 @@ class ClusterTests(unittest.TestCase):
                 result['report'] = json.loads(client.run(['check']))
             return result
 
+        def configuration(client, node):
+            result = installed(client, node)
+            if dependency_overrides and node.name in dependency_overrides:
+                return dependency_overrides[node.name]
+            return result
+
         with ExitStack() as stack:
             for name, replacement in {
                 "connection": connect,
                 "installed_node": installed,
+                "installed_configuration": configuration,
                 "file_digest": lambda *a: "test-release",
                 "host_inventory": lambda client, node: (node.address, node.install_dir, 64, 128 * 2**30),
                 "stage_path": lambda *a: "/stage",
@@ -439,7 +469,7 @@ class ClusterTests(unittest.TestCase):
                     )
                 )
             try:
-                cluster_entry.execute(cluster, ROOT, self.folder, check=check)
+                cluster_entry.execute(cluster, ROOT, self.folder, check=check, nodes=nodes)
             except RuntimeError:
                 if not failure:
                     raise
@@ -529,6 +559,21 @@ class ClusterTests(unittest.TestCase):
                  self.assertRaisesRegex(ValueError, message):
                 deploy.configuration_settings(ROOT, self.folder, settings)
 
+    def test_worker_preparation_budget_is_validated_and_saved_from_yaml(self):
+        worker = yaml.safe_load(Path(self.configs['worker']).read_text())
+        worker['runtime']['preparation'] = {'total_timeout_ms': 86_400_000}
+        settings = {'name': 'test', 'roles': ['worker']}
+        with patch.object(deploy, 'load_configurations', return_value=({'worker': worker}, {})):
+            deploy.configuration_settings(ROOT, self.folder, settings)
+        self.assertEqual(settings['worker_preparation_timeout_ms'], 86_400_000)
+        self.assertEqual(deploy.worker_startup_timeout(settings), 86_640)
+        for invalid in (0, -1, True, '86400000'):
+            worker['runtime']['preparation']['total_timeout_ms'] = invalid
+            with self.subTest(invalid=invalid), \
+                 patch.object(deploy, 'load_configurations', return_value=({'worker': worker}, {})), \
+                 self.assertRaisesRegex(ValueError, 'preparation.total_timeout_ms'):
+                deploy.configuration_settings(ROOT, self.folder, {'name': 'test', 'roles': ['worker']})
+
     def test_partial_prepare_retains_node_guards_when_adding_worker(self):
         self.execute_fixture()
         raw = yaml.safe_load((self.folder / "custom-topology.yaml").read_text())
@@ -562,6 +607,98 @@ class ClusterTests(unittest.TestCase):
                          [('extra', 'preflight'), ('extra', 'prepare'), ('extra', 'worker'), ('extra', 'complete')])
         self.assertIn(('compute', 'publish'), events)
         self.assertNotIn(('compute', 'hub'), events)
+
+    def test_transport_does_not_expire_before_configured_worker_preparation(self):
+        worker = yaml.safe_load(Path(self.configs['worker']).read_text())
+        worker['runtime']['preparation'] = {'total_timeout_ms': 86_400_000}
+        path = self.folder / 'slow-worker.yaml'
+        path.write_text(yaml.safe_dump(worker))
+        self.configs['worker'] = str(path)
+        timeouts = []
+        self.execute_fixture(timeouts=timeouts)
+        self.assertEqual(timeouts, [173880])
+
+    def test_scoped_worker_install_preserves_existing_dependency_services(self):
+        self.execute_fixture()
+        raw = yaml.safe_load((self.folder / 'custom-topology.yaml').read_text())
+        raw['hosts']['extra'] = {'ssh': self.ssh, 'address': '192.0.2.3',
+                                 'configs': {'worker': self.configs['worker']}}
+        events = self.execute_fixture(raw=raw, nodes=['extra'])
+        writes = [item for item in events if item[1] in ('preflight', 'prepare', 'hub', 'server', 'worker', 'complete')]
+        self.assertEqual(writes, [('extra', 'preflight'), ('extra', 'prepare'),
+                                  ('extra', 'worker'), ('extra', 'complete')])
+        report = json.loads((self.folder / 'report.json').read_text())
+        self.assertEqual(report['checked_nodes'], ['extra'])
+        self.assertEqual(set(report['nodes']), {'compute', 'server', 'extra'})
+        with patch.object(cluster_entry, 'upload_node', side_effect=AssertionError('check must not upload')):
+            events = self.execute_fixture(raw=raw, nodes=['extra'], check=True)
+        self.assertTrue(all(phase == 'check' for _, phase in events))
+
+    def test_scoped_worker_requires_unchanged_complete_dependencies(self):
+        self.execute_fixture()
+        raw = yaml.safe_load((self.folder / 'custom-topology.yaml').read_text())
+        raw['hosts']['extra'] = {'ssh': self.ssh, 'address': '192.0.2.3',
+                                 'configs': {'worker': self.configs['worker']}}
+        cluster = self.load(raw)
+        server = next(n for n in cluster.nodes if n.name == 'server')
+        baseline = {'step': 'complete', 'release': 'old-dependency-release',
+                    'configs': effective_configs(cluster, server)}
+        changed = deepcopy(baseline)
+        changed['configs']['server']['queue_capacity'] += 1
+        for value in (None, {**baseline, 'step': 'prepared'}, changed,
+                      {**baseline, 'publish_client_command': False}):
+            with self.subTest(value=value), patch.object(cluster_entry, 'upload_node',
+                    side_effect=AssertionError('reject before upload')):
+                with self.assertRaisesRegex(ValueError, 'outside --nodes'):
+                    self.execute_fixture(raw=raw, nodes=['extra'],
+                                         dependency_overrides={'server': value})
+        # A selected new Worker may use a newer compatible release without
+        # replacing the unchanged dependency programs.
+        events = self.execute_fixture(raw=raw, nodes=['extra'], dependency_overrides={'server': baseline})
+        self.assertIn(('extra', 'worker'), events)
+
+    def test_scoped_worker_rejects_unknown_duplicate_and_nonworker_nodes(self):
+        cluster = self.load()
+        for names in ([], ['worker-1', 'worker-1'], ['missing'], ['server'], ['hub']):
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                cluster_entry.selected_worker_nodes(cluster, names)
+        self.assertEqual(cluster_entry.selected_worker_nodes(cluster, ['worker-1']), {'worker-1'})
+
+    def test_cli_forwards_worker_scope_and_rejects_scope_without_cluster(self):
+        with patch.object(cluster_entry, 'main') as main:
+            installer_cli.main(['--cluster', '/cluster.yaml', '--nodes', 'worker-1', '--yes'])
+            self.assertEqual(main.call_args.args[0][-2:], ['--nodes', 'worker-1'])
+        with self.assertRaises(SystemExit):
+            installer_cli.main(['--nodes', 'worker-1', '--mode', 'program-only'])
+
+    def test_dependency_configuration_reader_checks_integrity_without_service_maintenance(self):
+        cluster = self.load()
+        node = cluster.nodes[0]
+        home = Path(node.install_dir)
+        state = {'format': 1, 'home': str(home), 'current_step': 'complete',
+                 'settings': {}, 'units': {'server': 'owned-server.service'}}
+        def read_remote(command, **kwargs):
+            self.assertTrue(kwargs['root'])
+            self.assertEqual(command[-2], str(home))
+            output = io.StringIO()
+            with patch.object(sys, 'argv', ['inspect', str(home)]), patch.object(sys, 'stdout', output), \
+                 patch.object(deploy, 'safe_home', return_value=home), patch.object(deploy, 'read', return_value=state), \
+                 patch.object(deploy, 'check_configuration') as configuration, \
+                 patch.object(deploy, 'check_units', side_effect=AssertionError('untouched service units')), \
+                 patch.object(deploy, 'content', return_value={'server': {'listen': '127.0.0.1:19100'}}), \
+                 patch('deploy.installer.release_files.file_digest', return_value='original-release'):
+                before = sys.path[:]
+                try:
+                    exec(compile(command[-1], '<remote metadata inspection>', 'exec'), {})
+                finally:
+                    sys.path[:] = before
+                configuration.assert_called_once_with(state)
+            return output.getvalue()
+        client = Mock()
+        client.run.side_effect = read_remote
+        result = cluster_entry.installed_configuration(client, node)
+        self.assertEqual(result['release'], 'original-release')
+        self.assertNotIn('report', result)
 
     def test_stopped_existing_service_aborts_before_new_node_activation(self):
         self.execute_fixture()

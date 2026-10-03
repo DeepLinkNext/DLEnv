@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
 from uenv.sdk.content import text_content
+from uenv.sdk.tls import context as tls_context
 
 from .rpc import RpcError
 from .model_content import model_content, normalize_tool_images
@@ -94,7 +95,8 @@ class OpenAIModelProvider:
             raise RpcError("MODEL_RETRIES_NOT_SUPPORTED")
         try:
             with urlopen(
-                request, timeout=command["remaining_timeout_ms"] / 1000
+                request, timeout=command["remaining_timeout_ms"] / 1000,
+                context=tls_context(),
             ) as response:
                 raw = response.read(8 * 1024 * 1024 + 1)
         except HTTPError as error:

@@ -25,7 +25,7 @@ def worker_status():
             "capacity": 2, "capabilities": [], "components": [COMPONENT], "datasets": [],
             "resource_capacity": {"cpu_cores": 1, "memory_bytes": 1024,
                                   "disk_bytes": 1024, "process_limit": 16}},
-            "seen_at_ms": 10, "draining": False, "reservations": [], "ready": True}
+            "state": "missing_heartbeat", "seen_at_ms": 10, "draining": False, "reservations": [], "ready": False}
 
 
 class WebCatalogTests(unittest.IsolatedAsyncioTestCase):

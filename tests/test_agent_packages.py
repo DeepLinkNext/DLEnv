@@ -119,14 +119,15 @@ class AgentPackages(unittest.TestCase):
             directory=Path(temporary)
             manifest=build_manifest(package,directory)
             reference=manifest["config_schemas"]["agent"]
-            self.assertEqual(reference,"uenv://packages/agents/plain/1.0.2/PlainAgentConfig")
+            self.assertEqual(reference,"uenv://packages/agents/plain/1.0.3/PlainAgentConfig")
             registry=SchemaRegistry.bundled()
             for artifact in manifest["schemas"]:
                 registry.register_artifact(artifact,(directory/artifact["uri"]).read_bytes())
-            defaults={"history_policy":"full","system_prompt":""}
+            defaults={"history_policy":"full","system_prompt":"","final_answer_tool":""}
             self.assertEqual(registry.apply_defaults(reference,{}), defaults)
             registry.validate("TypedConfig",{"schema_ref":reference,"data":defaults})
-            registry.validate("TypedConfig",{"schema_ref":"uenv://schemas/vnext/PlainAgentConfig","data":defaults})
+            registry.validate("TypedConfig",{"schema_ref":"uenv://schemas/vnext/PlainAgentConfig",
+                                           "data":{"history_policy":"full","system_prompt":""}})
             for invalid in ({"history_policy":"unknown","system_prompt":""},
                             {**defaults,"system_prompt":3}, {**defaults,"unknown":True}):
                 with self.subTest(invalid=invalid),self.assertRaises(ValidationError):
@@ -137,7 +138,7 @@ class AgentPackages(unittest.TestCase):
         from uenv_openhands_agent.agent import OpenHandsAgent
         from uenv_plain_agent.agent import PlainAgent
 
-        plain = {"history_policy": "full", "system_prompt": ""}
+        plain = {"history_policy": "full", "system_prompt": "", "final_answer_tool": ""}
         PlainAgent(plain)
         for invalid in ({}, {**plain, "unknown": True},
                         {**plain, "history_policy": "unknown"},
@@ -168,7 +169,7 @@ class AgentPackages(unittest.TestCase):
             new_option: str = ""
 
         with patch("uenv_plain_agent.agent.PlainAgentConfig", ExtendedPlain):
-            PlainAgent({"history_policy": "full", "system_prompt": "", "new_option": "value"})
+            PlainAgent({"history_policy": "full", "system_prompt": "", "final_answer_tool": "", "new_option": "value"})
         with patch("uenv_openhands_agent.agent.OpenHandsAgentConfig", ExtendedOpenHands):
             with patch("uenv_openhands_agent.agent.OpenHandsIntegration") as integration:
                 OpenHandsAgent({"system_prompt": "", "new_option": "value"}).prepare(
@@ -244,12 +245,67 @@ class AgentPackages(unittest.TestCase):
 
 
 class PlainGenerationCompletionTests(unittest.IsolatedAsyncioTestCase):
+    def tool_context(self, names):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from uenv.sdk import Observation
+        with patch.object(sys, "path", [str(ROOT / "packages/agents/plain_agent/src"), *sys.path]):
+            from uenv_plain_agent.agent import PlainAgent
+        agent = PlainAgent({"history_policy":"full", "system_prompt":"", "final_answer_tool":"submit_patch"})
+        calls = [{"name": name, "tool_call_id": str(i), "generation_id": "original",
+                  "arguments": {}, "implementation": {}} for i, name in enumerate(names)]
+        artifact = {"uri": "patch", "digest": "sha256:" + "a"*64,
+                    "size_bytes": 5, "media_type": "text/x-diff"}
+        generation = {"finish_reason": "tool_calls", "response": [], "tool_calls": calls,
+                      "output_token_ids": [31, 42], "output_logprobs": [-0.2, -0.1]}
+        context = SimpleNamespace(observation=Observation("source"),
+            generate=AsyncMock(return_value=generation),
+            call_tool=AsyncMock(side_effect=[Observation("edited"), Observation(artifact)]))
+        return agent, context, generation, artifact
+
+    async def test_final_tool_submits_admitted_artifact_without_another_generation(self):
+        from copy import deepcopy
+        agent, context, generation, artifact = self.tool_context(["edit", "submit_patch"])
+        original = deepcopy(generation)
+        answer = await agent.run(context)
+        self.assertEqual(answer, [{"kind": "artifact", "artifact": artifact}])
+        self.assertEqual(generation, original)
+        self.assertEqual(context.call_tool.await_args_list[0].args[0], original["tool_calls"][0])
+        self.assertEqual(context.call_tool.await_args_list[1].args[0], original["tool_calls"][1])
+        context.generate.assert_awaited_once()
+
+    async def test_single_final_tool_returns_its_admitted_artifact(self):
+        from uenv.sdk import Observation
+        agent, context, generation, artifact = self.tool_context(["submit_patch"])
+        context.call_tool.side_effect = [Observation(artifact)]
+        answer = await agent.run(context)
+        self.assertEqual(answer, [{"kind":"artifact", "artifact":artifact}])
+        context.generate.assert_awaited_once()
+        context.call_tool.assert_awaited_once_with(generation["tool_calls"][0])
+
+    async def test_final_tool_cannot_skip_following_calls_or_ignore_tool_failure(self):
+        agent, context, _, _ = self.tool_context(["submit_patch", "edit"])
+        with self.assertRaisesRegex(ValueError, "FINAL_ANSWER_TOOL_MUST_BE_LAST"):
+            await agent.run(context)
+        context.call_tool.assert_not_awaited()
+        agent, context, _, _ = self.tool_context(["edit", "submit_patch"])
+        context.call_tool.side_effect = RuntimeError("EDIT_REQUIRES_UNIQUE_MATCH")
+        with self.assertRaisesRegex(RuntimeError, "EDIT_REQUIRES_UNIQUE_MATCH"):
+            await agent.run(context)
+        self.assertEqual(context.call_tool.await_count, 1)
+
+    def test_final_tool_must_be_explicitly_selected(self):
+        agent, _, _, _ = self.tool_context([])
+        with self.assertRaisesRegex(ValueError, "FINAL_ANSWER_TOOL_NOT_SELECTED"):
+            agent.prepare(None, [{"name": "edit"}], {}, {}, "/tmp", "model")
+        self.assertEqual(agent.prepare(None, [{"name": "submit_patch"}], {}, {}, "/tmp", "model"), {})
+
     async def test_completed_is_a_final_response_without_guessing_stop_cause(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
         with patch.object(sys, "path", [str(ROOT / "packages/agents/plain_agent/src"), *sys.path]):
             from uenv_plain_agent.agent import PlainAgent
-        agent=PlainAgent({"history_policy":"full","system_prompt":""})
+        agent=PlainAgent({"history_policy":"full","system_prompt":"","final_answer_tool":""})
         final=[{"kind":"text","text":"#### 5"}]
         for reason in ("stop","length","completed"):
             context=SimpleNamespace(observation=SimpleNamespace(content=[{"kind":"text","text":"2+3?"}],terminated=False,episode_truncated=False),

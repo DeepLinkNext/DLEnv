@@ -86,8 +86,10 @@ _worker_preparations = WeakKeyDictionary()
 class UEnvAgentLoop(AgentLoopBase):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if self.processor is not None:
-            raise ValueError("Current UEnv VeRL integration supports text-only models")
+        # A text task can use a model which also ships an image processor. UEnv
+        # renders its real messages with the tokenizer; VerlSampler still rejects
+        # tools and non-text content before invoking the native model manager.
+        # Do not mutate VeRL's processor or imply support for multimodal tasks.
         preparation = _worker_preparations.get(self.server_manager)
         if preparation is None:
             preparation = _WorkerPreparation(
@@ -104,7 +106,9 @@ class UEnvAgentLoop(AgentLoopBase):
         sampler = VerlSampler(self.server_manager, preparation.tokenizer, identity=preparation.identity,
             model_id=self.config.actor_rollout_ref.model.path,
             prompt_length=self.rollout_config.prompt_length,
-            response_length=self.rollout_config.response_length, sampling_params=sampling_params)
+            response_length=self.rollout_config.response_length, sampling_params=sampling_params,
+            chat_template_kwargs=self.apply_chat_template_kwargs,
+            tool_parser_format=getattr(getattr(self.rollout_config, "multi_turn", None), "format", "hermes"))
         gateway = ModelGateway(sampler.generate, max_concurrent=1)
         client = None
         try:
@@ -128,8 +132,17 @@ class UEnvAgentLoop(AgentLoopBase):
             # a Hub client, prepare still validates each sample but does not
             # reread/reassemble the same publications on every rollout.
             client = UEnvClient(preparation.connection.server, registry=registry, index=index)
-            with (preparation.output/f"run-{run['run_id']}.json").open("x", encoding="utf-8") as stream:
-                json.dump({"run_id":run["run_id"]},stream)
+            training_id = settings.get("training_id")
+            if training_id:
+                await asyncio.to_thread(client.management.register_run, {
+                    "run_id": run["run_id"], "name": "", "purpose": "training",
+                    "dataset_package": run["dataset_package"], "datasets": [task["dataset"]],
+                    "planned_episodes": 1, "training_id": training_id,
+                })
+            else:
+                # Explicit legacy direct VeRL launch: retained solely for CLI export compatibility.
+                with (preparation.output/f"run-{run['run_id']}.json").open("x", encoding="utf-8") as stream:
+                    json.dump({"run_id":run["run_id"]},stream)
             results = await VerlAdapter.run_batch(client, run, [sample], tokenizer=sampler.identity,
                 timeout=settings["timeout"], seed=random.getrandbits(31))
             if len(results) != 1:

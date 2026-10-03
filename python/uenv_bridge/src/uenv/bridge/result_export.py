@@ -45,10 +45,22 @@ def training_run_ids(directory):
         yield row["run_id"]
 
 
-def training_results(client, directory):
+def associated_run_ids(client, training_id):
+    client.management.get("training", training_id)
+    offset = 0
+    while True:
+        page = client.management.catalog(training_id=training_id, offset=offset, limit=100, sort="oldest")
+        for item in page["items"]:
+            yield item["record"]["target"]["id"]
+        if "next_offset" not in page:
+            return
+        offset = page["next_offset"]
+
+
+def training_results(client, directory=None, *, training_id=None):
     """Export every indexed training Run through the same authorized result reader."""
     count = 0
-    for run_id in training_run_ids(directory):
+    for run_id in (associated_run_ids(client, training_id) if training_id else training_run_ids(directory)):
         count += 1
         yield from iter_run_results(client, run_id)
     if not count:

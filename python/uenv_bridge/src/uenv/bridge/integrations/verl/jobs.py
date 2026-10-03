@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -22,6 +23,7 @@ import yaml
 
 from ...training_data import prepare_training
 from ...result_export import training_run_ids
+from .sampling import validate_chat_template_kwargs
 
 
 _TERMINAL = {"SUCCEEDED", "FAILED", "STOPPED"}
@@ -80,6 +82,61 @@ def template(settings, mode):
     return value
 
 
+def _validation_input(settings, cfg, run):
+    """Accept an operator-prepared held-out input, never arbitrary data paths."""
+    files = cfg["data"].get("val_files")
+    if not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], str):
+        raise ValueError("HELD_OUT_VALIDATION_INPUT_REQUIRED")
+    parent = Path(settings["shared_directory"]).absolute()
+    sample = Path(files[0])
+    if not sample.is_absolute() or sample.name != "samples.jsonl":
+        raise ValueError("INVALID_VALIDATION_INPUT")
+    try:
+        sample.relative_to(parent)
+    except ValueError:
+        raise ValueError("INVALID_VALIDATION_INPUT") from None
+    if sample.resolve() != sample or parent.resolve() != parent:
+        raise ValueError("INVALID_VALIDATION_INPUT")
+    for directory in (parent, *sample.parent.parents):
+        if directory == parent or parent in directory.parents:
+            info = directory.stat()
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError("VALIDATION_INPUT_MUST_BE_PRIVATE")
+    for path in (sample.parent, sample, sample.parent / "train.yaml"):
+        info = path.lstat()
+        if path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("VALIDATION_INPUT_MUST_BE_PRIVATE")
+    if not sample.is_file():
+        raise ValueError("INVALID_VALIDATION_INPUT")
+    document = sample.parent / "train.yaml"
+    if not document.is_file() or document.stat().st_size > 1024 * 1024:
+        raise ValueError("INVALID_VALIDATION_INPUT")
+    prepared_run = yaml.safe_load(document.read_text(encoding="utf-8"))
+    if (not isinstance(prepared_run, dict) or prepared_run.get("purpose") != "training"
+            or not isinstance(prepared_run.get("model"), dict)
+            or prepared_run.get("model", {}).get("model_id") != run["model"]["model_id"]):
+        raise ValueError("VALIDATION_RUN_MISMATCH")
+    return sample
+
+
+def _sample_identities(path):
+    identities = set()
+    with Path(path).open("rb") as stream:
+        for line in stream:
+            row = json.loads(line)
+            task = row.get("task") if isinstance(row, dict) else None
+            if (not isinstance(task, dict) or not isinstance(task.get("dataset"), dict)
+                    or not isinstance(task.get("sample_id"), str) or not task["sample_id"]):
+                raise ValueError("INVALID_PREPARED_SAMPLE_IDENTITY")
+            identity = (json.dumps(task["dataset"], sort_keys=True, allow_nan=False), task["sample_id"])
+            if identity in identities:
+                raise ValueError("DUPLICATE_PREPARED_SAMPLE")
+            identities.add(identity)
+    if not identities:
+        raise ValueError("EMPTY_PREPARED_SAMPLES")
+    return identities
+
+
 def validate_config(settings, body):
     """Allow edits to existing recipe values, not arbitrary Hydra import hooks."""
     if not isinstance(body, dict) or set(body) != {"run", "trainer", "mode"}:
@@ -90,6 +147,8 @@ def validate_config(settings, body):
         raise ValueError("TRAINING_RUN_REQUIRED")
 
     def merge(base, change, path=""):
+        if path == "/data/apply_chat_template_kwargs":
+            return validate_chat_template_kwargs(change)
         if isinstance(base, dict):
             if not isinstance(change, dict) or set(change) - set(base):
                 raise ValueError("UNKNOWN_TRAINING_SETTING")
@@ -138,6 +197,9 @@ def validate_config(settings, body):
     # Validation cannot silently reuse the selected training partition.
     if cfg["trainer"].get("test_freq", -1) != -1 or cfg["trainer"].get("val_before_train", False):
         raise ValueError("HELD_OUT_VALIDATION_INPUT_REQUIRED")
+    # VeRL 0.7.1 constructs a nonempty validation dataloader even when validation
+    # execution is disabled. Require genuine held-out input rather than train reuse.
+    _validation_input(settings, cfg, run)
     return cfg
 
 
@@ -179,9 +241,25 @@ def create(settings, identifier, fingerprint, body, *, client_factory=_client, p
                 _write(stage / "client.yaml", {"server": settings["server"], "hub": settings["hub"]}, as_yaml=True)
                 prepare(stage / "run.yaml", stage / "input", config=stage / "client.yaml")
                 (stage / "input").rename(prepared)
+        validation = root / "validation"
+        if not validation.exists():
+            source = _validation_input(settings, cfg, body["run"])
+            with tempfile.TemporaryDirectory(prefix="validation-", dir=root) as stage:
+                stage = Path(stage)
+                shutil.copyfile(source, stage / "samples.jsonl")
+                shutil.copyfile(source.parent / "train.yaml", stage / "train.yaml")
+                for path in stage.iterdir():
+                    path.chmod(0o600)
+                train_ids = _sample_identities(prepared / "samples.jsonl")
+                val_ids = _sample_identities(stage / "samples.jsonl")
+                if train_ids & val_ids:
+                    raise ValueError("TRAIN_VALIDATION_OVERLAP")
+                _write(stage / "partition-audit.json", {"training_samples": len(train_ids),
+                    "validation_samples": len(val_ids), "overlap": 0, "source": str(source)})
+                stage.rename(validation)
         _write(root / "client.yaml", {"server": settings["server"], "hub": settings["hub"]}, as_yaml=True)
         cfg["data"]["train_files"] = [str(prepared / "samples.jsonl")]
-        cfg["data"]["val_files"] = []
+        cfg["data"]["val_files"] = [str(validation / "samples.jsonl")]
         cfg["actor_rollout_ref"]["rollout"]["agent"]["agent_loop_config_path"] = str(Path(settings["release_directory"]) / "examples/verl/agent-loop.yaml")
         cfg["trainer"]["default_local_dir"] = str(root / "checkpoints")
         cfg["trainer"]["logger"] = ["console", "file"]
@@ -189,6 +267,7 @@ def create(settings, identifier, fingerprint, body, *, client_factory=_client, p
         cfg["uenv"]["run_spec_path"] = str(prepared / "train.yaml")
         cfg["uenv"]["client_config"] = str(root / "client.yaml")
         cfg["uenv"]["output_dir"] = str(root / "runs")
+        cfg["uenv"]["training_id"] = identifier
         _write(root / "train.yaml", cfg, as_yaml=True)
         # The driver handles the same stdout/stderr stream as the Ray job and keeps
         # a bounded-reader-friendly shared log. No arbitrary shell is accepted.
@@ -228,10 +307,11 @@ def status(settings, identifier, fingerprint, *, client_factory=_client):
         with UEnvClient(settings["server"]) as client:
             offset = 0
             while True:
-                page = run_indices(root, offset=offset)
-                for run_id in page["run_ids"]:
+                page = client.management.catalog(training_id=identifier, offset=offset, limit=100)
+                for item in page["items"]:
+                    run_id = item["record"]["target"]["id"]
                     try:
-                        client.cancel_run(run_id)
+                        client.management.stop("run", run_id)
                     except Exception as error:
                         import grpc
                         if not isinstance(error, grpc.RpcError) or error.code() != grpc.StatusCode.NOT_FOUND:
@@ -263,13 +343,14 @@ def read_output(root, name, *, offset=0, limit=100):
         raise ValueError("INVALID_TRAINING_CURSOR")
     path = Path(root) / name
     if not path.exists():
-        return {"records": [], "next_offset": 0, "reset": offset != 0}
+        return {"records": [], "next_offset": 0, "reset": offset != 0, "has_more": False}
     if path.is_symlink() or not stat.S_ISREG(path.stat().st_mode):
         raise ValueError("INVALID_TRAINING_OUTPUT")
     reset = offset > path.stat().st_size
     if reset:
         offset = 0
     records = []
+    incomplete = False
     with path.open("rb") as stream:
         stream.seek(offset)
         used = 0
@@ -281,6 +362,7 @@ def read_output(root, name, *, offset=0, limit=100):
             if len(line) > 64 * 1024:
                 raise ValueError("TRAINING_OUTPUT_LINE_TOO_LARGE")
             if not line.endswith(b"\n"):
+                incomplete = True
                 stream.seek(begin)
                 break
             if name == "metrics.jsonl":
@@ -291,7 +373,29 @@ def read_output(root, name, *, offset=0, limit=100):
             else:
                 records.append(line.decode("utf-8", errors="replace"))
             used += len(line)
-        return {"records": records, "next_offset": stream.tell(), "reset": reset}
+        # A short page can hit the byte budget. An incomplete row must wait for
+        # a later poll rather than causing a busy pagination loop.
+        limited = len(records) >= limit or used >= 1024 * 1024
+        return {"records": records, "next_offset": stream.tell(), "reset": reset, "incomplete": incomplete,
+                "has_more": limited and stream.tell() < path.stat().st_size}
+
+
+def configuration(root):
+    """Read the saved launch recipe, never reconstruct history from today's defaults.
+
+    This is the recipe passed to Hydra, not a claim to contain every composed
+    third-party framework default.
+    """
+    root = Path(root)
+    path = root / "train.yaml"
+    if not path.exists():
+        return {"execution_config": None}
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+        raise ValueError("INVALID_TRAINING_FILE")
+    trainer = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(trainer, dict):
+        raise ValueError("INVALID_TRAINING_CONFIG")
+    return {"execution_config": {"source": "saved_launch_recipe", "trainer": trainer}}
 
 
 def checkpoints(root):
@@ -341,7 +445,7 @@ def driver(directory, mode):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["create", "status", "stop", "metrics", "logs", "checkpoints", "runs", "driver"])
+    parser.add_argument("action", choices=["create", "status", "configuration", "stop", "metrics", "logs", "checkpoints", "runs", "driver"])
     parser.add_argument("--directory")
     parser.add_argument("--mode", choices=list(_MODES))
     args = parser.parse_args(argv)
@@ -354,6 +458,8 @@ def main(argv=None):
             result = create(settings, identifier, body["fingerprint"], body["request"])
         elif args.action == "status":
             result = status(settings, identifier, body["fingerprint"])
+        elif args.action == "configuration":
+            result = configuration(_root(settings, identifier))
         elif args.action == "stop":
             result = stop(settings, identifier, body["fingerprint"], cancel_sampling=body.get("cancel_sampling", False))
         elif args.action == "checkpoints":

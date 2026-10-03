@@ -93,15 +93,10 @@ export function OperationStatus({
         <p>{stages[operation.stage] || operation.stage}</p>
         {operation.error && <Notice tone="red">{operation.error}</Notice>}
         {operation.state === "unknown" && (
-          <Notice>
-            连接或进程中断，尚不能确定外部操作结果。核对使用原操作身份和固定产物，不创建替代任务。
-          </Notice>
+          <Notice>提交结果暂未确认，请点击下方按钮查询。</Notice>
         )}
         {operation.kind === "training" && operation.state === "succeeded" && (
-          <Notice>
-            这里确认的是训练提交已接纳；训练是否完成以训练详情中的 Ray
-            状态为准。
-          </Notice>
+          <Notice>训练已提交，可在训练详情查看进度。</Notice>
         )}
         {deliveries && (
           <div className="table-wrap">
@@ -270,248 +265,246 @@ export function ResourceDelivery({
       onClose={onClose}
       footer={<Button onClick={onClose}>关闭</Button>}
     >
-      <Notice>
-        发布产生 Hub
-        固定版本；启用通过已有安装器更新指定节点。代码构建会执行作者代码，仅限具备管理权限的可信作者。
-      </Notice>
-      {error && <Notice tone="red">{error}</Notice>}
-      <div className="review-grid">
-        <div>
-          <small>类型</small>
-          <b>{role}</b>
+      <div className="resource-delivery-form">
+        <Notice>构建会执行上传的代码，请仅使用可信来源。</Notice>
+        {error && <Notice tone="red">{error}</Notice>}
+        <div className="review-grid">
+          <div>
+            <small>类型</small>
+            <b>{role}</b>
+          </div>
+          <div>
+            <small>代码版本</small>
+            <code>
+              {released
+                ? `${released.id}@${released.version}`
+                : resource.id
+                  ? `${resource.id}@${resource.version}`
+                  : "上传后读取声明"}
+            </code>
+          </div>
         </div>
-        <div>
-          <small>代码版本</small>
-          <code>
-            {released
-              ? `${released.id}@${released.version}`
-              : resource.id
-                ? `${resource.id}@${resource.version}`
-                : "上传后读取声明"}
-          </code>
-        </div>
-      </div>
-      {released && <p className="mono small">{released.digest}</p>}
-      {!released && (
-        <Panel title="代码来源">
-          <div className="padded">
-            {resource.files ? (
-              <ComponentSource id={resource.id} files={resource.files} />
-            ) : (
-              <Field
-                label="代码项目 ZIP"
-                hint="项目应包含 pyproject.toml 及 package.yaml、agent.yaml 或 tools.yaml。"
+        {released && <p className="mono small">{released.digest}</p>}
+        {!released && (
+          <Panel title="代码来源" className="delivery-section">
+            <div className="padded">
+              {resource.files ? (
+                <ComponentSource id={resource.id} files={resource.files} />
+              ) : (
+                <Field
+                  label="代码项目 ZIP"
+                  hint="项目应包含 pyproject.toml 及 package.yaml、agent.yaml 或 tools.yaml。"
+                >
+                  <input
+                    type="file"
+                    accept=".zip"
+                    disabled={blocked}
+                    onChange={(e) => void upload(e.target.files?.[0], false)}
+                  />
+                </Field>
+              )}
+              {codeUpload && (
+                <p>
+                  已上传：{codeUpload.name} · {codeUpload.size_bytes} 字节
+                  <Button
+                    disabled={blocked}
+                    onClick={async () => {
+                      try {
+                        await api.deleteUpload(codeUpload.id);
+                        setCodeUpload(undefined);
+                      } catch (e) {
+                        setError(errorText(e));
+                      }
+                    }}
+                  >
+                    删除上传
+                  </Button>
+                </p>
+              )}
+              <Button
+                variant="primary"
+                disabled={blocked || (!resource.files && !codeUpload)}
+                onClick={() => {
+                  const input: api.AuthorInput = resource.files
+                    ? { role, files: resource.files }
+                    : { role, upload_id: codeUpload!.id };
+                  void perform(input, (key) => api.publishPackage(input, key));
+                }}
               >
+                构建并发布代码
+              </Button>
+            </div>
+          </Panel>
+        )}
+        {released && role === "dataset" && (
+          <Panel title="固定数据版本" className="delivery-section">
+            <div className="padded">
+              <Notice>上传包含 dataset.yaml 和原始数据文件的 ZIP。</Notice>
+              <Field label="数据目录 ZIP">
                 <input
                   type="file"
                   accept=".zip"
                   disabled={blocked}
-                  onChange={(e) => void upload(e.target.files?.[0], false)}
+                  onChange={(e) => void upload(e.target.files?.[0], true)}
                 />
               </Field>
-            )}
-            {codeUpload && (
-              <p>
-                已上传：{codeUpload.name} · {codeUpload.size_bytes} 字节
-                <Button
-                  disabled={blocked}
-                  onClick={async () => {
-                    try {
-                      await api.deleteUpload(codeUpload.id);
-                      setCodeUpload(undefined);
-                    } catch (e) {
-                      setError(errorText(e));
-                    }
-                  }}
-                >
-                  删除上传
-                </Button>
-              </p>
-            )}
-            <Button
-              variant="primary"
-              disabled={blocked || (!resource.files && !codeUpload)}
-              onClick={() => {
-                const input: api.AuthorInput = resource.files
-                  ? { role, files: resource.files }
-                  : { role, upload_id: codeUpload!.id };
-                void perform(input, (key) => api.publishPackage(input, key));
-              }}
-            >
-              构建并发布代码
-            </Button>
-          </div>
-        </Panel>
-      )}
-      {released && role === "dataset" && (
-        <Panel title="固定数据版本">
-          <div className="padded">
-            <Notice>
-              上传包含 dataset.yaml 和原始数据文件的 ZIP。Adapter
-              转换、划分校验和版本生成由已发布的数据集代码负责。
-            </Notice>
-            <Field label="数据目录 ZIP">
-              <input
-                type="file"
-                accept=".zip"
-                disabled={blocked}
-                onChange={(e) => void upload(e.target.files?.[0], true)}
-              />
-            </Field>
-            {dataUpload && (
-              <p>
-                已上传：{dataUpload.name}
-                <Button
-                  disabled={blocked}
-                  onClick={async () => {
-                    try {
-                      await api.deleteUpload(dataUpload.id);
-                      setDataUpload(undefined);
-                    } catch (e) {
-                      setError(errorText(e));
-                    }
-                  }}
-                >
-                  删除上传
-                </Button>
-              </p>
-            )}
-            <Button
-              disabled={blocked || !dataUpload}
-              onClick={() =>
-                void perform(
-                  { upload_id: dataUpload!.id, component: released },
-                  (key) => api.publishDataset(dataUpload!.id, released, key),
-                )
-              }
-            >
-              准备并发布数据
-            </Button>
-            {partitions.length > 0 && (
-              <Field label="选择已发布划分">
-                <select
-                  value={data ? api.datasetKey(data) : ""}
-                  disabled={blocked}
-                  onChange={(e) =>
-                    setData(
-                      partitions.find(
-                        (p) => api.datasetKey(p) === e.target.value,
-                      ),
-                    )
-                  }
-                >
-                  {partitions.map((p) => (
-                    <option key={api.datasetKey(p)} value={api.datasetKey(p)}>
-                      {p.id} / {p.split} {p.subset}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-            )}
-            {data && <YamlView value={data} name="dataset-reference.yaml" />}
-          </div>
-        </Panel>
-      )}
-      {released && (
-        <Panel title="在 Worker 启用">
-          <div className="padded">
-            {targetError && (
-              <Notice tone="red">
-                {targetError}
-                <Button onClick={() => setTargetAttempt((n) => n + 1)}>
-                  重新读取受管节点
-                </Button>
-              </Notice>
-            )}
-            {targets && (
-              <>
-                {!targets.workers.length && (
-                  <Empty title="部署配置中没有受管 Worker" />
-                )}
-                {targets.workers.map((worker) => (
-                  <label className="toggle-row" key={worker.worker_id}>
-                    <input
-                      type="checkbox"
-                      disabled={blocked}
-                      checked={selected.includes(worker.worker_id)}
-                      onChange={(e) => {
-                        setSelected((values) =>
-                          e.target.checked
-                            ? [...values, worker.worker_id]
-                            : values.filter((v) => v !== worker.worker_id),
-                        );
-                        setProfiles([]);
-                      }}
-                    />
-                    <span>
-                      {worker.worker_id} · {worker.node}
-                    </span>
-                  </label>
-                ))}
-                {role === "dataset" && (
-                  <Field
-                    label="已有 process profile（可选）"
-                    hint="只选择所有目标节点已有的 profile；镜像类数据无需在此新增运行环境。"
-                  >
-                    <select
-                      multiple
-                      disabled={blocked}
-                      value={profiles}
-                      onChange={(e) =>
-                        setProfiles(
-                          Array.from(
-                            e.target.selectedOptions,
-                            (option) => option.value,
-                          ),
-                        )
+              {dataUpload && (
+                <p>
+                  已上传：{dataUpload.name}
+                  <Button
+                    disabled={blocked}
+                    onClick={async () => {
+                      try {
+                        await api.deleteUpload(dataUpload.id);
+                        setDataUpload(undefined);
+                      } catch (e) {
+                        setError(errorText(e));
                       }
+                    }}
+                  >
+                    删除上传
+                  </Button>
+                </p>
+              )}
+              <Button
+                disabled={blocked || !dataUpload}
+                onClick={() =>
+                  void perform(
+                    { upload_id: dataUpload!.id, component: released },
+                    (key) => api.publishDataset(dataUpload!.id, released, key),
+                  )
+                }
+              >
+                准备并发布数据
+              </Button>
+              {partitions.length > 0 && (
+                <Field label="选择已发布划分">
+                  <select
+                    value={data ? api.datasetKey(data) : ""}
+                    disabled={blocked}
+                    onChange={(e) =>
+                      setData(
+                        partitions.find(
+                          (p) => api.datasetKey(p) === e.target.value,
+                        ),
+                      )
+                    }
+                  >
+                    {partitions.map((p) => (
+                      <option key={api.datasetKey(p)} value={api.datasetKey(p)}>
+                        {p.id} / {p.split} {p.subset}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              )}
+              {data && <YamlView value={data} name="dataset-reference.yaml" />}
+            </div>
+          </Panel>
+        )}
+        {released && (
+          <Panel title="在 Worker 启用" className="delivery-section">
+            <div className="padded">
+              {targetError && (
+                <Notice tone="red">
+                  {targetError}
+                  <Button onClick={() => setTargetAttempt((n) => n + 1)}>
+                    重新读取受管节点
+                  </Button>
+                </Notice>
+              )}
+              {targets && (
+                <>
+                  {!targets.workers.length && (
+                    <Empty title="部署配置中没有受管 Worker" />
+                  )}
+                  {targets.workers.map((worker) => (
+                    <label className="toggle-row" key={worker.worker_id}>
+                      <input
+                        type="checkbox"
+                        disabled={blocked}
+                        checked={selected.includes(worker.worker_id)}
+                        onChange={(e) => {
+                          setSelected((values) =>
+                            e.target.checked
+                              ? [...values, worker.worker_id]
+                              : values.filter((v) => v !== worker.worker_id),
+                          );
+                          setProfiles([]);
+                        }}
+                      />
+                      <span>
+                        {worker.worker_id} · {worker.node}
+                      </span>
+                    </label>
+                  ))}
+                  {role === "dataset" && (
+                    <Field
+                      label="已有 process profile（可选）"
+                      hint="只选择所有目标节点已有的 profile；镜像类数据无需在此新增运行环境。"
                     >
-                      {commonProfiles.map((p) => (
-                        <option key={p}>{p}</option>
-                      ))}
-                    </select>
-                  </Field>
-                )}
-                <Button
-                  variant="primary"
-                  disabled={
-                    blocked || !selected.length || (role === "dataset" && !data)
-                  }
-                  onClick={() => {
-                    const input = {
-                      role,
-                      component: released,
-                      worker_ids: selected,
-                      ...(role === "dataset"
-                        ? {
-                            dataset: data!,
-                            ...(profiles.length
-                              ? { process_profiles: profiles }
-                              : {}),
-                          }
-                        : {}),
-                    };
-                    void perform(input, (key) =>
-                      api.enableResource(input, key),
-                    );
-                  }}
-                >
-                  启用所选固定版本
-                </Button>
-              </>
-            )}
-          </div>
-        </Panel>
-      )}
-      {operationError && (
-        <Notice tone="red">
-          {operationError}
-          <Button onClick={refresh}>查询原操作</Button>
-        </Notice>
-      )}
-      {operation && (
-        <OperationStatus operation={operation} onRefresh={refresh} />
-      )}
+                      <select
+                        multiple
+                        disabled={blocked}
+                        value={profiles}
+                        onChange={(e) =>
+                          setProfiles(
+                            Array.from(
+                              e.target.selectedOptions,
+                              (option) => option.value,
+                            ),
+                          )
+                        }
+                      >
+                        {commonProfiles.map((p) => (
+                          <option key={p}>{p}</option>
+                        ))}
+                      </select>
+                    </Field>
+                  )}
+                  <Button
+                    variant="primary"
+                    disabled={
+                      blocked ||
+                      !selected.length ||
+                      (role === "dataset" && !data)
+                    }
+                    onClick={() => {
+                      const input = {
+                        role,
+                        component: released,
+                        worker_ids: selected,
+                        ...(role === "dataset"
+                          ? {
+                              dataset: data!,
+                              ...(profiles.length
+                                ? { process_profiles: profiles }
+                                : {}),
+                            }
+                          : {}),
+                      };
+                      void perform(input, (key) =>
+                        api.enableResource(input, key),
+                      );
+                    }}
+                  >
+                    启用所选固定版本
+                  </Button>
+                </>
+              )}
+            </div>
+          </Panel>
+        )}
+        {operationError && (
+          <Notice tone="red">
+            {operationError}
+            <Button onClick={refresh}>查询原操作</Button>
+          </Notice>
+        )}
+        {operation && (
+          <OperationStatus operation={operation} onRefresh={refresh} />
+        )}
+      </div>
     </Modal>
   );
 }
@@ -541,10 +534,7 @@ export function CredentialRegistration({
   return (
     <Panel title="登记并交付模型密钥">
       <div className="padded">
-        <Notice>
-          密钥只在内存表单及受管凭据文件中处理；配置只保存后端确认后的
-          credential_ref。需要管理权限和覆盖候选 Worker 的受管部署。
-        </Notice>
+        <Notice>登记模型服务的访问密钥，供执行任务的节点使用。</Notice>
         <Field label="API Key">
           <input
             type="password"

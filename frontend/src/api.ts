@@ -46,6 +46,7 @@ export interface PublicSample {
   };
 }
 export interface WorkerStatus {
+  state: "missing_heartbeat" | "offline" | "draining" | "ready" | "unready";
   registration: {
     worker_id: string;
     endpoint: string;
@@ -201,6 +202,16 @@ async function request(
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
+    if (
+      path === "/packages/source" &&
+      response.status === 404 &&
+      (await response.text()) === "PUBLISHED_SOURCE_NOT_AVAILABLE"
+    ) {
+      throw new ApiError(
+        "此版本未发布源码归档，无法查看固定版本源码。运行包仍可按发布清单在 Worker 启用。",
+        404,
+      );
+    }
     // Do not echo an arbitrary upstream response (HTML, server paths or secrets).
     throw new ApiError(
       response.status === 403
@@ -374,6 +385,7 @@ function readWorkers(value: unknown): WorkerStatus[] {
     return {
       registration,
       heartbeat,
+      state: workerState(row.state),
       ready: row.ready === undefined ? undefined : boolean(row.ready),
       seen_at_ms: integer(row.seen_at_ms),
       draining: boolean(row.draining),
@@ -404,6 +416,14 @@ export interface WorkerPage {
   ready_workers: number;
   missing_heartbeat: number;
   capacity: number;
+  online_workers: number;
+  offline_workers: number;
+  ready_capacity: number;
+}
+function workerState(value: unknown): WorkerStatus["state"] {
+  if (typeof value !== "string" || !["missing_heartbeat", "offline", "draining", "ready", "unready"].includes(value))
+    return invalid();
+  return value as WorkerStatus["state"];
 }
 export async function getWorkerPage(
   search = "",
@@ -414,7 +434,7 @@ export async function getWorkerPage(
 ): Promise<WorkerPage> {
   pagination(offset, limit);
   if (
-    !["all", "ready", "unready", "draining"].includes(state) ||
+    !["all", "ready", "unready", "draining", "online", "offline", "missing_heartbeat"].includes(state) ||
     search.length > 256
   )
     throw new ApiError("节点筛选参数无效。", 400);
@@ -439,11 +459,17 @@ export async function getWorkerPage(
     ready_workers: integer(value.ready_workers),
     missing_heartbeat: integer(value.missing_heartbeat),
     capacity: integer(value.capacity),
+    online_workers: integer(value.online_workers),
+    offline_workers: integer(value.offline_workers),
+    ready_capacity: integer(value.ready_capacity),
   };
   if (
     workers.length > limit ||
     page.matched_count > page.total_workers ||
     page.ready_workers > page.total_workers ||
+    page.ready_workers > page.online_workers ||
+    page.online_workers + page.offline_workers + page.missing_heartbeat !== page.total_workers ||
+    page.ready_capacity > page.capacity ||
     page.missing_heartbeat > page.total_workers ||
     workers.length > Math.max(0, page.matched_count - offset) ||
     (page.next_offset !== undefined && page.next_offset >= page.matched_count)
@@ -591,7 +617,7 @@ function submission(value: unknown): Submission {
   if (v.run_id !== undefined) result.run_id = text(v.run_id);
   if (v.error !== undefined) result.error = text(v.error);
   if (v.receipt !== undefined) result.receipt = receipt(v.receipt);
-  if (state === "accepted" && (!result.run_id || !result.receipt))
+  if (state === "accepted" && !result.run_id)
     return invalid();
   if (state !== "accepted" && result.receipt) return invalid();
   return result;
@@ -638,6 +664,68 @@ function resultDocument(
     document,
   };
 }
+export interface CatalogRegistration {
+  name: string; datasets: DatasetRef[]; dataset_package: {id:string;version:string;digest?:string};
+}
+export interface CatalogObservation {
+  state?: string; error?: string; started_at_ms?: number; finished_at_ms?: number;
+  metrics?: { step: number; mean_reward?: number; loss?: number };
+}
+export type CatalogRecord =
+  | { target: { kind: "run"; id: string }; run: CatalogRegistration & { planned_episodes: number; purpose: string; training_id?: string }; created_at_ms?: number; observation?: CatalogObservation }
+  | { target: { kind: "training"; id: string }; training: CatalogRegistration & { mode: string; total_steps?: number }; created_at_ms?: number; observation?: CatalogObservation };
+export interface CatalogItem {
+  record: CatalogRecord; purpose: string; state: string; accepted: number; ended: number;
+  phase: string; termination_reason?: string;
+  results: { scored: number; judged: number; passed: number; score_errors: number; trajectories: number; mean_reward?: number };
+  sampling_runs: number; stale: boolean;
+}
+export interface CatalogPage { items: CatalogItem[]; total: number; next_offset?: number }
+function readCatalogItem(value: unknown): CatalogItem {
+  const v = object(value), r = object(v.record), t = object(r.target);
+  const kind = text(t.kind);
+  if (kind !== "run" && kind !== "training") return invalid();
+  if (r[kind === "run" ? "training" : "run"] !== undefined) return invalid();
+  const registration = object(r[kind]);
+  text(registration.name, true);
+  array(registration.datasets, dataset);
+  const pkg=object(registration.dataset_package); text(pkg.id); text(pkg.version); if(pkg.digest !== undefined) component(pkg);
+  if (kind === "run") { integer(registration.planned_episodes); text(registration.purpose); }
+  else { text(registration.mode); if (registration.total_steps !== undefined) integer(registration.total_steps, 1); }
+  text(t.id);
+  if (r.created_at_ms !== undefined) integer(r.created_at_ms);
+  if (r.observation !== undefined) {
+    const o = object(r.observation);
+    for (const k of ["started_at_ms", "finished_at_ms"]) if (o[k] !== undefined) integer(o[k]);
+    if (o.metrics !== undefined) {
+      const m = object(o.metrics); integer(m.step);
+      for (const k of ["mean_reward", "loss"]) if (m[k] !== undefined && (typeof m[k] !== "number" || !Number.isFinite(m[k]))) return invalid();
+    }
+  }
+  const results = object(v.results);
+  for (const key of ["scored", "judged", "passed", "score_errors", "trajectories"]) integer(results[key]);
+  if (results.mean_reward !== undefined && (typeof results.mean_reward !== "number" || !Number.isFinite(results.mean_reward))) return invalid();
+  const phase = text(v.phase), reason = v.termination_reason === undefined ? undefined : text(v.termination_reason);
+  if (!["preparing","queued","dispatched","running","ended","unknown"].includes(phase)
+      || (phase === "ended") !== (reason !== undefined)
+      || (reason !== undefined && !["completed","failed","cancelled","timeout"].includes(reason))
+      || integer(v.ended) > integer(v.accepted)
+      || integer(results.passed) > integer(results.judged)
+      || integer(results.judged) > integer(results.scored)) return invalid();
+  return { record: r as unknown as CatalogRecord, purpose: text(v.purpose), state: text(v.state), phase, termination_reason: reason,
+    accepted: integer(v.accepted), ended: integer(v.ended), results: results as unknown as CatalogItem["results"],
+    sampling_runs: integer(v.sampling_runs), stale: boolean(v.stale) };
+}
+export async function listCatalog(query: Record<string, string | number>, signal?: AbortSignal): Promise<CatalogPage> {
+  pagination(Number(query.offset), Number(query.limit));
+  const q = new URLSearchParams(Object.entries(query).filter(([,v]) => v !== "").map(([k,v]) => [k,String(v)]));
+  const page = object(await request("/run-catalog?" + q, signal));
+  const items = array(page.items, readCatalogItem);
+  if (items.length > Number(query.limit) || integer(page.total) < items.length
+      || new Set(items.map(item => item.record.target.kind + ":" + item.record.target.id)).size !== items.length) return invalid();
+  return { items, total: integer(page.total), next_offset: cursor(page.next_offset, Number(query.offset), items.length) };
+}
+
 export async function listRuns(
   offset = 0,
   limit = 20,
@@ -941,6 +1029,10 @@ export interface TrainingSummary {
   mode: "sync" | "async";
 }
 export interface TrainingDetails extends TrainingSummary {
+  observation_error?: string;
+  observed_at_ms?: number;
+  execution_config?: { source: "saved_launch_recipe"; trainer: JsonObject };
+  configuration_error?: string;
   run: JsonObject;
   trainer: JsonObject;
   job?: TrainingJob;
@@ -951,6 +1043,7 @@ export interface MetricRecord {
   data: JsonObject;
 }
 export interface OutputPage<T> {
+  has_more: boolean;
   records: T[];
   next_offset: number;
   reset: boolean;
@@ -1378,33 +1471,6 @@ export async function createTraining(
 ): Promise<Operation> {
   return operationRequest("/trainings", "training", body, key);
 }
-export async function listTrainings(
-  offset = 0,
-  limit = 20,
-  signal?: AbortSignal,
-): Promise<{ trainings: TrainingSummary[]; next_offset?: number }> {
-  pagination(offset, limit);
-  const v = object(
-    await request(
-      "/trainings?" +
-        new URLSearchParams({ offset: String(offset), limit: String(limit) }),
-      signal,
-    ),
-  );
-  const page = operationPage(v, offset, limit),
-    raw = array(v.operations, object);
-  const trainings = page.operations.map((operation, i) => {
-    const mode = text(raw[i].mode);
-    if (operation.kind !== "training" || !["sync", "async"].includes(mode))
-      return invalid();
-    return {
-      operation,
-      name: text(raw[i].name, true),
-      mode: mode as "sync" | "async",
-    };
-  });
-  return { trainings, next_offset: page.next_offset };
-}
 export async function getTraining(
   id: string,
   signal?: AbortSignal,
@@ -1426,7 +1492,24 @@ export async function getTraining(
     mode: mode as "sync" | "async",
     run: jsonObject(v.run),
     trainer: jsonObject(v.trainer),
+    execution_config:
+      v.execution_config == null
+        ? undefined
+        : (() => {
+            const cfg = object(v.execution_config);
+            if (cfg.source !== "saved_launch_recipe") return invalid();
+            return {
+              source: "saved_launch_recipe" as const,
+              trainer: jsonObject(cfg.trainer),
+            };
+          })(),
+    configuration_error:
+      v.configuration_error === undefined
+        ? undefined
+        : text(v.configuration_error),
     job: v.job === undefined ? undefined : trainingJob(v.job, id),
+    observation_error: v.observation_error === undefined ? undefined : text(v.observation_error),
+    observed_at_ms: v.observed_at_ms == null ? undefined : integer(v.observed_at_ms),
     status_error:
       v.status_error === undefined ? undefined : text(v.status_error),
   };
@@ -1486,7 +1569,10 @@ export async function getTrainingOutput(
     (records.length > 0 && !reset && next === offset)
   )
     return invalid();
-  return { records, next_offset: next, reset };
+  const has_more = boolean(v.has_more);
+  if (has_more && (!records.length || next <= (reset ? 0 : offset)))
+    return invalid();
+  return { records, next_offset: next, reset, has_more };
 }
 export async function getTrainingRuns(
   id: string,
@@ -1526,4 +1612,20 @@ export async function getTrainingCheckpoints(
     const c = object(value);
     return { step: integer(c.step), path: text(c.path) };
   });
+}
+
+export async function readTrainingMetrics(
+  id: string,
+  offset: number,
+  signal: AbortSignal,
+  onPage: (page: OutputPage<MetricRecord>) => void,
+  read: typeof getTrainingOutput = getTrainingOutput,
+) {
+  for (;;) {
+    const page = await read(id, "metrics", offset, signal);
+    if (signal.aborted) return;
+    onPage(page);
+    offset = page.next_offset;
+    if (!page.has_more) return;
+  }
 }

@@ -12,7 +12,7 @@ import {
   X,
 } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
-import { parse, stringify } from "yaml";
+import { parse, stringify, YAMLParseError } from "yaml";
 import { Config, download, stateColor, stateNames } from "./domain";
 export const IconArrow = ArrowUpRight;
 export function Button({
@@ -296,6 +296,38 @@ export function Modal({
     </dialog>
   );
 }
+export function RunCreationLayout({
+  steps,
+  current,
+  children,
+  summary,
+  footer,
+}: {
+  steps: string[];
+  current: number;
+  children: React.ReactNode;
+  summary: React.ReactNode;
+  footer: React.ReactNode;
+}) {
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }, [current]);
+  return (
+    <>
+      <Steps labels={steps} current={current} />
+      <div className="wizard-layout">
+        <Panel className="wizard-body">
+          {children}
+          <div className="wizard-footer">{footer}</div>
+        </Panel>
+        <aside className="wizard-summary">
+          <h3>本次运行</h3>
+          {summary}
+        </aside>
+      </div>
+    </>
+  );
+}
 export function Steps({
   labels,
   current,
@@ -533,30 +565,51 @@ export function YamlView({
   name = "config.yaml",
   editable = false,
   onApply,
+  applyLabel = "确认修改",
+  appliedMessage = "修改已应用。",
+  onDirtyChange,
+  disabled = false,
 }: {
   value: Config;
   name?: string;
   editable?: boolean;
-  onApply?: (c: Config) => void;
+  onApply?: (c: Config) => void | boolean;
+  applyLabel?: string;
+  appliedMessage?: string;
+  onDirtyChange?: (dirty: boolean) => void;
+  disabled?: boolean;
 }) {
   const [text, setText] = useState(stringify(value)),
-    [error, setError] = useState("");
-  useEffect(() => setText(stringify(value)), [value]);
+    [error, setError] = useState(""),
+    [appliedValue, setAppliedValue] = useState<string>();
+  const dirty = text !== stringify(value);
+  useEffect(() => {
+    setText(stringify(value));
+    onDirtyChange?.(false);
+  }, [value, onDirtyChange]);
   return (
     <div className="yaml-view">
       <div className="code-head">
         <span>{name}</span>
-        <Button onClick={() => download(name, stringify(value))}>
+        <Button
+          onClick={() => download(name, editable ? text : stringify(value))}
+        >
           <Download size={14} />
           下载 YAML
         </Button>
       </div>
       {editable ? (
         <textarea
-          aria-label="YAML 配置编辑器"
+          aria-label={name + " 配置编辑器"}
           className="code-editor"
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          disabled={disabled}
+          onChange={(e) => {
+            setText(e.target.value);
+            setAppliedValue(undefined);
+            setError("");
+            onDirtyChange?.(e.target.value !== stringify(value));
+          }}
           spellCheck={false}
         />
       ) : (
@@ -564,21 +617,44 @@ export function YamlView({
       )}
       {editable && (
         <div className="code-foot">
-          {error && <span className="error-text">{error}</span>}
+          <span
+            className={error ? "error-text" : "editor-status"}
+            role="status"
+          >
+            {error ||
+              (dirty
+                ? "有未应用的修改"
+                : appliedValue === stringify(value)
+                  ? appliedMessage
+                  : "当前配置")}
+          </span>
           <Button
+            disabled={disabled || !onApply}
+            variant="primary"
             onClick={() => {
+              if (disabled || !onApply) return;
               try {
                 const c = parse(text);
                 if (!c || typeof c !== "object" || Array.isArray(c))
                   throw Error("配置必须是一个对象");
-                onApply?.(c);
+                if (onApply(c) === false)
+                  throw Error("配置未通过检查，请根据提示修改。");
+                setText(stringify(c));
+                onDirtyChange?.(false);
+                setAppliedValue(stringify(c));
                 setError("");
               } catch (e) {
-                setError(String(e));
+                setError(
+                  e instanceof YAMLParseError
+                    ? `YAML 格式有误${e.linePos?.[0] ? `（第 ${e.linePos[0].line} 行）` : ""}，请检查缩进、括号和冒号。`
+                    : e instanceof Error
+                      ? e.message
+                      : "修改未能应用，请检查配置。",
+                );
               }
             }}
           >
-            应用到表单
+            {applyLabel}
           </Button>
         </div>
       )}

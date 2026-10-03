@@ -10,7 +10,7 @@ dependencies = ["jsonschema>=4.23,<5", "PyYAML>=6,<7"]
 
 [project.optional-dependencies]
 parquet = ["pyarrow==24.0.0"]
-build = ["setuptools>=82,<83"]
+build = ["setuptools>=82,<83", "packaging>=24,<27"]
 grpc = ["protobuf>=6.33.5,<7", "grpcio>=1.80,<2"]
 
 [tool.setuptools.packages.find]

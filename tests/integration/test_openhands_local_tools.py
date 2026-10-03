@@ -31,6 +31,33 @@ def official_tools_available():
     official_tools_available(), "Requires pinned official OpenHands tools"
 )
 class OpenHandsLocalTools(unittest.TestCase):
+    def test_native_claim_retains_generated_discriminator_and_rejects_changed_action(self):
+        from copy import deepcopy
+        import threading
+        from openhands.sdk.tool import ToolDefinition
+        from openhands.tools.terminal.definition import TerminalAction
+        from uenv.sdk.errors import RpcError
+        from uenv_openhands_agent.agent import OpenHandsIntegration
+
+        definition = SimpleNamespace(action_type=TerminalAction)
+        definition.action_from_arguments = lambda value: ToolDefinition.action_from_arguments(definition, value)
+        call = {"tool_call_id": "generated-call", "generation_id": "generation",
+                "name": "terminal", "implementation": {"id": "agents/openhands/tools/terminal", "version": "1.0.1"},
+                "arguments": {"kind": "TerminalAction", "command": "pwd"}}
+        owner = OpenHandsIntegration.__new__(OpenHandsIntegration)
+        owner.lock = threading.Lock()
+        owner.pending = {call["tool_call_id"]: deepcopy(call)}
+        owner.native_definitions = {"terminal": definition}
+        changed = TerminalAction.model_validate({"kind": "TerminalAction", "command": "echo changed"})
+        with self.assertRaisesRegex(RpcError, "TOOL_CALL_NOT_GENERATED"):
+            owner.claim("terminal", changed, native=True)
+        self.assertEqual(owner.pending[call["tool_call_id"]], call)
+        action = TerminalAction.model_validate(deepcopy(call["arguments"]))
+        self.assertEqual(owner.claim("terminal", action, native=True), call)
+        self.assertEqual(owner.pending, {})
+        with self.assertRaisesRegex(RpcError, "TOOL_CALL_NOT_GENERATED"):
+            owner.claim("terminal", action, native=True)
+
     def test_partial_initialization_closes_unregistered_native_executors(self):
         from uenv_openhands_agent.agent import OpenHandsAgent
         from uenv.sdk.errors import RpcError

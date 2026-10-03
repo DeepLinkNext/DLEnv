@@ -166,6 +166,11 @@ class UEnvClient:
         self.channel = channel
         self.stub = services_pb2_grpc.EpisodeServiceStub(channel)
 
+    @property
+    def management(self):
+        from .management_client import RunManagementClient
+        return RunManagementClient(self)
+
     def upload_file(
         self, path, *, media_type="application/octet-stream", reference=None
     ):

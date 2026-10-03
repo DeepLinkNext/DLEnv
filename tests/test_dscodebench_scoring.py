@@ -309,7 +309,7 @@ def test_case_input_generator(n):
                 scorer = DscodebenchScorer(workspace=owner, workspace_factory=None,
                                           read_artifact=lambda ref: artifacts[ref].encode(), read_trajectory=None)
                 scorer.create_workspace = create_workspace
-                private = SimpleNamespace(reference_solution="reference", tests="tests", num_tests=3, test_seed=42,
+                private = SimpleNamespace(reference_solution="reference", tests="tests", num_tests=3, test_seed=42, scoring_assets=[],
                     evaluation_plan={"timeout_ms": 60000, "test_argv": [], "setup_argv": [], "cwd": "."})
                 request = SimpleNamespace(private_data=private,
                     final_answer=[{"kind": "text", "text": bad if failure == "candidate" else good}])

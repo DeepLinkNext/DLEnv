@@ -1,6 +1,6 @@
 """Behavioral boundaries of release deployment; live systemd acceptance is opt-in."""
 import hashlib
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 import json
 import yaml
@@ -684,6 +684,44 @@ class DeploymentBoundaries(unittest.TestCase):
 
 
 class ProbeLifecycleTests(unittest.TestCase):
+    def test_container_probe_uses_staged_launcher_before_current_exists(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            release, generation = home / 'release', home / 'generation'
+            for backend in ('docker', 'podman'):
+                config = {'components': {}, 'runtime': {
+                    'python': 'current/venv/bin/python', 'platform_rootfs': 'current/runtime/rootfs',
+                    'process_profiles': {}, backend: {
+                        'executable': '/usr/bin/' + backend, 'bubblewrap': 'current/runtime/bin/bwrap',
+                        'cgroup_parent': '/sys/fs/cgroup/owned-engine'}}}
+                with patch.object(deploy, 'load_configurations', return_value=({'worker': config}, {})):
+                    probe = json.loads(deploy.probe_configuration(home, release, generation, {}))
+                self.assertEqual(probe['runtime'][backend]['bubblewrap'], str(release / 'runtime/bin/bwrap'))
+                self.assertEqual(probe['runtime'][backend]['executable'], '/usr/bin/' + backend)
+                self.assertEqual(probe['runtime'][backend]['cgroup_parent'], '/sys/fs/cgroup/owned-engine')
+                self.assertFalse((home / 'current').exists())
+
+    def test_probe_and_worker_resume_allow_declared_preparation_budget(self):
+        settings = {'name': 'test', 'worker_preparation_timeout_ms': 86_400_000}
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            generation = home / 'generation'
+            generation.mkdir()
+            worker = {'worker': {'runtime': {'session_directory': 'state/worker/sessions'}}}
+            with patch.object(deploy, 'load_configurations', return_value=(worker, {})), \
+                 patch.object(deploy, 'control_resources', return_value={}), \
+                 patch.object(deploy, 'probe_configuration', return_value='{}'), \
+                 patch.object(deploy, 'run', return_value=SimpleNamespace(stdout='{}')) as run:
+                deploy.prepare_worker(home, home / 'release', generation, settings)
+                self.assertEqual(run.call_args.kwargs['timeout'], 86_640)
+            state = {'settings': settings, 'units': {'worker': 'owned-worker.service'}}
+            with patch.object(deploy, 'deployment_lock', return_value=nullcontext()), \
+                 patch.object(deploy, 'read', return_value=state), patch.object(deploy, 'check_units'), \
+                 patch.object(deploy, 'check_configuration'), patch.object(deploy, 'run'), \
+                 patch.object(deploy, 'wait_for', return_value={}) as wait:
+                deploy.worker_maintenance(home, resume=True)
+                self.assertEqual(wait.call_args.kwargs['timeout'], 86_640)
+
     def test_failed_probe_stops_owned_service_and_preserves_error(self):
         import subprocess
         for error in (subprocess.TimeoutExpired("systemd-run", 240, stderr=b"still preparing"),

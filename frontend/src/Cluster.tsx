@@ -26,14 +26,16 @@ export function Cluster() {
   const [selected, setSelected] = useState<WorkerStatus | null>(null);
   useEffect(() => {
     const controller = new AbortController();
+    let timer: number | undefined;
     setError("");
     setLoading(true);
-    setSnapshot(null);
-    setSelected(null);
     getWorkerPage(search, filter, page * 20, 20, controller.signal)
       .then((value) => {
         if (!controller.signal.aborted) {
           setSnapshot(value);
+          setSelected((previous) => previous
+            ? value.workers.find((worker) => worker.registration.worker_id === previous.registration.worker_id) ?? null
+            : null);
         }
       })
       .catch((error) => {
@@ -41,20 +43,23 @@ export function Cluster() {
           setError(error instanceof Error ? error.message : "集群状态查询失败");
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          timer = window.setTimeout(() => setRefresh((v) => v + 1), 5000);
+        }
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
   }, [refresh, search, filter, page]);
-  const state = (worker: WorkerStatus) =>
-    worker.draining
-      ? "排空中"
-      : worker.ready === true
-        ? "就绪"
-        : !worker.heartbeat
-          ? "尚无心跳"
-          : worker.heartbeat.preparation_ready === false
-            ? "资源未准备就绪"
-            : "未就绪";
+  const state = (worker: WorkerStatus) => ({
+    missing_heartbeat: "尚无心跳",
+    offline: "离线",
+    draining: "排空中",
+    ready: "就绪",
+    unready: "未就绪",
+  })[worker.state];
   const updated = (worker: WorkerStatus) =>
     worker.heartbeat && worker.seen_at_ms
       ? new Date(worker.seen_at_ms).toLocaleString("zh-CN")
@@ -63,18 +68,14 @@ export function Cluster() {
     <>
       <PageHead
         title="集群"
-        description="直接读取 Server 保存的 Worker 状态，页面只读。"
+        description="查看 Worker 在线状态与可调度容量，每 5 秒自动刷新。"
         actions={
           <Button disabled={loading} onClick={() => setRefresh((v) => v + 1)}>
             刷新
           </Button>
         }
       />
-      <Notice>
-        Server 按节点 ID
-        稳定排序并分页；顶部汇总覆盖全部节点，不受筛选影响。就绪不等于有空闲槽位，资源启用由资源页调用安装器处理。
-      </Notice>
-      <div className="form-grid">
+      <div className="cluster-filters">
         <SearchBox
           value={search}
           onChange={(value) => {
@@ -92,17 +93,19 @@ export function Cluster() {
             }}
           >
             <option value="all">全部</option>
+            <option value="online">在线</option>
             <option value="ready">就绪</option>
-            <option value="unready">未就绪</option>
+            <option value="unready">不可调度</option>
             <option value="draining">排空中</option>
+            <option value="offline">离线</option>
+            <option value="missing_heartbeat">尚无心跳</option>
           </select>
         </Field>
       </div>
       {loading && <p role="status">正在查询 Worker…</p>}
       {error && (
         <Notice>
-          {error} 请确认 uenv-web 配置了正确的 --metrics-endpoint；此处不是
-          Server 的任务端口。
+          {error}
           <Button onClick={() => setRefresh((v) => v + 1)}>重试</Button>
         </Notice>
       )}
@@ -113,11 +116,11 @@ export function Cluster() {
               label="已注册 Worker"
               value={number(snapshot.total_workers)}
             />
-            <Metric label="已确认就绪" value={number(snapshot.ready_workers)} />
-            <Metric label="注册槽位总量" value={number(snapshot.capacity)} />
+            <Metric label="在线 Worker" value={number(snapshot.online_workers)} />
+            <Metric label="可调度槽位总量" value={number(snapshot.ready_capacity)} />
             <Metric
-              label="尚无心跳"
-              value={number(snapshot.missing_heartbeat)}
+              label="离线 Worker"
+              value={number(snapshot.offline_workers)}
             />
           </div>
           <Panel>
@@ -127,7 +130,7 @@ export function Cluster() {
                   <tr>
                     <th>Worker / 地址</th>
                     <th>状态</th>
-                    <th>注册槽位 / 最近心跳空闲</th>
+                    <th>配置槽位 / 心跳报告空闲</th>
                     <th>未释放预约</th>
                     <th>最近心跳接收时间</th>
                     <th>操作</th>
@@ -145,7 +148,7 @@ export function Cluster() {
                       <td>{state(worker)}</td>
                       <td>
                         {number(worker.registration.capacity)} /{" "}
-                        {worker.heartbeat
+                        {worker.heartbeat && worker.state !== "offline"
                           ? number(worker.heartbeat.available_slots)
                           : "—"}
                       </td>
@@ -190,9 +193,6 @@ export function Cluster() {
           title={selected.registration.worker_id}
           onClose={() => setSelected(null)}
         >
-          <Notice>
-            组件和数据版本保留原始身份及摘要。此接口不提供组件分类元数据，页面不会凭名称猜测类型。最近心跳空闲量不是调度器扣除全部预约后的可接单量。
-          </Notice>
           <YamlView value={selected} name="worker-status.yaml" />
         </Modal>
       )}

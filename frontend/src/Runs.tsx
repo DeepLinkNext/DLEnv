@@ -9,7 +9,8 @@ import {
   Square,
 } from "lucide-react";
 import { configShapeErrors, makeConfig, go } from "./domain";
-import { TrainingList } from "./Training";
+import { RunList } from "./RunList";
+import { useStore } from "./store";
 import { CredentialRegistration } from "./ResourceDelivery";
 import { PackagePicker } from "./Resources";
 import {
@@ -25,7 +26,7 @@ import {
   Panel,
   Progress,
   SearchBox,
-  Steps,
+  RunCreationLayout,
   Tabs,
   YamlView,
 } from "./ui";
@@ -71,9 +72,9 @@ function SubmissionRow({
     [error, setError] = useState("");
   return (
     <tr>
-      <td>
-        {item.name || item.id}
-        <small>{item.id}</small>
+      <td className="submission-identity">
+        <span>{item.name || item.id}</span>
+        {item.name && item.name !== item.id && <small>{item.id}</small>}
       </td>
       <td>
         {submissionNames[item.state]}
@@ -110,44 +111,17 @@ function SubmissionRow({
 }
 
 export function Runs() {
-  const [offset, setOffset] = useState(0),
-    [page, setPage] = useState<api.RunPage>(),
-    [error, setError] = useState("");
+  const { capabilities, tokenPresent, tokenRevision } = useStore();
+  const trainingEnabled = Boolean(capabilities?.training && tokenPresent);
+  const [creating, setCreating] = useState(false);
   const parameters = new URLSearchParams(location.hash.split("?")[1]);
   const [tab, setTab] = useState(
-    parameters.get("type") === "training"
-      ? "training"
-      : parameters.get("tab") === "submissions"
-        ? "submissions"
-        : "runs",
+    parameters.get("tab") === "submissions" ? "submissions" : "runs",
   );
   const [revision, refresh] = useState(0),
     [subOffset, setSubOffset] = useState(0),
     [submissions, setSubmissions] = useState<api.SubmissionPage>(),
     [subError, setSubError] = useState("");
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function load() {
-      try {
-        const value = await api.listRuns(offset, 20, controller.signal);
-        if (!controller.signal.aborted) {
-          setPage(value);
-          setError("");
-        }
-      } catch (e) {
-        if (!cancelled(e)) setError(message(e));
-      } finally {
-        if (!controller.signal.aborted) timer = setTimeout(load, 5000);
-      }
-    }
-    setPage(undefined);
-    void load();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [offset, revision]);
   useEffect(() => {
     if (tab !== "submissions") return;
     const controller = new AbortController();
@@ -180,11 +154,11 @@ export function Runs() {
     <>
       <PageHead
         title="运行"
-        description="从 Server 读取真实任务；提交记录只反映接纳过程，不代表执行成功。"
+        description="查看训练、评测与轨迹采集的实际状态、进度和结果。"
         actions={
           <>
             <Button onClick={() => refresh((x) => x + 1)}>刷新</Button>
-            <Button variant="primary" onClick={() => go("/runs/new")}>
+            <Button variant="primary" onClick={() => setCreating(true)}>
               <Plus size={15} />
               创建运行
             </Button>
@@ -195,91 +169,19 @@ export function Runs() {
         value={tab}
         onChange={setTab}
         items={[
-          { id: "runs", label: "真实运行" },
+          { id: "runs", label: "全部运行" },
           { id: "submissions", label: "提交记录" },
-          { id: "training", label: "训练" },
         ]}
       />
       {tab === "runs" && (
-        <>
-          {error && (
-            <Notice tone="red">
-              {error} {page ? "以下为上次读取的快照。" : ""}
-            </Notice>
-          )}
-          {!page && !error && <Notice>正在读取任务…</Notice>}
-          {page && (
-            <Panel>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>运行 ID</th>
-                      <th>状态</th>
-                      <th>结束 / 总数</th>
-                      <th>执行成功</th>
-                      <th>失败 / 超时</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {page.runs.map((run) => {
-                      const progress = api.runProgress(run);
-                      const count = (state: api.RunState) =>
-                        run.counts.find((c) => c.state === state)
-                          ?.episode_count || 0;
-                      return (
-                        <tr key={run.run_id}>
-                          <td>
-                            <a href={"#" + runPath(run.run_id)}>{run.run_id}</a>
-                          </td>
-                          <td>
-                            <Badge value={progress.state} />
-                          </td>
-                          <td>
-                            {progress.ended} / {progress.total}
-                            <Progress
-                              value={progress.ended}
-                              total={progress.total}
-                            />
-                          </td>
-                          <td>{count("completed")}</td>
-                          <td>
-                            {count("failed")} / {count("timeout")}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-              {!page.runs.length && <Empty title="没有已提交的运行" />}
-              <div className="wizard-footer">
-                <Button
-                  disabled={offset === 0}
-                  onClick={() => setOffset(Math.max(0, offset - 20))}
-                >
-                  上一页
-                </Button>
-                <span>
-                  第 {Math.floor(offset / 20) + 1} 页 · 每页最多 20 条
-                </span>
-                <Button
-                  disabled={page.next_offset === undefined}
-                  onClick={() => setOffset(page.next_offset!)}
-                >
-                  下一页
-                </Button>
-              </div>
-            </Panel>
-          )}
-        </>
+        <RunList
+          trainingEnabled={trainingEnabled}
+          tokenRevision={tokenRevision}
+          revision={revision}
+        />
       )}
       {tab === "submissions" && (
         <>
-          <Notice>
-            未知接纳结果只能按原批次核对。重复点击不会生成新的任务标识；请保留
-            Web 提交数据库。
-          </Notice>
           {subError && <Notice tone="red">{subError}</Notice>}
           {submissions && (
             <Panel>
@@ -324,7 +226,35 @@ export function Runs() {
           )}
         </>
       )}
-      {tab === "training" && <TrainingList />}
+      {creating && (
+        <Modal title="创建运行" onClose={() => setCreating(false)}>
+          <p>选择这次运行要完成的任务。</p>
+          <div className="actions">
+            <Button onClick={() => go("/runs/new?purpose=evaluation")}>
+              评测
+            </Button>
+            <Button
+              onClick={() => go("/runs/new?purpose=trajectory_collection")}
+            >
+              轨迹采集
+            </Button>
+            <Button
+              disabled={!trainingEnabled}
+              onClick={() => go("/runs/new?purpose=training")}
+            >
+              训练
+            </Button>
+          </div>
+          {capabilities && !capabilities.training && (
+            <Notice>
+              网页训练尚未配置。配置训练环境后，可在这里创建训练运行。
+            </Notice>
+          )}
+          {capabilities?.training && !tokenPresent && (
+            <Notice>创建训练需要工作空间管理权限。</Notice>
+          )}
+        </Modal>
+      )}
     </>
   );
 }
@@ -575,14 +505,14 @@ export function RunWizard() {
     }
   }
   return (
-    <>
+    <div className="run-create">
       <button className="back" onClick={() => go("/runs")}>
         <ArrowLeft size={15} />
         返回运行
       </button>
       <PageHead
         title="创建运行"
-        description="使用真实 Hub 数据和发布版本；配置按现有 SDK 校验与提交。"
+        description="选择数据集、智能体和模型，检查配置后提交。"
         actions={
           <Button disabled={frozen} onClick={() => setYaml(true)}>
             <Code2 size={15} />
@@ -597,7 +527,7 @@ export function RunWizard() {
           <p>{record ? submissionNames[record.state] : "正在核对提交记录…"}</p>
           {pendingError && (
             <Notice tone="red">
-              {pendingError} 尚不能据此判断 Server 是否接纳。
+              {pendingError} 提交结果暂未确认，请刷新提交状态。
             </Notice>
           )}
           {record?.error && <Notice tone="orange">{record.error}</Notice>}
@@ -659,293 +589,31 @@ export function RunWizard() {
           )}
         </Panel>
       )}
-      <Steps labels={steps} current={draft.step} />
-      <div className="wizard-layout">
-        <Panel className="wizard-body">
-          <fieldset
-            disabled={frozen}
-            style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}
-          >
-            <h2>{steps[draft.step]}</h2>
-            {draft.step === 0 && (
-              <>
-                <Field label="运行名称">
-                  <input
-                    value={draft.name}
-                    maxLength={200}
-                    onChange={(e) =>
-                      setDraft((d) => ({ ...d, name: e.target.value }))
-                    }
-                  />
-                </Field>
-                <Field label="用途">
-                  <select
-                    value={textPart(config.purpose)}
-                    onChange={(e) => {
-                      const purpose = e.target.value;
-                      apply({
-                        ...config,
-                        purpose,
-                        scoring: { enabled: purpose === "evaluation" },
-                      });
-                    }}
-                  >
-                    <option value="evaluation">评测</option>
-                    <option value="trajectory_collection">轨迹采集</option>
-                  </select>
-                </Field>
-                <SearchBox
-                  value={query}
-                  onChange={(value) => {
-                    setQuery(value);
-                    setOffset(0);
-                  }}
-                  placeholder="搜索真实数据集"
-                />
-                {catalogError && <Notice tone="red">{catalogError}</Notice>}
-                {catalog && (
-                  <>
-                    <Field label="数据集版本与划分">
-                      <select
-                        aria-label="数据集版本与划分"
-                        value={selectedDataset.id ? selectedKey : ""}
-                        onChange={(e) => {
-                          const item = catalog.datasets.find(
-                            (item) =>
-                              api.datasetKey(item.dataset) === e.target.value,
-                          );
-                          if (item) void selectDataset(item);
-                        }}
-                      >
-                        <option value="">请选择已发布版本</option>
-                        {selectedDataset.id &&
-                          !catalog.datasets.some(
-                            (item) =>
-                              api.datasetKey(item.dataset) === selectedKey,
-                          ) && (
-                            <option value={selectedKey}>
-                              配置指定：{selectedDataset.id} ·{" "}
-                              {selectedDataset.revision}（提交前由 Hub 校验）
-                            </option>
-                          )}
-                        {catalog.datasets.map((item) => (
-                          <option
-                            key={api.datasetKey(item.dataset)}
-                            value={api.datasetKey(item.dataset)}
-                          >
-                            {item.dataset.id} · {item.dataset.split}
-                            {item.dataset.subset
-                              ? "/" + item.dataset.subset
-                              : ""}{" "}
-                            · {item.dataset.revision}（{item.sample_count} 条）
-                          </option>
-                        ))}
-                      </select>
-                    </Field>
-                    <div className="wizard-footer">
-                      <Button
-                        disabled={offset === 0}
-                        onClick={() => setOffset(Math.max(0, offset - 20))}
-                      >
-                        上一页数据
-                      </Button>
-                      <Button
-                        disabled={catalog.next_offset === undefined}
-                        onClick={() => setOffset(catalog.next_offset!)}
-                      >
-                        下一页数据
-                      </Button>
-                    </div>
-                  </>
-                )}
-                <Notice>
-                  当前选择：{textPart(dataset.id) || "未选择"} ·{" "}
-                  {textPart(dataset.revision)} · {textPart(dataset.split)}
-                  。仓库示例仅用作配置模板，不能代替真实发布。
-                </Notice>
-                <Field
-                  label="样本 ID（每行一个）"
-                  hint="留空读取完整划分；填写时按固定版本中的真实 sample_id 选择。"
-                >
-                  <textarea
-                    value={
-                      Array.isArray(dataset.sample_ids)
-                        ? dataset.sample_ids.join("\n")
-                        : ""
-                    }
-                    onChange={(e) => {
-                      const next = { ...dataset };
-                      const ids = e.target.value
-                        .split("\n")
-                        .map((s) => s.trim())
-                        .filter(Boolean);
-                      if (ids.length) next.sample_ids = ids;
-                      else delete next.sample_ids;
-                      setPart("dataset", next);
-                    }}
-                  />
-                </Field>
-              </>
-            )}
-            {draft.step === 1 && (
-              <>
-                <PackagePicker
-                  label="选择智能体发布"
-                  defaultId={textPart(objectPart(agent.implementation).id)}
-                  disabled={frozen}
-                  onSelect={(component, manifest) => {
-                    if (!textPart(objectPart(manifest.entrypoints).agent))
-                      throw new Error("该发布未声明 agent 角色。");
-                    setPart("agent", {
-                      implementation: { ...component },
-                      config: {},
-                    });
-                  }}
-                />
-                <ConfigEditor
-                  value={agent}
-                  path="agent"
-                  onChange={(value: Json) => setPart("agent", value)}
-                />
-                <PackagePicker
-                  label="选择工具包发布"
-                  role="tools"
-                  defaultId="tools/"
-                  disabled={frozen}
-                  onSelect={(component, manifest) => {
-                    if (
-                      !Array.isArray(manifest.provided_tools) ||
-                      !manifest.provided_tools.length
-                    )
-                      throw new Error("该发布未提供工具。");
-                    setToolPackage(component);
-                    setProvidedTools(manifest.provided_tools.map(objectPart));
-                  }}
-                />
-                <Field
-                  label="包内工具名称"
-                  hint={
-                    toolPackage
-                      ? `${toolPackage.id} @ ${toolPackage.version}`
-                      : "先选择真实工具包，再输入其中的工具名称。"
-                  }
-                >
-                  <input
-                    value={toolName}
-                    onChange={(e) => setToolName(e.target.value)}
-                  />
-                </Field>
-                <Button
-                  disabled={
-                    !toolPackage || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(toolName)
-                  }
-                  onClick={() => {
-                    if (!toolPackage) return;
-                    const tools = Array.isArray(config.tools)
-                      ? config.tools
-                      : [];
-                    if (
-                      tools.some((tool) => objectPart(tool).name === toolName)
-                    ) {
-                      setError("工具名称重复。");
-                      return;
-                    }
-                    const tool = providedTools.find(
-                      (item) =>
-                        objectPart(item.implementation).id ===
-                        `${toolPackage.id}/tools/${toolName}`,
-                    );
-                    if (!tool) {
-                      setError("该发布没有声明这个工具名称。");
-                      return;
-                    }
-                    setPart("tools", [
-                      ...tools,
-                      {
-                        name: toolName,
-                        implementation: {
-                          ...objectPart(tool.implementation),
-                          digest: toolPackage.digest,
-                        },
-                        config: {},
-                      },
-                    ]);
-                    setToolName("");
-                  }}
-                >
-                  <Plus size={15} />
-                  添加工具
-                </Button>
-                <ConfigEditor
-                  value={config.tools}
-                  path="tools"
-                  onChange={(value: Json) => setPart("tools", value)}
-                />
-                <Notice>
-                  工具名称、Schema
-                  和原生工具归属由后端按选定发布校验；未通过校验不会提交。
-                </Notice>
-              </>
-            )}
-            {draft.step === 2 && (
-              <>
-                <Notice>
-                  配置保存 credential_ref，Worker 在执行侧读取密钥。
-                  下方登记流程通过部署入口交付密钥，不将密钥写入任务草稿。
-                </Notice>
-                <CredentialRegistration
-                  onRegistered={(reference) =>
-                    setPart("model", { ...model, credential_ref: reference })
-                  }
-                />
-                <ConfigEditor
-                  value={model}
-                  path="model"
-                  onChange={(value: Json) => setPart("model", value)}
-                />
-                <ConfigEditor
-                  value={config.scoring}
-                  path="scoring"
-                  onChange={(value: Json) => setPart("scoring", value)}
-                />
-              </>
-            )}
-            {draft.step === 3 && (
-              <>
-                {["backend", "limits", "retry"].map((key) => (
-                  <ConfigEditor
-                    key={key}
-                    value={config[key]}
-                    path={key}
-                    onChange={(value: Json) => setPart(key, value)}
-                  />
-                ))}
-                <ConfigEditor
-                  value={config.trajectory_retention_days}
-                  path="trajectory_retention_days"
-                  onChange={(value: Json) =>
-                    setPart("trajectory_retention_days", value)
-                  }
-                />
-              </>
-            )}
-            {draft.step === 4 && (
-              <>
-                <YamlView value={config} name="run.yaml" />
-                <Notice>
-                  校验只解析配置和发布元数据。点击创建后才准备完整样本并向
-                  Server 提交。
-                </Notice>
-                <Button disabled={validating} onClick={() => void check()}>
-                  {validating ? "校验中…" : "校验配置与发布版本"}
-                </Button>
-                {validated === signature && (
-                  <Notice tone="green">配置已通过后端校验。</Notice>
-                )}
-              </>
-            )}
-          </fieldset>
-          <div className="wizard-footer">
+      <RunCreationLayout
+        steps={steps}
+        current={draft.step}
+        summary={
+          <>
+            <dl>
+              <dt>用途</dt>
+              <dd>
+                {textPart(config.purpose) === "evaluation"
+                  ? "评测"
+                  : "轨迹采集"}
+              </dd>
+              <dt>数据</dt>
+              <dd>{textPart(dataset.id) || "未选择"}</dd>
+              <dt>模型</dt>
+              <dd>{textPart(model.model_id) || "未配置"}</dd>
+              <dt>智能体</dt>
+              <dd>
+                {textPart(objectPart(agent.implementation).id) || "未选择"}
+              </dd>
+            </dl>
+          </>
+        }
+        footer={
+          <>
             <Button
               disabled={draft.step === 0 || frozen}
               onClick={() => setDraft((d) => ({ ...d, step: d.step - 1 }))}
@@ -975,30 +643,381 @@ export function RunWizard() {
                 创建真实运行
               </Button>
             )}
-          </div>
-        </Panel>
-        <aside className="wizard-summary">
-          <h3>本次运行</h3>
-          <dl>
-            <dt>用途</dt>
-            <dd>
-              {textPart(config.purpose) === "evaluation" ? "评测" : "轨迹采集"}
-            </dd>
-            <dt>数据</dt>
-            <dd>{textPart(dataset.id) || "未选择"}</dd>
-            <dt>模型</dt>
-            <dd>{textPart(model.model_id)}</dd>
-            <dt>智能体</dt>
-            <dd>{textPart(objectPart(agent.implementation).id)}</dd>
-          </dl>
-          <Notice>只有 Server 返回真实回执后，运行才被标记为已接纳。</Notice>
-        </aside>
-      </div>
+          </>
+        }
+      >
+        <fieldset
+          disabled={frozen}
+          style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}
+        >
+          <h2>{steps[draft.step]}</h2>
+          {draft.step === 0 && (
+            <>
+              <div className="form-grid">
+                <Field label="运行名称">
+                  <input
+                    value={draft.name}
+                    maxLength={200}
+                    onChange={(e) =>
+                      setDraft((d) => ({ ...d, name: e.target.value }))
+                    }
+                  />
+                </Field>
+                <Field label="用途">
+                  <select
+                    value={textPart(config.purpose)}
+                    onChange={(e) => {
+                      const purpose = e.target.value;
+                      apply({
+                        ...config,
+                        purpose,
+                        scoring: { enabled: purpose === "evaluation" },
+                      });
+                    }}
+                  >
+                    <option value="evaluation">评测</option>
+                    <option value="trajectory_collection">轨迹采集</option>
+                  </select>
+                </Field>
+              </div>
+              <h3>数据集</h3>
+              <SearchBox
+                value={query}
+                onChange={(value) => {
+                  setQuery(value);
+                  setOffset(0);
+                }}
+                placeholder="搜索数据集"
+              />
+              {catalogError && <Notice tone="red">{catalogError}</Notice>}
+              {catalog && (
+                <>
+                  <Field label="数据集版本与划分">
+                    <select
+                      aria-label="数据集版本与划分"
+                      value={selectedDataset.id ? selectedKey : ""}
+                      onChange={(e) => {
+                        const item = catalog.datasets.find(
+                          (item) =>
+                            api.datasetKey(item.dataset) === e.target.value,
+                        );
+                        if (item) void selectDataset(item);
+                      }}
+                    >
+                      <option value="">请选择已发布版本</option>
+                      {selectedDataset.id &&
+                        !catalog.datasets.some(
+                          (item) =>
+                            api.datasetKey(item.dataset) === selectedKey,
+                        ) && (
+                          <option value={selectedKey}>
+                            配置指定：{selectedDataset.id} ·{" "}
+                            {selectedDataset.revision}（提交前由 Hub 校验）
+                          </option>
+                        )}
+                      {catalog.datasets.map((item) => (
+                        <option
+                          key={api.datasetKey(item.dataset)}
+                          value={api.datasetKey(item.dataset)}
+                        >
+                          {item.dataset.id} · {item.dataset.split}
+                          {item.dataset.subset
+                            ? "/" + item.dataset.subset
+                            : ""}{" "}
+                          · {item.dataset.revision}（{item.sample_count} 条）
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <div className="form-pagination">
+                    <span>本页 {catalog.datasets.length} 个版本</span>
+                    <div className="form-actions">
+                      <Button
+                        disabled={offset === 0}
+                        onClick={() => setOffset(Math.max(0, offset - 20))}
+                      >
+                        上一页数据
+                      </Button>
+                      <Button
+                        disabled={catalog.next_offset === undefined}
+                        onClick={() => setOffset(catalog.next_offset!)}
+                      >
+                        下一页数据
+                      </Button>
+                    </div>
+                  </div>
+                </>
+              )}
+              {textPart(dataset.id) && (
+                <Notice>
+                  当前选择：{textPart(dataset.id) || "未选择"} ·{" "}
+                  {textPart(dataset.revision)} · {textPart(dataset.split)}
+                </Notice>
+              )}
+              <Field
+                label="样本 ID（每行一个）"
+                hint="留空读取完整划分；填写时按固定版本中的真实 sample_id 选择。"
+              >
+                <textarea
+                  value={
+                    Array.isArray(dataset.sample_ids)
+                      ? dataset.sample_ids.join("\n")
+                      : ""
+                  }
+                  onChange={(e) => {
+                    const next = { ...dataset };
+                    const ids = e.target.value
+                      .split("\n")
+                      .map((s) => s.trim())
+                      .filter(Boolean);
+                    if (ids.length) next.sample_ids = ids;
+                    else delete next.sample_ids;
+                    setPart("dataset", next);
+                  }}
+                />
+              </Field>
+            </>
+          )}
+          {draft.step === 1 && (
+            <>
+              <PackagePicker
+                label="选择智能体发布"
+                defaultId={textPart(objectPart(agent.implementation).id)}
+                disabled={frozen}
+                onSelect={(component, manifest) => {
+                  if (!textPart(objectPart(manifest.entrypoints).agent))
+                    throw new Error("该发布未声明 agent 角色。");
+                  setPart("agent", {
+                    implementation: { ...component },
+                    config: {},
+                  });
+                }}
+              />
+              <ConfigEditor
+                value={agent}
+                path="agent"
+                onChange={(value: Json) => setPart("agent", value)}
+              />
+              <PackagePicker
+                label="选择工具包发布"
+                role="tools"
+                defaultId="tools/"
+                disabled={frozen}
+                onSelect={(component, manifest) => {
+                  if (
+                    !Array.isArray(manifest.provided_tools) ||
+                    !manifest.provided_tools.length
+                  )
+                    throw new Error("该发布未提供工具。");
+                  setToolPackage(component);
+                  setProvidedTools(manifest.provided_tools.map(objectPart));
+                }}
+              />
+              <Field
+                label="包内工具名称"
+                hint={
+                  toolPackage
+                    ? `${toolPackage.id} @ ${toolPackage.version}`
+                    : "先选择真实工具包，再输入其中的工具名称。"
+                }
+              >
+                <input
+                  value={toolName}
+                  onChange={(e) => setToolName(e.target.value)}
+                />
+              </Field>
+              <Button
+                disabled={
+                  !toolPackage || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(toolName)
+                }
+                onClick={() => {
+                  if (!toolPackage) return;
+                  const tools = Array.isArray(config.tools) ? config.tools : [];
+                  if (
+                    tools.some((tool) => objectPart(tool).name === toolName)
+                  ) {
+                    setError("工具名称重复。");
+                    return;
+                  }
+                  const tool = providedTools.find(
+                    (item) =>
+                      objectPart(item.implementation).id ===
+                      `${toolPackage.id}/tools/${toolName}`,
+                  );
+                  if (!tool) {
+                    setError("该发布没有声明这个工具名称。");
+                    return;
+                  }
+                  setPart("tools", [
+                    ...tools,
+                    {
+                      name: toolName,
+                      implementation: {
+                        ...objectPart(tool.implementation),
+                        digest: toolPackage.digest,
+                      },
+                      config: {},
+                    },
+                  ]);
+                  setToolName("");
+                }}
+              >
+                <Plus size={15} />
+                添加工具
+              </Button>
+              <ConfigEditor
+                value={config.tools}
+                path="tools"
+                onChange={(value: Json) => setPart("tools", value)}
+              />
+            </>
+          )}
+          {draft.step === 2 && (
+            <>
+              <CredentialRegistration
+                onRegistered={(reference) =>
+                  setPart("model", { ...model, credential_ref: reference })
+                }
+              />
+              <ConfigEditor
+                value={model}
+                path="model"
+                onChange={(value: Json) => setPart("model", value)}
+              />
+              <ConfigEditor
+                value={config.scoring}
+                path="scoring"
+                onChange={(value: Json) => setPart("scoring", value)}
+              />
+            </>
+          )}
+          {draft.step === 3 && (
+            <>
+              {["backend", "limits", "retry"].map((key) => (
+                <ConfigEditor
+                  key={key}
+                  value={config[key]}
+                  path={key}
+                  onChange={(value: Json) => setPart(key, value)}
+                />
+              ))}
+              <ConfigEditor
+                value={config.trajectory_retention_days}
+                path="trajectory_retention_days"
+                onChange={(value: Json) =>
+                  setPart("trajectory_retention_days", value)
+                }
+              />
+            </>
+          )}
+          {draft.step === 4 && (
+            <>
+              <YamlView value={config} name="run.yaml" />
+              <Notice>校验通过后，点击下方创建按钮提交任务。</Notice>
+              <Button disabled={validating} onClick={() => void check()}>
+                {validating ? "校验中…" : "校验配置与发布版本"}
+              </Button>
+              {validated === signature && (
+                <Notice tone="green">配置已通过后端校验。</Notice>
+              )}
+            </>
+          )}
+        </fieldset>
+      </RunCreationLayout>
       {yaml && (
         <Modal wide title="运行配置" onClose={() => setYaml(false)}>
-          <YamlView value={config} name="run.yaml" editable onApply={apply} />
+          <YamlView
+            value={config}
+            name="run.yaml"
+            editable
+            disabled={frozen}
+            applyLabel="确认并返回"
+            onApply={(value) => {
+              try {
+                checkedConfig(value);
+                apply(value);
+                setYaml(false);
+              } catch (e) {
+                setError(message(e));
+                return false;
+              }
+            }}
+          />
         </Modal>
       )}
+    </div>
+  );
+}
+
+export function RunProgressOverview({ status }: { status: RunStatus }) {
+  const progress = api.runProgress(status),
+    counts = new Map(
+      status.counts.map((entry) => [entry.state, entry.episode_count]),
+    ),
+    count = (state: api.RunState) => counts.get(state) || 0,
+    cancelling = count("cancel_requested");
+  return (
+    <>
+      <Panel
+        title="流程进度"
+        extra={
+          <div className="run-progress-total">
+            <Badge value={progress.state} />
+            <span>
+              总 Episode <b>{progress.total}</b>
+            </span>
+          </div>
+        }
+      >
+        <div className="run-phase-grid">
+          <Metric
+            label="排队"
+            value={count("queued")}
+            sub="Server 等待分配 Worker"
+          />
+          <ArrowRight
+            className="run-phase-arrow"
+            size={20}
+            aria-hidden="true"
+          />
+          <Metric
+            label="已派发"
+            value={count("dispatched") + cancelling}
+            sub={
+              <>
+                {"Server 已分配 Worker"}
+                {cancelling > 0 && (
+                  <span className="run-cancelling">
+                    其中取消中 {cancelling}
+                  </span>
+                )}
+              </>
+            }
+          />
+          <ArrowRight
+            className="run-phase-arrow"
+            size={20}
+            aria-hidden="true"
+          />
+          <Metric
+            label="执行结束"
+            value={progress.ended}
+            sub="结束结果在下方分别统计"
+          />
+        </div>
+      </Panel>
+      <Panel title="结束结果">
+        <div className="metrics four run-outcomes">
+          <Metric
+            label="正常完成"
+            value={count("completed")}
+            sub="执行完成，评分另行查看"
+          />
+          <Metric label="执行失败" value={count("failed")} />
+          <Metric label="超时" value={count("timeout")} />
+          <Metric label="已取消" value={count("cancelled")} />
+        </div>
+      </Panel>
     </>
   );
 }
@@ -1075,6 +1094,13 @@ export function RunDetail({ id }: { id: string }) {
     };
   }, [id, cursor, revision]);
   const progress = status && api.runProgress(status);
+  const scored = events.filter(
+      ({ result }) => result.score?.status === "ok",
+    ).length,
+    scoreErrors = events.filter(
+      ({ result }) => result.score && result.score.status !== "ok",
+    ).length,
+    unscored = events.filter(({ result }) => !result.score).length;
   return (
     <>
       <button className="back" onClick={() => go("/runs")}>
@@ -1109,22 +1135,7 @@ export function RunDetail({ id }: { id: string }) {
         </Notice>
       )}
       {notice && <Notice tone="orange">{notice}</Notice>}
-      {progress && (
-        <div className="metrics four">
-          <Metric label="状态" value={<Badge value={progress.state} />} />
-          <Metric label="总 Episode" value={progress.total} />
-          <Metric
-            label="已结束"
-            value={progress.ended}
-            sub="包含失败、超时与取消"
-          />
-          <Metric
-            label="未结束"
-            value={progress.active}
-            sub="排队、派发和取消中的任务"
-          />
-        </div>
-      )}
+      {status && <RunProgressOverview status={status} />}
       <Tabs
         value={tab}
         onChange={setTab}
@@ -1137,9 +1148,7 @@ export function RunDetail({ id }: { id: string }) {
       {tab === "config" && (
         <Panel>
           {configError && (
-            <Notice tone="red">
-              配置查询失败：{configError} 此功能要求 Server 支持 GetRunSpec。
-            </Notice>
+            <Notice tone="red">配置查询失败：{configError}</Notice>
           )}
           {configuration && (
             <YamlView value={configuration.run_spec} name="resolved-run.yaml" />
@@ -1147,10 +1156,22 @@ export function RunDetail({ id }: { id: string }) {
         </Panel>
       )}
       {tab === "results" && (
-        <Panel>
+        <Panel title="样本与评分结果">
           {resultError && (
             <Notice tone="red">{resultError} 已展示内容可能尚未更新。</Notice>
           )}
+          <div className="run-score-summary">
+            <span>当前页 {events.length} 条结果</span>
+            <span>
+              正常评分 <b>{scored}</b>
+            </span>
+            <span>
+              评分异常 <b>{scoreErrors}</b>
+            </span>
+            <span>
+              未评分 <b>{unscored}</b>
+            </span>
+          </div>
           <div className="table-wrap">
             <table>
               <thead>
@@ -1175,10 +1196,22 @@ export function RunDetail({ id }: { id: string }) {
                       <Badge value={result.execution_status} />
                     </td>
                     <td>
-                      {result.score?.status === "ok" &&
-                      result.score.reward !== undefined
-                        ? result.score.reward
-                        : result.score?.status || "未评分"}
+                      {result.score?.status === "ok" ? (
+                        <>
+                          {result.score.success === undefined
+                            ? "已评分"
+                            : result.score.success
+                              ? "通过"
+                              : "未通过"}
+                          {result.score.reward !== undefined && (
+                            <small> · reward {result.score.reward}</small>
+                          )}
+                        </>
+                      ) : result.score ? (
+                        "评分异常"
+                      ) : (
+                        "未评分"
+                      )}
                     </td>
                     <td>
                       {new Date(result.finished_at_ms).toLocaleString("zh-CN")}
@@ -1229,47 +1262,54 @@ export function RunDetail({ id }: { id: string }) {
         </Panel>
       )}
       {tab === "export" && (
-        <Panel title="导出当前结果快照">
-          <Notice>
-            通过现有导出器读取真实结果、轨迹和附件。进行中的任务之后可能产生更多结果；部分失败会记录在
-            index.json。
-          </Notice>
-          <Field label="包括授权附件">
-            <input
-              type="checkbox"
-              checked={attachments}
-              disabled={busy}
-              onChange={(e) => setAttachments(e.target.checked)}
-            />
-          </Field>
-          <Button
-            disabled={busy || !status}
-            onClick={async () => {
-              setBusy(true);
-              setNotice("");
-              try {
-                const exported = await api.exportRun(id, attachments);
-                const url = URL.createObjectURL(exported.blob),
-                  link = document.createElement("a");
-                link.href = url;
-                link.download = "uenv-results.zip";
-                link.click();
-                setTimeout(() => URL.revokeObjectURL(url), 1000);
-                setNotice(
-                  exported.partial
-                    ? "导出包含失败或不完整项，请查看 index.json；不是全部成功。"
-                    : "本次读取的结果已导出。运行中的后续结果不在此快照中。",
-                );
-              } catch (e) {
-                setNotice(message(e));
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            <Download size={15} />
-            {busy ? "正在导出…" : "导出 ZIP"}
-          </Button>
+        <Panel title="下载运行结果">
+          <div className="padded">
+            <p>打包下载本次运行已保存的样本结果、评分和交互轨迹。</p>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={attachments}
+                disabled={busy}
+                onChange={(e) => setAttachments(e.target.checked)}
+              />
+              <span>包含结果和轨迹引用的附件</span>
+            </label>
+            <div className="actions">
+              <Button
+                variant="primary"
+                disabled={busy || !status}
+                onClick={async () => {
+                  setBusy(true);
+                  setNotice("");
+                  try {
+                    const exported = await api.exportRun(id, attachments);
+                    const url = URL.createObjectURL(exported.blob),
+                      link = document.createElement("a");
+                    link.href = url;
+                    link.download = "uenv-results.zip";
+                    link.click();
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    setNotice(
+                      exported.partial
+                        ? "ZIP 已下载，部分轨迹或附件不完整，请查看 ZIP 内的 index.json。"
+                        : "ZIP 已下载。运行中后续产生的结果不在本次文件中。",
+                    );
+                  } catch (e) {
+                    setNotice(message(e));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                <Download size={15} />
+                {busy ? "正在打包…" : "下载 ZIP"}
+              </Button>
+            </div>
+            <Notice>
+              运行中导出只包含读取时已有的结果。不完整或读取失败的项目会记录在
+              ZIP 内的 index.json 中。
+            </Notice>
+          </div>
         </Panel>
       )}
       {confirm && (
@@ -1373,9 +1413,7 @@ export function Episode({ runId, id }: { runId: string; id: string }) {
         </Panel>
       )}
       {result && !result.trajectory_ref && (
-        <Notice>
-          此结果未保存轨迹文件（例如排队阶段取消或超时）；页面不会生成替代轨迹。
-        </Notice>
+        <Notice>此结果没有轨迹文件。</Notice>
       )}
       {traceError && (
         <Notice tone="red">

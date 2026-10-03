@@ -7,11 +7,13 @@ hydra:
   searchpath: [pkg://verl.trainer.config]
 
 data:
+  apply_chat_template_kwargs: {}  # Model template options; native token-record format remains fixed.
   train_files: [./training-input/samples.jsonl]
-  val_files: [./training-input/samples.jsonl]  # Replace with held-out data before enabling validation.
+  val_files: [./validation-input/samples.jsonl]  # Prepare disjoint held-out samples; native VeRL requires a nonempty loader.
   train_batch_size: 8
   max_prompt_length: 2048
   max_response_length: 1024
+  seed: 1
   custom_cls:
     path: pkg://uenv.bridge.integrations.verl.dataset
     name: UEnvDataset
@@ -19,12 +21,23 @@ data:
 actor_rollout_ref:
   model:
     path: ???  # Model directory accessible on every VeRL GPU node.
+    lora_rank: 0  # 0 keeps full-parameter training; positive values select native PEFT LoRA.
+    lora_alpha: 16
+    target_modules: [q_proj, k_proj, v_proj, o_proj]  # For LoRA, select projections supported by both engines.
   actor:
+    strategy: fsdp  # Select fsdp2 explicitly in a validated FSDP2 environment.
     fsdp_config:
       param_offload: true  # Restore parameters to GPU after native rollout weight synchronization.
+      optimizer_offload: false  # Enable only with a CPU-memory budget for optimizer states.
+      offload_policy: false  # FSDP2 CPU offload policy; validate framework and host-memory capacity.
     ppo_mini_batch_size: 8
     ppo_micro_batch_size_per_gpu: 1
+    checkpoint:
+      save_lora_only: false  # Native adapter-only model state; optimizer and RNG remain saved.
     use_kl_loss: false
+    entropy_coeff: 0.0
+    optim:
+      lr: 1.0e-6
   rollout:
     name: vllm
     mode: async  # Model serving mode; the trainer remains synchronous.
@@ -33,8 +46,14 @@ actor_rollout_ref:
     top_p: 1.0
     top_k: -1
     calculate_log_probs: true
+    multi_turn:
+      enable: false  # UEnv owns tools; this integration still allows only one generation.
+      format: hermes  # Native tool-response parser; use qwen3_coder for Qwen XML tools.
     log_prob_micro_batch_size_per_gpu: 1
     tensor_model_parallel_size: 1
+    gpu_memory_utilization: 0.35
+    enforce_eager: true
+    max_num_seqs: 1024  # Bound concurrent sequences for large models after sizing KV and state caches.
     val_kwargs:
       temperature: 1.0
       top_p: 1.0
@@ -55,6 +74,11 @@ trainer:
   nnodes: 1
   n_gpus_per_node: 1
   total_epochs: 1
+  total_training_steps: null  # Set a step budget for a bounded training experiment.
+  resume_mode: auto
+  resume_from_path: null  # Explicit native checkpoint path when resume_mode is resume_path.
+  max_actor_ckpt_to_keep: 2
+  max_critic_ckpt_to_keep: 2
   val_before_train: false
   test_freq: -1
   save_freq: 10

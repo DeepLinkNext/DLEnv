@@ -28,6 +28,15 @@ def main(argv=None):
     prepare = training_ops.add_parser("prepare", help="Export selected Hub samples without running a model")
     prepare.add_argument("--run", required=True, type=Path)
     prepare.add_argument("--output", required=True, type=Path)
+    start = training_ops.add_parser("start", help="Create a managed training job through the configured gateway")
+    start.add_argument("--id", required=True)
+    start.add_argument("--run", required=True, type=Path)
+    start.add_argument("--trainer", required=True, type=Path)
+    start.add_argument("--mode", choices=["sync", "async"], default="sync")
+    start.add_argument("--name", default="")
+    migrate = training_ops.add_parser("migrate", help="Verify a completed historical training and its sampling links")
+    migrate.add_argument("--id", required=True)
+    migrate.add_argument("--apply", action="store_true", help="Apply verified associations; default is read-only preview")
     config = commands.add_parser("config", help="Validate or export public YAML/full RunSpec without submission")
     config_ops = config.add_subparsers(dest="operation", required=True)
     for operation in ("validate", "export"):
@@ -147,6 +156,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.config = selected.config
     if args.command == "training":
+        if args.operation in {"start", "migrate"}:
+            from .management_gateway import ManagementGatewayClient
+            from uenv.sdk.package_loader import load_yaml
+            connection = load_client_settings(args.config)
+            manager = ManagementGatewayClient(connection.management, token_file=connection.management_token_file)
+            if args.operation == "migrate":
+                result = manager.request("/management/migrate-training", {"training_id": args.id, "apply": args.apply})
+            else:
+                result = manager.create_training(args.id, load_yaml(args.run), load_yaml(args.trainer), mode=args.mode, name=args.name)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         from .training_data import prepare_training
         print(json.dumps(prepare_training(args.run, args.output, config=args.config), ensure_ascii=False))
         return 0
