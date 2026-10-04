@@ -85,8 +85,9 @@ class WorkspaceToolsTests(unittest.TestCase):
         path.write_bytes(b"value = 1\nvalue = 1\n")
         original = path.read_bytes()
         for old in ("", "missing", "value = 1"):
-            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "EDIT_REQUIRES_"):
-                self.execute("edit_file", path="source.py", old_text=old, new_text="changed")
+            with self.subTest(old=old):
+                feedback = self.execute("edit_file", path="source.py", old_text=old, new_text="changed")
+                self.assertIn("EDIT_REQUIRES_", feedback.content[0]["text"])
             self.assertEqual(path.read_bytes(), original)
 
     def test_git_generates_applicable_patch_from_actual_edits(self):
@@ -153,9 +154,11 @@ class WorkspaceToolsTests(unittest.TestCase):
         path.write_bytes(b"same\nsame\n")
         self.context.artifacts = Mock()
         for old in ("", "missing", "same"):
-            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "EDIT_REQUIRES_"):
-                self.execute("edit_file_and_export_git_diff", cwd=".", path="source.py",
-                             old_text=old, new_text="different")
+            with self.subTest(old=old):
+                feedback = self.execute("edit_file_and_export_git_diff", cwd=".", path="source.py",
+                                        old_text=old, new_text="different")
+                self.assertIn("EDIT_REQUIRES_", feedback.content[0]["text"])
+                self.assertFalse(any(item["kind"] == "artifact" for item in feedback.content))
             self.assertEqual(path.read_bytes(), b"same\nsame\n")
         self.context.artifacts.put_bytes.assert_not_called()
 

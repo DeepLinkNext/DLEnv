@@ -66,18 +66,20 @@ def edit_file(path: str, old_text: str, new_text: str, *, context) -> Observatio
     """Replace exactly one occurrence of old_text in an existing UTF-8 file.
 
     Copy old_text verbatim from the source, including indentation and newlines.
-    Empty, missing or ambiguous matches fail without changing the file.
+    Empty, missing or ambiguous matches return feedback without changing the file.
     """
-    _edit_file(path, old_text, new_text, context)
+    feedback = _edit_file(path, old_text, new_text, context)
+    if feedback is not None:
+        return Observation(feedback)
     return Observation("File edited successfully.")
 
 
 def _edit_file(path, old_text, new_text, context):
     if not old_text:
-        raise ValueError("EDIT_REQUIRES_NONEMPTY_MATCH")
+        return "EDIT_REQUIRES_NONEMPTY_MATCH: Supply a nonempty exact source fragment; no file was changed."
     original = context.workspace.read_file(path).decode("utf-8")
     if original.count(old_text) != 1:
-        raise ValueError("EDIT_REQUIRES_UNIQUE_MATCH")
+        return "EDIT_REQUIRES_UNIQUE_MATCH: The source fragment must occur exactly once; no file was changed."
     context.workspace.write_file(path, original.replace(old_text, new_text, 1).encode("utf-8"))
 
 
@@ -123,8 +125,10 @@ def edit_file_and_export_git_diff(
     to the workspace root; cwd is the Git repository within that workspace.
     Git generates hunk counts from the real edit, including other tracked edits
     already in that repository. No model-written diff is accepted or repaired.
-    Invalid matches fail without writing or exporting. If export fails after
+    Invalid matches return feedback without writing or exporting. If export fails after
     editing, the edit remains and the call fails without a patch artifact.
     """
-    _edit_file(path, old_text, new_text, context)
+    feedback = _edit_file(path, old_text, new_text, context)
+    if feedback is not None:
+        return Observation(feedback)
     return _export_git_diff(cwd, context)
