@@ -373,6 +373,16 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             raise ValueError("Invalid pagination")
         return value
 
+    async def dataset_directory(request):
+        query_fields(request, {"id", "search", "offset", "limit"})
+        query = {"search": request.query.get("search", ""),
+                 "offset": page_number(request, "offset", 0),
+                 "limit": page_number(request, "limit", 20, 100)}
+        if "id" in request.query:
+            query["id"] = request.query["id"]
+        registry.validate("HubDatasetQuery", query)
+        return web.json_response(await invoke_hub(lambda client: client.dataset_directory(**query)))
+
     async def datasets(request):
         query_fields(request, {"id", "search", "offset", "limit"})
         query = {"search": request.query.get("search", ""),
@@ -1259,6 +1269,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     app.router.add_get("/", static)
     app.router.add_get("/assets/{name}", static)
     app.router.add_get("/api/datasets", datasets)
+    app.router.add_get("/api/datasets/catalog", dataset_directory)
     app.router.add_get("/api/releases", releases)
     app.router.add_post("/api/datasets/resolve", dataset_manifest)
     app.router.add_post("/api/datasets/samples", dataset_samples)

@@ -398,7 +398,7 @@ export function ResourceDelivery({
                   </select>
                 </Field>
               )}
-              {data && <YamlView value={data} name="dataset-reference.yaml" />}
+              {data && <p>数据：{data.id} · 版本：<code>{data.revision}</code> · 划分：{data.split} · 子集：{data.subset || "全部"}</p>}
             </div>
           </Panel>
         )}

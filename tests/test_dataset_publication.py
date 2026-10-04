@@ -24,6 +24,11 @@ class RecordingHub:
         self.blobs = {}
         self.manifest = None
 
+    def declare_data_publication(self, component, partitions):
+        self.events.append("declare")
+        self.declaration = {"dataset_package": component, "partitions": partitions}
+        return self.declaration
+
     def publish_package(self, directory, component):
         self.events.append("package")
         verify_release(directory, component)
@@ -83,6 +88,9 @@ class DatasetPublicationTests(unittest.TestCase):
             self.assertEqual(first,second)
             self.assertNotIn("package",hub.events)
             self.assertEqual(hub.events.count("manifest"),2)
+            self.assertEqual(hub.events[0], "declare")
+            self.assertEqual(hub.events.count("declare"), 2)
+            self.assertEqual(hub.declaration["partitions"], [self.dataset])
             self.assertEqual(first[0]["data"]["dataset"],self.dataset)
             different={**component,"digest":"sha256:"+"f"*64}
             before=len(hub.events)

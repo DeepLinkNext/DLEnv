@@ -109,6 +109,9 @@ class DataPreparation(unittest.TestCase):
             ).read_text()
         )
         run = batch["run_spec"]
+        # This test uses the current author package, not the historical fixture build.
+        run["dataset_package"] = {**run["dataset_package"], **{
+            key:self.package["declaration"][key] for key in ("id","version")}}
         with UEnvClient("http://127.0.0.1:1", registry=self.registry) as client:
             normalized = self.prepare()
             from tests.dataset_fixtures import install_samples

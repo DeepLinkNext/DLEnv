@@ -30,6 +30,37 @@ HUB_BINARY = (
     os.environ.get("UENV_HUB_TEST"), "Requires built isolated Hub binary"
 )
 class HubIntegrationTests(unittest.TestCase):
+    def test_declared_directory_completes_without_rewriting_legacy_or_merging_data_ids(self):
+        from uenv.sdk.data_preparation import sample_entry
+        identity = {**self.dataset, "id":"publication-directory", "revision":"same-revision"}
+        refs = [{**identity,"split":split} for split in ("train","test")]
+        self.hub.declare_data_publication(self.component,refs)
+        page=self.hub.dataset_directory(id=identity["id"])
+        self.assertEqual(page["versions"][0]["publication_status"],"publishing")
+        self.assertEqual(page["versions"][0]["partitions"],[])
+        for i,ref in enumerate(refs):
+            rows=list(normalize_rows(self.package,ref,[{"id":"a","question":"2 + 3?","answer":"#### 5"}]))
+            source=self.directory/f"directory-{i}.jsonl"
+            source.write_bytes(b"".join(canonical_bytes(row)+b"\n" for row in rows))
+            index=self.directory/f"directory-index-{i}.json"
+            index.write_bytes(canonical_bytes({"samples":[sample_entry(row) for row in rows]}))
+            self.hub.publish_data(ref,[source],schemas=self.schemas,dataset_package=self.component,execution_index=index)
+            if i==0:
+                self.assertEqual(self.hub.list_datasets(id=identity["id"])["datasets"],[])
+                with self.assertRaises(ValueError):self.hub.data(ref)
+                # Lost reply/retry retains the original immutable declaration.
+                self.hub.declare_data_publication(self.component,refs)
+        page=self.hub.dataset_directory(id=identity["id"])
+        self.assertEqual(page["versions"][0]["publication_status"],"complete")
+        self.assertEqual(page["versions"][0]["expected_partitions"],2)
+        self.assertEqual(len(self.hub.list_datasets(id=identity["id"])["datasets"]),2)
+        for ref in refs:self.assertEqual(len(self.hub.samples(ref,limit=20)),1)
+        self.assertEqual(self.hub.dataset_directory(id=self.dataset["id"])["versions"][0]["publication_status"],"legacy_unknown")
+        ids=[row["id"] for row in self.hub.dataset_directory()["datasets"]]
+        self.assertIn(identity["id"],ids);self.assertIn(self.dataset["id"],ids)
+        with self.assertRaises(ValueError):self.hub.declare_data_publication(self.component,[refs[0]])
+        with self.assertRaises(ValueError):self.hub.declare_data_publication({**self.component,"digest":"sha256:"+"f"*64},refs)
+
     def test_large_resource_streams_and_reuses_the_shared_file_cache(self):
         from uenv.sdk.package_release import _file_digest
         large = self.directory / "large-resource.bin"

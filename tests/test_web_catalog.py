@@ -37,6 +37,20 @@ class WebCatalogTests(unittest.IsolatedAsyncioTestCase):
         await self.http.start_server()
         self.addAsyncCleanup(self.http.close)
 
+    async def test_directory_is_bounded_and_versions_use_exact_data_id(self):
+        for query, result, expected in [
+            ("search=needle&offset=20&limit=20", {"datasets":[]}, {"search":"needle","offset":20,"limit":20}),
+            ("id=data%2Fx&offset=0&limit=20", {"versions":[]}, {"id":"data/x","search":"","offset":0,"limit":20})]:
+            self.hub.dataset_directory.return_value = result
+            response = await self.http.get("/api/datasets/catalog?" + query)
+            self.assertEqual(response.status,200)
+            self.assertEqual(await response.json(),result)
+            self.hub.dataset_directory.assert_called_with(**expected)
+        self.hub.list_datasets.assert_not_called()
+        self.hub.data.assert_not_called()
+        for query in ("limit=101", "offset=-1", "id=a&id=b", "unknown=1"):
+            self.assertEqual((await self.http.get("/api/datasets/catalog?"+query)).status,400)
+
     async def test_dataset_query_preserves_selection_and_cursor(self):
         page = {"datasets": [{"dataset": DATASET, "sample_count": 3}], "next_offset": 3}
         self.hub.list_datasets.return_value = page

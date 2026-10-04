@@ -102,3 +102,35 @@ message HubPackageListQuery {
   optional int64 offset = 3 [(required) = true, (field_rule) = "{\"minimum\":0,\"maximum\":9223372036854775807,\"description\":\"【功能：Hub 组件目录】分页起点\"}"];
   optional int64 limit = 4 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":100,\"description\":\"【功能：Hub 组件目录】有界页大小\"}"];
 }
+
+
+// A publication declaration covers every partition of the existing data revision.
+message HubDataPublication {
+  option (message_rule) = "{\"description\":\"【功能：数据发布划分声明】沿用数据身份与 revision，不另设版本号。\",\"additionalProperties\":false}";
+  optional ResolvedComponent dataset_package = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：绑定的固定代码包】\"}"];
+  repeated DatasetRef partitions = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：同一数据版本的划分与子集】\",\"minItems\":1,\"maxItems\":10000,\"uniqueItems\":true}"];
+}
+message HubDatasetCatalogEntry {
+  option (message_rule) = "{\"description\":\"【功能：数据目录条目】沿用数据身份与 revision，不另设版本号。\",\"additionalProperties\":false}";
+  optional string id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：数据 ID】\"}"];
+  optional int64 version_count = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：已登记的数据版本数】\",\"minimum\":1}"];
+}
+message HubDatasetCatalogPage {
+  option (message_rule) = "{\"description\":\"【功能：数据目录分页】沿用数据身份与 revision，不另设版本号。\",\"additionalProperties\":false}";
+  repeated HubDatasetCatalogEntry datasets = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：当前页的数据目录】\"}"];
+  optional int64 next_offset = 2 [(field_rule) = "{\"description\":\"【功能：后续页起点】\"}"];
+}
+message HubDatasetVersion {
+  option (message_rule) = "{\"description\":\"【功能：数据版本摘要】沿用数据身份与 revision，不另设版本号。\",\"additionalProperties\":false}";
+  optional string id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：数据 ID】\"}"];
+  optional string revision = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据 revision】\"}"];
+  optional ResolvedComponent dataset_package = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：绑定的固定代码包】\"}"];
+  optional string publication_status = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：划分发布完整性】\",\"enum\":[\"complete\",\"publishing\",\"legacy_unknown\"]}"];
+  optional int64 expected_partitions = 5 [(field_rule) = "{\"description\":\"【功能：声明的划分总数】\",\"minimum\":1}"];
+  repeated HubDatasetSummary partitions = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：同一数据版本的划分与子集】\"}"];
+}
+message HubDatasetVersionPage {
+  option (message_rule) = "{\"description\":\"【功能：数据版本分页】沿用数据身份与 revision，不另设版本号。\",\"additionalProperties\":false}";
+  repeated HubDatasetVersion versions = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：当前页的数据版本】\"}"];
+  optional int64 next_offset = 2 [(field_rule) = "{\"description\":\"【功能：后续页起点】\"}"];
+}

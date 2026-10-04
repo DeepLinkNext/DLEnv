@@ -265,6 +265,113 @@ export async function listDatasets(
     next_offset: cursor(page.next_offset, offset, datasets.length),
   };
 }
+export interface DatasetCatalogPage {
+  datasets: { id: string; version_count: number }[];
+  next_offset?: number;
+}
+export interface DatasetVersion {
+  id: string;
+  revision: string;
+  dataset_package: ResolvedComponent;
+  publication_status: "complete" | "publishing" | "legacy_unknown";
+  expected_partitions?: number;
+  partitions: DatasetSummary[];
+}
+export interface DatasetVersionPage {
+  versions: DatasetVersion[];
+  next_offset?: number;
+}
+export async function listDatasetCatalog(
+  search = "",
+  offset = 0,
+  signal?: AbortSignal,
+): Promise<DatasetCatalogPage> {
+  pagination(offset, 20);
+  const page = object(
+    await request(
+      "/datasets/catalog?" +
+        new URLSearchParams({ search, offset: String(offset), limit: "20" }),
+      signal,
+    ),
+  );
+  const datasets = array(page.datasets, (value) => {
+    const row = object(value);
+    return { id: text(row.id), version_count: integer(row.version_count, 1) };
+  });
+  if (
+    datasets.length > 20 ||
+    new Set(datasets.map((r) => r.id)).size !== datasets.length
+  )
+    return invalid();
+  return {
+    datasets,
+    next_offset: cursor(page.next_offset, offset, datasets.length),
+  };
+}
+export async function listDatasetVersions(
+  id: string,
+  offset = 0,
+  signal?: AbortSignal,
+): Promise<DatasetVersionPage> {
+  pagination(offset, 20);
+  const page = object(
+    await request(
+      "/datasets/catalog?" +
+        new URLSearchParams({ id, offset: String(offset), limit: "20" }),
+      signal,
+    ),
+  );
+  const versions = array(page.versions, (value) => {
+    const row = object(value);
+    const revision = text(row.revision);
+    const status = text(
+      row.publication_status,
+    ) as DatasetVersion["publication_status"];
+    if (
+      row.id !== id ||
+      !["complete", "publishing", "legacy_unknown"].includes(status)
+    )
+      return invalid();
+    const partitions = array(row.partitions, (value) => {
+      const part = object(value),
+        ref = dataset(part.dataset);
+      if (ref.id !== id || ref.revision !== revision) return invalid();
+      return { dataset: ref, sample_count: integer(part.sample_count) };
+    });
+    const expected =
+      row.expected_partitions === undefined
+        ? undefined
+        : integer(row.expected_partitions, 1);
+    if (
+      new Set(partitions.map((p) => datasetKey(p.dataset))).size !==
+        partitions.length ||
+      (status === "legacy_unknown"
+        ? expected !== undefined
+        : expected === undefined ||
+          (status === "complete"
+            ? partitions.length !== expected
+            : partitions.length >= expected))
+    )
+      return invalid();
+    return {
+      id,
+      revision,
+      dataset_package: component(row.dataset_package),
+      publication_status: status,
+      expected_partitions: expected,
+      partitions,
+    };
+  });
+  if (
+    versions.length > 20 ||
+    new Set(versions.map((v) => v.revision)).size !== versions.length
+  )
+    return invalid();
+  return {
+    versions,
+    next_offset: cursor(page.next_offset, offset, versions.length),
+  };
+}
 export async function getDatasetManifest(
   reference: DatasetRef,
   signal?: AbortSignal,

@@ -272,6 +272,44 @@ class HubClient:
         validate_dataset_releases([release])
         return release
 
+    def declare_data_publication(self, component, partitions):
+        declaration = {"dataset_package": component, "partitions": partitions}
+        self._registry.validate("HubDataPublication", declaration)
+        result = self._json("/data/publications", declaration)
+        self._registry.validate("HubDataPublication", result)
+        if result != declaration:
+            raise ValueError("Hub publication identity mismatch")
+        return result
+
+    def dataset_directory(self, *, id=None, search="", offset=0, limit=20):
+        query = dict(search=search, offset=offset, limit=limit)
+        if id is not None:
+            query["id"] = id
+        self._registry.validate("HubDatasetQuery", query)
+        result = self._json("/data/versions" if id is not None else "/data/catalog", query)
+        self._registry.validate("HubDatasetVersionPage" if id is not None else "HubDatasetCatalogPage", result)
+        rows = result["versions" if id is not None else "datasets"]
+        keys = [row["revision"] if id is not None else row["id"] for row in rows]
+        if len(rows) > limit or len(set(keys)) != len(keys) or ("next_offset" in result and (
+                not rows or result["next_offset"] != offset + len(rows))):
+            raise ValueError("Invalid Hub dataset directory page")
+        if id is not None:
+            for row in rows:
+                partitions = row["partitions"]
+                if row["id"] != id or any(p["dataset"]["id"] != id or
+                        p["dataset"]["revision"] != row["revision"] for p in partitions):
+                    raise ValueError("Hub dataset identity mismatch")
+                identities = [json.dumps(p["dataset"], sort_keys=True) for p in partitions]
+                if len(set(identities)) != len(identities):
+                    raise ValueError("Duplicate Hub partition")
+                expected = row.get("expected_partitions")
+                status = row["publication_status"]
+                if (status == "legacy_unknown" and expected is not None) or (status != "legacy_unknown" and (
+                        expected is None or (status == "complete" and len(partitions) != expected) or
+                        (status == "publishing" and len(partitions) >= expected))):
+                    raise ValueError("Invalid Hub publication completeness")
+        return result
+
     def list_datasets(self, *, id=None, search="", offset=0, limit=100):
         """Browse data versions and indexed counts without downloads."""
         query = dict(search=search, offset=offset, limit=limit)

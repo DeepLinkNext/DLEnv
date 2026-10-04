@@ -25,6 +25,9 @@ pub fn router(state: AppState) -> Router {
         .route("/packages/list", post(list_packages))
         .route("/releases/list", post(list_releases))
         .route("/data/list", post(list_datasets))
+        .route("/data/catalog", post(dataset_catalog))
+        .route("/data/versions", post(dataset_versions))
+        .route("/data/publications", post(declare_publication))
         .route("/packages/publish", post(publish_package))
         .route("/packages/resolve", post(package))
         .route("/data/publish", post(publish_data))
@@ -116,4 +119,14 @@ async fn file(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Resp
         Body::from_stream(ReaderStream::new(input)),
     )
         .into_response())
+}
+
+async fn dataset_catalog(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+    Ok(Json(s.registry.dataset_directory(&v, false).await?))
+}
+async fn dataset_versions(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+    Ok(Json(s.registry.dataset_directory(&v, true).await?))
+}
+async fn declare_publication(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+    Ok(Json(s.registry.declare_publication(&v).await?))
 }

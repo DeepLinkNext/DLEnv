@@ -1,8 +1,7 @@
 import { useEffect, useState } from "react";
-import { Plus, Copy } from "lucide-react";
+import { Plus } from "lucide-react";
 import * as api from "./api";
 import { go, number } from "./domain";
-import { useStore } from "./store";
 import { ResourceDelivery } from "./ResourceDelivery";
 import {
   Button,
@@ -14,17 +13,15 @@ import {
   Panel,
   SearchBox,
   Tabs,
-  YamlView,
 } from "./ui";
-import {
-  readDatasetCatalog,
-  readDatasetCategories,
-  saveDatasetCategories,
-  categoryLabels,
-  shortRevision,
-} from "./datasetCatalog";
-import type { DatasetGroup, DatasetCategory } from "./datasetCatalog";
 const message = (e: unknown) => (e instanceof Error ? e.message : "读取失败。");
+const shortRevision = (value: string) =>
+  value.replace(/^sha256:/, "").slice(0, 12);
+const statusLabels = {
+  complete: "发布完整",
+  publishing: "发布中",
+  legacy_unknown: "历史完整性未知",
+};
 
 export function DatasetDetail({ id }: { id: string }) {
   return (
@@ -45,76 +42,43 @@ export function DatasetBrowser({
   onImport: () => void;
 }) {
   const [search, setSearch] = useState(initialSearch);
-  const [catalog, setCatalog] = useState<DatasetGroup[]>();
+  const [offset, setOffset] = useState(0);
+  const [catalog, setCatalog] = useState<api.DatasetCatalogPage>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const [progress, setProgress] = useState("");
-  const [refreshKey, refresh] = useState(0);
-  const [page, setPage] = useState(0);
-  const [filter, setFilter] = useState("all");
-  const [categories, setCategories] = useState(readDatasetCategories);
+  const [attempt, refresh] = useState(0);
   const [selected, setSelected] = useState<string | undefined>(exactId);
-  const { notify } = useStore();
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
-    setProgress("");
     setError("");
-    readDatasetCatalog(controller.signal, (groups, resolved, total) => {
-      if (!controller.signal.aborted) {
-        setCatalog(groups);
-        setProgress(`正在整理版本：${resolved} / ${total}`);
-      }
-    })
-      .then((value) => {
-        if (!controller.signal.aborted) {
-          setCatalog(value);
-          setPage(0);
-        }
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted) setError(message(e));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [refreshKey]);
-  const categoryOf = (id: string): DatasetCategory =>
-    Object.prototype.hasOwnProperty.call(categories, id)
-      ? categories[id]
-      : "unclassified";
-  const visible = (catalog || []).filter(
-    (group) =>
-      (!exactId ||
-        group.id === exactId ||
-        group.versions.some((v) => v.id === exactId)) &&
-      [group.id, ...group.versions.map((v) => v.id)].some((id) =>
-        id.toLowerCase().includes(search.toLowerCase()),
-      ) &&
-      (filter === "all" ||
-        group.versions.some((v) => categoryOf(v.id) === filter)),
-  );
-  const pages = Math.max(1, Math.ceil(visible.length / 20));
-  const currentPage = Math.min(page, pages - 1);
-  const current = catalog?.find(
-    (group) =>
-      group.id === selected || group.versions.some((v) => v.id === selected),
-  );
-  function changeCategory(id: string, value: DatasetCategory) {
-    const next = { ...categories, [id]: value };
-    try {
-      saveDatasetCategories(next);
-      setCategories(next);
-    } catch {
-      notify("无法保存列表分类，请检查浏览器存储权限。");
-    }
-  }
+    const timer = setTimeout(() => {
+      api
+        .listDatasetCatalog(search, offset, controller.signal)
+        .then((page) => {
+          if (!controller.signal.aborted) setCatalog(page);
+        })
+        .catch((e) => {
+          if (!controller.signal.aborted) setError(message(e));
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setLoading(false);
+        });
+    }, 200);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [search, offset, attempt]);
+  const changePage = (value: number) => {
+    setCatalog(undefined);
+    setOffset(value);
+  };
   return (
     <>
       <PageHead
         title="数据集"
-        description="选择数据集，再查看版本、划分与样本。"
+        description="按数据名称浏览；每个发布版本固定样本内容和代码包。"
         actions={
           <>
             <Button onClick={onImport}>导入数据</Button>
@@ -129,34 +93,20 @@ export function DatasetBrowser({
         }
       />
       <Panel>
-        <div className="table-toolbar dataset-toolbar">
+        <div className="table-toolbar">
           <SearchBox
             value={search}
             onChange={(value) => {
               setSearch(value);
-              setPage(0);
+              setOffset(0);
+              setCatalog(undefined);
             }}
-            placeholder="搜索数据集名称"
+            placeholder="搜索数据名称（数据 ID）"
           />
-          <select
-            aria-label="列表分类"
-            value={filter}
-            onChange={(e) => {
-              setFilter(e.target.value);
-              setPage(0);
-            }}
-          >
-            <option value="all">全部分类</option>
-            {Object.entries(categoryLabels).map(([key, label]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
-          </select>
         </div>
         {loading && (
           <p className="padded" role="status">
-            {progress || (catalog ? "正在刷新目录…" : "正在读取数据集目录…")}
+            {catalog ? "正在刷新当前页…" : "正在读取当前页…"}
           </p>
         )}
         {error && (
@@ -171,63 +121,44 @@ export function DatasetBrowser({
               <table aria-label="Hub 数据集">
                 <thead>
                   <tr>
-                    <th>数据集</th>
-                    <th>版本</th>
-                    <th>可用划分</th>
-                    <th>列表分类</th>
+                    <th>数据名称 / ID</th>
+                    <th>发布版本数</th>
                     <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {visible
-                    .slice(currentPage * 20, currentPage * 20 + 20)
-                    .map((group) => (
-                      <tr key={group.id}>
-                        <td>
-                          <strong>{group.id.replace(/^datasets\//, "")}</strong>
-                        </td>
-                        <td>{group.versions.length} 个发布版本</td>
-                        <td>
-                          <div className="dataset-splits">
-                            {group.splits.map((split) => (
-                              <span key={split}>{split || "未命名划分"}</span>
-                            ))}
-                          </div>
-                        </td>
-                        <td>
-                          {[
-                            ...new Set(
-                              group.versions.map((v) => categoryOf(v.id)),
-                            ),
-                          ]
-                            .map((c) => categoryLabels[c])
-                            .join("、")}
-                        </td>
-                        <td>
-                          <Button onClick={() => setSelected(group.id)}>
-                            查看版本与划分
-                          </Button>
-                        </td>
-                      </tr>
-                    ))}
+                  {catalog.datasets.map((row) => (
+                    <tr key={row.id}>
+                      <td>
+                        <strong>{row.id}</strong>
+                      </td>
+                      <td>{row.version_count} 个发布版本</td>
+                      <td>
+                        <Button onClick={() => setSelected(row.id)}>
+                          查看版本与划分
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
-            {!visible.length && <Empty title="没有匹配的数据集" />}
+            {!catalog.datasets.length && <Empty title="没有匹配的数据集" />}
             <div className="table-footer">
               <span>
-                {visible.length} 个数据集 · 第 {currentPage + 1} / {pages} 页
+                第 {Math.floor(offset / 20) + 1} 页 · 本页{" "}
+                {catalog.datasets.length} 个数据集
               </span>
               <div>
                 <Button
-                  disabled={currentPage === 0}
-                  onClick={() => setPage(currentPage - 1)}
+                  disabled={loading || offset === 0}
+                  onClick={() => changePage(Math.max(0, offset - 20))}
                 >
                   上一页
                 </Button>
                 <Button
-                  disabled={currentPage + 1 >= pages}
-                  onClick={() => setPage(currentPage + 1)}
+                  disabled={loading || catalog.next_offset === undefined}
+                  onClick={() => changePage(catalog.next_offset!)}
                 >
                   下一页
                 </Button>
@@ -236,35 +167,50 @@ export function DatasetBrowser({
           </>
         )}
       </Panel>
-      {current && (
+      {selected && (
         <DatasetVersions
-          key={current.id}
-          group={current}
-          categoryOf={categoryOf}
-          onCategory={changeCategory}
+          key={selected}
+          id={selected}
           onClose={() => setSelected(undefined)}
         />
       )}
     </>
   );
 }
-function DatasetVersions({
-  group,
-  categoryOf,
-  onCategory,
-  onClose,
-}: {
-  group: DatasetGroup;
-  categoryOf: (id: string) => DatasetCategory;
-  onCategory: (id: string, value: DatasetCategory) => void;
-  onClose: () => void;
-}) {
-  const [revision, setRevision] = useState(
-    group.versions.length === 1 ? group.versions[0].key : "",
-  );
+function DatasetVersions({ id, onClose }: { id: string; onClose: () => void }) {
+  const [page, setPage] = useState<api.DatasetVersionPage>();
+  const [offset, setOffset] = useState(0);
+  const [revision, setRevision] = useState("");
   const [selected, setSelected] = useState<api.DatasetSummary>();
-  const { notify } = useStore();
-  const version = group.versions.find((value) => value.key === revision);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [attempt, refresh] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError("");
+    api
+      .listDatasetVersions(id, offset, controller.signal)
+      .then((value) => {
+        if (controller.signal.aborted) return;
+        setPage(value);
+        setRevision((previous) =>
+          value.versions.some((v) => v.revision === previous)
+            ? previous
+            : value.versions.length === 1
+              ? value.versions[0].revision
+              : "",
+        );
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setError(message(e));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [id, offset, attempt]);
+  const version = page?.versions.find((v) => v.revision === revision);
   if (selected)
     return (
       <DatasetSheet
@@ -276,69 +222,99 @@ function DatasetVersions({
   return (
     <Modal
       wide
-      title={group.id.replace(/^datasets\//, "")}
+      title={id}
       onClose={onClose}
       footer={<Button onClick={onClose}>关闭</Button>}
     >
-      <div className="dataset-version-controls">
-        <Field
-          label="数据版本"
-          hint="版本标识用于区分固定内容，不表示发布时间或推荐顺序。"
-        >
-          <select
-            value={revision}
-            onChange={(e) => setRevision(e.target.value)}
-          >
-            <option value="">
-              请选择版本（共 {group.versions.length} 个）
-            </option>
-            {group.versions.map((value) => (
-              <option key={value.key} value={value.key}>
-                {value.id} · {shortRevision(value.revision)}… ·{" "}
-                {value.partitions.length} 个划分 / 子集
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="列表分类" hint="仅保存在此浏览器，不改变 Hub 发布内容。">
-          <select
-            disabled={!version}
-            value={version ? categoryOf(version.id) : "unclassified"}
-            onChange={(e) =>
-              version &&
-              onCategory(version.id, e.target.value as DatasetCategory)
-            }
-          >
-            {Object.entries(categoryLabels).map(([key, label]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </Field>
-      </div>
-      {version ? (
+      <p>
+        先选择数据版本，再查看该版本的划分与子集。版本标识固定内容，不表示发布时间。
+      </p>
+      <Button disabled={loading} onClick={() => refresh((v) => v + 1)}>
+        刷新版本
+      </Button>
+      {loading && <p role="status">正在读取版本…</p>}
+      {error && (
+        <Notice tone="red">
+          {error}
+          <Button onClick={() => refresh((v) => v + 1)}>重试</Button>
+        </Notice>
+      )}
+      {page && (
         <>
-          <p>
-            <strong>发布名称：</strong>
-            {version.id}
-          </p>
-          <div className="dataset-revision">
-            <code>{version.revision}</code>
-            <Button
-              onClick={async () => {
-                try {
-                  await navigator.clipboard.writeText(version.revision);
-                  notify("已复制完整版本标识。");
-                } catch {
-                  notify("复制失败，请选中版本标识手动复制。");
-                }
-              }}
+          <Field label="数据版本">
+            <select
+              value={revision}
+              onChange={(e) => setRevision(e.target.value)}
             >
-              <Copy size={14} />
-              复制
-            </Button>
+              <option value="">请选择版本</option>
+              {page.versions.map((v) => (
+                <option key={v.revision} value={v.revision}>
+                  {shortRevision(v.revision)}… · {v.dataset_package.id}@
+                  {v.dataset_package.version} ·{" "}
+                  {statusLabels[v.publication_status]}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <div className="table-footer">
+            <span>版本第 {Math.floor(offset / 20) + 1} 页</span>
+            <div>
+              <Button
+                disabled={loading || offset === 0}
+                onClick={() => {
+                  setPage(undefined);
+                  setOffset(Math.max(0, offset - 20));
+                }}
+              >
+                上一页
+              </Button>
+              <Button
+                disabled={loading || page.next_offset === undefined}
+                onClick={() => {
+                  setOffset(page.next_offset!);
+                  setPage(undefined);
+                }}
+              >
+                下一页
+              </Button>
+            </div>
           </div>
+          {!page.versions.length && <Empty title="没有已登记的版本" />}
+        </>
+      )}
+      {version && (
+        <>
+          <div className="dataset-revision">
+            <strong>版本：</strong>
+            <code>{version.revision}</code>
+          </div>
+          <p>
+            <strong>绑定代码包：</strong>
+            {version.dataset_package.id}@{version.dataset_package.version}
+          </p>
+          <details>
+            <summary>代码包摘要</summary>
+            <code>{version.dataset_package.digest}</code>
+          </details>
+          <p>
+            <strong>发布状态：</strong>
+            {statusLabels[version.publication_status]} · 已发布{" "}
+            {version.partitions.length}
+            {version.expected_partitions
+              ? ` / ${version.expected_partitions}`
+              : ""}{" "}
+            个划分 / 子集
+          </p>
+          {version.publication_status === "publishing" && (
+            <Notice>
+              部分划分尚未发布。发布者可重试原发布操作；全部完成后才能读取和启用。
+            </Notice>
+          )}
+          {version.publication_status === "legacy_unknown" && (
+            <Notice>
+              历史发布未记录预期划分。以下是实际已发布内容，可继续使用，但无法确认是否包含作者计划的全部划分。
+            </Notice>
+          )}
           <div className="table-wrap">
             <table aria-label="版本划分">
               <thead>
@@ -356,7 +332,10 @@ function DatasetVersions({
                     <td>{row.dataset.subset || "—"}</td>
                     <td>{number(row.sample_count)}</td>
                     <td>
-                      <Button onClick={() => setSelected(row)}>
+                      <Button
+                        disabled={version.publication_status === "publishing"}
+                        onClick={() => setSelected(row)}
+                      >
                         查看样本与启用
                       </Button>
                     </td>
@@ -366,11 +345,6 @@ function DatasetVersions({
             </table>
           </div>
         </>
-      ) : (
-        <Empty
-          title="请选择一个版本"
-          detail="选择后查看该版本的划分和样本数。"
-        />
       )}
     </Modal>
   );
@@ -460,13 +434,20 @@ function DatasetSheet({
         </>
       }
     >
-      <YamlView value={row.dataset} name="dataset-reference.yaml" />
+      <p>
+        <strong>数据版本：</strong>
+        <code>{row.dataset.revision}</code>
+      </p>
+      <p>
+        划分：{row.dataset.split} · 子集：{row.dataset.subset || "全部"} ·{" "}
+        {number(row.sample_count)} 个样本
+      </p>
       <Tabs
         value={tab}
         onChange={setTab}
         items={[
           { id: "samples", label: "公开样本" },
-          { id: "manifest", label: "发布清单" },
+          { id: "manifest", label: "发布信息" },
         ]}
       />
       {error && (
@@ -476,14 +457,28 @@ function DatasetSheet({
         </Notice>
       )}
       {tab === "manifest" && manifest && (
-        <YamlView value={manifest} name="dataset-manifest.yaml" />
+        <>
+          <p>
+            Hub 保存的发布信息，包含代码绑定和存储引用；不是作者目录中的
+            dataset.yaml。
+          </p>
+          <pre className="code-view">{JSON.stringify(manifest, null, 2)}</pre>
+        </>
       )}
+      {!samples && !error && <p role="status">正在读取样本…</p>}
       {tab === "samples" && samples && (
         <>
           {samples.map((sample) => (
             <Panel key={sample.task.sample_id} title={sample.task.sample_id}>
               <div className="padded">
-                <YamlView value={sample.task.input} name="task-input.yaml" />
+                <p>提供给智能体的公开输入</p>
+                <pre className="code-view">
+                  {JSON.stringify(
+                    sample.task.input.data ?? sample.task.input,
+                    null,
+                    2,
+                  )}
+                </pre>
               </div>
             </Panel>
           ))}

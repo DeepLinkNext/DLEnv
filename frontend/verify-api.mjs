@@ -718,6 +718,22 @@ test("offline Worker state stays authoritative despite its last draining heartbe
   await assert.rejects(api.getWorkers());
 });
 
+test("dataset directory preserves data identity and validates publication completeness", async () => {
+  reply({datasets:[{id:dataset.id,version_count:2}]});
+  assert.equal((await api.listDatasetCatalog("sample",0)).datasets[0].id,dataset.id);
+  assert.equal(calls.length,1);assert.ok(calls[0].url.startsWith("/api/datasets/catalog?"));
+  const version={id:dataset.id,revision:dataset.revision,dataset_package:component,publication_status:"complete",expected_partitions:1,partitions:[{dataset,sample_count:3}]};
+  reply({versions:[version]});
+  assert.equal((await api.listDatasetVersions(dataset.id)).versions[0].dataset_package.id,component.id);
+  for(const row of [{...version,id:"wrong"},{...version,expected_partitions:2},{...version,publication_status:"legacy_unknown"},{...version,partitions:[...version.partitions,...version.partitions]}]) {
+    reply({versions:[row]});await assert.rejects(api.listDatasetVersions(dataset.id));
+  }
+  reply({versions:[{...version,publication_status:"publishing",expected_partitions:2}]});
+  assert.equal((await api.listDatasetVersions(dataset.id)).versions[0].publication_status,"publishing");
+  reply({datasets:[{id:dataset.id,version_count:2},{id:dataset.id,version_count:2}]});
+  await assert.rejects(api.listDatasetCatalog());
+});
+
 for (const { name, action } of tests) {
   await action();
   console.log("PASS: " + name);

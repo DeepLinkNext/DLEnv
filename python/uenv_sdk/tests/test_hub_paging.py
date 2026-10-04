@@ -18,6 +18,19 @@ class HubPagingTests(unittest.TestCase):
         self.dataset = {"id": "test", "revision": "fixed", "split": "train", "subset": ""}
         self.rows = [{"task": {"dataset": self.dataset, "sample_id": str(i)}} for i in range(9)]
 
+    def test_dataset_directory_rejects_mixed_identities_and_impossible_pages(self):
+        package={"id":"datasets/test","version":"1.0.0","digest":"sha256:"+"a"*64}
+        row={"id":"test","revision":"fixed","dataset_package":package,"publication_status":"complete",
+             "expected_partitions":1,"partitions":[{"dataset":self.dataset,"sample_count":1}]}
+        for page in ({"versions":[{**row,"id":"wrong"}]}, {"versions":[row,row]},
+                     {"versions":[row],"next_offset":999}, {"versions":[{**row,"expected_partitions":2}]},
+                     {"versions":[{**row,"publication_status":"legacy_unknown"}]}):
+            with patch.object(self.hub,"_json",return_value=page), self.assertRaises(ValueError):
+                self.hub.dataset_directory(id="test")
+        with patch.object(self.hub,"_json",return_value={"versions":[row]}) as request:
+            self.assertEqual(self.hub.dataset_directory(id="test"),{"versions":[row]})
+            self.assertEqual(request.call_args.args[0],"/data/versions")
+
     def fetch(self, **options):
         calls = []
         def request(path, query):

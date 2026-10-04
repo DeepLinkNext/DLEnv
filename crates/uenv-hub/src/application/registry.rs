@@ -27,6 +27,24 @@ pub struct Registry {
     image_import: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 impl Registry {
+    pub async fn declare_publication(&self, declaration: &Value) -> Result<Value> {
+        contract("HubDataPublication", declaration)?;
+        self.dataset_package(&declaration["dataset_package"]).await?;
+        repository::declare_publication(&self.pool, declaration).await?;
+        Ok(declaration.clone())
+    }
+    pub async fn dataset_directory(&self, query: &Value, versions: bool) -> Result<Value> {
+        contract("HubDatasetQuery", query)?;
+        let mut rows = if versions { repository::versions(&self.pool, query).await? } else { repository::catalog(&self.pool, query).await? };
+        let limit = query["limit"].as_u64().unwrap() as usize;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let mut page = if versions { json!({"versions":rows}) } else { json!({"datasets":rows}) };
+        if more { page["next_offset"] = json!(query["offset"].as_i64().unwrap().checked_add(limit as i64).ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?); }
+        contract(if versions {"HubDatasetVersionPage"} else {"HubDatasetCatalogPage"}, &page)?;
+        Ok(page)
+    }
+
     pub async fn list_packages(&self, query: &Value) -> Result<Value> {
         contract("HubPackageListQuery", query)?;
         let mut rows = repository::list_packages(&self.pool, query).await?;
@@ -242,6 +260,21 @@ impl Registry {
         )
         .await
     }
+    async fn dataset_package(&self, reference: &Value) -> Result<Value> {
+        let package = self
+            .package(&serde_json::json!({"implementation":reference}))
+            .await?;
+        if package["id"] != reference["id"]
+            || package["version"] != reference["version"]
+            || digest(&package)? != reference["digest"]
+        {
+            return Err(invalid("DATASET_PACKAGE_MISMATCH"));
+        }
+        if package["entrypoints"].get("environment").is_none() {
+            return Err(invalid("DATASET_PACKAGE_ROLE_MISMATCH"));
+        }
+        Ok(package)
+    }
     pub async fn publish_data(&self, manifest: Value) -> Result<Value> {
         contract("HubDataManifest", &manifest)?;
         let dataset = &manifest["dataset"];
@@ -249,18 +282,7 @@ impl Registry {
             return Err(invalid("FIXED_DATA_REVISION_REQUIRED"));
         }
 
-        let package = self
-            .package(&serde_json::json!({"implementation":manifest["dataset_package"]}))
-            .await?;
-        if package["id"] != manifest["dataset_package"]["id"]
-            || package["version"] != manifest["dataset_package"]["version"]
-            || digest(&package)? != manifest["dataset_package"]["digest"]
-        {
-            return Err(invalid("DATASET_PACKAGE_MISMATCH"));
-        }
-        if package["entrypoints"].get("environment").is_none() {
-            return Err(invalid("DATASET_PACKAGE_ROLE_MISMATCH"));
-        }
+        let package = self.dataset_package(&manifest["dataset_package"]).await?;
         let refs = data_refs(&manifest);
         self.verify_uploads(&refs).await?;
         let schema = self.schemas(manifest["schemas"].as_array().unwrap())?;
@@ -368,6 +390,7 @@ impl Registry {
     }
     pub async fn data(&self, dataset: &Value) -> Result<Value> {
         contract("DatasetRef", dataset)?;
+        repository::require_complete(&self.pool, dataset).await?;
         if dataset["revision"].as_str().unwrap().trim().is_empty() {
             return Err(invalid("FIXED_DATA_REVISION_REQUIRED"));
         }

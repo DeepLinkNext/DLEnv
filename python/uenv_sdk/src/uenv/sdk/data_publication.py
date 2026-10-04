@@ -152,6 +152,7 @@ def publish_prepared_directory(hub, directory, component):
     releases = [dataset_catalog(bundle)["datasets"][0] for bundle in bundles]
     if any(release["manifest"]["dataset_package"] != component for release in releases):
         raise ValueError("DATASET_PACKAGE_MISMATCH")
+    hub.declare_data_publication(component, [release["manifest"]["dataset"] for release in releases])
     return [_publish_dataset_release(hub, bundle, release, publish_code=False)
             for bundle, release in zip(bundles, releases)]
 

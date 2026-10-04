@@ -4182,3 +4182,6 @@ dialog.wide:has(.component-source) {
 .dataset-revision { display: flex; align-items: center; gap: 16px; padding: 16px; background: #f8fafc; border-radius: 6px; margin-bottom: 24px; }
 .dataset-revision code { overflow-wrap: anywhere; flex: 1; min-width: 0; font-size: 12px; }
 @media (max-width: 700px) { .dataset-version-controls { grid-template-columns: 1fr; } }
+
+/* Dataset records are data views, not synthetic downloadable files. */
+.code-view { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; padding: 16px; background: #f8fafc; border: 1px solid #e6eaf0; border-radius: 6px; }
