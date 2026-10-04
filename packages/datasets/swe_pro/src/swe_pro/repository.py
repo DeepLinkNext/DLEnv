@@ -84,7 +84,10 @@ def _prepare(request):
                                 stdout=(subprocess.PIPE if argv == command + ["rev-parse", "HEAD"] else None), stderr=None)
         return dict(exit_code=result.returncode, stdout=result.stdout or b"", stderr=b"")
 
-    for arguments in (["reset", "--hard", base], ["clean", "-fdx"], ["rev-parse", "HEAD"]):
+    # The immutable runtime carries ignored build dependencies (for example
+    # FreeType/Qhull). Preserve those caches, as the upstream harness does.
+    # Tracked candidate state and non-ignored additions are still removed.
+    for arguments in (["reset", "--hard", base], ["clean", "-fd"], ["rev-parse", "HEAD"]):
         result = run(command + arguments, cwd=str(destination))
         if result["exit_code"]:
             raise ValueError("REPOSITORY_PREPARATION_FAILED")

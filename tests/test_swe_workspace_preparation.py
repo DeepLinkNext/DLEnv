@@ -36,6 +36,8 @@ class SweWorkspaceTests(unittest.TestCase):
                     agent.write_file("unsubmitted.txt", b"must not enter grading")
                     prepare(task, grading, copy_artifact)
                     self.assertIn(b"return left - right", grading.read_file("calc.py"))
+                    self.assertEqual(grading.read_file("build/dependency-source.txt"), b"immutable runtime build dependency")
+                    self.assertFalse(Path(score_dir, "transfer-test.bin").exists())
                     self.assertFalse(Path(score_dir, "unsubmitted.txt").exists())
                     grading.write_file("candidate.patch", case["candidate"].encode())
                     self.assertEqual(grading.run(["git", "apply", "candidate.patch"])["exit_code"], 0)

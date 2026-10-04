@@ -93,7 +93,10 @@ def _prepare(request):
         if fetched["exit_code"]:
             raise ValueError("SWE_SMITH_FIXED_COMMIT_UNAVAILABLE")
 
-    for arguments in (["reset", "--hard", base], ["clean", "-fdx"], ["rev-parse", "HEAD"]):
+    # The immutable runtime carries ignored build dependencies (for example
+    # FreeType/Qhull). Preserve those caches, as the upstream harness does.
+    # Tracked candidate state and non-ignored additions are still removed.
+    for arguments in (["reset", "--hard", base], ["clean", "-fd"], ["rev-parse", "HEAD"]):
         result = run(command + arguments, cwd=str(destination))
         if result["exit_code"]:
             raise ValueError("REPOSITORY_PREPARATION_FAILED")

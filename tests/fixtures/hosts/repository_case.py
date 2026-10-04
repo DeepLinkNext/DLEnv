@@ -42,9 +42,12 @@ def build_case():
         (root / "calc.py").write_text(
             "def add(left, right):\n    return left - right\n"
         )
-        git("add", "calc.py")
+        (root / ".gitignore").write_text("build/\n")
+        git("add", "calc.py", ".gitignore")
         git("commit", "-qm", "fixture baseline")
         base = git("rev-parse", "HEAD").strip()
+        (root / "build").mkdir()
+        (root / "build" / "dependency-source.txt").write_text("immutable runtime build dependency")
         # Incompressible data ensures the repository crosses multiple RPC frames.
         (root / "transfer-test.bin").write_bytes(
             random.Random(42).randbytes(2 * 1024 * 1024)
