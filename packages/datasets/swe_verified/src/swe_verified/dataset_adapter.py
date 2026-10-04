@@ -181,9 +181,7 @@ def evaluation_plan(row):
                 "1",
                 *tests,
             ]
-        elif repo == "sympy/sympy" and re.match(
-            r"^1\.[0-8](?:\D|$)", str(row.get("version", ""))
-        ):
+        elif repo == "sympy/sympy":
             tests = pytest_test_files(row.get("test_patch"))
             argv = ["python", "bin/test", "--no-colors", "--verbose", *tests]
         else:

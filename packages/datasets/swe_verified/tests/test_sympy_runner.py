@@ -25,9 +25,10 @@ class SympyRunnerContract(unittest.TestCase):
         self.assertEqual(row["PASS_TO_PASS"], ["test_existing"])
         self.assertEqual(plan["timeout_ms"], 600000)
 
-    def test_explicit_and_modern_pytest_profiles_are_preserved(self):
+    def test_explicit_command_and_modern_native_profiles(self):
         self.assertTrue(evaluation_plan(self.row(test_cmd="custom-tests"))["test_argv"][2].endswith("custom-tests"))
-        self.assertIn("python -m pytest", evaluation_plan(self.row(version="1.12"))["test_argv"][2])
+        for version in ("1.9", "1.10", "1.11", "1.12"):
+            self.assertIn("python bin/test --no-colors --verbose", evaluation_plan(self.row(version=version))["test_argv"][2])
         self.assertEqual(parse_sympy_report("sympy/tests/test_a.py::test_a PASSED"), {"sympy/tests/test_a.py::test_a": True})
 
     def test_native_selector_uses_existing_path_validation(self):
