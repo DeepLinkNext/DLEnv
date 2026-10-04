@@ -86,9 +86,15 @@ def _run_swe(request, scorer, sandbox, parser):
     grade = grade_report(
         output, private["fail_to_pass"], private["pass_to_pass"], parser=parser
     )
-    # Usage/internal errors or an empty collection are not model-quality results.
-    # Ordinary assertion failures (exit 1) retain their existing grading semantics.
-    if parser == "pytest" and not grade["tests_run"] and test["exit_code"] in (0, 3, 4, 5):
+    # Pytest also uses exit 4 for conftest import failures, which a candidate
+    # patch can cause. Only explicit selector/usage diagnostics identify that
+    # exit as a harness error; preserve normal grading for candidate failures.
+    usage_error = re.search(
+        r"(?m)^ERROR: (?:not found:|file or directory not found:|found no collectors|unrecognized arguments:)",
+        re.sub(r"\x1b\[[0-9;]*m", "", output),
+    )
+    no_execution = test["exit_code"] in (0, 3, 5) or (test["exit_code"] == 4 and usage_error)
+    if parser == "pytest" and not grade["tests_run"] and no_execution:
         return _error("TEST_EXECUTION_NO_TESTS", logs)
     return {
         "status": "ok",

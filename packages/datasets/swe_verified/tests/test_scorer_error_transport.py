@@ -53,6 +53,13 @@ class ScorerErrorTransportTests(unittest.TestCase):
                 self.assertEqual(report["status"], "error")
                 self.assertEqual(report["error"]["code"], "TEST_EXECUTION_NO_TESTS")
 
+    def test_candidate_conftest_import_failure_is_a_normal_unsolved_result(self):
+        output = b"ImportError while loading conftest '/workspace/repo/tests/conftest.py'.\nE   ModuleNotFoundError: No module named 'requests.models'"
+        report = self.run_scoring(4, output)
+        self.assertEqual(report["status"], "ok")
+        self.assertFalse(report["success"])
+        self.assertEqual(report["tests_run"], 0)
+
     def test_real_test_passes_and_failures_keep_normal_grading(self):
         for code, output, success in [(0, b"tests/test_a.py::test_auth PASSED", True),
                                       (1, b"tests/test_a.py::test_auth FAILED", False)]:
