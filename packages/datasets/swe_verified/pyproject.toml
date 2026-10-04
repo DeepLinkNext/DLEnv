@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uenv-dataset-swe-verified"
-version = "1.0.12"
+version = "1.0.13"
 requires-python = ">=3.11"
 dependencies = ["uenv-sdk==0.1.0"]
 

@@ -30,6 +30,52 @@ def _error(code, report):
     }
 
 
+def _restore_test_files(run, git, base, hidden):
+    """Restore only hidden-test paths, preserving candidate production changes.
+
+    SWE-bench's make_eval_script_list_py (4fb588b22f97cb17f0556d55f1d2d4e38b821067)
+    resets test files before applying its patch.
+    Ask Git to decode paths (including spaces and renames), rather than parsing
+    diff headers. An empty patch must never become a bare checkout of base.
+    """
+    result = run(git + ["apply", "--numstat", "-z", "--", hidden])
+    if result["exit_code"]:
+        return False
+    records = iter(result["stdout"].split(b"\0"))
+    paths = []
+    for record in records:
+        if not record:
+            continue
+        fields = record.split(b"\t", 2)
+        if len(fields) != 3:
+            return False
+        names = [fields[2]] if fields[2] else [next(records, b""), next(records, b"")]
+        for name in names:
+            path = name.decode("utf-8", errors="surrogateescape")
+            if (not path or path.startswith("/") or
+                    any(part in ("", ".", "..", ".git") for part in path.split("/"))):
+                return False
+            if path not in paths:
+                paths.append(path)
+    for path in paths:
+        exists = run(git + ["ls-tree", "-z", base, "--", path])
+        if exists["exit_code"]:
+            return False
+        if exists["stdout"]:
+            # Only exact file paths may be reset, never a directory/submodule.
+            entry = exists["stdout"].split(b"\t", 1)[0].split()
+            if len(entry) != 3 or entry[1] != b"blob":
+                return False
+            command = ["checkout", base, "--", path]
+        else:
+            # Hidden tests may add a new file already created by the candidate.
+            # No -d: a colliding directory remains an explicit apply failure.
+            command = ["clean", "-f", "-x", "--", path]
+        if run(git + command)["exit_code"]:
+            return False
+    return True
+
+
 def _run_swe(request, scorer, sandbox, parser):
     private = request.private_data.model_dump()
     plan = private["evaluation_plan"]
@@ -37,7 +83,7 @@ def _run_swe(request, scorer, sandbox, parser):
     if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base):
         raise ValueError("REPOSITORY_REQUIRES_EXACT_COMMIT")
     cwd = plan["cwd"]
-    git = ["git", "-c", "safe.directory=" + cwd, "-c", "core.hooksPath=/dev/null"]
+    git = ["git", "--literal-pathspecs", "-c", "safe.directory=" + cwd, "-c", "core.hooksPath=/dev/null"]
     logs = []
     deadline = time.monotonic() + plan["timeout_ms"] / 1000
 
@@ -72,6 +118,8 @@ def _run_swe(request, scorer, sandbox, parser):
             return _error("TEST_EXECUTION_SETUP_FAILED", logs)
     hidden = "/workspace/.uenv-hidden.patch"
     sandbox.write_file(hidden, scorer.read_artifact(private["test_patch"]))
+    if not _restore_test_files(run, git, base, hidden):
+        return _error("TEST_EXECUTION_TEST_PATCH_REJECTED", logs)
     if run(git + ["apply", "--", str(hidden)])["exit_code"]:
         return _error("TEST_EXECUTION_TEST_PATCH_REJECTED", logs)
     for argv in plan.get("pre_test_argv", []):
