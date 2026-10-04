@@ -25,3 +25,11 @@ class SweSmithEnvironment(Environment):
         if context['retrieval_limited']:
             note += ' The source scan reached its size limit; additional relevant files may exist.'
         return Observation(content=[task.input, PATCH_INSTRUCTIONS, note, source])
+
+
+    def finalize(self, task: TaskSpec, final_answer: list[dict]) -> list[dict]:
+        from uenv.sdk.workspace import export_git_patch
+        from uenv.sdk import to_wire
+        reference = export_git_patch(self.workspace, cwd=task.input.workspace_path,
+                                     base=task.input.base_commit, include_untracked=True)
+        return to_wire(Observation(reference).content)

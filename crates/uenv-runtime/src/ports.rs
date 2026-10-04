@@ -66,6 +66,10 @@ pub trait EnvironmentHost {
         remaining_timeout_ms: u64,
     ) -> Result<()>;
     fn reset(&mut self, task: &Value, seed: u64, remaining_timeout_ms: u64) -> Result<Value>;
+    /// Dataset-owned submission collection; default environments preserve the answer.
+    fn finalize(&mut self, answer: &Value, _remaining_timeout_ms: u64) -> Result<Value> {
+        Ok(answer.clone())
+    }
     fn close(&mut self) -> Result<()>;
 }
 

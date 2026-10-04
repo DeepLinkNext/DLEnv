@@ -7,3 +7,11 @@ class SweVerifiedEnvironment(Environment):
     def reset(self, task: TaskSpec, *, seed: int) -> Observation:
         prepare_repository(task, self.workspace, self.artifacts.copy_artifact)
         return Observation(content=task.input)
+
+
+    def finalize(self, task: TaskSpec, final_answer: list[dict]) -> list[dict]:
+        from uenv.sdk.workspace import export_git_patch
+        from uenv.sdk import to_wire
+        reference = export_git_patch(self.workspace, cwd=task.input.workspace_path,
+                                     base=task.input.base_commit, include_untracked=True)
+        return to_wire(Observation(reference).content)

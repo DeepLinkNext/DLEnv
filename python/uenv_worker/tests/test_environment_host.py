@@ -26,7 +26,10 @@ class EnvironmentHostTests(unittest.TestCase):
         self.session = SandboxSession({"session_id": "reset-test"}, self.directory.name)
         self.package = load_package(ROOT / "packages/datasets/gsm8k")
         self.plan = json.loads((ROOT / "tests/fixtures/contracts/episodes/gsm8k/execution_plan.json").read_text())
+        from uenv.sdk.modeling import model_json_schema
+        self.plan["task"]["input"]["schema_ref"] = self.package["input_model"].__schema_id__
         self.registry = SchemaRegistry.bundled()
+        self.registry.register(model_json_schema(self.package["input_model"], self.package["input_model"].__schema_id__))
         for path in (ROOT / "tests/fixtures/contracts/packages/gsm8k/schemas").glob("*.json"):
             self.registry.register(json.loads(path.read_text()))
         self.artifacts = object()
@@ -121,7 +124,7 @@ class EnvironmentHostTests(unittest.TestCase):
         context = WorkerAgentContext(Peer(), self.registry, [])
         context.bind_task(plan["task"], observation, 42, self.package["input_model"])
         agent = load_package(ROOT / "packages/agents/plain_agent")["agent"](
-            {"history_policy": "full", "system_prompt": "Read the images."})
+            {"history_policy": "full", "system_prompt": "Read the images.", "final_answer_tool": ""})
         response = {"model": plan["model"]["model_id"], "choices": [
             {"finish_reason": "stop", "message": {"content": "answer"}}
         ], "usage": {"completion_tokens": 1}}
@@ -137,6 +140,27 @@ class EnvironmentHostTests(unittest.TestCase):
                          "data:image/png;base64," + base64.b64encode(image).decode())
         self.assertEqual(calls[0]["messages"][1]["content"], observation["content"])
         self.assertEqual(calls[0]["messages"][1]["content"][1]["artifact"], reference)
+
+    def test_finalize_preserves_default_and_rejects_duplicate(self):
+        self.prepare(); self.reset()
+        answer = [{"kind": "text", "text": "answer"}]
+        params = {"final_answer": answer, "remaining_timeout_ms": 1000}
+        self.assertEqual(self.host.finalize(params), answer)
+        with self.assertRaisesRegex(Exception, "ENVIRONMENT_FINALIZE_STATE_INVALID"):
+            self.host.finalize(params)
+
+    def test_finalize_runs_with_own_budget_and_propagates_failure(self):
+        class Finalizer(Environment):
+            def reset(self, task, *, seed):
+                return Observation()
+            def finalize(self, task, final_answer):
+                self.workspace.write_file("snapshot", b"exact \n")
+                raise RuntimeError("SNAPSHOT_FAILED")
+        self.package["environment"] = Finalizer
+        self.prepare(); self.reset()
+        with self.assertRaisesRegex(RuntimeError, "SNAPSHOT_FAILED"):
+            self.host.finalize({"final_answer": [], "remaining_timeout_ms": 1000})
+        self.assertEqual(self.session.read_file("snapshot"), b"exact \n")
 
     def test_legacy_reset_is_rejected_before_execution(self):
         class LegacyEnvironment(Environment):

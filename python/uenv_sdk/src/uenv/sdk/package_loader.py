@@ -341,6 +341,7 @@ def validate_author_package(package: dict) -> list[str]:
         inspect.signature(environment).bind(workspace=object(), artifacts=object())
         for method, args, kwargs in (
             ("reset", (object(), object()), {"seed": 0}),
+            ("finalize", (object(), object(), []), {}),
             ("close", (object(),), {}),
         ):
             function = getattr(environment, method)

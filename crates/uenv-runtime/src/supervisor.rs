@@ -375,12 +375,29 @@ impl<'a> EpisodeSupervisor<'a> {
                 trajectory,
                 &observation,
             )?;
-            let submitted = agent_host
-                .run_agent(&plan["task"], &observation, &mut runtime, agent_timeout_ms)
-                .map_err(|error| error.in_phase("agent"))?;
+            let submitted = match agent_host.run_agent(
+                &plan["task"],
+                &observation,
+                &mut runtime,
+                agent_timeout_ms,
+            ) {
+                Ok(answer) => answer,
+                Err(error) if error.code == "FINALIZE_RESERVE_REACHED" => json!([]),
+                Err(error) => return Err(error.in_phase("agent")),
+            };
             runtime.require_no_pending_tool()?;
             (submitted, runtime.termination_reason().to_owned())
         };
+        self.check_cancelled()?;
+        let tool_freeze_timeout_ms = budget
+            .remaining_finalize_ms(self.clock)
+            .map_err(|error| error.in_phase("tool"))?;
+        tool_host
+            .freeze(tool_freeze_timeout_ms)
+            .map_err(|error| error.in_phase("tool"))?;
+        let final_answer = environment_host
+            .finalize(&final_answer, budget.remaining_finalize_ms(self.clock)?)
+            .map_err(|error| error.in_phase("environment"))?;
         self.check_cancelled()?;
         let parts = final_answer
             .as_array()
@@ -399,12 +416,6 @@ impl<'a> EpisodeSupervisor<'a> {
                 self.clock.unix_time_ms(),
             )
             .map_err(|error| error.in_phase("persist"))?;
-        let tool_freeze_timeout_ms = budget
-            .remaining_finalize_ms(self.clock)
-            .map_err(|error| error.in_phase("tool"))?;
-        tool_host
-            .freeze(tool_freeze_timeout_ms)
-            .map_err(|error| error.in_phase("tool"))?;
         let backend_freeze_timeout_ms = budget
             .remaining_finalize_ms(self.clock)
             .map_err(|error| error.in_phase("environment"))?;

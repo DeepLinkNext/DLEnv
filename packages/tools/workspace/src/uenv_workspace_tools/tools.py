@@ -99,15 +99,9 @@ def export_git_diff(cwd: str, *, context) -> Observation:
 
 
 def _export_git_diff(cwd, context):
-    result = context.workspace.run(
-        ["git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null",
-         "diff", "--no-ext-diff", "--no-textconv", "--binary", "--no-color",
-         "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--"],
-        context.remaining_timeout_ms(), cwd=cwd,
-    )
-    if result["exit_code"]:
-        raise RuntimeError("GIT_DIFF_EXPORT_FAILED: " + result["stderr"].decode("utf-8", errors="replace"))
-    reference = context.artifacts.put_bytes(result["stdout"], "text/x-diff")
+    from uenv.sdk.workspace import export_git_patch
+    reference = export_git_patch(context.workspace, cwd=cwd,
+                                 timeout_ms=context.remaining_timeout_ms())
     return Observation(reference)
 
 

@@ -94,7 +94,7 @@ else:
         observation=Observation('2+3?')
         async def generate(self,messages):
             return {'response':[{"kind": "text", "text": '5'}],'finish_reason':'stop'}
-    assert asyncio.run(p['agent']({'history_policy':'full','system_prompt':''}).run(Context())) == [{"kind": "text", "text": '5'}]
+    assert asyncio.run(p['agent']({'history_policy':'full','system_prompt':'','final_answer_tool':''}).run(Context())) == [{"kind": "text", "text": '5'}]
 """
             result = subprocess.run(
                 [

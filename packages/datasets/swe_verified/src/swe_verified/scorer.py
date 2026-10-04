@@ -84,8 +84,11 @@ def _run_swe(request, scorer, sandbox, parser):
         + test["stderr"].decode(errors="replace")
     )
     grade = grade_report(
-        output, private["fail_to_pass"], private["pass_to_pass"], parser=parser
+        output, private["fail_to_pass"], private["pass_to_pass"], parser=parser,
+        repo=request.task.input.model_dump().get("repo"), exit_code=test["exit_code"]
     )
+    if not grade["execution_consistent"]:
+        return _error("TEST_EXECUTION_INCONSISTENT_STATUS", logs)
     # Pytest also uses exit 4 for conftest import failures, which a candidate
     # patch can cause. Only explicit selector/usage diagnostics identify that
     # exit as a harness error; preserve normal grading for candidate failures.
@@ -188,7 +191,7 @@ def parse_django_report(output: str) -> dict[str, bool]:
 
 
 def grade_report(
-    output: str, fail_to_pass: list[str], pass_to_pass: list[str], *, parser="pytest"
+    output: str, fail_to_pass: list[str], pass_to_pass: list[str], *, parser="pytest", repo=None, exit_code=None
 ) -> dict:
     parsers = {
         "pytest": parse_pytest_report,
@@ -200,12 +203,49 @@ def grade_report(
     expected = list(dict.fromkeys([*fail_to_pass, *pass_to_pass]))
     if not expected:
         raise ValueError("SWE_EXPECTED_TESTS_REQUIRED")
-    report = parsers[parser](output)
-    per_test = {identifier: report.get(identifier, False) for identifier in expected}
+    if repo:
+        from .official_parsers import MAP_REPO_TO_PARSER_PY
+        if repo not in MAP_REPO_TO_PARSER_PY:
+            raise ValueError("UNKNOWN_SWE_REPOSITORY_PARSER")
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", output)
+        report = MAP_REPO_TO_PARSER_PY[repo](clean, None)
+        if repo == "django/django":
+            # The adapter stores canonical module.method IDs; upstream logs
+            # retain 'method (module)' labels. Normalize keys, not outcomes.
+            report = {canonical_django_id(k): v for k, v in report.items()}
+        per_test = {identifier: required_test_passed(identifier, report,
+                    maintained=identifier not in fail_to_pass) for identifier in expected}
+    else:
+        # Explicit custom runner callers keep their existing parser contract.
+        report = parsers[parser](output)
+        per_test = {identifier: report.get(identifier, False) for identifier in expected}
     passed = sum(per_test.values())
     return {
         "success": passed == len(expected),
+        "execution_consistent": not (repo and exit_code not in (None, 0) and report
+            and not any(status in ("FAILED", "ERROR") for status in report.values())),
         "tests_run": len(report),
         "tests_passed": passed,
         "per_test": per_test,
     }
+
+
+def canonical_django_id(label):
+    match = re.fullmatch(r"(\S+) \(([^)]+)\)", label.strip())
+    return match.group(2) + "." + match.group(1) if match else label
+
+
+def required_test_passed(case, statuses, *, maintained=False):
+    """Pinned SWE-bench grading: exact IDs, then unambiguous truncated IDs.
+
+    F2P accepts PASSED/XFAIL; P2P also accepts SKIPPED. Missing cases fail.
+    Prefix matching is restricted to the dataset's unclosed parameter IDs.
+    """
+    key = case if case in statuses else None
+    passing = {"PASSED", "XFAIL"}
+    if key is None and case.count("[") > case.count("]"):
+        matches = [k for k in statuses if k.startswith(case)]
+        if matches and len({statuses[k] in passing for k in matches}) == 1:
+            key = matches[0]
+    return key is not None and (statuses[key] in passing or
+                                maintained and statuses[key] == "SKIPPED")

@@ -505,6 +505,16 @@ impl EnvironmentHost for RpcEnvironmentHost {
             &self.readable_artifacts,
         )
     }
+    fn finalize(&mut self, answer: &Value, ms: u64) -> Result<Value> {
+        call_with_files(
+            &self.process,
+            "environment.finalize",
+            json!({"final_answer":answer,"remaining_timeout_ms":ms}),
+            ms,
+            &self.files,
+            &self.readable_artifacts,
+        )
+    }
     fn close(&mut self) -> Result<()> {
         self.process.shutdown()
     }
@@ -612,18 +622,29 @@ impl PublicArtifactWrites {
             .map_err(|_| ControlError::new("INVALID_ARTIFACT_OFFSET"))?;
         let bytes: Vec<u8> = serde_json::from_value(params["content"].clone())
             .map_err(|_| ControlError::new("INVALID_ARTIFACT_BYTES"))?;
-        if id.is_empty() || id.len() > 64 || media.is_empty() || media.len() > 256
-            || size > LIMIT || bytes.len() > 256 * 1024
-            || (bytes.is_empty() && size != 0) || offset.checked_add(bytes.len()).is_none_or(|n| n > size)
-        { return Err(ControlError::new("INVALID_ARTIFACT_CHUNK")); }
+        if id.is_empty()
+            || id.len() > 64
+            || media.is_empty()
+            || media.len() > 256
+            || size > LIMIT
+            || bytes.len() > 256 * 1024
+            || (bytes.is_empty() && size != 0)
+            || offset.checked_add(bytes.len()).is_none_or(|n| n > size)
+        {
+            return Err(ControlError::new("INVALID_ARTIFACT_CHUNK"));
+        }
         if offset == 0 {
             let reserved: usize = self.pending.values().map(|(_, _, size)| size).sum();
-            if self.pending.contains_key(id) || self.pending.len() >= 16 || reserved + size > LIMIT {
+            if self.pending.contains_key(id) || self.pending.len() >= 16 || reserved + size > LIMIT
+            {
                 return Err(ControlError::new("ARTIFACT_UPLOAD_LIMIT"));
             }
-            self.pending.insert(id.to_owned(), (Vec::new(), media.to_owned(), size));
+            self.pending
+                .insert(id.to_owned(), (Vec::new(), media.to_owned(), size));
         }
-        let (buffer, expected_media, expected_size) = self.pending.get_mut(id)
+        let (buffer, expected_media, expected_size) = self
+            .pending
+            .get_mut(id)
             .ok_or_else(|| ControlError::new("INVALID_ARTIFACT_OFFSET"))?;
         if buffer.len() != offset || expected_media != media || *expected_size != size {
             return Err(ControlError::new("INVALID_ARTIFACT_OFFSET"));

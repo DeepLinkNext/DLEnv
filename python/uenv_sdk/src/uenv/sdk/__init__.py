@@ -183,6 +183,15 @@ class Environment(ABC):
         # self.workspace.run(argv) 自动使用本次调用剩余预算，不要求作者计算截止时间。
         # Worker 负责输入/输出校验和运行限制；这里不调用模型、评分或调度后端。
 
+    def finalize(self, task: TaskSpec, final_answer: list[dict]) -> list[dict]:
+        """Collect the submission after interaction, within the finalization reserve.
+
+        Default: preserve the Agent answer. Dataset environments may snapshot
+        their public workspace here. No model calls or private scoring inputs
+        are available. Errors fail the attempt; they must not become empty answers.
+        """
+        return deepcopy(final_answer)
+
     def close(self):
         """Optional plugin cleanup; Worker still owns underlying resources."""
         # 【可选实现】释放作者自己创建的连接等；底层容器和进程仍由系统回收。

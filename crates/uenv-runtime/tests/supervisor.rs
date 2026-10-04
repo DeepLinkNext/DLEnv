@@ -245,6 +245,8 @@ impl AgentHost for AgentProbe {
 
 #[derive(Default)]
 struct EnvironmentProbe {
+    collected_answer: Option<Value>,
+    finalize_calls: usize,
     readable_artifacts: Vec<Value>,
     closed: bool,
     reset_terminal: bool,
@@ -256,6 +258,14 @@ struct EnvironmentProbe {
 }
 
 impl EnvironmentHost for EnvironmentProbe {
+    fn finalize(&mut self, answer: &Value, ms: u64) -> Result<Value> {
+        assert!(ms > 0);
+        self.finalize_calls += 1;
+        Ok(self
+            .collected_answer
+            .clone()
+            .unwrap_or_else(|| answer.clone()))
+    }
     fn can_read_artifact(&self, reference: &Value) -> Result<bool> {
         Ok(self.readable_artifacts.contains(reference))
     }
@@ -1538,7 +1548,10 @@ fn multigeneration_tools_use_one_worker_budget_and_selected_bindings() {
         let clock = FixedClock(Cell::new(1_800_000_000_100));
         let supervisor = EpisodeSupervisor::new(&schema, &clock, capabilities(&plan));
         let mut agent = ToolLoopAgent;
-        let mut environment = EnvironmentProbe::default();
+        let mut environment = EnvironmentProbe {
+            collected_answer: Some(json!([{ "kind":"text", "text":"workspace snapshot" }])),
+            ..Default::default()
+        };
         let mut scorer = ScorerProbe::default();
         let mut backend = BackendProbe::default();
         let mut tools = ToolHostProbe::default();
@@ -1565,6 +1578,7 @@ fn multigeneration_tools_use_one_worker_budget_and_selected_bindings() {
             assert_eq!(result["error"]["code"], "TOOL_NOT_SELECTED");
             assert_eq!(result["usage"]["tool_call_count"], 0);
             assert_eq!(scorer.calls, 0);
+            assert_eq!(environment.finalize_calls, 0);
         } else {
             assert_eq!(result["execution_status"], "completed");
             assert_eq!(model.requests.len(), cap as usize);
@@ -1579,6 +1593,11 @@ fn multigeneration_tools_use_one_worker_budget_and_selected_bindings() {
                 }
             );
             assert_eq!(scorer.calls, 1);
+            assert_eq!(environment.finalize_calls, 1);
+            assert_eq!(
+                scorer.final_answer,
+                json!([{ "kind":"text", "text":"workspace snapshot" }])
+            );
             if cap == 2 {
                 assert_eq!(
                     model.requests[1]["messages"][2]["tool_call_id"],

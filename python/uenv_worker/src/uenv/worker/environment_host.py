@@ -13,6 +13,8 @@ class EnvironmentHost:
         self.session, self.artifacts = session, artifacts
         self.environment = None
         self._reset = False
+        self._finalized = False
+        self._task = None
         self._closed = False
 
     def bind(self, peer):
@@ -25,6 +27,7 @@ class EnvironmentHost:
         return {
             "environment.prepare": self.prepare,
             "environment.reset": self.reset,
+            "environment.finalize": self.finalize,
             "host.close": self.close,
         }
 
@@ -47,11 +50,29 @@ class EnvironmentHost:
         self.registry.validate("TaskSpec", params["task"])
         task = task_from_wire(params["task"], self.package["input_model"])
         self._reset = True
+        self._task = task
         with environment_operation(params["remaining_timeout_ms"]):
             result = to_wire(
                 self.environment.reset(task, seed=params["seed"])
             )
         self.registry.validate("Observation", result)
+        return result
+
+    def finalize(self, params):
+        if self._closed or not self._reset or self._finalized:
+            raise RpcError("ENVIRONMENT_FINALIZE_STATE_INVALID")
+        answer = params["final_answer"]
+        if not isinstance(answer, list):
+            raise RpcError("INVALID_FINAL_ANSWER")
+        for part in answer:
+            self.registry.validate("ContentPart", part)
+        self._finalized = True
+        with environment_operation(params["remaining_timeout_ms"]):
+            result = to_wire(self.environment.finalize(self._task, answer))
+        if not isinstance(result, list):
+            raise RpcError("INVALID_FINAL_ANSWER")
+        for part in result:
+            self.registry.validate("ContentPart", part)
         return result
 
     def close(self, params=None):

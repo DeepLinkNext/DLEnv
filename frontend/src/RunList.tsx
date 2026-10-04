@@ -332,7 +332,7 @@ export function RunList({
         <span>
           {catalog
             ? `${catalog.total} 条运行 · 训练采样请在训练详情中查看`
-            : "正在汇总运行与训练状态…"}
+            : error ? "运行记录暂时不可用" : "正在汇总运行与训练状态…"}
         </span>
         <span>{loading ? "正在刷新当前页…" : "每 15 秒更新"}</span>
       </div>
@@ -367,9 +367,9 @@ export function RunList({
         </div>
         {!filtered.length && (
           <Empty
-            title={loading ? "正在读取运行记录…" : "没有符合条件的运行"}
+            title={error && !catalog ? "运行记录加载失败" : loading ? "正在读取运行记录…" : "没有符合条件的运行"}
             detail={
-              loading ? "正在读取当前页的状态、进度和结果摘要。" : undefined
+              error && !catalog ? "连接恢复后会自动重试，也可点击刷新。" : loading ? "正在读取当前页的状态、进度和结果摘要。" : undefined
             }
           />
         )}

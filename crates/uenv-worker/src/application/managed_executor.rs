@@ -162,6 +162,14 @@ impl EnvironmentHost for RoleProcess {
         }
         .reset(t, seed, ms)
     }
+    fn finalize(&mut self, answer: &Value, ms: u64) -> Result<Value> {
+        RpcEnvironmentHost {
+            readable_artifacts: self.readable_artifacts.clone(),
+            process: self.get()?,
+            files: self.files.clone(),
+        }
+        .finalize(answer, ms)
+    }
     fn close(&mut self) -> Result<()> {
         if let Some(p) = self.slot.borrow().clone() {
             RpcEnvironmentHost {
@@ -235,14 +243,20 @@ impl Backend for RoleBackend {
     fn open(&mut self, b: &Value, _r: Option<&Value>, internet: bool, ms: u64) -> Result<Value> {
         let started = std::time::Instant::now();
         let mut task_bootstrap = self.bootstrap.clone();
-        let agent_slot = self.slots.get("agent").cloned()
+        let agent_slot = self
+            .slots
+            .get("agent")
+            .cloned()
             .ok_or_else(|| ControlError::new("ROLE_NOT_STARTED"))?;
         let settings = &self.settings;
         let companion = &self.companion;
         let companion_tools = &self.companion_tools;
         let cancel = &self.cancel;
         let session = self.backend.open_with_workspace_probe(
-            b, self.runtime.as_ref(), internet, ms,
+            b,
+            self.runtime.as_ref(),
+            internet,
+            ms,
             |backend, session_id, remaining| {
                 if cancel.is_cancelled() {
                     return Err(ControlError::new("EPISODE_CANCELLED"));
@@ -251,24 +265,32 @@ impl Backend for RoleBackend {
                 if let Some(spec) = companion {
                     let endpoint = backend.start_companion(spec, remaining)?;
                     task_bootstrap["tool_services"] = json!(
-                        companion_tools.iter().map(|name| (name.clone(), endpoint.clone()))
+                        companion_tools
+                            .iter()
+                            .map(|name| (name.clone(), endpoint.clone()))
                             .collect::<BTreeMap<_, _>>()
                     );
                 }
-                let remaining = ms.checked_sub(started.elapsed().as_millis() as u64)
+                let remaining = ms
+                    .checked_sub(started.elapsed().as_millis() as u64)
                     .filter(|n| *n > 0)
                     .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?;
                 let mut command = backend.role_command(
-                    "agent", &settings.platform_rootfs,
+                    "agent",
+                    &settings.platform_rootfs,
                     Path::new(string(&task_bootstrap, "package_directory")?),
                     &settings.role_arguments("uenv.worker.bootstrap:create_agent")?,
-                    &task_bootstrap.to_string(), remaining,
+                    &task_bootstrap.to_string(),
+                    remaining,
                 )?;
                 let process = RpcProcess::spawn_with_cancellation(&mut command, cancel.clone())?;
-                let probe = process.call("host.workspace_probe", json!({}),
+                let probe = process.call(
+                    "host.workspace_probe",
+                    json!({}),
                     ms.checked_sub(started.elapsed().as_millis() as u64)
                         .filter(|n| *n > 0)
-                        .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?);
+                        .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?,
+                );
                 match probe {
                     Ok(value) if value.as_str() == Some(session_id) => {
                         *agent_slot.borrow_mut() = Some(process);
@@ -287,7 +309,9 @@ impl Backend for RoleBackend {
         )?;
         let encoded = task_bootstrap.to_string();
         for (role, slot) in &self.slots {
-            if role == "agent" { continue; }
+            if role == "agent" {
+                continue;
+            }
             let mut cmd = if role == "model" {
                 // Only the trusted transport gets model credentials/network.
                 let mut c = self.backend.managed_command(&[
@@ -347,8 +371,7 @@ impl Backend for RoleBackend {
                 .filter(|n| *n > 0)
                 .ok_or_else(|| ControlError::new("SCORER_TIMEOUT"))
         };
-        if let ScoringSandboxRequest::Open {} = request
-        {
+        if let ScoringSandboxRequest::Open {} = request {
             if self.scoring_process.is_some() {
                 return Err(ControlError::new("SCORING_SANDBOX_ALREADY_OPEN"));
             }
@@ -624,9 +647,10 @@ impl ManagedExecutor {
 }
 
 impl RuntimeSettings {
-    pub fn selected_dataset(&self, dataset: &Value)
-        -> Option<&uenv_common::catalog_loader::DatasetSelection>
-    {
+    pub fn selected_dataset(
+        &self,
+        dataset: &Value,
+    ) -> Option<&uenv_common::catalog_loader::DatasetSelection> {
         self.dataset_selections.iter().find(|entry| {
             dataset["id"].as_str() == Some(entry.id.as_str())
                 && dataset["revision"].as_str() == Some(entry.revision.as_str())
@@ -637,9 +661,12 @@ impl RuntimeSettings {
 
     /// Prefer a verified default; otherwise require one exact publication profile.
     pub fn dataset_process(&self, dataset: &Value) -> Result<(&str, &ProcessProfile)> {
-        let selected = self.selected_dataset(dataset)
+        let selected = self
+            .selected_dataset(dataset)
             .ok_or_else(|| ControlError::new("DATASET_NOT_INSTALLED"))?;
-        if self.default_process_profile.as_ref()
+        if self
+            .default_process_profile
+            .as_ref()
             .is_some_and(|id| selected.process_profiles.contains(id))
         {
             return self.default_process();
@@ -651,7 +678,8 @@ impl RuntimeSettings {
             return Err(ControlError::new("AMBIGUOUS_PROCESS_PROFILE"));
         }
         let id = selected.process_profiles.iter().next().unwrap();
-        self.process_profiles.get_key_value(id)
+        self.process_profiles
+            .get_key_value(id)
             .map(|(id, profile)| (id.as_str(), profile))
             .ok_or_else(|| ControlError::new("PROCESS_PROFILE_NOT_INSTALLED"))
     }

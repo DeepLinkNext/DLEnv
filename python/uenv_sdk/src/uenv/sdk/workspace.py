@@ -150,3 +150,44 @@ class RemoteWorkspace(Workspace):
             self._session_id = None
             self._active = False
         return False
+
+
+def export_git_patch(workspace: Workspace, *, cwd: str, base: str = "HEAD",
+                     include_untracked: bool = False, timeout_ms: int | None = None):
+    """Export exact Git patch bytes through the workspace file capability.
+
+    Finalization may stage untracked files; explicit tool exports preserve the
+    index by default. The caller supplies an immutable base for benchmark tasks.
+    Command errors and the file size limit propagate, never truncate a patch.
+    """
+    import re
+    from uuid import uuid4
+    if base != "HEAD" and not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base):
+        raise ValueError("GIT_PATCH_REQUIRES_EXACT_BASE")
+    git = ["git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null"]
+    def run(args):
+        result = workspace.run(git + args, timeout_ms, cwd=cwd)
+        if result["exit_code"]:
+            raise RuntimeError("GIT_DIFF_EXPORT_FAILED")
+    if include_untracked:
+        run(["add", "-A", "--", "."])
+    path = ".uenv-patch-" + uuid4().hex
+    absolute = str(workspace.root / path)
+    exported = False
+    try:
+        run(["diff", "--no-ext-diff", "--no-textconv", "--binary", "--no-color",
+             "--src-prefix=a/", "--dst-prefix=b/", "--output=" + absolute, base, "--"])
+        artifact = workspace.export_file(path, media_type="text/x-diff")
+        exported = True
+        return artifact
+    finally:
+        # Only this invocation's generated output, outside the source repository.
+        try:
+            cleaned = workspace.run(["rm", "-f", "--", absolute], timeout_ms)
+            if cleaned["exit_code"]:
+                raise RuntimeError("GIT_DIFF_TEMP_CLEANUP_FAILED")
+        except Exception:
+            # Do not replace the export failure with a secondary timeout.
+            # The episode cleanup owns any residue in a failed workspace.
+            if exported:
+                raise
