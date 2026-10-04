@@ -65,6 +65,20 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def invoke(self):
         return await asyncio.to_thread(self.provider.generate, self.command)
 
+    async def test_failure_diagnostics_exclude_request_response_and_exception_payload(self):
+        async def private_failure(request):
+            raise ValueError("PRIVATE_MODEL_PAYLOAD_SHOULD_NOT_BE_LOGGED")
+        self.gateway.generate = private_failure
+        with self.assertLogs("uenv.bridge.model_gateway", level="ERROR") as captured:
+            with self.assertRaises(RpcError):
+                await self.invoke()
+        message = " ".join(captured.output)
+        self.assertIn("error_type=ValueError", message)
+        self.assertIn("private_failure", message)
+        self.assertNotIn("PRIVATE_MODEL_PAYLOAD", message)
+        self.assertNotIn("2+3?", message)
+        self.assertEqual(self.gateway.active, 0)
+
     async def test_worker_provider_gateway_preserves_config_and_actual_trace(self):
         result = await self.invoke()
         self.assertEqual(len(self.calls), 1)

@@ -9,6 +9,8 @@ or labels a response with the requested policy version.
 import asyncio
 from copy import deepcopy
 import json
+import logging
+import traceback
 from aiohttp import web
 from jsonschema import ValidationError
 from uenv.sdk import SchemaRegistry
@@ -102,7 +104,14 @@ class ModelGateway:
                     raise ValueError("Model response exceeds limit")
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as error:
+                # Keep request/model content private while preserving a useful
+                # server-side failure location for the trainer operator.
+                frame = traceback.extract_tb(error.__traceback__, limit=-1)[0]
+                logging.getLogger(__name__).error(
+                    "MODEL_GATEWAY_GENERATION_FAILED error_type=%s origin=%s:%s:%s",
+                    type(error).__name__, frame.filename.rsplit("/", 1)[-1], frame.name, frame.lineno,
+                )
                 raise web.HTTPBadGateway(
                     text="MODEL_GATEWAY_GENERATION_FAILED"
                 ) from None
