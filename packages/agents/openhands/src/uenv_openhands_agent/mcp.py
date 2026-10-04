@@ -42,13 +42,14 @@ def connect_tools(owner, definitions):
             if not isinstance(value, dict) or "content" not in value:
                 raise RpcError("MCP_OBSERVATION_INVALID")
             observation = Observation(**value)
-            owner.tool_observations[call["tool_call_id"]] = deepcopy(observation)
-            owner.stopped |= observation.terminated or observation.episode_truncated
+            final = owner.record_observation(call, observation)
             # 不使用 SDK 自动添加的“已执行工具”前缀；模型看到的内容必须
             # 与 Worker 记录的 Observation 一致，包括图片和终止标记。
             return MCPToolObservation(
                 tool_name=self.name,
-                content=owner.content.to_native(observation.content),
+                # No further model turn consumes a final result. Preserve the
+                # ArtifactRef in the recorded answer, without rendering its bytes.
+                content=[] if final else owner.content.to_native(observation.content),
                 is_error=False,
             )
 

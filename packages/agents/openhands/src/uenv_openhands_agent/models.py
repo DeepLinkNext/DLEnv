@@ -8,6 +8,10 @@ from uenv.sdk import Field, UEnvModel
 class OpenHandsAgentConfig(UEnvModel):
     """用户填写，Bridge 校验并补默认值，OpenHandsAgent 读取以装配会话。"""
 
+    final_answer_tool: Annotated[
+        str, Field("将所选工具的真实返回内容直接作为最终答案；为空时沿用模型回答和 finish。")
+    ] = ""
+
     system_prompt: Annotated[
         str, Field("用户附加的系统提示；空字符串表示不额外添加提示。")
     ] = ""

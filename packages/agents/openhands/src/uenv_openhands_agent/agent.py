@@ -50,6 +50,7 @@ class OpenHandsIntegration:
         workspace,
         model_id,
         system_prompt="",
+        final_answer_tool="",
     ):
         # Applied only when starting a task session, never while publishing
         # package metadata. tmux must not inherit the sandbox's /bin/false.
@@ -71,6 +72,9 @@ class OpenHandsIntegration:
         # bindings 是本次已解析的工具选择：包含名称、实现和配置，不在这里增添默认工具。
         # native_factories 提供官方工具工厂；python_definitions 提供用户的 UEnv Python 工具。
         self.context, self.bindings = context, {b["name"]: b for b in bindings}
+        if final_answer_tool and final_answer_tool not in self.bindings:
+            raise RpcError("FINAL_ANSWER_TOOL_NOT_SELECTED")
+        self.final_answer_tool = final_answer_tool
         self.native_factories = native_factories
         # pending 只保存当前模型生成后尚未领取的调用；执行时领取一次，防止重复或额外调用。
         # all_calls 保存本会话调用历史，用于把 OpenHands 消息还原为 UEnv 的完整调用记录。
@@ -139,6 +143,12 @@ class OpenHandsIntegration:
                 # 保存本次生成的回答内容；若之后执行 finish，其显式提交内容会覆盖这里。
                 owner.final_answer = generation["response"]
                 calls = generation.get("tool_calls", [])
+                # Reject before dispatch: a final result must not discard later actions.
+                if owner.final_answer_tool and any(
+                    call["name"] == owner.final_answer_tool for call in calls[:-1]
+                ):
+                    owner.failure = RpcError("FINAL_ANSWER_TOOL_MUST_BE_LAST")
+                    raise owner.failure
                 with owner.lock:
                     owner.pending = {c["tool_call_id"]: deepcopy(c) for c in calls}
                     owner.all_calls.update(
@@ -218,7 +228,7 @@ class OpenHandsIntegration:
                 if native_result is None:
                     raise RpcError("NATIVE_TOOL_NOT_EXECUTED")
                 # finish 是官方的结束工具，其 message 就是智能体显式提交的最终回答。
-                if self.original.name == "finish":
+                if self.original.name == "finish" and self.name != owner.final_answer_tool:
                     owner.final_answer = [{"kind": "text", "text": action.message}]
                 return native_result
 
@@ -356,12 +366,21 @@ class OpenHandsIntegration:
             observation = self.wait_context(
                 self.context.call_tool(call, execute=execute)
             )
-            self.stopped |= observation.terminated or observation.episode_truncated
-            self.tool_observations[call["tool_call_id"]] = deepcopy(observation)
+            self.record_observation(call, observation)
             return observation
         except (RpcError, AgentRuntimeError) as error:
             self.failure = error
             raise
+
+    def record_observation(self, call, observation):
+        """Keep the admitted result intact for both native and MCP tool paths."""
+        self.tool_observations[call["tool_call_id"]] = deepcopy(observation)
+        self.stopped |= observation.terminated or observation.episode_truncated
+        if self.final_answer_tool and call["name"] == self.final_answer_tool:
+            self.final_answer = deepcopy(observation.content)
+            self.stopped = True
+            return True
+        return False
 
     # OpenHands 的同步代码在一个线程内运行，UEnv 接口使用异步调用。
     # 此方法把操作提交回同一个任务事件循环并等待结果，避免为每次调用新建事件循环。
@@ -495,7 +514,7 @@ class OpenHandsAgent(AgentRunner):
         workspace,
         model_id,
     ) -> dict[str, ToolDefinition]:
-        # Agent 包当前只接受这项专用配置；模型、工具和预算使用系统已解析的配置。
+        # Package-owned config; model, tools and budgets remain in the resolved plan.
         schema = model_json_schema(OpenHandsAgentConfig)
         # Defaults are filled at submission; this boundary validates the complete result.
         schema["required"] = list(schema["properties"])
@@ -511,6 +530,7 @@ class OpenHandsAgent(AgentRunner):
             workspace,
             model_id,
             self.config["system_prompt"],
+            self.config["final_answer_tool"],
         )
 
         return self.integration.tool_definitions()

@@ -40,14 +40,14 @@ class AgentPackages(unittest.TestCase):
             manifest = build_manifest(package, directory)
             reference = manifest["config_schemas"]["agent"]
             self.assertEqual(
-                reference, "uenv://packages/agents/openhands/1.0.1/OpenHandsAgentConfig"
+                reference, "uenv://packages/agents/openhands/1.0.3/OpenHandsAgentConfig"
             )
             registry = SchemaRegistry.bundled()
             for artifact in manifest["schemas"]:
                 registry.register_artifact(
                     artifact, (directory / artifact["uri"]).read_bytes()
                 )
-            self.assertEqual(registry.apply_defaults(reference, {}), {"system_prompt": ""})
+            self.assertEqual(registry.apply_defaults(reference, {}), {"system_prompt": "", "final_answer_tool": ""})
             registry.validate(reference, {"system_prompt": "Explain your answer."})
             for invalid in (
                 {"system_prompt": 3},
@@ -62,16 +62,19 @@ class AgentPackages(unittest.TestCase):
                 ROOT
                 / "tests/fixtures/contracts/packages/openhands/schemas/OpenHandsAgentConfig.schema.json"
             )
-            # The old published schema stays immutable. A new package version
-            # changes its identity, not these unchanged config fields.
+            # Historical plans keep their published schema. New fields live only
+            # in the new package schema and are defaulted at submission.
             previous = json.loads(fixture.read_bytes())
-            self.assertEqual({k:v for k,v in schema.items() if k != "$id"},
-                             {k:v for k,v in previous.items() if k != "$id"})
+            self.assertEqual(schema["properties"]["system_prompt"], previous["properties"]["system_prompt"])
+            self.assertNotIn("final_answer_tool", previous["properties"])
+            registry.validate(reference, {"final_answer_tool": "export_patch"})
+            with self.assertRaises(ValidationError):
+                registry.validate(reference, {"final_answer_tool": 7})
 
     def test_openhands_agent_returns_native_definitions_and_owns_close(self):
         from uenv_openhands_agent.agent import OpenHandsAgent
         from uenv.sdk.tools import ToolDefinition
-        agent = OpenHandsAgent({"system_prompt": ""})
+        agent = OpenHandsAgent({"system_prompt": "", "final_answer_tool": ""})
         agent.close()
         with patch("uenv_openhands_agent.agent.OpenHandsIntegration") as constructor:
             integration = constructor.return_value
@@ -81,6 +84,21 @@ class AgentPackages(unittest.TestCase):
             agent.close()
             agent.close()
             integration.close.assert_called_once()
+
+    def test_final_tool_observation_is_copied_without_changing_worker_content(self):
+        from uenv.sdk import Observation
+        from uenv_openhands_agent.agent import OpenHandsIntegration
+        owner = object.__new__(OpenHandsIntegration)
+        owner.tool_observations, owner.final_answer, owner.stopped = {}, [], False
+        owner.final_answer_tool = "submit"
+        observation = Observation("answer with trailing space \n")
+        self.assertFalse(owner.record_observation({"name": "read", "tool_call_id": "read"}, observation))
+        self.assertFalse(owner.stopped)
+        self.assertTrue(owner.record_observation({"name": "submit", "tool_call_id": "submit"}, observation))
+        self.assertTrue(owner.stopped)
+        self.assertEqual(owner.final_answer, observation.content)
+        observation.content.clear()
+        self.assertEqual(owner.final_answer, [{"kind": "text", "text": "answer with trailing space \n"}])
 
     def test_openhands_cleanup_attempts_all_resources_and_deduplicates_executors(self):
         from types import SimpleNamespace
@@ -147,7 +165,7 @@ class AgentPackages(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "UNSUPPORTED_PLAIN_AGENT_CONFIGURATION"):
                     PlainAgent(invalid)
         with patch("uenv_openhands_agent.agent.OpenHandsIntegration") as integration:
-            OpenHandsAgent({"system_prompt": ""}).prepare(None, [], {}, {}, "/tmp", "model")
+            OpenHandsAgent({"system_prompt": "", "final_answer_tool": ""}).prepare(None, [], {}, {}, "/tmp", "model")
             integration.assert_called_once()
             integration.reset_mock()
             for invalid in ({}, {"system_prompt": 3}, {"system_prompt": "", "unknown": True}):
@@ -172,7 +190,7 @@ class AgentPackages(unittest.TestCase):
             PlainAgent({"history_policy": "full", "system_prompt": "", "final_answer_tool": "", "new_option": "value"})
         with patch("uenv_openhands_agent.agent.OpenHandsAgentConfig", ExtendedOpenHands):
             with patch("uenv_openhands_agent.agent.OpenHandsIntegration") as integration:
-                OpenHandsAgent({"system_prompt": "", "new_option": "value"}).prepare(
+                OpenHandsAgent({"system_prompt": "", "final_answer_tool": "", "new_option": "value"}).prepare(
                     None, [], {}, {}, "/tmp", "model")
                 integration.assert_called_once()
 

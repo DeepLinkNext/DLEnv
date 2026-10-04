@@ -70,7 +70,7 @@ class OpenHandsLocalTools(unittest.TestCase):
             def create(state, **config):
                 return [SimpleNamespace(executor=SimpleNamespace(close=lambda i=i: closed.append(i)))
                         for i in range(2)]
-        agent = OpenHandsAgent({"system_prompt":""})
+        agent = OpenHandsAgent({"system_prompt":"", "final_answer_tool":""})
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(RpcError, "NATIVE_TOOL_EXPORT_MUST_BE_SINGLE"):
                 agent.prepare(SimpleNamespace(), [binding], {binding["implementation"]["id"]:Factory},
@@ -297,6 +297,96 @@ class OpenHandsLocalTools(unittest.TestCase):
             finally:
                 integration.close()
                 asyncio.run(host.freeze())
+
+    def test_final_tool_must_be_selected_before_starting_conversation(self):
+        from uenv_openhands_agent.agent import OpenHandsIntegration
+        from uenv.sdk.errors import RpcError
+        with self.assertRaisesRegex(RpcError, "FINAL_ANSWER_TOOL_NOT_SELECTED"):
+            OpenHandsIntegration(None, [], {}, {}, "/tmp", "test-model", final_answer_tool="missing")
+
+    def test_final_tool_artifact_and_error_boundaries_through_real_mcp(self):
+        from uenv.sdk import SchemaRegistry, AgentRuntimeError, tool
+        from uenv.sdk.errors import RpcError
+        from uenv.worker.tool_host import ToolHost
+        from uenv.worker.agent_context import WorkerAgentContext
+        from uenv.worker.interfaces.mcp_server import McpToolServer
+        from uenv_openhands_agent.agent import OpenHandsIntegration
+        import hashlib
+
+        raw = b"diff with trailing context\n \n"
+        reference = {"uri": "file:///synthetic/patch.diff", "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+                     "size_bytes": len(raw), "media_type": "text/x-diff"}
+        answer = [{"kind": "artifact", "artifact": reference}]
+        for scenario in ("artifact", "not-last", "error"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                calls, generations = [], []
+                @tool
+                def submit_patch() -> Observation:
+                    calls.append("submit_patch")
+                    if scenario == "error":
+                        raise ValueError("synthetic export failure")
+                    return Observation(reference)
+                @tool
+                def later_action() -> Observation:
+                    calls.append("later_action")
+                    return Observation("later")
+                selected = {"submit_patch": submit_patch, "later_action": later_action}
+                identity = {"id": "agents/openhands", "version": "1.0.3", "digest": "sha256:" + "1" * 64}
+                bindings = [{"name": name, "implementation": {**identity, "id": "tools/test/" + name},
+                             "execution_scope": definition.execution_scope, "required_capabilities": [],
+                             "config": {"schema_ref": "uenv://schemas/vnext/EmptyConfig", "data": {}}}
+                            for name, definition in selected.items()]
+                host = ToolHost(SchemaRegistry.bundled())
+                class Context(WorkerAgentContext):
+                    async def generate(self, messages):
+                        assert not generations, "final result reached another model generation"
+                        generations.append(messages)
+                        names = ["submit_patch", "later_action"] if scenario == "not-last" else ["submit_patch"]
+                        requested = [{"tool_call_id": name, "generation_id": "gen", "name": name,
+                                      "implementation": next(b["implementation"] for b in bindings if b["name"] == name),
+                                      "arguments": {}, "timeout_ms": 5000} for name in names]
+                        self._mcp_pending = {c["tool_call_id"]: c for c in requested}
+                        return {"generation_id": "gen", "response": [], "tool_calls": requested,
+                                "finish_reason": "tool_calls", "output_token_count": 1, "model_id": "test-model"}
+                    async def call_tool(self, call, *, execute=None):
+                        result = await host.execute(call, execute)
+                        if result["status"] == "error":
+                            raise AgentRuntimeError(result["error"])
+                        return Observation(**result["observation"])
+                context = Context(None, SchemaRegistry.bundled(), bindings)
+                async def call_mcp(name, arguments):
+                    return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+                        context.call_mcp_tool(name, arguments), integration._context_loop))
+                server = McpToolServer(selected, call_mcp)
+                context._mcp_factory = lambda: server.client_config
+                integration = None
+                try:
+                    integration = OpenHandsIntegration(context, bindings, {}, selected, directory,
+                                                       "test-model", final_answer_tool="submit_patch")
+                    host.prepare(bindings, {b["implementation"]["id"]: selected[b["name"]] for b in bindings},
+                                 {b["name"]: SimpleNamespace(config={}, environment=None) for b in bindings}, identity)
+                    operation = integration.run_async({"content": [{"kind": "text", "text": "Submit the artifact."}],
+                                                       "terminated": False, "episode_truncated": False})
+                    if scenario == "not-last":
+                        with self.assertRaisesRegex(RpcError, "FINAL_ANSWER_TOOL_MUST_BE_LAST"):
+                            asyncio.run(operation)
+                        self.assertEqual(calls, [])
+                    elif scenario == "error":
+                        with self.assertRaises(AgentRuntimeError):
+                            asyncio.run(operation)
+                        self.assertEqual(integration.final_answer, [])
+                    else:
+                        self.assertEqual(asyncio.run(operation), answer)
+                        recorded = integration.tool_observations["submit_patch"].content
+                        self.assertEqual(recorded, answer)
+                        self.assertIsNot(recorded, integration.final_answer)
+                        self.assertEqual(calls, ["submit_patch"])
+                    self.assertEqual(len(generations), 1)
+                finally:
+                    if integration is not None:
+                        integration.close()
+                    server.close()
+                    asyncio.run(host.freeze())
 
     def test_publication_does_not_start_native_executors(self):
         from unittest.mock import patch
