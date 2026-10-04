@@ -23,6 +23,7 @@ _COMMAND_OUTPUT_LIMIT = 1024 * 1024
 # 每次生命周期调用都有独立预算，不把截止时间固定在环境实例上。
 # ContextVar 隔离并发调用；离开 reset 后不会把过期预算留给后续工具或清理。
 _environment_deadline = ContextVar("environment_deadline", default=None)
+_finalizing_session = ContextVar("finalizing_session", default=None)
 
 
 def _check_environment_deadline():
@@ -102,7 +103,7 @@ class SandboxSession(Workspace):
         validate_content(content)
         with self._lock:
             _check_environment_deadline()
-            if self._frozen:
+            if self._frozen and _finalizing_session.get() is not self:
                 raise RuntimeError("TOOLS_FROZEN")
             self._file_path(path).write_bytes(content)
 
@@ -139,7 +140,7 @@ class SandboxSession(Workspace):
             _check_environment_deadline()
             if time.monotonic() >= deadline:
                 raise TimeoutError("SESSION_COMMAND_TIMEOUT")
-            if self._frozen:
+            if self._frozen and _finalizing_session.get() is not self:
                 raise RuntimeError("TOOLS_FROZEN")
             # These belong to role bootstrap/transport, not task commands.
             # Keep the image's ordinary PATH/PYTHONPATH and installed libraries.
@@ -202,6 +203,24 @@ class SandboxSession(Workspace):
                     self._processes.discard(process)
             process.stdout.close()
             process.stderr.close()
+
+    @contextmanager
+    def finalization_operation(self, timeout_ms):
+        """Grant only this lifecycle call access after shared tools are frozen.
+
+        ToolHost has stopped tool dispatch and native writers. Keep the shared
+        session frozen for all other contexts while Environment exports it.
+        """
+        self.freeze_tools()
+        with environment_operation(timeout_ms):
+            token = _finalizing_session.set(self)
+            try:
+                yield
+            finally:
+                try:
+                    self.freeze_tools()
+                finally:
+                    _finalizing_session.reset(token)
 
     def freeze_tools(self):
         with self._lock:

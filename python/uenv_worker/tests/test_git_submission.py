@@ -2,7 +2,7 @@
 import tempfile, unittest, subprocess
 from pathlib import Path
 from uenv.sdk.workspace import export_git_patch
-from uenv.worker.session import SandboxSession, environment_operation
+from uenv.worker.session import SandboxSession
 
 class GitSubmissionTests(unittest.TestCase):
     def test_exact_large_patch_new_file_commit_and_binary(self):
@@ -21,7 +21,8 @@ class GitSubmissionTests(unittest.TestCase):
                     self.exported=self.read_file(path)
                     return {"media_type":media_type}
             session=Session({"session_id":"git-test"},root)
-            with environment_operation(10000):
+            session.freeze_tools()
+            with session.finalization_operation(10000):
                 ref=export_git_patch(session,cwd="repo",base=base,include_untracked=True)
             self.assertEqual(ref["media_type"],"text/x-diff")
             patch=session.exported

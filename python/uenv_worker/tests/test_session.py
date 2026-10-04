@@ -24,6 +24,37 @@ class SessionTests(unittest.TestCase):
         self.session.freeze_tools()
         self.directory.cleanup()
 
+    def test_finalization_keeps_other_contexts_and_later_tools_frozen(self):
+        self.session.freeze_tools()
+        errors = []
+        def late_tool():
+            try:
+                self.session.write_file("late", b"forbidden")
+            except RuntimeError as error:
+                errors.append(str(error))
+        with self.session.finalization_operation(3000):
+            thread = threading.Thread(target=late_tool)
+            thread.start(); thread.join()
+            self.session.write_file("snapshot", b"exact \n")
+            result = self.session.run([sys.executable, "-c", "print('finalized')"])
+            self.assertEqual(result["stdout"], b"finalized\n")
+            other = Session({}, self.directory.name)
+            other.freeze_tools()
+            with self.assertRaisesRegex(RuntimeError, "TOOLS_FROZEN"):
+                other.write_file("other", b"forbidden")
+        self.assertEqual(errors, ["TOOLS_FROZEN"])
+        self.assertFalse((Path(self.directory.name) / "late").exists())
+        self.assertEqual(self.session.read_file("snapshot"), b"exact \n")
+        with self.assertRaisesRegex(RuntimeError, "TOOLS_FROZEN"):
+            self.session.run([sys.executable, "-c", "pass"], 1000)
+
+    def test_failed_finalization_does_not_reopen_shared_tools(self):
+        with self.assertRaisesRegex(RuntimeError, "EXPORT_FAILED"):
+            with self.session.finalization_operation(1000):
+                raise RuntimeError("EXPORT_FAILED")
+        with self.assertRaisesRegex(RuntimeError, "TOOLS_FROZEN"):
+            self.session.write_file("late", b"forbidden")
+
     def test_commands_share_budget_and_cannot_extend_it(self):
         with self.assertRaisesRegex(TimeoutError, "EPISODE_TIMEOUT"):
             with environment_operation(150):

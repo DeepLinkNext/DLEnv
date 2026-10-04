@@ -67,7 +67,7 @@ class EnvironmentHost:
         for part in answer:
             self.registry.validate("ContentPart", part)
         self._finalized = True
-        with environment_operation(params["remaining_timeout_ms"]):
+        with self.session.finalization_operation(params["remaining_timeout_ms"]):
             result = to_wire(self.environment.finalize(self._task, answer))
         if not isinstance(result, list):
             raise RpcError("INVALID_FINAL_ANSWER")

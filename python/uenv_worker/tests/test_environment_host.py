@@ -158,9 +158,12 @@ class EnvironmentHostTests(unittest.TestCase):
                 raise RuntimeError("SNAPSHOT_FAILED")
         self.package["environment"] = Finalizer
         self.prepare(); self.reset()
+        self.session.freeze_tools()
         with self.assertRaisesRegex(RuntimeError, "SNAPSHOT_FAILED"):
             self.host.finalize({"final_answer": [], "remaining_timeout_ms": 1000})
         self.assertEqual(self.session.read_file("snapshot"), b"exact \n")
+        with self.assertRaisesRegex(RuntimeError, "TOOLS_FROZEN"):
+            self.session.write_file("late", b"forbidden")
 
     def test_legacy_reset_is_rejected_before_execution(self):
         class LegacyEnvironment(Environment):
