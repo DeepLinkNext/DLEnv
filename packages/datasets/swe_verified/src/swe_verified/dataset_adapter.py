@@ -122,6 +122,17 @@ def pytest_test_files(test_patch):
     return files
 
 
+# Scikit-learn runs a compiled OpenMP probe while building extensions. Runtime
+# /tmp is intentionally noexec; use an invocation-owned executable workspace
+# directory without weakening the sandbox or changing dependency versions.
+_SCIKIT_LEARN_INSTALL = """import os,pathlib,subprocess,sys,tempfile
+with tempfile.TemporaryDirectory(prefix=".uenv-build-", dir=".") as directory:
+    environment = dict(os.environ, TMPDIR=str(pathlib.Path(directory).resolve()))
+    result = subprocess.run([sys.executable, "-m", "pip", "install", "-e", ".", "--no-build-isolation"], env=environment)
+sys.exit(result.returncode)
+"""
+
+
 def evaluation_plan(row):
     variant = "verified"
     if "evaluation_plan" in row:
@@ -143,7 +154,7 @@ def evaluation_plan(row):
     install = row.get("install_cmd")
     if install is None:
         install = {
-            "scikit-learn/scikit-learn": "pip install -e . --no-build-isolation",
+            "scikit-learn/scikit-learn": "python -c " + shlex.quote(_SCIKIT_LEARN_INSTALL),
             "matplotlib/matplotlib": "pip install -e .",
             "pydata/xarray": "pip install -e .",
         }.get(repo)
