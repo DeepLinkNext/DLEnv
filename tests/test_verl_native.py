@@ -59,6 +59,18 @@ class SamplingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, 'PlainAgent or OpenHands'):
             validate_run({**run, 'agent': {'implementation': {'id': 'agents/unknown'}}})
 
+    def test_parser_projection_preserves_original_nullable_schema_and_ambiguous_unions(self):
+        from uenv.bridge.integrations.verl.sampling import _tool_parser_schema
+        tool = {"type": "function", "function": {"name": "terminal", "parameters": {
+            "type": "object", "properties": {
+                "timeout": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "null"}]},
+                "ambiguous": {"anyOf": [{"type": "string"}, {"type": "integer"}]}}}}}
+        before = deepcopy(tool)
+        projected = _tool_parser_schema(tool)
+        self.assertEqual(tool, before)
+        self.assertEqual(projected["function"]["parameters"]["properties"]["timeout"]["type"], "number")
+        self.assertNotIn("type", projected["function"]["parameters"]["properties"]["ambiguous"])
+
     def setUp(self):
         self.tokenizer = SimpleNamespace(is_fast=True, chat_template="template", special_tokens_map={},
             backend_tokenizer=SimpleNamespace(to_str=lambda: "vocabulary"),

@@ -13,6 +13,32 @@ from uenv.bridge.integrations.verl.adapter import VerlAdapter
 
 @unittest.skipUnless(os.environ.get("UENV_VERL_TOKENIZER"), "requires local VeRL tokenizer fixture")
 class ContinuousRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_parser_coerces_openhands_nullable_fields_without_changing_prompt_schema(self):
+        from copy import deepcopy
+        from transformers import AutoTokenizer
+        from verl.experimental.agent_loop.tool_parser import ToolParser
+        from verl.tools.schemas import OpenAIFunctionToolSchema
+        from uenv.bridge.integrations.verl.sampling import _tool_parser_schema
+        tokenizer = AutoTokenizer.from_pretrained(os.environ["UENV_VERL_TOKENIZER"], local_files_only=True)
+        properties = {name: {"anyOf": [schema, {"type": "null"}]} for name, schema in {
+            "timeout": {"type": "number", "minimum": 0}, "insert_line": {"type": "integer"},
+            "view_range": {"type": "array", "items": {"type": "integer"}},
+            "file_text": {"type": "string"}, "old_str": {"type": "string"}}.items()}
+        tool = {"type": "function", "function": {"name": "editor", "description": "edit",
+                 "parameters": {"type": "object", "properties": properties}}}
+        before = deepcopy(tool)
+        parsed_schema = OpenAIFunctionToolSchema.model_validate(_tool_parser_schema(tool))
+        parser = ToolParser.get_tool_parser("qwen3_coder", tokenizer)
+        text = ('<tool_call><function=editor><parameter=timeout>2.5</parameter>'
+                '<parameter=insert_line>3</parameter><parameter=view_range>[1, -1]</parameter>'
+                '<parameter=file_text>123</parameter><parameter=old_str>null</parameter>'
+                '</function></tool_call>')
+        _, calls = await parser.extract_tool_calls(tokenizer.encode(text, add_special_tokens=False), [parsed_schema])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0].arguments), dict(timeout=2.5, insert_line=3,
+                         view_range=[1, -1], file_text="123", old_str=None))
+        self.assertEqual(tool, before)
+
     async def test_native_qwen_tools_preserve_actual_tokens_across_three_turns(self):
         from transformers import AutoTokenizer
         from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder

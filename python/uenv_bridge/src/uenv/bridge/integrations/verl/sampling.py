@@ -47,6 +47,29 @@ def validate_chat_template_kwargs(settings):
     return deepcopy(settings)
 
 
+def _tool_parser_schema(tool):
+    """Project nullable parameter types for VeRL's XML value coercion only.
+
+    The native parser accepts flat property types, unlike the full JSON Schema
+    used by OpenHands. It already handles null explicitly. Keep the original
+    schema in the model prompt and in Worker validation; do not erase any of
+    those constraints or guess a type for ambiguous unions.
+    """
+    projected = deepcopy(tool)
+    properties = projected.get("function", {}).get("parameters", {}).get("properties", {})
+    for schema in properties.values():
+        branches = schema.get("anyOf", [])
+        if "type" not in schema and len(branches) == 2:
+            types = [branch.get("type") for branch in branches]
+            if "null" in types:
+                concrete = [kind for kind in types if kind != "null"]
+                if len(concrete) == 1 and concrete[0] in (
+                    "string", "integer", "number", "boolean", "array", "object"
+                ):
+                    schema["type"] = concrete[0]
+    return projected
+
+
 class VerlSampler:
     def __init__(self, manager, tokenizer, *, identity, model_id, prompt_length, response_length, sampling_params,
                  chat_template_kwargs=None, tool_parser_format="hermes", continuous_token_builder=None):
@@ -91,7 +114,7 @@ class VerlSampler:
                 parser = ToolParser.get_tool_parser(self.tool_parser_format, self.tokenizer)
             except (ValueError, KeyError) as error:
                 raise ValueError("Unsupported VeRL tool parser format: " + str(self.tool_parser_format)) from error
-            typed_tools = [OpenAIFunctionToolSchema.model_validate(tool) for tool in tools]
+            typed_tools = [OpenAIFunctionToolSchema.model_validate(_tool_parser_schema(tool)) for tool in tools]
             template_options["tools"] = deepcopy(tools)
         messages = self._canonical_messages(request["messages"])
         if self.continuous_token_builder is None:
