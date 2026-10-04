@@ -48,7 +48,7 @@ actor_rollout_ref:
     top_k: -1
     calculate_log_probs: true
     multi_turn:
-      enable: false  # UEnv owns tools; this integration still allows only one generation.
+      enable: false  # Enable with data.continuous_token for OpenHands; UEnv executes the tools.
       format: hermes  # Native tool-response parser; use qwen3_coder for Qwen XML tools.
     log_prob_micro_batch_size_per_gpu: 1
     tensor_model_parallel_size: 1
