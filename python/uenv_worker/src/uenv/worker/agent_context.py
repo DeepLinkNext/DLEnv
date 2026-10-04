@@ -6,7 +6,7 @@ from copy import deepcopy
 
 from uenv.sdk import AgentContext, AgentRuntimeError, Observation, task_from_wire
 
-from .rpc import RpcError
+from .rpc import RpcError, report_component_exception
 
 
 def observation_from_result(result):
@@ -26,6 +26,7 @@ class WorkerAgentContext(AgentContext):
         self._seed = None
         self._execute_tool = execute_tool
         self._step_lock = asyncio.Lock()
+        self._tool_failure = None
         self._mcp_factory = None
         self._mcp_pending = {}
 
@@ -67,6 +68,8 @@ class WorkerAgentContext(AgentContext):
             raise AgentRuntimeError({"code": error.code}) from error
 
     async def generate(self, messages):
+        if self._tool_failure is not None:
+            raise self._tool_failure
         generation = await self._request("generate", messages)
         python_names = {b["name"] for b in self._tools if "native_agent" not in b}
         self._mcp_pending = {
@@ -101,6 +104,8 @@ class WorkerAgentContext(AgentContext):
         # One local entry for Python and framework tools. Worker owns the
         # admission/completion transaction; native objects never cross RPC.
         async with self._step_lock:
+            if self._tool_failure is not None:
+                raise self._tool_failure
             self._mcp_pending.pop(call["tool_call_id"], None)
             if self._execute_tool is None:
                 raise AgentRuntimeError({"code": "TOOL_EXECUTOR_UNAVAILABLE"})
@@ -109,7 +114,24 @@ class WorkerAgentContext(AgentContext):
                 result = admitted["result"]
             else:
                 effective = admitted["call"]
-                result = await self._execute_tool(effective, execute)
+                try:
+                    result = await self._execute_tool(effective, execute)
+                except Exception as error:
+                    # An admitted call without a reply is uncertain. Do not
+                    # fabricate completion or let a framework hide the original
+                    # failure by trying the next generation/tool transaction.
+                    if isinstance(error, AgentRuntimeError):
+                        self._tool_failure = error
+                        raise
+                    report_component_exception(error)
+                    failure = AgentRuntimeError({
+                        "code": error.code if isinstance(error, RpcError)
+                        else "COMPONENT_CALL_FAILED",
+                        "phase": "tool",
+                        "operation_id": effective["tool_call_id"],
+                    })
+                    self._tool_failure = failure
+                    raise failure from error
                 result = await self._request("step.complete", result)
             self._registry.validate("ToolResult", result)
             self._observation = observation_from_result(result)

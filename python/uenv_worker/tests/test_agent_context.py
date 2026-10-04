@@ -1,9 +1,11 @@
 import json
 import unittest
+import contextlib
+import io
 from copy import deepcopy
 from pathlib import Path
 
-from uenv.sdk import Observation, SchemaRegistry, UEnvModel
+from uenv.sdk import AgentRuntimeError, Observation, SchemaRegistry, UEnvModel
 from uenv.worker.agent_context import WorkerAgentContext
 
 
@@ -70,3 +72,37 @@ class AgentContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(peer.method, "step.complete")
         observed.content.clear()
         self.assertEqual(context.observation.content, feedback["content"])
+
+    async def test_unexpected_tool_failure_is_sticky_without_false_completion(self):
+        class Peer:
+            def __init__(self): self.calls = []
+            def request(self, method, value):
+                self.calls.append(method)
+                return {"call": value}
+        async def broken(call, callback):
+            raise TypeError("private payload must not leave the task")
+        peer = Peer()
+        context = WorkerAgentContext(peer, SchemaRegistry.bundled(), [], broken)
+        diagnostics = io.StringIO()
+        with contextlib.redirect_stderr(diagnostics):
+            with self.assertRaises(AgentRuntimeError) as first:
+                await context.call_tool({"tool_call_id": "first"})
+        self.assertEqual(first.exception.code, "COMPONENT_CALL_FAILED")
+        self.assertNotIn("private payload", str(first.exception))
+        self.assertIn("TypeError", diagnostics.getvalue())
+        self.assertNotIn("private payload", diagnostics.getvalue())
+        for operation in (context.generate([]), context.call_tool({"tool_call_id": "second"})):
+            with self.assertRaises(AgentRuntimeError) as later:
+                await operation
+            self.assertIs(later.exception, first.exception)
+        self.assertEqual(peer.calls, ["step.begin"])
+
+    async def test_known_tool_error_keeps_original_code(self):
+        class Peer:
+            def request(self, method, value): return {"call": value}
+        original = AgentRuntimeError({"code": "TOOL_BACKGROUND_WRITER_NOT_STOPPED"})
+        async def broken(call, callback): raise original
+        context = WorkerAgentContext(Peer(), SchemaRegistry.bundled(), [], broken)
+        with self.assertRaises(AgentRuntimeError) as raised:
+            await context.call_tool({"tool_call_id": "first"})
+        self.assertIs(raised.exception, original)

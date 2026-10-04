@@ -14,6 +14,24 @@ from uenv.sdk.errors import RpcError
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 
+def report_component_exception(error):
+    # Operator diagnostics contain only exception type and code locations;
+    # never print arguments, source lines, local values or exception text.
+    import sys
+    import traceback
+    from pathlib import Path
+
+    locations = " > ".join(
+        f"{Path(frame.filename).name}:{frame.lineno}"
+        for frame in traceback.extract_tb(error.__traceback__)[-8:]
+    )
+    print(
+        f"Component exception {type(error).__name__}: {locations}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 class RpcPeer:
     def __init__(self, reader, writer, handlers=None, *, start=True):
         self.reader, self.writer = reader, writer
@@ -70,21 +88,7 @@ class RpcPeer:
             response = {"result": result}
         except Exception as error:
             succeeded = False
-            # Operator diagnostics contain only exception type and code locations;
-            # never print arguments, source lines, local values or exception text.
-            import sys
-            import traceback
-            from pathlib import Path
-
-            locations = " > ".join(
-                f"{Path(frame.filename).name}:{frame.lineno}"
-                for frame in traceback.extract_tb(error.__traceback__)[-8:]
-            )
-            print(
-                f"Component exception {type(error).__name__}: {locations}",
-                file=sys.stderr,
-                flush=True,
-            )
+            report_component_exception(error)
             # AgentContext wraps callback failures in the SDK's public error.
             # Preserve its code when it returns through the outer agent call,
             # without forwarding credentials, arguments or exception strings.
