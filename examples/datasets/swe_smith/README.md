@@ -22,7 +22,9 @@ packages/datasets/swe_smith/src/swe_smith/
 
 从数据集包 1.0.4 起，默认任务准备与补丁评分使用固定官方 profile 的安装命令，把仓库依赖绑定到当前工作区，避免测试仍导入镜像中 `/testbed` 的原始代码。旧 revision 中的准备命令不会自动更新；升级时需用同一原始数据重新发布，并在 Worker 上启用新的代码包和数据 revision。
 
-`models.py` 定义公开输入和评分材料的类型。训练示例使用 PlainAgent 1.0.3、工作区工具 1.0.2 和数据集包 1.0.5：模型一次生成一个 submit_patch 工具调用，在一个现有文件中完成一次精确替换，并由同一工具调用返回 Git 生成的最终补丁附件。工具结果不替换原模型 token 或 logprob，评分规则不变。采集示例仍保留无工具的直接补丁方式。
+`models.py` 定义公开输入和评分材料的类型。训练示例使用 OpenHands 1.0.3、工作区工具 1.0.3 和数据集包 1.0.5：多轮读取、编辑与验证仓库，最后调用 submit_patch 导出 Git 产生的补丁附件。附件直接送入原评分器，不经模型复写。VeRL 使用实际生成的 token 和 logprob，工具反馈只作为后续输入，loss mask 为 0。采集示例仍保留无工具的直接补丁方式。
+
+多轮训练需要包含原生 continuous_token_builder 的 VeRL 0.9 环境。在训练器配置设置 `data.continuous_token.enable: true`、`data.continuous_token.model_family: qwen`（Qwen 模型），以及 `actor_rollout_ref.rollout.multi_turn.enable: true` 和 `format: qwen3_coder`。初始提示词须容纳 OpenHands 工具定义；`data.max_response_length` 限制整条展开轨迹，包括工具反馈，不只是模型输出。原 GSM8K 单轮配置仍可使用默认关闭值。CPU 回归不能替代真实 GPU 训练与效果验收。
 
 ## 获取完整输入
 
@@ -138,24 +140,46 @@ dataset:  # 选择已发布的数据；不填写 sample_ids，使用该划分的
   revision: REPLACE_WITH_PUBLISHED_REVISION  # 必填：替换为 uenv data info 返回的 sha256: 前缀及完整摘要
   split: train  # 本次使用的真实数据划分
   subset: with-problem-statement  # 该划分的子集；没有子集时留空
-agent:  # 执行本次任务的智能体
+agent:  # OpenHands 多轮读取、编辑与验证实际仓库
   implementation:
-    id: agents/plain  # PlainAgent：根据下面的提示词调用模型和已配置工具
-    version: 1.0.3  # 支持将指定工具的真实产物作为最终答案
+    id: agents/openhands
+    version: 1.0.3
   config:
-    history_policy: full  # 每次生成携带完整交互历史
     system_prompt: >-
-      Repair the issue using the supplied public source excerpts. In a single response,
-      call submit_patch once with path, old_text, new_text and cwd. Copy old_text
-      verbatim from the supplied source; it must be nonempty and occur exactly once.
-      Include workspace_path in path and use it as cwd. This call edits one existing
-      file and exports its real Git diff. Do not handwrite a diff or change tests.
-    final_answer_tool: submit_patch  # 提交该工具返回的实际补丁附件，不再生成一次回答
+      Repair the public issue in the repository identified by workspace_path.
+      Inspect actual source using terminal and file editor, make a concrete correction,
+      and use tool feedback to verify it. Do not modify tests. After editing and checking
+      the repository, call submit_patch with cwd set to workspace_path. This exports
+      the actual Git patch as an attachment and ends the task. Do not handwrite or
+      copy a diff into finish.message, and do not call finish to submit the patch.
+      If new source files are required, add them to the Git index before submit_patch.
+      The original tests determine success.
+    final_answer_tool: submit_patch  # 使用工具产生的附件原始字节作为最终补丁
 tools:
+- name: terminal
+  implementation:
+    id: agents/openhands/tools/terminal
+    version: 1.0.3
+  config: {}
+- name: file_editor
+  implementation:
+    id: agents/openhands/tools/file_editor
+    version: 1.0.3
+  config: {}
+- name: task_tracker
+  implementation:
+    id: agents/openhands/tools/task_tracker
+    version: 1.0.3
+  config: {}
+- name: finish
+  implementation:
+    id: agents/openhands/tools/finish
+    version: 1.0.3
+  config: {}
 - name: submit_patch
   implementation:
-    id: tools/workspace/tools/edit_file_and_export_git_diff
-    version: 1.0.2
+    id: tools/workspace/tools/export_git_diff
+    version: 1.0.3
   config: {}
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: true  # true 启用评分；false 只采集轨迹
@@ -182,9 +206,9 @@ model:  # 任务调用的模型服务
 limits:  # 每条任务的执行预算
   total_timeout_ms: 3600000  # 总超时，单位毫秒；包含排队、执行和评分
   finalize_reserve_ms: 1800000  # 为结果保存和可选评分预留的毫秒数，计入总超时
-  max_generations: 1  # 最多发起多少次模型生成；失败调用也计数
-  max_tool_calls: 1  # 一次精确编辑并导出补丁；不提供多文件编辑或多轮纠错
-  max_total_output_tokens: 4096  # 整条任务累计生成的 token 上限
+  max_generations: 32  # 最多发起多少次模型生成；失败调用也计数
+  max_tool_calls: 64  # 包括读取、编辑、验证与最终导出
+  max_total_output_tokens: 32768  # 整条任务累计生成的 token 上限
 retry:  # 任务基础设施失败时的重试设置
   max_attempts: 1  # 含首次执行的最大尝试次数；1 表示不重试
   initial_backoff_ms: 500  # 允许重试时的初始等待，单位毫秒

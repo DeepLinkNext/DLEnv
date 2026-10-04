@@ -7,6 +7,7 @@ hydra:
   searchpath: [pkg://verl.trainer.config]
 
 data:
+  continuous_token: {enable: false, model_family: auto}
   apply_chat_template_kwargs: {}  # Model template options; native token-record format remains fixed.
   train_files: [./training-input/samples.jsonl]
   val_files: [./validation-input/samples.jsonl]  # Prepare disjoint held-out samples; native VeRL requires a nonempty loader.

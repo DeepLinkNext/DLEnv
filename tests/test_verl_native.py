@@ -54,8 +54,10 @@ class SamplingTests(unittest.IsolatedAsyncioTestCase):
             validate_run(invalid)
         # A single tool generation is eligible; Worker owns execution/admission.
         validate_run({**run, 'tools': [{'implementation': {'id': 'tools/workspace'}}]})
-        with self.assertRaisesRegex(ValueError, 'PlainAgent'):
-            validate_run({**run, 'agent': {'implementation': {'id': 'agents/openhands'}}})
+        validate_run({**run, 'agent': {'implementation': {'id': 'agents/openhands'}},
+                      'limits': {**run['limits'], 'max_generations': 32}})
+        with self.assertRaisesRegex(ValueError, 'PlainAgent or OpenHands'):
+            validate_run({**run, 'agent': {'implementation': {'id': 'agents/unknown'}}})
 
     def setUp(self):
         self.tokenizer = SimpleNamespace(is_fast=True, chat_template="template", special_tokens_map={},
@@ -67,6 +69,89 @@ class SamplingTests(unittest.IsolatedAsyncioTestCase):
         self.sampler = VerlSampler(self.manager, self.tokenizer, identity=tokenizer_identity(self.tokenizer), model_id="model", prompt_length=4, response_length=8, sampling_params={"temperature":1,"top_p":0.9,"top_k":-1,"logprobs":True})
         self.request = {"model": "model", "messages": [{"role": "user", "content": "question"}],
                         "temperature": 1, "top_p": 0.9, "max_tokens": 4, "seed": 17}
+
+    def continuous_sampler(self, response_length=8):
+        builder = SimpleNamespace(
+            build_initial_tokens=Mock(return_value=[10, 11]),
+            merge_non_assistant_tokens=Mock(side_effect=lambda previous, current, tokens, **kw:
+                SimpleNamespace(token_ids=list(tokens) + [20, 21])))
+        sampler = VerlSampler(self.manager, self.tokenizer, identity=self.sampler.identity,
+            model_id="model", prompt_length=4, response_length=response_length,
+            sampling_params=self.sampler.sampling_params, continuous_token_builder=builder)
+        return sampler, builder
+
+    async def test_continuous_turns_keep_generated_tokens_probabilities_and_mask_context(self):
+        from uenv.bridge.integrations.verl.adapter import VerlAdapter
+        sampler, builder = self.continuous_sampler()
+        first = await sampler.generate(self.request)
+        request = {**self.request, "messages": self.request["messages"] +
+                   [first["choices"][0]["message"], {"role": "user", "content": "continue"}]}
+        second = await sampler.generate(request)
+        self.assertEqual(second["input_token_ids"], [10, 11, 12, 13, 20, 21])
+        builder.merge_non_assistant_tokens.assert_called_once()
+        generations = []
+        for i, (response, req) in enumerate([(first, self.request), (second, request)]):
+            generations.append({**response, "messages": req["messages"], "generation_id": str(i)})
+        result = dict(score={"reward": 1}, run_id="run", episode_id="ep", attempt_id="attempt",
+                      dataset={}, sample_id="sample", trajectory_ref={})
+        fields = VerlAdapter.output_fields(result, generations)
+        self.assertEqual(fields["response_ids"], [12, 13, 20, 21, 12, 13])
+        self.assertEqual(fields["response_mask"], [1, 1, 0, 0, 1, 1])
+        self.assertEqual(fields["response_logprobs"], [-.2, -.3, 0, 0, -.2, -.3])
+
+    async def test_continuous_budget_counts_tool_context_and_caps_next_generation(self):
+        sampler, _ = self.continuous_sampler(response_length=6)
+        first = await sampler.generate(self.request)
+        req = {**self.request, "messages": self.request["messages"] +
+               [first["choices"][0]["message"], {"role": "user", "content": "continue"}]}
+        await sampler.generate(req)
+        self.assertEqual(self.manager.generate.call_args.kwargs["sampling_params"]["max_tokens"], 2)
+        req["messages"] += [{"role": "assistant", "content": "answer"}, {"role": "user", "content": "more"}]
+        with self.assertRaisesRegex(ValueError, "token budget"):
+            await sampler.generate(req)
+        self.assertEqual(self.manager.generate.await_count, 2)
+
+    async def test_continuous_history_rejects_edited_or_missing_assistant_before_sampling(self):
+        sampler, _ = self.continuous_sampler()
+        await sampler.generate(self.request)
+        for messages in ([{"role": "user", "content": "changed"}, {"role": "assistant", "content": "answer"},
+                          {"role": "user", "content": "next"}],
+                         self.request["messages"] + [{"role": "assistant", "content": "rewritten"},
+                                                     {"role": "user", "content": "next"}],
+                         self.request["messages"]):
+            with self.assertRaisesRegex(ValueError, "APPEND_ONLY"):
+                await sampler.generate({**self.request, "messages": messages})
+        self.assertEqual(self.manager.generate.await_count, 1)
+
+    async def test_continuous_builder_cannot_rewrite_native_token_prefix(self):
+        sampler, builder = self.continuous_sampler()
+        first = await sampler.generate(self.request)
+        builder.merge_non_assistant_tokens.return_value = SimpleNamespace(token_ids=[99, 20])
+        builder.merge_non_assistant_tokens.side_effect = None
+        req = {**self.request, "messages": self.request["messages"] +
+               [first["choices"][0]["message"], {"role": "user", "content": "next"}]}
+        with self.assertRaisesRegex(ValueError, "NONCONTIGUOUS"):
+            await sampler.generate(req)
+        self.assertEqual(self.manager.generate.await_count, 1)
+
+    async def test_continuous_tool_history_accepts_json_transport_but_rejects_tool_change(self):
+        sampler, _ = self.continuous_sampler(response_length=16)
+        sampler.tool_parser_format = "qwen3_coder"
+        self.tokenizer.decode.return_value = "<tool_call><function=edit_file></function></tool_call>"
+        _, _, dependency_patch = self.tool_dependencies()
+        with dependency_patch:
+            request = self.tool_request()
+            first = await sampler.generate(request)
+            message = deepcopy(first["choices"][0]["message"])
+            message["content"] = ""
+            message["tool_calls"][0]["function"]["arguments"] = {"path": "main.py"}
+            req = {**request, "messages": request["messages"] + [message,
+                    {"role": "tool", "tool_call_id": "native-call-1", "content": "edited"}]}
+            changed = deepcopy(req); changed["tools"][0]["function"]["name"] = "different"
+            with self.assertRaisesRegex(ValueError, "TOOL_TABLE_CHANGED"):
+                await sampler.generate(changed)
+            second = await sampler.generate(req)
+            self.assertEqual(second["input_token_ids"][:4], [10, 11, 12, 13])
 
     async def test_real_tokens_probabilities_and_actual_version_are_preserved(self):
         response = await self.sampler.generate(self.request)
@@ -314,7 +399,7 @@ class WorkerPreparationTests(unittest.IsolatedAsyncioTestCase):
         self.tokenizer = SimpleNamespace(is_fast=True, chat_template="template", special_tokens_map={},
                                         backend_tokenizer=SimpleNamespace(to_str=lambda: "vocabulary"))
         self.run = dict(model=dict(model_id="model", generation=dict(max_output_tokens=4)),
-                        purpose="training")
+                        agent=dict(implementation=dict(id="agents/plain")), purpose="training")
         self.dataset = dict(id="data", revision="v1", split="train", subset="")
         self.yaml = self.enterContext(patch.object(self.module, "load_yaml", return_value=self.run))
         self.enterContext(patch.object(self.module, "load_client_settings",
@@ -390,6 +475,19 @@ class WorkerPreparationTests(unittest.IsolatedAsyncioTestCase):
         preparation.authored["dataset"] = {**self.dataset, "id": "other"}
         with self.assertRaisesRegex(ValueError, "DATASET_IDENTITY_MISMATCH"):
             preparation._resolve(self.dataset)
+
+    async def test_openhands_requires_native_continuous_tokens_before_gateway_start(self):
+        class Manager:
+            pass
+        loop = self.loop(Manager())
+        loop.data_config = self.config.data
+        template = deepcopy(self.run)
+        template["agent"]["implementation"]["id"] = "agents/openhands"
+        with patch.object(loop.preparation, "resolve", new=AsyncMock(return_value=(template, {}, Mock()))), \
+             patch.object(self.module, "ModelGateway") as gateway:
+            with self.assertRaisesRegex(ValueError, "continuous_token.enable"):
+                await loop.run(dict(temperature=1, top_p=1, logprobs=True), task={"dataset": self.dataset})
+        gateway.assert_not_called()
 
     async def test_tasks_keep_independent_gateway_parameters_and_client_cleanup(self):
         class Manager:

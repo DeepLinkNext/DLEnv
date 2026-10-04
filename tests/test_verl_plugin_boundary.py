@@ -126,6 +126,7 @@ class PluginLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.config=trainer_config.config;self.server_manager=server_manager
                 self.tokenizer,self.processor=tokenizer,processor
                 self.rollout_config=self.config.actor_rollout_ref.rollout
+                self.apply_chat_template_kwargs = {}
         fake=ModuleType("verl.experimental.agent_loop.agent_loop");fake.AgentLoopBase=Base
         name="uenv.bridge.integrations.verl.agent_loop"
         with patch.dict(sys.modules,{"verl.experimental.agent_loop.agent_loop":fake}):

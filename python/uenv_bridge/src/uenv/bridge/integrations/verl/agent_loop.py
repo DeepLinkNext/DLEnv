@@ -88,7 +88,7 @@ class UEnvAgentLoop(AgentLoopBase):
         super().__init__(*args, **kwargs)
         # A text task can use a model which also ships an image processor. UEnv
         # renders its real messages with the tokenizer; VerlSampler still rejects
-        # tools and non-text content before invoking the native model manager.
+        # non-text content before invoking the native model manager.
         # Do not mutate VeRL's processor or imply support for multimodal tasks.
         preparation = _worker_preparations.get(self.server_manager)
         if preparation is None:
@@ -103,12 +103,23 @@ class UEnvAgentLoop(AgentLoopBase):
         settings = preparation.settings
         template, index, registry = await preparation.resolve(task["dataset"])
         run = deepcopy(template)
+        continuous_builder = None
+        if run["agent"]["implementation"]["id"] == "agents/openhands":
+            continuous = self.data_config.get("continuous_token", {})
+            if not continuous.get("enable", False):
+                raise ValueError("OpenHands training requires data.continuous_token.enable")
+            from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
+            continuous_builder = create_continuous_token_builder(
+                preparation.tokenizer, model_family=continuous.get("model_family", "auto"),
+                model_path=self.config.actor_rollout_ref.model.path,
+                chat_template_kwargs=self.apply_chat_template_kwargs)
         sampler = VerlSampler(self.server_manager, preparation.tokenizer, identity=preparation.identity,
             model_id=self.config.actor_rollout_ref.model.path,
             prompt_length=self.rollout_config.prompt_length,
             response_length=self.rollout_config.response_length, sampling_params=sampling_params,
             chat_template_kwargs=self.apply_chat_template_kwargs,
-            tool_parser_format=getattr(getattr(self.rollout_config, "multi_turn", None), "format", "hermes"))
+            tool_parser_format=getattr(getattr(self.rollout_config, "multi_turn", None), "format", "hermes"),
+            continuous_token_builder=continuous_builder)
         gateway = ModelGateway(sampler.generate, max_concurrent=1)
         client = None
         try:

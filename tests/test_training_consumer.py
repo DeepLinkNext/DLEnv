@@ -17,7 +17,7 @@ class TrainingConsumerTests(unittest.TestCase):
         from uenv.sdk.package_loader import load_package
         from uenv.sdk.data_preparation import normalize_rows
 
-        list(
+        normalized = list(
             normalize_rows(
                 load_package(ROOT / "packages/datasets/gsm8k"),
                 {"id": "test-data", "revision": "v1", "split": "train", "subset": ""},
@@ -30,6 +30,9 @@ class TrainingConsumerTests(unittest.TestCase):
                 ROOT / "tests/fixtures/contracts/episodes/gsm8k/batch_request.json"
             ).read_text()
         )
+        # Bind the static episode fixture to the package schema registered above.
+        self.batch["episodes"][0]["task"]["input"] = deepcopy(normalized[0]["task"]["input"])
+        self.batch["episodes"][0]["private_data"] = deepcopy(normalized[0]["private_data"])
         self.run = self.batch["run_spec"]
         self.run["purpose"] = "training"
         self.run["model"]["source"] = "real"
