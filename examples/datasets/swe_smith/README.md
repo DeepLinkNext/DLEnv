@@ -24,7 +24,7 @@ packages/datasets/swe_smith/src/swe_smith/
 
 `models.py` 定义公开输入和评分材料的类型。训练示例使用 OpenHands 1.0.3、工作区工具 1.0.3 和数据集包 1.0.5：多轮读取、编辑与验证仓库，最后调用 submit_patch 导出 Git 产生的补丁附件。附件直接送入原评分器，不经模型复写。VeRL 使用实际生成的 token 和 logprob，工具反馈只作为后续输入，loss mask 为 0。采集示例仍保留无工具的直接补丁方式。
 
-多轮训练需要包含原生 continuous_token_builder 的 VeRL 0.9 环境。在训练器配置设置 `data.continuous_token.enable: true`、`data.continuous_token.model_family: qwen`（Qwen 模型），以及 `actor_rollout_ref.rollout.multi_turn.enable: true` 和 `format: qwen3_coder`。初始提示词须容纳 OpenHands 工具定义；`data.max_response_length` 限制整条展开轨迹，包括工具反馈，不只是模型输出。原 GSM8K 单轮配置仍可使用默认关闭值。CPU 回归不能替代真实 GPU 训练与效果验收。
+多轮训练需要包含原生 continuous_token_builder 的 VeRL 0.9 环境。在训练器配置设置 `data.continuous_token.enable: true`、`data.continuous_token.model_family: qwen`（Qwen 模型），以及 `actor_rollout_ref.rollout.multi_turn.enable: true` 和 `format: qwen3_coder`。初始提示词须容纳 OpenHands 工具定义；`data.max_response_length` 限制整条展开轨迹，包括工具反馈，不只是模型输出。`data.max_prompt_length` 包含系统提示、全部工具定义和初始任务信息，不应沿用单轮任务的小输入上限；例如可从 32768 输入、32768 累计响应预算开始按实际轨迹检查。两者之和须在模型支持的上下文范围内，并与训练显存预算相符。原 GSM8K 单轮配置仍可使用默认关闭值。CPU 回归不能替代真实 GPU 训练与效果验收。
 
 ## 获取完整输入
 
@@ -58,6 +58,7 @@ Smith 的角色运行库还必须包含 `swesmith[validate]==0.0.9`、`swebench=
 
 ```bash
 uenv package publish packages/agents/plain_agent --output plain-agent-package.json
+uenv package publish packages/agents/openhands --output openhands-agent-package.json
 uenv package publish packages/tools/workspace --output workspace-tools-package.json
 uenv package publish packages/datasets/swe_smith --output swe_smith-package.json
 uenv data publish ./swe-smith-data --package swe_smith-package.json
@@ -220,4 +221,4 @@ training:
 
 本数据集提供训练划分；轨迹采集的提交与结果读取见[轨迹采集](../../../docs/user/03-配置与运行任务/3.3-以轨迹采集为目的运行任务.md)。训练配置由训练框架接入流程读取，启动方式见[强化学习训练](../../../docs/user/03-配置与运行任务/3.4-使用VeRL训练.md)。
 
-此训练配置只支持一次生成、一次工具调用内的单文件精确替换和补丁导出，不提供多文件编辑、多轮检索和纠错。VeRL 模型需要支持 Qwen 工具协议；在所选 VeRL 配方的 `actor_rollout_ref.rollout.multi_turn.format` 填写 `qwen3_coder`。Worker 必须启用上述 Agent、工具、数据集版本。精确编辑遇到空匹配、缺失或重复匹配会报错并停止；不会猜测替换位置。Git 导出涵盖相对 HEAD 的已跟踪文件变化，新文件需先显式加入索引；此示例只提供现有文件编辑。
+此训练配置允许 OpenHands 在 Worker 的 32 次生成、64 次工具预算内多轮检索、编辑和纠错，最后通过 submit_patch 提交实际 Git 补丁附件。Worker 必须启用上述 Agent、工具和数据集版本。Git 导出涵盖相对 HEAD 的已跟踪文件变化；新文件需先显式加入索引。训练器的输入与累计响应 token 预算单独限制完整轨迹，不能只增加 RunSpec 的轮数。
