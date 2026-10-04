@@ -86,6 +86,10 @@ def _run_swe(request, scorer, sandbox, parser):
     grade = grade_report(
         output, private["fail_to_pass"], private["pass_to_pass"], parser=parser
     )
+    # Usage/internal errors or an empty collection are not model-quality results.
+    # Ordinary assertion failures (exit 1) retain their existing grading semantics.
+    if parser == "pytest" and not grade["tests_run"] and test["exit_code"] in (0, 3, 4, 5):
+        return _error("TEST_EXECUTION_NO_TESTS", logs)
     return {
         "status": "ok",
         "success": grade["success"],

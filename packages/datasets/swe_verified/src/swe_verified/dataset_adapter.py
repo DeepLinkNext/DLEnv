@@ -175,8 +175,9 @@ def evaluation_plan(row):
         ):
             argv = ["python", "bin/test", *tests]
         else:
-            if repo in {"matplotlib/matplotlib", "astropy/astropy"}:
-                tests = pytest_test_files(row.get("test_patch"))
+            # Grading IDs can contain truncated parameter labels; they are not
+            # executable pytest selectors. Select the patched test files instead.
+            tests = pytest_test_files(row.get("test_patch"))
             argv = [
                 "python",
                 "-m",

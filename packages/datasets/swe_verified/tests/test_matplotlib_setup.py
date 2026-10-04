@@ -52,9 +52,14 @@ class MatplotlibSetupContract(unittest.TestCase):
             row['test_cmd']='pytest explicit-test.py'
             self.assertTrue(evaluation_plan(row)['test_argv'][2].endswith('pytest explicit-test.py'))
 
-    def test_other_repo_node_selection_unchanged_and_unsafe_paths_rejected(self):
-        plan=self.plan(repo='pydata/xarray')
-        self.assertTrue(plan['test_argv'][2].endswith('tests/test_a.py::test_fix'))
+    def test_other_pytest_repos_select_files_and_keep_grading_ids(self):
+        for repo in ['pydata/xarray', 'psf/requests', 'scikit-learn/scikit-learn', 'sphinx-doc/sphinx']:
+            ids=['tests/test_a.py::test_auth[test-test-Basic dGVzdDpwYXNz]']
+            row=dict(repo=repo,version='1.0',FAIL_TO_PASS=ids,PASS_TO_PASS=[],
+                     test_patch='diff --git a/tests/test_a.py b/tests/test_a.py\n',
+                     workspace_path='/workspace/repo')
+            self.assertTrue(evaluation_plan(row)['test_argv'][2].endswith(' tests/test_a.py'))
+            self.assertEqual(row['FAIL_TO_PASS'],ids)
         for path in ['/absolute.py','../escape.py','-option.py']:
             with self.assertRaises(ValueError):pytest_test_files('diff --git a/a.py b/'+path+'\n')
 
