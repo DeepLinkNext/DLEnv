@@ -151,12 +151,26 @@ class ReviewRegressionTests(unittest.TestCase):
                 registry.validate("ToolResult", feedback)
                 self.assertEqual(feedback["status"], "error")
                 self.assertEqual(feedback["error"]["code"], "TOOL_FILE_NOT_FOUND")
+                Path(directory, "repo").mkdir()
+                call["arguments"] = {"path": "repo"}
+                feedback = await host.execute(call)
+                registry.validate("ToolResult", feedback)
+                self.assertEqual(feedback["status"], "error")
+                self.assertEqual(feedback["error"]["code"], "TOOL_EXPECTED_FILE")
+                self.assertEqual(list(Path(directory, "repo").iterdir()), [])
                 Path(directory, "exists").write_text("actual contents")
                 call["arguments"] = {"path": "exists"}
                 self.assertEqual(
                     (await host.execute(call))["observation"]["content"],
                     [{"kind": "text", "text": "actual contents"}],
                 )
+                import os
+                os.link(Path(directory, "exists"), Path(directory, "alias"))
+                with self.assertRaisesRegex(ValueError, "WORKSPACE_REGULAR_FILE_REQUIRED"):
+                    await host.execute(call)
+                call["arguments"] = {"path": "../outside"}
+                with self.assertRaisesRegex(ValueError, "WORKSPACE_PATH_OUTSIDE_ROOT"):
+                    await host.execute(call)
                 call.update(
                     name="denied",
                     implementation=bindings[1]["implementation"],

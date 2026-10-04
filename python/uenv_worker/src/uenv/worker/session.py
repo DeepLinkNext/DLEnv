@@ -80,6 +80,10 @@ class SandboxSession(Workspace):
                 raise ValueError("WORKSPACE_FILE_LINK_NOT_ALLOWED")
         if target.exists():
             info = target.stat()
+            # Let ToolHost return its existing safe directory-input feedback.
+            # Special files and hard links still fail closed below.
+            if target.is_dir():
+                raise IsADirectoryError("WORKSPACE_EXPECTED_FILE")
             if not target.is_file() or info.st_nlink != 1:
                 raise ValueError("WORKSPACE_REGULAR_FILE_REQUIRED")
             if info.st_size > FILE_LIMIT:

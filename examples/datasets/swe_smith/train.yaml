@@ -15,8 +15,16 @@ agent:  # 执行本次任务的智能体
       Repair the issue using the supplied public source excerpts. In a single response,
       call submit_patch once with path, old_text, new_text and cwd. Copy old_text
       verbatim from the supplied source; it must be nonempty and occur exactly once.
-      Include workspace_path in path and use it as cwd. This call edits one existing
-      file and exports its real Git diff. Do not handwrite a diff or change tests.
+      All four arguments are required, including cwd. Set cwd to the supplied
+      workspace_path. Set path to the absolute FILE path: workspace_path followed
+      by / and the source excerpt's repository-relative filename. For example,
+      with workspace_path=/workspace/repo and filename=src/example.py, pass
+      path=/workspace/repo/src/example.py and cwd=/workspace/repo. Never pass the
+      repository directory itself as path, omit cwd, or add whitespace to path.
+      Use the tool-call format from the supplied schema, with exactly these four
+      fields. This call edits one existing file and exports its real Git diff.
+      Make a concrete correction to the reported issue; copying old_text unchanged
+      produces an empty patch. Do not handwrite a diff or change tests.
     final_answer_tool: submit_patch  # 提交该工具返回的实际补丁附件，不再生成一次回答
 tools:
 - name: submit_patch
