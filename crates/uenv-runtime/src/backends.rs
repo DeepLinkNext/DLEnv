@@ -23,6 +23,15 @@ use uenv_contracts::u64_field;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 // Isolated programs share writable task-local home/cache locations, never host ones.
 const WORKSPACE_ENV: [(&str, &str); 2] = [("HOME", "/tmp"), ("XDG_CACHE_HOME", "/tmp/cache")];
+// Libraries that cannot observe cgroup CPU quotas otherwise size pools from
+// the host. These are task defaults, not a security boundary: the admitted
+// cgroup quota remains authoritative and packages can use fewer threads.
+const NUMERICAL_THREAD_ENV: [&str; 4] = [
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+];
 mod program_files;
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -494,7 +503,7 @@ impl LinuxBackend {
         } else {
             cmd.args(["--tmpfs", "/workspace"]);
         }
-        Self::process_workspace_environment(&mut cmd);
+        self.process_workspace_environment(&mut cmd)?;
         cmd.args(["--setenv", "DO_NOT_TRACK", "1"]);
         if !self.internet_access
             || !matches!(
@@ -526,10 +535,34 @@ impl LinuxBackend {
         Ok(cmd)
     }
 
-    fn process_workspace_environment(cmd: &mut Command) {
-        for (name, value) in WORKSPACE_ENV {
-            cmd.args(["--setenv", name, value]);
+    fn workspace_environment(&self) -> Result<Vec<(&'static str, String)>> {
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| ControlError::new("BACKEND_NOT_OPEN"))?;
+        // open_with_workspace_probe already validates this admitted CPU limit.
+        // A fractional quota still needs one thread; otherwise stay within the
+        // integral part of the budget instead of rounding into oversubscription.
+        let cpu = resources["cpu_cores"]
+            .as_f64()
+            .ok_or_else(|| ControlError::new("INVALID_CPU_LIMIT"))?;
+        let threads = cpu.floor().max(1.0).to_string();
+        Ok(WORKSPACE_ENV
+            .into_iter()
+            .map(|(name, value)| (name, value.to_owned()))
+            .chain(
+                NUMERICAL_THREAD_ENV
+                    .into_iter()
+                    .map(|name| (name, threads.clone())),
+            )
+            .collect())
+    }
+
+    fn process_workspace_environment(&self, cmd: &mut Command) -> Result<()> {
+        for (name, value) in self.workspace_environment()? {
+            cmd.args(["--setenv", name, &value]);
         }
+        Ok(())
     }
 
     fn create_container(&self, name: &str, cmd: &mut Command, timeout_ms: u64) -> Result<()> {
@@ -713,7 +746,7 @@ impl LinuxBackend {
                 "type=bind,src={},dst=/workspace",
                 workspace.display()
             ));
-        for (name, value) in WORKSPACE_ENV {
+        for (name, value) in self.workspace_environment()? {
             cmd.arg("--env").arg(format!("{name}={value}"));
         }
         Ok(cmd)
@@ -1158,7 +1191,7 @@ impl LinuxBackend {
                     "65534",
                 ]);
                 self.mount_resource_view(&mut cmd, rootfs)?;
-                Self::process_workspace_environment(&mut cmd);
+                self.process_workspace_environment(&mut cmd)?;
                 if self.internet_access {
                     Self::enable_process_network(&mut cmd, rootfs)?;
                 }
@@ -1524,6 +1557,52 @@ impl Engine {
 #[cfg(test)]
 mod role_mount_tests {
     use super::*;
+    #[test]
+    fn numerical_thread_defaults_follow_admitted_cpu_for_all_launchers() {
+        for docker in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut backend = image_engine(root.path(), docker);
+            assert_eq!(
+                backend.workspace_environment().unwrap_err().code,
+                "BACKEND_NOT_OPEN"
+            );
+            backend.cgroup = Some("/sys/fs/cgroup/test-numerical-threads".into());
+            for (cpu, expected) in [(0.01, "1"), (0.5, "1"), (1.5, "1"), (4.0, "4"), (8.0, "8")] {
+                backend.resources = Some(json!({"cpu_cores":cpu,"memory_bytes":1073741824,
+                    "process_limit":512,"disk_bytes":1073741824}));
+                let mut process = Command::new("unused-bwrap");
+                backend.process_workspace_environment(&mut process).unwrap();
+                let args: Vec<_> = process.get_args().map(|x| x.to_str().unwrap()).collect();
+                let process_env: std::collections::BTreeMap<_, _> = args
+                    .chunks_exact(3)
+                    .map(|x| {
+                        assert_eq!(x[0], "--setenv");
+                        (x[1], x[2])
+                    })
+                    .collect();
+                let container = backend
+                    .container_command("test-command", root.path())
+                    .unwrap();
+                let args: Vec<_> = container.get_args().map(|x| x.to_str().unwrap()).collect();
+                let container_env: std::collections::BTreeMap<_, _> = args
+                    .windows(2)
+                    .filter(|x| x[0] == "--env")
+                    .map(|x| x[1].split_once('=').unwrap())
+                    .collect();
+                assert_eq!(process_env, container_env);
+                for name in NUMERICAL_THREAD_ENV {
+                    assert_eq!(container_env.get(name), Some(&expected));
+                }
+                assert_eq!(container_env.get("HOME"), Some(&"/tmp"));
+                assert_eq!(container_env.get("XDG_CACHE_HOME"), Some(&"/tmp/cache"));
+                assert!(
+                    args.windows(2)
+                        .any(|x| x == ["--cpus", json!(cpu).to_string().as_str()])
+                );
+            }
+        }
+    }
+
     #[test]
     fn engine_probe_rejects_unsupported_driver_and_podman_runroot() {
         let root = tempfile::tempdir().unwrap();

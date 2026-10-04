@@ -257,6 +257,22 @@ fn real_backends_isolate_files_network_processes_and_freeze() {
     let sentinel = base.join("host-private-sentinel");
     std::fs::write(&sentinel, "test-only, not a real secret").unwrap();
     let session = backend.open(&spec, runtime.as_ref(), false, 10000).unwrap();
+    let thread_probe = shell(
+        "test \"$OMP_NUM_THREADS:$OPENBLAS_NUM_THREADS:$MKL_NUM_THREADS:$NUMEXPR_NUM_THREADS\" = 1:1:1:1",
+    );
+    let output = backend.execute(&thread_probe, command_timeout).unwrap();
+    assert_eq!(output.exit_code, 0);
+    let mut role = backend
+        .role_command(
+            "agent",
+            &base.join("rootfs"),
+            Path::new("/packages/test"),
+            &thread_probe,
+            "{}",
+            command_timeout,
+        )
+        .unwrap();
+    assert_eq!(run(&mut role, command_timeout, 4096).unwrap().exit_code, 0);
     if mode == "process" {
         let group = PathBuf::from("/sys/fs/cgroup").join(session["session_id"].as_str().unwrap());
         for (field, expected) in [
