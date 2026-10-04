@@ -314,7 +314,7 @@ class OpenHandsLocalTools(unittest.TestCase):
         import hashlib
 
         raw = b"diff with trailing context\n \n"
-        reference = {"uri": "file:///synthetic/patch.diff", "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+        reference = {"uri": "uenv-file://sha256:" + hashlib.sha256(raw).hexdigest(), "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
                      "size_bytes": len(raw), "media_type": "text/x-diff"}
         answer = [{"kind": "artifact", "artifact": reference}]
         for scenario in ("artifact", "not-last", "error"):

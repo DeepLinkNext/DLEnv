@@ -238,6 +238,40 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await asyncio.to_thread(server.close)
 
+    async def test_hash_artifact_link_preserves_canonical_reference(self):
+        from uenv.worker.interfaces.mcp_server import McpToolServer
+
+        for uri in ("uenv-file://sha256:" + "a" * 64, "file:///test/patch.diff"):
+            with self.subTest(uri=uri):
+                reference = {"uri": uri, "digest": "sha256:" + "a" * 64,
+                             "size_bytes": 12, "media_type": "text/x-diff"}
+                observation = Observation(reference)
+
+                async def call(name, args):
+                    return observation
+
+                def no_read(artifact):
+                    self.fail("A resource link must not read artifact bytes")
+
+                server = McpToolServer(
+                    {"echo": self.host.python_definitions["tools/echo"]}, call, no_read
+                )
+                try:
+                    config = server.client_config["mcpServers"]["uenv"]
+                    async with streamablehttp_client(**config) as (read, write, _):
+                        async with ClientSession(read, write) as client:
+                            await client.initialize()
+                            result = await client.call_tool("echo", {})
+                            self.assertFalse(result.isError)
+                            self.assertEqual(result.content[0].type, "resource_link")
+                            expected = uri.replace("uenv-file://", "uenv-file:", 1)
+                            self.assertEqual(str(result.content[0].uri), expected)
+                            self.assertEqual(result.structuredContent["content"],
+                                             observation.content)
+                            self.assertEqual(observation.content[0]["artifact"], reference)
+                finally:
+                    await asyncio.to_thread(server.close)
+
     async def test_unselected_and_invalid_calls_do_not_execute(self):
         config = self.context.mcp_config["mcpServers"]["uenv"]
         async with streamablehttp_client(**config) as (read, write, _):

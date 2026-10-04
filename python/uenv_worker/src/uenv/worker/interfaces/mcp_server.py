@@ -100,10 +100,17 @@ class McpToolServer:
                             )
                         )
                         continue
+                    uri = artifact["uri"]
+                    if uri.startswith("uenv-file://sha256:"):
+                        # The store handle is opaque, not a host:port URL.
+                        # MCP requires a URI: put the hash in its opaque path.
+                        # structuredContent keeps the original ArtifactRef for
+                        # authorization, file reads and final-answer submission.
+                        uri = "uenv-file:" + uri.removeprefix("uenv-file://")
                     content.append(
                         types.ResourceLink(
                             type="resource_link",
-                            uri=artifact["uri"],
+                            uri=uri,
                             name=artifact["uri"].rsplit("/", 1)[-1],
                             mimeType=artifact["media_type"],
                         )
