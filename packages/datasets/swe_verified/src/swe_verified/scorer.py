@@ -94,7 +94,7 @@ def _run_swe(request, scorer, sandbox, parser):
         re.sub(r"\x1b\[[0-9;]*m", "", output),
     )
     no_execution = test["exit_code"] in (0, 3, 5) or (test["exit_code"] == 4 and usage_error)
-    if parser == "pytest" and not grade["tests_run"] and no_execution:
+    if parser in ("pytest", "sympy") and not grade["tests_run"] and no_execution:
         return _error("TEST_EXECUTION_NO_TESTS", logs)
     return {
         "status": "ok",
@@ -109,7 +109,10 @@ class SweVerifiedScorer(Scorer):
     def score(self, request: ScoreInput) -> ScoreResult:
         workspace = self.workspace
         prepare_repository(request.task, workspace, self.copy_artifact)
-        report = _run_swe(request, self, workspace, "django" if request.task.input.repo.strip().lower() == "django/django" else "pytest")
+        parser = {"django/django": "django", "sympy/sympy": "sympy"}.get(
+            request.task.input.repo.strip().lower(), "pytest"
+        )
+        report = _run_swe(request, self, workspace, parser)
         if report["status"] != "ok":
             raise RpcError(report["error"]["code"])
         workspace.write_file("score-report.json", json.dumps(report["report"]).encode())
@@ -132,6 +135,24 @@ def parse_pytest_report(output: str) -> dict[str, bool]:
         identifier = next((t for t in tokens if "::" in t), None)
         if status and identifier:
             report[identifier] = status == "PASSED"
+    return report
+
+
+def parse_sympy_report(output: str) -> dict[str, bool]:
+    """Read native bin/test verbose statuses using SWE-bench's SymPy test IDs.
+
+    Modern profiles and explicit pytest commands retain their full node IDs.
+    Native error, failure, expected-failure and skip markers are never passes.
+    """
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    report = parse_pytest_report(output)
+    for line in output.splitlines():
+        match = re.fullmatch(
+            r"(test_\S+)\s+(ok|F|E|f|s|XFAIL|SKIP)(?:\s+\[(?:OK|FAIL)\])?",
+            line.strip(),
+        )
+        if match:
+            report[match[1]] = match[2] == "ok"
     return report
 
 
@@ -172,6 +193,7 @@ def grade_report(
     parsers = {
         "pytest": parse_pytest_report,
         "django": parse_django_report,
+        "sympy": parse_sympy_report,
     }
     if parser not in parsers:
         raise ValueError("UNKNOWN_SWE_LOG_PARSER")

@@ -184,7 +184,8 @@ def evaluation_plan(row):
         elif repo == "sympy/sympy" and re.match(
             r"^1\.[0-8](?:\D|$)", str(row.get("version", ""))
         ):
-            argv = ["python", "bin/test", *tests]
+            tests = pytest_test_files(row.get("test_patch"))
+            argv = ["python", "bin/test", "--no-colors", "--verbose", *tests]
         else:
             # Grading IDs can contain truncated parameter labels; they are not
             # executable pytest selectors. Select the patched test files instead.
