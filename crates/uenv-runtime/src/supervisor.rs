@@ -360,8 +360,11 @@ impl<'a> EpisodeSupervisor<'a> {
             )
             .map_err(|error| error.in_phase("persist"))?;
 
+        // Runtime admits new work only before the interaction cutoff. The
+        // control RPC may await an already admitted, validated completion using
+        // the existing finalization reserve, never beyond the original total.
         let agent_timeout_ms = budget
-            .remaining_interaction_ms(self.clock)
+            .remaining_finalize_ms(self.clock)
             .map_err(|error| error.in_phase("agent"))?;
         let (final_answer, termination_reason) = {
             let mut runtime = AgentRuntime::new(

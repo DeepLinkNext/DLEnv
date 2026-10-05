@@ -506,7 +506,7 @@ fn supervisor_runs_one_uniform_path_and_completes_system_fields() {
     );
     assert_eq!(model.requests.len(), 1);
     assert_eq!(model.requests[0]["model"], plan["model"]);
-    assert_eq!(model.requests[0]["remaining_timeout_ms"], 179_900);
+    assert_eq!(model.requests[0]["remaining_timeout_ms"], 299_900);
 
     let manifest_bytes = artifacts.read(&result["trajectory_ref"]).unwrap();
     let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
@@ -2767,4 +2767,262 @@ fn unstarted_denial_never_restores_a_previously_incomplete_trace() {
     assert_eq!(r["usage"]["generation_count"], 2);
     // A later pure denial releases only request3; uncertain request2 stays reserved.
     assert!(r["usage"]["output_token_count"].as_u64().unwrap() > 1);
+}
+
+#[test]
+fn admitted_generation_may_complete_after_interaction_cutoff_but_unknown_reply_stays_partial() {
+    for failure in [None, Some("MODEL_HTTP_ERROR_502"), Some("RPC_TIMEOUT")] {
+        let p = plan();
+        let schema = ContractSchema::bundled();
+        let clock = FixedClock(Cell::new(1_800_000_000_100));
+        let deadline = p["deadline_at_ms"].as_u64().unwrap();
+        let cutoff = deadline - p["limits"]["finalize_reserve_ms"].as_u64().unwrap();
+        struct CompletingModel<'a> {
+            clock: &'a FixedClock,
+            finish: u64,
+            failure: Option<&'static str>,
+            probe: ModelProbe,
+        }
+        impl ModelProvider for CompletingModel<'_> {
+            fn generate(&mut self, request: &Value) -> Result<Value> {
+                assert_eq!(request["remaining_timeout_ms"], 299_900);
+                self.clock.0.set(self.finish);
+                if let Some(code) = self.failure {
+                    return Err(ControlError::new(code));
+                }
+                self.probe.generate(request)
+            }
+        }
+        let mut model = CompletingModel {
+            clock: &clock,
+            finish: cutoff + 10,
+            failure,
+            probe: ModelProbe::default(),
+        };
+        let mut agent = AgentProbe::default();
+        let mut environment = EnvironmentProbe::default();
+        let mut scorer = ScorerProbe::default();
+        let mut backend = BackendProbe::default();
+        let mut tools = ToolHostProbe::default();
+        let mut files = MemoryFileStore::default();
+        let result = EpisodeSupervisor::new(&schema, &clock, capabilities(&p))
+            .execute(
+                &dispatch(&p),
+                &mut agent,
+                &mut environment,
+                Some(&mut scorer),
+                &mut backend,
+                &mut tools,
+                &mut model,
+                &mut files,
+            )
+            .unwrap();
+        assert_eq!(agent.run_timeout_ms, Some(299_900));
+        let manifest: Value =
+            serde_json::from_slice(&files.read(&result["trajectory_ref"]).unwrap()).unwrap();
+        if failure.is_none() {
+            assert_eq!(result["execution_status"], "completed");
+            assert_eq!(result["termination_reason"], "budget_exhausted");
+            assert_eq!(manifest["trajectory_status"], "final_complete");
+            assert_eq!(result["usage"]["generation_count"], 1);
+            assert_eq!(result["usage"]["output_token_count"], 1);
+            assert_eq!(environment.finalize_calls, 1);
+            assert_eq!(tools.freeze_timeout_ms, Some(deadline - cutoff - 10));
+            assert_eq!(scorer.calls, 1);
+        } else {
+            assert_eq!(manifest["trajectory_status"], "final_partial");
+            assert_eq!(result["error"]["code"], failure.unwrap());
+            assert_eq!(environment.finalize_calls, 0);
+            assert_eq!(scorer.calls, 0);
+            assert!(!tools.frozen && !backend.frozen);
+        }
+    }
+}
+
+#[test]
+fn admitted_tool_reply_after_cutoff_is_confirmed_before_finalize_and_late_reply_stays_partial() {
+    for late in [false, true] {
+        let p = plan_with_test_tool();
+        let schema = ContractSchema::bundled();
+        let clock = FixedClock(Cell::new(1_800_000_000_100));
+        let cutoff = p["deadline_at_ms"].as_u64().unwrap()
+            - p["limits"]["finalize_reserve_ms"].as_u64().unwrap();
+        struct CompletingToolAgent<'a> {
+            clock: &'a FixedClock,
+            cutoff: u64,
+            late: bool,
+        }
+        impl AgentHost for CompletingToolAgent<'_> {
+            fn prepare(
+                &mut self,
+                _: &Value,
+                tools: &[Value],
+                _: &str,
+                _: u64,
+            ) -> Result<Vec<Value>> {
+                Ok(tools.to_vec())
+            }
+            fn run_agent(
+                &mut self,
+                _: &Value,
+                _: &Value,
+                runtime: &mut AgentRuntime<'_>,
+                _: u64,
+            ) -> Result<Value> {
+                let generated = runtime.generate(&json!([{"role":"user","content":[]}]))?;
+                self.clock.0.set(self.cutoff - 10);
+                let admitted = runtime.begin_step(&generated["tool_calls"][0])?;
+                let call = &admitted["call"];
+                assert!(call["timeout_ms"].as_u64().unwrap() > 10);
+                self.clock.0.set(self.cutoff + 1);
+                runtime.check_rpc_active()?;
+                assert_eq!(
+                    runtime.require_no_pending_tool().unwrap_err().code,
+                    "TOOL_CALL_IN_PROGRESS"
+                );
+                if self.late {
+                    self.clock.0.set(self.cutoff + 1_001);
+                }
+                runtime.complete_step(&json!({"tool_call_id":call["tool_call_id"],"status":"ok","observation":{"content":[],"terminated":false,"episode_truncated":false},"output_truncated":false}))?;
+                panic!("completion must return a budget stop or an actual timeout")
+            }
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let mut agent = CompletingToolAgent {
+            clock: &clock,
+            cutoff,
+            late,
+        };
+        let mut environment = EnvironmentProbe::default();
+        let mut scorer = ScorerProbe::default();
+        let mut backend = BackendProbe::default();
+        let mut tools = ToolHostProbe::default();
+        let mut model = ToolCallingModel::default();
+        let mut files = MemoryFileStore::default();
+        let result = EpisodeSupervisor::new(&schema, &clock, capabilities(&p))
+            .execute(
+                &dispatch(&p),
+                &mut agent,
+                &mut environment,
+                Some(&mut scorer),
+                &mut backend,
+                &mut tools,
+                &mut model,
+                &mut files,
+            )
+            .unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&files.read(&result["trajectory_ref"]).unwrap()).unwrap();
+        if late {
+            assert_eq!(result["error"]["code"], "TOOL_TIMEOUT");
+            assert_eq!(manifest["trajectory_status"], "final_partial");
+            assert_eq!(environment.finalize_calls, 0);
+            assert!(!tools.frozen);
+        } else {
+            assert_eq!(result["execution_status"], "completed");
+            assert_eq!(result["termination_reason"], "budget_exhausted");
+            assert_eq!(manifest["trajectory_status"], "final_complete");
+            assert_eq!(environment.finalize_calls, 1);
+            assert_eq!(scorer.calls, 1);
+        }
+    }
+}
+
+#[test]
+fn interaction_cutoff_denies_new_model_and_tool_without_reservations() {
+    let p = plan_with_test_tool();
+    let schema = ContractSchema::bundled();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let deadline = p["deadline_at_ms"].as_u64().unwrap();
+    let cutoff = deadline - p["limits"]["finalize_reserve_ms"].as_u64().unwrap();
+    let mut budget = BudgetEnforcer::from_dispatch(&dispatch(&p), &clock).unwrap();
+    let mut trace = uenv_runtime::runtime::TrajectoryWriter::from_plan(&p, &schema).unwrap();
+    let mut model = ToolCallingModel::default();
+    let mut tools = ToolHostProbe::default();
+    let observation = json!({"content":[],"terminated":false,"episode_truncated":false});
+    let mut runtime = AgentRuntime::new(
+        &p,
+        &schema,
+        &clock,
+        &uenv_common::ports::NEVER_CANCELLED,
+        &mut tools,
+        &mut model,
+        &mut budget,
+        &mut trace,
+        &observation,
+    )
+    .unwrap();
+    let messages = json!([{"role":"user","content":[]}]);
+    let generation = runtime.generate(&messages).unwrap();
+    let usage = runtime.usage().to_value();
+    clock.0.set(cutoff);
+    assert_eq!(
+        runtime.generate(&messages).unwrap_err().code,
+        "FINALIZE_RESERVE_REACHED"
+    );
+    assert_eq!(
+        runtime
+            .begin_step(&generation["tool_calls"][0])
+            .unwrap_err()
+            .code,
+        "FINALIZE_RESERVE_REACHED"
+    );
+    assert_eq!(runtime.usage().to_value(), usage);
+    assert_eq!(
+        runtime.check_rpc_active().unwrap_err().code,
+        "FINALIZE_RESERVE_REACHED"
+    );
+    runtime.require_no_pending_tool().unwrap();
+    clock.0.set(deadline);
+    assert_eq!(
+        runtime.generate(&messages).unwrap_err().code,
+        "EPISODE_TIMEOUT"
+    );
+    assert_eq!(runtime.usage().to_value(), usage);
+}
+
+#[test]
+fn admitted_valid_model_reply_cannot_extend_original_total_deadline() {
+    let p = plan();
+    let schema = ContractSchema::bundled();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    struct AtDeadline<'a>(&'a FixedClock, u64, ModelProbe);
+    impl ModelProvider for AtDeadline<'_> {
+        fn generate(&mut self, request: &Value) -> Result<Value> {
+            self.0.0.set(self.1);
+            self.2.generate(request)
+        }
+    }
+    let mut model = AtDeadline(
+        &clock,
+        p["deadline_at_ms"].as_u64().unwrap(),
+        ModelProbe::default(),
+    );
+    let mut agent = AgentProbe::default();
+    let mut environment = EnvironmentProbe::default();
+    let mut scorer = ScorerProbe::default();
+    let mut backend = BackendProbe::default();
+    let mut tools = ToolHostProbe::default();
+    let mut files = MemoryFileStore::default();
+    let result = EpisodeSupervisor::new(&schema, &clock, capabilities(&p))
+        .execute(
+            &dispatch(&p),
+            &mut agent,
+            &mut environment,
+            Some(&mut scorer),
+            &mut backend,
+            &mut tools,
+            &mut model,
+            &mut files,
+        )
+        .unwrap();
+    assert_eq!(result["execution_status"], "timeout");
+    assert_eq!(result["error"]["code"], "EPISODE_TIMEOUT");
+    assert_eq!(environment.finalize_calls, 0);
+    assert_eq!(scorer.calls, 0);
+    assert!(!tools.frozen && !backend.frozen);
+    assert_eq!(result["usage"]["generation_count"], 1);
+    assert_eq!(result["usage"]["output_token_count"], 1);
 }

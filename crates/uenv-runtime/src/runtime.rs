@@ -322,9 +322,11 @@ impl<'a> AgentRuntime<'a> {
             .get("max_output_tokens")
             .and_then(Value::as_u64)
             .ok_or_else(|| ControlError::new("INVALID_MAX_OUTPUT_TOKENS"))?;
+        // Admission remains bounded by the interaction deadline in begin_model.
+        // A request already admitted may return within the original total deadline.
         let remaining_timeout_ms = self
             .budget
-            .remaining_interaction_ms(self.clock)
+            .remaining_finalize_ms(self.clock)
             .map_err(|error| error.in_phase("model"))?;
         let remaining_tokens = self
             .budget
@@ -448,6 +450,7 @@ impl<'a> AgentRuntime<'a> {
                 .insert(string(call, "tool_call_id")?.to_owned(), call.clone());
         }
         self.check_active()?;
+        self.budget.check_interaction(self.clock)?;
         self.last_generation_limited = event["finish_reason"] == "length";
         Ok(event)
     }
@@ -680,9 +683,14 @@ impl<'a> AgentRuntime<'a> {
             Err(error) if error.code == "INVALID_TOOL_ARGUMENTS" => Some(error),
             Err(error) => return Err(error),
         };
-        let remaining_after_validation = self.budget.remaining_interaction_ms(self.clock)?;
-        effective_call["timeout_ms"] =
-            json!(u64_field(&effective_call, "timeout_ms")?.min(remaining_after_validation));
+        // Validation does not admit execution. Recheck interaction in begin_tool,
+        // then bound the admitted operation by its declared timeout and total deadline.
+        let remaining_after_validation = self.budget.remaining_finalize_ms(self.clock)?;
+        effective_call["timeout_ms"] = json!(
+            requested_timeout
+                .min(configured_timeout)
+                .min(remaining_after_validation)
+        );
         self.budget
             .begin_tool(self.clock)
             .map_err(|error| error.in_phase("tool").with_operation(tool_call_id.clone()))?;
@@ -787,6 +795,7 @@ impl<'a> AgentRuntime<'a> {
             .map_err(|error| error.in_phase("persist").with_operation(tool_call_id))?;
         self.trajectory.finish_operation(trace_was_complete);
         self.check_active()?;
+        self.budget.check_interaction(self.clock)?;
         Ok(result)
     }
 
@@ -808,7 +817,12 @@ impl<'a> AgentRuntime<'a> {
             return Err(ControlError::new("TOOL_TIMEOUT").in_phase("tool"));
         }
         self.check_active()?;
-        self.budget.remaining_interaction_ms(self.clock)?;
+        self.budget.check_total(self.clock)?;
+        // A pending tool is already admitted; only its declared deadline, total
+        // deadline and cancellation can interrupt waiting for its actual reply.
+        if self.pending_tool.is_none() {
+            self.budget.remaining_interaction_ms(self.clock)?;
+        }
         Ok(())
     }
 
