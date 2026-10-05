@@ -47,7 +47,7 @@ class PreparationTests(unittest.TestCase):
         rows = fixtures()
         rows += [dict(problem_id=name, test_script="def test_case_input_generator(n): return [1]*n",
                       ground_truth_code="def solve(x): return x")
-                 for name in ["sklearn_65", "keras_64"] + [f"fixture_{i}" for i in range(995)]]
+                 for name in ["sklearn_65", "keras_64", "keras_61"] + [f"fixture_{i}" for i in range(994)]]
         for row in rows:
             row.update(library="numpy", code_problem="Return the input.")
         with tempfile.TemporaryDirectory() as temporary:
@@ -57,7 +57,7 @@ class PreparationTests(unittest.TestCase):
             raw.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             source_bytes = raw.read_bytes()
             hashes = {}
-            for name in ("imdb.npz", "reuters.npz", "20news-bydate_py3.pkz"):
+            for name in ("imdb.npz", "reuters.npz", "20news-bydate_py3.pkz", prepare_source.VGG_WEIGHT):
                 asset = source / name
                 asset.write_bytes(b"test resource " + name.encode())
                 hashes[name] = prepare_source.digest(asset)
@@ -94,7 +94,39 @@ class PreparationTests(unittest.TestCase):
                 self.assertEqual(sample.private_data.test_seed, 42)
                 self.assertEqual(sample.input.instruction, "Return the input.")
                 self.assertNotIn("scoring_assets", sample.input.model_dump())
-            self.assertCountEqual(uploads, ["20news-bydate_py3.pkz", "imdb.npz", "reuters.npz"])
+            self.assertCountEqual(uploads, ["20news-bydate_py3.pkz", "imdb.npz", "reuters.npz", prepare_source.VGG_WEIGHT + ".part0000"])
+            keras = next(row for row in prepared if row["problem_id"] == "keras_61")
+            self.assertEqual(keras["ground_truth_code"], next(row["ground_truth_code"] for row in rows if row["problem_id"] == "keras_61"))
+            self.assertEqual(keras["evaluation_plan"]["timeout_ms"], 1800000)
+
+    def test_vgg_weights_are_bounded_authenticated_and_reassembled_exactly(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            content = bytes(range(256))
+            assets = {}
+            # Small chunks exercise multiple attachment boundaries without a
+            # real 553 MB fixture. The production assembler checks Keras' MD5.
+            for index, offset in enumerate(range(0, len(content), 17)):
+                name = prepare_source.VGG_WEIGHT + f".part{index:04d}"
+                raw = content[offset:offset + 17]
+                sha = hashlib.sha256(raw).hexdigest()
+                (root / ("asset-" + sha)).write_bytes(raw)
+                assets[name] = {"path": str(root / name), "sha256": sha}
+            for name in ["20news-bydate_py3.pkz", "imdb.npz", "reuters.npz"]:
+                assets[name] = {"path": name, "sha256": "f" * 64}
+            rows = [{"problem_id": name} for name in ["keras_61", "keras_64", "sklearn_65"]]
+            prepare_source.attach_assets(rows, assets)
+            plan = rows[0]["evaluation_plan"]
+            command = plan["setup_argv"][0][2].replace("/tmp/.keras/models", str(root / "cache"))
+            command = command.replace("64373286793e3c8b2b4e3219cbf3544b", hashlib.md5(content).hexdigest())
+            subprocess.run([__import__("sys").executable, "-c", command], cwd=root, check=True)
+            target = root / "cache" / prepare_source.VGG_WEIGHT
+            self.assertEqual(target.read_bytes(), content)
+            (root / ("asset-" + next(iter(assets.values()))["sha256"])).write_bytes(b"corrupt")
+            result = subprocess.run([__import__("sys").executable, "-c", command], cwd=root, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"DSCODEBENCH_WEIGHT_DIGEST_MISMATCH", result.stderr)
 
     def test_unverified_raw_source_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:

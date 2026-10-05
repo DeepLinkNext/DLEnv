@@ -934,6 +934,40 @@ def solve(x):
             with self.assertRaises(ValueError):
                 writer.write(b"12345")
 
+    def test_tensorflow_output_stream_releases_model_cycles_without_resetting_state(self):
+        import gc
+        import random
+        import types
+        import weakref
+        from dscodebench import value_codec, exchange
+        program = types.ModuleType("program_under_test")
+        program.__dict__["__file__"] = str(Path(dscodebench.__file__).with_name("program.py"))
+        with patch.dict(sys.modules, {"test_runner": dscodebench, "value_codec": value_codec, "exchange": exchange}):
+            exec(compile(Path(program.__file__).read_text(), program.__file__, "exec"), program.__dict__)
+        class ModelCycle:
+            pass
+        references = []
+        def value(index):
+            model = ModelCycle()
+            model.cycle = model
+            references.append(weakref.ref(model))
+            return index
+        files = {}
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            state = random.getstate()
+            with patch.dict(sys.modules, {"tensorflow": types.ModuleType("tensorflow")}), patch.object(program, "write_file", files.__setitem__):
+                count = program.save_outputs((value(i) for i in range(200)), is_plot=False)
+            self.assertEqual(count, 200)
+            self.assertTrue(all(ref() is None for ref in references))
+            self.assertEqual(random.getstate(), state)
+            restored = [value_codec.decode(v) for v in exchange.read_values(exchange.read_stream(files.__getitem__, "outputs"))]
+            self.assertEqual(restored, list(range(200)))
+        finally:
+            if was_enabled:
+                gc.enable()
+
     def test_trusted_tensor_archive_preserves_models_cycles_and_storage_views(self):
         import torch
         import types

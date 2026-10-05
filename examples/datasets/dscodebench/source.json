@@ -34,6 +34,12 @@
       "size_bytes": 2110848,
       "sha256": "d6586e694ee56d7a4e65172e12b3e987c03096cb01eab99753921ef915959916",
       "source_url": "https://storage.googleapis.com/tensorflow/tf-keras-datasets/reuters.npz"
+    },
+    {
+      "path": "vgg16_weights_tf_dim_ordering_tf_kernels.h5",
+      "size_bytes": 553467096,
+      "sha256": "8b81f25be4126c5ec088f19901b2b34e9a40e3d46246c9d208a3d727462b4f5c",
+      "source_url": "https://storage.googleapis.com/tensorflow/keras-applications/vgg16/vgg16_weights_tf_dim_ordering_tf_kernels.h5"
     }
   ],
   "splits": {

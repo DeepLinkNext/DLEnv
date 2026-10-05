@@ -16,8 +16,12 @@ else:
 
 
 SOURCE_SHA = "5cf59cf14161016b2b50701db3ae77a186d597841e1777c47393ea78f3a6dc4c"
+VGG_WEIGHT = "vgg16_weights_tf_dim_ordering_tf_kernels.h5"
+# Each private scoring file must fit the existing 64 MiB Workspace limit.
+ASSET_CHUNK_BYTES = 32 * 1024 * 1024
 ASSETS = {
     "20news-bydate.tar.gz": "8f1b2514ca22a5ade8fbb9cfa5727df95fa587f4c87b786e15c759fa66d95610",
+    VGG_WEIGHT: "8b81f25be4126c5ec088f19901b2b34e9a40e3d46246c9d208a3d727462b4f5c",
     "imdb.npz": "69664113be75683a8fe16e3ed0ab59fda8886cb3cd7ada244f7d9544e4676b9f",
     "reuters.npz": "d6586e694ee56d7a4e65172e12b3e987c03096cb01eab99753921ef915959916",
 }
@@ -81,6 +85,26 @@ def attach_assets(rows, assets):
         }
 
 
+    # VGG16's unchanged reference uses the official ImageNet weights. Its
+    # 553 MB cache cannot be transported as one Workspace file. Reassemble
+    # authenticated bounded attachments privately, before either test process.
+    row = indexed["keras_61"]
+    names = sorted(name for name in assets if name.startswith(VGG_WEIGHT + ".part"))
+    row["scoring_assets"] = [assets[name]["path"] for name in names]
+    setup = "\n".join([
+        "import pathlib,shutil,hashlib",
+        "p=pathlib.Path('/tmp/.keras/models');p.mkdir(parents=True,exist_ok=True)",
+        "target=p/" + repr(VGG_WEIGHT),
+        "with target.open('wb') as output:",
+        " for name in " + repr(["asset-" + assets[name]["sha256"] for name in names]) + ":",
+        "  with open(name,'rb') as source: shutil.copyfileobj(source,output,1024*1024)",
+        "with target.open('rb') as source:",
+        " if hashlib.file_digest(source,'md5').hexdigest()!='64373286793e3c8b2b4e3219cbf3544b': raise ValueError('DSCODEBENCH_WEIGHT_DIGEST_MISMATCH')",
+    ])
+    row["evaluation_plan"] = {"cwd": "/workspace", "timeout_ms": 1800000,
+                              "test_argv": [], "setup_argv": [["/usr/bin/python3", "-c", setup]]}
+
+
 def prepare(source, output):
     source, output = source.resolve(), output.resolve()
     if output.exists():
@@ -91,7 +115,7 @@ def prepare(source, output):
     if len(original) != 1000 or len({row["problem_id"] for row in original}) != 1000:
         raise ValueError("DSCODEBENCH_EXPECTED_COMPLETE_1000")
     rows, changes = repair_rows(original)
-    for name in ("imdb.npz", "reuters.npz"):
+    for name in ("imdb.npz", "reuters.npz", VGG_WEIGHT):
         verify(source / name, ASSETS[name])
     cached = source / "20news-bydate_py3.pkz"
     if cached.exists():
@@ -113,6 +137,11 @@ def prepare(source, output):
         for name in ("imdb.npz", "reuters.npz"):
             shutil.copyfile(source / name, asset_dir / name)
             verify(asset_dir / name, ASSETS[name])
+        with (source / VGG_WEIGHT).open("rb") as weights:
+            index = 0
+            while chunk := weights.read(ASSET_CHUNK_BYTES):
+                (asset_dir / (VGG_WEIGHT + f".part{index:04d}")).write_bytes(chunk)
+                index += 1
         assets = {path.name: {"path": str(output / "assets" / path.name), "sha256": digest(path), "size_bytes": path.stat().st_size}
                   for path in asset_dir.iterdir()}
         attach_assets(rows, assets)

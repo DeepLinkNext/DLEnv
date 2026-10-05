@@ -1,6 +1,7 @@
 """Task-image subprocess entrypoint. Each invocation has a fresh sandbox."""
 
 import contextlib
+import gc
 import io
 import json
 import itertools
@@ -83,6 +84,12 @@ def save_outputs(outputs, *, is_plot=False):
         for value in outputs:
             yield encode_plot_image(value) if is_plot else encode(value)
             count += 1
+            # The serialized value no longer needs the originating model.
+            # Collect unreachable graph/model cycles without resetting Keras
+            # naming, random seeds, or any reachable user/test state.
+            del value
+            if "tensorflow" in sys.modules:
+                gc.collect()
     write_stream(value_records(values()), write_file, "outputs")
     return count
 

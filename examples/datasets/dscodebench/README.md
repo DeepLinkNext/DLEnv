@@ -37,7 +37,7 @@ python3 packages/datasets/dscodebench/src/dscodebench/prepare_source.py --source
 
 本示例发布明确标记的**源数据修正版**，不是未经修改的官方基准。`prepare_source.py` 校验固定原始摘要，保留完整 1,000 条记录和公开题目，并修正三处源材料：pandas_43 的 XGBoost 特征数、sklearn_71 的聚类输入有效域、matplotlib_104 的参考绘图文件输出。测试数量仍为 200，种子仍为 42；输出的 `provenance.json` 记录逐项变更摘要。已有目录不会被覆盖，原始下载文件保留在 `dscodebench-raw`。
 
-20 Newsgroups、IMDB 和 Reuters 资源由同一下载入口校验后装配为私有评分附件；发布继续使用 SDK 的资源上传和摘要校验。评分环境仍需科学库运行时；1.0.11 的评分子进程在导入 TensorFlow 前统一启用 CPU oneDNN，以支持 `channels_first` 卷积。准备成功只表示数据可供发布，不代表已完成模型评测。
+20 Newsgroups、IMDB、Reuters 和 VGG16 官方 ImageNet 权重 资源由同一下载入口校验后装配为私有评分附件；发布继续使用 SDK 的资源上传和摘要校验。评分环境仍需科学库运行时；1.0.12 的评分子进程在导入 TensorFlow 前统一启用 CPU oneDNN，以支持 `channels_first` 卷积。VGG16 权重按 32 MiB 分块上传，在私有沙箱中按官方摘要校验重组；模型计算仍使用原权重。每个 TensorFlow 输出完成序列化后回收不可达模型循环引用，避免 200 次模型构造累积内存，不重置 Keras 会话或随机状态。准备成功只表示数据可供发布，不代表已完成模型评测。
 
 | 划分 | 子集 | 用途 | 完整样本数 |
 |---|---|---|---:|
