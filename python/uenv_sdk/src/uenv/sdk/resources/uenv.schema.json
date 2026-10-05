@@ -3089,6 +3089,36 @@
         "versions"
       ]
     },
+    "HubDataArchive": {
+      "type": "object",
+      "description": "【功能：下架数据发布】从目录和版本选择移除指定数据版本，保留历史精确读取。",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "【功能：数据 ID】",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "revision": {
+          "type": "string",
+          "description": "【功能：固定数据 revision】下架该版本的全部划分。",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "reason": {
+          "type": "string",
+          "description": "【功能：下架理由】用于审计，不改写数据内容。",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "reason"
+      ]
+    },
     "ManagedRunRegistration": {
       "type": "object",
       "description": "【功能：运行管理】冻结受管批次元数据；执行配置仍由 SubmitBatch 接纳",

@@ -27,6 +27,12 @@ pub struct Registry {
     image_import: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 impl Registry {
+    pub async fn archive_publication(&self, request: &Value) -> Result<Value> {
+        contract("HubDataArchive", request)?;
+        repository::archive_publication(&self.pool, request).await?;
+        Ok(request.clone())
+    }
+
     pub async fn declare_publication(&self, declaration: &Value) -> Result<Value> {
         contract("HubDataPublication", declaration)?;
         self.dataset_package(&declaration["dataset_package"]).await?;

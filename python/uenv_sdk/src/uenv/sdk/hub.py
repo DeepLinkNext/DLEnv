@@ -272,6 +272,16 @@ class HubClient:
         validate_dataset_releases([release])
         return release
 
+    def archive_data_publication(self, id, revision, *, reason):
+        """Remove a data version from selection; retain exact historical reads."""
+        request = {"id": id, "revision": revision, "reason": reason}
+        self._registry.validate("HubDataArchive", request)
+        result = self._json("/data/archive", request)
+        self._registry.validate("HubDataArchive", result)
+        if result != request:
+            raise ValueError("ARCHIVE_IDENTITY_MISMATCH")
+        return result
+
     def declare_data_publication(self, component, partitions):
         declaration = {"dataset_package": component, "partitions": partitions}
         self._registry.validate("HubDataPublication", declaration)

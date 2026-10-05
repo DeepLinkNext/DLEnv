@@ -134,3 +134,11 @@ message HubDatasetVersionPage {
   repeated HubDatasetVersion versions = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：当前页的数据版本】\"}"];
   optional int64 next_offset = 2 [(field_rule) = "{\"description\":\"【功能：后续页起点】\"}"];
 }
+
+// Archive selection metadata while immutable reads remain available to historical jobs.
+message HubDataArchive {
+  option (message_rule) = "{\"description\":\"【功能：下架数据发布】从目录和版本选择移除指定数据版本，保留历史精确读取。\",\"additionalProperties\":false}";
+  optional string id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：数据 ID】\",\"minLength\":1,\"maxLength\":256}"];
+  optional string revision = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据 revision】下架该版本的全部划分。\",\"minLength\":1,\"maxLength\":256}"];
+  optional string reason = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：下架理由】用于审计，不改写数据内容。\",\"minLength\":1,\"maxLength\":1024}"];
+}

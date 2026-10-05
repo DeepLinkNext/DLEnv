@@ -30,6 +30,33 @@ HUB_BINARY = (
     os.environ.get("UENV_HUB_TEST"), "Requires built isolated Hub binary"
 )
 class HubIntegrationTests(unittest.TestCase):
+    def test_archived_publication_leaves_exact_history_and_shared_files_readable(self):
+        dataset = {**self.dataset, "id":"archive-history"}
+        rows = deepcopy(self.rows)
+        for row in rows: row["task"]["dataset"] = dataset
+        file = self.directory / "archive-history.jsonl"
+        file.write_bytes(b"".join(canonical_bytes(row)+b"\n" for row in rows))
+        manifest = self.publish_rows(dataset, [file])
+        before = self.hub.samples(dataset, limit=20)
+        request = self.hub.archive_data_publication(dataset["id"], dataset["revision"], reason="superseded fixture")
+        self.assertEqual(self.hub.archive_data_publication(dataset["id"], dataset["revision"], reason="superseded fixture"), request)
+        self.assertEqual(self.hub.list_datasets(id=dataset["id"])["datasets"], [])
+        self.assertEqual(self.hub.dataset_directory(id=dataset["id"])["versions"], [])
+        self.assertNotIn(dataset["id"], [x["id"] for x in self.hub.dataset_directory()["datasets"]])
+        self.assertEqual(self.hub.list_releases("data", dataset["id"])["releases"], [])
+        self.assertEqual(self.hub.data(dataset), manifest)
+        self.assertEqual(self.hub.samples(dataset, limit=20), before)
+        self.assertEqual(self.hub.publish_data_manifest(manifest), manifest)
+        self.assertEqual(self.hub.list_datasets(id=dataset["id"])["datasets"], [])
+        with self.hub.cached_data_file(manifest, manifest["files"][0]) as path:
+            self.assertTrue(path.read_bytes())
+        with self.assertRaises(ValueError):
+            self.hub.archive_data_publication(dataset["id"], "missing", reason="not found")
+        with self.assertRaises(ValueError):
+            self.hub.archive_data_publication(dataset["id"], dataset["revision"], reason="changed reason")
+        with self.assertRaises(Exception):
+            self.hub.archive_data_publication(dataset["id"], dataset["revision"], reason="")
+
     def test_declared_directory_completes_without_rewriting_legacy_or_merging_data_ids(self):
         from uenv.sdk.data_preparation import sample_entry
         identity = {**self.dataset, "id":"publication-directory", "revision":"same-revision"}
@@ -866,7 +893,10 @@ rate_limit:
             self.assertEqual(
                 tables,
                 {
+                    "archived_data_publications",
                     "audit_log",
+                    "data_publications",
+                    "unified_image_archives",
                     "unified_uploads",
                     "unified_releases",
                     "unified_samples",

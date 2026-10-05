@@ -20,6 +20,7 @@ pub(crate) async fn list_datasets(pool: &SqlitePool, query: &Value) -> Result<Ve
     let rows = sqlx::query(
         "SELECT r.body, (SELECT COUNT(*) FROM unified_samples s WHERE s.id=r.id AND s.revision=r.revision) AS sample_count
          FROM unified_releases r WHERE r.kind='data'
+         AND NOT EXISTS (SELECT 1 FROM archived_data_publications a WHERE a.id=r.id AND a.revision=json_extract(r.body,'$.dataset.revision'))
          AND (? IS NULL OR r.id=?)
          AND instr(lower(r.id), lower(?))>0
          AND NOT EXISTS (SELECT 1 FROM data_publications d WHERE d.id=r.id
@@ -66,7 +67,9 @@ pub(crate) async fn list(
     limit: i64,
 ) -> Result<Vec<Value>> {
     let bodies: Vec<String> = sqlx::query_scalar(
-        "SELECT body FROM unified_releases WHERE kind=? AND id=? ORDER BY COALESCE(json_extract(body,'$.dataset.revision'), revision), revision LIMIT ? OFFSET ?",
+        "SELECT body FROM unified_releases r WHERE kind=? AND id=?
+         AND (kind!='data' OR NOT EXISTS (SELECT 1 FROM archived_data_publications a WHERE a.id=r.id AND a.revision=json_extract(r.body,'$.dataset.revision')))
+         ORDER BY COALESCE(json_extract(body,'$.dataset.revision'), revision), revision LIMIT ? OFFSET ?",
     ).bind(kind).bind(id).bind(limit).bind(offset).fetch_all(pool).await?;
     bodies
         .into_iter()
@@ -319,7 +322,8 @@ pub async fn catalog(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
     let rows = sqlx::query("SELECT id, COUNT(DISTINCT revision) AS versions FROM (
         SELECT id,json_extract(body,'$.dataset.revision') AS revision FROM unified_releases WHERE kind='data'
         UNION SELECT id,revision FROM data_publications
-        ) WHERE instr(lower(id),lower(?))>0 AND (? IS NULL OR id=?)
+        ) publications WHERE NOT EXISTS (SELECT 1 FROM archived_data_publications a WHERE a.id=publications.id AND a.revision=publications.revision)
+        AND instr(lower(id),lower(?))>0 AND (? IS NULL OR id=?)
         GROUP BY id ORDER BY id LIMIT ? OFFSET ?")
         .bind(query["search"].as_str().unwrap_or(""))
         .bind(query["id"].as_str()).bind(query["id"].as_str())
@@ -334,8 +338,9 @@ pub async fn versions(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
     let revisions: Vec<String> = sqlx::query_scalar("SELECT revision FROM (
         SELECT json_extract(body,'$.dataset.revision') AS revision FROM unified_releases WHERE kind='data' AND id=?
         UNION SELECT revision FROM data_publications WHERE id=?
-        ) ORDER BY revision LIMIT ? OFFSET ?")
-        .bind(id).bind(id).bind(query["limit"].as_i64().unwrap()+1).bind(query["offset"].as_i64().unwrap())
+        ) publications WHERE NOT EXISTS (SELECT 1 FROM archived_data_publications a WHERE a.id=? AND a.revision=publications.revision)
+        ORDER BY revision LIMIT ? OFFSET ?")
+        .bind(id).bind(id).bind(id).bind(query["limit"].as_i64().unwrap()+1).bind(query["offset"].as_i64().unwrap())
         .fetch_all(&mut *tx).await?;
     let mut result = Vec::new();
     for revision in revisions {
@@ -443,6 +448,34 @@ mod publication_tests {
         assert!(declare_publication(&pool,&invalid).await.unwrap_err().to_string().contains("PUBLICATION_IDENTITY_MISMATCH"));
     }
     #[tokio::test]
+    async fn archive_preserves_exact_reads_and_paginates_only_selectable_versions() {
+        let (_dir,pool)=pool().await;
+        let a=partition("a","train","1");let b=partition("a","test","1");let c=partition("b","test","1");
+        store(&pool,&a).await.unwrap();store(&pool,&b).await.unwrap();store(&pool,&c).await.unwrap();
+        declare_publication(&pool,&json!({"dataset_package":a["dataset_package"],"partitions":[a["dataset"],b["dataset"]]})).await.unwrap();
+        let request=json!({"id":"a","revision":"fixed","reason":"superseded"});
+        archive_publication(&pool,&request).await.unwrap();archive_publication(&pool,&request).await.unwrap();
+        assert_eq!(catalog(&pool,&json!({"offset":0,"limit":1})).await.unwrap(),vec![json!({"id":"b","version_count":1})]);
+        assert!(catalog(&pool,&json!({"offset":1,"limit":1})).await.unwrap().is_empty());
+        let q=json!({"id":"a","offset":0,"limit":20});
+        assert!(versions(&pool,&q).await.unwrap().is_empty());assert!(list_datasets(&pool,&q).await.unwrap().is_empty());
+        assert!(list(&pool,"data","a",0,20).await.unwrap().is_empty());
+        assert_eq!(get(&pool,"data","a",&crate::domain::registry::digest(&a["dataset"]).unwrap()).await.unwrap(),a);
+        require_complete(&pool,&a["dataset"]).await.unwrap();store(&pool,&a).await.unwrap();
+        assert!(list_datasets(&pool,&q).await.unwrap().is_empty());
+        let audit:i64=sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='ARCHIVE'").fetch_one(&pool).await.unwrap();assert_eq!(audit,1);
+        assert!(archive_publication(&pool,&json!({"id":"a","revision":"missing","reason":"superseded"})).await.is_err());
+        assert!(archive_publication(&pool,&json!({"id":"a","revision":"fixed","reason":"changed"})).await.unwrap_err().to_string().contains("ARCHIVE_REASON_CONFLICT"));
+    }
+    #[tokio::test]
+    async fn archive_pending_declaration_cannot_return_to_selection_on_publish() {
+        let (_dir,pool)=pool().await;let a=partition("pending","test","1");
+        declare_publication(&pool,&json!({"dataset_package":a["dataset_package"],"partitions":[a["dataset"]]})).await.unwrap();
+        archive_publication(&pool,&json!({"id":"pending","revision":"fixed","reason":"abandoned"})).await.unwrap();
+        store(&pool,&a).await.unwrap();require_complete(&pool,&a["dataset"]).await.unwrap();
+        assert!(catalog(&pool,&json!({"offset":0,"limit":20})).await.unwrap().is_empty());
+    }
+    #[tokio::test]
     async fn concurrent_siblings_cannot_commit_different_code() {
         let (_dir,pool)=pool().await;
         let a=partition("same","train","1"); let b=partition("same","test","2");
@@ -451,4 +484,29 @@ mod publication_tests {
         let rows=versions(&pool,&json!({"id":"same","offset":0,"limit":20})).await.unwrap();
         assert_eq!(rows[0]["partitions"].as_array().unwrap().len(),1);
     }
+}
+
+/// Retire one complete data identity; never remove bytes used by historical jobs.
+pub async fn archive_publication(pool: &SqlitePool, request: &Value) -> Result<()> {
+    let id = request["id"].as_str().unwrap();
+    let revision = request["revision"].as_str().unwrap();
+    let reason = request["reason"].as_str().unwrap();
+    let mut tx = pool.begin().await?;
+    // Acquire the write lock before checking identity and inserting the audit row.
+    let inserted = sqlx::query("INSERT INTO archived_data_publications SELECT ?,?,?,? WHERE EXISTS (
+        SELECT 1 FROM unified_releases WHERE kind='data' AND id=? AND json_extract(body,'$.dataset.revision')=?
+        UNION SELECT 1 FROM data_publications WHERE id=? AND revision=?) ON CONFLICT DO NOTHING")
+        .bind(id).bind(revision).bind(reason).bind(crate::domain::models::now())
+        .bind(id).bind(revision).bind(id).bind(revision).execute(&mut *tx).await?.rows_affected();
+    let stored: Option<String> = sqlx::query_scalar("SELECT reason FROM archived_data_publications WHERE id=? AND revision=?")
+        .bind(id).bind(revision).fetch_optional(&mut *tx).await?;
+    if stored.as_deref().ok_or_else(|| HubError::not_found("data publication", id))? != reason {
+        return Err(HubError::Conflict("ARCHIVE_REASON_CONFLICT".into()));
+    }
+    if inserted == 1 {
+        sqlx::query("INSERT INTO audit_log(timestamp,actor,action,resource_type,resource_id,details) VALUES(?,NULL,'ARCHIVE','data',?,?)")
+            .bind(crate::domain::models::now()).bind(id).bind(canonical(request)?).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }

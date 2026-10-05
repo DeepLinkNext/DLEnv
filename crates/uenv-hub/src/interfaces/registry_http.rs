@@ -28,6 +28,7 @@ pub fn router(state: AppState) -> Router {
         .route("/data/catalog", post(dataset_catalog))
         .route("/data/versions", post(dataset_versions))
         .route("/data/publications", post(declare_publication))
+        .route("/data/archive", post(archive_publication))
         .route("/packages/publish", post(publish_package))
         .route("/packages/resolve", post(package))
         .route("/data/publish", post(publish_data))
@@ -129,4 +130,8 @@ async fn dataset_versions(State(s): State<AppState>, Json(v): Json<Value>) -> Ap
 }
 async fn declare_publication(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
     Ok(Json(s.registry.declare_publication(&v).await?))
+}
+
+async fn archive_publication(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+    Ok(Json(s.registry.archive_publication(&v).await?))
 }

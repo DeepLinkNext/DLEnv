@@ -191,6 +191,7 @@ mod tests {
         assert_eq!(
             tables(&pool).await,
             [
+                "archived_data_publications",
                 "audit_log",
                 "data_publications",
                 "unified_image_archives",
@@ -204,7 +205,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, [6, 7, 8, 9, 10, 11]);
+        assert_eq!(versions, [6, 7, 8, 9, 10, 11, 12]);
         pool.close().await;
         let reopened = connect(&cfg).await.unwrap();
         health_check(&reopened).await.unwrap();
@@ -260,7 +261,7 @@ mod tests {
             }
             migrate(&pool).await.unwrap();
             migrate(&pool).await.unwrap();
-            assert_eq!(tables(&pool).await.len(), 6);
+            assert_eq!(tables(&pool).await.len(), 7);
             for (query, expected) in queries.into_iter().zip(before) {
                 let actual: String = sqlx::query_scalar(query).fetch_one(&pool).await.unwrap();
                 assert_eq!(actual, expected);
