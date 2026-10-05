@@ -58,14 +58,17 @@ class ScoringAssetTests(unittest.TestCase):
                 factory.return_value.__enter__ = Mock(return_value=workspace)
                 factory.return_value.__exit__ = Mock(return_value=False)
                 artifact = self.artifact()
-                read = Mock(side_effect=ValueError("ARTIFACT_DIGEST_MISMATCH")) if failure else Mock(return_value=b"trusted offline input")
+                copy = Mock(side_effect=ValueError("ARTIFACT_DIGEST_MISMATCH")) if failure else Mock(side_effect=lambda reference, output: output.write(b"trusted offline input"))
                 scorer = DscodebenchScorer(workspace=Mock(), workspace_factory=factory,
-                                          read_artifact=read, read_trajectory=Mock())
+                                          read_artifact=Mock(), copy_artifact=copy, read_trajectory=Mock())
                 scorer.create_workspace = factory
                 scorer._deadline = time.monotonic() + 60
                 scorer._input_directory = None
                 scorer._scoring_assets = [artifact]
                 scorer._plan = dict(setup_argv=[["prepare", "asset-" + artifact["digest"][7:]]], cwd="/workspace")
+                cache = tempfile.TemporaryDirectory()
+                self.addCleanup(cache.cleanup)
+                scorer._asset_directory = Path(cache.name)
                 if failure:
                     with self.assertRaisesRegex(ValueError, "ARTIFACT_DIGEST_MISMATCH"):
                         scorer._run_program(argv=["score"], files={})
@@ -85,6 +88,39 @@ class ScoringAssetTests(unittest.TestCase):
                     workspace.write_file.assert_called_once_with("asset-" + artifact["digest"][7:], b"trusted offline input")
                     self.assertEqual([c.args[0] for c in workspace.run.call_args_list], [["prepare", "asset-" + artifact["digest"][7:]], ["score"]])
                 factory.return_value.__exit__.assert_called_once()
+
+    def test_assets_are_read_once_and_isolated_from_each_program_mutation(self):
+        artifact = self.artifact()
+        reads, staged = [], []
+        def copy(reference, output):
+            reads.append(reference)
+            output.write(b"trusted offline input")
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "private"
+            cache.mkdir()
+            scorer = DscodebenchScorer(workspace=Mock(), workspace_factory=Mock(),
+                                      read_artifact=Mock(), copy_artifact=copy, read_trajectory=Mock())
+            scorer._deadline = time.monotonic() + 60
+            scorer._input_directory = None
+            scorer._scoring_assets = [artifact]
+            scorer._asset_directory = cache
+            scorer._plan = dict(setup_argv=[], cwd="/workspace")
+            for stage in ("reference", "candidate", "compare"):
+                sandbox = Mock()
+                sandbox.__enter__ = Mock(return_value=sandbox)
+                sandbox.__exit__ = Mock(return_value=False)
+                scorer.create_workspace = Mock(return_value=sandbox)
+                def write(name, value):
+                    staged.append((stage, value))
+                    # This is a sandbox's independent mutable copy.
+                    changed = bytearray(value)
+                    changed[0] = 0
+                sandbox.write_file.side_effect = write
+                sandbox.run.return_value = dict(exit_code=0, stdout=b"", stderr=b"")
+                scorer._run_program(argv=[stage], files={})
+            self.assertEqual(reads, [artifact])
+            self.assertEqual(staged, [(stage, b"trusted offline input") for stage in ("reference", "candidate", "compare")])
+            scorer._read_artifact.assert_not_called()
 
 
 if __name__ == "__main__":

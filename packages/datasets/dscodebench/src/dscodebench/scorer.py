@@ -22,8 +22,17 @@ class DscodebenchScorer(Scorer):
                 self._remaining()
                 # ArtifactRef's validated digest names the immutable input;
                 # an author cannot choose a path that replaces scoring code.
-                sandbox.write_file("asset-" + asset["digest"].split(":", 1)[1],
-                                   self.read_artifact(asset))
+                name = "asset-" + asset["digest"].split(":", 1)[1]
+                cached = self._asset_directory / name
+                if not cached.exists():
+                    # The scoring role alone owns this cache. The SDK checks
+                    # authorization, complete length and digest while streaming.
+                    # Each reference/candidate/comparison sandbox still receives
+                    # its own file; sandbox mutations cannot change this input.
+                    with cached.open("wb") as output:
+                        self.copy_artifact(asset, output)
+                    self._remaining()
+                sandbox.write_file(name, cached.read_bytes())
             if self._input_directory is not None and "inputs.manifest.json" in files:
                 # The candidate is the sole consumer of the reference snapshot.
                 # Its complete copy now lives in its own sandbox; comparison
@@ -85,6 +94,8 @@ class DscodebenchScorer(Scorer):
                 raise ValueError("TEST_EXECUTION_EXPECTS_TEXT_SUBMISSION")
         with tempfile.TemporaryDirectory(prefix="uenv-dscode-score-") as directory:
             self._exchange_directory = Path(directory)
+            self._asset_directory = Path(directory) / "assets"
+            self._asset_directory.mkdir()
             self._input_directory = None
             try:
                 result = evaluate_problem(
@@ -95,6 +106,7 @@ class DscodebenchScorer(Scorer):
                 )
             finally:
                 del self._exchange_directory
+                del self._asset_directory
                 del self._input_directory
         if result.get("error_category") in {"dependency_error", "test_execution_error", "timeout"}:
             raise RuntimeError("DSCODEBENCH_TEST_EXECUTION_FAILED: " + str(result.get("error")))
