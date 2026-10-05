@@ -76,6 +76,29 @@ def _restore_test_files(run, git, base, hidden):
     return True
 
 
+def _apply_candidate_patch(run, git, candidate):
+    """Use the complete SWE-bench 02e7a74 candidate-application policy.
+
+    The same commit owns the vendored repository parsers. Failed --reject
+    attempts may leave partial edits; upstream restores the tree before every
+    fallback and accepts a completed patch only after a reverse check.
+    https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/run_evaluation.py
+    """
+    commands = (
+        git + ["apply", "--verbose", candidate],
+        git + ["apply", "--verbose", "--3way", candidate],
+        git + ["apply", "--verbose", "--reject", candidate],
+        ["patch", "--batch", "--forward", "--fuzz=5", "-p1", "-i", candidate],
+    )
+    for attempt, argv in enumerate(commands):
+        if attempt:
+            run(git + ["checkout", "--", "."])
+            run(git + ["clean", "-fd"])
+        if run(argv)["exit_code"] == 0:
+            return True
+    return run(git + ["apply", "--check", "--reverse", candidate])["exit_code"] == 0
+
+
 def _run_swe(request, scorer, sandbox, parser):
     private = request.private_data.model_dump()
     plan = private["evaluation_plan"]
@@ -105,7 +128,7 @@ def _run_swe(request, scorer, sandbox, parser):
     patch = _answer(request, scorer)
     candidate = "/workspace/.uenv-candidate.patch"
     sandbox.write_file(candidate, patch.encode())
-    if patch.strip() and run(git + ["apply", "--", str(candidate)])["exit_code"]:
+    if patch.strip() and not _apply_candidate_patch(run, git, candidate):
         return {
             "status": "ok",
             "success": False,
