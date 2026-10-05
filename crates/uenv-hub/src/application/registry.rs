@@ -11,20 +11,23 @@ use crate::infrastructure::registry_repository as repository;
 use serde_json::Value;
 use serde_json::json;
 use sqlx::SqlitePool;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
+use tokio::sync::{Mutex, Semaphore};
 use uenv_contracts::ContractSchema;
 
 #[derive(Clone)]
 pub struct Registry {
     pool: SqlitePool,
     pub files: BlobStore,
-    image_import: std::sync::Arc<tokio::sync::Mutex<()>>,
+    image_imports: Arc<Mutex<BTreeMap<String, Weak<Mutex<()>>>>>,
+    image_import_slots: Arc<Semaphore>,
 }
 impl Registry {
     pub async fn archive_publication(&self, request: &Value) -> Result<Value> {
@@ -142,7 +145,8 @@ impl Registry {
         Ok(Self {
             pool: store.pool().clone(),
             files: BlobStore::open(root)?,
-            image_import: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            image_imports: Arc::new(Mutex::new(BTreeMap::new())),
+            image_import_slots: Arc::new(Semaphore::new(4)),
         })
     }
     pub async fn import_image(
@@ -153,7 +157,28 @@ impl Registry {
         contract("HubImageImport", request)?;
         crate::infrastructure::images::validate_config(config)?;
         let image = request["image"].as_str().unwrap();
-        let _guard = self.image_import.lock().await;
+        let target = crate::infrastructure::images::reference(config, image)?;
+        let image_lock = {
+            let mut imports = self.image_imports.lock().await;
+            // Weak entries prevent an ever-growing lock catalog. Registry clones
+            // share this map and the transfer limit, not a global transfer lock.
+            imports.retain(|_, lock| lock.strong_count() > 0);
+            if let Some(lock) = imports.get(&target).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                imports.insert(target, Arc::downgrade(&lock));
+                lock
+            }
+        };
+        // Duplicate imports wait outside the transfer slots so they cannot
+        // starve unrelated images. Every path still verifies Registry content.
+        let _image_guard = image_lock.lock().await;
+        let _slot = self
+            .image_import_slots
+            .acquire()
+            .await
+            .map_err(|_| invalid("IMAGE_IMPORT_CLOSED"))?;
         let result = crate::infrastructure::images::mirror(config, image).await?;
         contract("DatasetImage", &result)?;
         repository::store_image(&self.pool, image, &config.platform, &result).await

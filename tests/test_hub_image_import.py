@@ -53,6 +53,49 @@ else:sys.exit(2)
                 with self.subTest(marker=marker),self.assertRaises(ValueError):hub.import_image(IMAGE)
                 (self.root/marker).unlink()
             self.assertEqual(hub.import_image(IMAGE)['image'],IMAGE)
+
+    def test_parallel_imports_are_bounded_and_duplicate_images_copy_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        script=self.root/'skopeo'
+        script.write_text(f"#!{sys.executable}\n"+r'''import sys,json,hashlib,fcntl,time
+from pathlib import Path
+r=Path(__file__).parent;a=sys.argv[1:]
+def mutate(delta):
+ with (r/'counter-lock').open('a') as lock:
+  fcntl.flock(lock,fcntl.LOCK_EX)
+  p=r/'counter';s=json.loads(p.read_text()) if p.exists() else {'active':0,'peak':0,'copies':0}
+  s['active']+=delta;s['peak']=max(s['peak'],s['active']);s['copies']+=int(delta>0)
+  p.write_text(json.dumps(s));return s
+if a[0]=='copy':
+ repo=a[-2].removeprefix('docker://').split('@')[0]
+ key=hashlib.sha256(repo.encode()).hexdigest()
+ mutate(1)
+ try:
+  # A serial implementation cannot cross this barrier. Six distinct requests
+  # also exercise the bound while duplicate requests compete for the same image.
+  end=time.monotonic()+10
+  while mutate(0)['peak']<4:
+   if time.monotonic()>end:sys.exit(4)
+   time.sleep(.02)
+  time.sleep(.15)
+  (r/key).touch()
+ finally:mutate(-1)
+elif 'inspect' in a:
+ key=a[-1].split('@')[0].rsplit('/',1)[1]
+ if not (r/key).exists():sys.exit(1)
+ if '--raw' in a:sys.stdout.write('{"schemaVersion":2,"layers":[]}')
+ else:print(json.dumps({'os':'linux','architecture':'amd64'}))
+else:sys.exit(2)
+''')
+        images=[IMAGE.replace('example/task',f'example/task{i}') for i in range(6)]
+        requests=images+[images[0],images[0]]
+        with publication_hub(self.root,self.binary) as hub,ThreadPoolExecutor(max_workers=8) as pool:
+            results=list(pool.map(hub.import_image,requests))
+        self.assertEqual([v['image'] for v in results],requests)
+        self.assertEqual(results[0],results[-1])
+        counter=json.loads((self.root/'counter').read_text())
+        self.assertEqual(counter,{'active':0,'peak':4,'copies':6})
+
     def test_publisher_mirrors_before_manifest_without_creating_image_blob(self):
         package=ROOT/'packages/datasets/gsm8k';fixture=ROOT/'tests/fixtures/manual_examples/datasets/gsm8k'
         identity=load_yaml(fixture/'dataset-ref.json');original=self.root/'original'
