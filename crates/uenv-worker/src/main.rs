@@ -215,6 +215,11 @@ async fn serve(mut config: Config, health_check: bool, check_config: bool, probe
     config.runtime.component_packages = serde_json::from_value(metadata["packages"].clone())?;
     let images: Vec<uenv_runtime::images::PreparedImage> =
         serde_json::from_value(metadata["images"].clone())?;
+    config.runtime.dataset_resources = Some(uenv_worker::application::prewarm::DatasetResources {
+        components: config.components.clone(), hub: config.hub.clone(), backend: backend.clone(),
+        cache: config.files.join("dataset-resources"),
+        images: images.iter().map(|image| image.image.clone()).collect(),
+    });
     for image in images {
         if let Some(existing) = config
             .runtime

@@ -68,6 +68,9 @@ pub struct RuntimeSettings {
     pub prepared_images: Vec<uenv_runtime::images::PreparedImage>,
     #[serde(default)]
     pub preparation: super::prewarm::PreparationSettings,
+    /// Startup-derived publication source, never a user-supplied runtime option.
+    #[serde(skip)]
+    pub dataset_resources: Option<super::prewarm::DatasetResources>,
 }
 pub struct ManagedExecutor {
     pub settings: RuntimeSettings,

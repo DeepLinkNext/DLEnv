@@ -296,15 +296,18 @@ def prepare_components(components, rootfs, backend, hub=None, installation_root=
     # Resolve the complete selection together, including schema conflicts.
     result = result or installed_components(selected, rootfs, backend)
     result.update(prepare_dataset_resources(selected, rootfs, result["metadata"], backend, hub,
-                                            installation_root, resource_cache=resource_cache))
+                                            installation_root, resource_cache=resource_cache, required_images=[]))
     return result
 
 
-def prepare_dataset_resources(components, rootfs, metadata, backend, hub, installation_root, *, resource_cache):
+def prepare_dataset_resources(components, rootfs, metadata, backend, hub, installation_root, *, resource_cache, required_images=None):
     """Cache archives in Worker storage, independently of its replaceable runtime.
 
     The old rootfs cache is only a verified migration source; new writes always
-    target resource_cache. Rust imports images; task attachments arrive with tasks.
+    target resource_cache. Rust owns engine inspection/import and requests only
+    missing images. An empty required_images list resolves archive locations
+    without touching their bytes; None prepares all archives for offline callers.
+    Task attachments arrive with tasks.
     """
     import shutil
     import tempfile
@@ -345,11 +348,17 @@ def prepare_dataset_resources(components, rootfs, metadata, backend, hub, instal
     paths = {}
     image_backends = [driver["component"]["id"] for driver in backend.get("components", [])
                       if driver["component"]["id"] in {"backends/docker", "backends/podman"}]
+    required = None if required_images is None else set(required_images)
+    published = {image["image"] for release in metadata.get("datasets", [])
+                 for image in release["manifest"].get("images", [])}
+    if required is not None and not required <= published:
+        raise ValueError("DATASET_IMAGE_NOT_DECLARED")
     for release in metadata.get("datasets", []):
         manifest = release["manifest"]
         entry = next(e for e in components.get("datasets", []) if _dataset_ref(e) == manifest["dataset"])
         source = Path(entry["source"]) if entry.get("source") else None
-        archives = {canonical_bytes(image["archive"]) for image in manifest.get("images", [])}
+        archives = {canonical_bytes(image["archive"]) for image in manifest.get("images", [])
+                    if required is None or image["image"] in required}
         for ref in manifest.get("artifacts", []):
             key = canonical_bytes(ref)
             if key not in archives or not image_backends or key in paths:
@@ -378,7 +387,7 @@ def prepare_dataset_resources(components, rootfs, metadata, backend, hub, instal
         for image in manifest.get("images", []):
             for name in image_backends:
                 prepared = {"backend_id": name, "image": image["image"], "archive": {
-                    "path": str(paths[canonical_bytes(image["archive"])]),
+                    "path": str(cache / image["archive"]["digest"].removeprefix("sha256:")),
                     "digest": image["archive"]["digest"], "image_id": image["image_id"]}}
                 key = (name, image["image"])
                 if key in images and images[key] != prepared:
@@ -398,6 +407,14 @@ def main():
         result = prepare_components(request["components"], request["rootfs"], backend,
                                     request.get("hub"), os.environ.get("UENV_INSTALL_ROOT"),
                                     resource_cache=request["resource_cache"])
+    elif request["operation"] == "resources":
+        import os
+        installed = installed_components(request["components"], request["rootfs"], backend)
+        result = prepare_dataset_resources(request["components"], request["rootfs"],
+            installed["metadata"], backend, request.get("hub"), os.environ.get("UENV_INSTALL_ROOT"),
+            resource_cache=request["resource_cache"], required_images=request["required_images"])
+        required = set(request["required_images"])
+        result["images"] = [image for image in result["images"] if image["image"] in required]
     elif request["operation"] == "selection":
         result = selection_catalog(hub_publications(request["hub"]), request["components"], backend)
     else:

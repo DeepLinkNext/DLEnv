@@ -68,6 +68,19 @@ pub fn prepare(
     archive: Option<&ImageArchive>,
     remaining: impl Fn() -> Result<u64>,
 ) -> Result<String> {
+    prepare_with_archive_resolver(engine, image, archive, remaining, |_| Ok(()))
+}
+
+/// Worker supplies publication retrieval; Runtime keeps engine identity checks,
+/// serialization, digest validation and import in the same preparation path.
+/// The resolver is never called for an already installed immutable image.
+pub fn prepare_with_archive_resolver(
+    engine: &Engine,
+    image: &str,
+    archive: Option<&ImageArchive>,
+    remaining: impl Fn() -> Result<u64>,
+    resolve: impl FnOnce(&ImageArchive) -> Result<()>,
+) -> Result<String> {
     let executable_image = execution_image(image, archive)?;
     let command = engine.command()?;
     let key = format!(
@@ -114,7 +127,13 @@ pub fn prepare(
     };
     let mut platform = inspect()?;
     if platform.exit_code != 0 {
+        // An unreachable engine is not a missing image: do not fetch large
+        // archives or fall back to a registry when the daemon is unavailable.
+        if archive.is_some() && execute(engine.command()?.arg("info"))?.exit_code != 0 {
+            return Err(ControlError::new("IMAGE_INSPECTION_FAILED"));
+        }
         let output = if let Some(archive) = archive {
+            resolve(archive)?;
             let mut file = std::fs::File::open(&archive.path)
                 .map_err(|_| ControlError::new("IMAGE_ARCHIVE_UNREADABLE"))?;
             let mut hash = Sha256::new();
@@ -272,6 +291,42 @@ esac
         assert_eq!(prepare(&engine, &image, Some(&archive), || Ok(1000)).unwrap(), id);
         archive.image_id = Some("mutable:tag".into());
         assert_eq!(prepare(&engine, &image, Some(&archive), || Ok(1000)).unwrap_err().code, "INVALID_IMAGE_CONTENT_ID");
+    }
+
+    #[test]
+    fn resolver_is_lazy_and_recovers_evicted_images_without_trusting_bad_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        let image = format!("repo/image@sha256:{}", "a".repeat(64));
+        let archive = ImageArchive { path: root.path().join("archive"),
+            digest: format!("sha256:{:x}", Sha256::digest(b"archive")),
+            image_id: Some(format!("sha256:{}", "b".repeat(64))) };
+        std::fs::write(root.path().join("ready"), b"").unwrap();
+        prepare_with_archive_resolver(&engine, &image, Some(&archive), || Ok(1000),
+            |_| panic!("installed image must not resolve an archive")).unwrap();
+        std::fs::remove_file(root.path().join("ready")).unwrap();
+        assert_eq!(prepare_with_archive_resolver(&engine, &image, Some(&archive), || Ok(1000),
+            |a| { std::fs::write(&a.path, b"bad").unwrap(); Ok(()) }).unwrap_err().code,
+            "IMAGE_ARCHIVE_DIGEST_MISMATCH");
+        prepare_with_archive_resolver(&engine, &image, Some(&archive), || Ok(1000),
+            |a| { std::fs::write(&a.path, b"archive").unwrap(); Ok(()) }).unwrap();
+        std::fs::remove_file(&archive.path).unwrap();
+        prepare_with_archive_resolver(&engine, &image, Some(&archive), || Ok(1000),
+            |_| panic!("archive deletion must not affect installed image")).unwrap();
+        assert_eq!(std::fs::read_to_string(root.path().join("calls")).unwrap(), "load\n");
+    }
+
+    #[test]
+    fn engine_failure_never_downloads_or_imports_an_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine(root.path());
+        std::fs::write(root.path().join("engine"), "#!/bin/sh\nexit 1\n").unwrap();
+        let archive = ImageArchive { path: root.path().join("missing"),
+            digest: format!("sha256:{}", "a".repeat(64)), image_id: None };
+        assert_eq!(prepare_with_archive_resolver(&engine,
+            &format!("repo/image@sha256:{}", "a".repeat(64)), Some(&archive), || Ok(1000),
+            |_| panic!("unreachable engine is not a cache miss")).unwrap_err().code,
+            "IMAGE_INSPECTION_FAILED");
     }
 
     #[test]

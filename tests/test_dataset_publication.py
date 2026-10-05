@@ -99,7 +99,7 @@ class DatasetPublicationTests(unittest.TestCase):
             self.assertEqual(len(hub.events),before)
 
     def test_images_share_blob_publication_and_offline_worker_cache(self):
-        from uenv.sdk.component_registry import prepare_components, builtin_backends
+        from uenv.sdk.component_registry import prepare_components, prepare_dataset_resources, builtin_backends
         from uenv.sdk.data_preparation import validate_dataset_releases
         image = "example/task@sha256:" + "a" * 64
         image_id = "sha256:" + "b" * 64
@@ -133,6 +133,15 @@ class DatasetPublicationTests(unittest.TestCase):
             self.assertEqual(ready["images"][0]["archive"]["image_id"], image_id)
             self.assertNotIn("files", ready)  # Task inputs arrive through Server.
             cached = Path(ready["images"][0]["archive"]["path"])
+            self.assertFalse(cached.exists())  # Startup only resolves locations.
+            # Use the same subprocess protocol as Worker, also with an installed SDK.
+            import subprocess, sys
+            request = dict(operation="resources", components=selection, rootfs=str(root / "rootfs"),
+                backend=backend, resource_cache=str(cached.parent), required_images=[image])
+            fetched = json.loads(subprocess.check_output(
+                [sys.executable, "-m", "uenv.sdk.component_registry"],
+                input=json.dumps(request), text=True))
+            self.assertEqual(fetched["images"], ready["images"])
             shutil.rmtree(bundle)
             selection["datasets"][0]["source"] = "removed-bundle"
             with patch("uenv.sdk.hub.HubClient", side_effect=AssertionError("cached resources must remain usable offline")):
@@ -390,6 +399,51 @@ class SharedImagePreparationTests(unittest.TestCase):
         return prepare_dataset_resources(selection or self.selection, rootfs,
             dict(datasets=[dict(manifest=manifest or self.manifest)]), self.backend, hub, None,
             resource_cache=cache or self.cache)
+
+    def test_resolve_only_never_reads_or_downloads_archive_bytes(self):
+        from uenv.sdk.component_registry import prepare_dataset_resources
+        self.cache.mkdir(parents=True)
+        archive = self.cache / self.digest.removeprefix("sha256:")
+        for present in (False, True):
+            if present:
+                archive.write_bytes(b"corrupt archive must not matter to installed engine")
+            with patch("uenv.sdk.package_release._file_digest", side_effect=AssertionError("No archive read")), \
+                 patch("uenv.sdk.hub.HubClient", side_effect=AssertionError("No Hub access")):
+                result = prepare_dataset_resources(self.selection, self.root / "runtime",
+                    {"datasets": [{"manifest": self.manifest}]}, self.backend, {"endpoint": "https://hub"},
+                    None, resource_cache=self.cache, required_images=[])
+            self.assertEqual(result["images"][0]["archive"]["path"], str(archive))
+            self.assertEqual(result["images"][0]["archive"]["image_id"], self.digest)
+
+    def test_only_requested_image_is_fetched_and_unknown_selection_fails(self):
+        from uenv.sdk.component_registry import prepare_dataset_resources
+        from uenv.sdk.hub import HubClient
+        manifest = deepcopy(self.manifest)
+        other = deepcopy(manifest["images"][0])
+        other["image"] = "example/other@sha256:" + "f" * 64
+        other["archive"]["digest"] = "sha256:" + "e" * 64
+        manifest["images"].append(other)
+        manifest["artifacts"].append(other["archive"])
+        calls = []
+        def download(client, query, path):
+            calls.append(query)
+            path.write_bytes(self.payload)
+        def prepare(required):
+            return prepare_dataset_resources(self.selection, self.root / "runtime",
+                {"datasets": [{"manifest": manifest}]}, self.backend, {"endpoint": "https://hub"},
+                None, resource_cache=self.cache, required_images=required)
+        with patch.object(HubClient, "_download", download):
+            result = prepare([manifest["images"][0]["image"]])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(result["images"]), 2)
+            self.assertFalse((self.cache / ("e" * 64)).exists())
+            # A removed archive is recoverable on the next genuine image miss.
+            (self.cache / self.digest.removeprefix("sha256:")).unlink()
+            prepare([manifest["images"][0]["image"]])
+            self.assertEqual(len(calls), 2)
+            with self.assertRaisesRegex(ValueError, "DATASET_IMAGE_NOT_DECLARED"):
+                prepare(["unknown"])
+            self.assertEqual(len(calls), 2)
 
     def test_runtime_replacement_reuses_worker_cache_and_workers_do_not_share_it(self):
         from uenv.sdk.hub import HubClient
