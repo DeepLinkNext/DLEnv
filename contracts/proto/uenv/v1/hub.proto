@@ -144,3 +144,21 @@ message HubDataArchive {
   optional string revision = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据 revision】下架该版本的全部划分。\",\"minLength\":1,\"maxLength\":256}"];
   optional string reason = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：下架理由】用于审计，不改写数据内容。\",\"minLength\":1,\"maxLength\":1024}"];
 }
+
+message HubPackageArchive {
+  option (message_rule) = "{\"description\":\"【功能：下架代码包发布】从目录和版本选择移除指定代码包版本，保留历史精确读取。\",\"additionalProperties\":false}";
+  optional string id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：代码包 ID】\",\"minLength\":1,\"maxLength\":256}"];
+  optional string version = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定代码包 version】下架该版本的全部划分。\",\"minLength\":1,\"maxLength\":256}"];
+  optional string reason = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：下架理由】用于审计，不改写代码包内容。\",\"minLength\":1,\"maxLength\":1024}"];
+}
+
+message HubPackageCatalogEntry {
+ option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：代码包聚合目录】只统计可选版本，不隐式选择或启用。\"}";
+ optional string id = 1 [(required)=true, (field_rule)="{\"description\":\"【功能：代码包聚合目录】目录身份或条目\"}"];
+ optional int64 version_count = 2 [(required)=true, (field_rule)="{\"minimum\":1,\"description\":\"【功能：可选代码版本数】\"}"];
+}
+message HubPackageCatalogPage {
+ option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：代码包聚合目录】只统计可选版本，不隐式选择或启用。\"}";
+ repeated HubPackageCatalogEntry packages = 1 [(required)=true, (field_rule)="{\"description\":\"【功能：代码包聚合目录】目录身份或条目\"}"];
+ optional int64 next_offset = 2 [(field_rule)="{\"minimum\":0,\"description\":\"【功能：下一页目录起点】\"}"];
+}

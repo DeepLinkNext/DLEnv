@@ -384,8 +384,13 @@ export async function getDatasetManifest(
   component(manifest.dataset_package);
   return manifest;
 }
-export async function getDatasetComponent(reference: DatasetRef, signal?: AbortSignal): Promise<ResolvedComponent> {
-  return component((await getDatasetManifest(reference, signal)).dataset_package);
+export async function getDatasetComponent(
+  reference: DatasetRef,
+  signal?: AbortSignal,
+): Promise<ResolvedComponent> {
+  return component(
+    (await getDatasetManifest(reference, signal)).dataset_package,
+  );
 }
 export async function getSamples(
   reference: DatasetRef,
@@ -531,7 +536,12 @@ export interface WorkerPage {
   ready_capacity: number;
 }
 function workerState(value: unknown): WorkerStatus["state"] {
-  if (typeof value !== "string" || !["missing_heartbeat", "offline", "draining", "ready", "unready"].includes(value))
+  if (
+    typeof value !== "string" ||
+    !["missing_heartbeat", "offline", "draining", "ready", "unready"].includes(
+      value,
+    )
+  )
     return invalid();
   return value as WorkerStatus["state"];
 }
@@ -544,7 +554,15 @@ export async function getWorkerPage(
 ): Promise<WorkerPage> {
   pagination(offset, limit);
   if (
-    !["all", "ready", "unready", "draining", "online", "offline", "missing_heartbeat"].includes(state) ||
+    ![
+      "all",
+      "ready",
+      "unready",
+      "draining",
+      "online",
+      "offline",
+      "missing_heartbeat",
+    ].includes(state) ||
     search.length > 256
   )
     throw new ApiError("节点筛选参数无效。", 400);
@@ -578,7 +596,8 @@ export async function getWorkerPage(
     page.matched_count > page.total_workers ||
     page.ready_workers > page.total_workers ||
     page.ready_workers > page.online_workers ||
-    page.online_workers + page.offline_workers + page.missing_heartbeat !== page.total_workers ||
+    page.online_workers + page.offline_workers + page.missing_heartbeat !==
+      page.total_workers ||
     page.ready_capacity > page.capacity ||
     page.missing_heartbeat > page.total_workers ||
     workers.length > Math.max(0, page.matched_count - offset) ||
@@ -727,8 +746,7 @@ function submission(value: unknown): Submission {
   if (v.run_id !== undefined) result.run_id = text(v.run_id);
   if (v.error !== undefined) result.error = text(v.error);
   if (v.receipt !== undefined) result.receipt = receipt(v.receipt);
-  if (state === "accepted" && !result.run_id)
-    return invalid();
+  if (state === "accepted" && !result.run_id) return invalid();
   if (state !== "accepted" && result.receipt) return invalid();
   return result;
 }
@@ -775,65 +793,174 @@ function resultDocument(
   };
 }
 export interface CatalogRegistration {
-  name: string; datasets: DatasetRef[]; dataset_package: {id:string;version:string;digest?:string};
+  name: string;
+  datasets: DatasetRef[];
+  dataset_package: { id: string; version: string; digest?: string };
 }
 export interface CatalogObservation {
-  state?: string; error?: string; started_at_ms?: number; finished_at_ms?: number;
+  state?: string;
+  error?: string;
+  started_at_ms?: number;
+  finished_at_ms?: number;
   metrics?: { step: number; mean_reward?: number; loss?: number };
 }
 export type CatalogRecord =
-  | { target: { kind: "run"; id: string }; run: CatalogRegistration & { planned_episodes: number; purpose: string; training_id?: string }; created_at_ms?: number; observation?: CatalogObservation }
-  | { target: { kind: "training"; id: string }; training: CatalogRegistration & { mode: string; total_steps?: number }; created_at_ms?: number; observation?: CatalogObservation };
+  | {
+      target: { kind: "run"; id: string };
+      run: CatalogRegistration & {
+        planned_episodes: number;
+        purpose: string;
+        training_id?: string;
+      };
+      created_at_ms?: number;
+      observation?: CatalogObservation;
+    }
+  | {
+      target: { kind: "training"; id: string };
+      training: CatalogRegistration & { mode: string; total_steps?: number };
+      created_at_ms?: number;
+      observation?: CatalogObservation;
+    };
 export interface CatalogItem {
-  record: CatalogRecord; purpose: string; state: string; accepted: number; ended: number;
-  phase: string; termination_reason?: string;
-  results: { scored: number; judged: number; passed: number; score_errors: number; trajectories: number; mean_reward?: number };
-  sampling_runs: number; stale: boolean;
+  record: CatalogRecord;
+  purpose: string;
+  state: string;
+  accepted: number;
+  ended: number;
+  phase: string;
+  termination_reason?: string;
+  results: {
+    scored: number;
+    judged: number;
+    passed: number;
+    score_errors: number;
+    trajectories: number;
+    mean_reward?: number;
+  };
+  sampling_runs: number;
+  stale: boolean;
 }
-export interface CatalogPage { items: CatalogItem[]; total: number; next_offset?: number }
+export interface CatalogPage {
+  items: CatalogItem[];
+  total: number;
+  next_offset?: number;
+}
 function readCatalogItem(value: unknown): CatalogItem {
-  const v = object(value), r = object(v.record), t = object(r.target);
+  const v = object(value),
+    r = object(v.record),
+    t = object(r.target);
   const kind = text(t.kind);
   if (kind !== "run" && kind !== "training") return invalid();
   if (r[kind === "run" ? "training" : "run"] !== undefined) return invalid();
   const registration = object(r[kind]);
   text(registration.name, true);
   array(registration.datasets, dataset);
-  const pkg=object(registration.dataset_package); text(pkg.id); text(pkg.version); if(pkg.digest !== undefined) component(pkg);
-  if (kind === "run") { integer(registration.planned_episodes); text(registration.purpose); }
-  else { text(registration.mode); if (registration.total_steps !== undefined) integer(registration.total_steps, 1); }
+  const pkg = object(registration.dataset_package);
+  text(pkg.id);
+  text(pkg.version);
+  if (pkg.digest !== undefined) component(pkg);
+  if (kind === "run") {
+    integer(registration.planned_episodes);
+    text(registration.purpose);
+  } else {
+    text(registration.mode);
+    if (registration.total_steps !== undefined)
+      integer(registration.total_steps, 1);
+  }
   text(t.id);
   if (r.created_at_ms !== undefined) integer(r.created_at_ms);
   if (r.observation !== undefined) {
     const o = object(r.observation);
-    for (const k of ["started_at_ms", "finished_at_ms"]) if (o[k] !== undefined) integer(o[k]);
+    for (const k of ["started_at_ms", "finished_at_ms"])
+      if (o[k] !== undefined) integer(o[k]);
     if (o.metrics !== undefined) {
-      const m = object(o.metrics); integer(m.step);
-      for (const k of ["mean_reward", "loss"]) if (m[k] !== undefined && (typeof m[k] !== "number" || !Number.isFinite(m[k]))) return invalid();
+      const m = object(o.metrics);
+      integer(m.step);
+      for (const k of ["mean_reward", "loss"])
+        if (
+          m[k] !== undefined &&
+          (typeof m[k] !== "number" || !Number.isFinite(m[k]))
+        )
+          return invalid();
     }
   }
   const results = object(v.results);
-  for (const key of ["scored", "judged", "passed", "score_errors", "trajectories"]) integer(results[key]);
-  if (results.mean_reward !== undefined && (typeof results.mean_reward !== "number" || !Number.isFinite(results.mean_reward))) return invalid();
-  const phase = text(v.phase), reason = v.termination_reason === undefined ? undefined : text(v.termination_reason);
-  if (!["preparing","queued","dispatched","running","ended","unknown"].includes(phase)
-      || (phase === "ended") !== (reason !== undefined)
-      || (reason !== undefined && !["completed","failed","cancelled","timeout"].includes(reason))
-      || integer(v.ended) > integer(v.accepted)
-      || integer(results.passed) > integer(results.judged)
-      || integer(results.judged) > integer(results.scored)) return invalid();
-  return { record: r as unknown as CatalogRecord, purpose: text(v.purpose), state: text(v.state), phase, termination_reason: reason,
-    accepted: integer(v.accepted), ended: integer(v.ended), results: results as unknown as CatalogItem["results"],
-    sampling_runs: integer(v.sampling_runs), stale: boolean(v.stale) };
+  for (const key of [
+    "scored",
+    "judged",
+    "passed",
+    "score_errors",
+    "trajectories",
+  ])
+    integer(results[key]);
+  if (
+    results.mean_reward !== undefined &&
+    (typeof results.mean_reward !== "number" ||
+      !Number.isFinite(results.mean_reward))
+  )
+    return invalid();
+  const phase = text(v.phase),
+    reason =
+      v.termination_reason === undefined
+        ? undefined
+        : text(v.termination_reason);
+  if (
+    ![
+      "preparing",
+      "queued",
+      "dispatched",
+      "running",
+      "ended",
+      "unknown",
+    ].includes(phase) ||
+    (phase === "ended") !== (reason !== undefined) ||
+    (reason !== undefined &&
+      !["completed", "failed", "cancelled", "timeout"].includes(reason)) ||
+    integer(v.ended) > integer(v.accepted) ||
+    integer(results.passed) > integer(results.judged) ||
+    integer(results.judged) > integer(results.scored)
+  )
+    return invalid();
+  return {
+    record: r as unknown as CatalogRecord,
+    purpose: text(v.purpose),
+    state: text(v.state),
+    phase,
+    termination_reason: reason,
+    accepted: integer(v.accepted),
+    ended: integer(v.ended),
+    results: results as unknown as CatalogItem["results"],
+    sampling_runs: integer(v.sampling_runs),
+    stale: boolean(v.stale),
+  };
 }
-export async function listCatalog(query: Record<string, string | number>, signal?: AbortSignal): Promise<CatalogPage> {
+export async function listCatalog(
+  query: Record<string, string | number>,
+  signal?: AbortSignal,
+): Promise<CatalogPage> {
   pagination(Number(query.offset), Number(query.limit));
-  const q = new URLSearchParams(Object.entries(query).filter(([,v]) => v !== "").map(([k,v]) => [k,String(v)]));
+  const q = new URLSearchParams(
+    Object.entries(query)
+      .filter(([, v]) => v !== "")
+      .map(([k, v]) => [k, String(v)]),
+  );
   const page = object(await request("/run-catalog?" + q, signal));
   const items = array(page.items, readCatalogItem);
-  if (items.length > Number(query.limit) || integer(page.total) < items.length
-      || new Set(items.map(item => item.record.target.kind + ":" + item.record.target.id)).size !== items.length) return invalid();
-  return { items, total: integer(page.total), next_offset: cursor(page.next_offset, Number(query.offset), items.length) };
+  if (
+    items.length > Number(query.limit) ||
+    integer(page.total) < items.length ||
+    new Set(
+      items.map(
+        (item) => item.record.target.kind + ":" + item.record.target.id,
+      ),
+    ).size !== items.length
+  )
+    return invalid();
+  return {
+    items,
+    total: integer(page.total),
+    next_offset: cursor(page.next_offset, Number(query.offset), items.length),
+  };
 }
 
 export async function listRuns(
@@ -1618,8 +1745,10 @@ export async function getTraining(
         ? undefined
         : text(v.configuration_error),
     job: v.job === undefined ? undefined : trainingJob(v.job, id),
-    observation_error: v.observation_error === undefined ? undefined : text(v.observation_error),
-    observed_at_ms: v.observed_at_ms == null ? undefined : integer(v.observed_at_ms),
+    observation_error:
+      v.observation_error === undefined ? undefined : text(v.observation_error),
+    observed_at_ms:
+      v.observed_at_ms == null ? undefined : integer(v.observed_at_ms),
     status_error:
       v.status_error === undefined ? undefined : text(v.status_error),
   };
@@ -1738,4 +1867,43 @@ export async function readTrainingMetrics(
     offset = page.next_offset;
     if (!page.has_more) return;
   }
+}
+
+export type PackageCatalogPage = {
+  packages: { id: string; version_count: number }[];
+  next_offset?: number;
+};
+export async function packageCatalog(
+  role: PackageRole,
+  search: string,
+  offset: number,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<PackageCatalogPage> {
+  pagination(offset, limit);
+  const v = object(
+    await request(
+      "/packages/catalog?" +
+        new URLSearchParams({
+          role,
+          search,
+          offset: String(offset),
+          limit: String(limit),
+        }),
+      signal,
+    ),
+  );
+  const packages = array(v.packages, (value) => {
+    const row = object(value);
+    return { id: text(row.id), version_count: integer(row.version_count, 1) };
+  });
+  if (
+    packages.length > limit ||
+    new Set(packages.map((row) => row.id)).size !== packages.length
+  )
+    return invalid();
+  return {
+    packages,
+    next_offset: cursor(v.next_offset, offset, packages.length),
+  };
 }

@@ -30,6 +30,31 @@ pub struct Registry {
     image_import_slots: Arc<Semaphore>,
 }
 impl Registry {
+    pub async fn archive_package(&self, request: &Value) -> Result<Value> {
+        contract("HubPackageArchive", request)?;
+        repository::archive_package(&self.pool, request).await?;
+        Ok(request.clone())
+    }
+    pub async fn package_catalog(&self, query: &Value) -> Result<Value> {
+        contract("HubPackageListQuery", query)?;
+        let mut rows = repository::package_catalog(&self.pool, query).await?;
+        let limit = query["limit"].as_u64().unwrap() as usize;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let mut page = json!({"packages": rows});
+        if more {
+            page["next_offset"] = json!(
+                query["offset"]
+                    .as_i64()
+                    .unwrap()
+                    .checked_add(limit as i64)
+                    .ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?
+            );
+        }
+        contract("HubPackageCatalogPage", &page)?;
+        Ok(page)
+    }
+
     pub async fn archive_publication(&self, request: &Value) -> Result<Value> {
         contract("HubDataArchive", request)?;
         repository::archive_publication(&self.pool, request).await?;

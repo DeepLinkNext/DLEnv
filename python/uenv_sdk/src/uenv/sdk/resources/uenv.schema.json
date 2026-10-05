@@ -3124,6 +3124,78 @@
         "reason"
       ]
     },
+    "HubPackageArchive": {
+      "type": "object",
+      "description": "【功能：下架代码包发布】从目录和版本选择移除指定代码包版本，保留历史精确读取。",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "【功能：代码包 ID】",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "version": {
+          "type": "string",
+          "description": "【功能：固定代码包 version】下架该版本的全部划分。",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "reason": {
+          "type": "string",
+          "description": "【功能：下架理由】用于审计，不改写代码包内容。",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "reason"
+      ]
+    },
+    "HubPackageCatalogEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：代码包聚合目录】只统计可选版本，不隐式选择或启用。",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "【功能：代码包聚合目录】目录身份或条目"
+        },
+        "version_count": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：可选代码版本数】"
+        }
+      },
+      "required": [
+        "id",
+        "version_count"
+      ]
+    },
+    "HubPackageCatalogPage": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：代码包聚合目录】只统计可选版本，不隐式选择或启用。",
+      "properties": {
+        "packages": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/HubPackageCatalogEntry"
+          },
+          "description": "【功能：代码包聚合目录】目录身份或条目"
+        },
+        "next_offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：下一页目录起点】"
+        }
+      },
+      "required": [
+        "packages"
+      ]
+    },
     "ManagedRunRegistration": {
       "type": "object",
       "description": "【功能：运行管理】冻结受管批次元数据；执行配置仍由 SubmitBatch 接纳",

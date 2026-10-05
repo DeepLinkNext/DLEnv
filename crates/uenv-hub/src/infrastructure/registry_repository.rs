@@ -43,27 +43,59 @@ pub(crate) async fn list_datasets(pool: &SqlitePool, query: &Value) -> Result<Ve
         .collect()
 }
 
-pub(crate) async fn list_packages(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
+fn package_order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    a["id"].as_str().cmp(&b["id"].as_str()).then_with(|| {
+        let av = a["version"].as_str().unwrap();
+        let bv = b["version"].as_str().unwrap();
+        match (semver::Version::parse(av), semver::Version::parse(bv)) {
+            (Ok(a), Ok(b)) => a.cmp(&b).then_with(|| av.cmp(bv)),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+            (Err(_), Err(_)) => av.cmp(bv),
+        }
+    })
+}
+async fn visible_packages(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
     let role = query["role"].as_str();
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT body FROM unified_releases WHERE kind='package'
+    let bodies: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM unified_releases r WHERE kind='package'
+         AND NOT EXISTS (SELECT 1 FROM archived_package_releases a WHERE a.id=r.id AND a.version=r.revision)
          AND instr(lower(id), lower(?))>0
          AND (? IS NULL OR CASE
            WHEN json_type(body,'$.entrypoints.environment')='text' THEN 'dataset'
            WHEN json_type(body,'$.entrypoints.agent')='text' THEN 'agent'
-           ELSE 'tools' END=?)
-         ORDER BY id,revision LIMIT ? OFFSET ?",
-    )
-    .bind(query["search"].as_str().unwrap_or(""))
-    .bind(role)
-    .bind(role)
-    .bind(query["limit"].as_i64().unwrap() + 1)
-    .bind(query["offset"].as_i64().unwrap())
-    .fetch_all(pool)
-    .await?;
-    rows.into_iter()
+           ELSE 'tools' END=?)"
+    ).bind(query["search"].as_str().unwrap_or("")).bind(role).bind(role).fetch_all(pool).await?;
+    let mut rows = bodies
+        .into_iter()
         .map(|body| Ok(serde_json::from_str(&body)?))
+        .collect::<Result<Vec<Value>>>()?;
+    rows.sort_by(package_order);
+    Ok(rows)
+}
+fn package_page(rows: Vec<Value>, query: &Value) -> Vec<Value> {
+    rows.into_iter()
+        .skip(usize::try_from(query["offset"].as_u64().unwrap()).unwrap_or(usize::MAX))
+        .take(query["limit"].as_u64().unwrap() as usize + 1)
         .collect()
+}
+pub(crate) async fn list_packages(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
+    Ok(package_page(visible_packages(pool, query).await?, query))
+}
+pub(crate) async fn package_catalog(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for row in visible_packages(pool, query).await? {
+        *counts
+            .entry(row["id"].as_str().unwrap().to_owned())
+            .or_default() += 1;
+    }
+    Ok(package_page(
+        counts
+            .into_iter()
+            .map(|(id, count)| serde_json::json!({"id":id,"version_count":count}))
+            .collect(),
+        query,
+    ))
 }
 
 pub(crate) async fn list(
@@ -73,6 +105,17 @@ pub(crate) async fn list(
     offset: i64,
     limit: i64,
 ) -> Result<Vec<Value>> {
+    if kind == "package" {
+        let query = serde_json::json!({"search":id,"offset":0,"limit":100});
+        let rows = visible_packages(pool, &query)
+            .await?
+            .into_iter()
+            .filter(|row| row["id"] == id);
+        return Ok(rows
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(limit as usize)
+            .collect());
+    }
     let bodies: Vec<String> = sqlx::query_scalar(
         "SELECT body FROM unified_releases r WHERE kind=? AND id=?
          AND (kind!='data' OR NOT EXISTS (SELECT 1 FROM archived_data_publications a WHERE a.id=r.id AND a.revision=json_extract(r.body,'$.dataset.revision')))
@@ -288,12 +331,89 @@ pub async fn store_image(
 mod catalogue_tests {
     use super::*;
     #[tokio::test]
+    async fn package_archive_keeps_exact_history_and_orders_before_pagination() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE unified_releases(kind TEXT,id TEXT,revision TEXT,body TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE audit_log(timestamp INTEGER,actor TEXT,action TEXT,resource_type TEXT,resource_id TEXT,details TEXT)").execute(&pool).await.unwrap();
+        sqlx::query(include_str!(
+            "../../migrations/0014_archived_package_releases.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (id, version) in [
+            ("a", "1.0.10"),
+            ("a", "1.0.2"),
+            ("a", "1.0.11"),
+            ("b", "1.0.1"),
+        ] {
+            sqlx::query("INSERT INTO unified_releases VALUES('package',?,?,?)").bind(id).bind(version).bind(serde_json::json!({"id":id,"version":version,"entrypoints":{"environment":"x:Y"}}).to_string()).execute(&pool).await.unwrap();
+        }
+        let query = serde_json::json!({"role":"dataset","offset":0,"limit":1});
+        let page = list_packages(&pool, &query).await.unwrap();
+        assert_eq!(page[0]["version"], "1.0.2");
+        assert_eq!(page[1]["version"], "1.0.10");
+        let groups = package_catalog(&pool, &query).await.unwrap();
+        assert_eq!(
+            groups,
+            vec![
+                serde_json::json!({"id":"a","version_count":3}),
+                serde_json::json!({"id":"b","version_count":1})
+            ]
+        );
+        let request = serde_json::json!({"id":"a","version":"1.0.2","reason":"superseded"});
+        archive_package(&pool, &request).await.unwrap();
+        archive_package(&pool, &request).await.unwrap();
+        assert_eq!(
+            get(&pool, "package", "a", "1.0.2").await.unwrap()["version"],
+            "1.0.2"
+        );
+        let selectable = list(&pool, "package", "a", 0, 1).await.unwrap();
+        assert_eq!(selectable[0]["version"], "1.0.10");
+        let tail = list(&pool, "package", "a", 1, 1).await.unwrap();
+        assert_eq!(tail[0]["version"], "1.0.11");
+        assert_eq!(
+            package_catalog(&pool, &query).await.unwrap()[0]["version_count"],
+            2
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            archive_package(
+                &pool,
+                &serde_json::json!({"id":"a","version":"1.0.2","reason":"changed"})
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            archive_package(
+                &pool,
+                &serde_json::json!({"id":"missing","version":"1.0.1","reason":"none"})
+            )
+            .await
+            .is_err()
+        );
+    }
+    #[tokio::test]
     async fn package_directory_uses_declared_roles_and_literal_search() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::query("CREATE TABLE unified_releases(kind TEXT,id TEXT,revision TEXT,body TEXT)")
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query(include_str!(
+            "../../migrations/0014_archived_package_releases.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         for (id, version, entries) in [
             ("misleading/tools", "1", serde_json::json!({"agent":"x:Y"})),
             ("misleading/tools", "2", serde_json::json!({"agent":"x:Y"})),
@@ -767,6 +887,37 @@ pub async fn archive_publication(pool: &SqlitePool, request: &Value) -> Result<(
     }
     if inserted == 1 {
         sqlx::query("INSERT INTO audit_log(timestamp,actor,action,resource_type,resource_id,details) VALUES(?,NULL,'ARCHIVE','data',?,?)")
+            .bind(crate::domain::models::now()).bind(id).bind(canonical(request)?).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn archive_package(pool: &SqlitePool, request: &Value) -> Result<()> {
+    let id = request["id"].as_str().unwrap();
+    let version = request["version"].as_str().unwrap();
+    let reason = request["reason"].as_str().unwrap();
+    let mut tx = pool.begin().await?;
+    // Acquire the write lock before checking identity and inserting the audit row.
+    let inserted = sqlx::query("INSERT INTO archived_package_releases SELECT ?,?,?,? WHERE EXISTS (
+        SELECT 1 FROM unified_releases WHERE kind='package' AND id=? AND revision=?) ON CONFLICT DO NOTHING")
+        .bind(id).bind(version).bind(reason).bind(crate::domain::models::now())
+        .bind(id).bind(version).execute(&mut *tx).await?.rows_affected();
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT reason FROM archived_package_releases WHERE id=? AND version=?")
+            .bind(id)
+            .bind(version)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if stored
+        .as_deref()
+        .ok_or_else(|| HubError::not_found("package release", id))?
+        != reason
+    {
+        return Err(HubError::Conflict("ARCHIVE_REASON_CONFLICT".into()));
+    }
+    if inserted == 1 {
+        sqlx::query("INSERT INTO audit_log(timestamp,actor,action,resource_type,resource_id,details) VALUES(?,NULL,'ARCHIVE','package',?,?)")
             .bind(crate::domain::models::now()).bind(id).bind(canonical(request)?).execute(&mut *tx).await?;
     }
     tx.commit().await?;

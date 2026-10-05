@@ -341,6 +341,31 @@ class HubClient:
             raise ValueError("Invalid Hub dataset cursor")
         return page
 
+    def archive_package(self, id, version, *, reason):
+        """Retire a selectable code release while preserving exact historical reads."""
+        request = dict(id=id, version=version, reason=reason)
+        self._registry.validate("HubPackageArchive", request)
+        result = self._json("/packages/archive", request)
+        self._registry.validate("HubPackageArchive", result)
+        if result != request:
+            raise ValueError("Hub package archive identity mismatch")
+        return result
+
+    def package_catalog(self, *, role=None, search="", offset=0, limit=100):
+        """One row per package; no version is implicitly selected or enabled."""
+        query = dict(search=search, offset=offset, limit=limit)
+        if role is not None:
+            query["role"] = role
+        self._registry.validate("HubPackageListQuery", query)
+        page = self._json("/packages/catalog", query)
+        self._registry.validate("HubPackageCatalogPage", page)
+        rows = page["packages"]
+        if len(rows) > limit or len({row["id"] for row in rows}) != len(rows):
+            raise ValueError("Invalid Hub package catalog")
+        if "next_offset" in page and (not rows or page["next_offset"] != offset + len(rows)):
+            raise ValueError("Invalid Hub package catalog cursor")
+        return page
+
     def list_packages(self, *, role=None, search="", offset=0, limit=100):
         """Discover immutable code releases using their declared role, not ID prefixes."""
         from .package_loader import package_role

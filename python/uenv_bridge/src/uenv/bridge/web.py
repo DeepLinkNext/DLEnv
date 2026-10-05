@@ -995,6 +995,15 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         registry.validate("HubPackageListQuery", query)
         return web.json_response(await invoke_hub(lambda client: client.list_packages(**query)))
 
+    async def package_catalog(request):
+        query_fields(request, {"role", "search", "offset", "limit"})
+        query = {"search": request.query.get("search", ""), "offset": page_number(request, "offset", 0),
+                 "limit": page_number(request, "limit", 20, 100)}
+        if "role" in request.query:
+            query["role"] = request.query["role"]
+        registry.validate("HubPackageListQuery", query)
+        return web.json_response(await invoke_hub(lambda client: client.package_catalog(**query)))
+
     async def package_source(request):
         reference = await request.json()
         registry.validate("ResolvedComponent", reference)
@@ -1246,6 +1255,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
 
     app.router.add_get("/api/capabilities", capabilities)
     app.router.add_get("/api/packages", packages)
+    app.router.add_get("/api/packages/catalog", package_catalog)
     app.router.add_post("/api/packages/source", package_source)
     app.router.add_post("/api/packages/validate", publish_package)
     app.router.add_post("/api/packages/publish", publish_package)

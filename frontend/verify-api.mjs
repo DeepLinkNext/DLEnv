@@ -734,6 +734,15 @@ test("dataset directory preserves data identity and validates publication comple
   await assert.rejects(api.listDatasetCatalog());
 });
 
+test("package catalog aggregates identities without choosing a version", async () => {
+  reply({packages:[{id:"datasets/example",version_count:3}],next_offset:1});
+  assert.equal(JSON.stringify((await api.packageCatalog("dataset","example",0,1)).packages),JSON.stringify([{id:"datasets/example",version_count:3}]));
+  assert.ok(calls[0].url.startsWith("/api/packages/catalog?"));
+  for (const bad of [{packages:[{id:"x",version_count:0}]},{packages:[{id:"x",version_count:1},{id:"x",version_count:2}]},{packages:[{id:"x",version_count:1}],next_offset:2}]) {
+    reply(bad);await assert.rejects(api.packageCatalog("dataset","",0,20));
+  }
+});
+
 for (const { name, action } of tests) {
   await action();
   console.log("PASS: " + name);

@@ -23,6 +23,8 @@ use tokio_util::io::StreamReader;
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/packages/list", post(list_packages))
+        .route("/packages/catalog", post(package_catalog))
+        .route("/packages/archive", post(archive_package))
         .route("/releases/list", post(list_releases))
         .route("/data/list", post(list_datasets))
         .route("/data/catalog", post(dataset_catalog))
@@ -95,11 +97,18 @@ async fn upload(
 ) -> ApiResult<Response> {
     use axum::body::HttpBody;
     let expected_size = match headers.get(header::CONTENT_LENGTH) {
-        Some(value) => value.to_str().ok().and_then(|value| value.parse::<u64>().ok()),
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok()),
         None if body.is_end_stream() => Some(0),
         None => None,
     }
-        .ok_or_else(|| ApiError::from(crate::HubError::InvalidManifest("CONTENT_LENGTH_REQUIRED".into())))?;
+    .ok_or_else(|| {
+        ApiError::from(crate::HubError::InvalidManifest(
+            "CONTENT_LENGTH_REQUIRED".into(),
+        ))
+    })?;
     let stream = body.into_data_stream().map_err(std::io::Error::other);
     let reader = StreamReader::new(stream);
     let size = s.registry.files.put(&hash, expected_size, reader).await?;
@@ -122,16 +131,41 @@ async fn file(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Resp
         .into_response())
 }
 
-async fn dataset_catalog(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+async fn dataset_catalog(
+    State(s): State<AppState>,
+    Json(v): Json<Value>,
+) -> ApiResult<Json<Value>> {
     Ok(Json(s.registry.dataset_directory(&v, false).await?))
 }
-async fn dataset_versions(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+async fn dataset_versions(
+    State(s): State<AppState>,
+    Json(v): Json<Value>,
+) -> ApiResult<Json<Value>> {
     Ok(Json(s.registry.dataset_directory(&v, true).await?))
 }
-async fn declare_publication(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+async fn declare_publication(
+    State(s): State<AppState>,
+    Json(v): Json<Value>,
+) -> ApiResult<Json<Value>> {
     Ok(Json(s.registry.declare_publication(&v).await?))
 }
 
-async fn archive_publication(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+async fn archive_publication(
+    State(s): State<AppState>,
+    Json(v): Json<Value>,
+) -> ApiResult<Json<Value>> {
     Ok(Json(s.registry.archive_publication(&v).await?))
+}
+
+async fn package_catalog(
+    State(s): State<AppState>,
+    Json(v): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(s.registry.package_catalog(&v).await?))
+}
+async fn archive_package(
+    State(s): State<AppState>,
+    Json(v): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(s.registry.archive_package(&v).await?))
 }

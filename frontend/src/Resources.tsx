@@ -77,7 +77,8 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
     ),
     [offsets, setOffsets] = useState([0]),
     [revision, refresh] = useState(0);
-  const [page, setPage] = useState<api.ReleasePage>(),
+  const [page, setPage] = useState<api.PackageCatalogPage>(),
+    [packageId, setPackageId] = useState<string>(),
     [error, setError] = useState(""),
     [selected, setSelected] = useState<api.PackageRelease>(),
     [upload, setUpload] = useState(false);
@@ -87,7 +88,7 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
     setPage(undefined);
     setError("");
     api
-      .listPackages(role, search, offset, 20, controller.signal)
+      .packageCatalog(role, search, offset, 20, controller.signal)
       .then((value) => {
         if (!controller.signal.aborted) setPage(value);
       })
@@ -157,18 +158,18 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
                 <thead>
                   <tr>
                     <th>包 ID</th>
-                    <th>版本</th>
+                    <th>可选版本数</th>
                     <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {page.releases.map((item) => (
-                    <tr key={JSON.stringify([item.id, item.version])}>
+                  {page.packages.map((item) => (
+                    <tr key={item.id}>
                       <td>{item.id}</td>
-                      <td>{item.version}</td>
+                      <td>{item.version_count}</td>
                       <td>
-                        <Button onClick={() => setSelected(item)}>
-                          源码、清单与启用
+                        <Button onClick={() => setPackageId(item.id)}>
+                          查看版本
                         </Button>
                       </td>
                     </tr>
@@ -176,7 +177,7 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
                 </tbody>
               </table>
             </div>
-            {!page.releases.length && <Empty title="Hub 尚未发布匹配组件" />}
+            {!page.packages.length && <Empty title="Hub 尚未发布匹配组件" />}
             <div className="table-footer">
               <span>第 {offsets.length} 页</span>
               <div>
@@ -200,6 +201,16 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
           </>
         )}
       </Panel>
+      {packageId && (
+        <PackageVersions
+          id={packageId}
+          onClose={() => setPackageId(undefined)}
+          onSelect={(release) => {
+            setPackageId(undefined);
+            setSelected(release);
+          }}
+        />
+      )}
       {selected && (
         <PackageSheet
           release={selected}
@@ -698,5 +709,71 @@ export function PackagePicker({
         )}
       </div>
     </Panel>
+  );
+}
+
+function PackageVersions({
+  id,
+  onClose,
+  onSelect,
+}: {
+  id: string;
+  onClose: () => void;
+  onSelect: (release: api.PackageRelease) => void;
+}) {
+  const [offsets, setOffsets] = useState([0]);
+  const [page, setPage] = useState<api.ReleasePage>();
+  const [error, setError] = useState("");
+  const offset = offsets[offsets.length - 1];
+  useEffect(() => {
+    const controller = new AbortController();
+    setPage(undefined);
+    setError("");
+    api
+      .listPackageReleases(id, offset, 20, controller.signal)
+      .then((value) => {
+        if (!controller.signal.aborted) setPage(value);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setError(message(e));
+      });
+    return () => controller.abort();
+  }, [id, offset]);
+  return (
+    <Modal title={id + " · 代码版本"} onClose={onClose}>
+      {error && <Notice tone="red">{error}</Notice>}
+      {!page && !error && <p role="status">正在读取版本…</p>}
+      {page && (
+        <>
+          <Notice>
+            选择明确版本后查看源码、清单或启用。版本号不代表验收状态。
+          </Notice>
+          {page.releases.map((release) => (
+            <div key={release.version} className="table-toolbar">
+              <span>{release.version}</span>
+              <Button onClick={() => onSelect(release)}>
+                源码、清单与启用
+              </Button>
+            </div>
+          ))}
+          {!page.releases.length && <Empty title="没有可选代码版本" />}
+          <Button
+            disabled={offsets.length === 1}
+            onClick={() => setOffsets((v) => v.slice(0, -1))}
+          >
+            上一页
+          </Button>
+          <Button
+            disabled={page.next_offset === undefined}
+            onClick={() => {
+              if (page.next_offset !== undefined)
+                setOffsets((v) => [...v, page.next_offset!]);
+            }}
+          >
+            下一页
+          </Button>
+        </>
+      )}
+    </Modal>
   );
 }
