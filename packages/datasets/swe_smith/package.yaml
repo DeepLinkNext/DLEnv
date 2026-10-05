@@ -1,5 +1,5 @@
 id: datasets/swe-smith
-version: 1.0.7
+version: 1.0.8
 entrypoints:
   dataset_adapter: swe_smith.dataset_adapter:SweSmithAdapter
   environment: swe_smith.environment:SweSmithEnvironment

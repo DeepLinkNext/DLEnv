@@ -41,6 +41,7 @@ def grade(repo, output, fail_to_pass, pass_to_pass):
     if not expected:
         raise ValueError('SWE_EXPECTED_TESTS_REQUIRED')
     statuses = profile(repo).log_parser(output)
-    per_test = {name: statuses.get(name) == 'PASSED' for name in expected}
+    # Pinned swesmith 0.0.9 harness.grading.test_passed accepts these two states.
+    per_test = {name: statuses.get(name) in ('PASSED', 'XFAIL') for name in expected}
     return {'success': all(per_test.values()), 'tests_run': len(statuses),
             'tests_passed': sum(per_test.values()), 'per_test': per_test}
