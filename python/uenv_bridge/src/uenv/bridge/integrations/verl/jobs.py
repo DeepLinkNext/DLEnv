@@ -276,7 +276,8 @@ def create(settings, identifier, fingerprint, body, *, client_factory=_client, p
         _write(marker, {"fingerprint": fingerprint})
         client.submit_job(submission_id=identifier, entrypoint=command,
                           metadata={"uenv_fingerprint": fingerprint},
-                          runtime_env={"env_vars": {"VERL_FILE_LOGGER_PATH": str(root / "metrics.jsonl")}})
+                          runtime_env={"py_executable": shlex.quote(settings["python"]),
+                                       "env_vars": {"VERL_FILE_LOGGER_PATH": str(root / "metrics.jsonl")}})
         return _info(client, identifier, fingerprint)
 
 

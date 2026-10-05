@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -67,6 +68,23 @@ class VeRLJobsTests(unittest.TestCase):
         self.assertEqual(cfg['trainer']['logger'], ['console', 'file'])
         self.assertEqual(cfg['uenv']['output_dir'], str(root / 'runs'))
         self.assertEqual(kwargs['runtime_env']['env_vars']['VERL_FILE_LOGGER_PATH'], str(root / 'metrics.jsonl'))
+        self.assertEqual(shlex.split(kwargs['runtime_env']['py_executable']), [self.settings['python']])
+        self.assertEqual(set(kwargs['runtime_env']), {'py_executable', 'env_vars'})
+
+    def test_ray_worker_uses_operator_python_with_spaces_and_shell_characters(self):
+        interpreter = self.root / "operator python's environment" / 'python'
+        interpreter.parent.mkdir()
+        interpreter.symlink_to(sys.executable)
+        self.settings['python'] = str(interpreter)
+        self.create()
+        kwargs = self.client.submit_job.call_args.kwargs
+        self.assertEqual(shlex.split(kwargs['entrypoint'])[0], str(interpreter))
+        # Ray's POSIX RuntimeEnvContext executes py_executable through bash -c.
+        command = 'exec ' + kwargs['runtime_env']['py_executable'] + ' -c ' + shlex.quote('import sys; print(sys.executable)')
+        result = subprocess.run(['bash', '-c', command], capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.strip(), str(interpreter))
+        self.assertEqual(kwargs['runtime_env']['env_vars']['VERL_FILE_LOGGER_PATH'],
+                         str(Path(self.settings['shared_directory']) / self.identifier / 'metrics.jsonl'))
 
     def test_recipe_exposes_bounded_fsdp2_optimizer_offload_without_import_overrides(self):
         actor = self.body['trainer']['actor_rollout_ref']['actor']
