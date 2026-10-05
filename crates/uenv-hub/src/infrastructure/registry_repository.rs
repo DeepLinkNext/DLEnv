@@ -53,10 +53,17 @@ pub(crate) async fn list_packages(pool: &SqlitePool, query: &Value) -> Result<Ve
            WHEN json_type(body,'$.entrypoints.agent')='text' THEN 'agent'
            ELSE 'tools' END=?)
          ORDER BY id,revision LIMIT ? OFFSET ?",
-    ).bind(query["search"].as_str().unwrap_or(""))
-     .bind(role).bind(role).bind(query["limit"].as_i64().unwrap()+1)
-     .bind(query["offset"].as_i64().unwrap()).fetch_all(pool).await?;
-    rows.into_iter().map(|body| Ok(serde_json::from_str(&body)?)).collect()
+    )
+    .bind(query["search"].as_str().unwrap_or(""))
+    .bind(role)
+    .bind(role)
+    .bind(query["limit"].as_i64().unwrap() + 1)
+    .bind(query["offset"].as_i64().unwrap())
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|body| Ok(serde_json::from_str(&body)?))
+        .collect()
 }
 
 pub(crate) async fn list(
@@ -111,11 +118,21 @@ pub(crate) async fn publish(
                 return Err(HubError::Conflict("PUBLICATION_PACKAGE_CONFLICT".into()));
             }
         }
-        let declared: Option<String> = sqlx::query_scalar("SELECT declaration FROM data_publications WHERE id=? AND revision=?")
-            .bind(id).bind(data_revision).fetch_optional(&mut *tx).await?;
+        let declared: Option<String> = sqlx::query_scalar(
+            "SELECT declaration FROM data_publications WHERE id=? AND revision=?",
+        )
+        .bind(id)
+        .bind(data_revision)
+        .fetch_optional(&mut *tx)
+        .await?;
         if let Some(declared) = declared {
             let declared: Value = serde_json::from_str(&declared)?;
-            if declared["dataset_package"] != body["dataset_package"] || !declared["partitions"].as_array().unwrap().contains(&body["dataset"]) {
+            if declared["dataset_package"] != body["dataset_package"]
+                || !declared["partitions"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&body["dataset"])
+            {
                 return Err(HubError::Conflict("PUBLICATION_PARTITION_CONFLICT".into()));
             }
         }
@@ -215,8 +232,13 @@ mod binding_tests {
         publish(&pool, "data", "a", "a", &a, &[]).await.unwrap();
         let mut altered = a.clone();
         altered["dataset"]["revision"] = json!("changed");
-        assert!(publish(&pool, "data", "a", "a", &altered, &[]).await.unwrap_err()
-            .to_string().contains("IMMUTABLE_REVISION_CONFLICT"));
+        assert!(
+            publish(&pool, "data", "a", "a", &altered, &[])
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("IMMUTABLE_REVISION_CONFLICT")
+        );
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM unified_releases WHERE kind='data'")
                 .fetch_one(&pool)
@@ -234,28 +256,33 @@ mod binding_tests {
 
 /// Reuse completed image imports across datasets and publication retries.
 pub async fn image(pool: &SqlitePool, image: &str, platform: &str) -> Result<Option<Value>> {
-    let body: Option<String> = sqlx::query_scalar("SELECT body FROM unified_image_archives WHERE image=? AND platform=?")
-        .bind(image).bind(platform).fetch_optional(pool).await?;
-    body.map(|text| serde_json::from_str(&text).map_err(Into::into)).transpose()
+    let body: Option<String> =
+        sqlx::query_scalar("SELECT body FROM unified_registry_images WHERE image=? AND platform=?")
+            .bind(image)
+            .bind(platform)
+            .fetch_optional(pool)
+            .await?;
+    body.map(|text| serde_json::from_str(&text).map_err(Into::into))
+        .transpose()
 }
-pub async fn store_image(pool: &SqlitePool, reference: &str, platform: &str, body: &Value) -> Result<Value> {
-    sqlx::query("INSERT INTO unified_image_archives(image,platform,body) VALUES(?,?,?) ON CONFLICT DO NOTHING")
+pub async fn store_image(
+    pool: &SqlitePool,
+    reference: &str,
+    platform: &str,
+    body: &Value,
+) -> Result<Value> {
+    sqlx::query("INSERT INTO unified_registry_images(image,platform,body) VALUES(?,?,?) ON CONFLICT DO NOTHING")
         .bind(reference).bind(platform).bind(canonical(body)?).execute(pool).await?;
-    image(pool, reference, platform).await?.ok_or_else(|| crate::domain::registry::invalid("IMAGE_IMPORT_NOT_RECORDED"))
-}
-
-pub async fn repair_image_identity(pool: &SqlitePool, reference: &str, platform: &str, previous: &Value, image_id: &str) -> Result<Value> {
-    let mut corrected = previous.clone();
-    corrected["image_id"] = serde_json::json!(image_id);
-    let updated = sqlx::query("UPDATE unified_image_archives SET body=? WHERE image=? AND platform=? AND body=?")
-        .bind(canonical(&corrected)?).bind(reference).bind(platform).bind(canonical(previous)?)
-        .execute(pool).await?;
-    if updated.rows_affected() != 1 {
-        return Err(crate::domain::registry::invalid("IMAGE_IMPORT_CHANGED_RETRY"));
+    let stored = image(pool, reference, platform)
+        .await?
+        .ok_or_else(|| crate::domain::registry::invalid("IMAGE_IMPORT_NOT_RECORDED"))?;
+    if stored != *body {
+        return Err(crate::domain::registry::invalid(
+            "IMAGE_REGISTRY_IDENTITY_CONFLICT",
+        ));
     }
-    Ok(corrected)
+    Ok(stored)
 }
-
 
 #[cfg(test)]
 mod catalogue_tests {
@@ -263,54 +290,109 @@ mod catalogue_tests {
     #[tokio::test]
     async fn package_directory_uses_declared_roles_and_literal_search() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::query("CREATE TABLE unified_releases(kind TEXT,id TEXT,revision TEXT,body TEXT)").execute(&pool).await.unwrap();
-        for (id,version,entries) in [("misleading/tools", "1",serde_json::json!({"agent":"x:Y"})),
-            ("misleading/tools", "2",serde_json::json!({"agent":"x:Y"})),
-            ("data%literal", "1",serde_json::json!({"environment":"x:Y"})),
-            ("other", "1",serde_json::json!({"tools":{"a":"x:Y"}}))] {
-            sqlx::query("INSERT INTO unified_releases VALUES('package',?,?,?)").bind(id).bind(version)
-                .bind(serde_json::json!({"id":id,"version":version,"entrypoints":entries}).to_string()).execute(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE unified_releases(kind TEXT,id TEXT,revision TEXT,body TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (id, version, entries) in [
+            ("misleading/tools", "1", serde_json::json!({"agent":"x:Y"})),
+            ("misleading/tools", "2", serde_json::json!({"agent":"x:Y"})),
+            (
+                "data%literal",
+                "1",
+                serde_json::json!({"environment":"x:Y"}),
+            ),
+            ("other", "1", serde_json::json!({"tools":{"a":"x:Y"}})),
+        ] {
+            sqlx::query("INSERT INTO unified_releases VALUES('package',?,?,?)")
+                .bind(id)
+                .bind(version)
+                .bind(
+                    serde_json::json!({"id":id,"version":version,"entrypoints":entries})
+                        .to_string(),
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
         }
-        let page=list_packages(&pool,&serde_json::json!({"role":"agent","search":"tools","offset":0,"limit":1})).await.unwrap();
-        assert_eq!(page.len(),2); // one look-ahead row, trimmed by Registry
-        assert_eq!(page[0]["version"],"1");
-        let tail=list_packages(&pool,&serde_json::json!({"role":"agent","offset":1,"limit":1})).await.unwrap();
-        assert_eq!(tail.len(),1);
-        assert_eq!(tail[0]["version"],"2");
-        let literal=list_packages(&pool,&serde_json::json!({"search":"%","offset":0,"limit":10})).await.unwrap();
-        assert_eq!(literal.len(),1);
-        assert_eq!(literal[0]["id"],"data%literal");
-        assert!(list_packages(&pool,&serde_json::json!({"search":"' OR 1=1 --","offset":0,"limit":10})).await.unwrap().is_empty());
+        let page = list_packages(
+            &pool,
+            &serde_json::json!({"role":"agent","search":"tools","offset":0,"limit":1}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.len(), 2); // one look-ahead row, trimmed by Registry
+        assert_eq!(page[0]["version"], "1");
+        let tail = list_packages(
+            &pool,
+            &serde_json::json!({"role":"agent","offset":1,"limit":1}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0]["version"], "2");
+        let literal = list_packages(
+            &pool,
+            &serde_json::json!({"search":"%","offset":0,"limit":10}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(literal.len(), 1);
+        assert_eq!(literal[0]["id"], "data%literal");
+        assert!(
+            list_packages(
+                &pool,
+                &serde_json::json!({"search":"' OR 1=1 --","offset":0,"limit":10})
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
     }
 }
-
 
 // Existing data identities, not a second revision scheme. Publication is complete
 // only when every declared immutable partition is present in the same snapshot.
 pub async fn declare_publication(pool: &SqlitePool, declaration: &Value) -> Result<()> {
     let refs = declaration["partitions"].as_array().unwrap();
     let first = &refs[0];
-    if refs.iter().any(|r| r["id"] != first["id"] || r["revision"] != first["revision"]) {
+    if refs
+        .iter()
+        .any(|r| r["id"] != first["id"] || r["revision"] != first["revision"])
+    {
         return Err(invalid("PUBLICATION_IDENTITY_MISMATCH"));
     }
     let mut refs = refs.clone();
     refs.sort_by_key(|r| canonical(r).unwrap());
-    let declaration = serde_json::json!({"dataset_package": declaration["dataset_package"], "partitions": refs});
+    let declaration =
+        serde_json::json!({"dataset_package": declaration["dataset_package"], "partitions": refs});
     let encoded = canonical(&declaration)?;
     let id = first["id"].as_str().unwrap();
     let revision = first["revision"].as_str().unwrap();
     let mut tx = pool.begin().await?;
     // Acquire the SQLite write lock before comparing sibling records.
     sqlx::query("INSERT INTO data_publications VALUES(?,?,?) ON CONFLICT DO NOTHING")
-        .bind(id).bind(revision).bind(&encoded).execute(&mut *tx).await?;
-    let stored: String = sqlx::query_scalar("SELECT declaration FROM data_publications WHERE id=? AND revision=?")
-        .bind(id).bind(revision).fetch_one(&mut *tx).await?;
-    if stored != encoded { return Err(HubError::Conflict("IMMUTABLE_PUBLICATION_CONFLICT".into())); }
+        .bind(id)
+        .bind(revision)
+        .bind(&encoded)
+        .execute(&mut *tx)
+        .await?;
+    let stored: String =
+        sqlx::query_scalar("SELECT declaration FROM data_publications WHERE id=? AND revision=?")
+            .bind(id)
+            .bind(revision)
+            .fetch_one(&mut *tx)
+            .await?;
+    if stored != encoded {
+        return Err(HubError::Conflict("IMMUTABLE_PUBLICATION_CONFLICT".into()));
+    }
     let siblings: Vec<String> = sqlx::query_scalar("SELECT body FROM unified_releases WHERE kind='data' AND id=? AND json_extract(body,'$.dataset.revision')=?")
         .bind(id).bind(revision).fetch_all(&mut *tx).await?;
     for body in siblings {
         let body: Value = serde_json::from_str(&body)?;
-        if body["dataset_package"] != declaration["dataset_package"] || !refs.contains(&body["dataset"]) {
+        if body["dataset_package"] != declaration["dataset_package"]
+            || !refs.contains(&body["dataset"])
+        {
             return Err(HubError::Conflict("PUBLICATION_PARTITION_CONFLICT".into()));
         }
     }
@@ -333,7 +415,9 @@ pub async fn catalog(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
 }
 
 pub async fn versions(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
-    let id = query["id"].as_str().ok_or_else(|| invalid("DATASET_ID_REQUIRED"))?;
+    let id = query["id"]
+        .as_str()
+        .ok_or_else(|| invalid("DATASET_ID_REQUIRED"))?;
     let mut tx = pool.begin().await?;
     let revisions: Vec<String> = sqlx::query_scalar("SELECT revision FROM (
         SELECT json_extract(body,'$.dataset.revision') AS revision FROM unified_releases WHERE kind='data' AND id=?
@@ -344,9 +428,16 @@ pub async fn versions(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
         .fetch_all(&mut *tx).await?;
     let mut result = Vec::new();
     for revision in revisions {
-        let declaration: Option<String> = sqlx::query_scalar("SELECT declaration FROM data_publications WHERE id=? AND revision=?")
-            .bind(id).bind(&revision).fetch_optional(&mut *tx).await?;
-        let declaration = declaration.map(|s| serde_json::from_str::<Value>(&s)).transpose()?;
+        let declaration: Option<String> = sqlx::query_scalar(
+            "SELECT declaration FROM data_publications WHERE id=? AND revision=?",
+        )
+        .bind(id)
+        .bind(&revision)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let declaration = declaration
+            .map(|s| serde_json::from_str::<Value>(&s))
+            .transpose()?;
         let rows = sqlx::query("SELECT body,(SELECT COUNT(*) FROM unified_samples s WHERE s.id=r.id AND s.revision=r.revision) AS samples
             FROM unified_releases r WHERE kind='data' AND id=? AND json_extract(body,'$.dataset.revision')=?
             ORDER BY json_extract(body,'$.dataset.split'),json_extract(body,'$.dataset.subset')")
@@ -355,18 +446,35 @@ pub async fn versions(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
         let mut partitions = Vec::new();
         for row in rows {
             let body: Value = serde_json::from_str(row.try_get("body")?)?;
-            if package.as_ref().is_some_and(|p| *p != body["dataset_package"]) {
+            if package
+                .as_ref()
+                .is_some_and(|p| *p != body["dataset_package"])
+            {
                 return Err(invalid("PUBLICATION_PACKAGE_CONFLICT"));
             }
             package = Some(body["dataset_package"].clone());
             partitions.push(serde_json::json!({"dataset":body["dataset"], "sample_count":row.try_get::<i64,_>("samples")?}));
         }
         let status = if let Some(d) = &declaration {
-            if d["partitions"].as_array().unwrap().iter().all(|r| partitions.iter().any(|p| p["dataset"] == *r)) { "complete" } else { "publishing" }
-        } else { "legacy_unknown" };
+            if d["partitions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| partitions.iter().any(|p| p["dataset"] == *r))
+            {
+                "complete"
+            } else {
+                "publishing"
+            }
+        } else {
+            "legacy_unknown"
+        };
         let mut version = serde_json::json!({"id":id,"revision":revision,"dataset_package":package,
             "publication_status":status,"partitions":partitions});
-        if let Some(d) = declaration { version["expected_partitions"] = serde_json::json!(d["partitions"].as_array().unwrap().len()); }
+        if let Some(d) = declaration {
+            version["expected_partitions"] =
+                serde_json::json!(d["partitions"].as_array().unwrap().len());
+        }
         result.push(version);
     }
     tx.commit().await?;
@@ -379,7 +487,9 @@ pub async fn require_complete(pool: &SqlitePool, dataset: &Value) -> Result<()> 
         .bind(dataset["id"].as_str().unwrap()).bind(dataset["revision"].as_str().unwrap()).fetch_optional(pool).await?;
     if let Some(row) = row {
         let declaration: Value = serde_json::from_str(row.try_get("declaration")?)?;
-        if row.try_get::<i64,_>("published")? != declaration["partitions"].as_array().unwrap().len() as i64 {
+        if row.try_get::<i64, _>("published")?
+            != declaration["partitions"].as_array().unwrap().len() as i64
+        {
             return Err(invalid("DATA_PUBLICATION_INCOMPLETE"));
         }
     }
@@ -395,94 +505,237 @@ mod publication_tests {
             "dataset_package":{"id":"datasets/shared","version":code,"digest":"sha256:test"}})
     }
     async fn store(pool: &SqlitePool, body: &Value) -> Result<()> {
-        publish(pool,"data",body["dataset"]["id"].as_str().unwrap(),
-            &crate::domain::registry::digest(&body["dataset"])? ,body,&[]).await
+        publish(
+            pool,
+            "data",
+            body["dataset"]["id"].as_str().unwrap(),
+            &crate::domain::registry::digest(&body["dataset"])?,
+            body,
+            &[],
+        )
+        .await
     }
     async fn pool() -> (tempfile::TempDir, SqlitePool) {
-        let dir=tempfile::tempdir().unwrap();
-        let pool=crate::infrastructure::db::connect(&crate::infrastructure::db::DbConfig {
-            url:format!("sqlite://{}",dir.path().join("test.db").display()),max_connections:4,create_if_missing:true
-        }).await.unwrap();
-        (dir,pool)
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::infrastructure::db::connect(&crate::infrastructure::db::DbConfig {
+            url: format!("sqlite://{}", dir.path().join("test.db").display()),
+            max_connections: 4,
+            create_if_missing: true,
+        })
+        .await
+        .unwrap();
+        (dir, pool)
     }
     #[tokio::test]
     async fn partial_publication_is_visible_but_not_runnable_and_retry_completes_it() {
-        let (_dir,pool)=pool().await;
-        let train=partition("data","train","1"); let test=partition("data","test","1");
-        let declaration=json!({"dataset_package":train["dataset_package"],"partitions":[train["dataset"],test["dataset"]]});
-        declare_publication(&pool,&declaration).await.unwrap();
-        let q=json!({"id":"data","offset":0,"limit":20});
-        assert_eq!(catalog(&pool,&q).await.unwrap()[0]["version_count"],1);
-        assert_eq!(versions(&pool,&q).await.unwrap()[0]["publication_status"],"publishing");
-        store(&pool,&train).await.unwrap();
-        assert!(require_complete(&pool,&train["dataset"]).await.unwrap_err().to_string().contains("DATA_PUBLICATION_INCOMPLETE"));
-        assert!(list_datasets(&pool,&q).await.unwrap().is_empty());
-        let reversed=json!({"dataset_package":train["dataset_package"],"partitions":[test["dataset"],train["dataset"]]});
-        declare_publication(&pool,&reversed).await.unwrap();
-        store(&pool,&train).await.unwrap();store(&pool,&test).await.unwrap();
-        require_complete(&pool,&train["dataset"]).await.unwrap();
-        let version=&versions(&pool,&q).await.unwrap()[0];
-        assert_eq!(version["publication_status"],"complete");assert_eq!(version["expected_partitions"],2);
-        assert_eq!(list_datasets(&pool,&q).await.unwrap().len(),2);
-        let extra=partition("data","dev","1");
-        assert!(store(&pool,&extra).await.unwrap_err().to_string().contains("PUBLICATION_PARTITION_CONFLICT"));
-        let changed=json!({"dataset_package":train["dataset_package"],"partitions":[train["dataset"]]});
-        assert!(declare_publication(&pool,&changed).await.unwrap_err().to_string().contains("IMMUTABLE_PUBLICATION_CONFLICT"));
-        assert_eq!(versions(&pool,&q).await.unwrap()[0]["partitions"].as_array().unwrap().len(),2);
+        let (_dir, pool) = pool().await;
+        let train = partition("data", "train", "1");
+        let test = partition("data", "test", "1");
+        let declaration = json!({"dataset_package":train["dataset_package"],"partitions":[train["dataset"],test["dataset"]]});
+        declare_publication(&pool, &declaration).await.unwrap();
+        let q = json!({"id":"data","offset":0,"limit":20});
+        assert_eq!(catalog(&pool, &q).await.unwrap()[0]["version_count"], 1);
+        assert_eq!(
+            versions(&pool, &q).await.unwrap()[0]["publication_status"],
+            "publishing"
+        );
+        store(&pool, &train).await.unwrap();
+        assert!(
+            require_complete(&pool, &train["dataset"])
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("DATA_PUBLICATION_INCOMPLETE")
+        );
+        assert!(list_datasets(&pool, &q).await.unwrap().is_empty());
+        let reversed = json!({"dataset_package":train["dataset_package"],"partitions":[test["dataset"],train["dataset"]]});
+        declare_publication(&pool, &reversed).await.unwrap();
+        store(&pool, &train).await.unwrap();
+        store(&pool, &test).await.unwrap();
+        require_complete(&pool, &train["dataset"]).await.unwrap();
+        let version = &versions(&pool, &q).await.unwrap()[0];
+        assert_eq!(version["publication_status"], "complete");
+        assert_eq!(version["expected_partitions"], 2);
+        assert_eq!(list_datasets(&pool, &q).await.unwrap().len(), 2);
+        let extra = partition("data", "dev", "1");
+        assert!(
+            store(&pool, &extra)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("PUBLICATION_PARTITION_CONFLICT")
+        );
+        let changed =
+            json!({"dataset_package":train["dataset_package"],"partitions":[train["dataset"]]});
+        assert!(
+            declare_publication(&pool, &changed)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("IMMUTABLE_PUBLICATION_CONFLICT")
+        );
+        assert_eq!(
+            versions(&pool, &q).await.unwrap()[0]["partitions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
     #[tokio::test]
     async fn legacy_grouping_preserves_data_ids_and_rejects_mixed_code_atomically() {
-        let (_dir,pool)=pool().await;
-        let a=partition("a","train","1"); let b=partition("b","test","1");
-        store(&pool,&a).await.unwrap();store(&pool,&b).await.unwrap();
-        let q=json!({"offset":0,"limit":1});
-        let rows=catalog(&pool,&q).await.unwrap();assert_eq!(rows.len(),2);assert_eq!(rows[0]["id"],"a");assert_eq!(rows[1]["id"],"b");
-        assert_eq!(catalog(&pool,&json!({"offset":1,"limit":1})).await.unwrap()[0]["id"],"b");
-        assert!(catalog(&pool,&json!({"offset":0,"limit":20,"search":"' OR 1=1 --"})).await.unwrap().is_empty());
-        let mixed=partition("a","test","2");
-        assert!(store(&pool,&mixed).await.unwrap_err().to_string().contains("PUBLICATION_PACKAGE_CONFLICT"));
-        let q=json!({"id":"a","offset":0,"limit":20});
-        let rows=versions(&pool,&q).await.unwrap();assert_eq!(rows[0]["publication_status"],"legacy_unknown");assert!(rows[0].get("expected_partitions").is_none());
-        assert_eq!(rows[0]["partitions"].as_array().unwrap().len(),1);require_complete(&pool,&a["dataset"]).await.unwrap();
-        let invalid=json!({"dataset_package":a["dataset_package"],"partitions":[a["dataset"],b["dataset"]]});
-        assert!(declare_publication(&pool,&invalid).await.unwrap_err().to_string().contains("PUBLICATION_IDENTITY_MISMATCH"));
+        let (_dir, pool) = pool().await;
+        let a = partition("a", "train", "1");
+        let b = partition("b", "test", "1");
+        store(&pool, &a).await.unwrap();
+        store(&pool, &b).await.unwrap();
+        let q = json!({"offset":0,"limit":1});
+        let rows = catalog(&pool, &q).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], "a");
+        assert_eq!(rows[1]["id"], "b");
+        assert_eq!(
+            catalog(&pool, &json!({"offset":1,"limit":1}))
+                .await
+                .unwrap()[0]["id"],
+            "b"
+        );
+        assert!(
+            catalog(
+                &pool,
+                &json!({"offset":0,"limit":20,"search":"' OR 1=1 --"})
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+        let mixed = partition("a", "test", "2");
+        assert!(
+            store(&pool, &mixed)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("PUBLICATION_PACKAGE_CONFLICT")
+        );
+        let q = json!({"id":"a","offset":0,"limit":20});
+        let rows = versions(&pool, &q).await.unwrap();
+        assert_eq!(rows[0]["publication_status"], "legacy_unknown");
+        assert!(rows[0].get("expected_partitions").is_none());
+        assert_eq!(rows[0]["partitions"].as_array().unwrap().len(), 1);
+        require_complete(&pool, &a["dataset"]).await.unwrap();
+        let invalid = json!({"dataset_package":a["dataset_package"],"partitions":[a["dataset"],b["dataset"]]});
+        assert!(
+            declare_publication(&pool, &invalid)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("PUBLICATION_IDENTITY_MISMATCH")
+        );
     }
     #[tokio::test]
     async fn archive_preserves_exact_reads_and_paginates_only_selectable_versions() {
-        let (_dir,pool)=pool().await;
-        let a=partition("a","train","1");let b=partition("a","test","1");let c=partition("b","test","1");
-        store(&pool,&a).await.unwrap();store(&pool,&b).await.unwrap();store(&pool,&c).await.unwrap();
+        let (_dir, pool) = pool().await;
+        let a = partition("a", "train", "1");
+        let b = partition("a", "test", "1");
+        let c = partition("b", "test", "1");
+        store(&pool, &a).await.unwrap();
+        store(&pool, &b).await.unwrap();
+        store(&pool, &c).await.unwrap();
         declare_publication(&pool,&json!({"dataset_package":a["dataset_package"],"partitions":[a["dataset"],b["dataset"]]})).await.unwrap();
-        let request=json!({"id":"a","revision":"fixed","reason":"superseded"});
-        archive_publication(&pool,&request).await.unwrap();archive_publication(&pool,&request).await.unwrap();
-        assert_eq!(catalog(&pool,&json!({"offset":0,"limit":1})).await.unwrap(),vec![json!({"id":"b","version_count":1})]);
-        assert!(catalog(&pool,&json!({"offset":1,"limit":1})).await.unwrap().is_empty());
-        let q=json!({"id":"a","offset":0,"limit":20});
-        assert!(versions(&pool,&q).await.unwrap().is_empty());assert!(list_datasets(&pool,&q).await.unwrap().is_empty());
-        assert!(list(&pool,"data","a",0,20).await.unwrap().is_empty());
-        assert_eq!(get(&pool,"data","a",&crate::domain::registry::digest(&a["dataset"]).unwrap()).await.unwrap(),a);
-        require_complete(&pool,&a["dataset"]).await.unwrap();store(&pool,&a).await.unwrap();
-        assert!(list_datasets(&pool,&q).await.unwrap().is_empty());
-        let audit:i64=sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='ARCHIVE'").fetch_one(&pool).await.unwrap();assert_eq!(audit,1);
-        assert!(archive_publication(&pool,&json!({"id":"a","revision":"missing","reason":"superseded"})).await.is_err());
-        assert!(archive_publication(&pool,&json!({"id":"a","revision":"fixed","reason":"changed"})).await.unwrap_err().to_string().contains("ARCHIVE_REASON_CONFLICT"));
+        let request = json!({"id":"a","revision":"fixed","reason":"superseded"});
+        archive_publication(&pool, &request).await.unwrap();
+        archive_publication(&pool, &request).await.unwrap();
+        assert_eq!(
+            catalog(&pool, &json!({"offset":0,"limit":1}))
+                .await
+                .unwrap(),
+            vec![json!({"id":"b","version_count":1})]
+        );
+        assert!(
+            catalog(&pool, &json!({"offset":1,"limit":1}))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let q = json!({"id":"a","offset":0,"limit":20});
+        assert!(versions(&pool, &q).await.unwrap().is_empty());
+        assert!(list_datasets(&pool, &q).await.unwrap().is_empty());
+        assert!(list(&pool, "data", "a", 0, 20).await.unwrap().is_empty());
+        assert_eq!(
+            get(
+                &pool,
+                "data",
+                "a",
+                &crate::domain::registry::digest(&a["dataset"]).unwrap()
+            )
+            .await
+            .unwrap(),
+            a
+        );
+        require_complete(&pool, &a["dataset"]).await.unwrap();
+        store(&pool, &a).await.unwrap();
+        assert!(list_datasets(&pool, &q).await.unwrap().is_empty());
+        let audit: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='ARCHIVE'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(audit, 1);
+        assert!(
+            archive_publication(
+                &pool,
+                &json!({"id":"a","revision":"missing","reason":"superseded"})
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            archive_publication(
+                &pool,
+                &json!({"id":"a","revision":"fixed","reason":"changed"})
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("ARCHIVE_REASON_CONFLICT")
+        );
     }
     #[tokio::test]
     async fn archive_pending_declaration_cannot_return_to_selection_on_publish() {
-        let (_dir,pool)=pool().await;let a=partition("pending","test","1");
-        declare_publication(&pool,&json!({"dataset_package":a["dataset_package"],"partitions":[a["dataset"]]})).await.unwrap();
-        archive_publication(&pool,&json!({"id":"pending","revision":"fixed","reason":"abandoned"})).await.unwrap();
-        store(&pool,&a).await.unwrap();require_complete(&pool,&a["dataset"]).await.unwrap();
-        assert!(catalog(&pool,&json!({"offset":0,"limit":20})).await.unwrap().is_empty());
+        let (_dir, pool) = pool().await;
+        let a = partition("pending", "test", "1");
+        declare_publication(
+            &pool,
+            &json!({"dataset_package":a["dataset_package"],"partitions":[a["dataset"]]}),
+        )
+        .await
+        .unwrap();
+        archive_publication(
+            &pool,
+            &json!({"id":"pending","revision":"fixed","reason":"abandoned"}),
+        )
+        .await
+        .unwrap();
+        store(&pool, &a).await.unwrap();
+        require_complete(&pool, &a["dataset"]).await.unwrap();
+        assert!(
+            catalog(&pool, &json!({"offset":0,"limit":20}))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
     #[tokio::test]
     async fn concurrent_siblings_cannot_commit_different_code() {
-        let (_dir,pool)=pool().await;
-        let a=partition("same","train","1"); let b=partition("same","test","2");
-        let (a,b)=tokio::join!(store(&pool,&a),store(&pool,&b));
-        assert_ne!(a.is_ok(),b.is_ok());
-        let rows=versions(&pool,&json!({"id":"same","offset":0,"limit":20})).await.unwrap();
-        assert_eq!(rows[0]["partitions"].as_array().unwrap().len(),1);
+        let (_dir, pool) = pool().await;
+        let a = partition("same", "train", "1");
+        let b = partition("same", "test", "2");
+        let (a, b) = tokio::join!(store(&pool, &a), store(&pool, &b));
+        assert_ne!(a.is_ok(), b.is_ok());
+        let rows = versions(&pool, &json!({"id":"same","offset":0,"limit":20}))
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["partitions"].as_array().unwrap().len(), 1);
     }
 }
 
@@ -498,9 +751,18 @@ pub async fn archive_publication(pool: &SqlitePool, request: &Value) -> Result<(
         UNION SELECT 1 FROM data_publications WHERE id=? AND revision=?) ON CONFLICT DO NOTHING")
         .bind(id).bind(revision).bind(reason).bind(crate::domain::models::now())
         .bind(id).bind(revision).bind(id).bind(revision).execute(&mut *tx).await?.rows_affected();
-    let stored: Option<String> = sqlx::query_scalar("SELECT reason FROM archived_data_publications WHERE id=? AND revision=?")
-        .bind(id).bind(revision).fetch_optional(&mut *tx).await?;
-    if stored.as_deref().ok_or_else(|| HubError::not_found("data publication", id))? != reason {
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM archived_data_publications WHERE id=? AND revision=?",
+    )
+    .bind(id)
+    .bind(revision)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if stored
+        .as_deref()
+        .ok_or_else(|| HubError::not_found("data publication", id))?
+        != reason
+    {
         return Err(HubError::Conflict("ARCHIVE_REASON_CONFLICT".into()));
     }
     if inserted == 1 {

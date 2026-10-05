@@ -141,31 +141,59 @@ mod tests {
         {
             let mut connection = pool.acquire().await.unwrap();
             connection.ensure_migrations_table().await.unwrap();
-            for migration in sqlx::migrate!("./migrations").iter().filter(|m| m.version < 9) {
+            for migration in sqlx::migrate!("./migrations")
+                .iter()
+                .filter(|m| m.version < 9)
+            {
                 connection.apply(migration).await.unwrap();
             }
         }
         for (revision, split) in [("old", "all"), ("current", "test")] {
             let body = serde_json::json!({"release_format":"dataset.v1",
                 "dataset":{"id":"same","revision":revision,"split":split,"subset":""},
-                "dataset_package":{"id":"code","version":revision}}).to_string();
+                "dataset_package":{"id":"code","version":revision}})
+            .to_string();
             sqlx::query("INSERT INTO unified_releases VALUES('data','same',?,?)")
-                .bind(revision).bind(body).execute(&pool).await.unwrap();
+                .bind(revision)
+                .bind(body)
+                .execute(&pool)
+                .await
+                .unwrap();
             sqlx::query("INSERT INTO unified_samples VALUES('same',?,'one',0,'shared-blob',0,1)")
-                .bind(revision).execute(&pool).await.unwrap();
+                .bind(revision)
+                .execute(&pool)
+                .await
+                .unwrap();
         }
         sqlx::query("INSERT INTO unified_releases VALUES('package','code','old','{}')")
-            .execute(&pool).await.unwrap();
+            .execute(&pool)
+            .await
+            .unwrap();
         migrate(&pool).await.unwrap();
         migrate(&pool).await.unwrap();
-        let releases: Vec<(String, String)> = sqlx::query_as("SELECT kind,revision FROM unified_releases ORDER BY kind")
-            .fetch_all(&pool).await.unwrap();
-        assert_eq!(releases, vec![("data".into(), "current".into()), ("package".into(), "old".into())]);
+        let releases: Vec<(String, String)> =
+            sqlx::query_as("SELECT kind,revision FROM unified_releases ORDER BY kind")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            releases,
+            vec![
+                ("data".into(), "current".into()),
+                ("package".into(), "old".into())
+            ]
+        );
         let samples: Vec<String> = sqlx::query_scalar("SELECT revision FROM unified_samples")
-            .fetch_all(&pool).await.unwrap();
+            .fetch_all(&pool)
+            .await
+            .unwrap();
         assert_eq!(samples, vec!["current"]);
-        let indexes: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name='data_package_one_to_one'")
-            .fetch_one(&pool).await.unwrap();
+        let indexes: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE name='data_package_one_to_one'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(indexes, 0);
     }
 
@@ -194,7 +222,7 @@ mod tests {
                 "archived_data_publications",
                 "audit_log",
                 "data_publications",
-                "unified_image_archives",
+                "unified_registry_images",
                 "unified_releases",
                 "unified_samples",
                 "unified_uploads"
@@ -205,7 +233,7 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, [6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(versions, [6, 7, 8, 9, 10, 11, 12, 13]);
         pool.close().await;
         let reopened = connect(&cfg).await.unwrap();
         health_check(&reopened).await.unwrap();

@@ -75,7 +75,7 @@ pub struct LinuxBackend {
     frozen: bool,
     companion_name: Option<String>,
     internet_access: bool,
-    image_archives: Vec<crate::images::PreparedImage>,
+    prepared_images: Vec<crate::images::PreparedImage>,
 }
 
 pub(crate) fn validate_image_platform(bytes: &[u8], architecture: &str) -> Result<()> {
@@ -239,7 +239,7 @@ impl LinuxBackend {
             frozen: false,
             companion_name: None,
             internet_access: false,
-            image_archives: vec![],
+            prepared_images: vec![],
         })
     }
 
@@ -271,7 +271,7 @@ impl LinuxBackend {
             frozen: false,
             companion_name: None,
             internet_access: false,
-            image_archives: vec![],
+            prepared_images: vec![],
         })
     }
 
@@ -383,7 +383,7 @@ impl LinuxBackend {
             frozen: false,
             companion_name: None,
             internet_access: false,
-            image_archives: vec![],
+            prepared_images: vec![],
         };
         backend.close()
     }
@@ -1011,12 +1011,12 @@ impl LinuxBackend {
     /// resources. Downloads use the administrator's engine independently of task
     /// internet_access. Image cache ownership belongs to the engine, not an attempt.
     fn prepare_image(&self, image: &str, remaining: impl Fn() -> Result<u64>) -> Result<String> {
-        let archive = self
-            .image_archives
+        let registry_image = self
+            .prepared_images
             .iter()
             .find(|entry| entry.image == image && entry.backend_id == self.engine_id())
-            .and_then(|entry| entry.archive.as_ref());
-        crate::images::prepare(&self.engine, image, archive, remaining)
+            .and_then(|entry| entry.registry_image.as_deref());
+        crate::images::prepare(&self.engine, image, registry_image, remaining)
     }
     fn engine_id(&self) -> &str {
         match self.engine {
@@ -1025,8 +1025,8 @@ impl LinuxBackend {
             Engine::Process { .. } => "backends/process",
         }
     }
-    pub fn with_image_archives(mut self, archives: Vec<crate::images::PreparedImage>) -> Self {
-        self.image_archives = archives;
+    pub fn with_prepared_images(mut self, archives: Vec<crate::images::PreparedImage>) -> Self {
+        self.prepared_images = archives;
         self
     }
 
@@ -1798,6 +1798,7 @@ cd "$(dirname "$0")" || exit 99
 if [ "$1" = "--host" ]; then shift 2; fi
 printf '%s\n' "$*" >> calls
 case "$1 $2" in
+  "info ") exit 0 ;;
   "image inspect") test -f ready || exit 1; cat platform ;;
   "image pull")
     test ! -f fail || exit 7
@@ -1845,8 +1846,12 @@ esac
             assert!(!root.path().join("calls").exists());
             backend.prepare_image(&image, || Ok(2000)).unwrap();
             let calls = fs::read_to_string(root.path().join("calls")).unwrap();
-            assert_eq!(calls.lines().count(), 3);
-            assert!(calls.lines().all(|line| line.ends_with(&image)));
+            assert_eq!(calls.lines().count(), 4);
+            assert!(
+                calls
+                    .lines()
+                    .all(|line| line == "info" || line.ends_with(&image))
+            );
             assert_eq!(
                 calls
                     .lines()
@@ -1860,7 +1865,7 @@ esac
                     .unwrap()
                     .lines()
                     .count(),
-                4
+                5
             );
             fs::write(root.path().join("platform"), "windows/amd64").unwrap();
             assert_eq!(
@@ -1872,7 +1877,7 @@ esac
                     .unwrap()
                     .lines()
                     .count(),
-                5
+                6
             );
         }
     }

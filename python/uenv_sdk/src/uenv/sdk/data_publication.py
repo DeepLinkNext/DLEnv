@@ -362,22 +362,19 @@ def _publish_dataset_release(hub, root, release, *, publish_code=True):
     from copy import deepcopy
     manifest = deepcopy(manifest)
     required = sorted({entry["runtime"]["image"] for entry in release["execution_index"]["samples"] if "runtime" in entry})
-    archived = {entry["image"]: entry for entry in manifest.get("images", [])}
+    mirrored = {entry["image"]: entry for entry in manifest.get("images", [])}
     for image in required:
-        if image not in archived:
+        if image not in mirrored:
             print(f"Preparing image at Hub: {image}", file=sys.stderr)
             resource = hub.import_image(image)
             SchemaRegistry.bundled().validate("DatasetImage", resource)
             if resource["image"] != image:
                 raise ValueError("HUB_IMAGE_IDENTITY_MISMATCH")
-            archived[image] = resource
+            mirrored[image] = resource
     if required:
-        if set(archived) != set(required):
+        if set(mirrored) != set(required):
             raise ValueError("DATASET_IMAGE_COVERAGE_MISMATCH")
-        manifest["images"] = [archived[image] for image in required]
-        refs = {canonical_bytes(ref): ref for ref in manifest.get("artifacts", [])}
-        refs.update({canonical_bytes(image["archive"]): image["archive"] for image in manifest["images"]})
-        manifest["artifacts"] = list(refs.values())
+        manifest["images"] = [mirrored[image] for image in required]
     data = hub.publish_data_manifest(manifest)
     return {"package":component, "data":data}
 

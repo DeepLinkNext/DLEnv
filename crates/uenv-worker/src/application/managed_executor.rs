@@ -68,9 +68,6 @@ pub struct RuntimeSettings {
     pub prepared_images: Vec<uenv_runtime::images::PreparedImage>,
     #[serde(default)]
     pub preparation: super::prewarm::PreparationSettings,
-    /// Startup-derived publication source, never a user-supplied runtime option.
-    #[serde(skip)]
-    pub dataset_resources: Option<super::prewarm::DatasetResources>,
 }
 pub struct ManagedExecutor {
     pub settings: RuntimeSettings,
@@ -592,7 +589,7 @@ impl AttemptExecutor for ManagedExecutor {
             _ => None,
         };
         let backend = LinuxBackend::for_attempt(engine, &self.settings.session_directory, plan)?
-            .with_image_archives(self.settings.prepared_images.clone());
+            .with_prepared_images(self.settings.prepared_images.clone());
         let mut backend = RoleBackend {
             backend,
             settings: self.settings.clone(),
@@ -738,11 +735,7 @@ impl RuntimeSettings {
         for path in [&mut self.model_credentials_file].into_iter().flatten() {
             resolve(root, path);
         }
-        for image in &mut self.prepared_images {
-            if let Some(archive) = &mut image.archive {
-                resolve(root, &mut archive.path);
-            }
-        }
+
         // role_python and InstalledPackage.directory belong to the isolated rootfs.
     }
 

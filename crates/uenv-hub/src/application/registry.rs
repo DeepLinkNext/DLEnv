@@ -35,19 +35,43 @@ impl Registry {
 
     pub async fn declare_publication(&self, declaration: &Value) -> Result<Value> {
         contract("HubDataPublication", declaration)?;
-        self.dataset_package(&declaration["dataset_package"]).await?;
+        self.dataset_package(&declaration["dataset_package"])
+            .await?;
         repository::declare_publication(&self.pool, declaration).await?;
         Ok(declaration.clone())
     }
     pub async fn dataset_directory(&self, query: &Value, versions: bool) -> Result<Value> {
         contract("HubDatasetQuery", query)?;
-        let mut rows = if versions { repository::versions(&self.pool, query).await? } else { repository::catalog(&self.pool, query).await? };
+        let mut rows = if versions {
+            repository::versions(&self.pool, query).await?
+        } else {
+            repository::catalog(&self.pool, query).await?
+        };
         let limit = query["limit"].as_u64().unwrap() as usize;
         let more = rows.len() > limit;
         rows.truncate(limit);
-        let mut page = if versions { json!({"versions":rows}) } else { json!({"datasets":rows}) };
-        if more { page["next_offset"] = json!(query["offset"].as_i64().unwrap().checked_add(limit as i64).ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?); }
-        contract(if versions {"HubDatasetVersionPage"} else {"HubDatasetCatalogPage"}, &page)?;
+        let mut page = if versions {
+            json!({"versions":rows})
+        } else {
+            json!({"datasets":rows})
+        };
+        if more {
+            page["next_offset"] = json!(
+                query["offset"]
+                    .as_i64()
+                    .unwrap()
+                    .checked_add(limit as i64)
+                    .ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?
+            );
+        }
+        contract(
+            if versions {
+                "HubDatasetVersionPage"
+            } else {
+                "HubDatasetCatalogPage"
+            },
+            &page,
+        )?;
         Ok(page)
     }
 
@@ -59,8 +83,13 @@ impl Registry {
         rows.truncate(limit as usize);
         let mut page = json!({"releases": rows});
         if more {
-            page["next_offset"] = json!(query["offset"].as_i64().unwrap()
-                .checked_add(limit).ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?);
+            page["next_offset"] = json!(
+                query["offset"]
+                    .as_i64()
+                    .unwrap()
+                    .checked_add(limit)
+                    .ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?
+            );
         }
         contract("HubReleasePage", &page)?;
         Ok(page)
@@ -116,38 +145,20 @@ impl Registry {
             image_import: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         })
     }
-    pub async fn import_image(&self, request: &Value, config: &crate::config::ImagesConfig) -> Result<Value> {
+    pub async fn import_image(
+        &self,
+        request: &Value,
+        config: &crate::config::ImagesConfig,
+    ) -> Result<Value> {
         contract("HubImageImport", request)?;
         crate::infrastructure::images::validate_config(config)?;
         let image = request["image"].as_str().unwrap();
-        // Serialize archive creation; a retry reuses the exact stored archive,
-        // whose bytes need not be reproducible across container-engine versions.
         let _guard = self.image_import.lock().await;
-        if let Some(body) = repository::image(&self.pool, image, &config.platform).await? {
-            contract("DatasetImage", &body)?;
-            self.verify_uploads(&[body["archive"].clone()]).await?;
-            let path = self.files.path(body["archive"]["digest"].as_str().unwrap())?;
-            let platform = config.platform.clone();
-            let image_id = tokio::task::spawn_blocking(move ||
-                crate::infrastructure::images::archive_image_id(&path, &platform))
-                .await.map_err(|e| invalid(e.to_string()))??;
-            if body["image_id"].as_str() != Some(&image_id) {
-                // Repair only derived import-cache metadata. Already published
-                // dataset revisions and the original archive remain immutable.
-                return repository::repair_image_identity(&self.pool, image, &config.platform, &body, &image_id).await;
-            }
-            return Ok(body);
-        }
-        let archive = crate::infrastructure::images::export(config, image, self.files.staging_directory()?).await?;
-        let file = tokio::fs::File::open(archive.path()).await.map_err(|e| invalid(e.to_string()))?;
-        self.files.put(&archive.digest, archive.size, file).await?;
-        self.record_upload(&archive.digest, archive.size).await?;
-        let result = json!({"image": image, "image_id": archive.image_id,
-            "archive": {"uri": format!("uenv-hub-file://{}", archive.digest),
-                "digest": archive.digest, "size_bytes": archive.size, "media_type": "application/x-tar"}});
+        let result = crate::infrastructure::images::mirror(config, image).await?;
         contract("DatasetImage", &result)?;
         repository::store_image(&self.pool, image, &config.platform, &result).await
     }
+
     pub async fn record_upload(&self, hash: &str, size: u64) -> Result<()> {
         sqlx::query("INSERT INTO unified_uploads VALUES(?,?) ON CONFLICT DO NOTHING")
             .bind(hash)
@@ -283,6 +294,18 @@ impl Registry {
     }
     pub async fn publish_data(&self, manifest: Value) -> Result<Value> {
         contract("HubDataManifest", &manifest)?;
+        for image in manifest["images"].as_array().into_iter().flatten() {
+            let registered = repository::image(
+                &self.pool,
+                image["image"].as_str().unwrap(),
+                image["platform"].as_str().unwrap(),
+            )
+            .await?;
+            if registered.as_ref() != Some(image) {
+                return Err(invalid("DATASET_IMAGE_NOT_MIRRORED"));
+            }
+        }
+
         let dataset = &manifest["dataset"];
         if dataset["revision"].as_str().unwrap().trim().is_empty() {
             return Err(invalid("FIXED_DATA_REVISION_REQUIRED"));
@@ -313,6 +336,21 @@ impl Registry {
             manifest: manifest.clone(),
             execution_index: execution_index.clone(),
         };
+        let required: BTreeSet<_> = execution_index["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["runtime"]["image"].as_str())
+            .collect();
+        let declared_images: BTreeSet<_> = manifest["images"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["image"].as_str())
+            .collect();
+        if required != declared_images {
+            return Err(invalid("DATASET_IMAGE_COVERAGE_MISMATCH"));
+        }
         let mut catalog = uenv_common::dataset_catalog::DatasetCatalog::default();
         catalog
             .insert(release, &schema)

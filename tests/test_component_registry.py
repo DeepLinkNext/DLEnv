@@ -259,10 +259,10 @@ class ComponentRegistryTests(unittest.TestCase):
         from uenv.sdk.component_registry import prepare_components
         with tempfile.TemporaryDirectory() as temporary:
             rootfs = Path(temporary)
-            result = prepare_components(self.selection, rootfs, {}, resource_cache=Path(temporary) / "worker-files/dataset-resources")
+            result = prepare_components(self.selection, rootfs, {})
             self.assertEqual(len(result["packages"]), 3)
             with patch("uenv.sdk.hub.HubClient", side_effect=AssertionError("unnecessary network")):
-                cached = prepare_components(self.selection, rootfs, {}, {"endpoint":"https://unused"}, resource_cache=Path(temporary) / "worker-files/dataset-resources")
+                cached = prepare_components(self.selection, rootfs, {}, {"endpoint":"https://unused"})
             self.assertEqual(cached, result)
 
     def test_startup_downloads_only_missing_declared_packages(self):
@@ -276,11 +276,11 @@ class ComponentRegistryTests(unittest.TestCase):
             client.install_package.side_effect = lambda selected, cache: install_release(self.root / "tool", cache, selected)
             selected = {"agents":[self.agent], "tools":[self.tool]}
             with patch("uenv.sdk.hub.HubClient", return_value=client):
-                loaded = prepare_components(selected, rootfs, {}, {"endpoint":"https://hub"}, resource_cache=Path(temporary) / "worker-files/dataset-resources")
+                loaded = prepare_components(selected, rootfs, {}, {"endpoint":"https://hub"})
             client.install_package.assert_called_once()
             self.assertEqual(client.install_package.call_args.args[0], self.tool)
             self.assertEqual(len(loaded["packages"]), 2)
-            self.assertEqual(len(prepare_components({"agents":[self.agent]}, rootfs, {}, resource_cache=Path(temporary) / "worker-files/dataset-resources")["packages"]), 1)
+            self.assertEqual(len(prepare_components({"agents":[self.agent]}, rootfs, {})["packages"]), 1)
             self.assertTrue((rootfs / "packages" / self.tool["digest"].split(":")[1]).is_dir())
 
     def test_startup_does_not_download_over_corrupt_cached_content(self):
@@ -293,7 +293,7 @@ class ComponentRegistryTests(unittest.TestCase):
             wheel.chmod(0o600); wheel.write_bytes(b"corrupt")
             with patch("uenv.sdk.hub.HubClient", side_effect=AssertionError("corruption must fail")):
                 with self.assertRaises(ValueError):
-                    prepare_components(self.selection, rootfs, {}, {"endpoint":"https://hub"}, resource_cache=Path(temporary) / "worker-files/dataset-resources")
+                    prepare_components(self.selection, rootfs, {}, {"endpoint":"https://hub"})
 
     def test_hub_download_preserves_symlink_parent_path(self):
         from unittest.mock import patch
@@ -314,7 +314,7 @@ class ComponentRegistryTests(unittest.TestCase):
                  patch.object(HubClient, "_download", download):
                 HubClient("https://hub").install_package(self.tool, home / "config/../rootfs/packages")
             # Component installation also writes the dataset publication atomically.
-            result = prepare_components(self.selection, home / "config/../rootfs", {}, resource_cache=Path(temporary) / "worker-files/dataset-resources")
+            result = prepare_components(self.selection, home / "config/../rootfs", {})
             self.assertEqual(result["metadata"]["datasets"], [self.release])
             self.assertFalse((home / "rootfs").exists())
             self.assertTrue((generation / "rootfs/packages" / self.tool["digest"].split(":")[1]).is_dir())
@@ -323,5 +323,5 @@ class ComponentRegistryTests(unittest.TestCase):
         from uenv.sdk.component_registry import prepare_components
         with tempfile.TemporaryDirectory() as temporary:
             selected = {"agents":[{**self.agent,"source":"agent"}]}
-            result = prepare_components(selected, Path(temporary), {}, installation_root=self.root, resource_cache=Path(temporary) / "worker-files/dataset-resources")
+            result = prepare_components(selected, Path(temporary), {}, installation_root=self.root)
             self.assertEqual(len(result["packages"]), 1)

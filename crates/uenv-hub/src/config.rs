@@ -75,12 +75,15 @@ pub struct PackagesConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImagesConfig {
-    pub engine: String,
+    pub registry: String,
     pub platform: String,
 }
 impl Default for ImagesConfig {
     fn default() -> Self {
-        Self { engine: "docker".into(), platform: "linux/amd64".into() }
+        Self {
+            registry: String::new(),
+            platform: "linux/amd64".into(),
+        }
     }
 }
 

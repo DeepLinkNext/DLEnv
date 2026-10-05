@@ -1,0 +1,19 @@
+# CNCF Distribution; replace paths and bind address before use.
+# Managed separately from Hub and the Worker engine.
+version: 0.1
+log:
+  level: info
+storage:
+  filesystem:
+    rootdirectory: /var/lib/uenv-registry
+  delete:
+    enabled: false
+http:
+  addr: 127.0.0.1:5000
+  tls:
+    certificate: /etc/uenv-registry/tls.crt
+    key: /etc/uenv-registry/tls.key
+auth:
+  htpasswd:
+    realm: uenv-registry
+    path: /etc/uenv-registry/htpasswd

@@ -16,9 +16,9 @@ rate_limit:
 cors:
   allow_origins:
   - '*'
-# Hub 拉取数据集镜像并保存归档；首次发布容器任务前安装相应引擎。
+# Hub 使用 skopeo 向内部 Registry 同步镜像层；首次发布前配置 TLS 和账号。
 images:
-  engine: docker          # docker 或 podman，使用 Hub 服务账号的引擎环境
+  registry: registry.example:5000/uenv  # 所有 Worker 可访问的仓库地址/命名空间
   platform: linux/amd64    # 必须与执行任务的 Worker 平台一致
 packages:
   artifact_dir: state/hub/artifacts

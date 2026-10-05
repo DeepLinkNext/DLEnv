@@ -47,7 +47,7 @@ Python 调用示例：`UEnvAgentLoop(..., endpoint=server_url, hub_endpoint=hub_
 
 ## 镜像准备与 Worker 就绪
 
-Worker 从已安装的数据发布和工具声明中收集全部必需镜像，在首次注册和接单前完成准备。`runtime.prepared_images` 用于补充镜像或提供离线归档；省略或设为 `[]` 不会跳过数据集必需镜像。
+Worker 从已安装的数据发布和工具声明中收集全部必需镜像，在首次注册和接单前完成准备。`runtime.prepared_images` 用于补充固定镜像或配置内部 Registry 引用；省略或设为 `[]` 不会跳过数据集必需镜像。
 
 `runtime.preparation` 控制准备过程：`concurrency` 默认 4，`image_timeout_ms` 默认 600000 毫秒，`total_timeout_ms` 默认 21600000 毫秒。必需资源准备失败时，Worker 不进入就绪状态。启动日志显示准备进度与失败原因；完成全量准备后才允许调度。
 
@@ -57,10 +57,9 @@ Worker 从已安装的数据发布和工具声明中收集全部必需镜像，�
 |---|---|
 | `backend_id` | 本机已配置的 `backends/docker` 或 `backends/podman` |
 | `image` | 固定的 `repository@sha256:...` 镜像引用 |
-| `archive.path` | 可选的本地镜像归档路径 |
-| `archive.digest` | 归档文件字节的 SHA-256，用于导入前校验 |
+| `registry_image` | 可选的内部仓库引用，必须与原始镜像具有相同 SHA-256 摘要 |
 
-无归档且镜像缺失时，Worker 按固定引用拉取。Hub 提供的归档还包含镜像配置摘要 `image_id`，Worker 在导入后据此校验实际镜像和平台；不能用可变标签替代固定内容。
+数据集映射来自经过 Hub 校验的发布清单；镜像缺失时 Worker 直接 pull 内部 Registry，不生成或下载 TAR。没有映射的显式附加镜像按自身固定引用 pull。
 
 全部准备目标没有 512 项截断。`ready_preparations` 最多包含 512 个就绪提示，用于调度排序；是否可接单由独立的 `preparation_ready` 和容量检查决定。资源库存检查发现缺失时，Worker 撤销接单资格并重新准备，任务执行前仍校验所需资源。系统不会自动回收其他任务使用的镜像，磁盘容量由管理员和容器引擎管理。
 
@@ -68,6 +67,6 @@ Worker 从已安装的数据发布和工具声明中收集全部必需镜像，�
 
 数据集代码包的默认镜像写在 `package.yaml.runtime.image`；每个样本使用不同镜像时，由 Adapter 写入 `task.runtime.image`。两者都使用固定内容摘要，不使用可变标签。数据目录的 `dataset.yaml` 只声明数据身份、划分和输入文件。
 
-代码发布与数据发布分别执行。数据发布客户端汇总固定镜像引用，Hub 使用配置的容器引擎拉取并保存归档；Worker 准备数据集时下载并导入。Hub 因此需要访问镜像仓库，并有足够磁盘保存归档。不需要容器的数据集无需声明镜像。
+代码发布与数据发布分别执行。Hub 通过 Skopeo 把固定镜像及其层同步到内部 Registry，保存相同摘要的镜像映射；Worker 按映射直接 pull。Hub 需要 Skopeo、仓库访问权限及目标 Registry，无需 Docker socket。Registry 与 Worker 引擎存储分别核算。不需要容器的数据集无需声明镜像。
 
 配置字段与维护步骤见[部署配置](../docs/user/02-安装部署与环境准备/2.5-部署配置.md)。

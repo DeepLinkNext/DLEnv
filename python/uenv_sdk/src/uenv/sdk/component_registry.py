@@ -266,7 +266,7 @@ def install_components(components, rootfs, hub=None):
                 hub.install_package({k: entry[k] for k in ("id", "version", "digest") if k in entry}, rootfs / "packages")
 
 
-def prepare_components(components, rootfs, backend, hub=None, installation_root=None, *, resource_cache):
+def prepare_components(components, rootfs, backend, hub=None, installation_root=None):
     """Worker startup reconciles its declaration against verified cached packages."""
     selected = deepcopy(components)
     try:
@@ -295,100 +295,26 @@ def prepare_components(components, rootfs, backend, hub=None, installation_root=
                 install_components({role: [entry]}, rootfs, client)
     # Resolve the complete selection together, including schema conflicts.
     result = result or installed_components(selected, rootfs, backend)
-    result.update(prepare_dataset_resources(selected, rootfs, result["metadata"], backend, hub,
-                                            installation_root, resource_cache=resource_cache, required_images=[]))
+    result.update(dataset_images(result["metadata"], backend))
     return result
 
 
-def prepare_dataset_resources(components, rootfs, metadata, backend, hub, installation_root, *, resource_cache, required_images=None):
-    """Cache archives in Worker storage, independently of its replaceable runtime.
-
-    The old rootfs cache is only a verified migration source; new writes always
-    target resource_cache. Rust owns engine inspection/import and requests only
-    missing images. An empty required_images list resolves archive locations
-    without touching their bytes; None prepares all archives for offline callers.
-    Task attachments arrive with tasks.
-    """
-    import shutil
-    import tempfile
-    import errno
-    import os
-    from .hub import HubClient
-    from .package_release import _file_digest
-    cache = Path(resource_cache).resolve()
-    legacy = Path(rootfs).resolve() / "resources"
-    client = None
+def dataset_images(metadata, backend):
+    """Resolve immutable Registry mappings. No image bytes enter SDK storage."""
     images = {}
-
-    def valid(path, ref):
-        return (path.is_file() and not path.is_symlink()
-                and _file_digest(path) == (ref["digest"], ref["size_bytes"]))
-
-    def copy_verified(original, path, ref, *, migrate=False):
-        with tempfile.TemporaryDirectory(prefix=".resource-", dir=cache) as temporary:
-            staged = Path(temporary) / "data"
-            if migrate:
-                # Retain old immutable bytes without duplicating a multi-GB
-                # archive. Every future preparation still verifies its content.
-                try:
-                    os.link(original, staged)
-                except OSError as error:
-                    if error.errno != errno.EXDEV:
-                        raise
-                    shutil.copyfile(original, staged)
-            else:
-                shutil.copyfile(original, staged)
-            if not valid(staged, ref):
-                raise ValueError("DATASET_FILE_INTEGRITY_MISMATCH")
-            if not migrate:
-                staged.chmod(0o600)
-            staged.replace(path)
-    # A publication set may share archives. Verify each exact reference once
-    # per preparation; do not persist trust across calls or skip hash checks.
-    paths = {}
-    image_backends = [driver["component"]["id"] for driver in backend.get("components", [])
-                      if driver["component"]["id"] in {"backends/docker", "backends/podman"}]
-    required = None if required_images is None else set(required_images)
-    published = {image["image"] for release in metadata.get("datasets", [])
-                 for image in release["manifest"].get("images", [])}
-    if required is not None and not required <= published:
-        raise ValueError("DATASET_IMAGE_NOT_DECLARED")
+    engines = [entry["component"]["id"] for entry in backend.get("components", [])
+               if entry["component"]["id"] in {"backends/docker", "backends/podman"}]
     for release in metadata.get("datasets", []):
-        manifest = release["manifest"]
-        entry = next(e for e in components.get("datasets", []) if _dataset_ref(e) == manifest["dataset"])
-        source = Path(entry["source"]) if entry.get("source") else None
-        archives = {canonical_bytes(image["archive"]) for image in manifest.get("images", [])
-                    if required is None or image["image"] in required}
-        for ref in manifest.get("artifacts", []):
-            key = canonical_bytes(ref)
-            if key not in archives or not image_backends or key in paths:
-                continue
-            cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-            path = cache / ref["digest"].removeprefix("sha256:")
-            if not valid(path, ref):
-                old = legacy / path.name
-                if legacy != cache and valid(old, ref):
-                    copy_verified(old, path, ref, migrate=True)
-                elif source is not None:
-                    if not source.is_absolute():
-                        if not installation_root:
-                            raise ValueError("Relative component source requires installation root")
-                        source = Path(installation_root) / source
-                    original = source / "blobs" / path.name
-                    copy_verified(original, path, ref)
-                elif hub is not None:
-                    if client is None:
-                        client = HubClient(hub["endpoint"], cache=cache)
-                    with client.cached_data_file(manifest, ref) as downloaded:
-                        path = downloaded
-                else:
-                    raise ValueError("Dataset resource missing; configure its Hub or offline source")
-            paths[key] = path
-        for image in manifest.get("images", []):
-            for name in image_backends:
-                prepared = {"backend_id": name, "image": image["image"], "archive": {
-                    "path": str(cache / image["archive"]["digest"].removeprefix("sha256:")),
-                    "digest": image["archive"]["digest"], "image_id": image["image_id"]}}
+        declared = {entry["image"]: entry for entry in release["manifest"].get("images", [])}
+        required = {entry["runtime"]["image"] for entry in release["execution_index"]["samples"] if "runtime" in entry}
+        if engines and required != set(declared):
+            raise ValueError("DATASET_IMAGE_COVERAGE_MISMATCH")
+        for image in declared.values():
+            SchemaRegistry.bundled().validate("DatasetImage", image)
+            if image["image"].rsplit("@", 1)[1] != image["registry_image"].rsplit("@", 1)[1]:
+                raise ValueError("DATASET_IMAGE_DIGEST_MISMATCH")
+            for name in engines:
+                prepared = {"backend_id": name, "image": image["image"], "registry_image": image["registry_image"]}
                 key = (name, image["image"])
                 if key in images and images[key] != prepared:
                     raise ValueError("CONFLICTING_DATASET_IMAGE")
@@ -405,16 +331,7 @@ def main():
     if request["operation"] == "installed":
         import os
         result = prepare_components(request["components"], request["rootfs"], backend,
-                                    request.get("hub"), os.environ.get("UENV_INSTALL_ROOT"),
-                                    resource_cache=request["resource_cache"])
-    elif request["operation"] == "resources":
-        import os
-        installed = installed_components(request["components"], request["rootfs"], backend)
-        result = prepare_dataset_resources(request["components"], request["rootfs"],
-            installed["metadata"], backend, request.get("hub"), os.environ.get("UENV_INSTALL_ROOT"),
-            resource_cache=request["resource_cache"], required_images=request["required_images"])
-        required = set(request["required_images"])
-        result["images"] = [image for image in result["images"] if image["image"] in required]
+                                    request.get("hub"), os.environ.get("UENV_INSTALL_ROOT"))
     elif request["operation"] == "selection":
         result = selection_catalog(hub_publications(request["hub"]), request["components"], backend)
     else:

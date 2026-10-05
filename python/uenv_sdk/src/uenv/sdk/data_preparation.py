@@ -143,14 +143,13 @@ def _validate_release(release, registry):
     encoded_index = canonical_bytes(index)
     if ref["digest"] != "sha256:" + hashlib.sha256(encoded_index).hexdigest() or ref["size_bytes"] != len(encoded_index):
         raise ValueError("DATASET_INDEX_DIGEST_MISMATCH")
-    declared = {canonical_bytes(ref) for ref in manifest.get("artifacts", [])}
     images = {}
     used = {entry["runtime"]["image"] for entry in index["samples"] if "runtime" in entry}
     for image in manifest.get("images", []):
         if image["image"] in images or image["image"] not in used:
             raise ValueError("INVALID_DATASET_IMAGE_ASSOCIATION")
-        if canonical_bytes(image["archive"]) not in declared:
-            raise ValueError("UNDECLARED_IMAGE_ARCHIVE")
+        if image["image"].rsplit("@", 1)[1] != image["registry_image"].rsplit("@", 1)[1]:
+            raise ValueError("DATASET_IMAGE_DIGEST_MISMATCH")
         images[image["image"]] = image
     if len({s["sample_id"] for s in index["samples"]}) != len(index["samples"]):
         raise ValueError("DUPLICATE_SAMPLE_ID")

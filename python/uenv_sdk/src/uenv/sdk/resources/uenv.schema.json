@@ -2682,7 +2682,7 @@
     "HubImageImport": {
       "type": "object",
       "additionalProperties": false,
-      "description": "【功能：Hub 镜像导入】发布客户端从样本提取固定镜像引用；Hub 按服务配置的平台拉取并保存归档",
+      "description": "【功能：Hub 镜像导入】发布客户端从样本提取固定镜像引用；Hub 按服务配置同步到内部 Registry 并校验平台",
       "properties": {
         "image": {
           "type": "string",
@@ -2698,28 +2698,33 @@
     "DatasetImage": {
       "type": "object",
       "additionalProperties": false,
-      "description": "【功能：数据集镜像发布】数据集固定镜像及其可导入归档；与样本文件共用 Hub 存储",
+      "description": "【功能：数据集镜像发布】原始镜像与内部 Registry 的不可变内容关联",
       "properties": {
         "image": {
           "type": "string",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$",
           "maxLength": 1024,
-          "description": "【功能：数据集镜像发布】样本 runtime.image 引用的固定镜像"
+          "description": "【功能：数据集镜像发布】样本固定的原始镜像引用"
         },
-        "archive": {
-          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
-          "description": "【功能：数据集镜像发布】通过 Hub 文件接口上传的 docker-archive 文件；同时列入 artifacts"
-        },
-        "image_id": {
+        "registry_image": {
           "type": "string",
-          "pattern": "^sha256:[0-9a-f]{64}$",
-          "description": "【功能：数据集镜像发布】镜像配置内容 ID；导入后按此 ID 执行，避免依赖可变标签"
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$",
+          "maxLength": 1024,
+          "description": "【功能：数据集镜像发布】Worker 拉取的内部 Registry 引用，必须保留原始 manifest 摘要"
+        },
+        "platform": {
+          "type": "string",
+          "enum": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "description": "【功能：数据集镜像发布】已校验的执行平台"
         }
       },
       "required": [
         "image",
-        "archive",
-        "image_id"
+        "registry_image",
+        "platform"
       ]
     },
     "HubDataManifest": {
@@ -2771,7 +2776,7 @@
           "items": {
             "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetImage"
           },
-          "description": "【功能：数据集镜像发布】数据集引用的镜像归档关联；省略时使用已有镜像仓库准备流程"
+          "description": "【功能：数据集镜像发布】数据集引用的内部 Registry 镜像关联；容器数据发布必须覆盖全部镜像"
         }
       },
       "required": [

@@ -27,59 +27,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     #[test]
-    fn publication_archive_fetch_is_inside_prewarm_and_recovers_after_eviction() {
-        let root = tempfile::tempdir().unwrap();
-        let script = root.path().join("engine");
-        let ready = root.path().join("ready");
-        std::fs::write(&ready, b"").unwrap();
-        std::fs::write(&script, format!("#!/bin/sh\ncase \"$2\" in\ninspect) test -f '{}' || exit 1; echo linux/amd64;;\nload) touch '{}';;\nesac\n", ready.display(), ready.display())).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let python = root.path().join("sdk");
-        let archive = root.path().join("cache/archive");
-        let calls = root.path().join("calls");
-        // Test the supervised Worker -> SDK protocol without a real Hub or engine.
-        std::fs::write(&python, format!(r#"#!/usr/bin/python3
-import json,sys,pathlib
-r=json.load(sys.stdin)
-assert r['operation']=='resources' and len(r['required_images'])==1
-p=pathlib.Path({archive:?});p.parent.mkdir(exist_ok=True);p.write_bytes(b'archive')
-with open({calls:?}, 'a') as f:f.write('fetch\n')
-print('{{}}')
-"#, archive=archive.to_str().unwrap(), calls=calls.to_str().unwrap())).unwrap();
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
-        use sha2::Digest;
-        let image = format!("repo/image@sha256:{:064x}", 1);
-        let mut settings: RuntimeSettings = serde_json::from_value(json!({
-            "python":python,"role_python":"/unused","platform_rootfs":root.path(),"session_directory":root.path(),
-            "process_profiles":{},"podman":{"executable":script,"bubblewrap":"/unused","cgroup_parent":root.path()},
-            "prepared_images":[{"backend_id":"backends/podman","image":image,"archive":{
-                "path":archive,"digest":format!("sha256:{:x}",sha2::Sha256::digest(b"archive")),
-                "image_id":format!("sha256:{:064x}",2)}}]
-        })).unwrap();
-        settings.dataset_resources = Some(DatasetResources {
-            components: Default::default(), hub: None, backend: Default::default(),
-            cache: root.path().join("cache"), images: std::collections::BTreeSet::from([image]),
-        });
-        let manager = PrewarmManager::new(settings, &DatasetCatalog::default(), &[], &["backends/podman".into()]).unwrap();
-        let stop = AtomicBool::new(false);
-        manager.prepare(&stop).unwrap();
-        assert!(manager.is_ready());
-        assert!(!calls.exists());
-        std::fs::remove_file(&ready).unwrap();
-        assert!(manager.verify(&stop).is_err());
-        assert!(!manager.is_ready());
-        manager.prepare(&stop).unwrap();
-        assert!(manager.is_ready());
-        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "fetch\n");
-        std::fs::remove_file(&archive).unwrap();
-        manager.prepare(&stop).unwrap();
-        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "fetch\n");
-        std::fs::remove_file(&ready).unwrap();
-        manager.prepare(&stop).unwrap();
-        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "fetch\nfetch\n");
-    }
-
-    #[test]
     fn mixed_worker_prepares_container_samples_and_keeps_native_data_imageless() {
         let root = tempfile::tempdir().unwrap();
         let executable = root.path().join("engine");
@@ -91,34 +38,62 @@ print('{{}}')
             "process_profiles":{"native":{"rootfs":root.path(),"bubblewrap":executable,"cgroup_parent":root.path()}},
             "podman":{"executable":executable,"bubblewrap":executable,"cgroup_parent":root.path()}
         })).unwrap();
-        let native: uenv_common::dataset_catalog::DatasetRelease = serde_json::from_str(
-            include_str!("../../../../tests/fixtures/contracts/episodes/gsm8k/dataset_release.json")
-        ).unwrap();
+        let native: uenv_common::dataset_catalog::DatasetRelease =
+            serde_json::from_str(include_str!(
+                "../../../../tests/fixtures/contracts/episodes/gsm8k/dataset_release.json"
+            ))
+            .unwrap();
         let mut selection = native.manifest["dataset"].clone();
         selection["process_profiles"] = json!(["native"]);
-        settings.dataset_selections.push(serde_json::from_value(selection).unwrap());
+        settings
+            .dataset_selections
+            .push(serde_json::from_value(selection).unwrap());
         let mut container = native.clone();
         container.manifest["dataset"]["id"] = json!("container-data");
-        container.execution_index["samples"][0]["runtime"] = json!({"image":format!("repo/task@sha256:{:064x}",1)});
-        container.manifest["execution_index"]["digest"] = json!(uenv_contracts::digest(&container.execution_index).unwrap());
-        container.manifest["execution_index"]["size_bytes"] = json!(uenv_contracts::canonical_bytes(&container.execution_index).unwrap().len());
+        container.execution_index["samples"][0]["runtime"] =
+            json!({"image":format!("repo/task@sha256:{:064x}",1)});
+        container.manifest["execution_index"]["digest"] =
+            json!(uenv_contracts::digest(&container.execution_index).unwrap());
+        container.manifest["execution_index"]["size_bytes"] = json!(
+            uenv_contracts::canonical_bytes(&container.execution_index)
+                .unwrap()
+                .len()
+        );
         let package = VerifiedPackage {
             location: super::super::package_installation::InstalledPackage {
-                component:native.manifest["dataset_package"].clone(), directory:"/unused".into(),
-                native_profiles:std::collections::BTreeSet::from(["native".into()]),
-            }, manifest:json!({"provided_tools":[]}), tools:vec![],
+                component: native.manifest["dataset_package"].clone(),
+                directory: "/unused".into(),
+                native_profiles: std::collections::BTreeSet::from(["native".into()]),
+            },
+            manifest: json!({"provided_tools":[]}),
+            tools: vec![],
         };
         let mut datasets = DatasetCatalog::default();
-        datasets.insert(native, &uenv_contracts::ContractSchema::bundled()).unwrap();
-        datasets.insert(container, &uenv_contracts::ContractSchema::bundled()).unwrap();
+        datasets
+            .insert(native, &uenv_contracts::ContractSchema::bundled())
+            .unwrap();
+        datasets
+            .insert(container, &uenv_contracts::ContractSchema::bundled())
+            .unwrap();
         let backends = ["backends/process".into(), "backends/podman".into()];
-        let manager = PrewarmManager::new(settings.clone(), &datasets, std::slice::from_ref(&package), &backends).unwrap();
+        let manager = PrewarmManager::new(
+            settings.clone(),
+            &datasets,
+            std::slice::from_ref(&package),
+            &backends,
+        )
+        .unwrap();
         assert_eq!(manager.targets.len(), 1);
         manager.prepare(&AtomicBool::new(false)).unwrap();
         assert!(manager.is_ready());
         settings.dataset_selections.clear();
-        assert_eq!(PrewarmManager::new(settings, &datasets, &[package], &backends).err().unwrap().code,
-            "DATASET_SAMPLE_IMAGE_REQUIRED");
+        assert_eq!(
+            PrewarmManager::new(settings, &datasets, &[package], &backends)
+                .err()
+                .unwrap()
+                .code,
+            "DATASET_SAMPLE_IMAGE_REQUIRED"
+        );
     }
 
     #[test]
@@ -198,35 +173,6 @@ impl Default for PreparationSettings {
         }
     }
 }
-/// Worker publication selection used only when Runtime confirms an image miss.
-/// Credentials remain in the normal SDK environment, not engine arguments.
-#[derive(Clone)]
-pub struct DatasetResources {
-    pub components: uenv_common::catalog_loader::ComponentSelection,
-    pub hub: Option<uenv_common::catalog_loader::HubSource>,
-    pub backend: uenv_common::catalog_loader::InstalledCatalog,
-    pub cache: std::path::PathBuf,
-    pub images: std::collections::BTreeSet<String>,
-}
-impl DatasetResources {
-    fn fetch(&self, settings: &RuntimeSettings, image: &str, remaining: impl Fn() -> Result<u64>) -> Result<()> {
-        let input = serde_json::to_vec(&json!({
-            "operation":"resources", "components":self.components,
-            "rootfs":settings.platform_rootfs, "backend":self.backend, "hub":self.hub,
-            "resource_cache":self.cache, "required_images":[image],
-        })).map_err(|_| ControlError::new("INVALID_METADATA_REQUEST"))?;
-        let output = uenv_runtime::process::run_checked_with_input(
-            std::process::Command::new(&settings.python).args(["-m", "uenv.sdk.component_registry"]),
-            remaining()?, 2 * 1024 * 1024, &input, || remaining().map(|_| ()),
-        )?;
-        if output.exit_code != 0 {
-            eprintln!("Dataset resource: {}", String::from_utf8_lossy(&output.stderr));
-            return Err(ControlError::new("DATASET_RESOURCE_UNAVAILABLE"));
-        }
-        Ok(())
-    }
-}
-
 pub struct PrewarmManager {
     settings: RuntimeSettings,
     datasets: DatasetCatalog,
@@ -261,7 +207,7 @@ impl PrewarmManager {
                 .or_insert_with(|| PreparedImage {
                     backend_id: backend.to_owned(),
                     image: image.to_owned(),
-                    archive: None,
+                    registry_image: None,
                 });
         };
         for release in datasets.releases() {
@@ -271,7 +217,8 @@ impl PrewarmManager {
                 .ok_or_else(|| ControlError::new("DATASET_PACKAGE_NOT_INSTALLED"))?;
             let dataset = &release.manifest["dataset"];
             let native = backends.iter().any(|id| id == "backends/process")
-                && settings.selected_dataset(dataset)
+                && settings
+                    .selected_dataset(dataset)
                     .is_some_and(|entry| !entry.process_profiles.is_empty());
             if native {
                 let (id, _) = settings.dataset_process(dataset)?;
@@ -279,11 +226,14 @@ impl PrewarmManager {
                     return Err(ControlError::new("NATIVE_PROFILE_NOT_VERIFIED"));
                 }
             }
-            let containers = backends.iter()
+            let containers = backends
+                .iter()
                 .filter(|id| id.as_str() != "backends/process")
                 .collect::<Vec<_>>();
             for entry in release.execution_index["samples"].as_array().unwrap() {
-                let runtime = entry.get("runtime").or_else(|| package.manifest.get("runtime"));
+                let runtime = entry
+                    .get("runtime")
+                    .or_else(|| package.manifest.get("runtime"));
                 if let Some(image) = runtime.and_then(|r| r["image"].as_str()) {
                     if containers.is_empty() && !native {
                         return Err(ControlError::new("CONTAINER_RUNTIME_NOT_INSTALLED"));
@@ -417,19 +367,11 @@ impl PrewarmManager {
                                 Ok(total.min(item))
                             };
                             for attempt in 0..3 {
-                                match uenv_runtime::images::prepare_with_archive_resolver(
+                                match uenv_runtime::images::prepare(
                                     &engine,
                                     &target.image,
-                                    target.archive.as_ref(),
+                                    target.registry_image.as_deref(),
                                     remaining,
-                                    |_| {
-                                        if let Some(source) = &self.settings.dataset_resources {
-                                            if source.images.contains(&target.image) {
-                                                source.fetch(&self.settings, &target.image, remaining)?;
-                                            }
-                                        }
-                                        Ok(())
-                                    },
                                 ) {
                                     Err(e)
                                         if e.code == "IMAGE_PREPARATION_FAILED" && attempt < 2 =>
@@ -482,7 +424,7 @@ impl PrewarmManager {
                 uenv_runtime::images::verify(
                     &engine,
                     &target.image,
-                    target.archive.as_ref(),
+                    target.registry_image.as_deref(),
                     1000,
                 )?;
             }

@@ -88,7 +88,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::read(&args[2])?
     };
     let mut raw_config: Value = serde_yaml::from_slice(&bytes)?;
-    let capacity = raw_config["capacity"].as_u64().ok_or("Worker capacity must be positive")?;
+    let capacity = raw_config["capacity"]
+        .as_u64()
+        .ok_or("Worker capacity must be positive")?;
     let disk_bytes = raw_config["resource_capacity"]["disk_bytes"]
         .as_u64()
         .ok_or("Worker disk capacity must be positive")?;
@@ -129,8 +131,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .block_on(serve(config, health_check, check_config, probe))
 }
 
-async fn serve(mut config: Config, health_check: bool, check_config: bool, probe: bool)
-    -> Result<(), Box<dyn std::error::Error>> {
+async fn serve(
+    mut config: Config,
+    health_check: bool,
+    check_config: bool,
+    probe: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     if health_check {
         let endpoint = uenv_common::configuration::grpc_endpoint(config.endpoint.clone())
             .map_err(|e| std::io::Error::other(e.to_string()))?
@@ -208,18 +214,12 @@ async fn serve(mut config: Config, health_check: bool, check_config: bool, probe
         &json!({
             "operation":"installed", "components":config.components,
             "rootfs":config.runtime.platform_rootfs, "backend":backend, "hub":config.hub,
-            "resource_cache":config.files.join("dataset-resources"),
         }),
     )?;
     let installation: InstalledCatalog = serde_json::from_value(metadata["metadata"].clone())?;
     config.runtime.component_packages = serde_json::from_value(metadata["packages"].clone())?;
     let images: Vec<uenv_runtime::images::PreparedImage> =
         serde_json::from_value(metadata["images"].clone())?;
-    config.runtime.dataset_resources = Some(uenv_worker::application::prewarm::DatasetResources {
-        components: config.components.clone(), hub: config.hub.clone(), backend: backend.clone(),
-        cache: config.files.join("dataset-resources"),
-        images: images.iter().map(|image| image.image.clone()).collect(),
-    });
     for image in images {
         if let Some(existing) = config
             .runtime
@@ -227,10 +227,11 @@ async fn serve(mut config: Config, health_check: bool, check_config: bool, probe
             .iter_mut()
             .find(|entry| entry.backend_id == image.backend_id && entry.image == image.image)
         {
-            if existing.archive.is_some() && existing.archive != image.archive {
-                return Err("Conflicting configured and published image archives".into());
+            if existing.registry_image.is_some() && existing.registry_image != image.registry_image
+            {
+                return Err("Conflicting configured and published Registry image sources".into());
             }
-            existing.archive = image.archive;
+            existing.registry_image = image.registry_image;
         } else {
             config.runtime.prepared_images.push(image);
         }
@@ -433,7 +434,7 @@ async fn serve(mut config: Config, health_check: bool, check_config: bool, probe
                         error.code.as_str(),
                         "IMAGE_PREPARATION_FAILED" | "IMAGE_PREPARATION_TIMEOUT"
                     ) {
-                        // Fixed-content, archive, platform and profile failures
+                        // Fixed-content, Registry, platform and profile failures
                         // require operator repair. Leave admission withdrawn.
                         break;
                     }

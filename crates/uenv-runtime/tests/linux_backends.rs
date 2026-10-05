@@ -100,9 +100,9 @@ fn real_fixture(
         "sessions"
     });
     let mut backend = LinuxBackend::new(engine, &session_parent).unwrap();
-    if let Some(path) = std::env::var_os("UENV_BACKEND_TEST_IMAGE_ARCHIVES") {
+    if let Some(path) = std::env::var_os("UENV_BACKEND_TEST_PREPARED_IMAGES") {
         let archives = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        backend = backend.with_image_archives(archives);
+        backend = backend.with_prepared_images(archives);
     }
     (base, mode, backend, spec, runtime)
 }

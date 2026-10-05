@@ -364,7 +364,6 @@ rate_limit:
             def start(endpoint):
                 return subprocess.run([sys.executable, "-m", "uenv.sdk.component_registry"],
                     input=json.dumps({"operation":"installed", "rootfs":str(rootfs), "backend":{},
-                        "resource_cache":str(self.directory / "worker-files/dataset-resources"),
                         "components":{"datasets":[self.dataset]},
                         "hub":{"endpoint":endpoint}}),
                     text=True, capture_output=True, timeout=60)
@@ -896,7 +895,7 @@ rate_limit:
                     "archived_data_publications",
                     "audit_log",
                     "data_publications",
-                    "unified_image_archives",
+                    "unified_registry_images",
                     "unified_uploads",
                     "unified_releases",
                     "unified_samples",

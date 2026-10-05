@@ -48,18 +48,24 @@ impl DatasetCatalog {
             return Err(ControlError::new("DATASET_INDEX_DIGEST_MISMATCH"));
         }
         let used_images: std::collections::BTreeSet<_> = release.execution_index["samples"]
-            .as_array().unwrap().iter().filter_map(|entry| entry["runtime"]["image"].as_str()).collect();
-        let declared_archives: std::collections::BTreeSet<_> = release.manifest["artifacts"]
-            .as_array().into_iter().flatten().map(canonical_bytes).collect::<Result<_>>()?;
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["runtime"]["image"].as_str())
+            .collect();
         let mut images = std::collections::BTreeSet::new();
         for image in release.manifest["images"].as_array().into_iter().flatten() {
-            if !images.insert(string(image, "image")?) || !used_images.contains(string(image, "image")?)
+            if !images.insert(string(image, "image")?)
+                || !used_images.contains(string(image, "image")?)
             {
                 return Err(ControlError::new("INVALID_DATASET_IMAGE_ASSOCIATION"));
             }
-            if !declared_archives.contains(&canonical_bytes(&image["archive"])?)
+            if string(image, "image")?.rsplit_once('@').map(|x| x.1)
+                != string(image, "registry_image")?
+                    .rsplit_once('@')
+                    .map(|x| x.1)
             {
-                return Err(ControlError::new("UNDECLARED_IMAGE_ARCHIVE"));
+                return Err(ControlError::new("DATASET_IMAGE_DIGEST_MISMATCH"));
             }
         }
         let key = digest(&release.manifest["dataset"])?;

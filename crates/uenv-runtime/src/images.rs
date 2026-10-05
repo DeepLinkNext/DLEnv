@@ -6,30 +6,18 @@ use crate::process::run;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-use sha2::Digest;
-use sha2::Sha256;
 use std::collections::HashMap;
-use std::io::Read;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
 
-#[derive(Clone, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ImageArchive {
-    pub path: PathBuf,
-    pub digest: String,
-    /// Published image config digest survives Docker/Podman archive round trips.
-    pub image_id: Option<String>,
-}
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreparedImage {
     pub backend_id: String,
     pub image: String,
-    pub archive: Option<ImageArchive>,
+    pub registry_image: Option<String>,
 }
 type Locks = Mutex<HashMap<String, Weak<Mutex<()>>>>;
 static LOCKS: OnceLock<Locks> = OnceLock::new();
@@ -50,38 +38,23 @@ fn validate(image: &str) -> Result<()> {
     }
     Ok(())
 }
-fn execution_image<'a>(image: &'a str, archive: Option<&'a ImageArchive>) -> Result<&'a str> {
+fn execution_image<'a>(image: &'a str, registry_image: Option<&'a str>) -> Result<&'a str> {
     validate(image)?;
-    if let Some(id) = archive.and_then(|archive| archive.image_id.as_deref()) {
-        let hash = id.strip_prefix("sha256:").ok_or_else(|| ControlError::new("INVALID_IMAGE_CONTENT_ID"))?;
-        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-            return Err(ControlError::new("INVALID_IMAGE_CONTENT_ID"));
-        }
-        return Ok(id);
+    let target = registry_image.unwrap_or(image);
+    validate(target)?;
+    if target.rsplit_once('@').map(|v| v.1) != image.rsplit_once('@').map(|v| v.1) {
+        return Err(ControlError::new("IMAGE_REGISTRY_DIGEST_MISMATCH"));
     }
-    Ok(image)
+    Ok(target)
 }
 
 pub fn prepare(
     engine: &Engine,
     image: &str,
-    archive: Option<&ImageArchive>,
+    registry_image: Option<&str>,
     remaining: impl Fn() -> Result<u64>,
 ) -> Result<String> {
-    prepare_with_archive_resolver(engine, image, archive, remaining, |_| Ok(()))
-}
-
-/// Worker supplies publication retrieval; Runtime keeps engine identity checks,
-/// serialization, digest validation and import in the same preparation path.
-/// The resolver is never called for an already installed immutable image.
-pub fn prepare_with_archive_resolver(
-    engine: &Engine,
-    image: &str,
-    archive: Option<&ImageArchive>,
-    remaining: impl Fn() -> Result<u64>,
-    resolve: impl FnOnce(&ImageArchive) -> Result<()>,
-) -> Result<String> {
-    let executable_image = execution_image(image, archive)?;
+    let executable_image = execution_image(image, registry_image)?;
     let command = engine.command()?;
     let key = format!(
         "{:?}/{:?}/{image}",
@@ -127,49 +100,22 @@ pub fn prepare_with_archive_resolver(
     };
     let mut platform = inspect()?;
     if platform.exit_code != 0 {
-        // An unreachable engine is not a missing image: do not fetch large
-        // archives or fall back to a registry when the daemon is unavailable.
-        if archive.is_some() && execute(engine.command()?.arg("info"))?.exit_code != 0 {
+        // An unreachable engine is not an absent image. Never change source on failure.
+        if execute(engine.command()?.arg("info"))?.exit_code != 0 {
             return Err(ControlError::new("IMAGE_INSPECTION_FAILED"));
         }
-        let output = if let Some(archive) = archive {
-            resolve(archive)?;
-            let mut file = std::fs::File::open(&archive.path)
-                .map_err(|_| ControlError::new("IMAGE_ARCHIVE_UNREADABLE"))?;
-            let mut hash = Sha256::new();
-            let mut buffer = [0u8; 65536];
-            loop {
-                remaining()?;
-                let size = file
-                    .read(&mut buffer)
-                    .map_err(|_| ControlError::new("IMAGE_ARCHIVE_UNREADABLE"))?;
-                if size == 0 {
-                    break;
-                }
-                hash.update(&buffer[..size]);
-            }
-            if format!("sha256:{:x}", hash.finalize()) != archive.digest {
-                return Err(ControlError::new("IMAGE_ARCHIVE_DIGEST_MISMATCH"));
-            }
+        let output =
             execute(
                 engine
                     .command()?
-                    .args(["image", "load", "--input"])
-                    .arg(&archive.path),
-            )?
-        } else {
-            execute(engine.command()?.args(["image", "pull", "--quiet", image]))?
-        };
+                    .args(["image", "pull", "--quiet", executable_image]),
+            )?;
         if output.exit_code != 0 {
             return Err(ControlError::new("IMAGE_PREPARATION_FAILED"));
         }
         platform = inspect()?;
         if platform.exit_code != 0 {
-            return Err(ControlError::new(if archive.is_some() {
-                "IMAGE_ARCHIVE_IDENTITY_MISMATCH"
-            } else {
-                "IMAGE_PREPARATION_FAILED"
-            }));
+            return Err(ControlError::new("IMAGE_PREPARATION_FAILED"));
         }
     }
     crate::backends::validate_image_platform(&platform.stdout, std::env::consts::ARCH)?;
@@ -214,7 +160,6 @@ mod tests {
             r#"#!/bin/sh
 case "$2" in
 inspect) test -f '{root}/ready' || exit 1; echo linux/amd64 ;;
-load) echo load >> '{root}/calls'; touch '{root}/ready' ;;
 pull) echo pull >> '{root}/calls'; touch '{root}/ready' ;;
 ls) echo repo/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
 esac
@@ -232,101 +177,55 @@ esac
         }
     }
     #[test]
-    fn offline_archive_and_normal_preparation_share_cache_and_verify_digest() {
-        if std::env::consts::ARCH != "x86_64" {
-            return;
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let engine = engine(temp.path());
-        let path = temp.path().join("image.tar");
-        std::fs::write(&path, b"archive contents").unwrap();
-        let mut archive = ImageArchive {
-            path,
-            digest: "sha256:wrong".into(),
-            image_id: None,
-        };
-        let image =
-            "repo/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        assert_eq!(
-            prepare(&engine, image, Some(&archive), || Ok(1000))
-                .unwrap_err()
-                .code,
-            "IMAGE_ARCHIVE_DIGEST_MISMATCH"
-        );
-        assert!(!temp.path().join("calls").exists());
-        archive.digest = format!("sha256:{:x}", Sha256::digest(b"archive contents"));
-        prepare(&engine, image, Some(&archive), || Ok(1000)).unwrap();
-        prepare(&engine, image, None, || Ok(1000)).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(temp.path().join("calls")).unwrap(),
-            "load\n"
-        );
-        assert_eq!(
-            ready(&engine, "backends/podman").unwrap()[0]["image"],
-            image
-        );
-    }
-    #[test]
-    fn archive_content_id_is_used_and_verified_after_import() {
+    fn registry_pull_is_lazy_pinned_and_recovers_after_eviction() {
         let root = tempfile::tempdir().unwrap();
         let engine = engine(root.path());
-        let id = format!("sha256:{}", "b".repeat(64));
-        let script = root.path().join("engine");
-        std::fs::write(&script, format!(r#"#!/bin/sh
-case "$2" in
-inspect) test "$5" = '{id}' && test -f '{root}/ready' || exit 1; echo linux/amd64 ;;
-load) touch '{root}/ready' ;;
-pull) exit 1 ;;
-esac
-"#, root=root.path().display())).unwrap();
-        let path = root.path().join("image.tar");
-        std::fs::write(&path, b"archive").unwrap();
-        let mut archive = ImageArchive { path, digest: format!("sha256:{:x}", Sha256::digest(b"archive")), image_id: Some(format!("sha256:{}", "c".repeat(64))) };
-        let image = format!("repo/image@sha256:{}", "a".repeat(64));
-        assert_eq!(prepare(&engine, &image, Some(&archive), || Ok(1000)).unwrap_err().code, "IMAGE_ARCHIVE_IDENTITY_MISMATCH");
-        archive.image_id = Some(id.clone());
-        assert_eq!(prepare(&engine, &image, Some(&archive), || Ok(1000)).unwrap(), id);
-        archive.path = root.path().join("missing");
-        verify(&engine, &image, Some(&archive), 1000).unwrap();
-        assert_eq!(prepare(&engine, &image, Some(&archive), || Ok(1000)).unwrap(), id);
-        archive.image_id = Some("mutable:tag".into());
-        assert_eq!(prepare(&engine, &image, Some(&archive), || Ok(1000)).unwrap_err().code, "INVALID_IMAGE_CONTENT_ID");
-    }
-
-    #[test]
-    fn resolver_is_lazy_and_recovers_evicted_images_without_trusting_bad_bytes() {
-        let root = tempfile::tempdir().unwrap();
-        let engine = engine(root.path());
-        let image = format!("repo/image@sha256:{}", "a".repeat(64));
-        let archive = ImageArchive { path: root.path().join("archive"),
-            digest: format!("sha256:{:x}", Sha256::digest(b"archive")),
-            image_id: Some(format!("sha256:{}", "b".repeat(64))) };
-        std::fs::write(root.path().join("ready"), b"").unwrap();
-        prepare_with_archive_resolver(&engine, &image, Some(&archive), || Ok(1000),
-            |_| panic!("installed image must not resolve an archive")).unwrap();
+        let image = format!("origin/image@sha256:{}", "a".repeat(64));
+        let target = image.replace("origin/image", "registry/uenv/image");
+        assert_eq!(
+            prepare(&engine, &image, Some(&target), || Ok(1000)).unwrap(),
+            target
+        );
+        prepare(&engine, &image, Some(&target), || Ok(1000)).unwrap();
+        verify(&engine, &image, Some(&target), 1000).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("calls")).unwrap(),
+            "pull\n"
+        );
         std::fs::remove_file(root.path().join("ready")).unwrap();
-        assert_eq!(prepare_with_archive_resolver(&engine, &image, Some(&archive), || Ok(1000),
-            |a| { std::fs::write(&a.path, b"bad").unwrap(); Ok(()) }).unwrap_err().code,
-            "IMAGE_ARCHIVE_DIGEST_MISMATCH");
-        prepare_with_archive_resolver(&engine, &image, Some(&archive), || Ok(1000),
-            |a| { std::fs::write(&a.path, b"archive").unwrap(); Ok(()) }).unwrap();
-        std::fs::remove_file(&archive.path).unwrap();
-        prepare_with_archive_resolver(&engine, &image, Some(&archive), || Ok(1000),
-            |_| panic!("archive deletion must not affect installed image")).unwrap();
-        assert_eq!(std::fs::read_to_string(root.path().join("calls")).unwrap(), "load\n");
+        assert!(verify(&engine, &image, Some(&target), 1000).is_err());
+        prepare(&engine, &image, Some(&target), || Ok(1000)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("calls")).unwrap(),
+            "pull\npull\n"
+        );
+        assert!(
+            prepare(
+                &engine,
+                &image,
+                Some(&target.replace(&"a".repeat(64), &"b".repeat(64))),
+                || Ok(1000)
+            )
+            .is_err()
+        );
+        assert!(prepare(&engine, &image, Some("registry/image:latest"), || Ok(1000)).is_err());
     }
-
     #[test]
-    fn engine_failure_never_downloads_or_imports_an_archive() {
+    fn unavailable_engine_does_not_pull() {
         let root = tempfile::tempdir().unwrap();
         let engine = engine(root.path());
         std::fs::write(root.path().join("engine"), "#!/bin/sh\nexit 1\n").unwrap();
-        let archive = ImageArchive { path: root.path().join("missing"),
-            digest: format!("sha256:{}", "a".repeat(64)), image_id: None };
-        assert_eq!(prepare_with_archive_resolver(&engine,
-            &format!("repo/image@sha256:{}", "a".repeat(64)), Some(&archive), || Ok(1000),
-            |_| panic!("unreachable engine is not a cache miss")).unwrap_err().code,
-            "IMAGE_INSPECTION_FAILED");
+        assert_eq!(
+            prepare(
+                &engine,
+                &format!("image@sha256:{}", "a".repeat(64)),
+                None,
+                || Ok(1000)
+            )
+            .unwrap_err()
+            .code,
+            "IMAGE_INSPECTION_FAILED"
+        );
     }
 
     #[test]
@@ -361,8 +260,13 @@ esac
 }
 
 /// Verify the exact immutable image and platform without fetching or truncating inventory.
-pub fn verify(engine: &Engine, image: &str, archive: Option<&ImageArchive>, timeout_ms: u64) -> Result<()> {
-    let image = execution_image(image, archive)?;
+pub fn verify(
+    engine: &Engine,
+    image: &str,
+    registry_image: Option<&str>,
+    timeout_ms: u64,
+) -> Result<()> {
+    let image = execution_image(image, registry_image)?;
     let output = run(
         engine.command()?.args([
             "image",

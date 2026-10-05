@@ -43,15 +43,17 @@ message HubPackageQuery {
   optional ComponentRef implementation = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：Hub 组件查询】调用方填写组件 id、version 和可选 digest；Hub 用它定位并校验唯一包版本\"}"];
 }
 message HubImageImport {
-  option (message_rule) = "{\"additionalProperties\": false, \"description\": \"【功能：Hub 镜像导入】发布客户端从样本提取固定镜像引用；Hub 按服务配置的平台拉取并保存归档\"}";
+  option (message_rule) = "{\"additionalProperties\": false, \"description\": \"【功能：Hub 镜像导入】发布客户端从样本提取固定镜像引用；Hub 按服务配置同步到内部 Registry 并校验平台\"}";
   optional string image = 1 [(required) = true, (field_rule) = "{\"pattern\": \"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$\", \"maxLength\": 1024, \"description\": \"【功能：Hub 镜像导入】样本已有的固定镜像引用，不接受可变标签\"}"];
 }
 
 message DatasetImage {
-  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：数据集镜像发布】数据集固定镜像及其可导入归档；与样本文件共用 Hub 存储\"}";
-  optional string image = 1 [(required) = true, (field_rule) = "{\"pattern\": \"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$\", \"maxLength\": 1024, \"description\": \"【功能：数据集镜像发布】样本 runtime.image 引用的固定镜像\"}"];
-  optional ArtifactRef archive = 2 [(required) = true, (field_rule) = "{\"description\": \"【功能：数据集镜像发布】通过 Hub 文件接口上传的 docker-archive 文件；同时列入 artifacts\"}"];
-  optional string image_id = 3 [(required) = true, (field_rule) = "{\"pattern\": \"^sha256:[0-9a-f]{64}$\", \"description\": \"【功能：数据集镜像发布】镜像配置内容 ID；导入后按此 ID 执行，避免依赖可变标签\"}"];
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：数据集镜像发布】原始镜像与内部 Registry 的不可变内容关联\"}";
+  reserved 2, 3;
+  reserved "archive", "image_id";
+  optional string image = 1 [(required) = true, (field_rule) = "{\"pattern\": \"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$\", \"maxLength\": 1024, \"description\": \"【功能：数据集镜像发布】样本固定的原始镜像引用\"}"];
+  optional string registry_image = 4 [(required) = true, (field_rule) = "{\"pattern\": \"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$\", \"maxLength\": 1024, \"description\": \"【功能：数据集镜像发布】Worker 拉取的内部 Registry 引用，必须保留原始 manifest 摘要\"}"];
+  optional string platform = 5 [(required) = true, (field_rule) = "{\"enum\": [\"linux/amd64\", \"linux/arm64\"], \"description\": \"【功能：数据集镜像发布】已校验的执行平台\"}"];
 }
 
 message HubDataManifest {
@@ -64,7 +66,7 @@ message HubDataManifest {
   optional ResolvedComponent dataset_package = 5 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】dataset_package\"}"];
   optional ArtifactRef execution_index = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】execution_index\"}"];
   optional string release_format = 7 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】release_format\",\"const\":\"dataset.v1\"}"];
-  repeated DatasetImage images = 8 [(field_rule) = "{\"description\": \"【功能：数据集镜像发布】数据集引用的镜像归档关联；省略时使用已有镜像仓库准备流程\"}"];
+  repeated DatasetImage images = 8 [(field_rule) = "{\"description\": \"【功能：数据集镜像发布】数据集引用的内部 Registry 镜像关联；容器数据发布必须覆盖全部镜像\"}"];
 
 }
 message HubSampleQuery {
