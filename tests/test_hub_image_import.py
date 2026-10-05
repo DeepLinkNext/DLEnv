@@ -71,10 +71,10 @@ if a[0]=='copy':
  key=hashlib.sha256(repo.encode()).hexdigest()
  mutate(1)
  try:
-  # A serial implementation cannot cross this barrier. Six distinct requests
+  # A serial implementation cannot cross this barrier. Eighteen distinct requests
   # also exercise the bound while duplicate requests compete for the same image.
   end=time.monotonic()+10
-  while mutate(0)['peak']<4:
+  while mutate(0)['peak']<16:
    if time.monotonic()>end:sys.exit(4)
    time.sleep(.02)
   time.sleep(.15)
@@ -87,14 +87,14 @@ elif 'inspect' in a:
  else:print(json.dumps({'os':'linux','architecture':'amd64'}))
 else:sys.exit(2)
 ''')
-        images=[IMAGE.replace('example/task',f'example/task{i}') for i in range(6)]
+        images=[IMAGE.replace('example/task',f'example/task{i}') for i in range(18)]
         requests=images+[images[0],images[0]]
-        with publication_hub(self.root,self.binary) as hub,ThreadPoolExecutor(max_workers=8) as pool:
+        with publication_hub(self.root,self.binary) as hub,ThreadPoolExecutor(max_workers=20) as pool:
             results=list(pool.map(hub.import_image,requests))
         self.assertEqual([v['image'] for v in results],requests)
         self.assertEqual(results[0],results[-1])
         counter=json.loads((self.root/'counter').read_text())
-        self.assertEqual(counter,{'active':0,'peak':4,'copies':6})
+        self.assertEqual(counter,{'active':0,'peak':16,'copies':18})
 
     def test_publisher_mirrors_before_manifest_without_creating_image_blob(self):
         package=ROOT/'packages/datasets/gsm8k';fixture=ROOT/'tests/fixtures/manual_examples/datasets/gsm8k'

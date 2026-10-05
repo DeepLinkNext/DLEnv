@@ -171,7 +171,7 @@ impl Registry {
             pool: store.pool().clone(),
             files: BlobStore::open(root)?,
             image_imports: Arc::new(Mutex::new(BTreeMap::new())),
-            image_import_slots: Arc::new(Semaphore::new(4)),
+            image_import_slots: Arc::new(Semaphore::new(16)),
         })
     }
     pub async fn import_image(
