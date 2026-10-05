@@ -17,6 +17,13 @@ from uenv.sdk import SchemaRegistry
 from uenv.sdk.training_records import parameter_version_bounds
 
 
+class ContinuationBudgetExhausted(ValueError):
+    """The sampler rejected a continuation before invoking generation."""
+
+    def __init__(self):
+        super().__init__("UEnv continuation token budget exhausted before generation")
+
+
 class ModelGateway:
     def __init__(self, generate, *, max_concurrent=64, registry=None):
         if not callable(generate):
@@ -102,6 +109,16 @@ class ModelGateway:
                 content = json.dumps(response, allow_nan=False).encode()
                 if len(content) > 8 * 1024 * 1024:
                     raise ValueError("Model response exceeds limit")
+            except ContinuationBudgetExhausted:
+                generation_id = request.headers.get("X-UEnv-Generation-ID", "")
+                if (payload.get("training", {}).get("require_token_trace") is True
+                        and generation_id and len(generation_id) <= 512
+                        and all(c.isascii() and (c.isalnum() or c in ":_-") for c in generation_id)):
+                    return web.json_response({"error": {
+                        "code": "MODEL_CONTINUATION_BUDGET_EXHAUSTED",
+                        "generation_id": generation_id, "generation_started": False,
+                    }}, status=409)
+                raise web.HTTPBadGateway(text="MODEL_GATEWAY_GENERATION_FAILED") from None
             except asyncio.CancelledError:
                 raise
             except Exception as error:

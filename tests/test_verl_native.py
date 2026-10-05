@@ -123,6 +123,30 @@ class SamplingTests(unittest.IsolatedAsyncioTestCase):
             await sampler.generate(req)
         self.assertEqual(self.manager.generate.await_count, 2)
 
+    async def test_continuation_admission_exhaustion_preserves_history_without_sampling(self):
+        from uenv.bridge.model_gateway import ContinuationBudgetExhausted
+        sampler, builder = self.continuous_sampler(response_length=4)
+        first = await sampler.generate(self.request)
+        previous = list(sampler._runtime_tokens)
+        history = deepcopy(sampler._history)
+        req = {**self.request, "messages": self.request["messages"] +
+               [first["choices"][0]["message"], {"role": "user", "content": "continue"}]}
+        with self.assertRaises(ContinuationBudgetExhausted):
+            await sampler.generate(req)
+        self.assertEqual(self.manager.generate.await_count, 1)
+        self.assertEqual(sampler._runtime_tokens, previous)
+        self.assertEqual(sampler._history, history)
+        self.assertEqual(sampler._initial_prompt_length, 2)
+
+    async def test_invalid_initial_prompt_is_never_continuation_budget_termination(self):
+        from uenv.bridge.model_gateway import ContinuationBudgetExhausted
+        sampler, builder = self.continuous_sampler()
+        builder.build_initial_tokens.return_value = [1] * 5
+        with self.assertRaises(ValueError) as failure:
+            await sampler.generate(self.request)
+        self.assertNotIsInstance(failure.exception, ContinuationBudgetExhausted)
+        self.manager.generate.assert_not_awaited()
+
     async def test_continuous_history_rejects_edited_or_missing_assistant_before_sampling(self):
         sampler, _ = self.continuous_sampler()
         await sampler.generate(self.request)

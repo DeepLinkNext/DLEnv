@@ -79,6 +79,8 @@ class OpenAIModelProvider:
                 for name in bindings
             ]
         headers = {"Content-Type": "application/json"}
+        if command.get("training", {}).get("require_token_trace") is True:
+            headers["X-UEnv-Generation-ID"] = command["generation_id"]
         credential = self.resolve_credential(model["credential_ref"])
         if model["credential_ref"] and not credential:
             raise RpcError("MODEL_CREDENTIAL_NOT_FOUND")
@@ -100,8 +102,23 @@ class OpenAIModelProvider:
             ) as response:
                 raw = response.read(8 * 1024 * 1024 + 1)
         except HTTPError as error:
-            error.close()
-            raise RpcError(f"MODEL_HTTP_ERROR_{error.code}") from None
+            status = error.code
+            try:
+                if status == 409 and command.get("training", {}).get("require_token_trace") is True:
+                    raw = error.read(4097)
+                    denial = json.loads(raw) if len(raw) <= 4096 else None
+                    admission = denial.get("error") if isinstance(denial, dict) else None
+                    if (isinstance(admission, dict) and set(denial) == {"error"}
+                            and set(admission) == {"code", "generation_id", "generation_started"}
+                            and admission["code"] == "MODEL_CONTINUATION_BUDGET_EXHAUSTED"
+                            and admission["generation_id"] == command["generation_id"]
+                            and admission["generation_started"] is False):
+                        raise RpcError("MODEL_CONTINUATION_BUDGET_EXHAUSTED") from None
+            except (ValueError, TypeError, KeyError):
+                pass
+            finally:
+                error.close()
+            raise RpcError(f"MODEL_HTTP_ERROR_{status}") from None
         except TimeoutError:
             raise RpcError("MODEL_REQUEST_TIMEOUT") from None
         except URLError:

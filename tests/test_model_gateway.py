@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 from uenv.sdk.errors import RpcError
 from aiohttp import ClientSession
-from uenv.bridge.model_gateway import ModelGateway
+from uenv.bridge.model_gateway import ModelGateway, ContinuationBudgetExhausted
 from uenv.worker.openai_model_provider import OpenAIModelProvider
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,6 +78,36 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("PRIVATE_MODEL_PAYLOAD", message)
         self.assertNotIn("2+3?", message)
         self.assertEqual(self.gateway.active, 0)
+
+    async def test_unstarted_continuation_admission_is_typed_and_identity_bound(self):
+        async def exhausted(request):
+            self.calls.append(deepcopy(request))
+            raise ContinuationBudgetExhausted()
+        self.gateway.generate = exhausted
+        with self.assertRaises(RpcError) as failure:
+            await self.invoke()
+        self.assertEqual(failure.exception.code, "MODEL_CONTINUATION_BUDGET_EXHAUSTED")
+        self.assertEqual(self.gateway.active, 0)
+        self.assertEqual(len(self.calls), 1)
+        # Without the Worker request identity, the same exception cannot claim admission.
+        async with ClientSession() as session:
+            async with session.post(self.gateway.endpoint + "/chat/completions", json=self.calls[0]) as response:
+                self.assertEqual(response.status, 502)
+
+    async def test_forged_or_ambiguous_admission_stays_transport_failure(self):
+        import io
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        valid = {"code": "MODEL_CONTINUATION_BUDGET_EXHAUSTED",
+                 "generation_id": self.command["generation_id"], "generation_started": False}
+        for changed in ({"generation_id": "another-generation"}, {"generation_started": True},
+                        {"generation_started": 0}, {"code": "OUTPUT_TOKEN_LIMIT"}, {"extra": "ignored"}):
+            body = json.dumps({"error": dict(valid, **changed)}).encode()
+            error = HTTPError("http://fixture", 409, "conflict", {}, io.BytesIO(body))
+            with patch("uenv.worker.openai_model_provider.urlopen", side_effect=error):
+                with self.assertRaises(RpcError) as failure:
+                    self.provider.generate(self.command)
+            self.assertEqual(failure.exception.code, "MODEL_HTTP_ERROR_409")
 
     async def test_worker_provider_gateway_preserves_config_and_actual_trace(self):
         result = await self.invoke()

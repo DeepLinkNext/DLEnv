@@ -2564,3 +2564,207 @@ fn public_files_need_attempt_grants_before_entering_the_trajectory() {
         }
     }
 }
+
+#[test]
+fn unstarted_continuation_denial_releases_only_its_reservation_and_finalizes() {
+    struct AdmissionModel {
+        requests: usize,
+        code: &'static str,
+    }
+    impl ModelProvider for AdmissionModel {
+        fn generate(&mut self, request: &Value) -> Result<Value> {
+            self.requests += 1;
+            if self.requests == 2 {
+                return Err(ControlError::new(self.code));
+            }
+            let mut event = ModelProbe::default().generate(request)?;
+            event["tokenizer"] = json!({"id":"tokenizers/test","version":"1","digest":format!("sha256:{}","1".repeat(64))});
+            event["output_logprobs"] = json!([-0.1]);
+            event["loss_mask"] = json!([1]);
+            event["parameter_version"] = json!(0);
+            Ok(event)
+        }
+    }
+    struct AdmissionAgent;
+    impl AgentHost for AdmissionAgent {
+        fn prepare(&mut self, _: &Value, tools: &[Value], _: &str, _: u64) -> Result<Vec<Value>> {
+            Ok(tools.to_vec())
+        }
+        fn run_agent(
+            &mut self,
+            _: &Value,
+            o: &Value,
+            r: &mut AgentRuntime<'_>,
+            _: u64,
+        ) -> Result<Value> {
+            let messages = json!([{"role":"user","content":o["content"]}]);
+            let first = r.generate(&messages)?;
+            match r.generate(&messages) {
+                Err(e) if e.code == "OUTPUT_TOKEN_LIMIT" => Ok(first["response"].clone()),
+                Err(e) => Err(e),
+                Ok(_) => Err(ControlError::new("EXPECTED_ADMISSION_DENIAL")),
+            }
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    for code in [
+        "MODEL_CONTINUATION_BUDGET_EXHAUSTED",
+        "MODEL_HTTP_ERROR_502",
+        "RPC_TIMEOUT",
+    ] {
+        let mut p = plan();
+        p["purpose"] = json!("training");
+        p["training"] = json!({"require_token_trace":true});
+        p["limits"]["max_generations"] = json!(3);
+        let p = seal_plan(&p).unwrap();
+        let schema = ContractSchema::bundled();
+        let clock = FixedClock(Cell::new(1_800_000_000_100));
+        let mut env = EnvironmentProbe::default();
+        let mut scorer = ScorerProbe::default();
+        let mut files = MemoryFileStore::default();
+        let mut model = AdmissionModel { requests: 0, code };
+        let result = EpisodeSupervisor::new(&schema, &clock, capabilities(&p))
+            .execute(
+                &dispatch(&p),
+                &mut AdmissionAgent,
+                &mut env,
+                Some(&mut scorer),
+                &mut BackendProbe::default(),
+                &mut ToolHostProbe::default(),
+                &mut model,
+                &mut files,
+            )
+            .unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&files.read(&result["trajectory_ref"]).unwrap()).unwrap();
+        if code == "MODEL_CONTINUATION_BUDGET_EXHAUSTED" {
+            assert_eq!(result["execution_status"], "completed");
+            assert_eq!(result["termination_reason"], "budget_exhausted");
+            assert_eq!(result["score"]["status"], "ok");
+            assert_eq!(result["usage"]["generation_count"], 1);
+            assert_eq!(result["usage"]["output_token_count"], 1);
+            assert_eq!(env.finalize_calls, 1);
+            assert_eq!(manifest["trajectory_status"], "final_complete");
+        } else {
+            assert_eq!(
+                result["execution_status"],
+                if code == "RPC_TIMEOUT" {
+                    "timeout"
+                } else {
+                    "failed"
+                }
+            );
+            assert_eq!(env.finalize_calls, 0);
+            assert_eq!(manifest["trajectory_status"], "final_partial");
+            assert_eq!(result["usage"]["generation_count"], 2);
+        }
+        assert_eq!(model.requests, 2);
+    }
+}
+
+#[test]
+fn initial_generation_cannot_claim_continuation_budget_completion() {
+    struct InitialDenial;
+    impl ModelProvider for InitialDenial {
+        fn generate(&mut self, _: &Value) -> Result<Value> {
+            Err(ControlError::new("MODEL_CONTINUATION_BUDGET_EXHAUSTED"))
+        }
+    }
+    let mut p = plan();
+    p["purpose"] = json!("training");
+    p["training"] = json!({"require_token_trace":true});
+    let p = seal_plan(&p).unwrap();
+    let schema = ContractSchema::bundled();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let mut env = EnvironmentProbe::default();
+    let mut files = MemoryFileStore::default();
+    let r = EpisodeSupervisor::new(&schema, &clock, capabilities(&p))
+        .execute(
+            &dispatch(&p),
+            &mut AgentProbe::default(),
+            &mut env,
+            Some(&mut ScorerProbe::default()),
+            &mut BackendProbe::default(),
+            &mut ToolHostProbe::default(),
+            &mut InitialDenial,
+            &mut files,
+        )
+        .unwrap();
+    let m: Value = serde_json::from_slice(&files.read(&r["trajectory_ref"]).unwrap()).unwrap();
+    assert_eq!(r["execution_status"], "failed");
+    assert_eq!(r["error"]["code"], "MODEL_CONTINUATION_BUDGET_EXHAUSTED");
+    assert_eq!(r["usage"]["generation_count"], 1);
+    assert_eq!(m["trajectory_status"], "final_partial");
+    assert_eq!(env.finalize_calls, 0);
+}
+
+#[test]
+fn unstarted_denial_never_restores_a_previously_incomplete_trace() {
+    struct PriorFailureModel(usize);
+    impl ModelProvider for PriorFailureModel {
+        fn generate(&mut self, request: &Value) -> Result<Value> {
+            self.0 += 1;
+            if self.0 == 2 {
+                return Err(ControlError::new("MODEL_HTTP_ERROR_502"));
+            }
+            if self.0 == 3 {
+                return Err(ControlError::new("MODEL_CONTINUATION_BUDGET_EXHAUSTED"));
+            }
+            let mut e = ModelProbe::default().generate(request)?;
+            e["tokenizer"] = json!({"id":"tokenizers/test","version":"1","digest":format!("sha256:{}","1".repeat(64))});
+            e["output_logprobs"] = json!([-0.1]);
+            e["loss_mask"] = json!([1]);
+            e["parameter_version"] = json!(0);
+            Ok(e)
+        }
+    }
+    struct IgnoringAgent;
+    impl AgentHost for IgnoringAgent {
+        fn prepare(&mut self, _: &Value, t: &[Value], _: &str, _: u64) -> Result<Vec<Value>> {
+            Ok(t.to_vec())
+        }
+        fn run_agent(
+            &mut self,
+            _: &Value,
+            o: &Value,
+            r: &mut AgentRuntime<'_>,
+            _: u64,
+        ) -> Result<Value> {
+            let m = json!([{"role":"user","content":o["content"]}]);
+            let first = r.generate(&m)?;
+            assert_eq!(r.generate(&m).unwrap_err().code, "MODEL_HTTP_ERROR_502");
+            assert_eq!(r.generate(&m).unwrap_err().code, "OUTPUT_TOKEN_LIMIT");
+            Ok(first["response"].clone())
+        }
+        fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut p = plan();
+    p["purpose"] = json!("training");
+    p["training"] = json!({"require_token_trace":true});
+    p["limits"]["max_generations"] = json!(4);
+    let p = seal_plan(&p).unwrap();
+    let schema = ContractSchema::bundled();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let mut files = MemoryFileStore::default();
+    let r = EpisodeSupervisor::new(&schema, &clock, capabilities(&p))
+        .execute(
+            &dispatch(&p),
+            &mut IgnoringAgent,
+            &mut EnvironmentProbe::default(),
+            Some(&mut ScorerProbe::default()),
+            &mut BackendProbe::default(),
+            &mut ToolHostProbe::default(),
+            &mut PriorFailureModel(0),
+            &mut files,
+        )
+        .unwrap();
+    let m: Value = serde_json::from_slice(&files.read(&r["trajectory_ref"]).unwrap()).unwrap();
+    assert_eq!(m["trajectory_status"], "final_partial");
+    assert_eq!(r["usage"]["generation_count"], 2);
+    // A later pure denial releases only request3; uncertain request2 stays reserved.
+    assert!(r["usage"]["output_token_count"].as_u64().unwrap() > 1);
+}

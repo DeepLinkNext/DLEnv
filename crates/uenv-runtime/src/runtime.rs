@@ -145,6 +145,22 @@ impl BudgetEnforcer {
         Ok(reserved)
     }
 
+    fn reject_unstarted_model(&mut self, reserved: u64) -> Result<()> {
+        let output_token_count = self
+            .usage
+            .output_token_count
+            .checked_sub(reserved)
+            .ok_or_else(|| ControlError::new("INVALID_TOKEN_RESERVATION"))?;
+        let generation_count = self
+            .usage
+            .generation_count
+            .checked_sub(1)
+            .ok_or_else(|| ControlError::new("INVALID_GENERATION_RESERVATION"))?;
+        self.usage.output_token_count = output_token_count;
+        self.usage.generation_count = generation_count;
+        Ok(())
+    }
+
     pub fn finish_model(&mut self, reserved: u64, output_tokens: u64) -> Result<()> {
         self.usage.output_token_count = self
             .usage
@@ -345,11 +361,31 @@ impl<'a> AgentRuntime<'a> {
         // Retain this reservation in memory and on disk if the response is lost
         // or invalid: the remote model may already have consumed these tokens.
         self.trajectory.persist_usage(&self.budget.usage())?;
-        let event = self.model_provider.generate(&command).map_err(|error| {
-            error
-                .in_phase("model")
-                .with_operation(generation_id.clone())
-        })?;
+        let event = match self.model_provider.generate(&command) {
+            Err(error)
+                if error.code == "MODEL_CONTINUATION_BUDGET_EXHAUSTED"
+                    && self
+                        .training
+                        .as_ref()
+                        .is_some_and(|t| t["require_token_trace"] == true)
+                    && !self.generation_ids.is_empty() =>
+            {
+                // Worker validated the exact generation identity and a typed, unstarted
+                // admission refusal. Unknown/started failures retain their reservation.
+                self.budget.reject_unstarted_model(remaining_tokens)?;
+                self.trajectory.persist_usage(&self.budget.usage())?;
+                self.trajectory.finish_operation(trace_was_complete);
+                // Reuse the existing Agent budget-stop signal, not a claim that
+                // generated output reached its cap: continuation also includes tools.
+                return Err(ControlError::new("OUTPUT_TOKEN_LIMIT").in_phase("model"));
+            }
+            Err(error) => {
+                return Err(error
+                    .in_phase("model")
+                    .with_operation(generation_id.clone()));
+            }
+            Ok(event) => event,
+        };
         self.schema
             .validate_shape("GenerationEvent", &event)
             .map_err(|error| {
@@ -910,4 +946,29 @@ pub fn ensure_plan_backend_started(
         bool_field(plan, "internet_access")?,
         remaining_timeout_ms,
     )
+}
+
+#[cfg(test)]
+mod unstarted_admission_reservation_tests {
+    use super::{BudgetEnforcer, Usage};
+    #[test]
+    fn rejection_validates_both_usage_fields_before_mutating_either() {
+        for (generations, tokens, reserved) in [(0, 10, 5), (1, 2, 5)] {
+            let mut budget = BudgetEnforcer {
+                deadline_at_ms: 10,
+                interaction_deadline_at_ms: 5,
+                max_generations: 2,
+                max_tool_calls: 2,
+                max_total_output_tokens: 20,
+                usage: Usage {
+                    generation_count: generations,
+                    tool_call_count: 0,
+                    output_token_count: tokens,
+                },
+            };
+            assert!(budget.reject_unstarted_model(reserved).is_err());
+            assert_eq!(budget.usage.generation_count, generations);
+            assert_eq!(budget.usage.output_token_count, tokens);
+        }
+    }
 }

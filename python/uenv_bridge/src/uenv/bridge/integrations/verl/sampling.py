@@ -7,6 +7,7 @@ import re
 from uuid import uuid4
 
 from uenv.sdk.training_records import parameter_version_bounds
+from uenv.bridge.model_gateway import ContinuationBudgetExhausted
 
 
 def tokenizer_identity(tokenizer):
@@ -138,8 +139,13 @@ class VerlSampler:
             raise ValueError("Tokenizer must return a list of nonnegative integer token IDs")
         initial = self._initial_prompt_length if self._initial_prompt_length is not None else len(prompt)
         remaining = self.response_length - (len(prompt) - initial)
-        if (not prompt or initial > self.prompt_length or remaining <= 0
+        if (not prompt or initial > self.prompt_length
                 or request["max_tokens"] > self.response_length):
+            raise ValueError("UEnv token budget exceeds VeRL prompt/response lengths")
+        if remaining <= 0:
+            if self.continuous_token_builder is not None and self._history is not None:
+                # No manager call, generation, token record or history mutation occurred.
+                raise ContinuationBudgetExhausted()
             raise ValueError("UEnv token budget exceeds VeRL prompt/response lengths")
         params = deepcopy(self.sampling_params)
         params.update(max_tokens=min(request["max_tokens"], remaining), seed=request["seed"], stop=request.get("stop", []))
