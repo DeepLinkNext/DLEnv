@@ -320,6 +320,23 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 409)
         self.client.prepare.assert_not_called()
 
+    async def test_missing_training_is_404_without_submission_or_private_details(self):
+        response = await self.http.get('/api/trainings/missing-training-1', headers=self.headers)
+        self.assertEqual(response.status, 404, await response.text())
+        self.assertNotIn('missing-training-1', await response.text())
+        self.assertNotIn(TOKEN, await response.text())
+        self.process.assert_not_called()
+        self.client.management.get.assert_not_called()
+        response = await self.http.get('/api/trainings/invalid.id', headers=self.headers)
+        self.assertEqual(response.status, 400, await response.text())
+
+    async def test_training_internal_key_error_is_not_reported_as_missing_identity(self):
+        with patch.object(SubmissionJournal, 'get_operation', side_effect=KeyError('private-internal-field')):
+            response = await self.http.get('/api/trainings/existing-training-1', headers=self.headers)
+        self.assertEqual(response.status, 400, await response.text())
+        self.assertNotIn('private-internal-field', await response.text())
+        self.process.assert_not_called()
+
     async def test_training_submit_uses_verl_environment_and_fixed_identity(self):
         cfg = template({'release_directory': str(ROOT)}, 'sync')
         cfg['actor_rollout_ref']['model']['path'] = '/shared/model'
@@ -342,6 +359,7 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.args[0], ['/trusted/training/python', '-m', 'uenv.bridge.integrations.verl.jobs', 'create'])
         self.assertEqual(call.args[1]['id'], 'training-test-1')
         response = await self.http.get('/api/trainings/training-test-1', headers=self.headers)
+        self.assertEqual(response.status, 200, await response.text())
         detail = await response.json()
         self.assertEqual(detail['job']['state'], 'RUNNING')
         self.assertEqual(detail['execution_config']['trainer']['algorithm']['adv_estimator'], 'grpo')

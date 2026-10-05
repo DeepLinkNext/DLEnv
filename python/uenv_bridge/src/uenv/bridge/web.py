@@ -1197,7 +1197,12 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     async def training_detail(request):
         state = require_management(request, "training")
         identifier = request.match_info["training_id"]
-        operation = state.get_operation(identifier)
+        try:
+            operation = state.get_operation(identifier)
+        except KeyError as error:
+            if error.args != (identifier,):
+                raise
+            raise web.HTTPNotFound(text="TRAINING_NOT_FOUND") from None
         kind, body = state.operation_request(identifier)
         if kind != "training":
             raise web.HTTPNotFound(text="TRAINING_NOT_FOUND")

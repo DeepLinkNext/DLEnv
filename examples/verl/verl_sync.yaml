@@ -28,6 +28,7 @@ actor_rollout_ref:
   actor:
     strategy: fsdp  # Select fsdp2 explicitly in a validated FSDP2 environment.
     fsdp_config:
+      model_dtype: bfloat16  # Native VeRL FSDP parameter dtype.
       param_offload: true  # Restore parameters to GPU after native rollout weight synchronization.
       optimizer_offload: false  # Enable only with a CPU-memory budget for optimizer states.
       offload_policy: false  # FSDP2 CPU offload policy; validate framework and host-memory capacity.
@@ -41,6 +42,8 @@ actor_rollout_ref:
       lr: 1.0e-6
   rollout:
     name: vllm
+    load_format: safetensors  # Native vLLM model loader.
+    layered_summon: true  # Bound FSDP rollout weight gathering to each layer.
     mode: async  # Model serving mode; the trainer remains synchronous.
     n: 4
     temperature: 1.0
@@ -71,6 +74,8 @@ algorithm:
   use_kl_in_reward: false
 
 trainer:
+  use_v1: false  # Preserve the installed VeRL 0.9 worker path.
+  del_local_ckpt_after_load: false  # Retain local checkpoint evidence after loading.
   use_legacy_worker_impl: disable  # Forward the actual parameter version to each rollout.
   nnodes: 1
   n_gpus_per_node: 1

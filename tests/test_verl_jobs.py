@@ -106,6 +106,32 @@ class VeRLJobsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'UNKNOWN_TRAINING_SETTING'):
             jobs.validate_config(self.settings, self.body)
 
+    def test_native_09_recipe_fields_preserve_defaults_and_reject_unknown_values(self):
+        cfg = jobs.validate_config(self.settings, self.body)
+        self.assertEqual(cfg['actor_rollout_ref']['actor']['fsdp_config']['model_dtype'], 'bfloat16')
+        self.assertEqual(cfg['actor_rollout_ref']['rollout']['load_format'], 'safetensors')
+        self.assertTrue(cfg['actor_rollout_ref']['rollout']['layered_summon'])
+        self.assertFalse(cfg['trainer']['use_v1'])
+        self.assertFalse(cfg['trainer']['del_local_ckpt_after_load'])
+        for field, value, code in [
+            (('actor_rollout_ref', 'actor', 'fsdp_config', 'model_dtype'), 'invalid-dtype', 'INVALID_TRAINING_MODEL_DTYPE'),
+            (('actor_rollout_ref', 'rollout', 'load_format'), 'arbitrary-import-loader', 'INVALID_TRAINING_LOAD_FORMAT'),
+            (('actor_rollout_ref', 'actor', 'fsdp_config', 'model_dtype'), None, 'INVALID_TRAINING_MODEL_DTYPE'),
+            (('actor_rollout_ref', 'rollout', 'load_format'), None, 'INVALID_TRAINING_LOAD_FORMAT'),
+            (('actor_rollout_ref', 'rollout', 'layered_summon'), 'true', 'INVALID_TRAINING_SETTING_TYPE'),
+            (('trainer', 'use_v1'), 0, 'INVALID_TRAINING_SETTING_TYPE'),
+            (('trainer', 'del_local_ckpt_after_load'), 'false', 'INVALID_TRAINING_SETTING_TYPE'),
+        ]:
+            with self.subTest(field=field):
+                value_body = deepcopy(self.body)
+                target = value_body['trainer']
+                for key in field[:-1]: target = target[key]
+                target[field[-1]] = value
+                with self.assertRaisesRegex(ValueError, code): jobs.validate_config(self.settings, value_body)
+        self.body['trainer']['actor_rollout_ref']['rollout']['arbitrary_import_path'] = '/operator/code.py'
+        with self.assertRaisesRegex(ValueError, 'UNKNOWN_TRAINING_SETTING'):
+            jobs.validate_config(self.settings, self.body)
+
     def test_lost_submit_reply_never_creates_a_second_job(self):
         self.client.submit_job.side_effect = RuntimeError('response lost')
         with self.assertRaises(RuntimeError): self.create()

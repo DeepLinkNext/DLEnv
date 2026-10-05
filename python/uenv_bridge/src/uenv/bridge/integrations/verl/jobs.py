@@ -175,6 +175,12 @@ def validate_config(settings, body):
     cfg = merge(expected, supplied)
     if tls is not None:
         cfg["uenv"]["tls"] = tls
+    actor_dtype = cfg["actor_rollout_ref"]["actor"]["fsdp_config"].get("model_dtype")
+    if "model_dtype" in cfg["actor_rollout_ref"]["actor"]["fsdp_config"] and (type(actor_dtype) is not str or actor_dtype not in {"float32", "float16", "bfloat16"}):
+        raise ValueError("INVALID_TRAINING_MODEL_DTYPE")
+    load_format = cfg["actor_rollout_ref"]["rollout"].get("load_format")
+    if "load_format" in cfg["actor_rollout_ref"]["rollout"] and (type(load_format) is not str or load_format not in {"auto", "pt", "safetensors"}):
+        raise ValueError("INVALID_TRAINING_LOAD_FORMAT")
     # These paths select executable code, data readers or framework composition.
     # The release recipe is the authority; input paths are replaced below.
     for key in ("defaults", "hydra"):
