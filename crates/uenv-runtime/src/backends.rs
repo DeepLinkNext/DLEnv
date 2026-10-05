@@ -1539,24 +1539,81 @@ impl Engine {
     }
 
     pub(crate) fn command(&self) -> Result<Command> {
-        match self {
+        let (mut cmd, auth_variable) = match self {
             Engine::Docker {
                 executable, socket, ..
             } => {
                 let mut cmd = command(executable);
                 cmd.arg("--host")
                     .arg(format!("unix://{}", socket.display()));
-                Ok(cmd)
+                (cmd, "DOCKER_CONFIG")
             }
-            Engine::Podman { executable, .. } => Ok(command(executable)),
-            _ => Err(ControlError::new("NOT_CONTAINER_BACKEND")),
+            Engine::Podman { executable, .. } => (command(executable), "REGISTRY_AUTH_FILE"),
+            _ => return Err(ControlError::new("NOT_CONTAINER_BACKEND")),
+        };
+        // Administrator-owned client credential locations are host-only. Keep
+        // the cleared environment for task programs and all unrelated variables.
+        if let Some(value) = std::env::var_os(auth_variable) {
+            cmd.env(auth_variable, value);
         }
+        Ok(cmd)
     }
 }
 
 #[cfg(test)]
 mod role_mount_tests {
     use super::*;
+    #[test]
+    fn registry_credentials_are_scoped_to_host_engine_clients() {
+        const TEST: &str =
+            "backends::role_mount_tests::registry_credentials_are_scoped_to_host_engine_clients";
+        if std::env::var_os("UENV_REGISTRY_AUTH_TEST_CHILD").is_none() {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("UENV_REGISTRY_AUTH_TEST_CHILD", "1")
+                .env("DOCKER_CONFIG", "/test/docker-client")
+                .env("REGISTRY_AUTH_FILE", "/test/podman-auth.json")
+                .env("UENV_UNRELATED_SECRET", "must-not-reach-engine")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("client");
+        fs::write(&executable, "#!/bin/sh\nprintf '%s\\n' \"${DOCKER_CONFIG-unset}\" \"${REGISTRY_AUTH_FILE-unset}\" \"${UENV_UNRELATED_SECRET-unset}\"\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let isolation = HostIsolation {
+            bubblewrap: "/unused".into(),
+            cgroup_parent: "/unused".into(),
+        };
+        let docker = Engine::Docker {
+            executable: executable.clone(),
+            socket: "/test/docker.sock".into(),
+            isolation: isolation.clone(),
+        };
+        let podman = Engine::Podman {
+            executable: executable.clone(),
+            isolation,
+        };
+        assert_eq!(
+            docker.command().unwrap().output().unwrap().stdout,
+            b"/test/docker-client\nunset\nunset\n"
+        );
+        assert_eq!(
+            podman.command().unwrap().output().unwrap().stdout,
+            b"unset\n/test/podman-auth.json\nunset\n"
+        );
+        assert_eq!(
+            command(&executable).output().unwrap().stdout,
+            b"unset\nunset\nunset\n"
+        );
+    }
+
     #[test]
     fn numerical_thread_defaults_follow_admitted_cpu_for_all_launchers() {
         for docker in [true, false] {
