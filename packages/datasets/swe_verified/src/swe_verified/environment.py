@@ -10,6 +10,10 @@ class SweVerifiedEnvironment(Environment):
 
 
     def finalize(self, task: TaskSpec, final_answer: list[dict]) -> list[dict]:
+        # Explicit submissions are already attempt-owned artifacts. Keep their
+        # exact bytes; the scorer reads and validates the referenced artifact.
+        if any(part["kind"] == "artifact" for part in final_answer):
+            return final_answer
         from uenv.sdk.workspace import export_git_patch
         from uenv.sdk import to_wire
         reference = export_git_patch(self.workspace, cwd=task.input.workspace_path,
