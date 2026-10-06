@@ -115,6 +115,31 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("2+3?", message)
         self.assertEqual(self.gateway.active, 0)
 
+    async def test_worker_rejects_unknown_tool_with_private_safe_stderr(self):
+        import hashlib
+        import io
+        from contextlib import redirect_stderr
+        from types import SimpleNamespace
+        name = "private-unknown-name\nnot-a-log-line"
+        self.command["tools"] = [{"name": "selected"}]
+        self.provider.definitions["selected"] = SimpleNamespace(
+            description="selected tool", input_schema={"type": "object"})
+        self.response["choices"][0].update(finish_reason="tool_calls", message={
+            "role": "assistant", "content": "private model response", "tool_calls": [{
+                "id": "private-call-id", "type": "function", "function": {
+                    "name": name, "arguments": '{"private_argument":"do-not-log"}'}}]})
+        diagnostic = io.StringIO()
+        with redirect_stderr(diagnostic), self.assertRaises(RpcError) as failure:
+            await self.invoke()
+        self.assertEqual(failure.exception.code, "TOOL_NOT_SELECTED")
+        self.assertEqual(diagnostic.getvalue(), "MODEL_UNSELECTED_TOOL_CALL name_sha256="
+                         + hashlib.sha256(name.encode()).hexdigest() + " selected_count=1\n")
+        for private in [name, "not-a-log-line", "private model response", "private_argument",
+                        "do-not-log", "private-call-id"]:
+            self.assertNotIn(private, diagnostic.getvalue())
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.gateway.active, 0)
+
     async def test_unstarted_continuation_admission_is_typed_and_identity_bound(self):
         async def exhausted(request):
             self.calls.append(deepcopy(request))

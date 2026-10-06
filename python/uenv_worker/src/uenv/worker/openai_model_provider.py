@@ -4,7 +4,9 @@ All execution configuration is read from the Worker command. Framework LLM
 objects never choose an endpoint, sampling parameters, credentials or retries.
 """
 
+import hashlib
 import json
+import sys
 import time
 from copy import deepcopy
 from urllib.request import Request, urlopen
@@ -162,6 +164,15 @@ class OpenAIModelProvider:
                 function = item["function"]
                 binding = bindings.get(function["name"])
                 if binding is None:
+                    # Worker stderr is the existing private operator channel.
+                    # Hash only the rejected identifier; keep strict binding
+                    # admission and never log model text or tool arguments.
+                    print(
+                        "MODEL_UNSELECTED_TOOL_CALL name_sha256="
+                        + hashlib.sha256(function["name"].encode()).hexdigest()
+                        + f" selected_count={len(bindings)}",
+                        file=sys.stderr, flush=True,
+                    )
                     raise RpcError("TOOL_NOT_SELECTED")
                 calls.append(
                     {
