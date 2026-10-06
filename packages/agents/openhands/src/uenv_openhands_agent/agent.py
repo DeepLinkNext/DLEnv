@@ -216,15 +216,43 @@ class OpenHandsIntegration:
                 # 只接受当前模型实际生成过的名称与参数，不能由框架自行构造额外调用。
                 call = owner.claim(self.name, action, native=True)
                 native_result = None
+                native_error = None
 
                 # 这个回调仍在任务进程内执行。Worker 准入后才运行官方工具，
                 # 结果转换为 Observation 供统一记录，同时保留原生对象供 OpenHands 继续使用。
                 def execute(arguments, context):
-                    nonlocal native_result
-                    native_result = self.original(action, conversation)
+                    nonlocal native_result, native_error
+                    try:
+                        native_result = self.original(action, conversation)
+                    except ValueError as error:
+                        from openhands.tools.terminal.definition import TerminalAction
+
+                        # The pinned official terminal rejects this combination
+                        # before reset/input. Other exceptions remain fatal.
+                        if not (
+                            self.original.name == "terminal"
+                            and isinstance(action, TerminalAction)
+                            and action.reset
+                            and action.is_input
+                            and str(error) == "Cannot use reset=True with is_input=True"
+                        ):
+                            raise
+                        from openhands.sdk.event.llm_convertible import AgentErrorEvent
+
+                        native_error = error
+                        event = AgentErrorEvent(
+                            error=f"Error executing tool '{self.name}': {error}",
+                            tool_name=self.name,
+                            tool_call_id=call["tool_call_id"],
+                        )
+                        # Record the official feedback before letting its Agent
+                        # handle the original rejection; never fabricate a command result.
+                        return Observation(owner.content.from_native(event.to_llm_message().content))
                     return owner.observation_from_native(native_result)
 
                 owner.step(call, execute=execute)
+                if native_error is not None:
+                    raise native_error
                 if native_result is None:
                     raise RpcError("NATIVE_TOOL_NOT_EXECUTED")
                 # finish 是官方的结束工具，其 message 就是智能体显式提交的最终回答。

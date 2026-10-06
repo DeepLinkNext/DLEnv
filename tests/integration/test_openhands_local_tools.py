@@ -58,6 +58,97 @@ class OpenHandsLocalTools(unittest.TestCase):
         with self.assertRaisesRegex(RpcError, "TOOL_CALL_NOT_GENERATED"):
             owner.claim("terminal", action, native=True)
 
+    def test_terminal_rejection_is_recorded_and_model_can_correct_without_hiding_failures(self):
+        from copy import deepcopy
+        from uenv.sdk import SchemaRegistry, AgentRuntimeError
+        from uenv.sdk.errors import RpcError
+        from uenv.worker.tool_host import ToolHost
+        from uenv.worker.agent_context import WorkerAgentContext
+        from uenv_openhands_agent.agent import OpenHandsIntegration
+        from uenv_openhands_agent import tools as native_tools
+        from openhands.tools.terminal.impl import TerminalExecutor
+
+        for scenario in ("recover", "unexpected-value-error", "rpc-error"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                identity = {"id": "agents/openhands", "version": "1.0.4", "digest": "sha256:" + "1" * 64}
+                selected = {name: getattr(native_tools, name) for name in ("terminal", "finish")}
+                bindings = [{"name": name, "implementation": {**identity, "id": identity["id"] + "/tools/" + name},
+                             "native_agent": identity, "execution_scope": definition.execution_scope,
+                             "required_capabilities": [], "config": {"schema_ref": "uenv://schemas/vnext/EmptyConfig", "data": {}}}
+                            for name, definition in selected.items()]
+                calls, completions, generations, executed = [], [], [], []
+                script = [("terminal", {"command": "", "reset": True, "is_input": True}),
+                          ("terminal", {"command": "printf corrected > corrected.txt", "timeout": 5}),
+                          ("finish", {"message": "done"})]
+                if scenario != "recover":
+                    script = [("terminal", {"command": "pwd"})]
+                class Peer:
+                    def request(self, method, value):
+                        if method == "step.begin":
+                            calls.append(deepcopy(value))
+                            return {"call": deepcopy(value)}
+                        assert method == "step.complete", method
+                        completions.append(deepcopy(value))
+                        return deepcopy(value)
+                class Context(WorkerAgentContext):
+                    async def generate(self, messages):
+                        if generations and scenario == "recover":
+                            if len(generations) == 1:
+                                self_test.assertIn("Cannot use reset=True with is_input=True", str(messages[-1]["content"]))
+                        index = len(generations)
+                        generations.append(deepcopy(messages))
+                        name, arguments = script[index]
+                        binding = next(b for b in bindings if b["name"] == name)
+                        call = {"tool_call_id": "call-" + str(index), "generation_id": "gen-" + str(index),
+                                "name": name, "implementation": binding["implementation"],
+                                "arguments": arguments, "timeout_ms": 10000}
+                        return {"generation_id": call["generation_id"], "response": [], "tool_calls": [call],
+                                "finish_reason": "tool_calls", "output_token_count": 1, "model_id": "test-model"}
+                self_test = self
+                host = ToolHost(SchemaRegistry.bundled())
+                context = Context(Peer(), SchemaRegistry.bundled(), bindings, execute_tool=host.execute)
+                integration = OpenHandsIntegration(context, bindings,
+                    {b["implementation"]["id"]: selected[b["name"]].native_factory for b in bindings},
+                    {}, directory, "test-model")
+                definitions = integration.tool_definitions()
+                host.prepare(bindings, {b["implementation"]["id"]: definitions[b["name"]] for b in bindings},
+                             {b["name"]: SimpleNamespace(config={}, environment=None) for b in bindings}, identity)
+                original = TerminalExecutor.__call__
+                def execute(executor, action, conversation=None):
+                    executed.append(action.model_dump())
+                    if scenario == "unexpected-value-error":
+                        raise ValueError("synthetic internal failure")
+                    if scenario == "rpc-error":
+                        raise RpcError("SYNTHETIC_INTERNAL_FAILURE")
+                    return original(executor, action, conversation)
+                try:
+                    with patch.object(TerminalExecutor, "__call__", execute):
+                        operation = integration.run_async({"content": [{"kind": "text", "text": "Use the requested tools."}],
+                                                           "terminated": False, "episode_truncated": False})
+                        if scenario == "recover":
+                            self.assertEqual(asyncio.run(operation), [{"kind": "text", "text": "done"}])
+                            self.assertEqual(Path(directory, "corrected.txt").read_text(), "corrected")
+                            self.assertEqual(len(generations), 3)
+                            self.assertEqual(len(calls), 3)
+                            self.assertEqual(len(completions), 3)
+                            self.assertIn("Cannot use reset=True with is_input=True", str(completions[0]["observation"]["content"]))
+                            self.assertTrue(executed[0]["reset"] and executed[0]["is_input"])
+                            self.assertEqual(calls[0]["arguments"], script[0][1])
+                            self.assertEqual(integration.tool_observations["call-0"].content,
+                                             completions[0]["observation"]["content"])
+                            self.assertIsNone(context._tool_failure)
+                        else:
+                            with self.assertRaises(AgentRuntimeError):
+                                asyncio.run(operation)
+                            self.assertEqual(len(generations), 1)
+                            self.assertEqual(len(calls), 1)
+                            self.assertEqual(completions, [])
+                            self.assertEqual(integration.final_answer, [])
+                            self.assertIsNotNone(context._tool_failure)
+                finally:
+                    integration.close()
+                    asyncio.run(host.freeze())
+
     def test_partial_initialization_closes_unregistered_native_executors(self):
         from uenv_openhands_agent.agent import OpenHandsAgent
         from uenv.sdk.errors import RpcError

@@ -40,7 +40,7 @@ class AgentPackages(unittest.TestCase):
             manifest = build_manifest(package, directory)
             reference = manifest["config_schemas"]["agent"]
             self.assertEqual(
-                reference, "uenv://packages/agents/openhands/1.0.3/OpenHandsAgentConfig"
+                reference, "uenv://packages/agents/openhands/1.0.4/OpenHandsAgentConfig"
             )
             registry = SchemaRegistry.bundled()
             for artifact in manifest["schemas"]:
