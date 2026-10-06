@@ -3026,3 +3026,241 @@ fn admitted_valid_model_reply_cannot_extend_original_total_deadline() {
     assert_eq!(result["usage"]["generation_count"], 1);
     assert_eq!(result["usage"]["output_token_count"], 1);
 }
+
+#[test]
+fn real_python_agent_rpc_preserves_admitted_completion_and_failure_boundaries() {
+    use std::process::Command;
+    use std::time::Instant;
+    use uenv_runtime::rpc::{RpcAgentHost, RpcProcess};
+    struct WallClock(Instant);
+    impl Clock for WallClock {
+        fn monotonic_ms(&self) -> u64 {
+            1_800_000_000_100 + self.0.elapsed().as_millis() as u64
+        }
+        fn unix_time_ms(&self) -> u64 {
+            self.monotonic_ms()
+        }
+    }
+    struct RpcModel {
+        mode: &'static str,
+        probe: ToolCallingModel,
+    }
+    impl ModelProvider for RpcModel {
+        fn generate(&mut self, request: &Value) -> Result<Value> {
+            if self.mode == "model502" {
+                return Err(ControlError::new("MODEL_HTTP_ERROR_502"));
+            }
+            if self.mode == "modelrpc" {
+                return Err(ControlError::new("RPC_TIMEOUT"));
+            }
+            let mut event = self.probe.generate(request)?;
+            event["tool_calls"][0]["timeout_ms"] = json!(3_000);
+            Ok(event)
+        }
+    }
+    for mode in ["complete", "model502", "modelrpc", "unconfirmed", "total"] {
+        let mut p = plan_with_test_tool();
+        p["deadline_at_ms"] = json!(1_800_000_002_100u64);
+        p["limits"]["finalize_reserve_ms"] = json!(1_550);
+        p["tools"][0]["config"]["data"]["timeout_ms"] = json!(3_000);
+        p = seal_plan(&p).unwrap();
+        let schema = ContractSchema::bundled();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let python = std::env::var("UENV_TEST_PYTHON").unwrap_or("python3".into());
+        let mut command = Command::new(python);
+        if std::env::var("UENV_TEST_INSTALLED_PACKAGES").as_deref() != Ok("1") {
+            command.env(
+                "PYTHONPATH",
+                format!(
+                    "{}:{}",
+                    root.join("python/uenv_sdk/src").display(),
+                    root.join("python/uenv_worker/src").display()
+                ),
+            );
+        }
+        command.args(["-c",r#"
+import asyncio,sys,subprocess
+from uenv.sdk import SchemaRegistry
+from uenv.sdk.errors import RpcError
+from uenv.worker.rpc import RpcPeer
+from uenv.worker.agent_context import WorkerAgentContext
+peer=None
+mode=sys.argv[1]
+def prepare(p):return p['tools']
+async def execute(call,native):
+    subprocess.run([sys.executable,'-c','import time;time.sleep('+('2.1' if mode=='total' else '0.65')+')'],check=True)
+    if mode=='unconfirmed':raise RpcError('RPC_TIMEOUT')
+    return {'tool_call_id':call['tool_call_id'],'status':'ok','observation':{'content':[],'terminated':False,'episode_truncated':False},'output_truncated':False}
+def run(p):
+    async def go():
+        ctx=WorkerAgentContext(peer,SchemaRegistry.bundled(),[],execute_tool=execute)
+        event=await ctx.generate([{'role':'user','content':[]}])
+        await ctx.call_tool(event['tool_calls'][0])
+        return []
+    return asyncio.run(go())
+peer=RpcPeer(sys.stdin.buffer,sys.stdout.buffer,{'ready':lambda p:{'ready':True},'agent.prepare':prepare,'agent.run':run,'host.close':lambda p:{}},start=False)
+peer.start();peer.wait()
+"#,mode]);
+        let process = RpcProcess::spawn(&mut command).unwrap();
+        // Import and RPC initialization are outside the episode budget. Begin
+        // the real-time cutoff only after the actual Python peer acknowledges.
+        assert_eq!(
+            process.call("ready", json!({}), 10_000).unwrap()["ready"],
+            true
+        );
+        let clock = WallClock(Instant::now());
+        let mut agent = RpcAgentHost {
+            process,
+            files: Rc::new(RefCell::new(MemoryFileStore::default())),
+            readable_artifacts: Rc::new(RefCell::new(BTreeSet::new())),
+        };
+        let mut model = RpcModel {
+            mode,
+            probe: ToolCallingModel::default(),
+        };
+        let mut environment = EnvironmentProbe::default();
+        let mut scorer = ScorerProbe::default();
+        let mut backend = BackendProbe::default();
+        let mut tools = ToolHostProbe::default();
+        let mut files = MemoryFileStore::default();
+        let result = EpisodeSupervisor::new(&schema, &clock, capabilities(&p))
+            .execute(
+                &dispatch(&p),
+                &mut agent,
+                &mut environment,
+                Some(&mut scorer),
+                &mut backend,
+                &mut tools,
+                &mut model,
+                &mut files,
+            )
+            .unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&files.read(&result["trajectory_ref"]).unwrap()).unwrap();
+        if mode == "complete" {
+            assert_eq!(result["execution_status"], "completed", "{result}");
+            assert_eq!(result["termination_reason"], "budget_exhausted");
+            assert_eq!(manifest["trajectory_status"], "final_complete");
+            assert_eq!(result["usage"]["tool_call_count"], 1);
+            assert_eq!(environment.finalize_calls, 1);
+            assert_eq!(scorer.calls, 1);
+            let events = files.read(&manifest["event_segments"][0]).unwrap();
+            let events: Vec<Value> = std::str::from_utf8(&events)
+                .unwrap()
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            let reply = events.iter().find(|e| e["kind"] == "tool_result").unwrap();
+            assert!(reply["occurred_at_ms"].as_u64().unwrap() >= 1_800_000_000_550);
+        } else {
+            assert_eq!(
+                manifest["trajectory_status"], "final_partial",
+                "{mode}: {result}"
+            );
+            assert_eq!(
+                result["error"]["code"],
+                match mode {
+                    "model502" => "MODEL_HTTP_ERROR_502",
+                    "modelrpc" | "unconfirmed" => "RPC_TIMEOUT",
+                    // The effective tool deadline equals the original total;
+                    // existing polling reports its tool timeout first.
+                    _ => "TOOL_TIMEOUT",
+                }
+            );
+            assert_eq!(environment.finalize_calls, 0);
+            assert_eq!(scorer.calls, 0);
+            assert!(!tools.frozen && !backend.frozen);
+        }
+        if mode == "total" {
+            assert!(clock.0.elapsed().as_millis() < 3_000);
+        }
+    }
+}
+
+#[test]
+fn real_python_rpc_validation_crossing_cutoff_never_admits_tool_execution() {
+    use std::process::Command;
+    use uenv_runtime::rpc::{RpcAgentHost, RpcProcess};
+    let p = plan_with_test_tool();
+    let schema = ContractSchema::bundled();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let cutoff = p["deadline_at_ms"].as_u64().unwrap()
+        - p["limits"]["finalize_reserve_ms"].as_u64().unwrap();
+    struct ValidationCrosses<'a>(&'a FixedClock, u64, ToolHostProbe);
+    impl ToolHost for ValidationCrosses<'_> {
+        fn prepare(&mut self, t: &[Value], s: &Value, ms: u64) -> Result<Vec<Value>> {
+            self.2.prepare(t, s, ms)
+        }
+        fn validate_call(&self, b: &Value, c: &Value) -> Result<()> {
+            self.2.validate_call(b, c)?;
+            self.0.0.set(self.1);
+            Ok(())
+        }
+        fn call_tool(&mut self, b: &Value, c: &Value) -> Result<Value> {
+            self.2.call_tool(b, c)
+        }
+        fn freeze(&mut self, ms: u64) -> Result<()> {
+            self.2.freeze(ms)
+        }
+        fn close(&mut self) -> Result<()> {
+            self.2.close()
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut command = Command::new(std::env::var("UENV_TEST_PYTHON").unwrap_or("python3".into()));
+    if std::env::var("UENV_TEST_INSTALLED_PACKAGES").as_deref() != Ok("1") {
+        command.env(
+            "PYTHONPATH",
+            format!(
+                "{}:{}",
+                root.join("python/uenv_sdk/src").display(),
+                root.join("python/uenv_worker/src").display()
+            ),
+        );
+    }
+    command.args(["-c",r#"
+import asyncio,sys
+from uenv.sdk import SchemaRegistry
+from uenv.worker.rpc import RpcPeer
+from uenv.worker.agent_context import WorkerAgentContext
+peer=None
+async def execute(c,n):raise AssertionError('execution must never be admitted')
+def run(p):
+    async def go():
+        ctx=WorkerAgentContext(peer,SchemaRegistry.bundled(),[],execute_tool=execute)
+        event=await ctx.generate([{'role':'user','content':[]}]);await ctx.call_tool(event['tool_calls'][0]);return []
+    return asyncio.run(go())
+peer=RpcPeer(sys.stdin.buffer,sys.stdout.buffer,{'agent.prepare':lambda p:p['tools'],'agent.run':run,'host.close':lambda p:{}},start=False);peer.start();peer.wait()
+"#]);
+    let mut agent = RpcAgentHost {
+        process: RpcProcess::spawn(&mut command).unwrap(),
+        files: Rc::new(RefCell::new(MemoryFileStore::default())),
+        readable_artifacts: Rc::new(RefCell::new(BTreeSet::new())),
+    };
+    let mut tools = ValidationCrosses(&clock, cutoff, ToolHostProbe::default());
+    let mut model = ToolCallingModel::default();
+    let mut environment = EnvironmentProbe::default();
+    let mut scorer = ScorerProbe::default();
+    let mut backend = BackendProbe::default();
+    let mut files = MemoryFileStore::default();
+    let result = EpisodeSupervisor::new(&schema, &clock, capabilities(&p))
+        .execute(
+            &dispatch(&p),
+            &mut agent,
+            &mut environment,
+            Some(&mut scorer),
+            &mut backend,
+            &mut tools,
+            &mut model,
+            &mut files,
+        )
+        .unwrap();
+    assert_eq!(result["execution_status"], "completed", "{result}");
+    assert_eq!(result["termination_reason"], "budget_exhausted");
+    assert_eq!(result["usage"]["tool_call_count"], 0);
+    assert_eq!(tools.2.executions, 0);
+    assert_eq!(environment.finalize_calls, 1);
+    let manifest: Value =
+        serde_json::from_slice(&files.read(&result["trajectory_ref"]).unwrap()).unwrap();
+    assert_eq!(manifest["trajectory_status"], "final_complete");
+}
