@@ -303,6 +303,40 @@ class SamplingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["parameter_version"], 5)
         self.assertEqual(response["usage"]["completion_tokens"], 2)
 
+    async def test_unknown_native_calls_are_preserved_with_private_safe_diagnostics(self):
+        import hashlib
+        parser, _, dependency_patch = self.tool_dependencies()
+        name = "private-model-name\nnot-a-log-line"
+        arguments = '{"private_argument":"do-not-log"}'
+        parser.extract_tool_calls.return_value = ("private-model-response", [
+            SimpleNamespace(name=name, arguments=arguments, tool_call_id="call-unknown"),
+            SimpleNamespace(name=name, arguments=arguments, tool_call_id="call-unknown2"),
+        ])
+        self.sampler.tool_parser_format = "qwen3_coder"
+        self.tokenizer.decode.return_value = "<tool_call></tool_call>"
+        with dependency_patch, self.assertLogs("uenv.bridge.integrations.verl.sampling", level="WARNING") as logged:
+            response = await self.sampler.generate(self.tool_request())
+        self.assertEqual(len(logged.output), 1)
+        line = logged.output[0]
+        self.assertIn(hashlib.sha256(name.encode()).hexdigest(), line)
+        self.assertIn("selected_count=1 call_count=2", line)
+        for private in [name, "private_argument", "do-not-log", "private-model-response", "not-a-log-line"]:
+            self.assertNotIn(private, line)
+        self.assertEqual(response["choices"][0]["message"]["tool_calls"][0]["function"],
+                         {"name": name, "arguments": arguments})
+        self.assertEqual(response["output_token_ids"], self.output.token_ids)
+        self.assertEqual(response["output_logprobs"], self.output.log_probs)
+        self.assertEqual(response["loss_mask"], [1, 1])
+        self.manager.generate.assert_awaited_once()
+
+    async def test_selected_native_call_does_not_emit_unknown_tool_diagnostics(self):
+        parser, _, dependency_patch = self.tool_dependencies()
+        self.sampler.tool_parser_format = "qwen3_coder"
+        self.tokenizer.decode.return_value = "<tool_call><function=edit_file></function></tool_call>"
+        with dependency_patch, self.assertNoLogs("uenv.bridge.integrations.verl.sampling", level="WARNING"):
+            response = await self.sampler.generate(self.tool_request())
+        self.assertEqual(response["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "edit_file")
+
     async def test_length_or_unclosed_tool_output_is_retained_without_executable_calls(self):
         for reason, text in [("length", "<tool_call><function=edit_file></function></tool_call>"),
                              ("completed", "<tool_call><function=edit_file></function>"),

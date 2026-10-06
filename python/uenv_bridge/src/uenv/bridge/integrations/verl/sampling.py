@@ -2,6 +2,7 @@
 from copy import deepcopy
 import hashlib
 import json
+import logging
 import math
 import re
 from uuid import uuid4
@@ -185,6 +186,17 @@ class VerlSampler:
             if reason in {"stop", "completed"} and closed:
                 content, calls = await parser.extract_tool_calls(list(tokens), typed_tools)
                 if calls:
+                    # Keep unknown calls intact for Worker admission. Only hash
+                    # names here: model-supplied identifiers may contain private
+                    # content, and full responses/arguments are not diagnostics.
+                    selected = {tool["function"]["name"] for tool in tools}
+                    unknown = {call.name for call in calls if call.name not in selected}
+                    if unknown:
+                        logging.getLogger(__name__).warning(
+                            "VERL_UNSELECTED_TOOL_CALL name_sha256=%s selected_count=%s call_count=%s",
+                            ",".join(sorted(hashlib.sha256(name.encode()).hexdigest() for name in unknown)),
+                            len(selected), len(calls),
+                        )
                     message["content"] = content
                     message["tool_calls"] = [
                         {"id": call.tool_call_id or uuid4().hex, "type": "function",
