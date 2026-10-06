@@ -98,6 +98,46 @@ class OpenAIToolProtocolTests(unittest.TestCase):
                 else:
                     self.assertNotIn("raw_response", incomplete)
 
+    def test_unselected_proposal_preserves_tokens_and_can_be_followed_by_feedback(self):
+        # A model suggestion is evidence, not authorization to execute it.
+        calls = [dict(id="unknown-1", type="function", function=dict(
+            name="not_selected", arguments='{"path":"ignored"}')),
+            dict(id="known-1", type="function", function=dict(
+            name="add", arguments='{"left":137,"right":29}'))]
+        facts = dict(input_token_ids=[1, 2, 3], output_token_ids=[4, 5],
+                     output_logprobs=[-0.1, -0.2], loss_mask=[1, 1], parameter_version=7)
+        data = dict(model=self.command["model"]["model_id"],
+                    choices=[dict(message=dict(content=None, tool_calls=calls), finish_reason="tool_calls")],
+                    usage=dict(completion_tokens=2), **facts)
+        stderr = io.StringIO()
+        with patch("uenv.worker.openai_model_provider.urlopen", return_value=io.BytesIO(json.dumps(data).encode())), \
+                patch("sys.stderr", stderr):
+            event = self.provider.generate(self.command)
+        SchemaRegistry.bundled().validate("GenerationEvent", event)
+        unknown, known = event["tool_calls"]
+        self.assertEqual(unknown, dict(tool_call_id="unknown-1", generation_id="generation-1",
+                                      name="not_selected", arguments=dict(path="ignored")))
+        self.assertEqual(known["implementation"], self.binding["implementation"])
+        for key, value in facts.items():
+            self.assertEqual(event[key], value)
+        self.assertEqual(event["output_token_count"], 2)
+        self.assertIn("name_sha256=", stderr.getvalue())
+        self.assertNotIn("not_selected", stderr.getvalue())
+        self.assertNotIn("ignored", stderr.getvalue())
+        self.command["messages"].extend([
+            dict(role="assistant", content=[], tool_calls=event["tool_calls"]),
+            dict(role="tool", tool_call_id="unknown-1", content=[dict(kind="text", text="Tool not found")]),
+            dict(role="tool", tool_call_id="known-1", content=[dict(kind="text", text="166")]),
+        ])
+        self.command["generation_id"] = "generation-2"
+        final, body = self.invoke(dict(content="166"))
+        returned = body["messages"][-3]["tool_calls"]
+        self.assertEqual([c["id"] for c in returned], ["unknown-1", "known-1"])
+        self.assertEqual([c["function"]["name"] for c in returned], ["not_selected", "add"])
+        self.assertEqual([json.loads(c["function"]["arguments"]) for c in returned],
+                         [dict(path="ignored"), dict(left=137, right=29)])
+        self.assertEqual(final["response"], [dict(kind="text", text="166")])
+
     @unittest.skipUnless(shutil.which("openssl"), "real TLS test requires openssl")
     def test_deployment_ca_is_trusted_and_other_ca_is_rejected(self):
         # Exercise urllib and hostname/certificate verification, not a mocked

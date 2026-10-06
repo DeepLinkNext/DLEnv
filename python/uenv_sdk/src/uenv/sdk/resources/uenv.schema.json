@@ -1196,7 +1196,7 @@
           "description": "【功能：模型单次生成记录】该次原始内容输出；结构化工具请求在 tool_calls 中保留"
         },
         "tool_calls": {
-          "description": "【功能：模型单次生成记录】本次模型请求的工具列表；身份和参数源自模型，implementation、generation_id、timeout_ms 由受控模型适配绑定；实际获准执行另写 tool_call 事件",
+          "description": "【功能：模型单次生成记录】本次模型请求的有序工具列表；身份、名称和参数源自模型，generation_id 由适配器绑定，只有已选项绑定 implementation 与 timeout_ms；未选提议保留供 Agent 反馈，不能执行；实际获准执行另写 tool_call 事件",
           "minItems": 1,
           "type": "array",
           "items": {
@@ -1289,8 +1289,16 @@
     },
     "ToolCall": {
       "type": "object",
-      "description": "【功能：模型请求调用工具】规范工具调用；模型请求与实际执行复用字段，阶段由所属消息或事件确定；动态 arguments 按工具 schema 验证",
+      "description": "【功能：模型请求调用工具】模型提议与获准执行复用调用身份和原始参数；仅已选名称绑定 implementation 和 timeout_ms，未选提议不伪造实现；实际执行仍须 Worker 准入",
       "additionalProperties": false,
+      "dependentRequired": {
+        "implementation": [
+          "timeout_ms"
+        ],
+        "timeout_ms": [
+          "implementation"
+        ]
+      },
       "properties": {
         "tool_call_id": {
           "type": "string",
@@ -1306,11 +1314,11 @@
         },
         "implementation": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent",
-          "description": "【功能：模型请求调用工具】ToolHost 填写本次会话已锁定的工具实现；轨迹和重放据此确认实际执行代码版本"
+          "description": "【功能：模型请求调用工具】模型适配器仅为已选名称填写本次会话锁定的实现；未选提议省略，省略的提议不能执行"
         },
         "name": {
           "type": "string",
-          "description": "【功能：模型请求调用工具】ExecutionPlan.tools 中的唯一工具名；implementation 必须与该项一致"
+          "description": "【功能：模型请求调用工具】模型实际提出的名称；名称已选时 implementation 必须与 ExecutionPlan.tools 对应项一致"
         },
         "arguments": {
           "description": "【功能：模型请求调用工具】模型填写的工具参数；执行前由 ToolHost 按已加载工具的 input_schema 严格校验",
@@ -1325,10 +1333,8 @@
       "required": [
         "tool_call_id",
         "generation_id",
-        "implementation",
         "name",
-        "arguments",
-        "timeout_ms"
+        "arguments"
       ]
     },
     "ToolResult": {
@@ -4722,7 +4728,11 @@
           "then": {
             "properties": {
               "payload": {
-                "$ref": "urn:uenv:vnext:contracts#/$defs/ToolCall"
+                "$ref": "urn:uenv:vnext:contracts#/$defs/ToolCall",
+                "required": [
+                  "implementation",
+                  "timeout_ms"
+                ]
               }
             }
           }

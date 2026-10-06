@@ -485,8 +485,8 @@ impl<'a> AgentRuntime<'a> {
         {
             return Err(ControlError::new("INVALID_FINISH_REASON"));
         }
-        // Proposed calls are not executed here. The same bindings are checked
-        // again when Agent requests the side effect through call_tool.
+        // Preserve completed model proposals, including unknown names without a
+        // fabricated implementation. Only selected bindings can pass step admission.
         let proposed = optional_array(event, "tool_calls")?;
         let requests_tools =
             event.get("finish_reason").and_then(Value::as_str) == Some("tool_calls");
@@ -506,16 +506,23 @@ impl<'a> AgentRuntime<'a> {
             if call.get("generation_id") != event.get("generation_id") {
                 return Err(ControlError::new("MODEL_TOOL_GENERATION_MISMATCH"));
             }
-            let binding = self
+            match self
                 .tools
                 .iter()
                 .find(|binding| binding.get("name") == call.get("name"))
-                .ok_or_else(|| ControlError::new("TOOL_NOT_SELECTED"))?;
-            if call.get("implementation") != binding.get("implementation") {
-                return Err(ControlError::new("TOOL_CALL_BINDING_MISMATCH"));
-            }
-            if u64_field(call, "timeout_ms")? == 0 {
-                return Err(ControlError::new("INVALID_TOOL_TIMEOUT"));
+            {
+                Some(binding) => {
+                    if call.get("implementation") != binding.get("implementation") {
+                        return Err(ControlError::new("TOOL_CALL_BINDING_MISMATCH"));
+                    }
+                    if u64_field(call, "timeout_ms")? == 0 {
+                        return Err(ControlError::new("INVALID_TOOL_TIMEOUT"));
+                    }
+                }
+                None if call.get("implementation").is_some() => {
+                    return Err(ControlError::new("TOOL_NOT_SELECTED"));
+                }
+                None => {} // Evidence only; begin_step still rejects this name.
             }
         }
         let output_token_count = u64_field(event, "output_token_count")?;

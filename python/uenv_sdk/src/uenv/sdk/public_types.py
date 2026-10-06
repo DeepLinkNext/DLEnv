@@ -213,7 +213,7 @@ class Observation(TypedDict):
 
 
 class GenerationEvent(TypedDict):
-    "一次模型调用的原始记录；逐调用保留版本和 token 对齐\n\nFields (values are ordinary dictionaries):\ngeneration_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nmodel_id: str (required) — 实际模型\npolicy_version: str (optional) — 实际策略版本\nparameter_version: int (optional) — 实际参数版本序号; minimum=0\ntokenizer: ResolvedComponent (optional) — ModelProvider 填写实际使用的 tokenizer 组件版本；训练端据此解释 token 和 logprob\nsource: Literal['real', 'simulated'] (required) — 真实或模拟\nmessages: list[Message] (required) — 该次真实输入消息\nresponse: list[ContentPart] (required) — 该次原始内容输出；结构化工具请求在 tool_calls 中保留\ntool_calls: list[ToolCall] (optional) — 本次模型请求的工具列表；身份和参数源自模型，implementation、generation_id、timeout_ms 由受控模型适配绑定；实际获准执行另写 tool_call 事件; minItems=1\noutput_token_count: int (required) — 本次实际生成 token 数；用于结算该次调用的预算预留，不包含响应缺失调用的估计; minimum=0\ninput_token_ids: list[int] (optional) — 真实输入 token 序列\noutput_token_ids: list[int] (optional) — 真实生成 token 序列；存在时长度必须等于 output_token_count\noutput_logprobs: list[float] (optional) — 长度必须等于 output_token_ids\nloss_mask: list[Literal[0, 1]] (optional) — 与生成 token 一一对应\nfinish_reason: Literal['stop', 'tool_calls', 'length', 'completed', 'cancelled', 'error'] (required) — 模型停止原因；completed 表示供应方仅确认完成，未区分自然结束与长度截断\nduration_ms: int (required) — 模型调用耗时; minimum=0\nraw_response: dict[str, Any] (optional) — 模型适配器填写原始截断响应；轨迹与评分读取生成证据，禁止据此执行工具或替代配置\nreasoning_content: str (optional) — 模型返回的独立推理文本；保留用于轨迹、评分及后续 assistant 消息，不作为最终答案，不改变 token 事实\nparameter_version_range: ParameterVersionRange (optional) — 跨版本生成的已知版本范围；与 parameter_version 互斥；不伪造逐 token 版本"
+    "一次模型调用的原始记录；逐调用保留版本和 token 对齐\n\nFields (values are ordinary dictionaries):\ngeneration_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nmodel_id: str (required) — 实际模型\npolicy_version: str (optional) — 实际策略版本\nparameter_version: int (optional) — 实际参数版本序号; minimum=0\ntokenizer: ResolvedComponent (optional) — ModelProvider 填写实际使用的 tokenizer 组件版本；训练端据此解释 token 和 logprob\nsource: Literal['real', 'simulated'] (required) — 真实或模拟\nmessages: list[Message] (required) — 该次真实输入消息\nresponse: list[ContentPart] (required) — 该次原始内容输出；结构化工具请求在 tool_calls 中保留\ntool_calls: list[ToolCall] (optional) — 本次模型请求的有序工具列表；身份、名称和参数源自模型，generation_id 由适配器绑定，只有已选项绑定 implementation 与 timeout_ms；未选提议保留供 Agent 反馈，不能执行；实际获准执行另写 tool_call 事件; minItems=1\noutput_token_count: int (required) — 本次实际生成 token 数；用于结算该次调用的预算预留，不包含响应缺失调用的估计; minimum=0\ninput_token_ids: list[int] (optional) — 真实输入 token 序列\noutput_token_ids: list[int] (optional) — 真实生成 token 序列；存在时长度必须等于 output_token_count\noutput_logprobs: list[float] (optional) — 长度必须等于 output_token_ids\nloss_mask: list[Literal[0, 1]] (optional) — 与生成 token 一一对应\nfinish_reason: Literal['stop', 'tool_calls', 'length', 'completed', 'cancelled', 'error'] (required) — 模型停止原因；completed 表示供应方仅确认完成，未区分自然结束与长度截断\nduration_ms: int (required) — 模型调用耗时; minimum=0\nraw_response: dict[str, Any] (optional) — 模型适配器填写原始截断响应；轨迹与评分读取生成证据，禁止据此执行工具或替代配置\nreasoning_content: str (optional) — 模型返回的独立推理文本；保留用于轨迹、评分及后续 assistant 消息，不作为最终答案，不改变 token 事实\nparameter_version_range: ParameterVersionRange (optional) — 跨版本生成的已知版本范围；与 parameter_version 互斥；不伪造逐 token 版本"
     generation_id: 'str'
     model_id: 'str'
     policy_version: NotRequired['str']
@@ -236,13 +236,13 @@ class GenerationEvent(TypedDict):
 
 
 class ToolCall(TypedDict):
-    '规范工具调用；模型请求与实际执行复用字段，阶段由所属消息或事件确定；动态 arguments 按工具 schema 验证\n\nFields (values are ordinary dictionaries):\ntool_call_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\ngeneration_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nimplementation: ResolvedComponent (required) — ToolHost 填写本次会话已锁定的工具实现；轨迹和重放据此确认实际执行代码版本\nname: str (required) — ExecutionPlan.tools 中的唯一工具名；implementation 必须与该项一致\narguments: dict[str, Any] (required) — 模型填写的工具参数；执行前由 ToolHost 按已加载工具的 input_schema 严格校验\ntimeout_ms: int (required) — 允许执行时间; minimum=1'
+    '模型提议与获准执行复用调用身份和原始参数；仅已选名称绑定 implementation 和 timeout_ms，未选提议不伪造实现；实际执行仍须 Worker 准入\n\nFields (values are ordinary dictionaries):\ntool_call_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\ngeneration_id: str (required) — 不透明身份标识；不得用其他实体的 ID 代填; minLength=1; maxLength=256\nimplementation: ResolvedComponent (optional) — 模型适配器仅为已选名称填写本次会话锁定的实现；未选提议省略，省略的提议不能执行\nname: str (required) — 模型实际提出的名称；名称已选时 implementation 必须与 ExecutionPlan.tools 对应项一致\narguments: dict[str, Any] (required) — 模型填写的工具参数；执行前由 ToolHost 按已加载工具的 input_schema 严格校验\ntimeout_ms: int (optional) — 允许执行时间; minimum=1'
     tool_call_id: 'str'
     generation_id: 'str'
-    implementation: 'ResolvedComponent'
+    implementation: NotRequired['ResolvedComponent']
     name: 'str'
     arguments: 'dict[str, Any]'
-    timeout_ms: 'int'
+    timeout_ms: NotRequired['int']
 
 
 class ToolResult(TypedDict):

@@ -1,7 +1,8 @@
 """OpenHands SDK 1.15 integration: real Conversation and original executors.
 
-The only SDK-private hook is Agent._initialize; it is version-pinned and covered
-by the real-session test. Defaults, extra LLMs and parallel execution are disabled.
+Agent._initialize and the narrow alias-collision _get_action_event hook are
+version-pinned and covered by real-session tests. The original loop remains in use.
+Defaults, extra LLMs and parallel execution are disabled.
 The Worker retains the sole generation/tool budget and event writer.
 """
 
@@ -150,7 +151,8 @@ class OpenHandsIntegration:
                     owner.failure = RpcError("FINAL_ANSWER_TOOL_MUST_BE_LAST")
                     raise owner.failure
                 with owner.lock:
-                    owner.pending = {c["tool_call_id"]: deepcopy(c) for c in calls}
+                    owner.pending = {c["tool_call_id"]: deepcopy(c) for c in calls
+                                     if "implementation" in c}
                     owner.all_calls.update(
                         {c["tool_call_id"]: deepcopy(c) for c in calls}
                     )
@@ -158,7 +160,7 @@ class OpenHandsIntegration:
                 native_calls = [
                     MessageToolCall(
                         id=c["tool_call_id"],
-                        name=owner.name_to_native[c["name"]],
+                        name=owner.name_to_native.get(c["name"], c["name"]),
                         arguments=json.dumps(c["arguments"]),
                         origin="completion",
                     )
@@ -281,6 +283,44 @@ class OpenHandsIntegration:
                 from pathlib import Path
 
                 return str(Path(inspect.getfile(Agent)).parent / "prompts")
+
+            def _get_action_event(
+                self, tool_call, conversation, llm_response_id, on_event,
+                security_analyzer=None, thought=None, reasoning_content=None,
+                thinking_blocks=None, responses_reasoning_item=None,
+            ):
+                call = owner.all_calls.get(tool_call.id)
+                if (call is not None and "implementation" not in call
+                        and tool_call.name in self.tools_map):
+                    # A native name can collide with a user alias. It is still
+                    # an unselected UEnv proposal, never an authorized executor.
+                    # Use the pinned SDK's unknown-tool event types and preserve
+                    # its call ID/history; do not rename the actual model output.
+                    from openhands.sdk.event import ActionEvent, AgentErrorEvent
+
+                    on_event(ActionEvent(
+                        source="agent", thought=thought or [],
+                        reasoning_content=reasoning_content,
+                        thinking_blocks=thinking_blocks or [],
+                        responses_reasoning_item=responses_reasoning_item,
+                        tool_call=tool_call, tool_name=tool_call.name,
+                        tool_call_id=tool_call.id, llm_response_id=llm_response_id,
+                        action=None,
+                    ))
+                    on_event(AgentErrorEvent(
+                        error=f"Tool '{call['name']}' not selected. Available: {list(owner.bindings)}",
+                        tool_name=tool_call.name, tool_call_id=tool_call.id,
+                    ))
+                    return None
+                # Normal unknown names and argument errors use the original
+                # SDK validation/feedback. Valid tools keep the sole Worker step.
+                return super()._get_action_event(
+                    tool_call, conversation, llm_response_id, on_event,
+                    security_analyzer=security_analyzer, thought=thought,
+                    reasoning_content=reasoning_content,
+                    thinking_blocks=thinking_blocks,
+                    responses_reasoning_item=responses_reasoning_item,
+                )
 
             # 在任务准备阶段创建真正的工具执行器；发布包时不会进入此方法。
             def _initialize(self, state):

@@ -1508,6 +1508,148 @@ impl ModelProvider for ToolCallingModel {
     }
 }
 
+#[derive(Default)]
+struct RecoverableProposalModel {
+    requests: Vec<Value>,
+}
+impl ModelProvider for RecoverableProposalModel {
+    fn generate(&mut self, request: &Value) -> Result<Value> {
+        self.requests.push(request.clone());
+        let mut event = json!({
+            "generation_id": request["generation_id"], "model_id": request["model"]["model_id"],
+            "source": request["model"]["source"], "messages": request["messages"],
+            "response": [], "output_token_count": 1, "finish_reason": "tool_calls", "duration_ms": 1,
+            "input_token_ids": [1, 2], "output_token_ids": [42], "output_logprobs": [-0.5],
+            "loss_mask": [1], "parameter_version": 7,
+        });
+        let mut call = json!({"tool_call_id":format!("proposal-{}",self.requests.len()),
+            "generation_id":request["generation_id"], "name":"unselected", "arguments":{}});
+        if self.requests.len() == 2 {
+            call["name"] = request["tools"][0]["name"].clone();
+            call["implementation"] = request["tools"][0]["implementation"].clone();
+            call["timeout_ms"] = json!(1000);
+        }
+        if self.requests.len() < 3 {
+            event["tool_calls"] = json!([call]);
+        } else {
+            event["finish_reason"] = json!("stop");
+            event["response"] = json!([{"kind":"text","text":"done"}]);
+        }
+        Ok(event)
+    }
+}
+struct RecoverableProposalAgent;
+impl AgentHost for RecoverableProposalAgent {
+    fn prepare(&mut self, _: &Value, tools: &[Value], _: &str, _: u64) -> Result<Vec<Value>> {
+        Ok(tools.to_vec())
+    }
+    fn run_agent(
+        &mut self,
+        _: &Value,
+        observation: &Value,
+        runtime: &mut AgentRuntime<'_>,
+        _: u64,
+    ) -> Result<Value> {
+        let mut messages = json!([{"role":"user","content":observation["content"]}]);
+        let first = runtime.generate(&messages)?;
+        let call = &first["tool_calls"][0];
+        assert!(call.get("implementation").is_none() && call.get("timeout_ms").is_none());
+        assert_eq!(runtime.usage().generation_count, 1);
+        assert_eq!(runtime.usage().output_token_count, 1);
+        assert_eq!(runtime.usage().tool_call_count, 0);
+        assert_eq!(runtime.step(call).unwrap_err().code, "TOOL_NOT_SELECTED");
+        let mut forged = call.clone();
+        forged["implementation"] = json!({"id":"forged/tool","version":"1.0.0","digest":format!("sha256:{}","a".repeat(64))});
+        forged["timeout_ms"] = json!(1000);
+        assert_eq!(runtime.step(&forged).unwrap_err().code, "TOOL_CALL_CHANGED");
+        assert_eq!(runtime.usage().tool_call_count, 0);
+        messages.as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":first["response"],"tool_calls":first["tool_calls"]}),
+            json!({"role":"tool","tool_call_id":call["tool_call_id"],"content":[{"kind":"text","text":"Tool not selected"}]}),
+        ]);
+        let second = runtime.generate(&messages)?;
+        let result = runtime.step(&second["tool_calls"][0])?;
+        messages.as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":second["response"],"tool_calls":second["tool_calls"]}),
+            json!({"role":"tool","tool_call_id":result["tool_call_id"],"content":result["observation"]["content"]}),
+        ]);
+        let third = runtime.generate(&messages)?;
+        assert_eq!(runtime.usage().generation_count, 3);
+        assert_eq!(runtime.usage().output_token_count, 3);
+        assert_eq!(runtime.usage().tool_call_count, 1);
+        Ok(third["response"].clone())
+    }
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+#[test]
+fn unknown_model_proposals_settle_tokens_but_cannot_authorize_tool_execution() {
+    let schema = ContractSchema::bundled();
+    let mut plan = plan_with_test_tool();
+    plan["limits"]["max_generations"] = json!(3);
+    let plan = seal_plan(&plan).unwrap();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let supervisor = EpisodeSupervisor::new(&schema, &clock, capabilities(&plan));
+    let mut agent = RecoverableProposalAgent;
+    let mut environment = EnvironmentProbe::default();
+    let mut scorer = ScorerProbe::default();
+    let mut backend = BackendProbe::default();
+    let mut tools = ToolHostProbe::default();
+    let mut model = RecoverableProposalModel::default();
+    let mut files = MemoryFileStore::default();
+    let result = supervisor
+        .execute(
+            &dispatch(&plan),
+            &mut agent,
+            &mut environment,
+            Some(&mut scorer),
+            &mut backend,
+            &mut tools,
+            &mut model,
+            &mut files,
+        )
+        .unwrap();
+    assert_eq!(result["execution_status"], "completed");
+    assert_eq!(result["usage"]["generation_count"], 3);
+    assert_eq!(result["usage"]["output_token_count"], 3);
+    assert_eq!(result["usage"]["tool_call_count"], 1);
+    assert_eq!(scorer.calls, 1);
+    let manifest: Value =
+        serde_json::from_slice(&files.read(&result["trajectory_ref"]).unwrap()).unwrap();
+    assert_eq!(manifest["trajectory_status"], "final_complete");
+    let mut generations = Vec::new();
+    for segment in manifest["event_segments"].as_array().unwrap() {
+        let bytes = files.read(segment).unwrap();
+        for line in std::str::from_utf8(&bytes).unwrap().lines() {
+            let e: Value = serde_json::from_str(line).unwrap();
+            if e["kind"] == "generation" {
+                generations.push(e["payload"].clone());
+            }
+            if e["kind"] == "tool_call" {
+                assert!(e["payload"]["implementation"].is_object());
+            }
+        }
+    }
+    assert_eq!(generations.len(), 3);
+    for event in &generations {
+        assert_eq!(event["output_token_ids"], json!([42]));
+        assert_eq!(event["output_logprobs"], json!([-0.5]));
+        assert_eq!(event["loss_mask"], json!([1]));
+        assert_eq!(event["parameter_version"], 7);
+    }
+    assert!(
+        generations[0]["tool_calls"][0]
+            .get("implementation")
+            .is_none()
+    );
+    assert_eq!(
+        model.requests[1]["messages"][1]["tool_calls"],
+        generations[0]["tool_calls"]
+    );
+    assert!(backend.closed && environment.closed && tools.closed);
+}
+
 struct ToolLoopAgent;
 impl AgentHost for ToolLoopAgent {
     fn prepare(&mut self, _: &Value, tools: &[Value], _: &str, _: u64) -> Result<Vec<Value>> {

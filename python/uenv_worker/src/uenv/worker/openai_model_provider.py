@@ -165,25 +165,29 @@ class OpenAIModelProvider:
                 binding = bindings.get(function["name"])
                 if binding is None:
                     # Worker stderr is the existing private operator channel.
-                    # Hash only the rejected identifier; keep strict binding
-                    # admission and never log model text or tool arguments.
+                    # Hash only the unselected identifier; execution admission
+                    # remains strict. Never log model text or tool arguments.
                     print(
                         "MODEL_UNSELECTED_TOOL_CALL name_sha256="
                         + hashlib.sha256(function["name"].encode()).hexdigest()
                         + f" selected_count={len(bindings)}",
                         file=sys.stderr, flush=True,
                     )
-                    raise RpcError("TOOL_NOT_SELECTED")
-                calls.append(
-                    {
-                        "tool_call_id": item["id"],
-                        "generation_id": command["generation_id"],
-                        "name": binding["name"],
-                        "implementation": binding["implementation"],
-                        "arguments": json.loads(function["arguments"]),
-                        "timeout_ms": command["remaining_timeout_ms"],
-                    }
-                )
+                # Preserve every completed model proposal and its ordering.
+                # An unknown name has no implementation to authorize; the
+                # Agent may feed its rejection back through the original loop.
+                call = {
+                    "tool_call_id": item["id"],
+                    "generation_id": command["generation_id"],
+                    "name": function["name"],
+                    "arguments": json.loads(function["arguments"]),
+                }
+                if binding is not None:
+                    call.update(
+                        implementation=binding["implementation"],
+                        timeout_ms=command["remaining_timeout_ms"],
+                    )
+                calls.append(call)
             result["tool_calls"] = calls
             # Forced tool choices can finish with stop (for example vLLM).
             # UEnv represents a completed native call with tool_calls.

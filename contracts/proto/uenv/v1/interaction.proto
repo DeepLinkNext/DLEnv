@@ -45,7 +45,7 @@ message GenerationEvent {
   optional string source = 6 [json_name = "source", (required) = true, (field_rule) = "{\"description\":\"【功能：模型单次生成记录】真实或模拟\",\"enum\":[\"real\",\"simulated\"]}"];
   repeated Message messages = 7 [json_name = "messages", (required) = true, (field_rule) = "{\"description\":\"【功能：模型单次生成记录】该次真实输入消息\"}"];
   repeated ContentPart response = 8 [json_name = "response", (required) = true, (field_rule) = "{\"description\":\"【功能：模型单次生成记录】该次原始内容输出；结构化工具请求在 tool_calls 中保留\"}"];
-  optional bytes tool_calls = 9 [(json_value) = true, json_name = "tool_calls", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】本次模型请求的工具列表；身份和参数源自模型，implementation、generation_id、timeout_ms 由受控模型适配绑定；实际获准执行另写 tool_call 事件\",\"minItems\":1,\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/ToolCall\"}}"];
+  optional bytes tool_calls = 9 [(json_value) = true, json_name = "tool_calls", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】本次模型请求的有序工具列表；身份、名称和参数源自模型，generation_id 由适配器绑定，只有已选项绑定 implementation 与 timeout_ms；未选提议保留供 Agent 反馈，不能执行；实际获准执行另写 tool_call 事件\",\"minItems\":1,\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/ToolCall\"}}"];
   optional int64 output_token_count = 10 [json_name = "output_token_count", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型单次生成记录】本次实际生成 token 数；用于结算该次调用的预算预留，不包含响应缺失调用的估计\"}"];
   optional bytes input_token_ids = 11 [(json_value) = true, json_name = "input_token_ids", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】真实输入 token 序列\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"token ID\"},\"type\":\"array\"}"];
   optional bytes output_token_ids = 12 [(json_value) = true, json_name = "output_token_ids", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】真实生成 token 序列；存在时长度必须等于 output_token_count\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"token ID\"},\"type\":\"array\"}"];
@@ -59,13 +59,13 @@ message GenerationEvent {
 }
 
 message ToolCall {
-  option (message_rule) = "{\"description\":\"【功能：模型请求调用工具】规范工具调用；模型请求与实际执行复用字段，阶段由所属消息或事件确定；动态 arguments 按工具 schema 验证\",\"additionalProperties\":false}";
+  option (message_rule) = "{\"description\":\"【功能：模型请求调用工具】模型提议与获准执行复用调用身份和原始参数；仅已选名称绑定 implementation 和 timeout_ms，未选提议不伪造实现；实际执行仍须 Worker 准入\",\"additionalProperties\":false,\"dependentRequired\":{\"implementation\":[\"timeout_ms\"],\"timeout_ms\":[\"implementation\"]}}";
   optional string tool_call_id = 1 [json_name = "tool_call_id", (required) = true, (field_rule) = "{\"description\":\"【功能：模型请求调用工具】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string generation_id = 2 [json_name = "generation_id", (required) = true, (field_rule) = "{\"description\":\"【功能：模型请求调用工具】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
-  optional ResolvedComponent implementation = 3 [json_name = "implementation", (required) = true, (field_rule) = "{\"description\":\"【功能：模型请求调用工具】ToolHost 填写本次会话已锁定的工具实现；轨迹和重放据此确认实际执行代码版本\"}"];
-  optional string name = 4 [json_name = "name", (required) = true, (field_rule) = "{\"description\":\"【功能：模型请求调用工具】ExecutionPlan.tools 中的唯一工具名；implementation 必须与该项一致\"}"];
+  optional ResolvedComponent implementation = 3 [json_name = "implementation", (field_rule) = "{\"description\":\"【功能：模型请求调用工具】模型适配器仅为已选名称填写本次会话锁定的实现；未选提议省略，省略的提议不能执行\"}"];
+  optional string name = 4 [json_name = "name", (required) = true, (field_rule) = "{\"description\":\"【功能：模型请求调用工具】模型实际提出的名称；名称已选时 implementation 必须与 ExecutionPlan.tools 对应项一致\"}"];
   optional bytes arguments = 5 [(json_value) = true, json_name = "arguments", (required) = true, (field_rule) = "{\"description\":\"【功能：模型请求调用工具】模型填写的工具参数；执行前由 ToolHost 按已加载工具的 input_schema 严格校验\",\"type\":\"object\"}"];
-  optional int64 timeout_ms = 6 [json_name = "timeout_ms", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：模型请求调用工具】允许执行时间\"}"];
+  optional int64 timeout_ms = 6 [json_name = "timeout_ms", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：模型请求调用工具】允许执行时间\"}"];
 }
 
 message ToolResult {

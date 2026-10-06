@@ -40,6 +40,12 @@ class ContinuousRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tool, before)
 
     async def test_native_qwen_tools_preserve_actual_tokens_across_three_turns(self):
+        await self._assert_continuous_tool_feedback("terminal")
+
+    async def test_unknown_native_proposal_and_feedback_preserve_training_tokens(self):
+        await self._assert_continuous_tool_feedback("not_selected")
+
+    async def _assert_continuous_tool_feedback(self, first_name):
         from transformers import AutoTokenizer
         from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
         model = os.environ["UENV_VERL_TOKENIZER"]
@@ -47,7 +53,7 @@ class ContinuousRuntimeTests(unittest.IsolatedAsyncioTestCase):
         builder = create_continuous_token_builder(tokenizer, model_family="qwen", model_path=model,
                                                   chat_template_kwargs={"enable_thinking": False})
         outputs = [tokenizer.encode(text, add_special_tokens=False) for text in [
-            '<tool_call>\n<function=terminal>\n<parameter=command>pwd</parameter>\n</function>\n</tool_call><|im_end|>',
+            f'<tool_call>\n<function={first_name}>\n<parameter=command>pwd</parameter>\n</function>\n</tool_call><|im_end|>',
             '<tool_call>\n<function=terminal>\n<parameter=command>git diff --stat</parameter>\n</function>\n</tool_call><|im_end|>',
             '<tool_call>\n<function=submit_patch>\n<parameter=cwd>/workspace/repo</parameter>\n</function>\n</tool_call><|im_end|>']]
         prompts = []
@@ -72,9 +78,13 @@ class ContinuousRuntimeTests(unittest.IsolatedAsyncioTestCase):
             message = response["choices"][0]["message"]
             self.assertEqual(response["choices"][0]["finish_reason"], "tool_calls")
             self.assertEqual(response["output_token_ids"], outputs[i])
+            if i == 0:
+                self.assertEqual(message["tool_calls"][0]["function"]["name"], first_name)
             generations.append({**response, "messages": list(messages), "generation_id": str(i)})
             messages = messages + [message, {"role": "tool", "tool_call_id": message["tool_calls"][0]["id"],
-                       "content": "/workspace/repo" if i == 0 else "one file changed"}]
+                       "content": ("Tool not selected. Available: terminal, submit_patch"
+                                   if i == 0 and first_name == "not_selected" else
+                                   "/workspace/repo" if i == 0 else "one file changed")}]
         result = dict(score={"reward": 1}, run_id="fixture", episode_id="episode", attempt_id="attempt",
                       dataset={}, sample_id="sample", trajectory_ref={})
         fields = VerlAdapter.output_fields(result, generations)
