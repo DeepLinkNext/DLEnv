@@ -44,9 +44,19 @@ pub fn run_checked(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|_| ControlError::new("PROCESS_START_FAILED"))?;
+    let mut child = command.spawn().map_err(|error| {
+        // Diagnose launch limits without logging commands, bootstrap, or secrets.
+        eprintln!(
+            "Process spawn failed: errno={:?} max_arg_bytes={}",
+            error.raw_os_error(),
+            command
+                .get_args()
+                .map(|arg| arg.as_encoded_bytes().len())
+                .max()
+                .unwrap_or(0)
+        );
+        ControlError::new("PROCESS_START_FAILED")
+    })?;
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let mut output = CommandOutput {

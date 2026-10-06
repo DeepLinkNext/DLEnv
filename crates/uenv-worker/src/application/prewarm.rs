@@ -67,6 +67,7 @@ mod tests {
             },
             manifest: json!({"provided_tools":[]}),
             tools: vec![],
+            schemas: vec![],
         };
         let mut datasets = DatasetCatalog::default();
         datasets
@@ -134,6 +135,7 @@ mod tests {
             },
             manifest: json!({"provided_tools":[]}),
             tools: vec![],
+            schemas: vec![],
         };
         let mut datasets = DatasetCatalog::default();
         datasets

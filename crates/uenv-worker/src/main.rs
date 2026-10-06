@@ -312,7 +312,6 @@ async fn serve(
     let executor = Arc::new(ManagedExecutor {
         settings: config.runtime,
         schema: schema.clone(),
-        schemas: installation.schemas,
         capabilities: config.capabilities,
         files: config.files.clone(),
     });

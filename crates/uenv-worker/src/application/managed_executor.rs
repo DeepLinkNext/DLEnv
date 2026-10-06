@@ -72,7 +72,6 @@ pub struct RuntimeSettings {
 pub struct ManagedExecutor {
     pub settings: RuntimeSettings,
     pub schema: Arc<ContractSchema>,
-    pub schemas: Vec<Value>,
     pub capabilities: BTreeSet<String>,
     pub files: PathBuf,
 }
@@ -566,7 +565,15 @@ impl AttemptExecutor for ManagedExecutor {
                 json!({"description":tool.description,"input_schema":tool.input_schema}),
             );
         }
-        let bootstrap = json!({"schemas":self.schemas,"package_directory":directory,"dataset_package":plan["dataset_package"],"agent_id":plan["agent"]["implementation"]["id"],"agent_package":&agent_package.location,"component_packages":selected_packages.values().collect::<Vec<_>>(),"native_factories":native_factories,"tool_schemas":tool_schemas,"tool_bindings":plan["tools"]});
+        let role_schemas =
+            super::package_installation::role_schemas(packages.iter().filter(|p| {
+                p.location.component == dataset_package.location.component
+                    || p.location.component == agent_package.location.component
+                    || selected_packages
+                        .values()
+                        .any(|selected| selected.component == p.location.component)
+            }))?;
+        let bootstrap = json!({"schemas":role_schemas,"package_directory":directory,"dataset_package":plan["dataset_package"],"agent_id":plan["agent"]["implementation"]["id"],"agent_package":&agent_package.location,"component_packages":selected_packages.values().collect::<Vec<_>>(),"native_factories":native_factories,"tool_schemas":tool_schemas,"tool_bindings":plan["tools"]});
         let shared: Rc<RefCell<dyn FileStore>> =
             Rc::new(RefCell::new(LocalFileStore::open(&self.files)?));
         let mut roles: BTreeMap<String, RoleProcess> = BTreeMap::new();

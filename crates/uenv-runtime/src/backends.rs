@@ -572,7 +572,20 @@ impl LinuxBackend {
             &self.root.join(format!("create-{name}.pending")),
             name.as_bytes(),
         )?;
-        let created = checked(cmd, timeout_ms)?;
+        let created = match checked(cmd, timeout_ms) {
+            Ok(created) => created,
+            Err(error) => {
+                // spawn() failed before any engine executable ran. Unlike an
+                // unanswered create, this is durable evidence of no request.
+                if error.code == "PROCESS_START_FAILED" {
+                    uenv_common::storage::write_immutable(
+                        &self.root.join(format!("create-{name}.not-started")),
+                        name.as_bytes(),
+                    )?;
+                }
+                return Err(error);
+            }
+        };
         let id = std::str::from_utf8(&created.stdout)
             .map_err(|_| ControlError::new("CONTAINER_ID_INVALID"))?
             .trim();
@@ -605,6 +618,7 @@ impl LinuxBackend {
         let pending = self.root.join(format!("create-{name}.pending"));
         let ack = self.root.join(format!("create-{name}.ack"));
         let cleaned = self.root.join(format!("create-{name}.cleaned"));
+        let not_started = self.root.join(format!("create-{name}.not-started"));
         if cleaned.exists() {
             return Ok(());
         }
@@ -616,7 +630,12 @@ impl LinuxBackend {
             // An absent container after an unanswered create is not evidence
             // that creation failed. Preserve the intent and reservation for recovery.
             if !removed && !ack.exists() {
-                return Err(ControlError::new("CONTAINER_CREATION_UNCONFIRMED"));
+                if !not_started.exists() {
+                    return Err(ControlError::new("CONTAINER_CREATION_UNCONFIRMED"));
+                }
+                if fs::read(&not_started).map_err(io_error)? != name.as_bytes() {
+                    return Err(ControlError::new("CONTAINER_OWNER_INVALID"));
+                }
             }
             // Keep the durable confirmation until removing the whole owned
             // session. A crash between unlinking two markers cannot recreate
@@ -1764,6 +1783,53 @@ mod role_mount_tests {
         }
         fs::write(
             backend.root.join("create-foreign-sandbox-1.pending"),
+            "foreign",
+        )
+        .unwrap();
+        assert_eq!(
+            backend.cleanup_containers().unwrap_err().code,
+            "CONTAINER_OWNER_INVALID"
+        );
+    }
+
+    #[test]
+    fn spawn_failure_is_cleanable_but_unanswered_create_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("engine");
+        fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = LinuxBackend::new(
+            Engine::Docker {
+                executable,
+                socket: root.path().join("socket"),
+                isolation: HostIsolation {
+                    bubblewrap: "/unused".into(),
+                    cgroup_parent: root.path().into(),
+                },
+            },
+            root.path(),
+        )
+        .unwrap();
+        let name = format!("{}-agent", backend.session_id);
+        let mut command = command("/bin/true");
+        command.arg("x".repeat(256 * 1024));
+        assert_eq!(
+            backend
+                .create_container(&name, &mut command, 1000)
+                .unwrap_err()
+                .code,
+            "PROCESS_START_FAILED"
+        );
+        backend.cleanup_containers().unwrap();
+        assert!(backend.root.join(format!("create-{name}.cleaned")).exists());
+        let name = format!("{}-environment", backend.session_id);
+        fs::write(backend.root.join(format!("create-{name}.pending")), &name).unwrap();
+        assert_eq!(
+            backend.cleanup_containers().unwrap_err().code,
+            "CONTAINER_CREATION_UNCONFIRMED"
+        );
+        fs::write(
+            backend.root.join(format!("create-{name}.not-started")),
             "foreign",
         )
         .unwrap();

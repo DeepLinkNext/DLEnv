@@ -38,6 +38,7 @@ pub struct VerifiedPackage {
     pub location: InstalledPackage,
     pub manifest: Value,
     pub tools: Vec<InstalledTool>,
+    pub schemas: Vec<Value>,
 }
 fn fail() -> ControlError {
     ControlError::new("INSTALLED_PACKAGE_INTEGRITY_MISMATCH")
@@ -133,6 +134,18 @@ impl InstalledPackage {
                 return Err(fail());
             }
         }
+        // Only published, integrity-verified schemas from this package belong
+        // in a task role. Other installed package versions remain host metadata.
+        let schemas = manifest["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let path = confined(&root, Path::new(string(r, "uri")?))?;
+                serde_json::from_slice(&std::fs::read(path).map_err(|_| fail())?)
+                    .map_err(|_| fail())
+            })
+            .collect::<Result<Vec<Value>>>()?;
         let mut tools = vec![];
         for tool in manifest["provided_tools"].as_array().unwrap() {
             let r = &tool["input_schema"];
@@ -158,8 +171,28 @@ impl InstalledPackage {
             location: self.clone(),
             manifest,
             tools,
+            schemas,
         })
     }
+}
+
+/// Reuse the complete verified publication schemas of the selected dataset,
+/// Agent and tool packages. Deduplicate shared publications, never all installs.
+pub fn role_schemas<'a>(
+    packages: impl IntoIterator<Item = &'a VerifiedPackage>,
+) -> Result<Vec<Value>> {
+    let mut schemas = BTreeMap::new();
+    for package in packages {
+        for schema in &package.schemas {
+            let id = string(schema, "$id")?.to_owned();
+            if let Some(existing) = schemas.insert(id, schema.clone())
+                && existing != *schema
+            {
+                return Err(ControlError::new("SCHEMA_VERSION_CONFLICT"));
+            }
+        }
+    }
+    Ok(schemas.into_values().collect())
 }
 
 pub fn verified_packages(
@@ -193,9 +226,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("package");
         std::fs::create_dir_all(directory.join("schemas")).unwrap();
-        let mut manifest: Value = serde_json::from_slice(
-            &std::fs::read(fixture.join("manifest.json")).unwrap(),
-        ).unwrap();
+        let mut manifest: Value =
+            serde_json::from_slice(&std::fs::read(fixture.join("manifest.json")).unwrap()).unwrap();
         for reference in manifest["schemas"].as_array_mut().unwrap() {
             let bytes = std::fs::read(fixture.join(reference["uri"].as_str().unwrap())).unwrap();
             std::fs::write(directory.join(reference["uri"].as_str().unwrap()), &bytes).unwrap();
@@ -210,7 +242,9 @@ mod tests {
         };
         std::thread::scope(|scope| {
             for _ in 0..8 {
-                scope.spawn(|| { package.verify(root.path()).unwrap(); });
+                scope.spawn(|| {
+                    package.verify(root.path()).unwrap();
+                });
             }
         });
         let artifact = directory.join(manifest["schemas"][0]["uri"].as_str().unwrap());
@@ -218,12 +252,28 @@ mod tests {
         let mut changed = original.clone();
         changed[0] ^= 1;
         std::fs::write(&artifact, changed).unwrap();
-        assert_eq!(package.verify(root.path()).err().unwrap().code, "INSTALLED_PACKAGE_INTEGRITY_MISMATCH");
+        assert_eq!(
+            package.verify(root.path()).err().unwrap().code,
+            "INSTALLED_PACKAGE_INTEGRITY_MISMATCH"
+        );
         std::fs::write(&artifact, original).unwrap();
-        package.verify(root.path()).unwrap();
+        let verified = package.verify(root.path()).unwrap();
+        let selected = role_schemas([&verified, &verified]).unwrap();
+        assert!(!selected.is_empty());
+        assert_eq!(selected.len(), verified.schemas.len());
+        let mut registry = ContractSchema::bundled();
+        for extension in selected {
+            registry.register_extension(extension).unwrap();
+        }
+        registry
+            .validate("PackageManifest", &verified.manifest)
+            .unwrap();
         manifest["internet_access"] = json!("invalid");
         package.component["digest"] = json!(digest(&manifest).unwrap());
         std::fs::write(directory.join("manifest.json"), manifest.to_string()).unwrap();
-        assert_eq!(package.verify(root.path()).err().unwrap().code, "INVALID_CONTRACT:PackageManifest");
+        assert_eq!(
+            package.verify(root.path()).err().unwrap().code,
+            "INVALID_CONTRACT:PackageManifest"
+        );
     }
 }
