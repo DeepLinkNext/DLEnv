@@ -65,6 +65,42 @@ class ModelGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def invoke(self):
         return await asyncio.to_thread(self.provider.generate, self.command)
 
+    async def _assert_transport_disconnect_is_not_retried(self, response):
+        requests = []
+
+        async def disconnected_peer(reader, writer):
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                length = next(int(line.split(b":", 1)[1]) for line in headers.split(b"\r\n")
+                              if line.lower().startswith(b"content-length:"))
+                await reader.readexactly(length)
+                requests.append(True)
+                if response is not None:
+                    writer.write(response)
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(disconnected_peer, "127.0.0.1", 0)
+        self.command["model"]["endpoint"] = "http://127.0.0.1:" + str(server.sockets[0].getsockname()[1])
+        try:
+            with self.assertRaises(RpcError) as failure:
+                await self.invoke()
+            self.assertEqual(failure.exception.code, "MODEL_TRANSPORT_ERROR")
+            self.assertEqual(requests, [True])
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    async def test_peer_closes_after_request_without_a_response(self):
+        await self._assert_transport_disconnect_is_not_retried(None)
+
+    async def test_truncated_http_response_is_a_transport_failure(self):
+        await self._assert_transport_disconnect_is_not_retried(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nprivate-partial"
+        )
+
     async def test_failure_diagnostics_exclude_request_response_and_exception_payload(self):
         async def private_failure(request):
             raise ValueError("PRIVATE_MODEL_PAYLOAD_SHOULD_NOT_BE_LOGGED")

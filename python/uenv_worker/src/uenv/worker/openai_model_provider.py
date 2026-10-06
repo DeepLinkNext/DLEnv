@@ -9,6 +9,7 @@ import time
 from copy import deepcopy
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
+from http.client import HTTPException
 
 from uenv.sdk.content import text_content
 from uenv.sdk.tls import context as tls_context
@@ -101,6 +102,11 @@ class OpenAIModelProvider:
                 context=tls_context(),
             ) as response:
                 raw = response.read(8 * 1024 * 1024 + 1)
+                # A bounded HTTPResponse.read can return a truncated body
+                # without raising IncompleteRead. Check framing before JSON.
+                remaining = getattr(response, "length", None)
+                if type(remaining) is int and remaining > 0 and len(raw) <= 8 * 1024 * 1024:
+                    raise RpcError("MODEL_TRANSPORT_ERROR") from None
         except HTTPError as error:
             status = error.code
             try:
@@ -121,7 +127,7 @@ class OpenAIModelProvider:
             raise RpcError(f"MODEL_HTTP_ERROR_{status}") from None
         except TimeoutError:
             raise RpcError("MODEL_REQUEST_TIMEOUT") from None
-        except URLError:
+        except (URLError, HTTPException):
             raise RpcError("MODEL_TRANSPORT_ERROR") from None
         if len(raw) > 8 * 1024 * 1024:
             raise RpcError("MODEL_RESPONSE_LIMIT")
