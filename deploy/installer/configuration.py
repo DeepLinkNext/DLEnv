@@ -10,7 +10,7 @@ def configuration_changes(before, after):
     mutable = {
         "server": [("queue_capacity",)],
         "worker": [("components",), ("capacity",), ("capabilities",), ("resource_capacity",),
-                   ("runtime", "model_credentials_file")],
+                   ("runtime", "model_credentials_file"), ("runtime", "preparation")],
         "hub": [("rate_limit",), ("cors",), ("database", "max_connections")],
     }
     changed = []

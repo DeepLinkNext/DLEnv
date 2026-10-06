@@ -1,0 +1,20 @@
+[Unit]
+Description=UEnv image registry (CNCF Distribution)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=uenv-registry
+Group=uenv-registry
+UMask=0077
+StateDirectory=uenv-registry
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/uenv-registry
+ExecStart=/opt/distribution/bin/registry serve /etc/uenv-registry/registry.yaml
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

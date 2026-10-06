@@ -143,8 +143,9 @@ def prepare_dataset_directory(hub, directory, component, destination, *, environ
     return [str(i) for i in range(len(partitions))]
 
 
-def publish_prepared_directory(hub, directory, component):
+def publish_prepared_directory(hub, directory, component, *, image_concurrency=4):
     """Retry publication of complete immutable partition bundles, including partial success."""
+    _validate_image_concurrency(image_concurrency)
     root = Path(directory)
     bundles = sorted(root.iterdir(), key=lambda p: int(p.name) if p.name.isdecimal() else -1)
     if not bundles or any(not p.name.isdecimal() or not p.is_dir() or p.is_symlink() for p in bundles):
@@ -153,16 +154,17 @@ def publish_prepared_directory(hub, directory, component):
     if any(release["manifest"]["dataset_package"] != component for release in releases):
         raise ValueError("DATASET_PACKAGE_MISMATCH")
     hub.declare_data_publication(component, [release["manifest"]["dataset"] for release in releases])
-    return [_publish_dataset_release(hub, bundle, release, publish_code=False)
+    return [_publish_dataset_release(hub, bundle, release, publish_code=False, image_concurrency=image_concurrency)
             for bundle, release in zip(bundles, releases)]
 
 
-def publish_dataset_directory(hub, directory, component):
+def publish_dataset_directory(hub, directory, component, *, image_concurrency=4):
     """Publish data with existing Hub code, without requiring or rebuilding its source."""
+    _validate_image_concurrency(image_concurrency)
     with tempfile.TemporaryDirectory(prefix="uenv-data-") as temporary:
         prepared = Path(temporary) / "data"
         prepare_dataset_directory(hub, directory, component, prepared)
-        return publish_prepared_directory(hub, prepared, component)
+        return publish_prepared_directory(hub, prepared, component, image_concurrency=image_concurrency)
 
 
 def build_dataset_release(
@@ -347,7 +349,52 @@ def publish_dataset_release(hub, directory):
     return _publish_dataset_release(hub, root, release)
 
 
-def _publish_dataset_release(hub, root, release, *, publish_code=True):
+def _validate_image_concurrency(value):
+    if type(value) is not int or not 1 <= value <= 16:
+        raise ValueError("image_concurrency must be in 1..16")
+
+
+def _prepare_images(hub, required, mirrored, concurrency):
+    """Bound work at the public Hub boundary; Hub owns durable mirror identity.
+
+    No local mirror journal or automatic retry: a failed publication is retried
+    from its immutable bundle, and Hub reuses already verified mappings.
+    """
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+    _validate_image_concurrency(concurrency)
+    pending = iter(image for image in required if image not in mirrored)
+    def prepare(image):
+        print(f"Preparing image at Hub: {image}", file=sys.stderr)
+        resource = hub.import_image(image)
+        SchemaRegistry.bundled().validate("DatasetImage", resource)
+        if resource["image"] != image:
+            raise ValueError("HUB_IMAGE_IDENTITY_MISMATCH")
+        return resource
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        active = {}
+        def advance():
+            image = next(pending, None)
+            if image is not None:
+                active[pool.submit(prepare, image)] = image
+        for _ in range(concurrency):
+            advance()
+        try:
+            while active:
+                done, _ = wait(active, return_when=FIRST_COMPLETED)
+                # Resolve all completed calls before scheduling any new work.
+                completed = [(future, future.result()) for future in done]
+                for future, resource in completed:
+                    mirrored[active.pop(future)] = resource
+                for _ in completed:
+                    advance()
+        except BaseException:
+            for future in active:
+                future.cancel()
+            raise
+
+
+def _publish_dataset_release(hub, root, release, *, publish_code=True, image_concurrency=4):
+    _validate_image_concurrency(image_concurrency)
     manifest = release["manifest"]
     component = manifest["dataset_package"]
     if publish_code:
@@ -363,14 +410,7 @@ def _publish_dataset_release(hub, root, release, *, publish_code=True):
     manifest = deepcopy(manifest)
     required = sorted({entry["runtime"]["image"] for entry in release["execution_index"]["samples"] if "runtime" in entry})
     mirrored = {entry["image"]: entry for entry in manifest.get("images", [])}
-    for image in required:
-        if image not in mirrored:
-            print(f"Preparing image at Hub: {image}", file=sys.stderr)
-            resource = hub.import_image(image)
-            SchemaRegistry.bundled().validate("DatasetImage", resource)
-            if resource["image"] != image:
-                raise ValueError("HUB_IMAGE_IDENTITY_MISMATCH")
-            mirrored[image] = resource
+    _prepare_images(hub, required, mirrored, image_concurrency)
     if required:
         if set(mirrored) != set(required):
             raise ValueError("DATASET_IMAGE_COVERAGE_MISMATCH")

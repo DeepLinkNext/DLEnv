@@ -91,6 +91,7 @@ class ReleaseVerification(unittest.TestCase):
                 (root / name).mkdir(parents=True)
             (root / "docs/development").mkdir(parents=True)
             (root / "docs/development/unified_migration.md").write_text("Release documentation")
+            shutil.copy2(ROOT / "docs/development/operational_entrypoints.md", root / "docs/development/operational_entrypoints.md")
             shutil.copytree(ROOT / "docs/user", root / "docs/user")
             shutil.copy2(ROOT / "install.sh", root / "install.sh")
             package = root / "packages/datasets/gsm8k"
@@ -128,6 +129,9 @@ class ReleaseVerification(unittest.TestCase):
                 for source in (ROOT / "docs/user").rglob("*"):
                     if source.is_file():
                         self.assertEqual(files[source.relative_to(ROOT).as_posix()].read_bytes(), source.read_bytes())
+                for name in ("docs/development/operational_entrypoints.md",
+                             "deploy/systemd/uenv-web.service", "deploy/systemd/uenv-registry.service"):
+                    self.assertEqual(files[name].read_bytes(), (ROOT / name).read_bytes())
                 # Compare the clean snapshot, not caches left by earlier tests.
                 for source in (root / "examples/tutorial_qa").rglob("*"):
                     if source.is_file():

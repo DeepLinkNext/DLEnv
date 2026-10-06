@@ -70,3 +70,11 @@ Worker 从已安装的数据发布和工具声明中收集全部必需镜像，�
 代码发布与数据发布分别执行。Hub 通过 Skopeo 把固定镜像及其层同步到内部 Registry，保存相同摘要的镜像映射；Worker 按映射直接 pull。Hub 需要 Skopeo、仓库访问权限及目标 Registry，无需 Docker socket。Registry 与 Worker 引擎存储分别核算。不需要容器的数据集无需声明镜像。
 
 配置字段与维护步骤见[部署配置](../docs/user/02-安装部署与环境准备/2.5-部署配置.md)。
+
+## 常驻控制台与外部 Registry
+
+控制台复用发行包的 `current/bin/uenv-web`，提供 [systemd 模板](systemd/uenv-web.service)；服务账号、客户端连接、管理配置和持久状态目录由管理员配置；配置只允许服务账号读取，凭据不入库，旧控制台不得同时访问同一状态目录。不在日期命名的目录中另装 Bridge，或用临时 Python 进程作为长期服务所有者。
+
+Registry 是外部 CNCF Distribution 服务，并非新的 UEnv 调度角色。提供 [Registry 服务模板](systemd/uenv-registry.service) 和 [配置模板](config/registry.yaml)。管理员安装并校验第三方程序，配置证书、认证、数据目录及服务账号；现有 UEnv 安装器不自动接管共享 Registry。不得从生产服务覆盖配置反向生成另一套安装器状态。
+
+现有服务的归并顺序、运行中脚本的退出条件见 [运维入口归并](../docs/development/operational_entrypoints.md)。

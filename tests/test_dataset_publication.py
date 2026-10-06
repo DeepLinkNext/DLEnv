@@ -1,6 +1,7 @@
 from jsonschema.exceptions import ValidationError
 """Publication boundary tests: real bundles and wheels, an in-memory Hub."""
 from argparse import Namespace
+from contextlib import redirect_stdout
 from copy import deepcopy
 import hashlib
 import importlib.util
@@ -368,6 +369,92 @@ class RegistryImagePreparationTests(unittest.TestCase):
             with patch("sys.stdin",io.StringIO(json.dumps(request))),patch("sys.stdout",output):component_registry.main()
             self.assertEqual(json.loads(output.getvalue())["images"],[])
             self.assertFalse((Path(directory)/"resources").exists())
+
+class PublicationEntrypointTests(unittest.TestCase):
+    def test_cli_prepared_publication_does_not_normalize_or_rebuild(self):
+        from uenv.bridge.commands import main
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temporary:
+            component = Path(temporary) / "code.json"
+            component.write_text(json.dumps({"id": "datasets/demo"}))
+            settings = SimpleNamespace(hub="http://hub:19120")
+            with patch("uenv.bridge.commands.load_client_settings", return_value=settings), \
+                 patch("uenv.sdk.hub.HubClient") as hub, \
+                 patch("uenv.sdk.data_publication.publish_prepared_directory", return_value=[]) as publish, \
+                 patch("uenv.sdk.data_publication.publish_dataset_directory") as raw, \
+                 redirect_stdout(io.StringIO()):
+                main(["data", "publish", temporary, "--package", str(component), "--prepared", "--image-concurrency", "16"])
+                publish.assert_called_once_with(hub.return_value, Path(temporary), {"id":"datasets/demo"}, image_concurrency=16)
+                raw.assert_not_called()
+
+    def test_cli_prepare_uses_sdk_and_does_not_publish(self):
+        from uenv.bridge.commands import main
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temporary:
+            component = Path(temporary) / "code.json"; component.write_text("{}")
+            with patch("uenv.bridge.commands.load_client_settings", return_value=SimpleNamespace(hub="http://hub:19120")), \
+                 patch("uenv.sdk.hub.HubClient") as hub, \
+                 patch("uenv.sdk.data_publication.prepare_dataset_directory", return_value=["0"]) as prepare, \
+                 patch("uenv.sdk.data_publication.publish_prepared_directory") as publish, \
+                 redirect_stdout(io.StringIO()):
+                main(["data", "prepare", temporary, "--package", str(component), "--output", str(Path(temporary)/"prepared")])
+                prepare.assert_called_once_with(hub.return_value, Path(temporary), {}, Path(temporary)/"prepared")
+                publish.assert_not_called()
+
+    def test_concurrent_image_preparation_has_bounded_parallelism(self):
+        from uenv.sdk.data_publication import _prepare_images
+        from threading import Barrier, Lock
+        from types import SimpleNamespace
+        barrier, lock = Barrier(2, timeout=5), Lock()
+        active, maximum, calls = 0, 0, []
+        images = ["origin/task@sha256:" + str(i)*64 for i in range(1, 5)]
+        def import_image(image):
+            nonlocal active, maximum
+            with lock:
+                calls.append(image); active += 1; maximum = max(maximum, active)
+            barrier.wait()
+            with lock: active -= 1
+            return {"image":image, "registry_image":image.replace("origin/task", "registry/uenv/task"), "platform":"linux/amd64"}
+        mirrored = {}
+        _prepare_images(SimpleNamespace(import_image=import_image), images, mirrored, 2)
+        self.assertEqual(maximum, 2)
+        self.assertCountEqual(calls, images)
+        self.assertEqual(set(mirrored), set(images))
+
+    def test_image_failure_does_not_dispatch_the_remaining_queue(self):
+        from uenv.sdk.data_publication import _prepare_images
+        from types import SimpleNamespace
+        calls = []
+        def fail(image):
+            calls.append(image); raise RuntimeError("mirror unavailable")
+        with self.assertRaisesRegex(RuntimeError, "mirror unavailable"):
+            _prepare_images(SimpleNamespace(import_image=fail), ["first", "second", "third"], {}, 1)
+        self.assertEqual(calls, ["first"])
+
+    def test_invalid_concurrency_has_no_publication_side_effects(self):
+        from uenv.sdk.data_publication import publish_prepared_directory
+        from unittest.mock import Mock
+        for value in (True, 0, 17, 1.5):
+            hub = Mock()
+            with self.assertRaisesRegex(ValueError, "image_concurrency"):
+                publish_prepared_directory(hub, "/does-not-exist", {}, image_concurrency=value)
+            self.assertEqual(hub.mock_calls, [])
+
+    def test_training_status_and_stop_use_the_same_management_endpoint(self):
+        from uenv.bridge.commands import main
+        from types import SimpleNamespace
+        settings = SimpleNamespace(management="http://gateway:8090", management_token_file=None)
+        with patch("uenv.bridge.commands.load_client_settings", return_value=settings), \
+             patch("uenv.bridge.management_gateway.ManagementGatewayClient") as manager, \
+             redirect_stdout(io.StringIO()):
+            manager.return_value.request.return_value = {}
+            main(["training", "status", "--id", "job/one"])
+            manager.return_value.request.assert_called_once_with("/trainings/job%2Fone")
+            manager.return_value.request.reset_mock()
+            main(["training", "stop", "--id", "job", "--no-cancel-sampling"])
+            manager.return_value.request.assert_called_once_with("/trainings/job/stop", {"cancel_sampling":False})
+            manager.return_value.create_training.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

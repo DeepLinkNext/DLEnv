@@ -34,6 +34,12 @@ def main(argv=None):
     start.add_argument("--trainer", required=True, type=Path)
     start.add_argument("--mode", choices=["sync", "async"], default="sync")
     start.add_argument("--name", default="")
+    for action in ("status", "stop"):
+        command = training_ops.add_parser(action, help="Use the existing managed training API")
+        command.add_argument("--id", required=True)
+        if action == "stop":
+            command.add_argument("--cancel-sampling", action=argparse.BooleanOptionalAction, default=True,
+                                 help="Also cancel unfinished sampling runs (default true)")
     migrate = training_ops.add_parser("migrate", help="Verify a completed historical training and its sampling links")
     migrate.add_argument("--id", required=True)
     migrate.add_argument("--apply", action="store_true", help="Apply verified associations; default is read-only preview")
@@ -114,10 +120,16 @@ def main(argv=None):
     data_build.add_argument("--artifact", action="append", default=[], type=Path)
     data_build.add_argument("--output", required=True, type=Path)
 
+    data_prepare = data_operations.add_parser("prepare", help="Prepare immutable data partitions for resumable publication")
+    data_prepare.add_argument("directory", type=Path)
+    data_prepare.add_argument("--package", required=True, type=Path)
+    data_prepare.add_argument("--output", required=True, type=Path)
     data_resolve = data_operations.add_parser("resolve", help="Export a fixed data snapshot for installation")
     data_resolve.add_argument("--dataset", required=True, type=Path)
     data_publish = data_operations.add_parser("publish")
-    data_publish.add_argument("directory", type=Path, help="Data directory containing dataset.yaml")
+    data_publish.add_argument("directory", type=Path, help="Data directory, or immutable partitions with --prepared")
+    data_publish.add_argument("--prepared", action="store_true", help="Publish the unchanged output of data prepare without rerunning the Adapter")
+    data_publish.add_argument("--image-concurrency", type=int, default=4, help="Concurrent Hub image preparations (1..16, default 4)")
     data_publish.add_argument(
         "--package",
         required=True,
@@ -147,7 +159,7 @@ def main(argv=None):
         command.add_argument("--offset", type=int, default=0)
         command.add_argument("--limit", type=int, default=100)
         command.add_argument("--json", action="store_true", help="输出结构化 JSON")
-    for command in (browse, info, preview, data_publish, data_fetch, prefetch, data_resolve):
+    for command in (browse, info, preview, data_prepare, data_publish, data_fetch, prefetch, data_resolve):
         command.add_argument(
             "--hub",
             default=None,
@@ -155,16 +167,23 @@ def main(argv=None):
         )
     args = parser.parse_args(argv)
     args.config = selected.config
+    if args.command == "data" and args.operation == "publish" and not 1 <= args.image_concurrency <= 16:
+        parser.error("--image-concurrency must be in 1..16")
     if args.command == "training":
-        if args.operation in {"start", "migrate"}:
+        if args.operation in {"start", "migrate", "status", "stop"}:
             from .management_gateway import ManagementGatewayClient
             from uenv.sdk.package_loader import load_yaml
             connection = load_client_settings(args.config)
             manager = ManagementGatewayClient(connection.management, token_file=connection.management_token_file)
             if args.operation == "migrate":
                 result = manager.request("/management/migrate-training", {"training_id": args.id, "apply": args.apply})
-            else:
+            elif args.operation == "start":
                 result = manager.create_training(args.id, load_yaml(args.run), load_yaml(args.trainer), mode=args.mode, name=args.name)
+            else:
+                from urllib.parse import quote
+                path = "/trainings/" + quote(args.id, safe="")
+                result = manager.request(path) if args.operation == "status" else manager.request(
+                    path + "/stop", {"cancel_sampling": args.cancel_sampling})
             print(json.dumps(result, ensure_ascii=False))
             return 0
         from .training_data import prepare_training
@@ -288,10 +307,17 @@ def main(argv=None):
         if args.operation == "resolve":
             print(json.dumps(hub.dataset_release(load_yaml(args.dataset)), ensure_ascii=False))
             return
-        if args.operation == "publish":
-            from uenv.sdk.data_publication import publish_dataset_directory
+        if args.operation == "prepare":
+            from uenv.sdk.data_publication import prepare_dataset_directory
             component = json.loads(args.package.read_text(encoding="utf-8"))
-            result = publish_dataset_directory(hub, args.directory, component)
+            partitions = prepare_dataset_directory(hub, args.directory, component, args.output)
+            print(json.dumps({"directory": str(args.output), "partitions": partitions}, ensure_ascii=False))
+            return
+        if args.operation == "publish":
+            from uenv.sdk.data_publication import publish_dataset_directory, publish_prepared_directory
+            component = json.loads(args.package.read_text(encoding="utf-8"))
+            publish_data = publish_prepared_directory if args.prepared else publish_dataset_directory
+            result = publish_data(hub, args.directory, component, image_concurrency=args.image_concurrency)
             print(json.dumps(result, ensure_ascii=False))
             return
         elif args.operation == "prefetch":

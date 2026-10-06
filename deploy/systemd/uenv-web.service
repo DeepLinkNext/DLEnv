@@ -1,0 +1,21 @@
+[Unit]
+Description=UEnv Console and managed task gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=uenv-console
+Group=uenv-console
+WorkingDirectory=/opt/uenv
+UMask=0077
+StateDirectory=uenv-console
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/uenv-console/service.env
+ExecStart=/opt/uenv/current/bin/uenv-web --config /etc/uenv-console/client.yaml --console-config /etc/uenv-console/console.yaml --state-dir /var/lib/uenv-console --listen 127.0.0.1 --port 8090
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

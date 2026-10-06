@@ -33,7 +33,7 @@ class ConfigurationUpdateTests(unittest.TestCase):
         self.events = []
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        for name, replacement in {"check_units": lambda s: None, "active": lambda u: True, "configuration_settings": lambda *a: None,
+        for name, replacement in {"check_units": lambda s: None, "active": lambda u: True, "configuration_settings": lambda release, home, settings: settings.update(worker_preparation_timeout_ms=21600000),
                                   "check_roles": lambda *a: {"ready": True}, "role_environment": lambda *a: {},
                                   "run": lambda command, **kw: self.events.append(list(map(str,command)))}.items():
             self.stack.enter_context(patch.object(deploy, name, replacement))
@@ -55,6 +55,14 @@ class ConfigurationUpdateTests(unittest.TestCase):
         deploy.check_configuration(state)
         self.assertNotIn("configuration_update", state)
         self.assertTrue((self.home / "credentials/model-credentials.json").is_file())
+
+    def test_image_preparation_tuning_uses_existing_configuration_transaction(self):
+        desired = deepcopy(self.before)
+        desired["worker"]["runtime"]["preparation"] = {"concurrency":16, "image_timeout_ms":600000, "total_timeout_ms":21600000}
+        self.update(desired)
+        self.assertEqual([e for e in self.events if e[0] == "systemctl"], [["systemctl","stop","worker"],["systemctl","start","worker"]])
+        self.assertEqual(yaml.safe_load((self.home / "config/worker.yaml").read_text()), desired["worker"])
+        deploy.check_configuration(deploy.read(self.home / "deployment-state.json"))
 
     def test_hub_change_keeps_other_services_running(self):
         desired = deepcopy(self.before); desired["hub"]["database"]["max_connections"] = 32

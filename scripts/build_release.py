@@ -248,6 +248,11 @@ def main(argv=None):
             ROOT / "docs/development/unified_migration.md",
             stage / "docs/unified_migration.md",
         )
+        (stage / "docs/development").mkdir()
+        shutil.copy2(
+            ROOT / "docs/development/operational_entrypoints.md",
+            stage / "docs/development/operational_entrypoints.md",
+        )
         if args.deployment:
             from build_deployment import build_defaults
             build_defaults(ROOT, stage, args.python_archive, args.python_sha256,
