@@ -85,6 +85,8 @@ fn insert_component(
             tool,
 
             requires_internet_access: false,
+
+            requires_scoring_internet_access: false,
             supports_internet_access: true,
         })
         .unwrap();
@@ -106,6 +108,16 @@ fn catalog_rejects_a_conflicting_requested_digest() {
         "uenv://schemas/vnext/InstructionInput",
         None,
     );
+    let metadata = catalog.get(&json!({"id": "agents/example", "version": "1.0.0", "digest": format!("sha256:{}", "0".repeat(64))})).unwrap();
+    let mut legacy = serde_json::to_value(metadata).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("requires_scoring_internet_access");
+    let restored: ComponentMetadata = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(!restored.requires_scoring_internet_access);
+    assert_eq!(&restored, metadata);
+    assert_eq!(serde_json::to_value(&restored).unwrap(), legacy);
     let conflicting = json!({
         "id": "agents/example",
         "version": "1.0.0",
@@ -244,6 +256,8 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
 
                 requires_internet_access: package["internet_access"].as_bool().unwrap(),
 
+                requires_scoring_internet_access: false,
+
                 supports_internet_access: false,
             })
             .unwrap();
@@ -350,6 +364,77 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
         let mut expected_second = expected.clone();
         expected_second["episode_id"] = json!("second-episode");
         assert_eq!(second_plan, seal_plan(&expected_second).unwrap());
+        if name == "gsm8k" {
+            let identities = [
+                expected["dataset_package"].clone(),
+                expected["agent"]["implementation"].clone(),
+                expected["backend"]["implementation"].clone(),
+            ];
+            for task_network in [false, true] {
+                for scoring_network in [false, true] {
+                    let mut policies = ComponentCatalog::default();
+                    for identity in &identities {
+                        let mut metadata = catalog.get(identity).unwrap().clone();
+                        if identity == &expected["dataset_package"] {
+                            metadata.requires_internet_access = task_network;
+                            metadata.requires_scoring_internet_access = scoring_network;
+                        }
+                        policies.insert(metadata).unwrap();
+                    }
+                    let policy_resolver = PlanResolver {
+                        catalog: &policies,
+                        ..resolver
+                    };
+                    let locked = policy_resolver
+                        .resolve(episode, run, 1_800_000_000_000)
+                        .unwrap();
+                    assert_eq!(locked["internet_access"], task_network);
+                    assert_eq!(
+                        locked
+                            .get("scoring_internet_access")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        scoring_network
+                    );
+                    assert_eq!(
+                        strings(&locked, "required_capabilities").contains("internet_access.v1"),
+                        task_network || scoring_network
+                    );
+                    validate_execution_plan(&locked, &schema).unwrap();
+                    let retried = retry_execution_plan(&locked, &schema, 2).unwrap();
+                    assert_eq!(
+                        retried.get("scoring_internet_access"),
+                        locked.get("scoring_internet_access")
+                    );
+                    let unscored = policy_resolver
+                        .resolve(&source, &collection, 1_800_000_000_000)
+                        .unwrap();
+                    assert!(unscored.get("scoring_internet_access").is_none());
+                    assert_eq!(unscored["internet_access"], task_network);
+                    if scoring_network && !task_network {
+                        let mut offline = ComponentCatalog::default();
+                        for identity in &identities {
+                            let mut metadata = policies.get(identity).unwrap().clone();
+                            if identity == &expected["backend"]["implementation"] {
+                                metadata.supports_internet_access = false;
+                            }
+                            offline.insert(metadata).unwrap();
+                        }
+                        let offline_resolver = PlanResolver {
+                            catalog: &offline,
+                            ..policy_resolver
+                        };
+                        assert_eq!(
+                            offline_resolver
+                                .resolve(episode, run, 1_800_000_000_000)
+                                .unwrap_err()
+                                .code,
+                            "INTERNET_ACCESS_UNAVAILABLE"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -504,4 +589,24 @@ fn contract_is_the_only_wire_field_dictionary() {
             "success".to_owned(),
         ])
     );
+}
+
+#[test]
+fn users_cannot_override_package_scoring_network_policy() {
+    let schema = ContractSchema::bundled();
+    let baseline =
+        read(design_root().join("tests/fixtures/contracts/episodes/gsm8k/batch_request.json"));
+    for value in [json!(true), json!(false)] {
+        let mut batch = baseline.clone();
+        batch["run_spec"]["scoring_internet_access"] = value.clone();
+        assert_eq!(
+            validate_batch_submission(&batch, None, &schema)
+                .unwrap_err()
+                .code,
+            "UNKNOWN_FIELD:RunSpec.scoring_internet_access"
+        );
+        let mut batch = baseline.clone();
+        batch["run_spec"]["scoring"]["scoring_internet_access"] = value;
+        assert!(validate_batch_submission(&batch, None, &schema).is_err());
+    }
 }

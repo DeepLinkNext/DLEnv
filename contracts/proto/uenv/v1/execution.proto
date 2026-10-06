@@ -62,6 +62,7 @@ message ExecutionPlan {
   optional string preparation_key = 22 [json_name = "preparation_key", (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】Bridge 自动产生的可选资源就绪提示；Server 原样转发并与 Worker 就绪标识比较；不选择或覆盖运行配置，缺失只关闭就绪偏好\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}"];
   optional ResolvedDataset resolved_dataset = 23 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】resolved_dataset\"}"];
 
+  optional bool scoring_internet_access = 24 [json_name = "scoring_internet_access", (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】从已锁定数据集包读取的独立评分联网策略；缺失为 false，不由任务联网或 RunSpec 授予\"}"];
 }
 
 message DispatchRequest {

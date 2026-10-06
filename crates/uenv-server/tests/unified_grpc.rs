@@ -67,6 +67,8 @@ fn application(db: &Path) -> Arc<EpisodeApplication> {
                 tool: None,
 
                 requires_internet_access: false,
+
+                requires_scoring_internet_access: false,
                 supports_internet_access: false,
             })
             .unwrap();

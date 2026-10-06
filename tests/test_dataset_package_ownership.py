@@ -153,3 +153,71 @@ class DatasetPackageOwnership(unittest.TestCase):
                         test_id + "_extra PASSED", [test_id], [], parser=parser
                     )["success"]
                 )
+
+
+class ScoringNetworkContract(unittest.TestCase):
+    def test_declaration_is_typed_and_owned_only_by_dataset(self):
+        from copy import deepcopy
+        baseline = load_package(ROOT / "packages/datasets/gsm8k")["declaration"]
+        for value in (True, False):
+            declaration = deepcopy(baseline)
+            declaration["scoring_internet_access"] = value
+            validate_declaration(declaration)
+        for value in (1, "true", None, []):
+            declaration = deepcopy(baseline)
+            declaration["scoring_internet_access"] = value
+            with self.assertRaisesRegex(ValueError, "scoring_internet_access must be a boolean"):
+                validate_declaration(declaration)
+        declarations = [
+            deepcopy(load_package(ROOT / "packages/agents/plain_agent")["declaration"]),
+            {"id": "tools/example", "version": "1.0.0", "entrypoints": {"tools": "example.tools"}},
+        ]
+        for declaration in declarations:
+            validate_declaration(declaration)
+            declaration["scoring_internet_access"] = True
+            with self.assertRaisesRegex(ValueError, "belong to the dataset environment"):
+                validate_declaration(declaration)
+
+    def test_manifest_catalog_keeps_network_policies_independent(self):
+        from copy import deepcopy
+        from uenv.sdk.package_release import manifest_catalog
+        manifest = json.loads((ROOT / "tests/fixtures/contracts/packages/gsm8k/manifest.json").read_bytes())
+        original = deepcopy(manifest)
+        encoded = json.dumps(manifest, sort_keys=True)
+        registry = SchemaRegistry.bundled()
+        registry.validate("PackageManifest", manifest)
+        self.assertEqual(json.dumps(manifest, sort_keys=True), encoded)
+        self.assertNotIn("scoring_internet_access", manifest)
+        component = {"id": manifest["id"], "version": manifest["version"], "digest": "sha256:" + "0" * 64}
+        for task in (True, False):
+            for scoring in (True, False):
+                candidate = deepcopy(manifest)
+                candidate.update(internet_access=task, scoring_internet_access=scoring)
+                registry.validate("PackageManifest", candidate)
+                metadata = manifest_catalog(candidate, component, [])["components"][0]
+                self.assertEqual(metadata["requires_internet_access"], task)
+                self.assertEqual(metadata["requires_scoring_internet_access"], scoring)
+        metadata = manifest_catalog(manifest, component, [])["components"][0]
+        self.assertNotIn("requires_scoring_internet_access", metadata)
+        self.assertFalse(metadata.get("requires_scoring_internet_access", False))
+        self.assertEqual(manifest, original)
+        for value in ("true", 1, None):
+            candidate = deepcopy(manifest)
+            candidate["scoring_internet_access"] = value
+            with self.assertRaises(Exception):
+                registry.validate("PackageManifest", candidate)
+
+    def test_manifest_builder_preserves_absent_policy_for_old_packages(self):
+        from copy import deepcopy
+        from tempfile import TemporaryDirectory
+        from uenv.sdk.package_loader import build_manifest
+        package = load_package(ROOT / "packages/datasets/gsm8k")
+        with TemporaryDirectory() as directory:
+            baseline = build_manifest(package, Path(directory))
+            self.assertNotIn("scoring_internet_access", baseline)
+            for value in (True, False):
+                candidate = dict(package, declaration=deepcopy(package["declaration"]))
+                candidate["declaration"]["scoring_internet_access"] = value
+                manifest = build_manifest(candidate, Path(directory))
+                self.assertEqual(manifest.pop("scoring_internet_access"), value)
+                self.assertEqual(manifest, baseline)

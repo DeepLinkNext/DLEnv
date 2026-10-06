@@ -34,6 +34,7 @@ ALLOWED_DECLARATION_FIELDS = {
     "entrypoints",
     "models",
     "internet_access",
+    "scoring_internet_access",
     "required_capabilities",
     "runtime",
     "required_tool_names",
@@ -272,7 +273,7 @@ def validate_declaration(declaration: dict) -> None:
         raise ValueError("Unknown publication model roles")
     if role == "dataset" and "input" not in models:
         raise ValueError("package.yaml models.input is required")
-    if role != "dataset" and set(declaration) & {"internet_access", "runtime"}:
+    if role != "dataset" and set(declaration) & {"internet_access", "scoring_internet_access", "runtime"}:
         raise ValueError(
             "Runtime image and internet access belong to the dataset environment"
         )
@@ -280,6 +281,8 @@ def validate_declaration(declaration: dict) -> None:
     validate_runtime(declaration.get("runtime"))
     if type(declaration.get("internet_access", False)) is not bool:
         raise ValueError("internet_access must be a boolean")
+    if type(declaration.get("scoring_internet_access", False)) is not bool:
+        raise ValueError("scoring_internet_access must be a boolean")
     for field in ("required_capabilities", "required_tool_names"):
         values = declaration.get(field, [])
         if (
@@ -449,6 +452,8 @@ def build_manifest(package: dict, output: Path) -> dict:
     if package_role(declaration) == "dataset":
         manifest["task_schema"] = schema_ids["input"]
         manifest["internet_access"] = declaration.get("internet_access", False)
+        if "scoring_internet_access" in declaration:
+            manifest["scoring_internet_access"] = declaration["scoring_internet_access"]
     if package_role(declaration) == "agent":
         manifest["required_tool_names"] = declaration.get("required_tool_names", [])
     for name, definition in package.get("tools", {}).items():

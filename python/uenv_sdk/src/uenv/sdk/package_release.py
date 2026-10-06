@@ -471,7 +471,7 @@ def load_release(directory, component):
         "entrypoints": manifest["entrypoints"],
         "models": bindings,
     }
-    for key in ("required_tool_names", "runtime", "internet_access", "required_capabilities"):
+    for key in ("required_tool_names", "runtime", "internet_access", "scoring_internet_access", "required_capabilities"):
         if key in manifest:
             declaration[key] = deepcopy(manifest[key])
     # Zip import avoids running setup hooks or .pth files at Worker startup.
@@ -622,6 +622,8 @@ def manifest_catalog(manifest, component, schemas):
                 else [],
                 requires_internet_access=manifest["internet_access"],
             )
+        if "scoring_internet_access" in manifest:
+            metadata["requires_scoring_internet_access"] = manifest["scoring_internet_access"]
         components.append(metadata)
     for tool in manifest["provided_tools"]:
         metadata = entry(

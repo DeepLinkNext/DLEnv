@@ -23,7 +23,14 @@ pub struct ComponentMetadata {
     /// Tool execution metadata, independent of Agent transport (SDK or MCP).
     pub tool: Option<ToolMetadata>,
     pub requires_internet_access: bool,
+    /// Package-owned scoring policy, independent of task network access.
+    #[serde(default, skip_serializing_if = "scoring_network_disabled")]
+    pub requires_scoring_internet_access: bool,
     pub supports_internet_access: bool,
+}
+
+fn scoring_network_disabled(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

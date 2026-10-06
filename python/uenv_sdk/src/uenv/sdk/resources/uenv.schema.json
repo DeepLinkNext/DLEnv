@@ -1896,6 +1896,10 @@
         "resolved_dataset": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedDataset",
           "description": "【功能：固定数据发布与预热】resolved_dataset"
+        },
+        "scoring_internet_access": {
+          "type": "boolean",
+          "description": "【功能：Server 生成唯一执行计划】从已锁定数据集包读取的独立评分联网策略；缺失为 false，不由任务联网或 RunSpec 授予"
         }
       },
       "required": [
@@ -4037,6 +4041,11 @@
               },
               {
                 "required": [
+                  "scoring_internet_access"
+                ]
+              },
+              {
+                "required": [
                   "runtime"
                 ]
               }
@@ -4083,6 +4092,11 @@
               {
                 "required": [
                   "internet_access"
+                ]
+              },
+              {
+                "required": [
+                  "scoring_internet_access"
                 ]
               },
               {
@@ -4176,6 +4190,10 @@
           },
           "uniqueItems": true,
           "description": "【功能：组件包发布与安装】仅 Agent 包声明必须由 RunSpec.tools 选中的工具名；无要求时为空"
+        },
+        "scoring_internet_access": {
+          "type": "boolean",
+          "description": "【功能：组件包发布与安装】独立评分联网声明；缺失为 false，仅数据集包可声明；不授予任务联网，数据行与 RunSpec 不得覆盖"
         }
       },
       "required": [

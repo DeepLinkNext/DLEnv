@@ -201,6 +201,13 @@ impl PlanResolver<'_> {
             required.insert("internet_access.v1".to_owned());
         }
         let internet_access = required.contains("internet_access.v1");
+        // Derive task policy before adding the independent scoring capability.
+        let scoring_internet_access = run["scoring"]["enabled"] == true
+            && environment_metadata.requires_scoring_internet_access;
+        if scoring_internet_access {
+            required.insert("internet_access.v1".to_owned());
+            plan.insert("scoring_internet_access".to_owned(), Value::Bool(true));
+        }
         plan.insert("tools".to_owned(), Value::Array(resolved_tools));
 
         let backend = plan
@@ -208,7 +215,9 @@ impl PlanResolver<'_> {
             .and_then(|v| v.get("implementation"))
             .ok_or_else(|| ControlError::new("MISSING_RESOLVED_BACKEND"))?;
         let backend_metadata = self.catalog.get(backend)?;
-        if internet_access && !backend_metadata.supports_internet_access {
+        if (internet_access || scoring_internet_access)
+            && !backend_metadata.supports_internet_access
+        {
             return Err(ControlError::new("INTERNET_ACCESS_UNAVAILABLE"));
         }
         // Execution settings are forwarded unchanged. Resource interpretation
