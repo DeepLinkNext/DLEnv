@@ -196,8 +196,12 @@ def evaluation_plan(row):
                 "-v",
                 "-p",
                 "no:cacheprovider",
-                *tests,
             ]
+            if repo == "astropy/astropy":
+                # Upstream TEST_ASTROPY_PYTEST uses classic output. Pytest 3.3
+                # otherwise appends percentages that its official parser misses.
+                argv.extend(["-o", "console_output_style=classic"])
+            argv.extend(tests)
         if runner == "django":
             # Import the patched copy, and keep test labels in separate argv
             # entries: the complete suite can exceed Linux's single-arg limit.
