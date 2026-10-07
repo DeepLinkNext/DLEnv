@@ -8,15 +8,16 @@ from uenv.sdk.errors import RpcError
 
 
 def _answer(request, scorer):
+    """Preserve Git patch artifact bytes; only text submissions need encoding."""
     values = []
     for part in request.final_answer:
         if part["kind"] == "text":
-            values.append(part["text"])
+            values.append(part["text"].encode("utf-8"))
         elif part["kind"] == "artifact":
-            values.append(scorer.read_artifact(part["artifact"]).decode())
+            values.append(scorer.read_artifact(part["artifact"]))
         else:
             raise ValueError("TEST_EXECUTION_EXPECTS_TEXT_SUBMISSION")
-    return "\n".join(values)
+    return b"\n".join(values)
 
 
 def _error(code, report):
@@ -127,7 +128,7 @@ def _run_swe(request, scorer, sandbox, parser):
 
     patch = _answer(request, scorer)
     candidate = "/workspace/.uenv-candidate.patch"
-    sandbox.write_file(candidate, patch.encode())
+    sandbox.write_file(candidate, patch)
     if patch.strip() and not _apply_candidate_patch(run, git, candidate):
         return {
             "status": "ok",
