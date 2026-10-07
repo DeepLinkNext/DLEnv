@@ -22,6 +22,27 @@ packages/datasets/swe_pro/src/swe_pro/
 
 `models.py` 定义公开输入和评分材料的类型。本示例使用 PlainAgent 直接生成候选补丁，`tools: []`；若改用工作区工具或其他智能体，按实际组件配置工具。
 
+
+## 官方 V2 全集（642 题）
+
+V1 的默认命令和 731 题来源保持不变。V2 使用已发布的 `datasets/swe-pro` **1.0.3** 代码包；来源清单为 `source-v2.json`，固定官方提交及 Hugging Face revision。
+
+```bash
+python3 examples/datasets/download.py --name swe_pro --version v2 --output ./swe-pro-v2-data
+python3 examples/datasets/prepare_swe_source.py --name swe_pro --version v2 --raw ./swe-pro-v2-data --engine docker
+```
+
+准备入口校验原始 Parquet、6436 个官方材料文件和 SHA256SUMS 的完整 642 题集合。每个固定镜像读取实际 WorkingDir，再在无网络、只读容器中用 Git 核验该题 base_commit，完成后写入 `image-bindings.json` 和 `dataset.yaml`。不把 V2 Parquet 改写成 JSONL；原始 verifier、gold patch 和材料摘要由 V2 Adapter 再次核验。
+
+如果已经有 Hub 返回的 `DatasetImage` JSON 数组，可给同一准备命令添加 `--image-mappings /path/to/existing-mappings.json`。只接受原镜像与 registry_image 的 SHA-256 digest 一致、platform 为 linux/amd64 的记录；它只用于复用现有镜像进行仓库验证，不导入或复制镜像。数据分发仍由下列手册入口和 Hub 承担，Hub 会校验并复用目标仓库已有的 digest。
+
+```bash
+uenv data prepare --package /path/to/swe-pro-1.0.3-package --output ./swe-pro-v2-prepared --hub https://HUB_HOST:18099 ./swe-pro-v2-data
+uenv data publish --prepared ./swe-pro-v2-prepared --hub https://HUB_HOST:18099
+```
+
+路径和 Hub 地址替换为实际已安装包及服务。Agent 任务网络与评分网络分别由 V2 数据集声明控制；本示例的 V2 包允许官方评分阶段联网及挂载该题自身材料，Agent 不因此获得网络权限。
+
 ## 获取完整输入
 
 以下命令在发行包根目录运行：

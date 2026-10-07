@@ -12,13 +12,18 @@ import tempfile
 PRO_HELPER_SHA256 = "d1a858866dd2622c0e37986dd7b86698e5ea53546f30901d1bf0d6ba1b97384f"
 
 
-def image_name(name, task, pro_source=None):
+def image_name(name, task, pro_source=None, version="v1"):
     instance = task["sample_id"]
     if name in {"swe_lite", "swe_verified"}:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", instance):
             raise ValueError("Invalid official instance ID")
         # SWE-bench v4.1.0 TestSpec.instance_image_key uses _1776_ for remote images.
         return "swebench/sweb.eval.x86_64." + instance.lower().replace("__", "_1776_") + ":latest"
+    if name == "swe_pro" and version == "v2":
+        image = task["image"]
+        if not re.fullmatch(r"ghcr\.io/scaleapi/swe-bench_pro-v2@sha256:[0-9a-f]{64}", image):
+            raise ValueError("Expected the pinned official SWE-Pro V2 image")
+        return image
     if name != "swe_pro" or pro_source is None:
         raise ValueError("SWE-Pro requires --pro-source pointing to the pinned official checkout")
     helper = pro_source / "helper_code/image_uri.py"
@@ -43,7 +48,7 @@ def save_mapping(path, value):
         staged.replace(path)
 
 
-def prepare_images(name, tasks, output, engine, pro_source=None):
+def prepare_images(name, tasks, output, engine, pro_source=None, version="v1", image_mappings=None):
     if not tasks:
         raise ValueError("Expected a nonempty complete SWE source")
     sample_ids = [task["sample_id"] for task in tasks]
@@ -54,7 +59,7 @@ def prepare_images(name, tasks, output, engine, pro_source=None):
     if complete and (not isinstance(previous, dict) or set(previous) != set(sample_ids)):
         raise ValueError("Existing image mapping does not match the complete SWE source")
     progress = output.with_name(output.name + ".partial")
-    source = hashlib.sha256(json.dumps([name, tasks], sort_keys=True).encode()).hexdigest()
+    source = hashlib.sha256(json.dumps([name, tasks] if version == "v1" else [name, version, tasks], sort_keys=True).encode()).hexdigest()
     if not complete and progress.exists():
         record = json.loads(progress.read_bytes())
         if (not isinstance(record, dict) or set(record) != {"source", "images"}
@@ -62,11 +67,29 @@ def prepare_images(name, tasks, output, engine, pro_source=None):
                 or not set(record["images"]) <= set(sample_ids)):
             raise ValueError("Partial image mapping does not match the complete SWE source")
         previous = record["images"]
+    aliases = {}
+    for record in image_mappings or []:
+        if (not isinstance(record, dict) or set(record) != {"image", "registry_image", "platform"}
+                or record["platform"] != "linux/amd64"
+                or not all(isinstance(record[k], str) and re.fullmatch(r".+@sha256:[0-9a-f]{64}", record[k]) for k in ("image", "registry_image"))
+                or record["image"].rsplit("@", 1)[1] != record["registry_image"].rsplit("@", 1)[1]
+                or record["image"] in aliases):
+            raise ValueError("Invalid existing Hub DatasetImage mapping")
+        aliases[record["image"]] = record["registry_image"]
+    if version == "v2" and not set(aliases) <= {task["image"] for task in tasks}:
+        raise ValueError("Hub mappings contain another source image")
     mapping = {}
     for number, task in enumerate(tasks, 1):
-        image = image_name(name, task, pro_source)
-        repository = image.rsplit(":", 1)[0]
-        if task["sample_id"] not in previous:
+        image = image_name(name, task, pro_source, version)
+        repository = image.split("@", 1)[0] if "@" in image else image.rsplit(":", 1)[0]
+        if version == "v2":
+            fixed = image
+            if task["sample_id"] in previous:
+                saved = previous[task["sample_id"]]
+                if (not isinstance(saved, dict) or set(saved) != {"image", "repo_source_path"}
+                        or saved["image"] != fixed):
+                    raise ValueError("Existing V2 image mapping differs from pinned source")
+        elif task["sample_id"] not in previous:
             pull(engine, image)
             digests = json.loads(subprocess.check_output(
                 [engine, "image", "inspect", "--format", "{{json .RepoDigests}}", image], text=True))
@@ -84,20 +107,31 @@ def prepare_images(name, tasks, output, engine, pro_source=None):
                 raise ValueError("Existing image mapping uses another image repository")
         if not re.fullmatch(r".+@sha256:[0-9a-f]{64}", fixed):
             raise ValueError("Expected an immutable SHA-256 image digest")
-        if task["sample_id"] in previous:
-            available = subprocess.run([engine, "image", "inspect", fixed], capture_output=True, timeout=60)
+        probe_image = aliases.get(fixed, fixed)
+        if version == "v2" or task["sample_id"] in previous:
+            available = subprocess.run([engine, "image", "inspect", probe_image], capture_output=True, timeout=60)
             if available.returncode:
-                pull(engine, fixed)
+                pull(engine, probe_image)
         runtime = {"image": fixed}
         commit = task["base_commit"]
         if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", commit):
             raise ValueError("Expected an exact task commit")
         path = "/app" if name == "swe_pro" else "/testbed"
+        if version == "v2":
+            config = json.loads(subprocess.check_output(
+                [engine, "image", "inspect", "--format", "{{json .}}", probe_image], text=True, timeout=60))
+            path = config.get("Config", {}).get("WorkingDir")
+            if (config.get("Os") != "linux" or config.get("Architecture") != "amd64"
+                    or path not in {"/app", "/testbed"}):
+                raise ValueError("V2 image configuration does not identify a supported repository path")
+            if task["sample_id"] in previous and previous[task["sample_id"]]["repo_source_path"] != path:
+                raise ValueError("Existing V2 repository path differs from the actual image")
+            runtime["repo_source_path"] = path
         subprocess.run([
             engine, "run", "--rm", "--network", "none", "--read-only",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--pids-limit", "64", "--memory", "256m", "--entrypoint", "git",
-            runtime["image"], "-c", "safe.directory=" + path, "-C", path,
+            probe_image, "-c", "safe.directory=" + path, "-C", path,
             "cat-file", "-e", commit + "^{commit}",
         ], check=True, timeout=120)
         mapping[task["sample_id"]] = runtime
@@ -110,9 +144,12 @@ def prepare_images(name, tasks, output, engine, pro_source=None):
     progress.unlink(missing_ok=True)
 
 
-def prepare_raw(raw, name, engine):
+def prepare_raw(raw, name, engine, version="v1", image_mappings=None):
     """SWE-only source preparation; public publication remains dataset independent."""
-    spec = json.loads((Path(__file__).parent / name / "source.json").read_bytes())
+    if version not in {"v1", "v2"} or (version == "v2" and name != "swe_pro"):
+        raise ValueError("V2 is supported only for SWE-Pro")
+    filename = "source-v2.json" if version == "v2" else "source.json"
+    spec = json.loads((Path(__file__).parent / name / filename).read_bytes())
     records, tasks = {}, []
     for entry in spec["files"] + spec.get("companions", []):
         path = raw / entry["path"]
@@ -133,18 +170,44 @@ def prepare_raw(raw, name, engine):
             raise ValueError("Incomplete official source: " + str(path))
         records[entry["path"]] = rows
         tasks.extend({"sample_id": row["instance_id"], "repo": row["repo"], "base_commit": row["base_commit"]} for row in rows)
+    if version == "v2":
+        names = [line.split(maxsplit=1)[1].strip().removeprefix("./")
+                 for line in (raw / "official/v2/SHA256SUMS").read_text().splitlines()]
+        ids = {name.split("/")[1] for name in names if name.startswith("tasks/")}
+        if (len(ids) != 642 or set(spec["images"]) != ids
+                or len(tasks) != 642 or {task["sample_id"] for task in tasks} != ids):
+            raise ValueError("SWE-Pro V2 requires the complete official 642-task source")
+        for task in tasks:
+            task["image"] = spec["images"][task["sample_id"]]
     mapping_path = raw / "uenv-images.json"
-    prepare_images(name, tasks, mapping_path, engine, raw / "official-image-helper" if name == "swe_pro" else None)
+    prepare_images(name, tasks, mapping_path, engine,
+                   raw / "official-image-helper" if name == "swe_pro" else None,
+                   version, image_mappings)
     mapping = json.loads(mapping_path.read_bytes())
     # Stage every split first. A write failure leaves the current declaration and
     # completed files intact; the verified image mapping can be reused on retry.
     with tempfile.TemporaryDirectory(prefix=".uenv-swe-", dir=raw) as temporary:
         staged_root = Path(temporary)
         publications, outputs = [], []
+        if version == "v2":
+            bindings = {"source_commit": spec["source_commit"], "dataset_revision": spec["dataset_revision"],
+                        "tasks": {task["sample_id"]: {**mapping[task["sample_id"]],
+                                  "repo": task["repo"], "base_commit": task["base_commit"]} for task in tasks}}
+            bound = staged_root / "image-bindings.json"
+            bound.write_text(json.dumps(bindings, indent=2) + "\n", encoding="utf-8")
+            target = raw / bound.name
+            if target.exists() and target.read_bytes() != bound.read_bytes():
+                raise ValueError("Existing V2 image bindings differ; choose a new directory")
+            outputs.append((bound, target))
         for partition, info in spec["splits"].items():
             files = []
             for entry in spec["files"]:
                 if entry.get("partition") != partition:
+                    continue
+                if version == "v2":
+                    # The published V2 Adapter verifies the original Parquet and
+                    # enriches it with original verifier files and image bindings.
+                    files.append(entry["path"])
                     continue
                 relative = Path(entry["path"]).with_suffix(".prepared.jsonl")
                 destination = staged_root / relative
@@ -180,5 +243,8 @@ if __name__ == "__main__":
     parser.add_argument("--raw", required=True, type=Path)
     parser.add_argument("--name", required=True, choices=["swe_lite", "swe_verified", "swe_pro"])
     parser.add_argument("--engine", choices=["docker", "podman"], default="docker")
+    parser.add_argument("--version", choices=["v1", "v2"], default="v1", help="SWE-Pro source version; other datasets retain v1")
+    parser.add_argument("--image-mappings", type=Path, help="Existing Hub DatasetImage JSON array; reuse matching registry images for source verification")
     args = parser.parse_args()
-    prepare_raw(args.raw, args.name, args.engine)
+    mappings = json.loads(args.image_mappings.read_bytes()) if args.image_mappings else None
+    prepare_raw(args.raw, args.name, args.engine, args.version, mappings)
