@@ -1,5 +1,5 @@
 id: datasets/swe-verified
-version: 1.0.17
+version: 1.0.18
 entrypoints:
   dataset_adapter: swe_verified.dataset_adapter:SweVerifiedAdapter
   environment: swe_verified.environment:SweVerifiedEnvironment

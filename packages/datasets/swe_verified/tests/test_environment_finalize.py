@@ -21,7 +21,7 @@ class FinalizeSubmissionTests(unittest.TestCase):
         self.assertIs(actual, answer)
         export.assert_not_called()
         scorer = MagicMock(); scorer.read_artifact.return_value = b"diff --git a/file b/file\n"
-        self.assertEqual(_answer(SimpleNamespace(final_answer=actual), scorer), "diff --git a/file b/file\n")
+        self.assertEqual(_answer(SimpleNamespace(final_answer=actual), scorer), b"diff --git a/file b/file\n")
         scorer.read_artifact.assert_called_once_with(answer[0]["artifact"])
 
     def test_legitimate_empty_artifact_is_preserved(self):
