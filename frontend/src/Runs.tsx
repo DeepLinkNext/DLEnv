@@ -13,6 +13,7 @@ import { RunList } from "./RunList";
 import { useStore } from "./store";
 import { CredentialRegistration } from "./ResourceDelivery";
 import { PackagePicker } from "./Resources";
+import { DatasetPicker } from "./DatasetBrowser";
 import {
   Badge,
   Button,
@@ -25,14 +26,12 @@ import {
   PageHead,
   Panel,
   Progress,
-  SearchBox,
   RunCreationLayout,
   Tabs,
   YamlView,
 } from "./ui";
 import * as api from "./api";
 import type {
-  DatasetPage,
   DatasetSummary,
   Json,
   JsonObject,
@@ -271,7 +270,7 @@ interface Pending {
   name: string;
   run: JsonObject;
 }
-function checkedConfig(value: unknown): JsonObject {
+function checkedConfig(value: unknown, executable = false): JsonObject {
   const errors = configShapeErrors(value);
   if (errors.length) throw new Error(errors.join("；"));
   const config = value as JsonObject,
@@ -284,6 +283,15 @@ function checkedConfig(value: unknown): JsonObject {
     url = new URL(endpoint);
   } catch {
     /* Allow incomplete typing; submission validates the full endpoint. */
+  }
+  if (executable) {
+    if (!endpoint.trim()) throw new Error("请填写模型服务地址后再校验和创建运行。");
+    if (
+      !url || !["http:", "https:"].includes(url.protocol) || !url.hostname ||
+      /\s/.test(endpoint) || url.search || url.hash
+    ) throw new Error("模型服务地址必须是完整的 HTTP 或 HTTPS 地址。");
+    if (!textPart(model.model_id).trim())
+      throw new Error("请填写模型名称后再校验和创建运行。");
   }
   if (url?.username || url?.password || /^[^/]+:\/\/[^/]*@/.test(endpoint))
     throw new Error("模型地址中不能包含用户名或密钥。");
@@ -345,10 +353,6 @@ export function RunWizard() {
   const [error, setError] = useState(""),
     [pendingError, setPendingError] = useState(""),
     [notFound, setNotFound] = useState(false);
-  const [query, setQuery] = useState(""),
-    [offset, setOffset] = useState(0),
-    [catalog, setCatalog] = useState<DatasetPage>(),
-    [catalogError, setCatalogError] = useState("");
   const [yaml, setYaml] = useState(false),
     [validating, setValidating] = useState(false),
     [validated, setValidated] = useState(""),
@@ -369,7 +373,6 @@ export function RunWizard() {
     split: textPart(dataset.split),
     subset: textPart(dataset.subset),
   };
-  const selectedKey = api.datasetKey(selectedDataset);
   const signature = JSON.stringify(config),
     steps = [
       "选择数据",
@@ -385,20 +388,6 @@ export function RunWizard() {
       setError("草稿保存失败；请检查浏览器存储设置。");
     }
   }, [draft]);
-  useEffect(() => {
-    const controller = new AbortController();
-    setCatalog(undefined);
-    setCatalogError("");
-    api
-      .listDatasets(query, offset, 20, controller.signal)
-      .then((value) => {
-        if (!controller.signal.aborted) setCatalog(value);
-      })
-      .catch((e) => {
-        if (!cancelled(e)) setCatalogError(message(e));
-      });
-    return () => controller.abort();
-  }, [query, offset]);
   useEffect(() => {
     if (!pending) return;
     const controller = new AbortController();
@@ -466,7 +455,7 @@ export function RunWizard() {
     setValidating(true);
     setError("");
     try {
-      await api.validateRun(checkedConfig(config));
+      await api.validateRun(checkedConfig(config, true));
       setValidated(signature);
     } catch (e) {
       setError(message(e));
@@ -486,8 +475,11 @@ export function RunWizard() {
     setPendingError("");
     setError("");
     try {
+      // New requests must remain executable even if a previous server check
+      // accepted incomplete model fields. Preserve existing same-ID recovery.
+      if (!original) checkedConfig(config, true);
       const request = original || {
-        id: crypto.randomUUID(),
+        id: api.createRequestId(),
         run: structuredClone(config),
         name: draft.name.trim(),
       };
@@ -521,6 +513,9 @@ export function RunWizard() {
         }
       />
       {error && <Notice tone="red">{error}</Notice>}
+      {!pending && pendingError && (
+        <Notice tone="red">未发送运行请求：{pendingError}</Notice>
+      )}
       {pending && (
         <Panel title="本次提交">
           <code>{pending.id}</code>
@@ -607,7 +602,12 @@ export function RunWizard() {
               <dd>{textPart(model.model_id) || "未配置"}</dd>
               <dt>智能体</dt>
               <dd>
-                {textPart(objectPart(agent.implementation).id) || "未选择"}
+                {textPart(objectPart(agent.implementation).id)
+                  ? textPart(objectPart(agent.implementation).id) +
+                    (textPart(objectPart(agent.implementation).version)
+                      ? " @ " + textPart(objectPart(agent.implementation).version)
+                      : "")
+                  : "未选择"}
               </dd>
             </dl>
           </>
@@ -640,7 +640,7 @@ export function RunWizard() {
                 onClick={() => void send()}
               >
                 <Play size={15} />
-                创建真实运行
+                {sending ? "提交中…" : "创建真实运行"}
               </Button>
             )}
           </>
@@ -680,80 +680,7 @@ export function RunWizard() {
                   </select>
                 </Field>
               </div>
-              <h3>数据集</h3>
-              <SearchBox
-                value={query}
-                onChange={(value) => {
-                  setQuery(value);
-                  setOffset(0);
-                }}
-                placeholder="搜索数据集"
-              />
-              {catalogError && <Notice tone="red">{catalogError}</Notice>}
-              {catalog && (
-                <>
-                  <Field label="数据集版本与划分">
-                    <select
-                      aria-label="数据集版本与划分"
-                      value={selectedDataset.id ? selectedKey : ""}
-                      onChange={(e) => {
-                        const item = catalog.datasets.find(
-                          (item) =>
-                            api.datasetKey(item.dataset) === e.target.value,
-                        );
-                        if (item) void selectDataset(item);
-                      }}
-                    >
-                      <option value="">请选择已发布版本</option>
-                      {selectedDataset.id &&
-                        !catalog.datasets.some(
-                          (item) =>
-                            api.datasetKey(item.dataset) === selectedKey,
-                        ) && (
-                          <option value={selectedKey}>
-                            配置指定：{selectedDataset.id} ·{" "}
-                            {selectedDataset.revision}（提交前由 Hub 校验）
-                          </option>
-                        )}
-                      {catalog.datasets.map((item) => (
-                        <option
-                          key={api.datasetKey(item.dataset)}
-                          value={api.datasetKey(item.dataset)}
-                        >
-                          {item.dataset.id} · {item.dataset.split}
-                          {item.dataset.subset
-                            ? "/" + item.dataset.subset
-                            : ""}{" "}
-                          · {item.dataset.revision}（{item.sample_count} 条）
-                        </option>
-                      ))}
-                    </select>
-                  </Field>
-                  <div className="form-pagination">
-                    <span>本页 {catalog.datasets.length} 个版本</span>
-                    <div className="form-actions">
-                      <Button
-                        disabled={offset === 0}
-                        onClick={() => setOffset(Math.max(0, offset - 20))}
-                      >
-                        上一页数据
-                      </Button>
-                      <Button
-                        disabled={catalog.next_offset === undefined}
-                        onClick={() => setOffset(catalog.next_offset!)}
-                      >
-                        下一页数据
-                      </Button>
-                    </div>
-                  </div>
-                </>
-              )}
-              {textPart(dataset.id) && (
-                <Notice>
-                  当前选择：{textPart(dataset.id) || "未选择"} ·{" "}
-                  {textPart(dataset.revision)} · {textPart(dataset.split)}
-                </Notice>
-              )}
+              <DatasetPicker label="评测与采集数据" selected={selectedDataset} disabled={frozen} onSelect={selectDataset} />
               <Field
                 label="样本 ID（每行一个）"
                 hint="留空读取完整划分；填写时按固定版本中的真实 sample_id 选择。"
@@ -782,6 +709,10 @@ export function RunWizard() {
             <>
               <PackagePicker
                 label="选择智能体发布"
+                selected={{
+                  id: textPart(objectPart(agent.implementation).id),
+                  version: textPart(objectPart(agent.implementation).version),
+                }}
                 defaultId={textPart(objectPart(agent.implementation).id)}
                 disabled={frozen}
                 onSelect={(component, manifest) => {
@@ -800,6 +731,7 @@ export function RunWizard() {
               />
               <PackagePicker
                 label="选择工具包发布"
+                selected={toolPackage}
                 role="tools"
                 defaultId="tools/"
                 disabled={frozen}
@@ -874,6 +806,7 @@ export function RunWizard() {
           )}
           {draft.step === 2 && (
             <>
+              <Notice>请填写模型服务地址和模型名称；数据集和智能体不会自动选择模型。</Notice>
               <CredentialRegistration
                 onRegistered={(reference) =>
                   setPart("model", { ...model, credential_ref: reference })

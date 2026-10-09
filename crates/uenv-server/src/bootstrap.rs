@@ -78,11 +78,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_metadata(config.metadata.clone()),
     );
     let control = Arc::new(ControlPlane::new(
-        app.clone(), config.epoch, config.scheduler.strategy,
+        app.clone(),
+        config.epoch,
+        config.scheduler.strategy,
     )?);
-    let management = Arc::new(crate::application::run_management::RunManagementApplication::new(
-        app.schema.clone(), app.repository.clone(),
-    ));
+    let management = Arc::new(
+        crate::application::run_management::RunManagementApplication::new(
+            app.schema.clone(),
+            app.repository.clone(),
+        ),
+    );
     // Bind before starting background work so startup failures are explicit.
     let metrics = if let Some(settings) = config.metrics {
         Some((
@@ -131,7 +136,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )))?;
     }
     let (health, health_service) = tonic_health::server::health_reporter();
-    for name in ["uenv.v1.EpisodeService", "uenv.v1.ControlPlaneService", "uenv.v1.RunManagementService"] {
+    for name in [
+        "uenv.v1.EpisodeService",
+        "uenv.v1.ControlPlaneService",
+        "uenv.v1.RunManagementService",
+    ] {
         health
             .set_service_status(name, tonic_health::ServingStatus::Serving)
             .await;
@@ -141,12 +150,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut serving = Box::pin(
             server
                 .add_service(health_service)
-                .add_service(pb::run_management_service_server::RunManagementServiceServer::new(
-                    crate::interfaces::management_grpc::ManagementGrpc(management),
-                ))
-                .add_service(pb::episode_service_server::EpisodeServiceServer::new(
-                    EpisodeGrpc::new(app),
-                ))
+                .add_service(
+                    pb::run_management_service_server::RunManagementServiceServer::new(
+                        crate::interfaces::management_grpc::ManagementGrpc(management),
+                    ),
+                )
+                .add_service(EpisodeGrpc::new(app).into_service())
                 .add_service(
                     pb::control_plane_service_server::ControlPlaneServiceServer::new(ControlGrpc(
                         control,
@@ -154,7 +163,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .serve_with_shutdown(config.listen, async {
                     termination.await;
-                    for name in ["", "uenv.v1.EpisodeService", "uenv.v1.ControlPlaneService", "uenv.v1.RunManagementService"] {
+                    for name in [
+                        "",
+                        "uenv.v1.EpisodeService",
+                        "uenv.v1.ControlPlaneService",
+                        "uenv.v1.RunManagementService",
+                    ] {
                         health
                             .set_service_status(name, tonic_health::ServingStatus::NotServing)
                             .await;

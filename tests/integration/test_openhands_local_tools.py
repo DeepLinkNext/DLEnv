@@ -31,6 +31,186 @@ def official_tools_available():
     official_tools_available(), "Requires pinned official OpenHands tools"
 )
 class OpenHandsLocalTools(unittest.TestCase):
+    def test_typed_context_refusal_enters_actual_official_condensation_then_resumes(self):
+        from copy import deepcopy
+        from uenv.sdk import SchemaRegistry
+        from uenv.worker.agent_context import WorkerAgentContext
+        from uenv.sdk.errors import RpcError
+        from uenv_openhands_agent.agent import OpenHandsIntegration
+        from uenv_openhands_agent import tools as native_tools
+        from openhands.sdk.event import CondensationRequest, Condensation
+        identity={"id":"agents/openhands","version":"1.0.5","digest":"sha256:"+"1"*64}
+        definition=native_tools.finish
+        binding={"name":"finish","implementation":{**identity,"id":"agents/openhands/tools/finish"},
+            "native_agent":identity,"execution_scope":definition.execution_scope,
+            "required_capabilities":[],"config":{"schema_ref":"uenv://schemas/vnext/EmptyConfig","data":{}}}
+        requests=[]
+        class Peer:
+            def request(self,method,value):
+                requests.append((method,deepcopy(value)))
+                assert method=="generate", "Text-only answer must not execute a tool"
+                if len(requests)==1: raise RpcError("MODEL_CONTEXT_WINDOW_EXCEEDED_UNSTARTED")
+                summary=isinstance(value,dict) and value.get("enable_tools") is False
+                messages=value["messages"] if summary else value
+                event={"generation_id":"recovered-"+str(len(requests)),"model_id":"test-model","source":"real",
+                    "messages":messages,"response":[{"kind":"text","text":"summary" if summary else "done"}],
+                    "output_token_count":3,"input_token_count":121,"tools_enabled":not summary,
+                    "finish_reason":"stop","duration_ms":1}
+                SchemaRegistry.bundled().validate("GenerationEvent",event)
+                return event
+        with tempfile.TemporaryDirectory() as directory:
+            integration=OpenHandsIntegration(WorkerAgentContext(Peer(),SchemaRegistry.bundled(),[binding]),[binding],
+                {binding["implementation"]["id"]:definition.native_factory},{},directory,"test-model",context_condensation=True)
+            try:
+                for i in range(6):integration.conversation.send_message("History " + str(i))
+                answer=asyncio.run(integration.run_async({"content":[{"kind":"text","text":"Continue original task"}],
+                    "terminated":False,"episode_truncated":False}))
+                self.assertEqual(answer,[{"kind":"text","text":"done"}])
+                self.assertEqual(len(requests),3)
+                self.assertIsInstance(requests[0][1],list)
+                self.assertIs(requests[1][1]["enable_tools"],False)
+                self.assertIsInstance(requests[2][1],list)
+                self.assertIsNone(integration.failure)
+                self.assertEqual(integration.pending,{})
+                self.assertEqual(integration.all_calls,{})
+                self.assertTrue(any(isinstance(e,CondensationRequest) for e in integration.conversation.state.events))
+                self.assertTrue(any(isinstance(e,Condensation) for e in integration.conversation.state.events))
+            finally:integration.close()
+
+    def test_generic_http400_remains_sticky_without_condensation(self):
+        from uenv.sdk import SchemaRegistry
+        from uenv.worker.agent_context import WorkerAgentContext
+        from uenv.sdk.errors import RpcError
+        from uenv_openhands_agent.agent import OpenHandsIntegration
+        from uenv_openhands_agent import tools as native_tools
+        identity={"id":"agents/openhands","version":"1.0.5","digest":"sha256:"+"1"*64}
+        definition=native_tools.finish
+        binding={"name":"finish","implementation":{**identity,"id":"agents/openhands/tools/finish"},
+            "native_agent":identity,"execution_scope":definition.execution_scope,
+            "required_capabilities":[],"config":{"schema_ref":"uenv://schemas/vnext/EmptyConfig","data":{}}}
+        requests=[]
+        class Peer:
+            def request(self,method,value):
+                requests.append(method)
+                raise RpcError("MODEL_HTTP_ERROR_400")
+        with tempfile.TemporaryDirectory() as directory:
+            integration=OpenHandsIntegration(WorkerAgentContext(Peer(),SchemaRegistry.bundled(),[binding]),[binding],
+                {binding["implementation"]["id"]:definition.native_factory},{},directory,"test-model",context_condensation=True)
+            try:
+                with self.assertRaisesRegex(Exception,"MODEL_HTTP_ERROR_400"):
+                    asyncio.run(integration.run_async({"content":[{"kind":"text","text":"Continue"}],
+                        "terminated":False,"episode_truncated":False}))
+                self.assertEqual(requests,["generate"])
+                self.assertEqual(integration.failure.code,"MODEL_HTTP_ERROR_400")
+            finally:integration.close()
+
+    def test_actual_official_summary_uses_counted_generate_without_tools_or_answer_mutation(self):
+        from copy import deepcopy
+        from uenv.sdk import SchemaRegistry
+        from uenv.worker.agent_context import WorkerAgentContext
+        from uenv.sdk.errors import RpcError
+        from uenv_openhands_agent.agent import OpenHandsIntegration
+        from uenv_openhands_agent import tools as native_tools
+        from openhands.sdk.context.condenser import LLMSummarizingCondenser
+        identity={"id":"agents/openhands","version":"1.0.5","digest":"sha256:"+"1"*64}
+        definition=native_tools.finish
+        binding={"name":"finish","implementation":{**identity,"id":"agents/openhands/tools/finish"},
+                 "native_agent":identity,"execution_scope":definition.execution_scope,
+                 "required_capabilities":[],"config":{"schema_ref":"uenv://schemas/vnext/EmptyConfig","data":{}}}
+        requests=[]
+        class Peer:
+            def request(self,method,value):
+                requests.append((method,deepcopy(value)))
+                assert method=="generate" and value["enable_tools"] is False
+                event={"generation_id":"summary-1","model_id":"test-model","source":"real",
+                       "messages":value["messages"],"response":[{"kind":"text","text":"summary"}],
+                       "output_token_count":3,"input_token_count":121,"tools_enabled":False,
+                       "finish_reason":"stop","duration_ms":1}
+                SchemaRegistry.bundled().validate("GenerationEvent",event)
+                return event
+        with tempfile.TemporaryDirectory() as directory:
+            context=WorkerAgentContext(Peer(),SchemaRegistry.bundled(),[binding])
+            integration=OpenHandsIntegration(context,[binding],
+                {binding["implementation"]["id"]:definition.native_factory},{},directory,"test-model")
+            original=[{"kind":"text","text":"original answer"}]
+            integration.final_answer=deepcopy(original)
+            integration.pending={"earlier":{"name":"finish"}}
+            integration.all_calls={"earlier":{"name":"finish"}}
+            async def summarize():
+                integration._context_loop=asyncio.get_running_loop()
+                try:
+                    conversation=integration.conversation
+                    conversation.send_message("One real conversation event, scripted model only")
+                    events=list(conversation.state.events)
+                    condenser=LLMSummarizingCondenser(llm=conversation.agent.llm)
+                    return await asyncio.to_thread(condenser._generate_condensation,[events[-1]],summary_offset=0)
+                finally: integration._context_loop=None
+            try:
+                result=asyncio.run(summarize())
+                self.assertEqual(result.summary,"summary")
+                self.assertEqual(len(requests),1)
+                self.assertEqual(requests[0][0],"generate")
+                self.assertEqual(integration.final_answer,original)
+                self.assertEqual(integration.pending,{"earlier":{"name":"finish"}})
+                self.assertEqual(integration.all_calls,{"earlier":{"name":"finish"}})
+                with self.assertRaisesRegex(RpcError,"AGENT_TOOL_TABLE_MISMATCH"):
+                    integration.conversation.agent.llm.completion([],tools=[])
+                self.assertEqual(len(requests),1)
+            finally: integration.close()
+
+    def test_provider_measured_input_usage_reaches_actual_official_llm_response(self):
+        from uenv.sdk import SchemaRegistry
+        from uenv.worker.agent_context import WorkerAgentContext
+        from uenv_openhands_agent.agent import OpenHandsIntegration
+        from uenv_openhands_agent import tools as native_tools
+        from openhands.sdk.llm import Message, TextContent
+        from copy import deepcopy
+
+        generated, rpc = [], []
+        identity = {"id": "agents/openhands", "version": "1.0.5", "digest": "sha256:"+"1"*64}
+        definition = native_tools.finish
+        binding = {"name": "finish", "implementation": {**identity,"id":identity["id"]+"/tools/finish"},
+                   "native_agent":identity,"execution_scope":definition.execution_scope,
+                   "required_capabilities":[],"config":{"schema_ref":"uenv://schemas/vnext/EmptyConfig","data":{}}}
+        class Peer:
+            def request(self, method, value):
+                rpc.append(method)
+                raise AssertionError("Text-only usage test must not execute a tool")
+        class Context(WorkerAgentContext):
+            measured = True
+            async def generate(self, messages):
+                generated.append(deepcopy(messages))
+                event = {"generation_id":"usage-"+str(len(generated)),"model_id":"test-model",
+                         "source":"real","messages":messages,"response":[{"kind":"text","text":"done"}],
+                         "output_token_count":4,"finish_reason":"stop","duration_ms":1}
+                if self.measured: event["input_token_count"] = 137
+                SchemaRegistry.bundled().validate("GenerationEvent",event)
+                return event
+        with tempfile.TemporaryDirectory() as directory:
+            context = Context(Peer(),SchemaRegistry.bundled(),[binding])
+            integration = OpenHandsIntegration(context,[binding],
+                {binding["implementation"]["id"]:definition.native_factory},{},directory,"test-model")
+            async def complete():
+                integration._context_loop = asyncio.get_running_loop()
+                try:
+                    return await asyncio.to_thread(integration.conversation.agent.llm.completion,
+                        [Message(role="user",content=[TextContent(text="Measure prompt usage")])],
+                        tools=list(integration.conversation.agent._tools.values()))
+                finally: integration._context_loop = None
+            try:
+                response = asyncio.run(complete())
+                self.assertEqual(response.raw_response.usage.prompt_tokens,137)
+                self.assertEqual(response.raw_response.usage.completion_tokens,4)
+                self.assertEqual(response.raw_response.usage.total_tokens,141)
+                context.measured = False
+                legacy = asyncio.run(complete())
+                self.assertEqual(legacy.raw_response.usage.prompt_tokens,0)
+                self.assertEqual(legacy.raw_response.usage.total_tokens,4)
+                self.assertEqual(len(generated),2)
+                self.assertEqual(rpc,[])
+                self.assertEqual(integration.pending,{})
+            finally: integration.close()
+
     def test_native_claim_retains_generated_discriminator_and_rejects_changed_action(self):
         from copy import deepcopy
         import threading

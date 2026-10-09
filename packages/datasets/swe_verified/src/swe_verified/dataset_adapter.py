@@ -133,6 +133,12 @@ sys.exit(result.returncode)
 """
 
 
+# Runner compatibility is local to this test invocation. Preserve source
+# grading IDs and native test outcomes rather than rewriting parser results.
+_LEGACY_PYTEST_RUNNER = "import runpy,sys,pytest\nif pytest.__version__.split('.')[:2] == ['3','3']:\n    import _pytest.python as native\n    original_idval = native._idval\n    class ExplicitEmptyId(str):\n        def __bool__(self):\n            return True\n    def compatible_idval(val,argname,idx,idfn,config=None):\n        if idfn is not None:\n            original_idfn = idfn\n            def idfn(value):\n                label = original_idfn(value)\n                return ExplicitEmptyId('') if isinstance(label,str) and label == '' else label\n        return original_idval(val,argname,idx,idfn,config)\n    native._idval = compatible_idval\nsys.argv = ['pytest'] + sys.argv[1:]\nrunpy.run_module('pytest',run_name='__main__')\n"
+_DJANGO_TEST_RUNNER = "import runpy,sys,unittest\noriginal_description = unittest.TextTestResult.getDescription\ndef safe_description(self,test):\n    try:\n        return original_description(self,test)\n    except Exception as error:\n        parent = getattr(test,'test_case',None)\n        if parent is None:\n            raise\n        # Keep the parent test label and its existing failure traceback. An\n        # unsafe parameter repr must not abort printing the remaining errors.\n        return original_description(self,parent)\nunittest.TextTestResult.getDescription = safe_description\nsys.argv = ['tests/runtests.py'] + sys.argv[1:]\nrunpy.run_path('tests/runtests.py',run_name='__main__')\n"
+
+
 def evaluation_plan(row):
     variant = "verified"
     if "evaluation_plan" in row:
@@ -174,7 +180,8 @@ def evaluation_plan(row):
             tests = django_test_modules(row.get("test_patch"), tests)
             argv = [
                 "python",
-                "tests/runtests.py",
+                "-c",
+                _DJANGO_TEST_RUNNER,
                 "--verbosity",
                 "2",
                 "--parallel",
@@ -197,11 +204,15 @@ def evaluation_plan(row):
                 "-p",
                 "no:cacheprovider",
             ]
-            if repo == "astropy/astropy":
-                # Upstream TEST_ASTROPY_PYTEST uses classic output. Pytest 3.3
-                # otherwise appends percentages that its official parser misses.
-                argv.extend(["-o", "console_output_style=classic"])
             argv.extend(tests)
+            if repo == "astropy/astropy":
+                # Classic output matches the official parser. Pytest 3.3's -o
+                # consumes multiple values, so keep it after test selectors.
+                argv.extend(["-o", "console_output_style=classic"])
+                if any(identifier.endswith("[]") for identifier in normalize_test_ids(row["FAIL_TO_PASS"]) + normalize_test_ids(row["PASS_TO_PASS"])):
+                    # Pytest 3.3 treats an explicitly empty author ID as absent.
+                    # Keep the author's ID at collection time; do not map scores.
+                    argv[1:3] = ["-c", _LEGACY_PYTEST_RUNNER]
         if runner == "django":
             # Import the patched copy, and keep test labels in separate argv
             # entries: the complete suite can exceed Linux's single-arg limit.

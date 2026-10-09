@@ -309,6 +309,20 @@ impl<'a> AgentRuntime<'a> {
     fn generate_inner(&mut self, messages: &Value) -> Result<Value> {
         self.require_no_pending_tool()?;
         self.check_interaction_open()?;
+        let (messages, enable_tools) = if messages.is_array() {
+            (messages, true)
+        } else {
+            self.schema
+                .validate_shape("GenerationRequest", messages)
+                .map_err(|error| error.in_phase("model"))?;
+            (
+                &messages["messages"],
+                messages
+                    .get("enable_tools")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            )
+        };
         let messages = prepare_model_messages(messages, self.schema)
             .map_err(|error| error.in_phase("model"))?;
         self.validate_event_files("generation", &json!({"messages":messages}))
@@ -348,7 +362,8 @@ impl<'a> AgentRuntime<'a> {
             "generation_id": generation_id,
             "model": model,
             "messages": messages,
-            "tools": self.tools,
+            "tools": if enable_tools { self.tools.clone() } else { Vec::<Value>::new() },
+            "enable_tools": enable_tools,
             "seed": self.seed,
             "remaining_timeout_ms": remaining_timeout_ms,
         });
@@ -363,31 +378,56 @@ impl<'a> AgentRuntime<'a> {
         // Retain this reservation in memory and on disk if the response is lost
         // or invalid: the remote model may already have consumed these tokens.
         self.trajectory.persist_usage(&self.budget.usage())?;
-        let event = match self.model_provider.generate(&command) {
-            Err(error)
-                if error.code == "MODEL_CONTINUATION_BUDGET_EXHAUSTED"
-                    && self
-                        .training
-                        .as_ref()
-                        .is_some_and(|t| t["require_token_trace"] == true)
-                    && !self.generation_ids.is_empty() =>
-            {
-                // Worker validated the exact generation identity and a typed, unstarted
-                // admission refusal. Unknown/started failures retain their reservation.
-                self.budget.reject_unstarted_model(remaining_tokens)?;
-                self.trajectory.persist_usage(&self.budget.usage())?;
-                self.trajectory.finish_operation(trace_was_complete);
-                // Reuse the existing Agent budget-stop signal, not a claim that
-                // generated output reached its cap: continuation also includes tools.
-                return Err(ControlError::new("OUTPUT_TOKEN_LIMIT").in_phase("model"));
-            }
-            Err(error) => {
-                return Err(error
-                    .in_phase("model")
-                    .with_operation(generation_id.clone()));
-            }
-            Ok(event) => event,
-        };
+        let event =
+            match self.model_provider.generate(&command) {
+                Err(error)
+                    if error.code == "MODEL_CONTEXT_WINDOW_EXCEEDED_UNSTARTED"
+                        && self
+                            .model
+                            .pointer("/tokenization/provider")
+                            .and_then(Value::as_str)
+                            == Some("vllm") =>
+                {
+                    // The trusted Provider measured input with the explicitly configured
+                    // tokenizer and refused before any generation POST. Never apply this
+                    // rollback to a generic 400, timeout, or lost/started response.
+                    self.budget.reject_unstarted_model(remaining_tokens)?;
+                    self.trajectory.persist_usage(&self.budget.usage())?;
+                    self.trajectory.record("error", json!({
+                    "code": error.code,
+                    "phase": "model",
+                    "message": "Measured input exceeds the context window before generation",
+                    "retryable": false,
+                    "operation_id": generation_id,
+                }), self.clock.unix_time_ms())?;
+                    // A recoverable refusal cannot repair an earlier incomplete operation.
+                    self.trajectory.finish_operation(trace_was_complete);
+                    return Err(error.in_phase("model").with_operation(generation_id));
+                }
+                Err(error)
+                    if error.code == "MODEL_CONTINUATION_BUDGET_EXHAUSTED"
+                        && self
+                            .training
+                            .as_ref()
+                            .is_some_and(|t| t["require_token_trace"] == true)
+                        && !self.generation_ids.is_empty() =>
+                {
+                    // Worker validated the exact generation identity and a typed, unstarted
+                    // admission refusal. Unknown/started failures retain their reservation.
+                    self.budget.reject_unstarted_model(remaining_tokens)?;
+                    self.trajectory.persist_usage(&self.budget.usage())?;
+                    self.trajectory.finish_operation(trace_was_complete);
+                    // Reuse the existing Agent budget-stop signal, not a claim that
+                    // generated output reached its cap: continuation also includes tools.
+                    return Err(ControlError::new("OUTPUT_TOKEN_LIMIT").in_phase("model"));
+                }
+                Err(error) => {
+                    return Err(error
+                        .in_phase("model")
+                        .with_operation(generation_id.clone()));
+                }
+                Ok(event) => event,
+            };
         self.schema
             .validate_shape("GenerationEvent", &event)
             .map_err(|error| {
@@ -395,6 +435,20 @@ impl<'a> AgentRuntime<'a> {
                     .in_phase("model")
                     .with_operation(generation_id.clone())
             })?;
+        if (!enable_tools && event.get("tools_enabled") != Some(&Value::Bool(false)))
+            || event
+                .get("tools_enabled")
+                .is_some_and(|v| v != &Value::Bool(enable_tools))
+        {
+            return Err(ControlError::new("MODEL_TOOL_MODE_MISMATCH")
+                .in_phase("model")
+                .with_operation(generation_id));
+        }
+        if !enable_tools && event.get("tool_calls").is_some() {
+            return Err(ControlError::new("MODEL_TOOLS_DISABLED")
+                .in_phase("model")
+                .with_operation(generation_id));
+        }
         if event.get("generation_id").and_then(Value::as_str) != Some(generation_id.as_str()) {
             return Err(ControlError::new("MODEL_GENERATION_ID_MISMATCH")
                 .in_phase("model")

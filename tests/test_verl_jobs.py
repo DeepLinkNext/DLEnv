@@ -52,6 +52,96 @@ class VeRLJobsTests(unittest.TestCase):
     def create(self):
         return jobs.create(self.settings, self.identifier, self.fingerprint, self.body, client_factory=self.factory, prepare=self.prepare)
 
+    def hub_validation_body(self):
+        body = deepcopy(self.body)
+        body['run']['dataset'] = {'id': 'dataset', 'revision': 'fixed', 'split': 'train', 'subset': ''}
+        body['validation_run'] = deepcopy(body['run'])
+        body['validation_run']['dataset']['split'] = 'test'
+        body['trainer']['data']['val_files'] = ['./validation-input/samples.jsonl']
+        return body
+
+    def test_integral_json_numbers_preserve_floating_recipe_semantics(self):
+        body = self.hub_validation_body()
+        numbers = json.loads('{"temperature":1,"top_p":1,"entropy_coeff":0}')
+        body['trainer']['actor_rollout_ref']['rollout'].update(
+            temperature=numbers['temperature'], top_p=numbers['top_p'])
+        body['trainer']['actor_rollout_ref']['actor']['entropy_coeff'] = numbers['entropy_coeff']
+        cfg = jobs.validate_config(self.settings, body)
+        for key in ('temperature', 'top_p'):
+            self.assertIs(type(cfg['actor_rollout_ref']['rollout'][key]), float)
+            self.assertEqual(cfg['actor_rollout_ref']['rollout'][key], 1.0)
+        self.assertIs(type(cfg['actor_rollout_ref']['actor']['entropy_coeff']), float)
+        body['trainer']['actor_rollout_ref']['rollout']['temperature'] = 0.7
+        self.assertEqual(jobs.validate_config(self.settings, body)['actor_rollout_ref']['rollout']['temperature'], 0.7)
+        self.client.submit_job.assert_not_called()
+
+    def test_floating_recipe_values_reject_non_numbers_nonfinite_and_overflow(self):
+        for value in (True, False, '1', None, {}, [], float('nan'), float('inf'), -float('inf'), 10 ** 400):
+            body = self.hub_validation_body()
+            body['trainer']['actor_rollout_ref']['rollout']['temperature'] = value
+            with self.subTest(value_type=type(value).__name__), self.assertRaisesRegex(ValueError, 'INVALID_TRAINING_SETTING_TYPE'):
+                jobs.validate_config(self.settings, body)
+        self.client.submit_job.assert_not_called()
+
+    def test_integer_and_boolean_recipe_values_remain_strict(self):
+        for field, value in [('nnodes', True), ('nnodes', 1.5), ('nnodes', '1'), ('use_v1', 0), ('use_v1', 'false')]:
+            body = self.hub_validation_body()
+            body['trainer']['trainer'][field] = value
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, 'INVALID_TRAINING_SETTING_TYPE'):
+                jobs.validate_config(self.settings, body)
+        self.client.submit_job.assert_not_called()
+
+    def test_async_json_recipe_does_not_require_an_optional_fsdp_block(self):
+        body = self.hub_validation_body()
+        body['mode'] = 'async'
+        body['trainer'] = jobs.template(self.settings, 'async')
+        body['trainer']['actor_rollout_ref']['model']['path'] = body['run']['model']['model_id']
+        body['trainer']['actor_rollout_ref']['rollout'].update(temperature=1, top_p=1)
+        self.assertNotIn('fsdp_config', body['trainer']['actor_rollout_ref']['actor'])
+        cfg = jobs.validate_config(self.settings, body)
+        self.assertEqual(cfg['actor_rollout_ref']['rollout']['temperature'], 1.0)
+        self.assertNotIn('fsdp_config', cfg['actor_rollout_ref']['actor'])
+        self.client.submit_job.assert_not_called()
+
+    def test_hub_validation_uses_existing_preparer_and_fixed_identity(self):
+        self.body = self.hub_validation_body()
+        def prepare(run, destination, *, config):
+            document = yaml.safe_load(Path(run).read_text())
+            destination.mkdir()
+            row = {'task': {'dataset': document['dataset'], 'sample_id': document['dataset']['split']}}
+            (destination / 'samples.jsonl').write_text(json.dumps(row) + '\n')
+            (destination / 'train.yaml').write_text(yaml.safe_dump(document))
+        self.prepare.side_effect = prepare
+        self.create()
+        self.create()
+        self.assertEqual(self.prepare.call_count, 2)
+        self.client.submit_job.assert_called_once()
+        root = Path(self.settings['shared_directory']) / self.identifier
+        audit = json.loads((root / 'validation/partition-audit.json').read_text())
+        self.assertEqual(audit['dataset'], self.body['validation_run']['dataset'])
+        self.assertEqual(audit['overlap'], 0)
+        self.assertEqual(yaml.safe_load((root / 'validation/train.yaml').read_text())['model'], self.body['run']['model'])
+
+    def test_hub_validation_rejects_same_partition_and_changed_execution(self):
+        body = self.hub_validation_body()
+        for field, value, code in [('dataset', body['run']['dataset'], 'TRAIN_VALIDATION_OVERLAP'),
+                                    ('model', {'model_id': 'other'}, 'VALIDATION_RUN_MISMATCH'),
+                                    ('purpose', 'evaluation', 'VALIDATION_RUN_MISMATCH')]:
+            changed = deepcopy(body)
+            changed['validation_run'][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, code):
+                jobs.validate_config(self.settings, changed)
+        self.client.submit_job.assert_not_called()
+
+    def test_hub_validation_actual_sample_overlap_never_submits_ray(self):
+        self.body = self.hub_validation_body()
+        # Both prepared documents deliberately have identical actual identities.
+        with self.assertRaisesRegex(ValueError, 'TRAIN_VALIDATION_OVERLAP'):
+            self.create()
+        self.client.submit_job.assert_not_called()
+        root = Path(self.settings['shared_directory']) / self.identifier
+        self.assertFalse((root / 'submission-intent.json').exists())
+
     def test_submission_reuses_preparation_and_fixed_ray_identity(self):
         self.assertEqual(self.create()['state'], 'RUNNING')
         self.assertEqual(self.create()['state'], 'RUNNING')

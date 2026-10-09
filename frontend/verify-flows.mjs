@@ -3,7 +3,7 @@ import vm from "node:vm";
 import path from "node:path";
 import assert from "node:assert/strict";
 import ts from "typescript";
-import { randomUUID } from "node:crypto";
+import { randomFillSync } from "node:crypto";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const cache = new Map();
@@ -109,7 +109,7 @@ function load(name) {
     exports: module.exports,
     require: resolve,
     structuredClone,
-    crypto: { randomUUID },
+    crypto: { getRandomValues: (bytes) => randomFillSync(bytes) },
     URL,
     URLSearchParams,
     Error,
@@ -265,13 +265,11 @@ tree = render(runs.RunWizard);
 await settle();
 tree = render(runs.RunWizard);
 field(tree, "运行名称").onChange({ target: { value: "Live test" } });
-field(tree, "数据集版本与划分").onChange({
-  target: { value: runApi.datasetKey(publishedDataset) },
-});
+await nodes(tree, n => n.props?.label === "评测与采集数据")[0].props.onSelect({ dataset: publishedDataset, sample_count: 8 });
 await settle();
 tree = render(runs.RunWizard);
 assert.equal(
-  field(tree, "数据集版本与划分").value,
+  runApi.datasetKey(nodes(tree, n => n.props?.label === "评测与采集数据")[0].props.selected),
   runApi.datasetKey(publishedDataset),
 );
 button(tree, "下一步").onClick();
@@ -291,6 +289,7 @@ pickerNode.props.onSelect(liveAgent, {
   entrypoints: { agent: "custom.agent:Runner" },
 });
 tree = render(runs.RunWizard);
+assert.equal(nodes(tree, (n) => n.props?.label === "选择智能体发布")[0].props.selected.version, liveAgent.version);
 pickerNode = nodes(tree, (n) => n.props?.label === "选择工具包发布")[0];
 pickerNode.props.onSelect(liveTool, {
   provided_tools: [
@@ -298,6 +297,7 @@ pickerNode.props.onSelect(liveTool, {
   ],
 });
 tree = render(runs.RunWizard);
+assert.equal(nodes(tree, (n) => n.props?.label === "选择工具包发布")[0].props.selected.digest, liveTool.digest);
 field(tree, "包内工具名称").onChange({ target: { value: "greet" } });
 tree = render(runs.RunWizard);
 button(tree, "添加工具").onClick();
@@ -330,11 +330,52 @@ assert.equal(
   true,
   "validation is required before submission",
 );
+// Incomplete model drafts remain editable, but cannot be marked executable,
+// even when the mocked backend accepts every submitted configuration.
+let modelYaml;
+for (const [patch, expected] of [
+  [{ endpoint: "", model_id: "test-model" }, "请填写模型服务地址"],
+  [{ endpoint: "   ", model_id: "test-model" }, "请填写模型服务地址"],
+  [{ endpoint: "https://model.example/v1", model_id: "" }, "请填写模型名称"],
+  [{ endpoint: "https://model.example/v1", model_id: "  " }, "请填写模型名称"],
+  [{ endpoint: "not-a-url", model_id: "test-model" }, "完整的 HTTP 或 HTTPS"],
+  [{ endpoint: "file:///model", model_id: "test-model" }, "完整的 HTTP 或 HTTPS"],
+]) {
+  button(tree, "配置 YAML").onClick();
+  tree = render(runs.RunWizard);
+  modelYaml = nodes(tree, n => n.type === "YamlView" && n.props.editable)[0];
+  modelYaml.props.onApply({ ...modelYaml.props.value,
+    model: { ...modelYaml.props.value.model, ...patch } });
+  tree = render(runs.RunWizard);
+  button(tree, "校验配置与发布版本").onClick();
+  await settle();
+  tree = render(runs.RunWizard);
+  assert.ok(text(tree).includes(expected));
+  assert.equal(checkedInputs.length, 0, "invalid model must fail before validation RPC");
+  assert.equal(sentInputs.length, 0, "invalid model must not create an episode");
+  assert.equal(button(tree, "创建真实运行").disabled, true);
+}
+button(tree, "配置 YAML").onClick();
+tree = render(runs.RunWizard);
+modelYaml = nodes(tree, n => n.type === "YamlView" && n.props.editable)[0];
+modelYaml.props.onApply({ ...modelYaml.props.value,
+  model: { ...modelYaml.props.value.model,
+    endpoint: "https://model.example/v1", model_id: "test-model" } });
+tree = render(runs.RunWizard);
 button(tree, "校验配置与发布版本").onClick();
 await settle();
 tree = render(runs.RunWizard);
 assert.equal(checkedInputs.length, 1);
 assert.equal(button(tree, "创建真实运行").disabled, false);
+const goodRequestId = runApi.createRequestId;
+runApi.createRequestId = () => { throw new Error("request identity unavailable"); };
+button(tree, "创建真实运行").onClick();
+await settle();
+tree = render(runs.RunWizard);
+assert.ok(text(tree).includes("未发送运行请求：request identity unavailable"));
+assert.equal(sentInputs.length, 0, "pre-request failure must not create a job");
+assert.equal(button(tree, "创建真实运行").disabled, false);
+runApi.createRequestId = goodRequestId;
 const beforeRuns = state.runs.length;
 const createReal = button(tree, "创建真实运行");
 createReal.onClick();
@@ -396,7 +437,7 @@ let yaml = nodes(tree, (n) => n.type === "YamlView" && n.props.editable)[0];
 yaml.props.onApply(other);
 tree = render(runs.RunWizard);
 assert.equal(
-  field(tree, "数据集版本与划分").value,
+  runApi.datasetKey(nodes(tree, n => n.props?.label === "评测与采集数据")[0].props.selected),
   runApi.datasetKey(other.dataset),
 );
 assert.equal(
@@ -409,7 +450,7 @@ yaml = nodes(tree, (n) => n.type === "YamlView" && n.props.editable)[0];
 yaml.props.onApply({ ...other, tools: {} });
 tree = render(runs.RunWizard);
 assert.equal(
-  field(tree, "数据集版本与划分").value,
+  runApi.datasetKey(nodes(tree, n => n.props?.label === "评测与采集数据")[0].props.selected),
   runApi.datasetKey(other.dataset),
 );
 assert.ok(text(tree).includes("tools"));
@@ -579,6 +620,14 @@ assert.equal(
   987654,
 );
 tree = render(training.TrainingNew);
+const trainingAgentPicker = nodes(tree, (n) => n.props?.label === "训练智能体")[0];
+assert.equal(trainingAgentPicker.props.selected.version, liveAgent.version);
+assert.ok(text(tree).includes(liveAgent.id + " @ " + liveAgent.version));
+const selectedTrainingAgent = { ...liveAgent, version: "1.0.5", digest: "sha256:" + "f".repeat(64) };
+trainingAgentPicker.props.onSelect(selectedTrainingAgent, {});
+tree = render(training.TrainingNew);
+assert.equal(nodes(tree, (n) => n.props?.label === "训练智能体")[0].props.selected.version, "1.0.5");
+assert.equal(nodes(tree, (n) => n.type === "YamlView" && n.props.value?.purpose === "training")[0].props.value.agent.implementation.digest, selectedTrainingAgent.digest);
 runEditor = nodes(
   tree,
   (n) => n.type === "YamlView" && n.props.value?.purpose === "training",
@@ -623,12 +672,26 @@ button(tree, "启动真实训练").onClick();
 assert.equal(trainingInputs.length, 0);
 runEditor.props.onDirtyChange(false);
 tree = render(training.TrainingNew);
+// Missing validation fails locally and never creates a training operation.
+button(tree, "启动真实训练").onClick();
+await settle();
+tree = render(training.TrainingNew);
+assert.ok(text(tree).includes("请选择独立验证集"));
+assert.equal(trainingInputs.length, 0);
+assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("重新读取配方")).length, 0);
+// The real Hub partition selection carries its package and preserves all settings.
+const heldoutDataset = { ...publishedDataset, split: "validation" };
+await nodes(tree, n => n.props?.label === "独立验证集")[0].props.onSelect({ dataset: heldoutDataset, sample_count: 5 });
+tree = render(training.TrainingNew);
 const start = button(tree, "启动真实训练");
 start.onClick();
 start.onClick();
 await settle();
 assert.equal(trainingInputs.length, 1);
 assert.equal(trainingInputs[0].input.run.limits.total_timeout_ms, 987654);
+assert.equal(trainingInputs[0].input.validation_run.dataset.split, "validation");
+assert.equal(trainingInputs[0].input.validation_run.limits.total_timeout_ms, 987654);
+assert.deepEqual(trainingInputs[0].input.validation_run.model, trainingInputs[0].input.run.model);
 assert.equal(
   trainingInputs[0].input.trainer.actor_rollout_ref.model.path,
   "/shared/model",
@@ -1360,3 +1423,118 @@ render(datasetViews.DatasetBrowser,{onImport(){}});await new Promise(r=>setTimeo
 tree=render(datasetViews.DatasetBrowser,{onImport(){}});assert.ok(text(tree).includes("directory unavailable"));assert.equal(nodes(tree,n=>n.type==="tbody").length,0);
 reset();effectsEnabled=false;
 console.log("PASS: bounded dataset directory, lazy versions, exact identity and incomplete/error states.");
+
+// Version selection reports the resolved parent state, not a speculative click.
+reset(); effectsEnabled = false;
+let selectedPackage;
+const release104 = { id: "agents/openhands", version: "1.0.4", manifest: {} };
+const release105 = { ...release104, version: "1.0.5" };
+const pickerProps = () => ({ label: "训练智能体", defaultId: "", disabled: false,
+  selected: selectedPackage,
+  onSelect: (component) => { selectedPackage = component; } });
+runApi.listPackages = async () => ({ releases: [release104, release105] });
+let resolveSelection;
+let selectionReads = 0;
+runApi.getPackage = (reference) => {
+  selectionReads++;
+  return new Promise((resolve) => { resolveSelection = () => resolve({
+    component: { ...reference, digest: "sha256:" + "a".repeat(64) }, manifest: {} }); });
+};
+tree = render(resources.PackagePicker, pickerProps());
+await button(tree, "查询发布版本").onClick();
+tree = render(resources.PackagePicker, pickerProps());
+const releaseButton = (tree, version) => button(nodes(tree,
+  n => n.type === "div" && n.props.className === "package-picker-result" && text(n).includes(version))[0], "选择");
+const resolving = releaseButton(tree, "1.0.5").onClick();
+tree = render(resources.PackagePicker, pickerProps());
+assert.ok(text(tree).includes("正在选择…"));
+assert.equal(nodes(tree, n => n.props.role === "status").length, 0);
+assert.equal(releaseButton(tree, "1.0.4").disabled, true);
+assert.equal(button(tree, "查询发布版本").disabled, true);
+assert.equal(selectionReads, 1);
+resolveSelection(); await resolving;
+tree = render(resources.PackagePicker, pickerProps());
+assert.ok(text(tree).includes("已选择：agents/openhands @ 1.0.5"));
+assert.equal(releaseButton(tree, "1.0.5")["aria-pressed"], true);
+assert.equal(releaseButton(tree, "1.0.5").disabled, true);
+assert.equal(releaseButton(tree, "1.0.4")["aria-pressed"], false);
+const retainedDigest = selectedPackage.digest;
+runApi.getPackage = async () => { throw Error("release unavailable"); };
+await releaseButton(tree, "1.0.4").onClick();
+tree = render(resources.PackagePicker, pickerProps());
+assert.ok(text(tree).includes("release unavailable"));
+assert.equal(selectedPackage.version, "1.0.5");
+assert.equal(selectedPackage.digest, retainedDigest);
+assert.ok(text(tree).includes("已选择：agents/openhands @ 1.0.5"));
+runApi.getPackage = async (reference) => ({ component: { ...reference, digest: retainedDigest }, manifest: {} });
+await releaseButton(tree, "1.0.4").onClick();
+tree = render(resources.PackagePicker, pickerProps());
+assert.ok(text(tree).includes("已选择：agents/openhands @ 1.0.4"));
+assert.equal(releaseButton(tree, "1.0.5")["aria-pressed"], false);
+// Rejected role metadata must not fabricate a successful parent selection.
+const rejectingProps = { ...pickerProps(), onSelect: () => { throw Error("wrong role"); } };
+await releaseButton(render(resources.PackagePicker, rejectingProps), "1.0.5").onClick();
+tree = render(resources.PackagePicker, pickerProps());
+assert.ok(text(tree).includes("wrong role"));
+assert.equal(selectedPackage.version, "1.0.4");
+await button(tree, "查询发布版本").onClick();
+tree = render(resources.PackagePicker, pickerProps());
+assert.ok(text(tree).includes("已选择：agents/openhands @ 1.0.4"));
+reset();
+console.log("PASS: exact resolved agent/tool selections remain visible, selection loading is explicit, and failed reads or rejected roles preserve the prior choice.");
+
+// Selection collects transport pages, loads versions only for the chosen ID,
+// and keeps RunSpec selection when browsing or resolving a different choice.
+reset(); effectsEnabled = true;
+const choiceIds = Array.from({ length: 21 }, (_, i) => ({ id: i === 20 ? refA.id : "dataset-" + i, version_count: 21 }));
+const choiceCatalogReads = [], choiceVersionReads = [], choiceSelections = [];
+runApi.listDatasetCatalog = async (_search, offset) => {
+  choiceCatalogReads.push(offset);
+  return { datasets: choiceIds.slice(offset, offset + 20), next_offset: offset === 0 ? 20 : undefined };
+};
+const choiceVersions = Array.from({ length: 21 }, (_, i) => i === 20 ? version : ({ ...version,
+  revision: "sha256:" + String(i).padStart(64, "0"), publication_status: "publishing", partitions: [] }));
+runApi.listDatasetVersions = async (id, offset) => {
+  choiceVersionReads.push([id, offset]);
+  return { versions: choiceVersions.slice(offset, offset + 20), next_offset: offset === 0 ? 20 : undefined };
+};
+let choiceSelected;
+const choiceProps = () => ({ label: "训练数据", selected: choiceSelected, exclude: refA,
+  onSelect: async row => { choiceSelections.push(row); choiceSelected = row.dataset; } });
+render(datasetViews.DatasetPicker, choiceProps()); await settle();
+tree = render(datasetViews.DatasetPicker, choiceProps());
+assert.deepEqual(choiceCatalogReads, [0, 20]); assert.deepEqual(choiceVersionReads, []);
+assert.equal(nodes(tree, n => n.type === "option" && n.props.value === refA.id).length, 1, "dataset beyond the first page is selectable without paging");
+assert.equal(nodes(tree, n => n.type === "Button" && /上一页|下一页/.test(text(n))).length, 0);
+field(tree, "数据集").onChange({ target: { value: refA.id } });
+render(datasetViews.DatasetPicker, choiceProps()); await settle();
+tree = render(datasetViews.DatasetPicker, choiceProps());
+assert.deepEqual(choiceVersionReads, [[refA.id, 0], [refA.id, 20]]);
+assert.equal(nodes(tree, n => n.type === "option" && n.props.disabled && n.props.value?.startsWith("sha256:")).length, 20, "publishing versions cannot be selected");
+field(tree, "版本").onChange({ target: { value: refA.revision } });
+tree = render(datasetViews.DatasetPicker, choiceProps());
+assert.equal(nodes(tree, n => n.type === "option" && n.props.value === runApi.datasetKey(refA))[0].props.disabled, true);
+field(tree, "划分").onChange({ target: { value: runApi.datasetKey(refA) } });
+assert.equal(choiceSelections.length, 0, "training partition cannot be reused for validation");
+field(tree, "划分").onChange({ target: { value: runApi.datasetKey(refB) } }); await settle();
+tree = render(datasetViews.DatasetPicker, choiceProps());
+assert.equal(choiceSelections.length, 1); assert.equal(field(tree, "划分").value, runApi.datasetKey(refB));
+assert.ok(text(tree).includes("已选择："));
+const choiceSearch = nodes(tree, n => n.type === "SearchBox")[0]; choiceSearch.props.onChange("does-not-exist");
+tree = render(datasetViews.DatasetPicker, choiceProps());
+assert.equal(choiceSelected.split, "test"); assert.equal(field(tree, "划分").value, runApi.datasetKey(refB));
+assert.deepEqual(choiceCatalogReads, [0, 20], "filtering names never scans manifests or partitions");
+runApi.listDatasetCatalog = async (_search, offset) => {
+  if (offset) throw Error("later directory page unavailable");
+  return { datasets: choiceIds.slice(0, 20), next_offset: 20 };
+};
+reset(); render(datasetViews.DatasetPicker, { label: "数据", onSelect: async () => {} }); await settle();
+tree = render(datasetViews.DatasetPicker, { label: "数据", onSelect: async () => {} });
+assert.ok(text(tree).includes("later directory page unavailable"));
+assert.equal(field(tree, "数据集").disabled, true, "failed later page is not advertised as the complete inventory");
+runApi.listDatasetCatalog = async () => ({ datasets: [choiceIds[0]], next_offset: 0 });
+reset(); render(datasetViews.DatasetPicker, { label: "数据", onSelect: async () => {} }); await settle();
+tree = render(datasetViews.DatasetPicker, { label: "数据", onSelect: async () => {} });
+assert.ok(text(tree).includes("无效的后续位置"));
+reset(); effectsEnabled = false;
+console.log("PASS: no-page dataset selection, lazy versions, exact partitions, retained selection and incomplete-directory failures.");

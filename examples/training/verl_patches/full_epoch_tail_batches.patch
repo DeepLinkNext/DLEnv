@@ -1,0 +1,108 @@
+--- a/verl/trainer/ppo/ray_trainer.py
++++ b/verl/trainer/ppo/ray_trainer.py
+@@ -283,6 +283,30 @@
+ 
+ 
+ @deprecated("Legacy trainer is deprecated, and wil be removed in v0.9.0. Please use `trainer.use_v1=True` instead.")
++def _pad_actor_compute_batch(batch, dp_size):
++    """Use transport padding with zero loss, keeping every real sample once."""
++    size = len(batch)
++    if size % dp_size == 0:
++        return batch, None
++    if size < dp_size:
++        raise ValueError("Actor batch must contain at least one real sample per DP rank")
++    padded, pad_size = pad_dataproto_to_divisor(batch, dp_size)
++    padded.batch["response_mask"][-pad_size:] = 0
++    # Place padding at the end of each rank, so no rank is wholly masked.
++    per_rank = len(padded) // dp_size
++    quotient, remainder = divmod(size, dp_size)
++    order, real_positions = [], []
++    real_index, pad_index = 0, size
++    for rank in range(dp_size):
++        valid_count = quotient + (rank < remainder)
++        real_positions.extend(range(len(order), len(order) + valid_count))
++        order.extend(range(real_index, real_index + valid_count))
++        real_index += valid_count
++        order.extend(range(pad_index, pad_index + per_rank - valid_count))
++        pad_index += per_rank - valid_count
++    return padded.select_idxs(order), real_positions
++
++
+ class RayPPOTrainer:
+     """Distributed PPO trainer using Ray for scalable reinforcement learning.
+ 
+@@ -402,11 +426,14 @@
+ 
+         num_workers = self.config.data["dataloader_num_workers"]
+ 
++        drop_last = self.config.data.get("drop_last", True)
++        if type(drop_last) is not bool:
++            raise TypeError("data.drop_last must be a boolean")
+         self.train_dataloader = StatefulDataLoader(
+             dataset=self.train_dataset,
+             batch_size=self.config.data.get("gen_batch_size", None) or self.config.data.train_batch_size,
+             num_workers=num_workers,
+-            drop_last=True,
++            drop_last=drop_last,
+             collate_fn=collate_fn,
+             sampler=train_sampler,
+         )
+@@ -1239,6 +1266,7 @@
+         return values
+ 
+     def _compute_ref_log_prob(self, batch: DataProto) -> DataProto:
++        batch, real_positions = _pad_actor_compute_batch(batch, self._get_dp_size(self.actor_rollout_wg if self.ref_in_actor else self.ref_policy_wg, "actor" if self.ref_in_actor else "ref"))
+         # step 1: convert dataproto to tensordict.
+         batch_td = batch.to_tensordict()
+         # step 2: convert from padding to nopadding
+@@ -1260,10 +1288,13 @@
+         ref_log_prob = tu.get_tensordict({"ref_log_prob": log_probs.float()})
+         ref_log_prob = DataProto.from_tensordict(ref_log_prob)
+ 
++        if real_positions is not None:
++            ref_log_prob = ref_log_prob.select_idxs(real_positions)
+         return ref_log_prob
+ 
+     def _compute_old_log_prob(self, batch: DataProto):
+         # TODO: remove step 1, 2, 4 after we make the whole training tensordict and padding free
++        batch, real_positions = _pad_actor_compute_batch(batch, self._get_dp_size(self.actor_rollout_wg, "actor"))
+         # step 1: convert dataproto to tensordict.
+         batch_td = batch.to_tensordict()
+         # step 2: convert from padding to nopadding
+@@ -1297,6 +1328,8 @@
+             result["sum_pi_squared"] = sum_pi_squared.float()
+         old_log_prob = tu.get_tensordict(result)
+         old_log_prob = DataProto.from_tensordict(old_log_prob)
++        if real_positions is not None:
++            old_log_prob = old_log_prob.select_idxs(real_positions)
+         return old_log_prob, old_log_prob_mfu
+ 
+     def _update_actor(self, batch: DataProto) -> DataProto:
+@@ -1305,6 +1338,8 @@
+         # TODO: Make "temperature" single source of truth from generation.
+         batch.meta_info["temperature"] = rollout_config.temperature
+         # update actor
++        real_batch_size = len(batch)
++        batch, _ = _pad_actor_compute_batch(batch, self._get_dp_size(self.actor_rollout_wg, "actor"))
+         batch_td = batch.to_tensordict()
+         # step 2: convert from padding to no-padding
+         batch_td = left_right_2_no_padding(batch_td)
+@@ -1326,6 +1361,9 @@
+             )
+         ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
+         ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
++        real_mini_batch_size = min(real_batch_size, ppo_mini_batch_size)
++        if len(batch) < ppo_mini_batch_size:
++            ppo_mini_batch_size = len(batch)
+         ppo_epochs = self.config.actor_rollout_ref.actor.ppo_epochs
+         seed = self.config.actor_rollout_ref.actor.data_loader_seed
+         shuffle = self.config.actor_rollout_ref.actor.shuffle
+@@ -1334,7 +1372,7 @@
+             calculate_entropy=calculate_entropy,
+             distillation_use_topk=distillation_use_topk,
+             distillation_only=distillation_only,
+-            global_batch_size=ppo_mini_batch_size,
++            global_batch_size=real_mini_batch_size,
+             mini_batch_size=ppo_mini_batch_size,
+             epochs=ppo_epochs,
+             seed=seed,

@@ -57,6 +57,7 @@ class EnvironmentInitializationTests(unittest.TestCase):
                     "instruction": "Repair add", "repo": "example/repo",
                     "base_commit": case["base_commit"], "workspace_path": ".",
                     "runtime_assets": [case["public_ref"]],
+                    **({"repo_source_path": "/app"} if name == "swe_pro" else {}),
                 }, workspace, PublicFiles())
                 self.assertIn(b"return left - right", session.read_file("calc.py"))
                 result = session.run(["git", "rev-parse", "HEAD"], 2000)

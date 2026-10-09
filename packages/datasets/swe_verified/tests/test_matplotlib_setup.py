@@ -46,7 +46,7 @@ class MatplotlibSetupContract(unittest.TestCase):
             row=dict(repo=repo,version=version,workspace_path='/workspace/repo',
                      FAIL_TO_PASS=[path+'::test_parameter[obsolete-node-id]'],PASS_TO_PASS=[],
                      test_patch='diff --git a/'+path+' b/'+path+'\n')
-            self.assertTrue(evaluation_plan(row)['test_argv'][2].endswith(path))
+            self.assertIn(path, shlex.split(evaluation_plan(row)['test_argv'][2]))
             self.assertNotIn('obsolete-node-id',evaluation_plan(row)['test_argv'][2])
             self.assertEqual(row['FAIL_TO_PASS'],[path+'::test_parameter[obsolete-node-id]'])
             row['test_cmd']='pytest explicit-test.py'

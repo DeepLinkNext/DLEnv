@@ -19,17 +19,8 @@ class SweProAdapter(DatasetAdapter):
 
     @staticmethod
     def read_rows(path):
-        # 官方 Parquet 的测试命令位于配套目录，不在数据表中。
-        # 目录必须由发布者提供；Worker 不访问发布机器，也不在线下载脚本。
-        for row in DatasetAdapter.read_rows(path):
-            if "evaluation_plan" not in row and not row.get("test_cmd"):
-                instance = row["instance_id"]
-                if Path(instance).name != instance or instance in (".", ".."):
-                    raise ValueError("SWE_PRO_INVALID_INSTANCE_ID")
-                scripts = Path(path).parent / "official" / "run_scripts" / instance
-                row["test_script"] = (scripts / "run_script.sh").read_text()
-                row["test_parser"] = (scripts / "parser.py").read_text()
-            yield row
+        from .v2_materials import official_rows
+        yield from official_rows(path, DatasetAdapter.read_rows(path))
 
     def normalize(self, row: dict) -> PreparedSample:
         # 先把原始格式整理完整，再按 models.py 中的类型构造公开和私有数据。
@@ -43,12 +34,18 @@ class SweProAdapter(DatasetAdapter):
                 repo=row["repo"],
                 base_commit=row["base_commit"],
                 workspace_path=row["workspace_path"],
+                repo_source_path=row["repo_source_path"],
                 runtime_assets=row["runtime_assets"],
                 setup_argv=row["setup_argv"],
             ),
             # 测试补丁、测试名单与测试计划不进入上面的公开 input。
             private_data=SweProPrivateData(
                 test_patch=row["test_patch"],
+                verifier_script=row["verifier_script"],
+                verifier_config=row["verifier_config"],
+                verifier_hashes=row["verifier_hashes"],
+                source_commit=row["source_commit"],
+                dataset_revision=row["dataset_revision"],
                 reference_patch=row.get("reference_patch"),
                 fail_to_pass=normalize_test_ids(row["FAIL_TO_PASS"]),
                 pass_to_pass=normalize_test_ids(row["PASS_TO_PASS"]),
@@ -104,173 +101,41 @@ def sample_runtime(row):
     return {"image": deepcopy(candidates[0])}
 
 
-def evaluation_plan(row):
-    # 私有评分命令的准备函数，与公开的 setup_argv 分开：后者用于 Agent 开始前。
-    # 本包 variant 固定为 pro；下面保留的非 pro 分支在当前调用中不会被选中。
-    variant = "pro"
-    if row.get("test_script") or row.get("test_parser"):
-        if not row.get("test_script") or not row.get("test_parser"):
-            raise ValueError("SWE_PRO_TEST_SCRIPT_AND_PARSER_REQUIRED")
-        if any(
-            row.get(key)
-            for key in ("evaluation_plan", "test_cmd", "install_cmd", "pre_test_cmd")
-        ):
-            raise ValueError("CONFLICTING_SWE_EVALUATION_CONFIGURATION")
-        selected = normalize_test_ids(row["selected_test_files_to_run"])
-        # 官方 harness 仅执行 before_repo_set_cmd 的最后一行，以恢复测试文件；
-        # 不能重放前面的 reset，否则会抹掉 Agent 提交的补丁。
-        restore = row["before_repo_set_cmd"].strip().splitlines()[-1]
-        return {
-            "setup_argv": [],
-            "pre_test_argv": [["bash", "-lc", restore]],
-            "test_argv": ["bash", "/workspace/.uenv-pro-run.sh", ",".join(selected)],
-            "cwd": row["workspace_path"],
-            "timeout_ms": 600000,
-        }
-    if "evaluation_plan" in row:
-        # 已给出标准计划时直接沿用，禁止旧命令字段再提供另一套有效配置。
-        if any(row.get(key) for key in ("test_cmd", "install_cmd", "pre_test_cmd")):
-            raise ValueError("CONFLICTING_SWE_EVALUATION_CONFIGURATION")
-        return deepcopy(row["evaluation_plan"])
-    # 没有标准计划时，把源样本中的安装/测试命令转换为 EvaluationPlan。
-    repo = row["repo"].strip().lower()
-    runner = (
-        "multi-runner"
-        if variant == "pro"
-        else "django"
-        if repo == "django/django"
-        else "pytest"
-    )
-    tests = normalize_test_ids(row["FAIL_TO_PASS"]) + normalize_test_ids(
-        row["PASS_TO_PASS"]
-    )
-    setup = []
-    install = row.get("install_cmd")
-    if install is None:
-        # 只有源数据未提供 install_cmd 时才使用这些仓库的默认安装方式。
-        install = {
-            "scikit-learn/scikit-learn": "pip install -e . --no-build-isolation",
-            "matplotlib/matplotlib": "pip install -e .",
-            "pydata/xarray": "pip install -e .",
-        }.get(repo)
-    # 安装和测试命令来自准备阶段的源数据；bash -lc 表示执行给定的 Shell 命令字符串。
-    # 它们不是从 Agent 回答中解析出来的命令。
-    # Commands are explicit source instructions, quoted only when building arguments.
-    prefix = "" if variant == "pro" else "source /opt/miniconda3/bin/activate testbed; "
-    for command in (install,):
-        if command:
-            setup.append(["bash", "-lc", prefix + command])
-    command = row.get("test_cmd")
-    if not command:
-        if variant == "pro":
-            # SWE-Pro 不假定所有项目都使用 pytest，必须由源数据明确给出测试命令。
-            raise ValueError("SWE_PRO_TEST_COMMAND_REQUIRED")
-        if runner == "django":
-            argv = [
-                "python",
-                "tests/runtests.py",
-                "--verbosity",
-                "2",
-                "--parallel",
-                "1",
-                *tests,
-            ]
-        elif repo == "sympy/sympy" and re.match(
-            r"^1\.[0-8](?:\D|$)", str(row.get("version", ""))
-        ):
-            argv = ["python", "bin/test", *tests]
-        else:
-            argv = [
-                "python",
-                "-m",
-                "pytest",
-                "-rA",
-                "-v",
-                "-p",
-                "no:cacheprovider",
-                *tests,
-            ]
-        command = shlex.join(argv)
-    # 三个命令阶段由 scorer.py 按顺序执行；cwd 是私有评分环境中的仓库目录。
-    # 600000 毫秒是生成计划时的测试时间上限，实际还受整条任务剩余时间约束。
-    return {
-        "setup_argv": setup,
-        "pre_test_argv": [["bash", "-lc", prefix + row["pre_test_cmd"]]]
-        if row.get("pre_test_cmd")
-        else [],
-        "test_argv": ["bash", "-lc", prefix + command],
-        "cwd": row["workspace_path"],
-        "timeout_ms": 600000,
-    }
-
-
 def prepare_row(source, adapter):
-    # 拷贝后再归一化，避免修改调用方持有的原始样本。
-    variant = "pro"
+    from .v2_materials import SOURCE_COMMIT, DATASET_REVISION, FILES
+    import hashlib
     row = deepcopy(source)
-    required = ("instance_id", "repo", "base_commit", "problem_statement", "test_patch")
-    missing = [field for field in required if field not in row]
-    if missing:
-        raise ValueError("SWE_SOURCE_FIELDS_REQUIRED: " + ", ".join(missing))
-    if row.get("benchmark_variant", variant) != variant:
-        raise ValueError("SWE package received another benchmark variant")
-    # 默认把仓库放在平台工作区下的 repo 目录；无独立归档时使用镜像预置仓库。
-    row.setdefault("workspace_path", "/workspace/repo")
-    row.setdefault("runtime_assets", [])
-    # Normalize source aliases once; private expected IDs and test selection
-    # must use the same canonical spelling.
-    # 大小写两种源字段表示同一份测试名单；两者同时存在但内容不一致就拒绝。
-    for canonical, alias in (
-        ("FAIL_TO_PASS", "fail_to_pass"),
-        ("PASS_TO_PASS", "pass_to_pass"),
-    ):
-        values = [
-            normalize_test_ids(row[key]) for key in (canonical, alias) if key in row
-        ]
-        if not values:
-            raise ValueError("SWE_TEST_IDS_REQUIRED:" + canonical)
-        if len(values) == 2 and values[0] != values[1]:
-            raise ValueError("CONFLICTING_SWE_TEST_IDS")
-        tests = values[0]
-        if row["repo"].strip().lower() == "django/django":
-            # 将 Django 的“方法名 (类名)”写法转成“类名.方法名”，统一测试编号。
-            normalized = []
-            for test in tests:
-                match = re.fullmatch(r"(\S+) \(([^)]+)\)", test)
-                normalized.append(
-                    match.group(2) + "." + match.group(1) if match else test
-                )
-            tests = normalized
-        row[canonical] = tests
-    # 准备时先检查起始版本；Environment 真正恢复仓库时还会核对 HEAD。
+    if row.get("dataset_format") != "swe-pro-v2" or row.get("source_commit") != SOURCE_COMMIT or row.get("dataset_revision") != DATASET_REVISION:
+        raise ValueError("SWE_PRO_V2_PINNED_SOURCE_REQUIRED")
+    if row.get("repo_source_path") not in ("/app", "/testbed"):
+        raise ValueError("SWE_PRO_V2_EXPLICIT_REPO_SOURCE_PATH_REQUIRED")
     if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", row["base_commit"]):
         raise ValueError("SWE_REQUIRES_EXACT_BASE_COMMIT")
-    # Image identities are supplied with the published sample or package.
-    # Never derive a mutable tag while preparing an execution request.
-    # 公开仓库准备命令也只允许一个来源：标准 argv 列表，或转换前的 setup_cmd。
-    if "setup_argv" in row and row.get("setup_cmd"):
-        raise ValueError("CONFLICTING_SWE_PROVISION_CONFIGURATION")
-    row.setdefault(
-        "setup_argv",
-        [["bash", "-lc", row["setup_cmd"]]] if row.get("setup_cmd") else [],
-    )
-    row["evaluation_plan"] = evaluation_plan(row)
-    for field in ("test_script", "test_parser"):
-        if row.get(field) is not None:
-            row[field] = adapter.store_text(row[field])
-    # 官方任务的要求和接口说明也是题目的一部分，不能在转换时丢弃。
-    for field, heading in (
-        ("requirements", "Requirements"),
-        ("interface", "Interface"),
-    ):
-        if isinstance(row.get(field), str) and row[field].strip():
-            row["problem_statement"] += "\n\n## " + heading + "\n" + row[field]
-    # store_text 是 SDK 提供的准备能力：已有 ArtifactRef 原样传递，文本则通过
-    # Bridge 注入的上传接口保存为文件引用；本包不自己实现另一套文件传输。
-    row["test_patch"] = adapter.store_text(row["test_patch"])
-    # patch 是源格式中的参考修复补丁，不是 Agent 在本次任务中生成的候选补丁。
-    # 当前 evaluator 不应用参考补丁；这里只保留可选材料引用。
-    reference = row.get("reference_patch", row.get("patch"))
-    if reference is not None:
-        row["reference_patch"] = adapter.store_text(reference)
+    runtime = sample_runtime(row)
+    if not runtime or not re.search(r"@sha256:[0-9a-f]{64}$", runtime["image"]):
+        raise ValueError("SWE_PRO_V2_IMMUTABLE_IMAGE_REQUIRED")
+    if row.get("setup_argv") or row.get("setup_cmd") or row.get("runtime_assets") or row.get("evaluation_plan") or row.get("test_cmd"):
+        raise ValueError("SWE_PRO_V2_IMMUTABLE_IMAGE_CONFIGURATION_REQUIRED")
+    row["workspace_path"] = "/workspace/repo"
+    row["runtime_assets"] = []; row["setup_argv"] = []
+    row["evaluation_plan"] = {"setup_argv": [], "pre_test_argv": [], "test_argv": ["bash", "/tests/test.sh"], "cwd": "/workspace/repo", "timeout_ms": 3000000}
+    config = row["verifier_config"]
+    if not isinstance(config, str):
+        raise ValueError("SWE_PRO_V2_ORIGINAL_CONFIG_REQUIRED")
+    cfg = json.loads(config)
+    for canonical, field in (("FAIL_TO_PASS", "fail_to_pass"), ("PASS_TO_PASS", "pass_to_pass")):
+        ids = normalize_test_ids(cfg[field])
+        if normalize_test_ids(row[canonical]) != ids:
+            raise ValueError("SWE_PRO_V2_CONFIG_TEST_IDS_MISMATCH")
+        row[canonical] = ids
+    if not row["FAIL_TO_PASS"]:
+        raise ValueError("SWE_EXPECTED_TESTS_REQUIRED")
+    normalize_test_ids(cfg["selected_test_files_to_run"])
+    for field, filename in FILES.items():
+        value = row[field]
+        if not isinstance(value, str) or hashlib.sha256(value.encode("utf-8")).hexdigest() != row["verifier_hashes"].get(filename):
+            raise ValueError("SWE_PRO_V2_ORIGINAL_FILE_HASH_MISMATCH:" + filename)
+        row[field] = adapter.store_text(value)
+    if row.get("reference_patch") is not None:
+        row["reference_patch"] = adapter.store_text(row["reference_patch"])
     return row

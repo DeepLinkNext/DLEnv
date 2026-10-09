@@ -29,16 +29,18 @@ V1 的默认命令和 731 题来源保持不变。V2 使用已发布的 `dataset
 
 ```bash
 python3 examples/datasets/download.py --name swe_pro --version v2 --output ./swe-pro-v2-data
-python3 examples/datasets/prepare_swe_source.py --name swe_pro --version v2 --raw ./swe-pro-v2-data --engine docker
+python3 examples/datasets/prepare_swe_source.py --name swe_pro --version v2 --raw ./swe-pro-v2-data
 ```
 
-准备入口校验原始 Parquet、6436 个官方材料文件和 SHA256SUMS 的完整 642 题集合。每个固定镜像读取实际 WorkingDir，再在无网络、只读容器中用 Git 核验该题 base_commit，完成后写入 `image-bindings.json` 和 `dataset.yaml`。不把 V2 Parquet 改写成 JSONL；原始 verifier、gold patch 和材料摘要由 V2 Adapter 再次核验。
+准备入口离线校验原始 Parquet、6436 个官方材料文件和 SHA256SUMS 的完整 642 题集合，并从 `source-v2.json` 的固定镜像元数据生成 `image-bindings.json` 和 `dataset.yaml`。元数据按每题原始镜像 digest 记录平台和仓库目录，其来源是维护者已验真的 OCI 配置；不能把未知目录默认填成 `/app`。缺失、冲突或不完整的声明会拒绝准备。
 
-如果已经有 Hub 返回的 `DatasetImage` JSON 数组，可给同一准备命令添加 `--image-mappings /path/to/existing-mappings.json`。只接受原镜像与 registry_image 的 SHA-256 digest 一致、platform 为 linux/amd64 的记录；它只用于复用现有镜像进行仓库验证，不导入或复制镜像。数据分发仍由下列手册入口和 Hub 承担，Hub 会校验并复用目标仓库已有的 digest。
+V2 源准备不拉取镜像、不启动容器，也不需要 Docker/Podman 或 Hub 连接。原始 Parquet 不改写成 JSONL；V2 Adapter 继续核验原始 verifier、gold patch 和材料摘要。镜像由下面的 `data publish` 统一交给 Hub 同步到内部 Registry，已有内容经校验后复用。Worker 执行任务时从 Registry 拉取并缓存；Environment 初始化仓库、恢复 `base_commit` 并核对实际提交。
+
+V2 命令不再接受 `--engine` 或 `--image-mappings`；这些参数仅用于 V1。更新官方镜像版本时，维护者须同时更新固定 digest 与对应的真实目录元数据，不能沿用旧镜像的目录假设。
 
 ```bash
 uenv data prepare --package /path/to/swe-pro-1.0.3-package --output ./swe-pro-v2-prepared --hub https://HUB_HOST:18099 ./swe-pro-v2-data
-uenv data publish --prepared ./swe-pro-v2-prepared --hub https://HUB_HOST:18099
+uenv data publish --prepared ./swe-pro-v2-prepared --package /path/to/swe-pro-1.0.3-package --hub https://HUB_HOST:18099
 ```
 
 路径和 Hub 地址替换为实际已安装包及服务。Agent 任务网络与评分网络分别由 V2 数据集声明控制；本示例的 V2 包允许官方评分阶段联网及挂载该题自身材料，Agent 不因此获得网络权限。
@@ -74,7 +76,7 @@ uenv data publish ./swe-pro-data --package swe_pro-package.json
 
 发布后通过 `uenv data info full-swe-pro` 查看实际 revision。通用字段和发布规则见[发布代码和数据](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#发布代码和数据)。
 
-发布所需的 Hub 容器引擎和网络条件见[随数据集发布镜像](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#随数据集发布镜像)。
+发布所需的 Hub Registry 和网络条件见[随数据集发布镜像](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#随数据集发布镜像)。
 
 按[Worker 配置说明](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#在-worker-上启用并验证)在 Worker 上启用已发布数据。运行步骤见[运行评测](../../../docs/user/03-配置与运行任务/3.2-运行评测.md)。
 

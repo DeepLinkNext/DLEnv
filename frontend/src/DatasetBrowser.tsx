@@ -32,6 +32,136 @@ export function DatasetDetail({ id }: { id: string }) {
     />
   );
 }
+
+// Selection uses the directory first; only the chosen dataset's versions are read.
+// Transport pages are collected before showing options, never exposed as form pages.
+async function choicePages<T>(
+  read: (offset: number) => Promise<{ rows: T[]; next_offset?: number }>,
+  key: (row: T) => string,
+  signal: AbortSignal,
+): Promise<T[]> {
+  const rows: T[] = [], seen = new Set<string>();
+  let offset = 0;
+  while (!signal.aborted) {
+    const page = await read(offset);
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+    for (const row of page.rows) {
+      const identity = key(row);
+      if (seen.has(identity)) throw Error("数据集目录包含重复记录，请重新读取。");
+      seen.add(identity); rows.push(row);
+    }
+    if (page.next_offset === undefined) return rows;
+    if (!Number.isSafeInteger(page.next_offset) || page.next_offset <= offset || !page.rows.length)
+      throw Error("数据集目录返回了无效的后续位置，请重新读取。");
+    offset = page.next_offset;
+  }
+  throw new DOMException("Aborted", "AbortError");
+}
+
+export function DatasetPicker({ label, selected, exclude, disabled = false, hint, onSelect }: {
+  label: string;
+  selected?: api.DatasetRef;
+  exclude?: api.DatasetRef;
+  disabled?: boolean;
+  hint?: string;
+  onSelect: (row: api.DatasetSummary) => Promise<void>;
+}) {
+  const [search, setSearch] = useState("");
+  const [directory, setDirectory] = useState<api.DatasetCatalogPage["datasets"]>([]);
+  const [id, setId] = useState(selected?.id || "");
+  const [revision, setRevision] = useState(selected?.revision || "");
+  const [versions, setVersions] = useState<api.DatasetVersion[]>([]);
+  const [directoryError, setDirectoryError] = useState("");
+  const [versionError, setVersionError] = useState("");
+  const [directoryLoading, setDirectoryLoading] = useState(true);
+  const [versionLoading, setVersionLoading] = useState(false);
+  const [attempt, retry] = useState(0);
+  useEffect(() => {
+    if (selected?.id) { setId(selected.id); setRevision(selected.revision); }
+  }, [selected?.id, selected?.revision]);
+  useEffect(() => {
+    const controller = new AbortController();
+    setDirectoryLoading(true); setDirectoryError(""); setDirectory([]);
+    choicePages(async offset => {
+      const page = await api.listDatasetCatalog("", offset, controller.signal);
+      return { rows: page.datasets, next_offset: page.next_offset };
+    }, row => row.id, controller.signal)
+      .then(rows => { if (!controller.signal.aborted) setDirectory(rows); })
+      .catch(e => { if (!controller.signal.aborted) setDirectoryError(message(e)); })
+      .finally(() => { if (!controller.signal.aborted) setDirectoryLoading(false); });
+    return () => controller.abort();
+  }, [attempt]);
+  useEffect(() => {
+    const controller = new AbortController();
+    setVersions([]); setVersionError(""); setVersionLoading(!!id);
+    if (id) choicePages(async offset => {
+      const page = await api.listDatasetVersions(id, offset, controller.signal);
+      return { rows: page.versions, next_offset: page.next_offset };
+    }, row => row.revision, controller.signal)
+      .then(rows => {
+        if (controller.signal.aborted) return;
+        setVersions(rows);
+        setRevision(current => rows.some(row => row.revision === current) ? current :
+          rows.length === 1 && rows[0].publication_status !== "publishing" ? rows[0].revision : "");
+      })
+      .catch(e => { if (!controller.signal.aborted) setVersionError(message(e)); })
+      .finally(() => { if (!controller.signal.aborted) setVersionLoading(false); });
+    return () => controller.abort();
+  }, [id, attempt]);
+  const options = directory.filter(row => row.id.toLowerCase().includes(search.trim().toLowerCase()));
+  const version = versions.find(row => row.revision === revision);
+  const partitions = version?.publication_status === "publishing" ? [] : version?.partitions || [];
+  const selectedKey = selected?.id ? api.datasetKey(selected) : "";
+  const excludeKey = exclude?.id ? api.datasetKey(exclude) : "";
+  return <section className="form-stack" aria-label={label}>
+    <h3>{label}</h3>
+    {hint && <p className="muted">{hint}</p>}
+    <SearchBox value={search} onChange={setSearch} placeholder={"搜索" + label + "名称"} />
+    {directoryError && <Notice tone="red">{directoryError}</Notice>}
+    {versionError && <Notice tone="red">{versionError}</Notice>}
+    {(directoryError || versionError) && <Button disabled={disabled} onClick={() => retry(v => v + 1)}>重新读取数据集</Button>}
+    <div className="form-grid">
+      <Field label="数据集">
+        <select aria-label={label + "：数据集"} value={id} disabled={disabled || directoryLoading || !!directoryError}
+          onChange={e => { setId(e.target.value); setRevision(""); }}>
+          <option value="">{directoryLoading ? "正在读取数据集…" : "请选择数据集"}</option>
+          {id && !options.some(row => row.id === id) && <option value={id}>{id}（当前选择）</option>}
+          {options.map(row => <option key={row.id} value={row.id}>{row.id}</option>)}
+        </select>
+      </Field>
+      <Field label="版本">
+        <select aria-label={label + "：版本"} value={revision} disabled={disabled || !id || versionLoading || !!versionError}
+          onChange={e => setRevision(e.target.value)}>
+          <option value="">{versionLoading ? "正在读取版本…" : "请选择版本"}</option>
+          {versions.map(row => <option key={row.revision} value={row.revision} disabled={row.publication_status === "publishing"}>
+            {row.dataset_package.version} · {shortRevision(row.revision)} · {statusLabels[row.publication_status]}
+          </option>)}
+        </select>
+      </Field>
+      <Field label="划分">
+        <select aria-label={label + "：划分"}
+          value={partitions.some(row => api.datasetKey(row.dataset) === selectedKey) ? selectedKey : ""}
+          disabled={disabled || versionLoading || !version || version.publication_status === "publishing" || !!versionError}
+          onChange={e => {
+            const row = partitions.find(row => api.datasetKey(row.dataset) === e.target.value);
+            if (row && api.datasetKey(row.dataset) !== excludeKey) void onSelect(row);
+          }}>
+          <option value="">请选择划分</option>
+          {partitions.map(row => <option key={api.datasetKey(row.dataset)} value={api.datasetKey(row.dataset)}
+            disabled={api.datasetKey(row.dataset) === excludeKey}>
+            {row.dataset.split}{row.dataset.subset ? " / " + row.dataset.subset : ""}（{number(row.sample_count)} 条）
+          </option>)}
+        </select>
+      </Field>
+    </div>
+    {!directoryLoading && !directoryError && !options.length && <p className="muted">没有匹配的数据集。</p>}
+    {version?.publication_status === "legacy_unknown" && <Notice>此历史版本的发布完整性未知，提交前将由 Hub 校验。</Notice>}
+    {selected?.id && <p role="status" aria-live="polite" title={selected.revision}>
+      已选择：<strong>{selected.id} / {selected.split}{selected.subset ? " / " + selected.subset : ""}</strong> · {shortRevision(selected.revision)}
+    </p>}
+  </section>;
+}
+
 export function DatasetBrowser({
   initialSearch = "",
   exactId,

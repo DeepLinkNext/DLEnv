@@ -67,10 +67,13 @@ class WorkerAgentContext(AgentContext):
         except RpcError as error:
             raise AgentRuntimeError({"code": error.code}) from error
 
-    async def generate(self, messages):
+    async def generate(self, messages, *, enable_tools=True):
         if self._tool_failure is not None:
             raise self._tool_failure
-        generation = await self._request("generate", messages)
+        if type(enable_tools) is not bool:
+            raise AgentRuntimeError({"code": "INVALID_GENERATION_REQUEST"})
+        request = messages if enable_tools else {"messages": messages, "enable_tools": False}
+        generation = await self._request("generate", request)
         python_names = {b["name"] for b in self._tools if "native_agent" not in b}
         self._mcp_pending = {
             c["tool_call_id"]: deepcopy(c)

@@ -22,6 +22,7 @@ class SweProInput(UEnvModel):
     workspace_path: Annotated[str, Field("Sandbox workspace path", min_length=1)]
     # Agent 开始前的准备命令；每个内层列表是一条命令的程序名及参数。
     # 私有测试重建仓库时也会执行它，和 evaluation_plan 中的评分准备命令用途不同。
+    repo_source_path: Annotated[str, Field("Verified immutable image repository path", min_length=1)]
     setup_argv: Annotated[
         list[list[str]], Field("Source repository setup before Agent execution")
     ] = []
@@ -37,6 +38,11 @@ class SweProInput(UEnvModel):
 class SweProPrivateData(UEnvModel):
     """Scorer-only SWE-bench Pro tests."""
 
+    verifier_script: Annotated[ArtifactRef, Field("Original V2 verifier script")]
+    verifier_config: Annotated[ArtifactRef, Field("Original V2 verifier configuration")]
+    verifier_hashes: Annotated[dict[str, str], Field("Pinned original verifier file SHA256 values")]
+    source_commit: Annotated[str, Field("Official V2 source commit")]
+    dataset_revision: Annotated[str, Field("Official dataset revision")]
     # 隐藏测试补丁；scorer.py 在应用 Agent 的候选补丁之后再应用它。
     test_patch: Annotated[ArtifactRef, Field("Hidden test patch")]
     # 官方每题各有一份测试脚本与日志解析器；通过附件发布，仅评分进程读取。

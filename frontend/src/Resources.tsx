@@ -417,7 +417,7 @@ export function ComponentEditor({
                 const input = { role, files },
                   encoded = JSON.stringify(input);
                 if (pending.current?.input !== encoded)
-                  pending.current = { input: encoded, id: crypto.randomUUID() };
+                  pending.current = { input: encoded, id: api.createRequestId() };
                 const id = pending.current.id;
                 try {
                   await api.publishPackage(input, id, true);
@@ -600,12 +600,14 @@ export function PackagePicker({
   role = "agent",
   defaultId,
   disabled,
+  selected,
   onSelect,
 }: {
   label: string;
   role?: api.PackageRole;
   defaultId: string;
   disabled: boolean;
+  selected?: Pick<api.ResolvedComponent, "id" | "version">;
   onSelect: (
     component: api.ResolvedComponent,
     manifest: api.JsonObject,
@@ -615,7 +617,7 @@ export function PackagePicker({
     [releases, setReleases] = useState<api.PackageRelease[]>([]),
     [offset, setOffset] = useState<number | undefined>(0);
   const [error, setError] = useState(""),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState("");
   return (
     <Panel title={label} className="package-picker">
       <div className="padded form-stack">
@@ -624,7 +626,7 @@ export function PackagePicker({
             <input
               value={id}
               placeholder="输入名称，留空查看全部版本"
-              disabled={disabled || busy}
+              disabled={disabled || !!busy}
               onChange={(e) => {
                 setId(e.target.value);
                 setReleases([]);
@@ -633,9 +635,9 @@ export function PackagePicker({
             />
           </Field>
           <Button
-            disabled={disabled || busy}
+            disabled={disabled || !!busy}
             onClick={async () => {
-              setBusy(true);
+              setBusy("query");
               setError("");
               try {
                 const page = await api.listPackages(role, id.trim(), 0, 20);
@@ -644,26 +646,36 @@ export function PackagePicker({
               } catch (e) {
                 setError(message(e));
               } finally {
-                setBusy(false);
+                setBusy("");
               }
             }}
           >
-            {busy ? "查询中…" : "查询发布版本"}
+            {busy === "query" ? "查询中…" : "查询发布版本"}
           </Button>
         </div>
+        {selected?.id && selected.version && (
+          <p role="status" aria-live="polite">
+            已选择：<strong>{selected.id} @ {selected.version}</strong>
+          </p>
+        )}
         {error && <Notice tone="red">{error}</Notice>}
-        {releases.map((release) => (
+        {releases.map((release) => {
+          const key = JSON.stringify([release.id, release.version]);
+          const isSelected = selected?.id === release.id && selected.version === release.version;
+          return (
           <div
             className="package-picker-result"
-            key={JSON.stringify([release.id, release.version])}
+            key={key}
           >
             <code>
               {release.id} @ {release.version}
             </code>
             <Button
-              disabled={disabled || busy}
+              variant={isSelected ? "primary" : ""}
+              aria-pressed={isSelected}
+              disabled={disabled || !!busy || isSelected}
               onClick={async () => {
-                setBusy(true);
+                setBusy(key);
                 setError("");
                 try {
                   const selected = await api.getPackage({
@@ -674,19 +686,20 @@ export function PackagePicker({
                 } catch (e) {
                   setError(message(e));
                 } finally {
-                  setBusy(false);
+                  setBusy("");
                 }
               }}
             >
-              选择该版本
+              {busy === key ? "正在选择…" : isSelected ? "已选择" : "选择该版本"}
             </Button>
           </div>
-        ))}
+          );
+        })}
         {!!releases.length && offset !== undefined && (
           <Button
-            disabled={disabled || busy}
+            disabled={disabled || !!busy}
             onClick={async () => {
-              setBusy(true);
+              setBusy("query");
               setError("");
               try {
                 const page = await api.listPackages(
@@ -700,7 +713,7 @@ export function PackagePicker({
               } catch (e) {
                 setError(message(e));
               } finally {
-                setBusy(false);
+                setBusy("");
               }
             }}
           >

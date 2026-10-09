@@ -26,6 +26,7 @@ class SweWorkspaceTests(unittest.TestCase):
                 task = TaskSpec({}, "same-sample", package["input_model"](
                     instruction="Repair add", repo="example/repo", base_commit=case["base_commit"],
                     workspace_path=".", runtime_assets=[case["public_ref"]],
+                    **({"repo_source_path": "/app"} if name == "swe_pro" else {}),
                 ))
                 prepare = importlib.import_module(name + ".repository").prepare_repository
                 agent, grading = SandboxSession({}, task_dir), SandboxSession({}, score_dir)

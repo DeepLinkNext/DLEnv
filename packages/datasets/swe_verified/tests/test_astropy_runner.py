@@ -22,7 +22,7 @@ class AstropyRunnerContract(unittest.TestCase):
         expected = list(row["FAIL_TO_PASS"]), list(row["PASS_TO_PASS"])
         plan = evaluation_plan(row)
         argv = shlex.split(plan["test_argv"][2].split("; ", 1)[1])
-        self.assertEqual(argv[-1], "tests/test_misc.py")
+        self.assertEqual(argv[argv.index("-o") - 1], "tests/test_misc.py")
         self.assertEqual(argv[argv.index("-o") + 1], "console_output_style=classic")
         self.assertEqual((row["FAIL_TO_PASS"], row["PASS_TO_PASS"]), expected)
         self.assertEqual(plan["timeout_ms"], 600000)
@@ -53,7 +53,9 @@ class AstropyRunnerContract(unittest.TestCase):
                   task=SimpleNamespace(input=SimpleNamespace(model_dump=lambda: {
                       "base_commit": "a" * 40, "repo": "astropy/astropy"})))
         sandbox = MagicMock()
+        sandbox.read_file.side_effect = [output.encode() if isinstance(output, str) else output, b""]
         sandbox.run.side_effect = [dict(exit_code=0, stdout=b"", stderr=b""),
+                                  dict(exit_code=0, stdout=b"", stderr=b""),
                                   dict(exit_code=0, stdout=b"", stderr=b""),
                                   dict(exit_code=0, stdout=output.encode(), stderr=b"")]
         reader = MagicMock(); reader.read_artifact.return_value = b""
@@ -72,6 +74,22 @@ class AstropyRunnerContract(unittest.TestCase):
         self.assertFalse(grade_report(classic.replace("test_repair PASSED", "test_repair FAILED"),
                          ["tests/test_misc.py::test_repair"], ["tests/test_misc.py::test_existing"],
                          repo="astropy/astropy", exit_code=1)["success"])
+
+    def test_legacy_override_ini_never_consumes_selected_test_paths(self):
+        import argparse
+        command = evaluation_plan(self.row())["test_argv"][2].split("; ", 1)[1]
+        argv = shlex.split(command)[3:]
+        # Pytest 3.3.1 Config._get_override_ini_value consumes lists of lists:
+        # every item after -o is another key=value until the next option.
+        parser = argparse.ArgumentParser()
+        parser.add_argument("-rA", action="store_true")
+        parser.add_argument("-v", action="store_true")
+        parser.add_argument("-p")
+        parser.add_argument("-o", action="append", nargs="+")
+        parser.add_argument("tests", nargs="*")
+        parsed = parser.parse_args(argv)
+        self.assertEqual(parsed.tests, ["tests/test_misc.py"])
+        self.assertEqual(parsed.o, [["console_output_style=classic"]])
 
 
 if __name__ == "__main__":

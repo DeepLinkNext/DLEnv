@@ -48,6 +48,118 @@ class OpenAIToolProtocolTests(unittest.TestCase):
         SchemaRegistry.bundled().validate("GenerationEvent", result)
         return result, json.loads(send.call_args.args[0].data)
 
+    def tokenize_command(self):
+        self.command["model"]["endpoint"] = "https://model.example/v1"
+        self.command["model"]["generation"]["max_output_tokens"] = 10
+        self.command["model"]["tokenization"] = {"provider":"vllm","endpoint":"https://model.example/tokenize"}
+
+    def test_real_tokenizer_body_shares_normalized_input_and_model_credentials(self):
+        self.tokenize_command()
+        self.command["model"]["credential_ref"]="test-reference"
+        self.provider.resolve_credential=lambda ref:"test-credential"
+        facts={"count":12,"max_model_len":32,"tokens":list(range(12))}
+        generated={"model":self.command["model"]["model_id"],"choices":[{"message":{"content":"answer"},"finish_reason":"stop"}],"usage":{"completion_tokens":1,"prompt_tokens":12}}
+        with patch("uenv.worker.openai_model_provider.urlopen",side_effect=[io.BytesIO(json.dumps(facts).encode()),io.BytesIO(json.dumps(generated).encode())]) as send:
+            result=self.provider.generate(self.command)
+        self.assertEqual(send.call_count,2)
+        first,second=[call.args[0] for call in send.call_args_list]
+        self.assertEqual(first.full_url,"https://model.example/tokenize")
+        self.assertEqual(second.full_url,"https://model.example/v1/chat/completions")
+        tokenize,chat=json.loads(first.data),json.loads(second.data)
+        for key in ("model","messages","tools"):self.assertEqual(tokenize[key],chat[key])
+        self.assertFalse(tokenize["return_token_strs"])
+        self.assertNotIn("max_tokens",tokenize)
+        self.assertEqual(first.get_header("Authorization"),second.get_header("Authorization"))
+        self.assertEqual(result["input_token_count"],12)
+        self.assertLessEqual(send.call_args_list[1].kwargs["timeout"],send.call_args_list[0].kwargs["timeout"])
+
+    def test_only_valid_preflight_overflow_is_typed_unstarted_and_never_generates(self):
+        self.tokenize_command()
+        for count in (23,32,33):
+            with self.subTest(count=count),patch("uenv.worker.openai_model_provider.urlopen",return_value=io.BytesIO(json.dumps({"count":count,"max_model_len":32,"tokens":list(range(count))}).encode())) as send:
+                with self.assertRaisesRegex(RpcError,"^MODEL_CONTEXT_WINDOW_EXCEEDED_UNSTARTED$"):self.provider.generate(self.command)
+                self.assertEqual(send.call_count,1)
+
+    def test_tokenizer_does_not_estimate_usage_or_accept_invalid_token_facts(self):
+        self.tokenize_command()
+        for changes in ({"count":True},{"count":-1},{"count":1.5},{"count":3},{"max_model_len":True},{"max_model_len":0},{"tokens":[True,1]},{"tokens":[-1,1]},{"tokens":None}):
+            facts={"count":2,"max_model_len":32,"tokens":[0,1],**changes}
+            with self.subTest(changes=changes),patch("uenv.worker.openai_model_provider.urlopen",return_value=io.BytesIO(json.dumps(facts).encode())) as send:
+                with self.assertRaisesRegex(RpcError,"^MODEL_TOKENIZATION_RESPONSE_INVALID$"):self.provider.generate(self.command)
+                self.assertEqual(send.call_count,1)
+
+    def test_tokenizer_http_400_disconnect_and_malformed_body_are_not_context_refusals(self):
+        from urllib.error import HTTPError,URLError
+        self.tokenize_command()
+        for cause,expected in [(HTTPError("https://model.example/tokenize",400,"bad",{},io.BytesIO(b'{"error":{"message":"maximum context exceeded"}}')),"MODEL_TOKENIZATION_HTTP_ERROR_400"),(URLError("lost response"),"MODEL_TOKENIZATION_TRANSPORT_ERROR"),(TimeoutError(),"MODEL_REQUEST_TIMEOUT")]:
+            with self.subTest(expected=expected),patch("uenv.worker.openai_model_provider.urlopen",side_effect=cause) as send:
+                with self.assertRaisesRegex(RpcError,"^"+expected+"$"):self.provider.generate(self.command)
+                self.assertEqual(send.call_count,1)
+        with patch("uenv.worker.openai_model_provider.urlopen",return_value=io.BytesIO(b"not-json")):
+            with self.assertRaisesRegex(RpcError,"^MODEL_TOKENIZATION_RESPONSE_INVALID$"):self.provider.generate(self.command)
+
+    def test_tokenization_rejects_another_origin_or_unsupported_protocol_before_any_http(self):
+        self.tokenize_command()
+        for config in ({"provider":"guess","endpoint":"https://model.example/tokenize"},{"provider":"vllm","endpoint":"https://other.example/tokenize"},{"provider":"vllm","endpoint":"http://model.example/tokenize"},{"provider":"vllm","endpoint":"https://credential@model.example/tokenize"},{"provider":"vllm","endpoint":"https://model.example/tokenize#fragment"}):
+            self.command["model"]["tokenization"]=config
+            with self.subTest(config=config),patch("uenv.worker.openai_model_provider.urlopen") as send:
+                with self.assertRaisesRegex(RpcError,"^MODEL_TOKENIZATION_CONFIG_INVALID$"):self.provider.generate(self.command)
+                send.assert_not_called()
+
+    def test_summary_preflight_omits_tools_and_legacy_does_not_guess_tokenizer_endpoint(self):
+        self.tokenize_command();self.command["tools"]=[];self.command["enable_tools"]=False
+        facts={"count":12,"max_model_len":32,"tokens":list(range(12))}
+        generated={"choices":[{"message":{"content":"summary"},"finish_reason":"stop"}],"usage":{"completion_tokens":1}}
+        with patch("uenv.worker.openai_model_provider.urlopen",side_effect=[io.BytesIO(json.dumps(facts).encode()),io.BytesIO(json.dumps(generated).encode())]) as send:
+            result=self.provider.generate(self.command)
+        self.assertNotIn("tools",json.loads(send.call_args_list[0].args[0].data))
+        self.assertNotIn("input_token_count",result)
+        del self.command["model"]["tokenization"]
+        with patch("uenv.worker.openai_model_provider.urlopen",return_value=io.BytesIO(json.dumps(generated).encode())) as send:self.provider.generate(self.command)
+        self.assertEqual(send.call_count,1)
+
+    def test_actual_prompt_usage_is_recorded_without_changing_token_trace(self):
+        facts = dict(input_token_ids=[10, 11], output_token_ids=[12],
+                     output_logprobs=[-0.5], loss_mask=[1])
+        for count in (0, 137, 131072):
+            with self.subTest(count=count):
+                data = dict(model=self.command["model"]["model_id"],
+                    choices=[dict(message=dict(content="answer"), finish_reason="stop")],
+                    usage=dict(completion_tokens=1, prompt_tokens=count), **facts)
+                with patch("uenv.worker.openai_model_provider.urlopen",
+                           return_value=io.BytesIO(json.dumps(data).encode())):
+                    result = self.provider.generate(self.command)
+                SchemaRegistry.bundled().validate("GenerationEvent", result)
+                self.assertEqual(result["input_token_count"], count)
+                self.assertEqual(result["output_token_count"], 1)
+                for key, value in facts.items(): self.assertEqual(result[key], value)
+        legacy, _ = self.invoke(dict(content="legacy"))
+        self.assertNotIn("input_token_count", legacy)
+
+    def test_invalid_prompt_usage_is_not_relabelled_as_measured_count(self):
+        for value in (-1, True, 1.25, "137", None):
+            with self.subTest(value=value):
+                data = dict(model=self.command["model"]["model_id"],
+                    choices=[dict(message=dict(content="answer"), finish_reason="stop")],
+                    usage=dict(completion_tokens=1, prompt_tokens=value))
+                with patch("uenv.worker.openai_model_provider.urlopen",
+                           return_value=io.BytesIO(json.dumps(data).encode())):
+                    with self.assertRaisesRegex(RpcError, "MODEL_INPUT_USAGE_INVALID"):
+                        self.provider.generate(self.command)
+
+    def test_summary_request_has_no_tools_and_rejects_ambiguous_modes_before_http(self):
+        self.command["tools"]=[]
+        self.command["enable_tools"]=False
+        event,body=self.invoke({"content":"summary"})
+        self.assertNotIn("tools",body)
+        self.assertFalse(event["tools_enabled"])
+        for mode,bindings in [(False,[self.binding]),(0,[]),("none",[])]:
+            with self.subTest(mode=mode),patch("uenv.worker.openai_model_provider.urlopen") as send:
+                self.command["enable_tools"],self.command["tools"]=mode,bindings
+                with self.assertRaisesRegex(RpcError,"INVALID_GENERATION_REQUEST"):
+                    self.provider.generate(self.command)
+                send.assert_not_called()
+
     def test_markdown_and_xml_text_do_not_authorize_tool_execution(self):
         # The first response reproduces the real acceptance endpoint's output.
         call = '{"name":"add","arguments":{"left":137,"right":29}}'

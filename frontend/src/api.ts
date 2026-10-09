@@ -81,6 +81,19 @@ export interface WorkerStatus {
   }[];
 }
 
+export function createRequestId(): string {
+  const entropy = globalThis.crypto;
+  if (typeof entropy?.randomUUID === "function") return entropy.randomUUID();
+  // Public HTTP origins lack randomUUID; getRandomValues retains secure entropy.
+  if (typeof entropy?.getRandomValues !== "function")
+    throw new Error("浏览器无法生成安全的请求编号，请使用支持 Web Crypto 的浏览器。");
+  const bytes = entropy.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -211,6 +224,30 @@ async function request(
         "此版本未发布源码归档，无法查看固定版本源码。运行包仍可按发布清单在 Worker 启用。",
         404,
       );
+    }
+    // Translate only known contract codes; arbitrary upstream text stays private.
+    if (path === "/trainings" && response.status === 400 &&
+        (response.headers.get("Content-Type") || "").includes("application/json")) {
+      const reasons: Record<string, string> = {
+        HELD_OUT_VALIDATION_INPUT_REQUIRED: "请选择独立验证集，不能使用训练集代替。",
+        INVALID_VALIDATION_INPUT: "验证集尚未配置，请在选择数据步骤选择独立验证集。",
+        VALIDATION_RUN_MISMATCH: "验证集的模型或执行配置与训练不一致。",
+        TRAIN_VALIDATION_OVERLAP: "训练集与验证集存在重叠，请重新选择验证集。",
+        TRAINING_MODEL_REQUIRED: "请填写共享模型目录。",
+        TRAINING_MODEL_MISMATCH: "共享模型目录与任务配置中的模型不一致。",
+        UNKNOWN_TRAINING_SETTING: "训练参数包含当前配方不支持的字段。",
+        INVALID_TRAINING_SETTING_TYPE: "训练参数的值类型不正确。",
+        INVALID_TRAINING_RESOURCES: "训练节点数、GPU 数和训练轮数必须是正整数。",
+      };
+      try {
+        const body: unknown = await response.json();
+        const code = body && typeof body === "object" && "error" in body
+          ? (body as { error: unknown }).error : undefined;
+        if (typeof code === "string" && Object.hasOwn(reasons, code))
+          throw new ApiError(reasons[code], response.status);
+      } catch (error) {
+        if (error instanceof ApiError) throw error;
+      }
     }
     // Do not echo an arbitrary upstream response (HTML, server paths or secrets).
     throw new ApiError(
@@ -1703,6 +1740,7 @@ export async function createTraining(
     run: JsonObject;
     trainer: JsonObject;
     mode: "sync" | "async";
+    validation_run?: JsonObject;
   },
   key: string,
 ): Promise<Operation> {

@@ -53,6 +53,12 @@ message GenerationConfig {
   repeated string stop = 4 [json_name = "stop", (required) = true, (field_rule) = "{\"description\":\"【功能：模型生成参数】停止字符串列表\",\"default\":[],\"items\":{\"description\":\"停止串\"}}"];
 }
 
+message ModelTokenizationSpec {
+  option (message_rule) = "{\"description\":\"【功能：模型输入准入】显式使用同一模型服务的真实 tokenizer；不发起生成、不改变模型和预算\",\"additionalProperties\":false}";
+  optional string provider = 1 [json_name = "provider", (required) = true, (field_rule) = "{\"enum\":[\"vllm\"],\"description\":\"【功能：模型输入准入】实际 tokenizer 协议\"}"];
+  optional string endpoint = 2 [json_name = "endpoint", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：模型输入准入】同一模型服务的明确 tokenizer URL，保持原 TLS 与凭据；不可指定另一服务\"}"];
+}
+
 message ModelSpec {
   option (message_rule) = "{\"description\":\"【功能：模型服务调用】统一模型端点；训练时可指向 Bridge ModelGateway\",\"additionalProperties\":false}";
   optional string endpoint = 1 [json_name = "endpoint", (required) = true, (field_rule) = "{\"description\":\"【功能：模型服务调用】端点地址，不包含密钥\"}"];
@@ -61,6 +67,7 @@ message ModelSpec {
   optional GenerationConfig generation = 4 [json_name = "generation", (required) = true, (field_rule) = "{\"default\":{},\"description\":\"【功能：模型服务调用】用户填写统一生成参数；Worker 的 ModelProvider 在每次模型调用时使用\"}"];
   optional string source = 5 [json_name = "source", (required) = true, (field_rule) = "{\"description\":\"【功能：模型服务调用】模型来源，模拟必须显式声明\",\"enum\":[\"real\",\"simulated\"]}"];
   optional int64 max_transport_retries = 6 [json_name = "max_transport_retries", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型服务调用】仅确认请求未被服务接纳，或服务支持同一请求幂等时的传输重试上限；是否接纳不明时禁止盲目重试\",\"default\":0}"];
+  optional ModelTokenizationSpec tokenization = 7 [json_name = "tokenization", (field_rule) = "{\"description\":\"【功能：模型输入准入】可选真实输入准入；省略保持现有单次生成调用，不猜测服务的 tokenizer 路由\"}"];
 }
 
 message Limits {

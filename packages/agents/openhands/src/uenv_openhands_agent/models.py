@@ -15,3 +15,7 @@ class OpenHandsAgentConfig(UEnvModel):
     system_prompt: Annotated[
         str, Field("用户附加的系统提示；空字符串表示不额外添加提示。")
     ] = ""
+
+    context_condensation: Annotated[
+        bool, Field("启用官方上下文摘要；摘要使用本任务同一模型、生成预算与轨迹，默认关闭。")
+    ] = False

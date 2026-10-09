@@ -22,6 +22,12 @@ message Message {
   optional string reasoning_content = 5 [json_name = "reasoning_content", (field_rule) = "{\"description\": \"【功能：模型上下文】模型返回的独立推理文本；保留用于轨迹、评分及后续 assistant 消息，不作为最终答案，不改变 token 事实\"}"];
 }
 
+message GenerationRequest {
+  option (message_rule) = "{\"description\":\"【功能：同一预算内模型生成】默认保留全部所选工具；显式关闭仅允许无工具生成，不改变执行授权\",\"additionalProperties\":false}";
+  repeated Message messages = 1 [json_name = "messages", (required) = true, (field_rule) = "{\"description\":\"【功能：同一预算内模型生成】本次统一消息；保持原消息校验和文件归属\"}"];
+  optional bool enable_tools = 2 [json_name = "enable_tools", (field_rule) = "{\"description\":\"【功能：同一预算内模型生成】默认提供全部所选工具；false仅关闭本次工具提议，不修改执行绑定或预算\"}"];
+}
+
 message Observation {
   option (message_rule) = "{\"description\":\"【功能：环境向 Agent 返回信息】公开观测；content 统一承载文本、文件引用和结构化内容，不另设 data\",\"additionalProperties\":false}";
   repeated ContentPart content = 1 [json_name = "content", (required) = true, (field_rule) = "{\"description\":\"【功能：环境向 Agent 返回信息】有序原始可见内容\"}"];
@@ -56,6 +62,8 @@ message GenerationEvent {
   optional bytes raw_response = 18 [(json_value) = true, json_name = "raw_response", (field_rule) = "{\"type\": \"object\", \"description\": \"【功能：模型单次生成记录】模型适配器填写原始截断响应；轨迹与评分读取生成证据，禁止据此执行工具或替代配置\"}"];
   optional string reasoning_content = 19 [json_name = "reasoning_content", (field_rule) = "{\"description\": \"【功能：模型单次生成记录】模型返回的独立推理文本；保留用于轨迹、评分及后续 assistant 消息，不作为最终答案，不改变 token 事实\"}"];
   optional ParameterVersionRange parameter_version_range = 20 [json_name = "parameter_version_range", (field_rule) = "{\"description\":\"【功能：模型单次生成记录】跨版本生成的已知版本范围；与 parameter_version 互斥；不伪造逐 token 版本\"}"];
+  optional int64 input_token_count = 21 [json_name = "input_token_count", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型单次生成记录】供应方返回的实际输入 token 用量；未提供时省略，不估算或补零；不替代 input_token_ids 或输出预算\"}"];
+  optional bool tools_enabled = 22 [json_name = "tools_enabled", (field_rule) = "{\"description\":\"【功能：生成调用事实】本次是否提供所选工具；无工具摘要仍计原预算和轨迹\"}"];
 }
 
 message ToolCall {

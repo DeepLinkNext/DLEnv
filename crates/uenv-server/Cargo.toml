@@ -13,7 +13,7 @@ uuid = { version = "1", features = ["v4"] }
 uenv-contracts = { path = "../uenv-contracts" }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tonic = { version = "0.14", features = ["tls-ring", "tls-native-roots"] }
+tonic = { version = "0.14", features = ["tls-ring", "tls-native-roots", "gzip"] }
 tonic-health = "0.14"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }

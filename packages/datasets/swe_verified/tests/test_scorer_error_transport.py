@@ -75,7 +75,9 @@ class ScorerErrorTransportTests(unittest.TestCase):
         request = SimpleNamespace(final_answer=[], private_data=SimpleNamespace(model_dump=lambda: private),
                     task=SimpleNamespace(input=SimpleNamespace(model_dump=lambda: {"base_commit": "a"*40})))
         sandbox = MagicMock()
+        sandbox.read_file.side_effect = [output.encode() if isinstance(output, str) else output, b""]
         sandbox.run.side_effect = [dict(exit_code=0, stdout=b"", stderr=b""),
+                                  dict(exit_code=0, stdout=b"", stderr=b""),
                                    dict(exit_code=0, stdout=b"", stderr=b""),
                                    dict(exit_code=exit_code, stdout=output, stderr=b"")]
         scorer = MagicMock()

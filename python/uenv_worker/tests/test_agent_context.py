@@ -106,3 +106,29 @@ class AgentContextTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AgentRuntimeError) as raised:
             await context.call_tool({"tool_call_id": "first"})
         self.assertIs(raised.exception, original)
+
+
+class CountedSummaryContextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_no_tools_uses_the_same_generate_rpc_and_default_keeps_original_wire(self):
+        class Peer:
+            def __init__(self): self.requests=[]
+            def request(self, method, value):
+                self.requests.append((method,deepcopy(value)))
+                return {"response":[],"finish_reason":"stop"}
+        peer=Peer();context=WorkerAgentContext(peer,SchemaRegistry.bundled(),[])
+        messages=[{"role":"user","content":[]}]
+        await context.generate(messages)
+        await context.generate(messages,enable_tools=False)
+        self.assertEqual(peer.requests,[("generate",messages),
+                          ("generate",{"messages":messages,"enable_tools":False})])
+        messages[0]["content"].append({"kind":"text","text":"changed"})
+        self.assertEqual(peer.requests[1][1]["messages"][0]["content"],[])
+
+    async def test_invalid_modes_never_reach_the_model_rpc(self):
+        class Peer:
+            def request(self,*args): raise AssertionError("invalid mode must not dispatch")
+        context=WorkerAgentContext(Peer(),SchemaRegistry.bundled(),[])
+        for invalid in (None,0,1,"none",[],{}):
+            with self.subTest(invalid=invalid),self.assertRaises(AgentRuntimeError) as error:
+                await context.generate([],enable_tools=invalid)
+            self.assertEqual(error.exception.code,"INVALID_GENERATION_REQUEST")

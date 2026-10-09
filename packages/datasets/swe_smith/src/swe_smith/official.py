@@ -16,8 +16,10 @@ def installation_argv(repo):
     """
     from swesmith.profiles.python import PythonProfile
     repository = profile(repo)
-    commands = repository.install_cmds
-    if not commands:
+    # install_cmds is a PythonProfile extension, not a RepoProfile field.
+    # Other pinned profiles keep their own test command and image dependencies.
+    commands = getattr(repository, "install_cmds", [])
+    if commands == []:
         return []
     if not isinstance(commands, list) or any(not isinstance(cmd, str) or not cmd.strip() for cmd in commands):
         raise ValueError('SWE_SMITH_INVALID_INSTALL_COMMANDS')

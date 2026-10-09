@@ -22,6 +22,18 @@ class AgentPackages(unittest.TestCase):
             importlib.import_module("uenv_openhands_agent.agent")
             importlib.import_module("uenv_plain_agent.agent")
 
+    def test_context_condensation_is_optional_typed_and_still_uses_integration(self):
+        from uenv_openhands_agent.agent import OpenHandsAgent
+        from uenv.sdk.errors import RpcError
+        for enabled in (None, False, True):
+            config={"system_prompt":"", "final_answer_tool":""}
+            if enabled is not None: config["context_condensation"]=enabled
+            with patch("uenv_openhands_agent.agent.OpenHandsIntegration") as constructor:
+                OpenHandsAgent(config).prepare(None, [], {}, {}, "/tmp", "model")
+                self.assertIs(constructor.call_args.args[-1], enabled is True)
+        with self.assertRaisesRegex(RpcError,"OPENHANDS_CONFIG_NOT_SUPPORTED"):
+            OpenHandsAgent({"system_prompt":"", "final_answer_tool":"", "context_condensation":"true"}).prepare(None, [], {}, {}, "/tmp", "model")
+
     def test_openhands_config_is_published_from_its_package(self):
         from jsonschema import ValidationError
         from uenv.sdk import SchemaRegistry
@@ -40,14 +52,14 @@ class AgentPackages(unittest.TestCase):
             manifest = build_manifest(package, directory)
             reference = manifest["config_schemas"]["agent"]
             self.assertEqual(
-                reference, "uenv://packages/agents/openhands/1.0.4/OpenHandsAgentConfig"
+                reference, "uenv://packages/agents/openhands/1.0.6/OpenHandsAgentConfig"
             )
             registry = SchemaRegistry.bundled()
             for artifact in manifest["schemas"]:
                 registry.register_artifact(
                     artifact, (directory / artifact["uri"]).read_bytes()
                 )
-            self.assertEqual(registry.apply_defaults(reference, {}), {"system_prompt": "", "final_answer_tool": ""})
+            self.assertEqual(registry.apply_defaults(reference, {}), {"system_prompt": "", "final_answer_tool": "", "context_condensation": False})
             registry.validate(reference, {"system_prompt": "Explain your answer."})
             for invalid in (
                 {"system_prompt": 3},

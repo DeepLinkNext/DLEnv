@@ -36,6 +36,33 @@ class SweSmithPublicationTests(unittest.TestCase):
         self.assertNotIn('cd /testbed', setup[0][2])
         self.assertEqual(prepared['FAIL_TO_PASS'], row['FAIL_TO_PASS'])
 
+    def test_non_python_profiles_without_install_extension_prepare(self):
+        for repo in ('swesmith/ariga__atlas.1afaaba2',
+                     'swesmith/markedjs__marked.dbf29d91'):
+            with self.subTest(repo=repo):
+                row = {'instance_id': repo.split('/', 1)[1] + '.example',
+                       'repo': repo, 'base_commit': 'a' * 40,
+                       'problem_statement': 'fix', 'FAIL_TO_PASS': ['target'],
+                       'PASS_TO_PASS': []}
+                prepared = prepare_row(row, SweSmithAdapter())
+                self.assertEqual(prepared['setup_argv'], [])
+                self.assertEqual(prepared['evaluation_plan']['setup_argv'], [])
+                self.assertEqual(prepared['FAIL_TO_PASS'], ['target'])
+                from swe_smith.official import profile
+                self.assertEqual(prepared['evaluation_plan']['test_argv'],
+                                 ['bash', '-lc', profile(repo).test_cmd])
+
+    def test_malformed_install_extension_is_not_treated_as_absent(self):
+        for commands in (None, False, 0, '', 'python -m pip install -e .', ['']):
+            with self.subTest(commands=commands), patch(
+                    'swe_smith.official.profile', return_value=SimpleNamespace(install_cmds=commands)):
+                with self.assertRaisesRegex(ValueError, 'SWE_SMITH_INVALID_INSTALL_COMMANDS'):
+                    installation_argv('invalid')
+
+    def test_unknown_profile_is_still_rejected(self):
+        with self.assertRaises(KeyError):
+            installation_argv('swesmith/unregistered-profile')
+
     def test_explicit_preparation_and_scoring_plan_are_not_overwritten(self):
         setup = [['python', 'prepare.py']]
         plan = {'setup_argv': [['python', 'build.py']], 'test_argv': ['python', 'tests.py'],

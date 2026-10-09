@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import fcntl
 from copy import deepcopy
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -137,9 +138,27 @@ def _sample_identities(path):
     return identities
 
 
+def _validation_run(body):
+    """A Hub partition with the same execution settings, not a browser file path."""
+    value = body.get("validation_run")
+    if value is None:
+        return None
+    run = body["run"]
+    if not isinstance(value, dict) or not isinstance(value.get("dataset"), dict) or not value["dataset"]:
+        raise ValueError("HELD_OUT_VALIDATION_INPUT_REQUIRED")
+    if value.get("purpose") != "training":
+        raise ValueError("VALIDATION_RUN_MISMATCH")
+    ignored = {"dataset", "dataset_package"}
+    if {k: v for k, v in run.items() if k not in ignored} != {k: v for k, v in value.items() if k not in ignored}:
+        raise ValueError("VALIDATION_RUN_MISMATCH")
+    if value["dataset"] == run.get("dataset"):
+        raise ValueError("TRAIN_VALIDATION_OVERLAP")
+    return value
+
+
 def validate_config(settings, body):
     """Allow edits to existing recipe values, not arbitrary Hydra import hooks."""
-    if not isinstance(body, dict) or set(body) != {"run", "trainer", "mode"}:
+    if not isinstance(body, dict) or not {"run", "trainer", "mode"} <= set(body) or set(body) - {"run", "trainer", "mode", "validation_run"}:
         raise ValueError("EXPECTED_RUN_TRAINER_MODE")
     mode, run, supplied = body["mode"], body["run"], body["trainer"]
     expected = template(settings, mode)
@@ -160,7 +179,19 @@ def validate_config(settings, body):
         if isinstance(change, list):
             if any(isinstance(v, (dict, list)) or (isinstance(v, str) and "${" in v) for v in change):
                 raise ValueError("DYNAMIC_TRAINING_CONFIG_NOT_ALLOWED")
-        if base is not None and isinstance(base, (bool, int, float)) and type(change) is not type(base):
+        if type(base) is float:
+            # JSON has one number type. Browser JSON.stringify writes 1.0 as 1,
+            # while YAML recipe defaults retain float; preserve their semantics.
+            if type(change) not in (int, float):
+                raise ValueError("INVALID_TRAINING_SETTING_TYPE")
+            try:
+                value = float(change)
+            except (OverflowError, ValueError):
+                raise ValueError("INVALID_TRAINING_SETTING_TYPE") from None
+            if not math.isfinite(value):
+                raise ValueError("INVALID_TRAINING_SETTING_TYPE")
+            return value
+        if base is not None and isinstance(base, (bool, int)) and type(change) is not type(base):
             raise ValueError("INVALID_TRAINING_SETTING_TYPE")
         return deepcopy(change)
 
@@ -175,8 +206,9 @@ def validate_config(settings, body):
     cfg = merge(expected, supplied)
     if tls is not None:
         cfg["uenv"]["tls"] = tls
-    actor_dtype = cfg["actor_rollout_ref"]["actor"]["fsdp_config"].get("model_dtype")
-    if "model_dtype" in cfg["actor_rollout_ref"]["actor"]["fsdp_config"] and (type(actor_dtype) is not str or actor_dtype not in {"float32", "float16", "bfloat16"}):
+    actor_fsdp = cfg["actor_rollout_ref"]["actor"].get("fsdp_config", {})
+    actor_dtype = actor_fsdp.get("model_dtype")
+    if "model_dtype" in actor_fsdp and (type(actor_dtype) is not str or actor_dtype not in {"float32", "float16", "bfloat16"}):
         raise ValueError("INVALID_TRAINING_MODEL_DTYPE")
     load_format = cfg["actor_rollout_ref"]["rollout"].get("load_format")
     if "load_format" in cfg["actor_rollout_ref"]["rollout"] and (type(load_format) is not str or load_format not in {"auto", "pt", "safetensors"}):
@@ -205,7 +237,8 @@ def validate_config(settings, body):
         raise ValueError("HELD_OUT_VALIDATION_INPUT_REQUIRED")
     # VeRL 0.7.1 constructs a nonempty validation dataloader even when validation
     # execution is disabled. Require genuine held-out input rather than train reuse.
-    _validation_input(settings, cfg, run)
+    if _validation_run(body) is None:
+        _validation_input(settings, cfg, run)
     return cfg
 
 
@@ -249,20 +282,32 @@ def create(settings, identifier, fingerprint, body, *, client_factory=_client, p
                 (stage / "input").rename(prepared)
         validation = root / "validation"
         if not validation.exists():
-            source = _validation_input(settings, cfg, body["run"])
+            validation_run = _validation_run(body)
             with tempfile.TemporaryDirectory(prefix="validation-", dir=root) as stage:
                 stage = Path(stage)
-                shutil.copyfile(source, stage / "samples.jsonl")
-                shutil.copyfile(source.parent / "train.yaml", stage / "train.yaml")
-                for path in stage.iterdir():
-                    path.chmod(0o600)
+                if validation_run is None:
+                    source = _validation_input(settings, cfg, body["run"])
+                    staged = stage / "input"
+                    staged.mkdir(mode=0o700)
+                    shutil.copyfile(source, staged / "samples.jsonl")
+                    shutil.copyfile(source.parent / "train.yaml", staged / "train.yaml")
+                    provenance = {"source": str(source)}
+                else:
+                    _write(stage / "run.yaml", validation_run, as_yaml=True)
+                    _write(stage / "client.yaml", {"server": settings["server"], "hub": settings["hub"]}, as_yaml=True)
+                    staged = stage / "input"
+                    prepare(stage / "run.yaml", staged, config=stage / "client.yaml")
+                    provenance = {"dataset": validation_run["dataset"]}
+                for path in staged.iterdir():
+                    if path.is_file():
+                        path.chmod(0o600)
                 train_ids = _sample_identities(prepared / "samples.jsonl")
-                val_ids = _sample_identities(stage / "samples.jsonl")
+                val_ids = _sample_identities(staged / "samples.jsonl")
                 if train_ids & val_ids:
                     raise ValueError("TRAIN_VALIDATION_OVERLAP")
-                _write(stage / "partition-audit.json", {"training_samples": len(train_ids),
-                    "validation_samples": len(val_ids), "overlap": 0, "source": str(source)})
-                stage.rename(validation)
+                _write(staged / "partition-audit.json", {"training_samples": len(train_ids),
+                    "validation_samples": len(val_ids), "overlap": 0, **provenance})
+                staged.rename(validation)
         _write(root / "client.yaml", {"server": settings["server"], "hub": settings["hub"]}, as_yaml=True)
         cfg["data"]["train_files"] = [str(prepared / "samples.jsonl")]
         cfg["data"]["val_files"] = [str(validation / "samples.jsonl")]

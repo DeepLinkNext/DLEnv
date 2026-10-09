@@ -2,6 +2,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import assert from "node:assert/strict";
 import ts from "typescript";
+import { randomFillSync } from "node:crypto";
 
 // Match the existing verify-resources/verify-flows setup: no new test framework.
 const compiled = ts.transpileModule(fs.readFileSync("src/api.ts", "utf8"), {
@@ -14,6 +15,7 @@ let response;
 let calls = [];
 const context = {
   exports: {},
+  crypto: { getRandomValues: (bytes) => randomFillSync(bytes) },
   URLSearchParams,
   fetch: async (url, options) => {
     calls.push({ url, options });
@@ -741,6 +743,43 @@ test("package catalog aggregates identities without choosing a version", async (
   for (const bad of [{packages:[{id:"x",version_count:0}]},{packages:[{id:"x",version_count:1},{id:"x",version_count:2}]},{packages:[{id:"x",version_count:1}],next_offset:2}]) {
     reply(bad);await assert.rejects(api.packageCatalog("dataset","",0,20));
   }
+});
+
+test("HTTP request identities use secure random bytes without randomUUID", () => {
+  const ids = new Set();
+  for (let i = 0; i < 1000; i++) {
+    const id = api.createRequestId();
+    assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    ids.add(id);
+  }
+  assert.equal(ids.size, 1000);
+});
+test("HTTPS request identities keep native randomUUID", () => {
+  const saved = context.crypto;
+  context.crypto = { randomUUID: () => "native-request-identity" };
+  try { assert.equal(api.createRequestId(), "native-request-identity"); }
+  finally { context.crypto = saved; }
+});
+test("missing secure entropy fails explicitly before any request", () => {
+  const saved = context.crypto, count = calls.length;
+  context.crypto = {};
+  try { assert.throws(() => api.createRequestId(), /安全的请求编号/); }
+  finally { context.crypto = saved; }
+  assert.equal(calls.length, count);
+});
+
+test("training validation codes explain the rejected configuration", async () => {
+  reply({error:"HELD_OUT_VALIDATION_INPUT_REQUIRED"},400);
+  await assert.rejects(api.createTraining({},"request-heldout"), error => error.status===400 && error.message.includes("验证"));
+  assert.equal(calls.length,1,"no automatic training retry");
+  reply({error:"TRAIN_VALIDATION_OVERLAP"},400);
+  await assert.rejects(api.createTraining({},"request-overlap"), error => error.message.includes("重叠"));
+});
+test("training never echoes private or proxy error payloads", async () => {
+  reply({error:"PRIVATE_MODEL_PAYLOAD_SECRET"},400);
+  await assert.rejects(api.createTraining({},"request-private"), error => error.status===400 && !error.message.includes("PRIVATE_MODEL_PAYLOAD_SECRET"));
+  reply("<html>PRIVATE_PROXY_PAYLOAD</html>",400,"text/html");
+  await assert.rejects(api.createTraining({},"request-proxy"), error => !error.message.includes("PRIVATE_PROXY_PAYLOAD"));
 });
 
 for (const { name, action } of tests) {

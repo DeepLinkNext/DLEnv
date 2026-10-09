@@ -29,101 +29,57 @@ def _error(code, report):
     }
 
 
-def _run_swe(request, scorer, sandbox, parser):
+def _run_swe(request, scorer, sandbox, parser=None):
+    """Replay the candidate in a pristine workspace and execute original V2 verifier."""
+    import hashlib
+    from .v2_materials import FILES, SOURCE_COMMIT, DATASET_REVISION
     private = request.private_data.model_dump()
+    task = request.task.input.model_dump()
+    if private["source_commit"] != SOURCE_COMMIT or private["dataset_revision"] != DATASET_REVISION:
+        return _error("SWE_PRO_V2_PINNED_SOURCE_REQUIRED", {})
+    cwd = task["workspace_path"]
+    source = task["repo_source_path"]
+    if source not in ("/app", "/testbed") or cwd != "/workspace/repo":
+        return _error("SWE_PRO_V2_INVALID_REPOSITORY_PATH", {})
     plan = private["evaluation_plan"]
-    base = request.task.input.model_dump()["base_commit"]
-    if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base):
-        raise ValueError("REPOSITORY_REQUIRES_EXACT_COMMIT")
-    cwd = plan["cwd"]
-    git = ["git", "-c", "safe.directory=" + cwd, "-c", "core.hooksPath=/dev/null"]
-    logs = []
     deadline = time.monotonic() + plan["timeout_ms"] / 1000
-
+    logs = []
     def run(argv):
         remaining = int((deadline - time.monotonic()) * 1000)
         if remaining <= 0:
             raise TimeoutError("SCORER_TIMEOUT")
         result = sandbox.run(argv, remaining, cwd=cwd)
-        logs.append(
-            {
-                "argv": argv,
-                "exit_code": result["exit_code"],
-                "stdout": result["stdout"].decode(errors="replace"),
-                "stderr": result["stderr"].decode(errors="replace"),
-            }
-        )
+        logs.append({"argv": argv, "exit_code": result["exit_code"], "stdout": result["stdout"].decode(errors="replace"), "stderr": result["stderr"].decode(errors="replace")})
         return result
-
-    patch = _answer(request, scorer)
+    # Directory creation happens before bindings, preserving access to image source.
+    if run(["mkdir", "-p", "/workspace/.uenv-pro-tests", "/workspace/.uenv-pro-logs"])["exit_code"]:
+        return _error("SWE_PRO_V2_PRIVATE_DIRECTORY_FAILED", logs)
+    for field, filename in FILES.items():
+        content = scorer.read_artifact(private[field])
+        if hashlib.sha256(content).hexdigest() != private["verifier_hashes"].get(filename):
+            return _error("SWE_PRO_V2_ORIGINAL_FILE_HASH_MISMATCH", {"file": filename})
+        sandbox.write_file("/workspace/.uenv-pro-tests/" + filename, content)
     candidate = "/workspace/.uenv-candidate.patch"
+    patch = _answer(request, scorer)
     sandbox.write_file(candidate, patch.encode())
-    if patch.strip() and run(git + ["apply", "--", str(candidate)])["exit_code"]:
-        return {
-            "status": "ok",
-            "success": False,
-            "tests_run": 0,
-            "tests_passed": 0,
-            "report": {"reason": "candidate_patch_rejected", "commands": logs},
-        }
-    for argv in plan["setup_argv"]:
-        if run(argv)["exit_code"]:
-            return _error("TEST_EXECUTION_SETUP_FAILED", logs)
-    hidden = "/workspace/.uenv-hidden.patch"
-    sandbox.write_file(hidden, scorer.read_artifact(private["test_patch"]))
-    if run(git + ["apply", "--", str(hidden)])["exit_code"]:
-        return _error("TEST_EXECUTION_TEST_PATCH_REJECTED", logs)
-    for argv in plan.get("pre_test_argv", []):
-        if run(argv)["exit_code"]:
-            return _error("TEST_EXECUTION_PRE_TEST_FAILED", logs)
-    script, parser_ref = private.get("test_script"), private.get("test_parser")
-    if bool(script) != bool(parser_ref):
-        return _error("SWE_PRO_TEST_SCRIPT_AND_PARSER_REQUIRED", logs)
-    if script:
-        sandbox.write_file("/workspace/.uenv-pro-run.sh",
-            relocate_official_paths(scorer.read_artifact(script).decode(), cwd).encode())
-        sandbox.write_file("/workspace/.uenv-pro-parser.py",
-            relocate_official_paths(scorer.read_artifact(parser_ref).decode(), cwd).encode())
-    test = run(plan["test_argv"])
-    output = (
-        test["stdout"].decode(errors="replace")
-        + "\n"
-        + test["stderr"].decode(errors="replace")
-    )
-    if script:
-        sandbox.write_file("/workspace/.uenv-pro-stdout.log", test["stdout"])
-        sandbox.write_file("/workspace/.uenv-pro-stderr.log", test["stderr"])
-        report_path = "/workspace/.uenv-pro-report.json"
-        parsed = run(
-            [
-                "python3",
-                "/workspace/.uenv-pro-parser.py",
-                "/workspace/.uenv-pro-stdout.log",
-                "/workspace/.uenv-pro-stderr.log",
-                str(report_path),
-            ]
-        )
-        if parsed["exit_code"]:
-            return _error("SWE_PRO_TEST_PARSER_FAILED", logs)
-        try:
-            grade = grade_official_report(
-                json.loads(sandbox.read_file(report_path)),
-                private["fail_to_pass"],
-                private["pass_to_pass"],
-            )
-        except (ValueError, KeyError, TypeError):
-            return _error("SWE_PRO_INVALID_TEST_REPORT", logs)
-    else:
-        grade = grade_report(
-            output, private["fail_to_pass"], private["pass_to_pass"], parser=parser
-        )
-    return {
-        "status": "ok",
-        "success": grade["success"],
-        "tests_run": grade["tests_run"],
-        "tests_passed": grade["tests_passed"],
-        "report": {"per_test": grade["per_test"], "commands": logs},
-    }
+    git = ["git", "-c", "safe.directory=" + cwd, "-c", "core.hooksPath=/dev/null"]
+    if patch.strip() and run(git + ["apply", "--", candidate])["exit_code"]:
+        return {"status": "ok", "success": False, "tests_run": 0, "tests_passed": 0, "report": {"reason": "candidate_patch_rejected", "commands": logs}}
+    sandbox.configure_bindings([
+        {"source": "repo", "destination": source},
+        {"source": ".uenv-pro-tests", "destination": "/tests"},
+        {"source": ".uenv-pro-logs", "destination": "/logs/verifier"},
+    ])
+    test = run(["bash", "/tests/test.sh"])
+    try:
+        report = json.loads(sandbox.read_file("/workspace/.uenv-pro-logs/output.json"))
+        reward = sandbox.read_file("/workspace/.uenv-pro-logs/reward.txt").decode().strip()
+        grade = grade_official_report(report, private["fail_to_pass"], private["pass_to_pass"])
+        if reward not in ("0", "1") or (reward == "1") != grade["success"] or (test["exit_code"] == 0) != grade["success"]:
+            return _error("SWE_PRO_V2_VERIFIER_PROTOCOL_MISMATCH", logs)
+    except (OSError, ValueError, KeyError, TypeError):
+        return _error("SWE_PRO_V2_VERIFIER_REPORT_MISSING_OR_INVALID", logs)
+    return {"status": "ok", "success": grade["success"], "tests_run": grade["tests_run"], "tests_passed": grade["tests_passed"], "report": {"per_test": grade["per_test"], "commands": logs, "source_commit": SOURCE_COMMIT, "dataset_revision": DATASET_REVISION, "verifier_hashes": private["verifier_hashes"]}}
 
 
 class SweProScorer(Scorer):
@@ -147,7 +103,7 @@ def grade_official_report(report, fail_to_pass, pass_to_pass):
         name, status = test["name"], test["status"]
         if not isinstance(name, str) or not name or status not in _STATUSES:
             raise ValueError("INVALID_OFFICIAL_TEST_RESULT")
-        actual[name] = actual.get(name, True) and status == "PASSED"
+        actual[name] = actual.get(name, False) or status == "PASSED"
     expected = list(dict.fromkeys([*fail_to_pass, *pass_to_pass]))
     if not expected:
         raise ValueError("SWE_EXPECTED_TESTS_REQUIRED")

@@ -229,7 +229,7 @@ export function ResourceDelivery({
     setError("");
     const encoded = JSON.stringify(input);
     if (pending.current?.input !== encoded)
-      pending.current = { input: encoded, id: crypto.randomUUID() };
+      pending.current = { input: encoded, id: api.createRequestId() };
     const key = pending.current.id;
     try {
       await run(key);
@@ -551,7 +551,7 @@ export function CredentialRegistration({
             setBusy(true);
             setError("");
             if (pending.current?.secret !== secret)
-              pending.current = { secret, id: crypto.randomUUID() };
+              pending.current = { secret, id: api.createRequestId() };
             const key = pending.current.id;
             try {
               await api.registerCredential(secret, key);

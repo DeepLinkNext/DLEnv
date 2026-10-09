@@ -10,6 +10,7 @@ import sys
 import time
 from copy import deepcopy
 from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 from urllib.error import HTTPError, URLError
 from http.client import HTTPException
 
@@ -28,8 +29,71 @@ class OpenAIModelProvider:
         self.read_artifact = read_artifact
         self.resolve_credential = resolve_credential
 
+    def _check_input_admission(self, model, body, headers, deadline):
+        tokenization = model.get("tokenization")
+        if tokenization is None:
+            return
+        if (not isinstance(tokenization, dict)
+                or set(tokenization) != {"provider", "endpoint"}
+                or tokenization["provider"] != "vllm"
+                or not isinstance(tokenization["endpoint"], str)):
+            raise RpcError("MODEL_TOKENIZATION_CONFIG_INVALID")
+        try:
+            model_url = urlsplit(model["endpoint"])
+            tokenizer_url = urlsplit(tokenization["endpoint"])
+            def origin(url):
+                if url.scheme not in {"https", "http"} or not url.hostname or url.username or url.password:
+                    raise ValueError("invalid service URL")
+                return (url.scheme, url.hostname, url.port or (443 if url.scheme == "https" else 80))
+            if origin(model_url) != origin(tokenizer_url) or tokenizer_url.fragment:
+                raise ValueError("tokenizer must be on the selected model service")
+        except ValueError:
+            raise RpcError("MODEL_TOKENIZATION_CONFIG_INVALID") from None
+        # The body is the exact normalized model input, including selected tools.
+        # vLLM applies its actual server template and tokenizer, not an estimate.
+        input_body = {key: body[key] for key in ("model", "messages", "tools") if key in body}
+        input_body["return_token_strs"] = False
+        request = Request(tokenization["endpoint"], data=json.dumps(input_body, allow_nan=False).encode(), headers=headers)
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise RpcError("MODEL_REQUEST_TIMEOUT")
+        try:
+            with urlopen(request, timeout=timeout, context=tls_context()) as response:
+                raw = response.read(8 * 1024 * 1024 + 1)
+                remaining = getattr(response, "length", None)
+                if len(raw) > 8 * 1024 * 1024:
+                    raise RpcError("MODEL_TOKENIZATION_RESPONSE_LIMIT")
+                if type(remaining) is int and remaining > 0:
+                    raise RpcError("MODEL_TOKENIZATION_TRANSPORT_ERROR")
+        except HTTPError as error:
+            status = error.code
+            error.close()
+            raise RpcError(f"MODEL_TOKENIZATION_HTTP_ERROR_{status}") from None
+        except TimeoutError:
+            raise RpcError("MODEL_REQUEST_TIMEOUT") from None
+        except (URLError, HTTPException):
+            raise RpcError("MODEL_TOKENIZATION_TRANSPORT_ERROR") from None
+        try:
+            facts = json.loads(raw)
+        except (ValueError, UnicodeError):
+            raise RpcError("MODEL_TOKENIZATION_RESPONSE_INVALID") from None
+        if (not isinstance(facts, dict) or type(facts.get("count")) is not int
+                or facts["count"] < 0 or type(facts.get("max_model_len")) is not int
+                or facts["max_model_len"] <= 0 or not isinstance(facts.get("tokens"), list)
+                or len(facts["tokens"]) != facts["count"]
+                or any(type(token) is not int or token < 0 for token in facts["tokens"])):
+            raise RpcError("MODEL_TOKENIZATION_RESPONSE_INVALID")
+        if (facts["count"] >= facts["max_model_len"]
+                or facts["count"] + body["max_tokens"] > facts["max_model_len"]):
+            # No chat/completions request has been sent. This code is never
+            # inferred from an HTTP 400 body, a timeout or a lost response.
+            raise RpcError("MODEL_CONTEXT_WINDOW_EXCEEDED_UNSTARTED")
+
     def generate(self, command):
         model = command["model"]
+        enable_tools = command.get("enable_tools", True)
+        if type(enable_tools) is not bool or (not enable_tools and command["tools"]):
+            raise RpcError("INVALID_GENERATION_REQUEST")
         messages = []
         for message in command["messages"]:
             value = {
@@ -95,12 +159,17 @@ class OpenAIModelProvider:
             headers=headers,
         )
         started = time.monotonic()
+        deadline = started + command["remaining_timeout_ms"] / 1000
         # POST is not retried after an uncertain failure: it could generate twice.
         if model["max_transport_retries"] != 0:
             raise RpcError("MODEL_RETRIES_NOT_SUPPORTED")
+        self._check_input_admission(model, body, headers, deadline)
+        remaining_timeout = deadline - time.monotonic()
+        if remaining_timeout <= 0:
+            raise RpcError("MODEL_REQUEST_TIMEOUT")
         try:
             with urlopen(
-                request, timeout=command["remaining_timeout_ms"] / 1000,
+                request, timeout=remaining_timeout,
                 context=tls_context(),
             ) as response:
                 raw = response.read(8 * 1024 * 1024 + 1)
@@ -147,6 +216,7 @@ class OpenAIModelProvider:
             raise RpcError("MODEL_CONTENT_KIND_NOT_SUPPORTED")
         result = {
             "generation_id": command["generation_id"],
+            "tools_enabled": enable_tools,
             "model_id": model["model_id"],
             "source": model["source"],
             "messages": deepcopy(command["messages"]),
@@ -155,6 +225,13 @@ class OpenAIModelProvider:
             "finish_reason": choice["finish_reason"],
             "duration_ms": int((time.monotonic() - started) * 1000),
         }
+        # Keep provider-measured prompt usage separate from optional token IDs.
+        # Legacy providers may omit it; never manufacture a zero or estimate.
+        if "prompt_tokens" in data["usage"]:
+            input_tokens = data["usage"]["prompt_tokens"]
+            if type(input_tokens) is not int or input_tokens < 0:
+                raise RpcError("MODEL_INPUT_USAGE_INVALID")
+            result["input_token_count"] = input_tokens
         if choice["finish_reason"] in {"length", "cancelled", "error"} and message.get("tool_calls"):
             if choice["finish_reason"] == "length":
                 result["raw_response"] = data

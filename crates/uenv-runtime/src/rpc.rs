@@ -456,8 +456,16 @@ impl AgentHost for RpcAgentHost {
                     )
                 }
                 "__poll" => {
-                    runtime.check_rpc_active()?;
-                    Ok(Value::Null)
+                    // Agent, tools and Environment share this peer. At the
+                    // interaction cutoff, consume the matching agent.run reply
+                    // before handing the pipe to finalization. New operations
+                    // remain blocked by Runtime; total timeout and cancellation
+                    // still interrupt this wait.
+                    match runtime.check_rpc_active() {
+                        Ok(()) => Ok(Value::Null),
+                        Err(error) if error.code == "FINALIZE_RESERVE_REACHED" => Ok(Value::Null),
+                        Err(error) => Err(error),
+                    }
                 }
                 _ => Err(ControlError::new("RPC_METHOD_NOT_ALLOWED")),
             },

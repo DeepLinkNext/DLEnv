@@ -42,3 +42,5 @@ python -m swe_smith.prepare_source data/*.parquet \
 上传校验不代表 151 个镜像中的所有任务都已完成真实 Agent/评分运行验证。
 
 从 1.0.5 起，初始说明同时明确工具提交模式：有文件编辑与 Git 导出工具时，以真实工作区变更生成补丁附件；无工具时仍接受直接 unified diff。PlainAgent 的 `final_answer_tool` 指向所选导出工具，使工具产物成为最终答案；模型生成与工具记录分别保留。评分器没有新增格式修补或宽松评分逻辑。配置见 `examples/datasets/swe_smith/train.yaml`。
+
+从 1.0.9 起，准备流程将 `install_cmds` 作为官方 profile 的可选扩展读取。Python 仓库仍按原配置重新安装当前工作区；没有该字段的 Go 和 JavaScript profile 不额外生成 Python 安装命令，保留其固定镜像依赖、官方测试命令和原评分规则。显式提供但格式非法的安装命令仍拒绝准备。旧数据版本不改写；完整数据需按原数据集 ID 重新准备并发布版本。

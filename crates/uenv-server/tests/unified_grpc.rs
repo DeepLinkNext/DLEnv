@@ -107,9 +107,7 @@ async fn grpc_without_credentials_is_idempotent_and_cancellation_is_durable() {
     let service = EpisodeGrpc::new(app.clone());
     let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(pb::episode_service_server::EpisodeServiceServer::new(
-                service,
-            ))
+            .add_service(service.into_service())
             .serve_with_incoming_shutdown(
                 tokio_stream::wrappers::TcpListenerStream::new(listener),
                 async {
@@ -271,12 +269,29 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
         "final_answer":[{"kind":"artifact","artifact":reference}]});
     let report = json!({"lease":dispatch["lease"],"result":result});
     assert!(app.accept_worker_result("worker-a", &report, 1002).is_err());
+    let accept_headers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_headers = accept_headers.clone();
+    let episode_service = tonic::service::interceptor::InterceptedService::new(
+        EpisodeGrpc::new(app.clone()).into_service(),
+        move |request: Request<()>| {
+            captured_headers.lock().unwrap().push(
+                request
+                    .metadata()
+                    .get("grpc-accept-encoding")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            Ok(request)
+        },
+    );
     let plane = ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, wait) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
+            .add_service(episode_service)
             .add_service(
                 pb::control_plane_service_server::ControlPlaneServiceServer::new(ControlGrpc(
                     Arc::new(plane),
@@ -385,6 +400,103 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
     let mut missing_attempt = file_query.clone();
     missing_attempt["attempt_id"] = json!(99);
     assert!(app.open_result_file_at(&missing_attempt, 1003).is_err());
+    // The production service negotiates gzip; legacy identity clients still receive
+    // the same complete bytes, and both paths keep exact-attempt authorization.
+    let endpoint = format!("http://{address}");
+    let download: pb::ResultFileRequest =
+        wire::from_json("ResultFileRequest", &file_query, &app.schema).unwrap();
+    let absent: pb::ResultFileRequest =
+        wire::from_json("ResultFileRequest", &missing_attempt, &app.schema).unwrap();
+    for compressed in [false, true] {
+        let mut reader =
+            pb::episode_service_client::EpisodeServiceClient::connect(endpoint.clone())
+                .await
+                .unwrap();
+        if compressed {
+            reader = reader.accept_compressed(tonic::codec::CompressionEncoding::Gzip);
+        }
+        let response = reader.read_result_file(download.clone()).await.unwrap();
+        assert_eq!(
+            response
+                .metadata()
+                .get("grpc-encoding")
+                .map(|value| value.to_str().unwrap()),
+            compressed.then_some("gzip")
+        );
+        let mut stream = response.into_inner();
+        let mut decoded = Vec::new();
+        while let Some(chunk) = stream.message().await.unwrap() {
+            decoded.extend_from_slice(&chunk.data.unwrap());
+        }
+        assert_eq!(decoded, bytes);
+        assert_eq!(
+            reader
+                .read_result_file(absent.clone())
+                .await
+                .unwrap()
+                .into_inner()
+                .message()
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+    }
+    if let Ok(python) = std::env::var("UENV_TEST_PYTHON") {
+        let sdk_result = result.to_string();
+        let sdk_reference = reference.to_string();
+        let sdk_endpoint = endpoint.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(python)
+                .args([
+                    "-B",
+                    "-c",
+                    r#"
+import hashlib, json, sys
+from uenv.bridge.client import UEnvClient
+result, ref = json.loads(sys.argv[2]), json.loads(sys.argv[3])
+with UEnvClient(sys.argv[1], rpc_timeout=30) as client:
+    data = client.read_result_file(result, ref)
+    assert len(data) == ref['size_bytes']
+    assert hashlib.sha256(data).hexdigest() == ref['digest'].removeprefix('sha256:')
+    bad = dict(ref, digest='sha256:'+'0'*64)
+    try:
+        client.read_result_file(result, bad)
+    except Exception:
+        pass
+    else:
+        raise AssertionError('unauthorized digest accepted')
+print(json.dumps({'installed_sdk_read_bytes':len(data), 'original_deadline':30,
+                  'digest_verified':True, 'unauthorized_reference_rejected':True}))
+"#,
+                    &sdk_endpoint,
+                    &sdk_result,
+                    &sdk_reference,
+                ])
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let proof: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(proof["installed_sdk_read_bytes"], bytes.len());
+        assert_eq!(proof["digest_verified"], true);
+        assert!(
+            accept_headers
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .split(',')
+                .any(|encoding| encoding.trim() == "gzip")
+        );
+        println!("installed SDK native compression and gzip acceptance: {proof}");
+    }
     // Result uploads do not become valid submitted inputs without an input upload.
     let db = rusqlite::Connection::open(dir.path().join("server.db")).unwrap();
     assert_eq!(

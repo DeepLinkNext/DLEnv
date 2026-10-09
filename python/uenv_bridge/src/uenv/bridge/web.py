@@ -866,7 +866,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         fingerprint = hashlib.sha256(json.dumps(saved, sort_keys=True, allow_nan=False).encode()).hexdigest()
         return _python_operation([settings["python"], "-m", "uenv.bridge.integrations.verl.jobs", action],
             {"settings": settings, "id": identifier, "fingerprint": fingerprint,
-             "request": {key: saved[key] for key in ("run", "trainer", "mode")}, **(body or {})},
+             "request": {key: saved[key] for key in ("run", "trainer", "mode", "validation_run") if key in saved}, **(body or {})},
             timeout=3900 if action == "create" else 120)
 
     def operation_error(error):
@@ -1176,16 +1176,31 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         if hub is None:
             raise web.HTTPServiceUnavailable(text="HUB_NOT_CONFIGURED")
         body = await request.json()
-        if not isinstance(body, dict) or not {"run", "trainer", "mode"} <= set(body) or set(body) - {"run", "trainer", "mode", "name"}:
+        if not isinstance(body, dict) or not {"run", "trainer", "mode"} <= set(body) or set(body) - {"run", "trainer", "mode", "name", "validation_run"}:
             raise ValueError("EXPECTED_TRAINING_CONFIG")
         body["run"] = run_document(body["run"])
         await credential_ready(body["run"])
         if not isinstance(body.get("name", ""), str) or len(body.get("name", "")) > 200:
             raise ValueError("INVALID_TRAINING_NAME")
         from .integrations.verl.jobs import validate_config
-        validate_config(training_settings(), {key: body[key] for key in ("run", "trainer", "mode")})
-        # Resolve the same component/schema rules as CLI training preparation.
+        if "validation_run" in body:
+            body["validation_run"] = run_document(body["validation_run"])
+        try:
+            validate_config(training_settings(), {key: body[key] for key in ("run", "trainer", "mode", "validation_run") if key in body})
+        except ValueError as error:
+            # Only stable configuration codes are public, never exception payloads.
+            code = str(error)
+            if code in {"HELD_OUT_VALIDATION_INPUT_REQUIRED", "INVALID_VALIDATION_INPUT",
+                        "VALIDATION_RUN_MISMATCH", "TRAIN_VALIDATION_OVERLAP",
+                        "TRAINING_MODEL_REQUIRED", "TRAINING_MODEL_MISMATCH",
+                        "UNKNOWN_TRAINING_SETTING", "INVALID_TRAINING_SETTING_TYPE",
+                        "INVALID_TRAINING_RESOURCES"}:
+                return web.json_response({"error": code}, status=400)
+            raise
+        # Resolve both partitions through the same official package/schema rules.
         await invoke(request, lambda client: resolve_hub_run(body["run"], hub, client.registry))
+        if "validation_run" in body:
+            await invoke(request, lambda client: resolve_hub_run(body["validation_run"], hub, client.registry))
         return start_operation(request, "training", body)
 
     async def training_list(request):
@@ -1206,7 +1221,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         kind, body = state.operation_request(identifier)
         if kind != "training":
             raise web.HTTPNotFound(text="TRAINING_NOT_FOUND")
-        result = {"operation": operation, "name": body.get("name", ""), "run": body["run"], "trainer": body["trainer"], "mode": body["mode"]}
+        result = {"operation": operation, "name": body.get("name", ""), "run": body["run"], "trainer": body["trainer"], "mode": body["mode"], **({"validation_run": body["validation_run"]} if "validation_run" in body else {})}
         # Read the same persisted Ray observation used by the catalog; output
         # details remain lazy. A failed refresh does not erase a confirmed state.
         if operation["state"] != "running":

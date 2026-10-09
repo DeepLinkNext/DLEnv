@@ -20,6 +20,13 @@ impl EpisodeGrpc {
     pub fn new(application: Arc<EpisodeApplication>) -> Self {
         Self { application }
     }
+
+    /// Negotiate lossless outbound compression with clients that accept gzip.
+    /// File authorization and uncompressed size/digest validation stay unchanged.
+    pub fn into_service(self) -> pb::episode_service_server::EpisodeServiceServer<Self> {
+        pb::episode_service_server::EpisodeServiceServer::new(self)
+            .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+    }
 }
 fn status(e: ControlError) -> Status {
     if matches!(e.code.as_str(), "RESULT_FILE_ACCESS_DENIED") {

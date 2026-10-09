@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowRight } from "lucide-react";
 import * as api from "./api";
 import { makeConfig, go, download } from "./domain";
 import { PackagePicker } from "./Resources";
+import { DatasetPicker } from "./DatasetBrowser";
 import { OperationStatus } from "./ResourceDelivery";
 import { trainingStatus, summarizeResults } from "./domain";
 import { useStore } from "./store";
@@ -15,7 +16,6 @@ import {
   Notice,
   PageHead,
   Panel,
-  SearchBox,
   RunCreationLayout,
   Tabs,
   Modal,
@@ -73,11 +73,9 @@ export function TrainingNew() {
     object(initial.model).model_id = "";
     return initial;
   });
-  const [trainer, setTrainer] = useState<api.JsonObject>(),
-    [search, setSearch] = useState(""),
-    [offset, setOffset] = useState(0),
-    [datasets, setDatasets] = useState<api.DatasetPage>(),
-    [selectedDataset, setSelectedDataset] = useState("");
+  const [trainer, setTrainer] = useState<api.JsonObject>();
+  const [validation, setValidation] = useState<{ dataset: api.DatasetRef; dataset_package: api.JsonObject }>();
+  const [recipeError, setRecipeError] = useState("");
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [revision, refresh] = useState(0);
@@ -108,30 +106,28 @@ export function TrainingNew() {
   useEffect(() => {
     const controller = new AbortController();
     setTrainer(undefined);
-    setError("");
+    setRecipeError("");
     api
       .getTrainingTemplate(mode, controller.signal)
       .then((value) => {
         if (!controller.signal.aborted) setTrainer(value);
       })
       .catch((e) => {
-        if (!controller.signal.aborted) setError(message(e));
+        if (!controller.signal.aborted) setRecipeError(message(e));
       });
     return () => controller.abort();
   }, [mode, tokenRevision, revision]);
-  useEffect(() => {
-    const controller = new AbortController();
-    setDatasets(undefined);
-    api
-      .listDatasets(search, offset, 20, controller.signal)
-      .then((value) => {
-        if (!controller.signal.aborted) setDatasets(value);
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted) setError(message(e));
-      });
-    return () => controller.abort();
-  }, [search, offset]);
+  const selectedDataset: api.DatasetRef = {
+    id: String(object(run.dataset).id || ""), revision: String(object(run.dataset).revision || ""),
+    split: String(object(run.dataset).split || ""), subset: String(object(run.dataset).subset || ""),
+  };
+  const selectedAgent = {
+    id: String(object(object(run.agent).implementation).id || ""),
+    version: String(object(object(run.agent).implementation).version || ""),
+  };
+  const agentLabel = selectedAgent.id
+    ? selectedAgent.id + (selectedAgent.version ? " @ " + selectedAgent.version : "")
+    : "未选择";
   const modelPath = trainer
     ? object(object(trainer.actor_rollout_ref).model).path
     : "";
@@ -145,14 +141,15 @@ export function TrainingNew() {
         title="创建运行"
         description="选择训练数据、智能体和模型，检查配置后提交。"
       />
-      {error && (
+      {recipeError && (
         <Notice tone="red">
-          {error}
+          训练配方读取失败：{recipeError}
           <Button disabled={busy} onClick={() => refresh((v) => v + 1)}>
             重新读取配方
           </Button>
         </Notice>
       )}
+      {error && <Notice tone="red">{error}</Notice>}
       {previousId && (
         <Panel title="恢复原训练请求">
           <div className="padded">
@@ -200,7 +197,7 @@ export function TrainingNew() {
             </dd>
             <dt>智能体</dt>
             <dd>
-              {String(object(object(run.agent).implementation).id || "未选择")}
+              {agentLabel}
             </dd>
           </dl>
         }
@@ -252,12 +249,20 @@ export function TrainingNew() {
                   setBusy(true);
                   setError("");
                   try {
-                    const body = { name, mode, run: runConfig(run), trainer },
+                    if (!validation) throw Error("请选择独立验证集后再启动训练。");
+                    if (api.datasetKey(validation.dataset) === api.datasetKey(object(run.dataset) as unknown as api.DatasetRef))
+                      throw Error("训练集与验证集不能选择同一个数据划分。");
+                    if (typeof modelPath !== "string" || !modelPath.trim() || modelPath === "???")
+                      throw Error("请填写共享模型目录。");
+                    const checkedRun = runConfig(run);
+                    const body = { name, mode, run: checkedRun, trainer,
+                      validation_run: { ...checkedRun, dataset: { ...validation.dataset },
+                        dataset_package: validation.dataset_package } },
                       encoded = JSON.stringify(body);
                     if (pending.current?.input !== encoded)
                       pending.current = {
                         input: encoded,
-                        id: crypto.randomUUID(),
+                        id: api.createRequestId(),
                       };
                     localStorage.setItem(
                       pendingTrainingKey,
@@ -318,81 +323,29 @@ export function TrainingNew() {
               </select>
             </Field>
           </div>
-          <h3>数据集</h3>
-          <div className="form-stack">
-            <SearchBox
-              value={search}
-              onChange={(v) => {
-                setSearch(v);
-                setOffset(0);
-              }}
-              placeholder="搜索数据集"
-            />
-            <Field label="数据版本与划分">
-              <select
-                value={selectedDataset}
-                disabled={busy}
-                onChange={async (e) => {
-                  const row = datasets?.datasets.find(
-                    (row) => api.datasetKey(row.dataset) === e.target.value,
-                  );
-                  if (!row) return;
-                  setBusy(true);
-                  setError("");
-                  try {
-                    const manifest = await api.getDatasetManifest(row.dataset);
-                    setRun((value) => ({
-                      ...value,
-                      dataset: { ...row.dataset },
-                      dataset_package: manifest.dataset_package,
-                    }));
-                    setSelectedDataset(api.datasetKey(row.dataset));
-                  } catch (error) {
-                    setError(message(error));
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                <option value="">请选择</option>
-                {datasets?.datasets.map((row) => (
-                  <option
-                    key={api.datasetKey(row.dataset)}
-                    value={api.datasetKey(row.dataset)}
-                  >
-                    {row.dataset.id} / {row.dataset.split} {row.dataset.subset}{" "}
-                    · {row.dataset.revision}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <div className="form-pagination">
-              <span>
-                {datasets
-                  ? `本页 ${datasets.datasets.length} 个版本`
-                  : "正在读取数据集…"}
-              </span>
-              <div className="form-actions">
-                <Button
-                  disabled={busy || !offset}
-                  onClick={() => setOffset((v) => Math.max(0, v - 20))}
-                >
-                  上一页
-                </Button>
-                <Button
-                  disabled={busy || datasets?.next_offset === undefined}
-                  onClick={() => setOffset(datasets!.next_offset!)}
-                >
-                  下一页
-                </Button>
-              </div>
-            </div>
-          </div>
+          <DatasetPicker label="训练数据" selected={selectedDataset} exclude={validation?.dataset} disabled={busy}
+            onSelect={async row => {
+              setBusy(true); setError("");
+              try {
+                const manifest = await api.getDatasetManifest(row.dataset);
+                setRun(value => ({ ...value, dataset: { ...row.dataset }, dataset_package: manifest.dataset_package }));
+              } catch (e) { setError(message(e)); } finally { setBusy(false); }
+            }} />
+          <DatasetPicker label="独立验证集" selected={validation?.dataset} exclude={selectedDataset} disabled={busy}
+            hint="选择与训练数据不同的划分，用于检查训练效果；不会参与参数更新。"
+            onSelect={async row => {
+              setBusy(true); setError("");
+              try {
+                const manifest = await api.getDatasetManifest(row.dataset);
+                setValidation({ dataset: { ...row.dataset }, dataset_package: object(manifest.dataset_package) });
+              } catch (e) { setError(message(e)); } finally { setBusy(false); }
+            }} />
         </div>
         <div hidden={step !== 1} className="creation-step">
           {" "}
           <PackagePicker
             label="训练智能体"
+            selected={selectedAgent}
             role="agent"
             defaultId=""
             disabled={busy}
@@ -520,9 +473,11 @@ export function TrainingNew() {
             <dd>{String(object(run.dataset).id || "未选择")}</dd>
             <dt>数据划分</dt>
             <dd>{String(object(run.dataset).split || "未选择")}</dd>
+            <dt>独立验证集</dt>
+            <dd>{validation ? `${validation.dataset.id} / ${validation.dataset.split} ${validation.dataset.subset}` : "未选择"}</dd>
             <dt>智能体</dt>
             <dd>
-              {String(object(object(run.agent).implementation).id || "未选择")}
+              {agentLabel}
             </dd>
             <dt>模型</dt>
             <dd>

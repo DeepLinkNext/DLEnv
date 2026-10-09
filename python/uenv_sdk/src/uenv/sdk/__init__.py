@@ -231,8 +231,12 @@ class AgentContext(ABC):
         raise NotImplementedError("The Worker supplies the MCP connection")
 
     @abstractmethod
-    async def generate(self, messages: list[dict]) -> dict:
-        """Request one generation through Rust; denied operations raise AgentRuntimeError."""
+    async def generate(self, messages: list[dict], *, enable_tools: bool = True) -> dict:
+        """Request one generation through Rust within the original budget and trace.
+
+        enable_tools=False requests text-only generation without changing selected
+        bindings or execution permission. Denials raise AgentRuntimeError.
+        """
 
     @abstractmethod
     async def call_tool(self, call: dict, *, execute: Callable | None = None) -> Observation:

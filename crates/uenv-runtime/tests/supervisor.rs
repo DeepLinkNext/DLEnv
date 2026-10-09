@@ -173,6 +173,7 @@ impl ModelProvider for ModelProbe {
             "generation_id": request["generation_id"],
             "model_id": if self.wrong_identity { json!("wrong-model") } else { request["model"]["model_id"].clone() },
             "source": request["model"]["source"],
+            "tools_enabled": request["enable_tools"],
             "messages": request["messages"],
             "response": [{"kind": "text", "text": "5"}],
             "output_token_count": 1,
@@ -3405,4 +3406,425 @@ peer=RpcPeer(sys.stdin.buffer,sys.stdout.buffer,{'agent.prepare':lambda p:p['too
     let manifest: Value =
         serde_json::from_slice(&files.read(&result["trajectory_ref"]).unwrap()).unwrap();
     assert_eq!(manifest["trajectory_status"], "final_complete");
+}
+
+struct CountedSummaryAgent;
+impl AgentHost for CountedSummaryAgent {
+    fn prepare(&mut self, _: &Value, tools: &[Value], _: &str, _: u64) -> Result<Vec<Value>> {
+        Ok(tools.to_vec())
+    }
+    fn run_agent(
+        &mut self,
+        _: &Value,
+        _: &Value,
+        runtime: &mut AgentRuntime<'_>,
+        _: u64,
+    ) -> Result<Value> {
+        let summary = runtime
+            .generate(&json!({"messages":[{"role":"user","content":[]}],"enable_tools":false}))?;
+        assert_eq!(runtime.usage().generation_count, 1);
+        assert_eq!(runtime.usage().tool_call_count, 0);
+        assert_eq!(summary["tools_enabled"], false);
+        let response = runtime.generate(&json!([{"role":"user","content":[]}]))?;
+        assert_eq!(runtime.usage().generation_count, 2);
+        Ok(response["response"].clone())
+    }
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn summary_generation_keeps_original_budget_selected_tools_and_trace() {
+    let schema = ContractSchema::bundled();
+    let mut p = plan_with_test_tool();
+    p["limits"]["max_generations"] = json!(2);
+    let p = seal_plan(&p).unwrap();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let supervisor = EpisodeSupervisor::new(&schema, &clock, capabilities(&p));
+    let mut agent = CountedSummaryAgent;
+    let mut environment = EnvironmentProbe::default();
+    let mut scorer = ScorerProbe::default();
+    let mut backend = BackendProbe::default();
+    let mut tools = ToolHostProbe::default();
+    let mut model = ModelProbe::default();
+    let mut files = MemoryFileStore::default();
+    let result = supervisor
+        .execute(
+            &dispatch(&p),
+            &mut agent,
+            &mut environment,
+            Some(&mut scorer),
+            &mut backend,
+            &mut tools,
+            &mut model,
+            &mut files,
+        )
+        .unwrap();
+    assert_eq!(result["execution_status"], "completed");
+    assert_eq!(result["usage"]["generation_count"], 2);
+    assert_eq!(model.requests.len(), 2);
+    assert_eq!(model.requests[0]["tools"], json!([]));
+    assert_eq!(model.requests[1]["tools"], p["tools"]);
+    assert_eq!(tools.executions, 0);
+    let manifest: Value =
+        serde_json::from_slice(&files.read(&result["trajectory_ref"]).unwrap()).unwrap();
+    let events = files.read(&manifest["event_segments"][0]).unwrap();
+    let generations: Vec<Value> = std::str::from_utf8(&events)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["kind"] == "generation")
+        .collect();
+    assert_eq!(generations.len(), 2);
+    assert_eq!(generations[0]["payload"]["tools_enabled"], false);
+    assert_eq!(generations[1]["payload"]["tools_enabled"], true);
+}
+
+struct IllegalSummaryModel(ModelProbe);
+impl ModelProvider for IllegalSummaryModel {
+    fn generate(&mut self, request: &Value) -> Result<Value> {
+        let mut event = self.0.generate(request)?;
+        event["finish_reason"] = json!("tool_calls");
+        event["tool_calls"] = json!([{"generation_id":request["generation_id"],"tool_call_id":"illegal-summary-call",
+            "name":"test_tool","arguments":{},"implementation":plan_with_test_tool()["tools"][0]["implementation"]}]);
+        Ok(event)
+    }
+}
+
+#[test]
+fn summary_response_cannot_authorize_tools_or_release_started_reservations() {
+    let schema = ContractSchema::bundled();
+    let p = plan_with_test_tool();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let supervisor = EpisodeSupervisor::new(&schema, &clock, capabilities(&p));
+    let mut agent = CountedSummaryAgent;
+    let mut environment = EnvironmentProbe::default();
+    let mut scorer = ScorerProbe::default();
+    let mut backend = BackendProbe::default();
+    let mut tools = ToolHostProbe::default();
+    let mut model = IllegalSummaryModel(ModelProbe::default());
+    let mut files = MemoryFileStore::default();
+    let result = supervisor
+        .execute(
+            &dispatch(&p),
+            &mut agent,
+            &mut environment,
+            Some(&mut scorer),
+            &mut backend,
+            &mut tools,
+            &mut model,
+            &mut files,
+        )
+        .unwrap();
+    assert_eq!(result["execution_status"], "failed");
+    assert_eq!(result["error"]["code"], "MODEL_TOOLS_DISABLED");
+    assert_eq!(model.0.requests.len(), 1);
+    assert_eq!(tools.executions, 0);
+    assert_eq!(result["usage"]["generation_count"], 1);
+    assert!(result["usage"]["output_token_count"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn summary_consumes_the_original_generation_cap() {
+    let schema = ContractSchema::bundled();
+    let mut p = plan_with_test_tool();
+    p["limits"]["max_generations"] = json!(1);
+    let p = seal_plan(&p).unwrap();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let supervisor = EpisodeSupervisor::new(&schema, &clock, capabilities(&p));
+    let mut agent = CountedSummaryAgent;
+    let mut environment = EnvironmentProbe::default();
+    let mut scorer = ScorerProbe::default();
+    let mut backend = BackendProbe::default();
+    let mut tools = ToolHostProbe::default();
+    let mut model = ModelProbe::default();
+    let mut files = MemoryFileStore::default();
+    let result = supervisor
+        .execute(
+            &dispatch(&p),
+            &mut agent,
+            &mut environment,
+            Some(&mut scorer),
+            &mut backend,
+            &mut tools,
+            &mut model,
+            &mut files,
+        )
+        .unwrap();
+    assert_eq!(model.requests.len(), 1);
+    assert_eq!(model.requests[0]["tools"], json!([]));
+    assert_eq!(result["usage"]["generation_count"], 1);
+    assert_eq!(tools.executions, 0);
+}
+
+struct ContextRefusalModel {
+    requests: Vec<Value>,
+    refused: usize,
+    code: &'static str,
+    prior_uncertain: bool,
+}
+impl ModelProvider for ContextRefusalModel {
+    fn generate(&mut self, request: &Value) -> Result<Value> {
+        self.requests.push(request.clone());
+        if self.prior_uncertain && self.requests.len() == 1 {
+            return Err(ControlError::new("MODEL_HTTP_ERROR_400"));
+        }
+        if self.refused > 0 {
+            self.refused -= 1;
+            return Err(ControlError::new(self.code));
+        }
+        ModelProbe::default().generate(request)
+    }
+}
+struct ContextRefusalAgent {
+    code: &'static str,
+    prior_uncertain: bool,
+}
+impl AgentHost for ContextRefusalAgent {
+    fn prepare(&mut self, _: &Value, tools: &[Value], _: &str, _: u64) -> Result<Vec<Value>> {
+        Ok(tools.to_vec())
+    }
+    fn run_agent(
+        &mut self,
+        _: &Value,
+        observation: &Value,
+        runtime: &mut AgentRuntime<'_>,
+        _: u64,
+    ) -> Result<Value> {
+        let messages = json!([{"role":"user","content":observation["content"]}]);
+        if self.prior_uncertain {
+            assert_eq!(
+                runtime.generate(&messages).unwrap_err().code,
+                "MODEL_HTTP_ERROR_400"
+            );
+        }
+        assert_eq!(runtime.generate(&messages).unwrap_err().code, self.code);
+        let summary = runtime.generate(&json!({"messages": messages, "enable_tools": false}))?;
+        assert_eq!(summary["tools_enabled"], false);
+        let answer = runtime.generate(&messages)?;
+        Ok(answer["response"].clone())
+    }
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+fn run_context_refusal_case(
+    code: &'static str,
+    configured: bool,
+    prior_uncertain: bool,
+) -> (Value, Value, Vec<Value>) {
+    let mut p = plan();
+    p["limits"]["max_generations"] = json!(2);
+    if prior_uncertain {
+        p["limits"]["max_generations"] = json!(3);
+    }
+    if configured {
+        p["model"]["tokenization"] =
+            json!({"provider":"vllm","endpoint":"http://model.example/tokenize"});
+    }
+    let p = seal_plan(&p).unwrap();
+    let schema = ContractSchema::bundled();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let mut files = MemoryFileStore::default();
+    let mut model = ContextRefusalModel {
+        requests: vec![],
+        refused: 1,
+        code,
+        prior_uncertain,
+    };
+    let r = EpisodeSupervisor::new(&schema, &clock, capabilities(&p))
+        .execute(
+            &dispatch(&p),
+            &mut ContextRefusalAgent {
+                code,
+                prior_uncertain,
+            },
+            &mut EnvironmentProbe::default(),
+            Some(&mut ScorerProbe::default()),
+            &mut BackendProbe::default(),
+            &mut ToolHostProbe::default(),
+            &mut model,
+            &mut files,
+        )
+        .unwrap();
+    let manifest: Value =
+        serde_json::from_slice(&files.read(&r["trajectory_ref"]).unwrap()).unwrap();
+    let mut events = vec![];
+    for reference in manifest["event_segments"].as_array().unwrap() {
+        let bytes = files.read(reference).unwrap();
+        for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+            events.push(serde_json::from_slice::<Value>(line).unwrap());
+        }
+    }
+    assert_eq!(
+        model.requests[1 + usize::from(prior_uncertain)]["enable_tools"],
+        false
+    );
+    if configured && code == "MODEL_CONTEXT_WINDOW_EXCEEDED_UNSTARTED" {
+        let refusals: Vec<_> = events
+            .iter()
+            .filter(|e| e["kind"] == "error" && e["payload"]["code"] == code)
+            .collect();
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(
+            refusals[0]["payload"]["operation_id"],
+            model.requests[usize::from(prior_uncertain)]["generation_id"]
+        );
+        assert_eq!(
+            events.iter().filter(|e| e["kind"] == "generation").count(),
+            2
+        );
+    }
+    (r, manifest, model.requests)
+}
+#[test]
+fn typed_context_refusal_preserves_budget_for_counted_summary_and_resume() {
+    let (r, m, requests) =
+        run_context_refusal_case("MODEL_CONTEXT_WINDOW_EXCEEDED_UNSTARTED", true, false);
+    assert_eq!(r["execution_status"], "completed");
+    assert_eq!(r["score"]["status"], "ok");
+    assert_eq!(r["usage"]["generation_count"], 2);
+    assert_eq!(r["usage"]["output_token_count"], 2);
+    assert_eq!(m["trajectory_status"], "final_complete");
+    assert_eq!(requests.len(), 3);
+    assert_ne!(requests[0]["generation_id"], requests[1]["generation_id"]);
+    assert_ne!(requests[1]["generation_id"], requests[2]["generation_id"]);
+}
+#[test]
+fn context_refusal_without_declared_tokenizer_cannot_release_reservation() {
+    let (r, m, _) =
+        run_context_refusal_case("MODEL_CONTEXT_WINDOW_EXCEEDED_UNSTARTED", false, false);
+    assert_eq!(r["execution_status"], "failed");
+    assert_eq!(r["error"]["code"], "GENERATION_LIMIT");
+    assert_eq!(r["usage"]["generation_count"], 2);
+    assert_eq!(m["trajectory_status"], "final_partial");
+}
+#[test]
+fn generic_context_http_error_cannot_release_reservation() {
+    let (r, m, _) = run_context_refusal_case("MODEL_HTTP_ERROR_400", true, false);
+    assert_eq!(r["execution_status"], "failed");
+    assert_eq!(r["error"]["code"], "GENERATION_LIMIT");
+    assert_eq!(m["trajectory_status"], "final_partial");
+}
+#[test]
+fn typed_context_refusal_does_not_repair_prior_uncertain_trace() {
+    let (r, m, requests) =
+        run_context_refusal_case("MODEL_CONTEXT_WINDOW_EXCEEDED_UNSTARTED", true, true);
+    // Execution status and trace completeness are independent contracts.
+    assert_eq!(r["execution_status"], "completed");
+    assert!(r["usage"]["output_token_count"].as_u64().unwrap() > 2);
+    assert_eq!(r["usage"]["generation_count"], 3);
+    assert_eq!(m["trajectory_status"], "final_partial");
+    assert_eq!(requests.len(), 4);
+}
+
+#[test]
+fn real_python_shared_rpc_consumes_agent_reply_before_finalization() {
+    use std::process::Command;
+    use uenv_runtime::rpc::{RpcAgentHost, RpcEnvironmentHost, RpcProcess, RpcToolHost};
+    for mode in ["reserve", "total", "timeout", "wrong_id"] {
+        let p = plan();
+        let schema = ContractSchema::bundled();
+        let clock = FixedClock(Cell::new(1_800_000_000_100));
+        let mut budget = BudgetEnforcer::from_dispatch(&dispatch(&p), &clock).unwrap();
+        let mut trace = uenv_runtime::runtime::TrajectoryWriter::from_plan(&p, &schema).unwrap();
+        let mut model = ModelProbe::default();
+        let mut local_tools = ToolHostProbe::default();
+        let observation = json!({"content":[],"terminated":false,"episode_truncated":false});
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut command =
+            Command::new(std::env::var("UENV_TEST_PYTHON").unwrap_or("python3".into()));
+        if std::env::var("UENV_TEST_INSTALLED_PACKAGES").as_deref() != Ok("1") {
+            command.env(
+                "PYTHONPATH",
+                format!(
+                    "{}:{}",
+                    root.join("python/uenv_sdk/src").display(),
+                    root.join("python/uenv_worker/src").display()
+                ),
+            );
+        }
+        command.args(["-c", r#"
+import sys,time
+from uenv.worker.rpc import RpcPeer
+peer=None
+mode=sys.argv[1]
+def run(p):
+    if mode=='wrong_id':
+        peer._send({'jsonrpc':'2.0','id':'unexpected-response','result':[]})
+    time.sleep(0.15 if mode=='reserve' else 0.5)
+    return peer.request('generate',[{'role':'user','content':[]}],timeout=2)
+def finalize(p):
+    time.sleep(0.3)
+    return []
+peer=RpcPeer(sys.stdin.buffer,sys.stdout.buffer,{'ready':lambda p:True,'agent.run':run,'tools.freeze':lambda p:None,'environment.finalize':finalize,'host.close':lambda p:None},start=False)
+peer.start();peer.wait()
+"#, mode]);
+        let process = RpcProcess::spawn(&mut command).unwrap();
+        assert_eq!(process.call("ready", json!({}), 10_000).unwrap(), true);
+        let files: Rc<RefCell<dyn FileStore>> = Rc::new(RefCell::new(MemoryFileStore::default()));
+        let readable = Rc::new(RefCell::new(BTreeSet::new()));
+        let mut agent = RpcAgentHost {
+            process: process.clone(),
+            files: files.clone(),
+            readable_artifacts: readable.clone(),
+        };
+        let mut environment = RpcEnvironmentHost {
+            process: process.clone(),
+            files,
+            readable_artifacts: readable,
+        };
+        let mut shared_tools = RpcToolHost::new(process.clone());
+        let mut runtime = AgentRuntime::new(
+            &p,
+            &schema,
+            &clock,
+            &uenv_common::ports::NEVER_CANCELLED,
+            &mut local_tools,
+            &mut model,
+            &mut budget,
+            &mut trace,
+            &observation,
+        )
+        .unwrap();
+        let deadline = p["deadline_at_ms"].as_u64().unwrap();
+        if mode == "reserve" {
+            clock
+                .0
+                .set(deadline - p["limits"]["finalize_reserve_ms"].as_u64().unwrap());
+        } else if mode == "total" {
+            clock.0.set(deadline);
+        }
+        let usage_before = runtime.usage().to_value();
+        let error = agent
+            .run_agent(
+                &p["task"],
+                &observation,
+                &mut runtime,
+                if mode == "timeout" { 80 } else { 2_000 },
+            )
+            .unwrap_err();
+        let expected = match mode {
+            "reserve" => "FINALIZE_RESERVE_REACHED",
+            "total" => "EPISODE_TIMEOUT",
+            "timeout" => "RPC_TIMEOUT",
+            _ => "RPC_RESPONSE_ID_MISMATCH",
+        };
+        assert_eq!(error.code, expected, "{mode}");
+        assert_eq!(runtime.usage().to_value(), usage_before, "{mode}");
+        runtime.require_no_pending_tool().unwrap();
+        if mode == "reserve" {
+            // Production uses this same peer for Agent, tools and Environment.
+            // Its matching outer response must be consumed before handoff.
+            shared_tools.freeze(2_000).unwrap();
+            assert_eq!(environment.finalize(&json!([]), 2_000).unwrap(), json!([]));
+            process.shutdown().unwrap();
+        } else {
+            process.close();
+        }
+        assert!(model.requests.is_empty(), "{mode}");
+        assert_eq!(local_tools.executions, 0, "{mode}");
+        eprintln!("SHARED_RPC_BOUNDARY_VALIDATED={mode}");
+    }
 }

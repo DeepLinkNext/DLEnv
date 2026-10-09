@@ -1,4 +1,4 @@
-"""Prepare official SWE images and data with fixed per-task image references."""
+"""Prepare fixed SWE source declarations; V2 image distribution belongs to Hub."""
 import argparse
 import hashlib
 import importlib.util
@@ -48,7 +48,7 @@ def save_mapping(path, value):
         staged.replace(path)
 
 
-def prepare_images(name, tasks, output, engine, pro_source=None, version="v1", image_mappings=None):
+def prepare_images(name, tasks, output, engine, pro_source=None, image_mappings=None):
     if not tasks:
         raise ValueError("Expected a nonempty complete SWE source")
     sample_ids = [task["sample_id"] for task in tasks]
@@ -59,7 +59,7 @@ def prepare_images(name, tasks, output, engine, pro_source=None, version="v1", i
     if complete and (not isinstance(previous, dict) or set(previous) != set(sample_ids)):
         raise ValueError("Existing image mapping does not match the complete SWE source")
     progress = output.with_name(output.name + ".partial")
-    source = hashlib.sha256(json.dumps([name, tasks] if version == "v1" else [name, version, tasks], sort_keys=True).encode()).hexdigest()
+    source = hashlib.sha256(json.dumps([name, tasks], sort_keys=True).encode()).hexdigest()
     if not complete and progress.exists():
         record = json.loads(progress.read_bytes())
         if (not isinstance(record, dict) or set(record) != {"source", "images"}
@@ -76,20 +76,11 @@ def prepare_images(name, tasks, output, engine, pro_source=None, version="v1", i
                 or record["image"] in aliases):
             raise ValueError("Invalid existing Hub DatasetImage mapping")
         aliases[record["image"]] = record["registry_image"]
-    if version == "v2" and not set(aliases) <= {task["image"] for task in tasks}:
-        raise ValueError("Hub mappings contain another source image")
     mapping = {}
     for number, task in enumerate(tasks, 1):
-        image = image_name(name, task, pro_source, version)
+        image = image_name(name, task, pro_source)
         repository = image.split("@", 1)[0] if "@" in image else image.rsplit(":", 1)[0]
-        if version == "v2":
-            fixed = image
-            if task["sample_id"] in previous:
-                saved = previous[task["sample_id"]]
-                if (not isinstance(saved, dict) or set(saved) != {"image", "repo_source_path"}
-                        or saved["image"] != fixed):
-                    raise ValueError("Existing V2 image mapping differs from pinned source")
-        elif task["sample_id"] not in previous:
+        if task["sample_id"] not in previous:
             pull(engine, image)
             digests = json.loads(subprocess.check_output(
                 [engine, "image", "inspect", "--format", "{{json .RepoDigests}}", image], text=True))
@@ -108,7 +99,7 @@ def prepare_images(name, tasks, output, engine, pro_source=None, version="v1", i
         if not re.fullmatch(r".+@sha256:[0-9a-f]{64}", fixed):
             raise ValueError("Expected an immutable SHA-256 image digest")
         probe_image = aliases.get(fixed, fixed)
-        if version == "v2" or task["sample_id"] in previous:
+        if task["sample_id"] in previous:
             available = subprocess.run([engine, "image", "inspect", probe_image], capture_output=True, timeout=60)
             if available.returncode:
                 pull(engine, probe_image)
@@ -117,16 +108,6 @@ def prepare_images(name, tasks, output, engine, pro_source=None, version="v1", i
         if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", commit):
             raise ValueError("Expected an exact task commit")
         path = "/app" if name == "swe_pro" else "/testbed"
-        if version == "v2":
-            config = json.loads(subprocess.check_output(
-                [engine, "image", "inspect", "--format", "{{json .}}", probe_image], text=True, timeout=60))
-            path = config.get("Config", {}).get("WorkingDir")
-            if (config.get("Os") != "linux" or config.get("Architecture") != "amd64"
-                    or path not in {"/app", "/testbed"}):
-                raise ValueError("V2 image configuration does not identify a supported repository path")
-            if task["sample_id"] in previous and previous[task["sample_id"]]["repo_source_path"] != path:
-                raise ValueError("Existing V2 repository path differs from the actual image")
-            runtime["repo_source_path"] = path
         subprocess.run([
             engine, "run", "--rm", "--network", "none", "--read-only",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -144,10 +125,50 @@ def prepare_images(name, tasks, output, engine, pro_source=None, version="v1", i
     progress.unlink(missing_ok=True)
 
 
-def prepare_raw(raw, name, engine, version="v1", image_mappings=None):
+def prepare_v2_images(tasks, declarations, output):
+    """Bind pinned author metadata without pulling images or running containers."""
+    ids = [task["sample_id"] for task in tasks]
+    if not ids or len(ids) != len(set(ids)) or set(declarations) != set(ids):
+        raise ValueError("V2 image metadata must cover the complete unique source")
+    mapping, bound_tasks = {}, []
+    for task in tasks:
+        record = declarations[task["sample_id"]]
+        if (not isinstance(record, dict)
+                or set(record) != {"image", "platform", "repo_source_path"}
+                or not isinstance(record["image"], str)
+                or record["platform"] != "linux/amd64"
+                or record["repo_source_path"] not in ("/app", "/testbed")):
+            raise ValueError("V2 requires pinned image, platform and repository path metadata")
+        bound = {**task, "image": record["image"]}
+        fixed = image_name("swe_pro", bound, version="v2")
+        if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", task["base_commit"]):
+            raise ValueError("Expected an exact task commit")
+        mapping[task["sample_id"]] = {"image": fixed, "repo_source_path": record["repo_source_path"]}
+        bound_tasks.append(bound)
+    # Preserve immutable completed output and validate an old V2 checkpoint before
+    # replacing it with the complete metadata result. There is no new progress store.
+    if output.exists() and json.loads(output.read_bytes()) != mapping:
+        raise ValueError("Existing V2 image mapping differs from pinned metadata")
+    progress = output.with_name(output.name + ".partial")
+    if progress.exists():
+        previous = json.loads(progress.read_bytes())
+        source = hashlib.sha256(json.dumps(["swe_pro", "v2", bound_tasks], sort_keys=True).encode()).hexdigest()
+        if (not isinstance(previous, dict) or set(previous) != {"source", "images"}
+                or previous["source"] != source or not isinstance(previous["images"], dict)
+                or any(key not in mapping or value != mapping[key] for key, value in previous["images"].items())):
+            raise ValueError("Partial image mapping does not match pinned V2 source metadata")
+    if not output.exists():
+        save_mapping(output, mapping)
+    progress.unlink(missing_ok=True)
+    print(f"image declarations: {len(mapping)}/{len(tasks)} (no image transfer)", flush=True)
+
+
+def prepare_raw(raw, name, engine=None, version="v1", image_mappings=None):
     """SWE-only source preparation; public publication remains dataset independent."""
     if version not in {"v1", "v2"} or (version == "v2" and name != "swe_pro"):
         raise ValueError("V2 is supported only for SWE-Pro")
+    if version == "v2" and (engine is not None or image_mappings is not None):
+        raise ValueError("V2 source preparation is offline; remove --engine and --image-mappings, then use uenv data publish for images")
     filename = "source-v2.json" if version == "v2" else "source.json"
     spec = json.loads((Path(__file__).parent / name / filename).read_bytes())
     records, tasks = {}, []
@@ -177,12 +198,13 @@ def prepare_raw(raw, name, engine, version="v1", image_mappings=None):
         if (len(ids) != 642 or set(spec["images"]) != ids
                 or len(tasks) != 642 or {task["sample_id"] for task in tasks} != ids):
             raise ValueError("SWE-Pro V2 requires the complete official 642-task source")
-        for task in tasks:
-            task["image"] = spec["images"][task["sample_id"]]
     mapping_path = raw / "uenv-images.json"
-    prepare_images(name, tasks, mapping_path, engine,
-                   raw / "official-image-helper" if name == "swe_pro" else None,
-                   version, image_mappings)
+    if version == "v2":
+        prepare_v2_images(tasks, spec["images"], mapping_path)
+    else:
+        prepare_images(name, tasks, mapping_path, engine or "docker",
+                       raw / "official-image-helper" if name == "swe_pro" else None,
+                       image_mappings)
     mapping = json.loads(mapping_path.read_bytes())
     # Stage every split first. A write failure leaves the current declaration and
     # completed files intact; the verified image mapping can be reused on retry.
@@ -242,9 +264,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--raw", required=True, type=Path)
     parser.add_argument("--name", required=True, choices=["swe_lite", "swe_verified", "swe_pro"])
-    parser.add_argument("--engine", choices=["docker", "podman"], default="docker")
+    parser.add_argument("--engine", choices=["docker", "podman"], help="V1 container engine (default: docker); omit for offline V2")
     parser.add_argument("--version", choices=["v1", "v2"], default="v1", help="SWE-Pro source version; other datasets retain v1")
-    parser.add_argument("--image-mappings", type=Path, help="Existing Hub DatasetImage JSON array; reuse matching registry images for source verification")
+    parser.add_argument("--image-mappings", type=Path, help="V1 only: existing Hub DatasetImage JSON array for source verification")
     args = parser.parse_args()
     mappings = json.loads(args.image_mappings.read_bytes()) if args.image_mappings else None
     prepare_raw(args.raw, args.name, args.engine, args.version, mappings)

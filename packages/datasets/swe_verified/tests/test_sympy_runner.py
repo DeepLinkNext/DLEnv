@@ -52,7 +52,9 @@ class SympyRunnerContract(unittest.TestCase):
         request = SimpleNamespace(final_answer=[], private_data=SimpleNamespace(model_dump=lambda: private),
                   task=SimpleNamespace(input=SimpleNamespace(model_dump=lambda: {"base_commit": "a"*40})))
         sandbox = MagicMock()
+        sandbox.read_file.side_effect = [b"tests finished: 0 passed", b""]
         sandbox.run.side_effect = [dict(exit_code=0, stdout=b"", stderr=b""),
+                                  dict(exit_code=0, stdout=b"", stderr=b""),
                                   dict(exit_code=0, stdout=b"", stderr=b""),
                                   dict(exit_code=0, stdout=b"tests finished: 0 passed", stderr=b"")]
         scorer = MagicMock(); scorer.read_artifact.return_value = b"hidden patch"

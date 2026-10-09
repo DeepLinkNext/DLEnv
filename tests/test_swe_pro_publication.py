@@ -1,63 +1,32 @@
-"""Official SWE-Pro publication keeps script material and exact test identities."""
-
+"""SWE-Pro V2 executes pinned private originals and keeps official name semantics."""
 from pathlib import Path
-import subprocess
-import tempfile
 import unittest
-
 from uenv.sdk.package_loader import load_package
-
 load_package(Path(__file__).resolve().parents[1] / "packages/datasets/swe_pro")
-from swe_pro.dataset_adapter import evaluation_plan
-from swe_pro.scorer import grade_official_report, relocate_official_paths
-
+from swe_pro.dataset_adapter import prepare_row
+from swe_pro.scorer import grade_official_report
+from swe_pro.v2_materials import SOURCE_COMMIT, DATASET_REVISION, MANIFEST_SHA256
 
 class SweProPublicationTests(unittest.TestCase):
-    def test_restore_tests_does_not_reset_candidate_commit(self):
-        plan = evaluation_plan(
-            {
-                "test_script": "echo test",
-                "test_parser": "pass",
-                "workspace_path": "/workspace/repo",
-                "selected_test_files_to_run": '["test/a.js", "test/b.js"]',
-                "before_repo_set_cmd": "git reset --hard base\ngit checkout gold -- test/a.js",
-            }
-        )
-        self.assertEqual(
-            plan["pre_test_argv"], [["bash", "-lc", "git checkout gold -- test/a.js"]]
-        )
-        self.assertEqual(
-            plan["test_argv"], ["bash", "/workspace/.uenv-pro-run.sh", "test/a.js,test/b.js"]
-        )
-
-    def test_conflicting_command_sources_are_rejected(self):
-        with self.assertRaisesRegex(ValueError, "CONFLICTING"):
-            evaluation_plan(
-                {"test_script": "x", "test_parser": "y", "test_cmd": "other"}
-            )
-
-    def test_exact_names_missing_tests_and_conflicting_duplicates(self):
+    def test_v1_command_rows_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "V2_PINNED_SOURCE_REQUIRED"):
+            prepare_row({"test_script": "echo test", "test_parser": "pass", "test_cmd": "old"}, None)
+    def test_pins_and_original_manifest_are_fixed(self):
+        self.assertEqual(SOURCE_COMMIT, "66f92766bba642462d4bbe5479e83f91f9211862")
+        self.assertEqual(DATASET_REVISION, "2d52cb3df914a3fcf80c7f66738b3a88ae37fc50")
+        self.assertEqual(MANIFEST_SHA256, "9d84f8507c89241d42d8b3ef911600a1ec75dbbb32687ce9b45b93318502c0bd")
+    def test_exact_names_missing_tests_and_official_passed_union(self):
         report = {"tests": [{"name": "file | test", "status": "PASSED"}]}
         self.assertTrue(grade_official_report(report, ["file | test"], [])["success"])
         self.assertFalse(grade_official_report(report, ["test"], [])["success"])
         self.assertFalse(grade_official_report(report, ["missing"], [])["success"])
         report["tests"].append({"name": "file | test", "status": "FAILED"})
-        self.assertFalse(grade_official_report(report, ["file | test"], [])["success"])
-
-    def test_official_absolute_paths_use_candidate_workspace(self):
-        with tempfile.TemporaryDirectory(prefix="uenv-pro-") as cwd:
-            script = relocate_official_paths("cd /app\nprintf '%s' \"$PWD\"", cwd)
-            result = subprocess.run(
-                ["bash", "-c", script], capture_output=True, text=True, check=True
-            )
-            self.assertEqual(result.stdout, cwd)
-        self.assertEqual(
-            relocate_official_paths("/application /app/file", "/workspace/repo"),
-            "/application /workspace/repo/file",
-        )
-        with self.assertRaises(ValueError):
-            relocate_official_paths("cd /app", "/workspace/unsafe space")
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertTrue(grade_official_report(report, ["file | test"], [])["success"])
+    def test_no_path_text_rewrite_or_v1_runner_fallback_in_scoring(self):
+        from swe_pro import scorer
+        import inspect
+        source = inspect.getsource(scorer._run_swe)
+        self.assertIn("configure_bindings", source)
+        self.assertIn('["bash", "/tests/test.sh"]', source)
+        self.assertNotIn("relocate_official_paths", source)
+        self.assertNotIn("before_repo_set_cmd", source)

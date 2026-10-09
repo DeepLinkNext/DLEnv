@@ -52,6 +52,7 @@ class OpenHandsIntegration:
         model_id,
         system_prompt="",
         final_answer_tool="",
+        context_condensation=False,
     ):
         # Applied only when starting a task session, never while publishing
         # package metadata. tmux must not inherit the sandbox's /bin/false.
@@ -67,6 +68,8 @@ class OpenHandsIntegration:
         # 参数 context 是 UEnv 提供的任务接口，用于生成、工具调用和访问授权文件。
         from openhands.sdk.context import AgentContext
         from openhands.sdk.llm import LLMResponse, Message, MessageToolCall, TextContent
+        from openhands.sdk.llm.exceptions import LLMContextWindowExceedError
+        from openhands.sdk.context.condenser import LLMSummarizingCondenser
         from openhands.sdk.llm.utils.metrics import MetricsSnapshot
         from openhands.sdk.tool import ToolExecutor as OpenHandsToolExecutor
 
@@ -113,7 +116,7 @@ class OpenHandsIntegration:
                     raise InteractionStopped()
                 # 确认框架看到的工具表与本次授权表一致，避免框架自动增加其他工具。
                 actual_names = {t.name for t in tools or []}
-                if actual_names != set(owner.native_to_name):
+                if tools is not None and actual_names != set(owner.native_to_name):
                     raise RpcError("AGENT_TOOL_TABLE_MISMATCH")
                 # 把官方消息对象转换成统一消息，保留工具调用身份、推理内容及图片引用。
                 wire = []
@@ -137,12 +140,19 @@ class OpenHandsIntegration:
                     wire.append(value)
                 try:
                     # 唯一生成入口：Worker 在这条链路上检查预算、调用模型并记录生成事件。
-                    generation = owner.wait_context(owner.context.generate(wire))
+                    request = (owner.context.generate(wire, enable_tools=False)
+                               if tools is None else owner.context.generate(wire))
+                    generation = owner.wait_context(request)
                 except (RpcError, AgentRuntimeError) as error:
+                    if error.code == "MODEL_CONTEXT_WINDOW_EXCEEDED_UNSTARTED":
+                        # Only the trusted, typed refusal may enter SDK recovery.
+                        # Arbitrary HTTP errors remain sticky and do not release usage.
+                        raise LLMContextWindowExceedError() from error
                     owner.failure = error
                     raise
                 # 保存本次生成的回答内容；若之后执行 finish，其显式提交内容会覆盖这里。
-                owner.final_answer = generation["response"]
+                if tools is not None:
+                    owner.final_answer = generation["response"]
                 calls = generation.get("tool_calls", [])
                 # Reject before dispatch: a final result must not discard later actions.
                 if owner.final_answer_tool and any(
@@ -151,11 +161,12 @@ class OpenHandsIntegration:
                     owner.failure = RpcError("FINAL_ANSWER_TOOL_MUST_BE_LAST")
                     raise owner.failure
                 with owner.lock:
-                    owner.pending = {c["tool_call_id"]: deepcopy(c) for c in calls
-                                     if "implementation" in c}
-                    owner.all_calls.update(
-                        {c["tool_call_id"]: deepcopy(c) for c in calls}
-                    )
+                    if tools is not None:
+                        owner.pending = {c["tool_call_id"]: deepcopy(c) for c in calls
+                                         if "implementation" in c}
+                        owner.all_calls.update(
+                            {c["tool_call_id"]: deepcopy(c) for c in calls}
+                        )
                 # 将 Worker 返回的结构化调用交给官方循环；不从文本中再解析一套工具调用。
                 native_calls = [
                     MessageToolCall(
@@ -195,8 +206,9 @@ class OpenHandsIntegration:
                     ],
                     usage={
                         "completion_tokens": generation["output_token_count"],
-                        "prompt_tokens": 0,
-                        "total_tokens": generation["output_token_count"],
+                        "prompt_tokens": generation.get("input_token_count", 0),
+                        "total_tokens": generation.get("input_token_count", 0)
+                        + generation["output_token_count"],
                     },
                 )
                 return LLMResponse(
@@ -378,13 +390,18 @@ class OpenHandsIntegration:
         # must see the same model as the Worker transport.
         # 关闭框架默认工具、模型自动重试及会引入额外模型调用的功能，避免绕过 UEnv 配置。
         # 工具按顺序执行，保持共享工作区状态和统一调用记录的一致性。
+        llm = WorkerLLM(model=model_id, num_retries=0)
+        condenser = (
+            LLMSummarizingCondenser(llm=llm, hard_context_reset_max_retries=1)
+            if context_condensation else None
+        )
         agent = WorkerAgent(
-            llm=WorkerLLM(model=model_id, num_retries=0),
+            llm=llm,
             tools=[],
             include_default_tools=[],
             # MCP 由上面的 connect_tools 装配并持有客户端，确保关闭时释放连接。
             mcp_config={},
-            condenser=None,
+            condenser=condenser,
             critic=None,
             tool_concurrency_limit=1,
             agent_context=AgentContext(system_message_suffix=system_prompt),
@@ -585,7 +602,9 @@ class OpenHandsAgent(AgentRunner):
         # Package-owned config; model, tools and budgets remain in the resolved plan.
         schema = model_json_schema(OpenHandsAgentConfig)
         # Defaults are filled at submission; this boundary validates the complete result.
-        schema["required"] = list(schema["properties"])
+        # The new optional condenser keeps legacy complete configs valid; existing
+        # fields retain their submission-time default filling and strict validation.
+        schema["required"] = [name for name in schema["properties"] if name != "context_condensation"]
         try:
             Draft202012Validator(schema).validate(self.config)
         except ValidationError as error:
@@ -599,6 +618,7 @@ class OpenHandsAgent(AgentRunner):
             model_id,
             self.config["system_prompt"],
             self.config["final_answer_tool"],
+            self.config.get("context_condensation", False),
         )
 
         return self.integration.tool_definitions()

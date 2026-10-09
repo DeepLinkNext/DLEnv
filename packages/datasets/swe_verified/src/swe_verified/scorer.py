@@ -39,25 +39,29 @@ def _restore_test_files(run, git, base, hidden):
     Ask Git to decode paths (including spaces and renames), rather than parsing
     diff headers. An empty patch must never become a bare checkout of base.
     """
-    result = run(git + ["apply", "--numstat", "-z", "--", hidden])
-    if result["exit_code"]:
-        return False
-    records = iter(result["stdout"].split(b"\0"))
+    # Git's apply --numstat emits only the destination of a rename, even with
+    # -z. Inspect the reverse patch too to recover its source path, matching
+    # SWE-bench get_modified_files without parsing quoted diff headers.
     paths = []
-    for record in records:
-        if not record:
-            continue
-        fields = record.split(b"\t", 2)
-        if len(fields) != 3:
+    for direction in ([], ["--reverse"]):
+        result = run(git + ["apply", *direction, "--numstat", "-z", "--", hidden])
+        if result["exit_code"]:
             return False
-        names = [fields[2]] if fields[2] else [next(records, b""), next(records, b"")]
-        for name in names:
-            path = name.decode("utf-8", errors="surrogateescape")
-            if (not path or path.startswith("/") or
-                    any(part in ("", ".", "..", ".git") for part in path.split("/"))):
+        records = iter(result["stdout"].split(b"\0"))
+        for record in records:
+            if not record:
+                continue
+            fields = record.split(b"\t", 2)
+            if len(fields) != 3:
                 return False
-            if path not in paths:
-                paths.append(path)
+            names = [fields[2]] if fields[2] else [next(records, b""), next(records, b"")]
+            for name in names:
+                path = name.decode("utf-8", errors="surrogateescape")
+                if (not path or path.startswith("/") or
+                        any(part in ("", ".", "..", ".git") for part in path.split("/"))):
+                    return False
+                if path not in paths:
+                    paths.append(path)
     for path in paths:
         exists = run(git + ["ls-tree", "-z", base, "--", path])
         if exists["exit_code"]:
@@ -100,6 +104,28 @@ def _apply_candidate_patch(run, git, candidate):
     return run(git + ["apply", "--check", "--reverse", candidate])["exit_code"] == 0
 
 
+def _run_test(sandbox, argv, timeout_ms, cwd):
+    """Keep full test logs under the existing Workspace file-size contract.
+
+    Workspace.run has a 1 MiB command-output bound. Tests may emit more while
+    still finishing normally; capture both streams as workspace files instead
+    of truncating them or changing their exit status or test arguments.
+    """
+    stdout_path = "/workspace/.uenv-test.stdout"
+    stderr_path = "/workspace/.uenv-test.stderr"
+    sandbox.write_file(stdout_path, b"")
+    sandbox.write_file(stderr_path, b"")
+    result = sandbox.run([
+        "/bin/sh", "-c",
+        'stdout=$1; stderr=$2; shift 2; exec "$@" >"$stdout" 2>"$stderr"',
+        "uenv-swe-test", stdout_path, stderr_path, *argv,
+    ], timeout_ms, cwd=cwd)
+    # These existing file capabilities still reject oversized or unsafe files.
+    return {"exit_code": result["exit_code"],
+            "stdout": sandbox.read_file(stdout_path),
+            "stderr": sandbox.read_file(stderr_path)}
+
+
 def _run_swe(request, scorer, sandbox, parser):
     private = request.private_data.model_dump()
     plan = private["evaluation_plan"]
@@ -111,11 +137,12 @@ def _run_swe(request, scorer, sandbox, parser):
     logs = []
     deadline = time.monotonic() + plan["timeout_ms"] / 1000
 
-    def run(argv):
+    def run(argv, *, test_output=False):
         remaining = int((deadline - time.monotonic()) * 1000)
         if remaining <= 0:
             raise TimeoutError("SCORER_TIMEOUT")
-        result = sandbox.run(argv, remaining, cwd=cwd)
+        result = (_run_test(sandbox, argv, remaining, cwd) if test_output
+                  else sandbox.run(argv, remaining, cwd=cwd))
         logs.append(
             {
                 "argv": argv,
@@ -149,7 +176,7 @@ def _run_swe(request, scorer, sandbox, parser):
     for argv in plan.get("pre_test_argv", []):
         if run(argv)["exit_code"]:
             return _error("TEST_EXECUTION_PRE_TEST_FAILED", logs)
-    test = run(plan["test_argv"])
+    test = run(plan["test_argv"], test_output=True)
     output = (
         test["stdout"].decode(errors="replace")
         + "\n"

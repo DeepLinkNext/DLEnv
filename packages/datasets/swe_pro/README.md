@@ -1,21 +1,13 @@
-# SWE-Pro 发布输入
+# SWE-bench Pro V2 package 1.0.3
 
-发布完整官方数据需要 Parquet 和每道题配套的官方测试脚本：
+This release requires the official V2 source commit `66f92766bba642462d4bbe5479e83f91f9211862` and Hugging Face revision `2d52cb3df914a3fcf80c7f66738b3a88ae37fc50`. The official default split contains 642 tasks across 11 repositories. V1 command rows are rejected; previous immutable package versions retain their original schemas.
 
-```text
-data/
-  test-00000-of-00001.parquet
-  official/
-    run_scripts/
-      <instance_id>/
-        run_script.sh
-        parser.py
-```
+Place the pinned Parquet beside `official/v2` and `image-bindings.json`. Bindings contain the two pinned revisions and `tasks[instance_id]` entries with `repo`, `base_commit`, immutable `image` ending in `@sha256:<64 hex>`, and the image-probed `repo_source_path` (`/app` or `/testbed`). The publisher must verify every image and source path; the adapter does not guess tags or paths.
 
-先发布代码并保存固定引用，在数据目录的 `dataset.yaml` 声明原始文件，再执行 `uenv data publish 数据目录 --package 代码引用.json`。`SweProAdapter.read_rows()` 读取配套脚本，`normalize()` 将它们和测试补丁一起保存为私有附件。Hub 保存标准样本和附件；Worker 不读取上述本地目录。
+The adapter verifies the pinned SHA256SUMS and each original instruction, hidden test patch, verifier, runner, parser, configuration, and reference patch. Original verifier bytes remain private artifacts. Public input contains the official instruction and repository metadata only. Configuration test IDs must agree with the pinned HF row. The scorer recreates the repository from the immutable image in its independent scoring workspace, applies the candidate, then binds only scoring workspace directories to the original official paths. It runs the unchanged per-task `test.sh`, including hidden test restoration and the original config/parser workflow. A missing or inconsistent verifier report is an execution error, never a fabricated zero. The official passed-name union determines the grade.
 
-测试脚本负责执行项目测试，解析脚本负责把项目日志转换为官方测试名及状态。评分时只用 Agent 的候选补丁，参考补丁不会应用。官方脚本中的 `/app` 在独立评分环境内映射到 `/workspace/repo`，避免误测镜像中的原始仓库。
+Agent internet access is disabled. The official verifier uses public network access, including dependency fetches in some Go tasks. The system must authorize scoring internet access from the package's locked execution plan. Path bindings and network separation require the corresponding Runtime/SDK release; source tests alone do not prove deployed support.
 
-已有明确 `evaluation_plan` 或 `test_cmd` 的自带样本继续使用其显式配置，不再读取官方配套目录。两种测试命令来源不能同时提供。
+Before full evaluation, run oracle and empty-patch gates on the installed package using the same immutable image, official private bytes, pristine scoring workspace, paths, and network policy. Oracle must pass and empty patch must fail with a valid report; infrastructure errors must be repaired and rerun, never filled with zeros. Official upstream 642/642 results are provenance, not evidence that UEnv has passed its own gates. Agent and verifier budgets are each 50 minutes in the official task configuration; the agent Run budget is configured by operations.
 
-数据发布时，Hub 根据样本中的固定镜像引用拉取镜像并保存归档；Worker 在准备该数据集时下载并导入归档。发布成功表示数据及关联资源已保存，实际执行仍需 Worker 准备就绪，不能替代真实任务运行验证。
+The pinned HF and Git source differ for one ansible test patch (`instance_ansible__ansible-b748edea457a4576847a10275678127895d2f02f-v1055803c3a812189a1133297f7f5468579283f86`): HF SHA256 `de75a60721e458b5491a322f01989dfbdbd730ce6b2bfe8b8ecdf5f411b61a3d`, Git V2 SHA256 `581787b4340cdb6a0715c189b3a623808e376a6a07926d24c0dd7dc76407341c`. This release executes the checksummed Git V2 task verifier material. Both pinned original inputs are retained by operations. The adapter verifies the entire Parquet SHA256 and explicitly accepts only this known pinned discrepancy; other unexpected discrepancies fail preparation.

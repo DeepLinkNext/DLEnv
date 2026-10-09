@@ -337,6 +337,47 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('private-internal-field', await response.text())
         self.process.assert_not_called()
 
+    async def test_browser_integral_json_training_numbers_reach_existing_admission(self):
+        cfg = template({'release_directory': str(ROOT)}, 'sync')
+        cfg['actor_rollout_ref']['model']['path'] = '/shared/model'
+        cfg['actor_rollout_ref']['rollout'].update(temperature=1, top_p=1)
+        cfg['actor_rollout_ref']['actor']['entropy_coeff'] = 0
+        run = {'purpose': 'training', 'model': {'model_id': '/shared/model'}, 'dataset': {'id': 'data', 'split': 'train'}}
+        validation = {**run, 'dataset': {'id': 'data', 'split': 'test'}}
+        body = {'run': run, 'validation_run': validation, 'trainer': cfg, 'mode': 'sync'}
+        with patch('uenv.bridge.web.resolve_hub_run', return_value=({}, {})) as resolve, patch('uenv.bridge.training_management.register_training'):
+            response = await self.post('/api/trainings', body, key='training-json-number-1')
+            self.assertEqual(response.status, 202, await response.text())
+            operation = await self.finished('training-json-number-1')
+        self.assertEqual(resolve.call_count, 2)
+        self.assertEqual(operation['state'], 'succeeded')
+        call = next(c for c in self.process.call_args_list if c.args[0][-1] == 'create')
+        self.assertEqual(call.args[1]['request'], body)
+
+    async def test_training_hub_validation_resolves_both_before_admission(self):
+        cfg = template({'release_directory': str(ROOT)}, 'sync')
+        cfg['actor_rollout_ref']['model']['path'] = '/shared/model'
+        run = {'purpose': 'training', 'model': {'model_id': '/shared/model'}, 'dataset': {'id': 'data', 'split': 'train'}}
+        validation = {**run, 'dataset': {'id': 'data', 'split': 'test'}}
+        body = {'run': run, 'validation_run': validation, 'trainer': cfg, 'mode': 'sync'}
+        with patch('uenv.bridge.web.resolve_hub_run', return_value=({}, {})) as resolve, patch('uenv.bridge.training_management.register_training'):
+            response = await self.post('/api/trainings', body, key='training-hub-val-1')
+            self.assertEqual(response.status, 202, await response.text())
+            operation = await self.finished('training-hub-val-1')
+        self.assertEqual(resolve.call_count, 2)
+        self.assertEqual(operation['state'], 'succeeded')
+        call = next(c for c in self.process.call_args_list if c.args[0][-1] == 'create')
+        self.assertEqual(call.args[1]['request']['validation_run'], validation)
+
+    async def test_training_missing_validation_exposes_only_stable_code(self):
+        cfg = template({'release_directory': str(ROOT)}, 'sync')
+        cfg['actor_rollout_ref']['model']['path'] = '/shared/model'
+        body = {'run': {'purpose': 'training', 'model': {'model_id': '/shared/model'}}, 'trainer': cfg, 'mode': 'sync'}
+        response = await self.post('/api/trainings', body, key='training-no-val-1')
+        self.assertEqual(response.status, 400)
+        self.assertEqual(await response.json(), {'error': 'INVALID_VALIDATION_INPUT'})
+        self.process.assert_not_called()
+
     async def test_training_submit_uses_verl_environment_and_fixed_identity(self):
         cfg = template({'release_directory': str(ROOT)}, 'sync')
         cfg['actor_rollout_ref']['model']['path'] = '/shared/model'

@@ -66,7 +66,7 @@ def _prepare(request):
             with tarfile.open(path, mode="r:*") as archive:
                 archive.extractall(destination, filter="data")
     else:
-        source = Path('/app')
+        source = Path(data['repo_source_path'])
         if not (source / ".git").exists():
             raise ValueError("REPOSITORY_NOT_PREPARED_IN_RUNTIME")
         for entry in source.iterdir():

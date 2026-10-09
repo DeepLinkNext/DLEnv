@@ -58,7 +58,7 @@ class HiddenTestRestoreTests(unittest.TestCase):
             calls.append(argv)
             return dict(exit_code=0, stdout=b"", stderr=b"")
         self.assertTrue(_restore_test_files(empty, self.git, self.base, "empty.patch"))
-        self.assertEqual(len(calls), 1)
+        self.assertTrue(all("--numstat" in c for c in calls))
 
     def test_invalid_paths_never_reach_checkout_or_clean(self):
         for path in (b"../outside", b"/absolute", b".git/config", b"dir/../outside"):
@@ -68,3 +68,39 @@ class HiddenTestRestoreTests(unittest.TestCase):
                 return dict(exit_code=0, stdout=b"1\t1\t"+path+b"\0", stderr=b"")
             self.assertFalse(_restore_test_files(invalid, self.git, self.base, "bad.patch"))
             self.assertEqual(len(calls), 1)
+
+    def test_renamed_hidden_test_restores_source_and_destination(self):
+        original = "".join(f"case_{i} = {i}\n" for i in range(30))
+        old = "tests/test file.py"
+        new = 'tests/renamed "test".py'
+        self.write(old, original)
+        self.run_git("add", old)
+        self.run_git("commit", "-qm", "rename fixture")
+        self.base = self.run_git("rev-parse", "HEAD")["stdout"].decode().strip()
+        self.run_git("mv", old, new)
+        self.write(new, original + "official_added = 42\n")
+        self.run_git("add", new)
+        patch = self.run_git("diff", "--cached", "--find-renames", "--binary")["stdout"]
+        self.assertIn(b"rename from ", patch)
+        self.run_git("reset", "--hard", self.base)
+        hidden = self.root / "rename.patch"
+        hidden.write_bytes(patch)
+        self.write(old, "candidate_changed_test = 4\n")
+        self.write(new, "candidate_destination = 5\n")
+        self.write("production.py", "value = 42\n")
+        self.assertTrue(_restore_test_files(self.execute, self.git, self.base, str(hidden)))
+        self.run_git("apply", "--", str(hidden))
+        self.assertFalse((self.root / old).exists())
+        self.assertEqual((self.root / new).read_text(), original + "official_added = 42\n")
+        self.assertEqual((self.root / "production.py").read_text(), "value = 42\n")
+        self.assertEqual(self.run_git("rev-parse", "HEAD")["stdout"].decode().strip(), self.base)
+
+    def test_reverse_metadata_failure_does_not_restore_partial_paths(self):
+        calls = []
+        def metadata(argv):
+            calls.append(argv)
+            if "--reverse" in argv:
+                return dict(exit_code=1, stdout=b"", stderr=b"invalid reverse patch")
+            return dict(exit_code=0, stdout=b"1\t1\ttests/new.py\0", stderr=b"")
+        self.assertFalse(_restore_test_files(metadata, self.git, self.base, "hidden.patch"))
+        self.assertFalse(any("checkout" in c or "clean" in c for c in calls))
