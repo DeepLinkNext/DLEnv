@@ -67,6 +67,12 @@ class Workspace(Protocol):
     def export_file(self, path: str, *, media_type: str = "application/octet-stream") -> ArtifactReference: ...
 
 
+class ScoringBinding(TypedDict):
+    """One task-owned scoring directory exposed at an image-local path."""
+    source: str
+    destination: str
+
+
 class RemoteWorkspace(Workspace):
     """Lazy scoring workspace; Worker owns the default, authors scope additional ones."""
     root = Path("/workspace")
@@ -105,6 +111,21 @@ class RemoteWorkspace(Workspace):
         validate_command(argv, timeout_ms)
         result = self._call("run", argv=argv, cwd=cwd, timeout_ms=timeout_ms)
         return {"exit_code": result["exit_code"], "stdout": bytes(result["stdout"]), "stderr": bytes(result["stderr"])}
+
+    def configure_bindings(self, bindings: list[ScoringBinding]) -> None:
+        """Bind only directories in this scoring workspace, never host paths.
+
+        Worker replaces the command role while retaining this session's files,
+        admitted resources and deadline. Reserved runtime paths cannot be hidden.
+        """
+        if not isinstance(bindings, list) or not bindings or len(bindings) > 16:
+            raise ValueError("SCORING_BINDINGS_INVALID")
+        for binding in bindings:
+            if not isinstance(binding, dict) or set(binding) != {"source", "destination"}:
+                raise ValueError("SCORING_BINDINGS_INVALID")
+            if any(not isinstance(binding[key], str) or not binding[key] for key in binding):
+                raise ValueError("SCORING_BINDINGS_INVALID")
+        self._call("configure_bindings", bindings=bindings)
 
     def write_file(self, path: str, content: bytes) -> None:
         validate_content(content)

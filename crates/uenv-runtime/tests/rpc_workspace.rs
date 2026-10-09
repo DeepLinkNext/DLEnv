@@ -30,6 +30,7 @@ def transfer(params):
         for _ in range(rounds):
             workspace.write_file('data',data)
             assert workspace.read_file('data')==data
+        workspace.configure_bindings([{'source':'repo','destination':'/app'}])
         workspace.write_file('empty',b'')
         assert workspace.read_file('empty')==b''
     return {'bytes':len(data)*rounds,'seconds':time.monotonic()-start}
@@ -81,6 +82,17 @@ peer.start();peer.wait()
                             content: content[start..end].to_vec(),
                         })
                         .unwrap())
+                    }
+                    ScoringSandboxRequest::ConfigureBindings {
+                        session_id,
+                        bindings,
+                    } => {
+                        assert_eq!(session_id, 1);
+                        assert_eq!(bindings.len(), 1);
+                        assert_eq!(bindings[0].source, "repo");
+                        assert_eq!(bindings[0].destination, "/app");
+                        assert!(!content.is_empty());
+                        Ok(Value::Null)
                     }
                     ScoringSandboxRequest::Close { session_id } => {
                         assert_eq!(session_id, 1);

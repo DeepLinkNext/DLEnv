@@ -126,6 +126,10 @@ pub trait ScorerHost {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ScoringSandboxRequest {
     Open {},
+    ConfigureBindings {
+        session_id: u64,
+        bindings: Vec<ScoringBinding>,
+    },
     Run {
         session_id: u64,
         argv: Vec<String>,
@@ -158,12 +162,21 @@ impl ScoringSandboxRequest {
         match self {
             Self::Open { .. } => None,
             Self::Run { session_id, .. }
+            | Self::ConfigureBindings { session_id, .. }
             | Self::Read { session_id, .. }
             | Self::Write { session_id, .. }
             | Self::Export { session_id, .. }
             | Self::Close { session_id } => Some(*session_id),
         }
     }
+}
+
+/// Sources resolve only within the active grading workspace; destinations are image-local.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScoringBinding {
+    pub source: String,
+    pub destination: String,
 }
 
 /// File bytes remain typed internally; only the private JSON boundary uses base64.

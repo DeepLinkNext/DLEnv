@@ -10,12 +10,12 @@ def _answer(request, scorer):
     values = []
     for part in request.final_answer:
         if part["kind"] == "text":
-            values.append(part["text"])
+            values.append(part["text"].encode())
         elif part["kind"] == "artifact":
-            values.append(scorer.read_artifact(part["artifact"]).decode())
+            values.append(scorer.read_artifact(part["artifact"]))
         else:
             raise ValueError("TEST_EXECUTION_EXPECTS_TEXT_SUBMISSION")
-    return "\n".join(values)
+    return b"\n".join(values)
 
 
 def _error(code, report):
@@ -61,7 +61,7 @@ def _run_swe(request, scorer, sandbox, parser=None):
         sandbox.write_file("/workspace/.uenv-pro-tests/" + filename, content)
     candidate = "/workspace/.uenv-candidate.patch"
     patch = _answer(request, scorer)
-    sandbox.write_file(candidate, patch.encode())
+    sandbox.write_file(candidate, patch)
     git = ["git", "-c", "safe.directory=" + cwd, "-c", "core.hooksPath=/dev/null"]
     if patch.strip() and run(git + ["apply", "--", candidate])["exit_code"]:
         return {"status": "ok", "success": False, "tests_run": 0, "tests_passed": 0, "report": {"reason": "candidate_patch_rejected", "commands": logs}}

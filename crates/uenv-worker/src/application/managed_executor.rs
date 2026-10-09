@@ -238,6 +238,30 @@ struct RoleBackend {
     companion: Option<Value>,
     companion_tools: Vec<String>,
 }
+impl RoleBackend {
+    fn launch_scoring_process(&self, timeout_ms: u64) -> Result<Rc<RpcProcess>> {
+        let started = std::time::Instant::now();
+        let bootstrap = &self.bootstrap;
+        let mut command = self.backend.role_command(
+            "sandbox",
+            &self.settings.platform_rootfs,
+            Path::new(string(bootstrap, "package_directory")?),
+            &self
+                .settings
+                .role_arguments("uenv.worker.sandbox_host:create")?,
+            &bootstrap.to_string(),
+            timeout_ms,
+        )?;
+        let process = RpcProcess::spawn_with_cancellation(&mut command, self.cancel.clone())?;
+        let remaining = timeout_ms
+            .checked_sub(started.elapsed().as_millis() as u64)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| ControlError::new("SCORER_TIMEOUT"))?;
+        process.call("sandbox.ready", json!({}), remaining)?;
+        Ok(process)
+    }
+}
+
 impl Backend for RoleBackend {
     fn open(&mut self, b: &Value, _r: Option<&Value>, internet: bool, ms: u64) -> Result<Value> {
         let started = std::time::Instant::now();
@@ -379,23 +403,7 @@ impl Backend for RoleBackend {
                 .scoring_session_id
                 .checked_add(1)
                 .ok_or_else(|| ControlError::new("SCORING_SESSION_OVERFLOW"))?;
-            let bootstrap = self.bootstrap.clone();
-            let launch = (|| {
-                let mut command = self.backend.role_command(
-                    "sandbox",
-                    &self.settings.platform_rootfs,
-                    Path::new(string(&bootstrap, "package_directory")?),
-                    &self
-                        .settings
-                        .role_arguments("uenv.worker.sandbox_host:create")?,
-                    &bootstrap.to_string(),
-                    remaining()?,
-                )?;
-                let process =
-                    RpcProcess::spawn_with_cancellation(&mut command, self.cancel.clone())?;
-                process.call("sandbox.ready", json!({}), remaining()?)?;
-                Ok(process)
-            })();
+            let launch = self.launch_scoring_process(remaining()?);
             match launch {
                 Ok(process) => self.scoring_process = Some(process),
                 Err(error) => {
@@ -411,6 +419,14 @@ impl Backend for RoleBackend {
         if matches!(request, ScoringSandboxRequest::Close { .. }) {
             self.scoring_process.take().unwrap().close();
             self.backend.close_scoring()?;
+            return Ok(Value::Null);
+        }
+        if let ScoringSandboxRequest::ConfigureBindings { bindings, .. } = request {
+            self.backend.validate_scoring_bindings(bindings)?;
+            self.scoring_process.take().unwrap().close();
+            self.backend.configure_scoring_bindings(bindings)?;
+            let process = self.launch_scoring_process(remaining()?)?;
+            self.scoring_process = Some(process);
             return Ok(Value::Null);
         }
         let process = self.scoring_process.as_ref().unwrap();
@@ -782,3 +798,7 @@ mod companion_tests {
     }
 }
 use uenv_runtime::backends::Engine;
+
+#[cfg(test)]
+#[path = "pro_native_scoring_acceptance.rs"]
+mod pro_native_scoring_acceptance;

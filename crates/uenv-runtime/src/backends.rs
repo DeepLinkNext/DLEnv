@@ -22,7 +22,11 @@ use uenv_contracts::u64_field;
 
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 // Isolated programs share writable task-local home/cache locations, never host ones.
-const WORKSPACE_ENV: [(&str, &str); 2] = [("HOME", "/tmp"), ("XDG_CACHE_HOME", "/tmp/cache")];
+const WORKSPACE_ENV: [(&str, &str); 3] = [
+    ("HOME", "/tmp"),
+    ("XDG_CACHE_HOME", "/tmp/cache"),
+    ("TMPDIR", "/workspace/.uenv-tmp"),
+];
 // Libraries that cannot observe cgroup CPU quotas otherwise size pools from
 // the host. These are task defaults, not a security boundary: the admitted
 // cgroup quota remains authoritative and packages can use fewer threads.
@@ -68,6 +72,7 @@ pub struct LinuxBackend {
     root: PathBuf,
     session_id: String,
     scoring_generation: u64,
+    scoring_bindings: Vec<crate::ports::ScoringBinding>,
     cgroup: Option<PathBuf>,
     mounted: Vec<PathBuf>,
     resources: Option<Value>,
@@ -232,6 +237,7 @@ impl LinuxBackend {
             root,
             session_id,
             scoring_generation: 0,
+            scoring_bindings: vec![],
             cgroup: None,
             mounted: vec![],
             resources: None,
@@ -264,6 +270,7 @@ impl LinuxBackend {
             root,
             session_id,
             scoring_generation: 0,
+            scoring_bindings: vec![],
             cgroup: None,
             mounted: vec![],
             resources: None,
@@ -376,6 +383,7 @@ impl LinuxBackend {
             root,
             session_id,
             scoring_generation: 0,
+            scoring_bindings: vec![],
             cgroup: group.exists().then_some(group),
             mounted,
             resources: None,
@@ -502,6 +510,11 @@ impl LinuxBackend {
                 .arg("/workspace");
         } else {
             cmd.args(["--tmpfs", "/workspace"]);
+        }
+        if role == "sandbox" && !self.scoring_bindings.is_empty() {
+            for (source, destination) in self.scoring_binding_paths(&self.scoring_bindings)? {
+                cmd.arg("--bind").arg(source).arg(destination);
+            }
         }
         self.process_workspace_environment(&mut cmd)?;
         cmd.args(["--setenv", "DO_NOT_TRACK", "1"]);
@@ -865,6 +878,15 @@ impl LinuxBackend {
                 destination.display()
             ));
         }
+        if role == "sandbox" && !self.scoring_bindings.is_empty() {
+            for (source, destination) in self.scoring_binding_paths(&self.scoring_bindings)? {
+                cmd.arg("--mount").arg(format!(
+                    "type=bind,src={},dst={}",
+                    source.display(),
+                    destination.display()
+                ));
+            }
+        }
         if !self.internet_access {
             cmd.args(["--env", "HF_HUB_OFFLINE=1"]);
         }
@@ -1061,6 +1083,11 @@ impl LinuxBackend {
             timeout,
         )?;
         self.mounted.push(path.clone());
+        // Framework temporary history consumes the admitted task disk quota,
+        // instead of exhausting the separate small container /tmp filesystem.
+        let temporary = path.join(".uenv-tmp");
+        fs::create_dir(&temporary).map_err(io_error)?;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o1777)).map_err(io_error)?;
         Ok(path)
     }
 
@@ -1099,7 +1126,100 @@ impl LinuxBackend {
             .scoring_generation
             .checked_add(1)
             .ok_or_else(|| ControlError::new("SCORING_SESSION_OVERFLOW"))?;
+        self.scoring_bindings.clear();
         self.mount_workspace("scoring", available.min(limit), remaining)?;
+        Ok(())
+    }
+
+    fn scoring_binding_paths(
+        &self,
+        bindings: &[crate::ports::ScoringBinding],
+    ) -> Result<Vec<(PathBuf, PathBuf)>> {
+        use std::path::Component;
+        if bindings.is_empty() || bindings.len() > 16 {
+            return Err(ControlError::new("SCORING_BINDINGS_INVALID"));
+        }
+        let root = self.root.join("scoring");
+        let mut resolved = Vec::<(PathBuf, PathBuf)>::new();
+        for binding in bindings {
+            let source = Path::new(&binding.source);
+            let destination = Path::new(&binding.destination);
+            let normalized = |path: &Path| {
+                path.components()
+                    .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+                    && !path.as_os_str().is_empty()
+                    && path.to_string_lossy().len() <= 4096
+                    && !path.to_string_lossy().contains([',', '\0'])
+            };
+            if source.is_absolute()
+                || !normalized(source)
+                || !destination.is_absolute()
+                || !normalized(destination)
+                || destination.parent().is_none()
+                || [
+                    "/workspace",
+                    "/proc",
+                    "/sys",
+                    "/dev",
+                    "/opt",
+                    "/packages",
+                    "/usr",
+                    "/bin",
+                    "/sbin",
+                    "/lib",
+                    "/lib64",
+                    "/etc",
+                    "/tmp",
+                    "/root",
+                    "/home",
+                ]
+                .iter()
+                .any(|p| destination.starts_with(p))
+                || resolved
+                    .iter()
+                    .any(|(_, old)| destination.starts_with(old) || old.starts_with(destination))
+            {
+                return Err(ControlError::new("SCORING_BINDINGS_INVALID"));
+            }
+            let mut physical = root.clone();
+            for part in source.components() {
+                physical.push(part.as_os_str());
+                let metadata = fs::symlink_metadata(&physical)
+                    .map_err(|_| ControlError::new("SCORING_BINDING_SOURCE_INVALID"))?;
+                if !metadata.is_dir() || metadata.is_symlink() {
+                    return Err(ControlError::new("SCORING_BINDING_SOURCE_INVALID"));
+                }
+            }
+            resolved.push((physical, destination.to_owned()));
+        }
+        Ok(resolved)
+    }
+
+    pub fn validate_scoring_bindings(
+        &self,
+        bindings: &[crate::ports::ScoringBinding],
+    ) -> Result<()> {
+        if !self.frozen || !self.root.join("scoring").is_dir() {
+            return Err(ControlError::new("SCORING_SANDBOX_NOT_ACTIVE"));
+        }
+        self.scoring_binding_paths(bindings)?;
+        Ok(())
+    }
+
+    /// Replace only the grading command role, retaining its quota-bound files.
+    pub fn configure_scoring_bindings(
+        &mut self,
+        bindings: &[crate::ports::ScoringBinding],
+    ) -> Result<()> {
+        self.validate_scoring_bindings(bindings)?;
+        if matches!(self.engine, Engine::Docker { .. } | Engine::Podman { .. }) {
+            self.cleanup_container_record(&self.role_container_name("sandbox"))?;
+        }
+        self.scoring_generation = self
+            .scoring_generation
+            .checked_add(1)
+            .ok_or_else(|| ControlError::new("SCORING_SESSION_OVERFLOW"))?;
+        self.scoring_bindings = bindings.to_vec();
         Ok(())
     }
 
@@ -1671,6 +1791,7 @@ mod role_mount_tests {
                 }
                 assert_eq!(container_env.get("HOME"), Some(&"/tmp"));
                 assert_eq!(container_env.get("XDG_CACHE_HOME"), Some(&"/tmp/cache"));
+                assert_eq!(container_env.get("TMPDIR"), Some(&"/workspace/.uenv-tmp"));
                 assert!(
                     args.windows(2)
                         .any(|x| x == ["--cpus", json!(cpu).to_string().as_str()])
@@ -2080,5 +2201,76 @@ esac
         backend.prepare_image(&image, || Ok(10000)).unwrap();
         assert!(backend.cgroup.is_none());
         assert!(backend.mounted.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod scoring_binding_tests {
+    use super::*;
+    use crate::ports::ScoringBinding;
+    fn binding(source: &str, destination: &str) -> ScoringBinding {
+        ScoringBinding {
+            source: source.into(),
+            destination: destination.into(),
+        }
+    }
+    #[test]
+    fn grading_bindings_reject_host_sources_links_and_reserved_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let mut backend = LinuxBackend::new(
+            Engine::Process {
+                profile_id: "test".into(),
+                rootfs: root.path().into(),
+                bubblewrap: root.path().join("bwrap"),
+                cgroup_parent: root.path().into(),
+            },
+            root.path(),
+        )
+        .unwrap();
+        let grading = backend.root.join("scoring");
+        fs::create_dir_all(grading.join("repo")).unwrap();
+        fs::create_dir_all(grading.join("tests")).unwrap();
+        assert!(
+            backend
+                .validate_scoring_bindings(&[binding("repo", "/app")])
+                .is_err()
+        );
+        backend.frozen = true;
+        backend
+            .validate_scoring_bindings(&[binding("repo", "/app"), binding("tests", "/tests")])
+            .unwrap();
+        for entry in [
+            binding("/etc", "/tests"),
+            binding("../workspace", "/tests"),
+            binding("repo", "/"),
+            binding("repo", "/workspace/escape"),
+            binding("repo", "/tests/../opt"),
+            binding("repo", "/proc"),
+            binding("repo", "/packages"),
+            binding("repo", "/tests,readonly"),
+        ] {
+            assert!(backend.validate_scoring_bindings(&[entry]).is_err());
+        }
+        assert!(
+            backend
+                .validate_scoring_bindings(&[
+                    binding("repo", "/tests"),
+                    binding("tests", "/tests/child")
+                ])
+                .is_err()
+        );
+        std::os::unix::fs::symlink(root.path(), grading.join("escape")).unwrap();
+        assert!(
+            backend
+                .validate_scoring_bindings(&[binding("escape", "/tests")])
+                .is_err()
+        );
+        assert!(backend.scoring_bindings.is_empty());
+        backend
+            .configure_scoring_bindings(&[binding("repo", "/app")])
+            .unwrap();
+        assert_eq!(backend.scoring_generation, 1);
+        assert_eq!(backend.scoring_bindings[0].destination, "/app");
+        assert!(grading.join("repo").is_dir());
     }
 }
