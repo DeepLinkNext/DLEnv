@@ -50,7 +50,7 @@ python3 packages/datasets/swe_smith/src/swe_smith/prepare_source.py ./swe-smith-
   --output ./swe-smith-data/data/uenv-source-lock.json
 ```
 
-生成器只解析提交和镜像摘要，不拉取镜像。发布数据时，Hub 根据固定镜像引用拉取并保存归档。发布工具在作者环境准备代码包声明的 Python 依赖，不会将这些依赖自动安装到 Worker 的隔离角色运行库。
+生成器只解析提交和镜像摘要，不拉取镜像。发布数据时，Hub 通过 Skopeo 将固定镜像同步到内部 Registry，校验摘要和平台，并复用已同步的内容。发布工具在作者环境准备代码包声明的 Python 依赖，不会将这些依赖自动安装到 Worker 的隔离角色运行库。
 
 Smith 的角色运行库还必须包含 `swesmith[validate]==0.0.9`、`swebench==4.1.0` 及其传递依赖，并通过 `swesmith.profiles` 导入检查。仅准备任务镜像或在发布客户端安装依赖不满足评分要求；缺库会在进入官方评分逻辑时报错。完整依赖锁、离线运行库构建与切换步骤见[自定义部署与源码构建](../../../docs/user/维护者说明/自定义部署与源码构建.md)。
 
@@ -66,7 +66,7 @@ uenv data publish ./swe-smith-data --package swe_smith-package.json
 
 发布后通过 `uenv data info full-swe-smith` 查看实际 revision。通用字段和发布规则见[发布代码和数据](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#发布代码和数据)。
 
-发布所需的 Hub 容器引擎和网络条件见[随数据集发布镜像](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#随数据集发布镜像)。
+发布所需的 Hub Skopeo、Registry 和网络条件见[随数据集发布镜像](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#随数据集发布镜像)。
 
 按[Worker 配置说明](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#在-worker-上启用并验证)在 Worker 上启用已发布数据。训练启动方式见[强化学习训练](../../../docs/user/03-配置与运行任务/3.4-使用VeRL训练.md)。
 

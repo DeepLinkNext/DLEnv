@@ -38,9 +38,11 @@ V2 源准备不拉取镜像、不启动容器，也不需要 Docker/Podman 或 H
 
 V2 命令不再接受 `--engine` 或 `--image-mappings`；这些参数仅用于 V1。更新官方镜像版本时，维护者须同时更新固定 digest 与对应的真实目录元数据，不能沿用旧镜像的目录假设。
 
+下面的 `swe_pro-package.json` 是 `uenv package publish packages/datasets/swe_pro --output swe_pro-package.json` 保存的代码包引用文件，两条数据命令使用同一文件。
+
 ```bash
-uenv data prepare --package /path/to/swe-pro-1.0.3-package --output ./swe-pro-v2-prepared --hub https://HUB_HOST:18099 ./swe-pro-v2-data
-uenv data publish --prepared ./swe-pro-v2-prepared --package /path/to/swe-pro-1.0.3-package --hub https://HUB_HOST:18099
+uenv data prepare --package swe_pro-package.json --output ./swe-pro-v2-prepared --hub https://HUB_HOST:18099 ./swe-pro-v2-data
+uenv data publish --prepared ./swe-pro-v2-prepared --package swe_pro-package.json --hub https://HUB_HOST:18099
 ```
 
 路径和 Hub 地址替换为实际已安装包及服务。Agent 任务网络与评分网络分别由 V2 数据集声明控制；本示例的 V2 包允许官方评分阶段联网及挂载该题自身材料，Agent 不因此获得网络权限。
