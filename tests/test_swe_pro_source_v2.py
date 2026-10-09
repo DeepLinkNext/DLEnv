@@ -14,7 +14,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 
 def load(name):
-    p = ROOT / 'examples/datasets' / name
+    p = ROOT / 'packages/datasets/swe_pro/src/swe_pro/prepare_source.py'
     spec = importlib.util.spec_from_file_location('v2_' + p.stem, p)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -99,12 +99,12 @@ class SweProV2SourceTests(unittest.TestCase):
         m = load('prepare_swe_source.py')
         for kwargs in [{'engine': 'docker'}, {'image_mappings': []}]:
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, 'offline'):
-                m.prepare_raw(Path('/unused'), 'swe_pro', version='v2', **kwargs)
+                m.prepare_raw(Path('/unused'), version='v2', **kwargs)
 
     def test_v2_preserves_parquet_and_requires_full_task_set(self):
         m = load('prepare_swe_source.py')
         with tempfile.TemporaryDirectory() as d:
-            root = Path(d); raw = root / 'raw'; raw.mkdir(); (root / 'swe_pro').mkdir(); m.__file__ = str(root / 'prepare.py')
+            root = Path(d); raw = root / 'raw'; raw.mkdir(); (root / 'swe_pro').mkdir(); m.source_resources = lambda: root / 'swe_pro'
             data = b'fixed original parquet bytes'; (raw / 'test.parquet').write_bytes(data)
             rows = [dict(instance_id=f'instance_example__repo-{i}', repo='example/repo', base_commit='a' * 40) for i in range(642)]
             manifest = ''.join('f' * 64 + '  tasks/' + r['instance_id'] + '/instruction.md\n' for r in rows)
@@ -116,20 +116,20 @@ class SweProV2SourceTests(unittest.TestCase):
             parquet = types.ModuleType('pyarrow.parquet'); parquet.ParquetFile = lambda p: types.SimpleNamespace(iter_batches=lambda: [types.SimpleNamespace(to_pylist=lambda: rows)])
             arrow = types.ModuleType('pyarrow'); arrow.parquet = parquet
             with patch.dict(sys.modules, {'pyarrow': arrow, 'pyarrow.parquet': parquet}), patch.object(m.subprocess, 'run', side_effect=AssertionError('no process')), patch.object(m.subprocess, 'check_output', side_effect=AssertionError('no inspect')):
-                m.prepare_raw(raw, 'swe_pro', version='v2')
+                m.prepare_raw(raw, version='v2')
                 self.assertEqual((raw / 'test.parquet').read_bytes(), data); self.assertFalse(list(raw.glob('*.jsonl')))
                 bindings = json.loads((raw / 'image-bindings.json').read_bytes())
                 self.assertEqual(len(bindings['tasks']), 642)
                 self.assertEqual(bindings['tasks'][rows[0]['instance_id']]['repo_source_path'], '/testbed')
                 before = (raw / 'image-bindings.json').read_bytes()
-                m.prepare_raw(raw, 'swe_pro', version='v2'); self.assertEqual((raw / 'image-bindings.json').read_bytes(), before)
+                m.prepare_raw(raw, version='v2'); self.assertEqual((raw / 'image-bindings.json').read_bytes(), before)
                 source['images'].pop(rows[0]['instance_id']); spec.write_text(json.dumps(source))
                 with self.assertRaisesRegex(ValueError, 'complete official 642'):
-                    m.prepare_raw(raw, 'swe_pro', version='v2')
+                    m.prepare_raw(raw, version='v2')
                 self.assertEqual((raw / 'image-bindings.json').read_bytes(), before)
 
     def test_v2_manifest_declares_complete_pinned_metadata(self):
-        s = json.loads((ROOT / 'examples/datasets/swe_pro/source-v2.json').read_bytes())
+        s = json.loads((ROOT / 'packages/datasets/swe_pro/src/swe_pro/sources/source-v2.json').read_bytes())
         self.assertEqual(s['files'][0]['records'], 642); self.assertEqual(len(s['images']), 642)
         for record in s['images'].values():
             self.assertEqual(set(record), {'image', 'platform', 'repo_source_path'})
@@ -140,10 +140,6 @@ class SweProV2SourceTests(unittest.TestCase):
         self.assertEqual(len(material), 6436)
         self.assertEqual({p['path'].split('/')[3] for p in material if p['path'].startswith('official/v2/tasks/')}, set(s['images']))
 
-    def test_other_dataset_versions_remain_rejected(self):
-        for module, method, args in [('download.py', 'download', (Path('/unused'), 'scitab', 'v2')), ('prepare_swe_source.py', 'prepare_raw', (Path('/unused'), 'swe_verified', None, 'v2'))]:
-            with self.assertRaisesRegex(ValueError, 'only for SWE-Pro'):
-                getattr(load(module), method)(*args)
 
     def test_runtime_missing_repository_and_commit_still_fail(self):
         script = ROOT / 'packages/datasets/swe_pro/src/swe_pro/repository.py'

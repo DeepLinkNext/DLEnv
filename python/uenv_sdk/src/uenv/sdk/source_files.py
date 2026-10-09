@@ -1,5 +1,7 @@
 """Download fixed dataset sources, preserving originals and verifying every saved file."""
 import argparse
+import re
+from importlib.resources import files
 import hashlib
 import json
 from pathlib import Path
@@ -21,11 +23,16 @@ def save(path, data, entry):
         stream.write(data)
 
 
-def download(output, name, version="v1"):
-    if version not in {"v1", "v2"} or (version == "v2" and name != "swe_pro"):
-        raise ValueError("V2 is supported only for SWE-Pro")
-    filename = "source-v2.json" if version == "v2" else "source.json"
-    spec = json.loads((Path(__file__).parent / name / filename).read_text(encoding="utf-8"))
+def download(output, resources, version="v1"):
+    if not re.fullmatch(r"v[1-9][0-9]*", version):
+        raise ValueError("Invalid source version")
+    filename = "source.json" if version == "v1" else f"source-{version}.json"
+    manifest = resources.joinpath(filename)
+    if not manifest.is_file():
+        raise ValueError("Source version is not declared by this package")
+    spec = json.loads(manifest.read_text(encoding="utf-8"))
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
     entries = spec["files"] + spec.get("companions", [])
     def acquire(entry):
         source = entry
@@ -54,7 +61,7 @@ def download(output, name, version="v1"):
         raise
     else:
         pool.shutdown(wait=True)
-    declaration = Path(__file__).parent / name / "dataset.yaml"
+    declaration = resources.joinpath("dataset.yaml")
     target = output / "dataset.yaml"
     if version == "v1" and declaration.is_file():
         content = declaration.read_bytes()
@@ -62,13 +69,25 @@ def download(output, name, version="v1"):
             raise ValueError("Existing dataset.yaml differs; preserve it and choose a new directory")
         if not target.exists():
             target.write_bytes(content)
-    print(f"{name}: downloaded/verified {sum(bool(e.get('source') or e.get('source_url')) for e in entries)} source files")
+    print(f"downloaded/verified {sum(bool(e.get('url') or e.get('source_url')) for e in entries)} source files")
 
+
+def check_sources(spec, raw):
+    """Verify package-declared original files before normalization."""
+    for entry in spec["files"] + spec.get("companions", []):
+        path = Path(raw) / entry["path"]
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if path.stat().st_size != entry["size_bytes"] or digest != entry["sha256"]:
+            raise ValueError("Missing or changed full-source file: " + str(path))
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--package", required=True, help="Installed dataset Python package owning sources/")
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--version", default="v1")
+    args = parser.parse_args()
+    download(args.output, files(args.package).joinpath("sources"), args.version)
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--name", required=True, choices=sorted(p.parent.name for p in Path(__file__).parent.glob("*/source.json")))
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--version", choices=["v1", "v2"], default="v1", help="SWE-Pro source version; other datasets retain v1")
-    args = parser.parse_args()
-    download(args.output, args.name, args.version)
+    main()

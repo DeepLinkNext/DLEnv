@@ -158,24 +158,14 @@ class DatasetPublicationTests(unittest.TestCase):
             second = build_dataset_release(self.package, train, self.source, root / "splits/train/bundle",
                 implementation_release=self.bundle / "release")
             shutil.copytree(self.bundle, root / "splits/test/bundle")
-            spec = importlib.util.spec_from_file_location("full_dataset_publication", ROOT / "examples/datasets/full_dataset.py")
-            example = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(example)
-            example.write(root / "report.json", {"publications": {
-                "train": {"purpose": "training", "count": len(second["execution_index"]["samples"]), "dataset": train},
-                "test": {"purpose": "evaluation", "count": len(self.snapshot["execution_index"]["samples"]), "dataset": self.dataset},
-            }})
+            from uenv.sdk.data_publication import publish_dataset_release
             with publication_hub(root, binary) as hub:
-                with patch("uenv.bridge.client_settings.load_client_settings", return_value=Namespace(hub=hub.origin.geturl())), patch("sys.stdout", new_callable=io.StringIO):
-                    example.publish(Namespace(prepared=root))
-                publish_dataset_release(hub, self.bundle)
+                first = publish_dataset_release(hub, self.bundle)
+                repeated = publish_dataset_release(hub, self.bundle)
+                self.assertEqual(first, repeated)
+                publish_dataset_release(hub, root / "splits/train/bundle")
                 self.assertEqual(hub.dataset_release(train), second)
                 self.assertEqual(hub.dataset_release(self.dataset), self.snapshot)
-                self.assertEqual(second["manifest"]["dataset_package"], self.snapshot["manifest"]["dataset_package"])
-                for dataset in [self.dataset, train]:
-                    rows = hub.samples(dataset)
-                    self.assertTrue(rows)
-                    self.assertTrue(all(row["task"]["dataset"] == dataset for row in rows))
                 invalid = deepcopy(self.snapshot["manifest"])
                 invalid["dataset"]["split"] = "all"
                 # Bypass client validation here to exercise the actual Hub boundary.
@@ -263,43 +253,7 @@ class DatasetPublicationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Duplicate sample_id"):
                 build_dataset_release(self.package, self.dataset, source, Path(temp) / "bundle", normalized=True)
 
-    def test_example_ignores_changed_or_missing_preparation_inputs(self):
-        spec = importlib.util.spec_from_file_location("full_dataset_publication", ROOT / "examples/datasets/full_dataset.py")
-        example = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(example)
-        for staging in ("changed", "missing"):
-            with self.subTest(staging=staging), tempfile.TemporaryDirectory() as temp:
-                prepared = Path(temp)
-                shutil.copytree(self.bundle, prepared / "splits/test/bundle")
-                example.write(prepared / "report.json", {"publications": {"test": {
-                    "purpose": "evaluation", "count": len(self.snapshot["execution_index"]["samples"]), "dataset": self.dataset}}})
-                if staging == "changed":
-                    rows = [json.loads(line) for line in (self.bundle / "samples.jsonl").read_bytes().splitlines()]
-                    rows[0]["private_data"]["data"]["answer"] = "999"
-                    (prepared / "normalized.jsonl").write_text("\n".join(json.dumps(row) for row in rows))
-                    (prepared / "dataset.json").write_text(json.dumps({**self.dataset, "revision": "changed"}))
-                    (prepared / "package").mkdir()
-                    (prepared / "artifacts").mkdir()
-                    (prepared / "artifacts/extra.txt").write_text("unverified")
-                hub = RecordingHub()
-                with patch("uenv.sdk.hub.HubClient", return_value=hub), patch("uenv.bridge.client_settings.load_client_settings", return_value=Namespace(hub="https://unused.invalid", server="https://unused.invalid")), patch("sys.stdout", new_callable=io.StringIO) as output:
-                    example.publish(Namespace(prepared=prepared))
-                self.assertEqual(json.loads(output.getvalue())["data"], self.snapshot["manifest"])
-                self.assertEqual(hub.dataset_release(self.dataset), self.snapshot)
-                published = hub.blobs[self.snapshot["manifest"]["files"][0]["digest"]]
-                self.assertEqual(json.loads(published.splitlines()[0])["private_data"]["data"]["answer"], "5")
 
-    def test_empty_full_preparation_is_rejected_before_hub_writes(self):
-        spec = importlib.util.spec_from_file_location("full_dataset_publication", ROOT / "examples/datasets/full_dataset.py")
-        example = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(example)
-        with tempfile.TemporaryDirectory() as temp:
-            prepared = Path(temp)
-            example.write(prepared / "report.json", {"publications": {}})
-            with patch("uenv.sdk.hub.HubClient") as hub, patch("uenv.bridge.client_settings.load_client_settings", return_value=Namespace(hub="http://localhost:1")):
-                with self.assertRaisesRegex(ValueError, "No prepared data splits"):
-                    example.publish(Namespace(prepared=prepared))
-            hub.assert_not_called()
 
 
 class DatasetAttachmentTests(unittest.TestCase):

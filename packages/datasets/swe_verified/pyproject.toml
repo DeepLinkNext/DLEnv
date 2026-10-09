@@ -15,4 +15,4 @@ where = ["src"]
 parquet = ["pyarrow==24.0.0"]
 
 [tool.setuptools.package-data]
-swe_verified = ["SWE_BENCH_LICENSE"]
+swe_verified = ["SWE_BENCH_LICENSE", "sources/*.json", "sources/*.yaml"]

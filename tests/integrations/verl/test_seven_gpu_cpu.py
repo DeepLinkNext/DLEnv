@@ -7,7 +7,10 @@ from verl.trainer.ppo.core_algos import agg_loss
 from verl import DataProto
 from verl.utils import tensordict_utils as tu
 from tensordict import TensorDict
-Q=Path(__file__).parent
+import argparse
+parser=argparse.ArgumentParser()
+parser.add_argument("--config-directory",required=True,type=Path)
+Q=parser.parse_args().config_directory.resolve()
 with initialize_config_dir(version_base=None,config_dir=str(Q)):config=compose(config_name='train')
 assert config.trainer.n_gpus_per_node==7 and config.actor_rollout_ref.rollout.tensor_model_parallel_size==1 and config.actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size==1
 results=[]

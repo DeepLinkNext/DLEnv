@@ -10,3 +10,6 @@ dependencies = ["uenv-sdk==0.1.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"pubmedqa" = ["sources/*.json", "sources/*.yaml"]

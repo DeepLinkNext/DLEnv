@@ -232,10 +232,11 @@ def main(argv=None):
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "build", "*.egg-info"))
         shutil.copytree(ROOT / "deploy", stage / "deploy",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        shutil.copytree(ROOT / "examples", stage / "examples",
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        # Dataset examples load these author packages relative to the release
-        # root, both to build publications and to explain their implementation.
+        if (ROOT / "examples").is_dir():
+            shutil.copytree(ROOT / "examples", stage / "examples",
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        # Author packages own source preparation and fixed metadata; shipped
+        # independently of the optional usage examples.
         for family in ("datasets", "tools"):
             shutil.copytree(
                 ROOT / "packages" / family, stage / "packages" / family,

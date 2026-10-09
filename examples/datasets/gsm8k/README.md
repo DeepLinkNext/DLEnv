@@ -13,7 +13,7 @@ packages/datasets/gsm8k/src/gsm8k/
 └── models.py           # 定义任务输入与评分材料类型
 ```
 
-`packages/datasets/gsm8k/pyproject.toml` 声明实现包版本和依赖；`examples/datasets/gsm8k/source.json` 记录完整数据来源及摘要。
+`packages/datasets/gsm8k/pyproject.toml` 声明实现包版本和依赖；`packages/datasets/gsm8k/src/gsm8k/sources/source.json` 记录完整数据来源及摘要。
 
 ## 核心代码
 
@@ -43,10 +43,11 @@ def multiply(left: int, right: int) -> Observation:
 以下命令在发行包根目录运行：
 
 ```bash
-python3 examples/datasets/download.py --name gsm8k --output ./gsm8k-data
+python3 -m pip install ./packages/datasets/gsm8k
+python3 -m uenv.sdk.source_files --package gsm8k --output ./gsm8k-data
 ```
 
-数据来源：[官方页面](https://huggingface.co/datasets/openai/gsm8k)。原始输入 8,792 条，当前支持 8,792 条。文件清单及摘要位于 `examples/datasets/gsm8k/source.json`。
+数据来源：[官方页面](https://huggingface.co/datasets/openai/gsm8k)。原始输入 8,792 条，当前支持 8,792 条。文件清单及摘要位于 `packages/datasets/gsm8k/src/gsm8k/sources/source.json`。
 
 | 划分 | 子集 | 用途 | 完整样本数 |
 |---|---|---|---:|

@@ -12,7 +12,7 @@ packages/datasets/swe_pro/src/swe_pro/
 └── models.py           # 定义任务输入与评分材料类型
 ```
 
-`packages/datasets/swe_pro/pyproject.toml` 声明实现包版本和依赖；`examples/datasets/swe_pro/source.json` 记录完整数据来源及摘要。 `repository.py` 提供 Environment 和 Scorer 共用的原始仓库准备逻辑；`scorer.py` 通过 `self.workspace` 组织测试执行并计算评分。
+`packages/datasets/swe_pro/pyproject.toml` 声明实现包版本和依赖；`packages/datasets/swe_pro/src/swe_pro/sources/source.json` 记录完整数据来源及摘要。 `repository.py` 提供 Environment 和 Scorer 共用的原始仓库准备逻辑；`scorer.py` 通过 `self.workspace` 组织测试执行并计算评分。
 
 ## 核心代码
 
@@ -28,8 +28,9 @@ packages/datasets/swe_pro/src/swe_pro/
 V1 的默认命令和 731 题来源保持不变。V2 使用已发布的 `datasets/swe-pro` **1.0.3** 代码包；来源清单为 `source-v2.json`，固定官方提交及 Hugging Face revision。
 
 ```bash
-python3 examples/datasets/download.py --name swe_pro --version v2 --output ./swe-pro-v2-data
-python3 examples/datasets/prepare_swe_source.py --name swe_pro --version v2 --raw ./swe-pro-v2-data
+python3 -m pip install ./packages/datasets/swe_pro
+python3 -m uenv.sdk.source_files --package swe_pro --version v2 --output ./swe-pro-v2-data
+python3 -m swe_pro.prepare_source --version v2 --raw ./swe-pro-v2-data
 ```
 
 准备入口离线校验原始 Parquet、6436 个官方材料文件和 SHA256SUMS 的完整 642 题集合，并从 `source-v2.json` 的固定镜像元数据生成 `image-bindings.json` 和 `dataset.yaml`。元数据按每题原始镜像 digest 记录平台和仓库目录，其来源是维护者已验真的 OCI 配置；不能把未知目录默认填成 `/app`。缺失、冲突或不完整的声明会拒绝准备。
@@ -52,10 +53,10 @@ uenv data publish --prepared ./swe-pro-v2-prepared --package swe_pro-package.jso
 以下命令在发行包根目录运行：
 
 ```bash
-python3 examples/datasets/download.py --name swe_pro --output ./swe-pro-data
+python3 -m uenv.sdk.source_files --package swe_pro --output ./swe-pro-data
 ```
 
-数据来源：[官方页面](https://huggingface.co/datasets/ScaleAI/SWE-bench_Pro)。原始输入 731 条，当前支持 731 条。文件清单及摘要位于 `examples/datasets/swe_pro/source.json`。
+数据来源：[官方页面](https://huggingface.co/datasets/ScaleAI/SWE-bench_Pro)。原始输入 731 条，当前支持 731 条。文件清单及摘要位于 `packages/datasets/swe_pro/src/swe_pro/sources/source.json`。
 
 | 划分 | 子集 | 用途 | 完整样本数 |
 |---|---|---|---:|
@@ -64,7 +65,7 @@ python3 examples/datasets/download.py --name swe_pro --output ./swe-pro-data
 发布前在有容器引擎及 `pyarrow` 的数据准备机器上固定全部任务镜像：
 
 ```bash
-python3 examples/datasets/prepare_swe_source.py --raw ./swe-pro-data --name swe_pro --engine docker
+python3 -m swe_pro.prepare_source --raw ./swe-pro-data --engine docker
 ```
 
 程序按任务编号获取官方镜像并验证代码提交，保留原始文件，将固定镜像引用写入准备结果并更新数据目录的 `dataset.yaml`。中途失败时，排除报错后重试同一命令，已核验的镜像映射会复用。评分使用真实测试，Worker 需要 Docker 或 Podman。SWE-Pro 使用下载材料中的官方镜像命名工具和评分脚本。

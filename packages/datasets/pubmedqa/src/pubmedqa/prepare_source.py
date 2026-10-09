@@ -1,5 +1,6 @@
 """Partition the official PubMedQA JSON without changing its records or labels."""
 import argparse
+from importlib.resources import files
 import hashlib
 import json
 from pathlib import Path
@@ -7,8 +8,8 @@ from pathlib import Path
 
 def prepare(directory):
     directory = Path(directory)
-    here = Path(__file__).parent
-    spec = json.loads((here / "source.json").read_bytes())
+    here = files(__package__).joinpath("sources")
+    spec = json.loads(here.joinpath("source.json").read_bytes())
     for entry in spec["files"]:
         source = directory / entry["path"]
         with source.open("rb") as stream:
@@ -16,7 +17,7 @@ def prepare(directory):
         if digest != entry["sha256"] or source.stat().st_size != entry["size_bytes"]:
             raise ValueError("Changed official PubMedQA source: " + entry["path"])
     rows = json.loads((directory / "ori_pqal.json").read_bytes())
-    official = json.loads((here / "official-splits.json").read_bytes())
+    official = json.loads(here.joinpath("official-splits.json").read_bytes())
     groups = {"test": official["test"]}
     for fold, splits in official["folds"].items():
         groups.update({f"fold{fold}-{name}": ids for name, ids in splits.items()})

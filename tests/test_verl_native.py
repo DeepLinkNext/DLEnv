@@ -385,7 +385,8 @@ class SamplingTests(unittest.IsolatedAsyncioTestCase):
         import yaml
         root = Path(__file__).resolve().parents[1]
         for mode in ("sync", "async"):
-            recipe = yaml.safe_load((root/f"examples/verl/verl_{mode}.yaml").read_text())
+            from uenv.bridge.integrations.verl.configuration import load_template
+            recipe = load_template(mode)
             self.assertEqual(recipe["actor_rollout_ref"]["rollout"]["multi_turn"], {"enable": False, "format": "hermes"})
 
     async def test_rejects_missing_version_aborts_and_invalid_logprobs(self):

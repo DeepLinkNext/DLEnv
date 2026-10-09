@@ -12,7 +12,7 @@ packages/datasets/olymmath/src/olymmath/
 └── models.py           # 定义任务输入与评分材料类型
 ```
 
-`packages/datasets/olymmath/pyproject.toml` 声明实现包版本和依赖；`examples/datasets/olymmath/source.json` 记录完整数据来源及摘要。
+`packages/datasets/olymmath/pyproject.toml` 声明实现包版本和依赖；`packages/datasets/olymmath/src/olymmath/sources/source.json` 记录完整数据来源及摘要。
 
 ## 核心代码
 
@@ -27,10 +27,11 @@ packages/datasets/olymmath/src/olymmath/
 以下命令在发行包根目录运行：
 
 ```bash
-python3 examples/datasets/download.py --name olymmath --output ./olymmath-data
+python3 -m pip install ./packages/datasets/olymmath
+python3 -m uenv.sdk.source_files --package olymmath --output ./olymmath-data
 ```
 
-数据来源：[官方页面](https://github.com/RUCAIBox/OlymMATH)。原始输入 400 条，当前支持 400 条。文件清单及摘要位于 `examples/datasets/olymmath/source.json`。
+数据来源：[官方页面](https://github.com/RUCAIBox/OlymMATH)。原始输入 400 条，当前支持 400 条。文件清单及摘要位于 `packages/datasets/olymmath/src/olymmath/sources/source.json`。
 
 | 划分 | 子集 | 用途 | 完整样本数 |
 |---|---|---|---:|

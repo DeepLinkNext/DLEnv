@@ -1,5 +1,14 @@
 # VeRL 原生训练接入
 
+正式默认配方随 Bridge wheel 交付。先导出可编辑的运行配置（目标目录必须不存在）：
+
+```bash
+python -m uenv.bridge.integrations.verl.configuration --output ./training-config
+```
+
+后续修改导出的模型、资源与输入路径；正式训练不读取 `examples/`。
+
+
 从 VeRL 的训练入口启动，UEnv 作为 AgentLoop 插件执行任务。VeRL 管理模型、优化器、训练批次、检查点与权重同步；Bridge 使用现有 `UEnvClient`、`TrainingSampleBuilder`、`VerlAdapter` 返回真实 token、logprob、奖励和轨迹引用。
 
 ## 配置与入口
@@ -19,12 +28,12 @@
 
 ```bash
 git clone --branch v0.7.1 --depth 1 https://github.com/volcengine/verl.git verl-source
-python -m pip install -e './verl-source[vllm]' -c examples/verl/requirements.txt
-python -m pip install --no-build-isolation -r examples/verl/requirements.txt
+python -m pip install -e './verl-source[vllm]' -c deploy/training/verl-requirements.txt
+python -m pip install --no-build-isolation -r deploy/training/verl-requirements.txt
 python -m uenv.bridge.integrations.verl.setup --source ./verl-source
 python -m uenv.bridge.integrations.verl.setup --source ./verl-source --check
 uenv training prepare --run train.yaml --output training-input
-python -m verl.trainer.main_ppo --config-path "$PWD/examples/verl" --config-name verl_sync \
+python -m verl.trainer.main_ppo --config-path "$PWD/training-config" --config-name verl_sync \
   actor_rollout_ref.model.path=/absolute/path/to/model
 ```
 
@@ -34,7 +43,7 @@ python -m verl.trainer.main_ppo --config-path "$PWD/examples/verl" --config-name
 
 ```bash
 python -m verl.experimental.fully_async_policy.fully_async_main \
-  --config-path "$PWD/examples/verl" --config-name verl_async \
+  --config-path "$PWD/training-config" --config-name verl_async \
   actor_rollout_ref.model.path=/absolute/path/to/model
 ```
 

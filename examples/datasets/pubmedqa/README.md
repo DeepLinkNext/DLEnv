@@ -12,7 +12,7 @@ packages/datasets/pubmedqa/src/pubmedqa/
 └── models.py           # 定义任务输入与评分材料类型
 ```
 
-`packages/datasets/pubmedqa/pyproject.toml` 声明实现包版本和依赖；`examples/datasets/pubmedqa/source.json` 记录完整数据来源及摘要。
+`packages/datasets/pubmedqa/pyproject.toml` 声明实现包版本和依赖；`packages/datasets/pubmedqa/src/pubmedqa/sources/source.json` 记录完整数据来源及摘要。
 
 ## 核心代码
 
@@ -27,10 +27,11 @@ packages/datasets/pubmedqa/src/pubmedqa/
 以下命令在发行包根目录运行：
 
 ```bash
-python3 examples/datasets/download.py --name pubmedqa --output ./pubmedqa-data
+python3 -m pip install ./packages/datasets/pubmedqa
+python3 -m uenv.sdk.source_files --package pubmedqa --output ./pubmedqa-data
 ```
 
-数据来源：[官方页面](https://github.com/pubmedqa/pubmedqa)。原始输入 1,000 条，当前支持 1,000 条。文件清单及摘要位于 `examples/datasets/pubmedqa/source.json`。
+数据来源：[官方页面](https://github.com/pubmedqa/pubmedqa)。原始输入 1,000 条，当前支持 1,000 条。文件清单及摘要位于 `packages/datasets/pubmedqa/src/pubmedqa/sources/source.json`。
 
 | 划分 | 子集 | 用途 | 完整样本数 |
 |---|---|---|---:|
@@ -59,7 +60,7 @@ python3 examples/datasets/download.py --name pubmedqa --output ./pubmedqa-data
 下载后运行数据集专用的划分脚本，保留官方测试集和十折 train/dev：
 
 ```bash
-python3 examples/datasets/pubmedqa/prepare.py ./pubmedqa-data
+python3 -m pubmedqa.prepare_source ./pubmedqa-data
 ```
 
 脚本只按官方编号分组，不改写题目和答案。`dataset.yaml` 分别指向这些原始记录文件；训练和评测共用相同的 Adapter、Environment 与 Scorer。

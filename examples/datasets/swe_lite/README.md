@@ -12,7 +12,7 @@ packages/datasets/swe_lite/src/swe_lite/
 └── models.py           # 定义任务输入与评分材料类型
 ```
 
-`packages/datasets/swe_lite/pyproject.toml` 声明实现包版本和依赖；`examples/datasets/swe_lite/source.json` 记录完整数据来源及摘要。 `repository.py` 提供 Environment 和 Scorer 共用的原始仓库准备逻辑；`scorer.py` 通过 `self.workspace` 组织测试执行并计算评分。
+`packages/datasets/swe_lite/pyproject.toml` 声明实现包版本和依赖；`packages/datasets/swe_lite/src/swe_lite/sources/source.json` 记录完整数据来源及摘要。 `repository.py` 提供 Environment 和 Scorer 共用的原始仓库准备逻辑；`scorer.py` 通过 `self.workspace` 组织测试执行并计算评分。
 
 ## 核心代码
 
@@ -27,10 +27,11 @@ packages/datasets/swe_lite/src/swe_lite/
 以下命令在发行包根目录运行：
 
 ```bash
-python3 examples/datasets/download.py --name swe_lite --output ./swe-lite-data
+python3 -m pip install ./packages/datasets/swe_lite
+python3 -m uenv.sdk.source_files --package swe_lite --output ./swe-lite-data
 ```
 
-数据来源：[官方页面](https://huggingface.co/datasets/princeton-nlp/SWE-bench_Lite)。原始输入 323 条，当前支持 323 条。文件清单及摘要位于 `examples/datasets/swe_lite/source.json`。
+数据来源：[官方页面](https://huggingface.co/datasets/princeton-nlp/SWE-bench_Lite)。原始输入 323 条，当前支持 323 条。文件清单及摘要位于 `packages/datasets/swe_lite/src/swe_lite/sources/source.json`。
 
 | 划分 | 子集 | 用途 | 完整样本数 |
 |---|---|---|---:|
@@ -40,7 +41,7 @@ python3 examples/datasets/download.py --name swe_lite --output ./swe-lite-data
 发布前在有容器引擎及 `pyarrow` 的数据准备机器上固定全部任务镜像：
 
 ```bash
-python3 examples/datasets/prepare_swe_source.py --raw ./swe-lite-data --name swe_lite --engine docker
+python3 -m swe_lite.prepare_source --raw ./swe-lite-data --engine docker
 ```
 
 程序按任务编号获取官方镜像并验证代码提交，保留原始文件，将固定镜像引用写入准备结果并更新数据目录的 `dataset.yaml`。中途失败时，排除报错后重试同一命令，已核验的镜像映射会复用。评分使用真实测试，Worker 需要 Docker 或 Podman。

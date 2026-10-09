@@ -167,7 +167,7 @@ class DatasetDirectoryRegressionTests(unittest.TestCase):
         from uenv.sdk.data_publication import publish_dataset_directory
         from unittest.mock import Mock
         @contextmanager
-        def existing_python(requirements):
+        def existing_python(requirements, *, environment=None):
             yield sys.executable, os.environ.copy()
         hub = Mock()
         def install(*args):

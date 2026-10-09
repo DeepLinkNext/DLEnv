@@ -12,7 +12,7 @@ packages/datasets/swe_smith/src/swe_smith/
 └── models.py           # 定义任务输入与评分材料类型
 ```
 
-`packages/datasets/swe_smith/pyproject.toml` 声明实现包版本和依赖；`examples/datasets/swe_smith/source.json` 记录完整数据来源及摘要。 `repository.py` 提供 Environment 和 Scorer 共用的原始仓库准备逻辑；`scorer.py` 通过 `self.workspace` 组织测试执行并计算评分。 `prepare_source.py` 生成源码锁，`official.py` 对接官方任务与测试信息。
+`packages/datasets/swe_smith/pyproject.toml` 声明实现包版本和依赖；`packages/datasets/swe_smith/src/swe_smith/sources/source.json` 记录完整数据来源及摘要。 `repository.py` 提供 Environment 和 Scorer 共用的原始仓库准备逻辑；`scorer.py` 通过 `self.workspace` 组织测试执行并计算评分。 `prepare_source.py` 生成源码锁，`official.py` 对接官方任务与测试信息。
 
 ## 核心代码
 
@@ -31,10 +31,11 @@ packages/datasets/swe_smith/src/swe_smith/
 以下命令在发行包根目录运行：
 
 ```bash
-python3 examples/datasets/download.py --name swe_smith --output ./swe-smith-data
+python3 -m pip install ./packages/datasets/swe_smith
+python3 -m uenv.sdk.source_files --package swe_smith --output ./swe-smith-data
 ```
 
-数据来源：[官方页面](https://huggingface.co/datasets/SWE-bench/SWE-smith)。原始输入 59,136 条，当前支持 41,103 条。文件清单及摘要位于 `examples/datasets/swe_smith/source.json`。
+数据来源：[官方页面](https://huggingface.co/datasets/SWE-bench/SWE-smith)。原始输入 59,136 条，当前支持 41,103 条。文件清单及摘要位于 `packages/datasets/swe_smith/src/swe_smith/sources/source.json`。
 
 | 划分 | 子集 | 用途 | 完整样本数 |
 |---|---|---|---:|

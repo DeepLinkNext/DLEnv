@@ -12,7 +12,7 @@ packages/datasets/dscodebench/src/dscodebench/
 └── models.py           # 定义任务输入与评分材料类型
 ```
 
-`packages/datasets/dscodebench/pyproject.toml` 声明实现包版本和依赖；`examples/datasets/dscodebench/source.json` 记录完整数据来源及摘要。 `scorer.py` 使用额外工作区隔离各次程序执行，并通过 `self.workspace` 保存评分报告。 `program.py`、`test_runner.py` 和 `value_codec.py` 分别处理待测程序、测试运行及测试数据的编码。
+`packages/datasets/dscodebench/pyproject.toml` 声明实现包版本和依赖；`packages/datasets/dscodebench/src/dscodebench/sources/source.json` 记录完整数据来源及摘要。 `scorer.py` 使用额外工作区隔离各次程序执行，并通过 `self.workspace` 保存评分报告。 `program.py`、`test_runner.py` 和 `value_codec.py` 分别处理待测程序、测试运行及测试数据的编码。
 
 ## 核心代码
 
@@ -27,13 +27,14 @@ packages/datasets/dscodebench/src/dscodebench/
 以下命令在发行包根目录运行：
 
 ```bash
-python3 examples/datasets/download.py --name dscodebench --output ./dscodebench-raw
+python3 -m pip install ./packages/datasets/dscodebench
+python3 -m uenv.sdk.source_files --package dscodebench --output ./dscodebench-raw
 # 准备离线科学库资源需要匹配评分环境的 scikit-learn 版本
 python3 -m pip install scikit-learn==1.6.1
 python3 packages/datasets/dscodebench/src/dscodebench/prepare_source.py --source ./dscodebench-raw --output ./dscodebench-data
 ```
 
-数据来源：[官方页面](https://github.com/ShuyinOuyang/DSCodeBench)。原始输入 1,000 条，当前支持 1,000 条。文件清单及摘要位于 `examples/datasets/dscodebench/source.json`。
+数据来源：[官方页面](https://github.com/ShuyinOuyang/DSCodeBench)。原始输入 1,000 条，当前支持 1,000 条。文件清单及摘要位于 `packages/datasets/dscodebench/src/dscodebench/sources/source.json`。
 
 本示例发布明确标记的**源数据修正版**，不是未经修改的官方基准。`prepare_source.py` 校验固定原始摘要，保留完整 1,000 条记录和公开题目，并修正三处源材料：pandas_43 的 XGBoost 特征数、sklearn_71 的聚类输入有效域、matplotlib_104 的参考绘图文件输出。测试数量仍为 200，种子仍为 42；输出的 `provenance.json` 记录逐项变更摘要。已有目录不会被覆盖，原始下载文件保留在 `dscodebench-raw`。
 

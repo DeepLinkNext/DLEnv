@@ -13,3 +13,6 @@ where = ["src"]
 
 [project.optional-dependencies]
 parquet = ["pyarrow==24.0.0"]
+
+[tool.setuptools.package-data]
+"swe_lite" = ["sources/*.json", "sources/*.yaml"]

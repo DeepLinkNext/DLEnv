@@ -1,56 +1,10 @@
-"""Copy a dataset example into a new experiment and validate all three purposes."""
+"""Example: configure a directory through the public Bridge API."""
 import argparse
-from copy import deepcopy
-import json
 from pathlib import Path
-import re
-import yaml
-
-from uenv.sdk.package_loader import load_yaml
-from uenv.sdk.run_config import prepare_run
-
+from uenv.bridge.run_configuration import configure_directory
 
 def configure(args):
-    if args.output.exists():
-        raise FileExistsError("Choose a new experiment directory")
-    dataset = load_yaml(args.example / "dataset-ref.json")
-    if not isinstance(dataset, dict):
-        raise ValueError("dataset-ref.json must declare a dataset object")
-    if args.backend != "process" and not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", args.image or ""):
-        raise ValueError("Container examples require an actual repository@sha256 digest")
-    generated = {}
-    for name in ("evaluation", "collection", "train"):
-        run = load_yaml(args.example / (name + ".yaml"))
-        if "dataset_package" in run:
-            raise ValueError(
-                f"{name}.yaml must use dataset instead of dataset_package"
-            )
-        if "dataset" in run and run["dataset"] != dataset:
-            raise ValueError(f"{name}.yaml dataset must match dataset-ref.json")
-        run["dataset"] = deepcopy(dataset)
-        run["model"].update(endpoint=args.training_endpoint if name == "train" else args.model_endpoint,
-                            model_id=args.model_id,
-                            credential_ref=args.training_credential_ref if name == "train" else args.credential_ref)
-        run["backend"]["implementation"]["id"] = "backends/" + args.backend
-        if args.backend == "process":
-            run.pop("runtime", None)
-        else:
-            run["runtime"] = {"image": args.image}
-        # The SDK owns schema expansion and immutable component/data identities.
-        from uenv.bridge.client import resolve_hub_run
-        from uenv.sdk.hub import HubClient
-        from uenv.bridge.client_settings import load_client_settings
-        connection = load_client_settings(getattr(args, "config", None))
-        resolve_hub_run(run, HubClient(connection.hub))
-        generated[name] = run
-    args.output.mkdir(parents=True, mode=0o700)
-    config = args.output / "config"
-    config.mkdir(mode=0o700)
-    for name, value in generated.items():
-        (config / (name + ".yaml")).write_text(yaml.safe_dump(value, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    (args.output/"results").mkdir(mode=0o700)
-    return args.output
-
+    return configure_directory(**vars(args))
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)

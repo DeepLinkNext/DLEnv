@@ -25,6 +25,7 @@ import yaml
 from ...training_data import prepare_training
 from ...result_export import training_run_ids
 from .sampling import validate_chat_template_kwargs
+from .configuration import load_template, agent_loop
 
 
 _TERMINAL = {"SUCCEEDED", "FAILED", "STOPPED"}
@@ -76,8 +77,7 @@ def _job_lock(root):
 def template(settings, mode):
     if mode not in _MODES:
         raise ValueError("INVALID_TRAINING_MODE")
-    path = Path(settings["release_directory"]) / "examples/verl" / f"verl_{mode}.yaml"
-    value = yaml.safe_load(path.read_text(encoding="utf-8"))
+    value = load_template(mode)
     if not isinstance(value, dict):
         raise ValueError("INVALID_TRAINING_TEMPLATE")
     return value
@@ -311,7 +311,8 @@ def create(settings, identifier, fingerprint, body, *, client_factory=_client, p
         _write(root / "client.yaml", {"server": settings["server"], "hub": settings["hub"]}, as_yaml=True)
         cfg["data"]["train_files"] = [str(prepared / "samples.jsonl")]
         cfg["data"]["val_files"] = [str(validation / "samples.jsonl")]
-        cfg["actor_rollout_ref"]["rollout"]["agent"]["agent_loop_config_path"] = str(Path(settings["release_directory"]) / "examples/verl/agent-loop.yaml")
+        _write(root / "agent-loop.yaml", agent_loop(), as_yaml=True)
+        cfg["actor_rollout_ref"]["rollout"]["agent"]["agent_loop_config_path"] = str(root / "agent-loop.yaml")
         cfg["trainer"]["default_local_dir"] = str(root / "checkpoints")
         cfg["trainer"]["logger"] = ["console", "file"]
         cfg["trainer"]["experiment_name"] = identifier

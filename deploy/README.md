@@ -32,7 +32,7 @@ Worker 模板以 root 运行，因为目前 Linux 隔离驱动需要创建 cgrou
 安装器通过 systemd 为 Worker 委派 cgroup 子树，并传入 `--delegate-cgroup`。Worker 在自己的子树下建立 daemon 和 tasks，分别应用控制资源和任务容量，再为已安装后端设置同一个 tasks 路径。缺少委派权限或 cpu、memory、pids 控制器时启动明确失败。
 
 训练接入使用 Python Bridge 的 UEnvAgentLoop。训练器负责模型采样服务、权重更新、分词器身份和实际参数版本读取；
-UEnv 负责调用选定 Agent、执行工具、评分和返回统一轨迹。训练配置示例见 examples/verl/agent-loop.yaml。
+UEnv 负责调用选定 Agent、执行工具、评分和返回统一轨迹。训练配置示例见 python/uenv_bridge/src/uenv/bridge/integrations/verl/recipes/agent-loop.yaml。
 该文件是 VeRL 的具名 AgentLoop 列表，原生插件负责连接采样服务并读取实际权重版本；
 它不启动本地模型，不生成假奖励，不提供第二套采样参数。
 

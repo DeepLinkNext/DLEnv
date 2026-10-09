@@ -148,3 +148,11 @@ def add(left: int, right: int) -> Observation:
     """计算两个整数之和。"""
     return Observation(content=str(left + right))
 ```
+
+## 数据源准备
+
+各包的 `src/<包名>/sources/` 保存固定来源清单、数据声明及必要官方划分，并作为 wheel 资源交付。
+安装对应包后，使用 `python -m uenv.sdk.source_files --package <Python包名> --output <原始数据目录>` 下载并校验来源。
+SWE-Pro V2 额外指定 `--version v2`，随后执行 `python -m swe_pro.prepare_source --raw <目录> --version v2`；此步骤只校验材料和生成固定声明，不传输镜像。
+SWE Verified/Lite 的准备入口是各包的 `prepare_source` 模块；PubMedQA 同模块负责官方划分。
+准备后的目录统一使用 `uenv data prepare/publish --package <精确代码引用>`，不要重新实现归一化、发布身份或镜像导入。

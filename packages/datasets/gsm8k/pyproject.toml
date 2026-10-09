@@ -14,3 +14,6 @@ where = ["src"]
 
 [project.optional-dependencies]
 parquet = ["pyarrow==24.0.0"]
+
+[tool.setuptools.package-data]
+"gsm8k" = ["sources/*.json", "sources/*.yaml"]
