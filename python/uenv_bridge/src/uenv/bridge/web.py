@@ -56,6 +56,11 @@ def load_console_settings(path):
     return value
 
 
+def management_identity(settings, hub_origin):
+    return {"settings": {key: value for key, value in settings.items() if key not in {"token_file", "authentication"}},
+            "hub": hub_origin}
+
+
 def _management_token(settings):
     path = Path(settings["token_file"])
     if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077 or path.stat().st_size > 4096:
@@ -273,8 +278,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             from .web_state import SubmissionJournal
             journal = SubmissionJournal(state_dir, endpoint)
             if console_settings is not None:
-                journal.bind_management({"settings": {key: value for key, value in console_settings.items() if key not in {"token_file", "authentication"}},
-                                         "hub": hub.origin.geturl() if hub is not None else None})
+                journal.bind_management(management_identity(console_settings, hub.origin.geturl() if hub is not None else None))
         reconciler = asyncio.create_task(reconcile_training_stops())
         run_reconciler = asyncio.create_task(reconcile_runs())
         try:
@@ -1335,6 +1339,8 @@ def main(argv=None):
     parser.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/uenv/web",
                         help="Private submission journal directory (0700), one Web process per directory")
     parser.add_argument("--console-config", type=Path, help="Operator-owned publication/deployment/training settings")
+    parser.add_argument("--relocate-console-from", type=Path,
+                        help="While Web is stopped and idle, relocate local program paths from this old console config to --console-config, then exit")
     parser.add_argument("--listen", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8090)
     args = parser.parse_args(argv)
@@ -1346,6 +1352,20 @@ def main(argv=None):
     args.endpoint, args.hub = connection.server, connection.hub
     from uenv.sdk.hub import HubClient
     hub = HubClient(args.hub) if args.hub else None
+    if args.relocate_console_from is not None:
+        if args.console_config is None or not (args.state_dir / "submissions.sqlite3").is_file():
+            parser.error("Relocation requires --console-config and an existing --state-dir")
+        from .web_state import SubmissionJournal
+        origin = hub.origin.geturl() if hub is not None else None
+        previous = management_identity(load_console_settings(args.relocate_console_from), origin)
+        replacement = management_identity(load_console_settings(args.console_config), origin)
+        journal = SubmissionJournal(args.state_dir, args.endpoint, recover_interrupted=False)
+        try:
+            journal.relocate_management(previous, replacement)
+        finally:
+            journal.close()
+        print(json.dumps({"relocated": True}))
+        return
     web.run_app(
         create_app(args.endpoint, hub=hub, state_dir=args.state_dir, console_settings=load_console_settings(args.console_config),
                    **({"metrics_endpoint": args.metrics_endpoint} if args.metrics_endpoint else {})),

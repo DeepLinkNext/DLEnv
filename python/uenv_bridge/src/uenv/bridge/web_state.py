@@ -21,7 +21,7 @@ _PUBLIC_COLUMNS = "id, name, state, created_at_ms, run_id, receipt, error"
 class SubmissionJournal:
     """One Web process per state directory; short, serialized SQLite transactions."""
 
-    def __init__(self, directory, endpoint):
+    def __init__(self, directory, endpoint, *, recover_interrupted=True):
         root = Path(directory).expanduser().absolute()
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if root.is_symlink() or root.stat().st_mode & 0o077:
@@ -70,7 +70,8 @@ class SubmissionJournal:
                 columns = {row[1] for row in self._db.execute("PRAGMA table_info(training_collection)")}
                 if "cancel_sampling" not in columns:
                     self._db.execute("ALTER TABLE training_collection ADD COLUMN cancel_sampling INTEGER")
-                self._db.execute("UPDATE operations SET state='unknown',error='OPERATION_INTERRUPTED' WHERE state='running'")
+                if recover_interrupted:
+                    self._db.execute("UPDATE operations SET state='unknown',error='OPERATION_INTERRUPTED' WHERE state='running'")
                 self._db.execute("""CREATE TABLE IF NOT EXISTS uploads (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, size INTEGER NOT NULL,
                     digest TEXT NOT NULL, created_at_ms INTEGER NOT NULL
@@ -85,8 +86,9 @@ class SubmissionJournal:
                 )""")
                 # Preparation has no submission side effect. Once saved, a request
                 # can have reached Server even when its acknowledgement was lost.
-                self._db.execute("UPDATE submissions SET state='failed', error='PREPARATION_INTERRUPTED' WHERE state='preparing'")
-                self._db.execute("UPDATE submissions SET state='unknown', error='SUBMISSION_INTERRUPTED' WHERE state='submitting'")
+                if recover_interrupted:
+                    self._db.execute("UPDATE submissions SET state='failed', error='PREPARATION_INTERRUPTED' WHERE state='preparing'")
+                    self._db.execute("UPDATE submissions SET state='unknown', error='SUBMISSION_INTERRUPTED' WHERE state='submitting'")
         except BaseException:
             if hasattr(self, "_db"):
                 self._db.close()
@@ -266,6 +268,49 @@ class SubmissionJournal:
                 raise ValueError("Use a separate Web state directory for different management targets")
             if not row:
                 self._db.execute("INSERT INTO management_binding VALUES (?)", (encoded,))
+
+    def relocate_management(self, expected, replacement):
+        """Offline operator relocation of local programs, never management targets."""
+        before = json.dumps(expected, sort_keys=True, allow_nan=False)
+        after = json.dumps(replacement, sort_keys=True, allow_nan=False)
+        old, new = json.loads(before), json.loads(after)
+        for field in ("deployment_python", "release_directory"):
+            if (field in old["settings"]) != (field in new["settings"]):
+                raise ValueError("CONSOLE_RELOCATION_TARGET_CHANGED")
+            if field in old["settings"]:
+                old["settings"].pop(field)
+                new["settings"].pop(field)
+        if "training" in old["settings"] and "training" in new["settings"]:
+            old["settings"]["training"].pop("python")
+            new["settings"]["training"].pop("python")
+        if old != new:
+            raise ValueError("CONSOLE_RELOCATION_TARGET_CHANGED")
+        settings = replacement["settings"]
+        for field in ("deployment_python", "release_directory"):
+            if field in settings:
+                path = Path(settings[field])
+                valid = path.is_dir() if field == "release_directory" else path.is_file() and os.access(path, os.X_OK)
+                if not path.is_absolute() or not valid:
+                    raise ValueError("CONSOLE_RELOCATION_PATH_INVALID")
+        if "training" in settings:
+            path = Path(settings["training"]["python"])
+            if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+                raise ValueError("CONSOLE_RELOCATION_PATH_INVALID")
+        with self._lock, self._db:
+            row = self._db.execute("SELECT identity FROM management_binding").fetchone()
+            if row is None or row[0] != before:
+                raise ValueError("CONSOLE_RELOCATION_BINDING_CHANGED")
+            pending = (
+                "SELECT 1 FROM submissions WHERE state IN ('preparing','submitting','unknown') LIMIT 1",
+                "SELECT 1 FROM operations WHERE state IN ('running','unknown') LIMIT 1",
+                "SELECT 1 FROM run_windows WHERE complete=0 LIMIT 1",
+                "SELECT 1 FROM training_collection WHERE complete=0 LIMIT 1",
+            )
+            if any(self._db.execute(query).fetchone() for query in pending):
+                raise ValueError("CONSOLE_RELOCATION_BUSY")
+            self._db.execute("CREATE TABLE IF NOT EXISTS management_relocations (created_at_ms INTEGER NOT NULL, previous TEXT NOT NULL, replacement TEXT NOT NULL)")
+            self._db.execute("INSERT INTO management_relocations VALUES (?,?,?)", (time.time_ns() // 1_000_000, before, after))
+            self._db.execute("UPDATE management_binding SET identity=?", (after,))
 
     @staticmethod
     def operation_public(row):
