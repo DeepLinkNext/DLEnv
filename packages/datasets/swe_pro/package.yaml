@@ -1,5 +1,5 @@
 id: datasets/swe-pro
-version: 1.0.5
+version: 1.0.6
 entrypoints:
   dataset_adapter: swe_pro.dataset_adapter:SweProAdapter
   environment: swe_pro.environment:SweProEnvironment

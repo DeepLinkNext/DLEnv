@@ -8,10 +8,11 @@ import sys
 import tarfile
 from pathlib import Path
 from uuid import uuid4
-from uenv.sdk.errors import RpcError
 
 
 def prepare_repository(task, workspace, copy_artifact):
+    from uenv.sdk.errors import RpcError
+
     staging = ".uenv-repository-" + uuid4().hex
     def checked(argv):
         result = workspace.run(argv)

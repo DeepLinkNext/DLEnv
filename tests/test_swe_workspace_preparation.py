@@ -48,3 +48,49 @@ class SweWorkspaceTests(unittest.TestCase):
                     self.assertEqual(result["exit_code"], 0, result)
                     self.assertIn(b"PASSED", result["stdout"])
                 self.assertEqual(agent.read_file("calc.py"), b"unrelated agent-side corruption")
+
+    def test_pro_repository_helper_runs_with_only_the_standard_library(self):
+        import json
+        import subprocess
+        import sys
+
+        helper = ROOT / "packages/datasets/swe_pro/src/swe_pro/repository.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, workspace = root / "source", root / "workspace"
+            source.mkdir()
+            workspace.mkdir()
+            def git(*arguments):
+                return subprocess.run(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     *arguments], cwd=source, check=True, capture_output=True,
+                )
+            git("init", "--quiet")
+            (source / "calc.py").write_text("base content\n")
+            (source / ".gitignore").write_text("cache/\n")
+            git("add", ".")
+            git("commit", "--quiet", "-m", "base")
+            commit = git("rev-parse", "HEAD").stdout.decode().strip()
+            (source / "calc.py").write_text("discard candidate state\n")
+            (source / "untracked.txt").write_text("discard\n")
+            (source / "cache").mkdir()
+            (source / "cache/dependency").write_text("preserve ignored runtime dependency\n")
+            request = root / "request.json"
+            request.write_text(json.dumps({
+                "input": {"workspace_path": ".", "repo_source_path": str(source),
+                          "base_commit": commit, "setup_argv": []},
+                "archives": [],
+            }))
+            result = subprocess.run(
+                [sys.executable, "-I", "-S", str(helper), str(request)],
+                cwd=workspace, capture_output=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+            self.assertEqual(result.stdout, b"")
+            self.assertEqual(result.stderr, b"")
+            self.assertEqual((workspace / "calc.py").read_text(), "base content\n")
+            self.assertFalse((workspace / "untracked.txt").exists())
+            self.assertEqual(
+                (workspace / "cache/dependency").read_text(),
+                "preserve ignored runtime dependency\n",
+            )
