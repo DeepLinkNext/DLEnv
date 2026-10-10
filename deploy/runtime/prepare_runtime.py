@@ -218,7 +218,8 @@ def locked_requirements(path, openhands=False):
     return content
 
 
-def prepare(rootfs, archive, digest, wheelhouse, openhands=False, *, requirements_lock=None, probe_imports=()):
+def prepare(rootfs, archive, digest, wheelhouse, openhands=False, *, requirements_lock=None,
+            probe_imports=(), prepare_system_libraries=None):
     lock = locked_requirements(requirements_lock, openhands) if requirements_lock else None
     if any(not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", name) for name in probe_imports):
         raise ValueError("Probe imports must be dotted Python module names")
@@ -278,6 +279,11 @@ def prepare(rootfs, archive, digest, wheelhouse, openhands=False, *, requirement
             check=True,
             timeout=300,
         )
+        # The release assembler owns its new rootfs and supplies build-host
+        # libraries after the native wheels exist, before isolation is sealed.
+        # The standalone CLI still requires administrator-prepared libraries.
+        if prepare_system_libraries is not None:
+            prepare_system_libraries(rootfs, runtime, library)
         imports = (
             "from uenv.sdk import SchemaRegistry; SchemaRegistry.bundled(); "
             "import mcp, uvicorn; import uenv.worker.task_host"

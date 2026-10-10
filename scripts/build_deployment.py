@@ -135,18 +135,20 @@ def build_defaults(source, stage, python_archive, python_sha256, openhands=False
         if Path("/etc/ssl/certs/ca-certificates.crt").is_file():
             (rootfs / "etc/ssl/certs").mkdir(parents=True)
             shutil.copy2("/etc/ssl/certs/ca-certificates.crt", rootfs / "etc/ssl/certs/ca-certificates.crt")
-        prepare(rootfs, python_archive, python_sha256, stage / ("role-wheels" if openhands else "wheels"), openhands)
         # Native wheel modules need system libraries too. Inspect the actual
         # resolved ELF inputs rather than assuming Python's dependencies suffice.
         # Tk is an optional GUI module in the upstream standalone archive;
         # it is outside this headless role runtime and has no supplied Tcl/Tk.
         omitted = []
-        for module in (rootfs / "opt/uenv/runtime/lib").rglob("_tkinter*.so"):
-            omitted.append(str(module.relative_to(rootfs)))
-            module.unlink()
-        libraries = [p for p in rootfs.rglob("*.so*") if p.is_file()]
-        for binary in [rootfs / "opt/uenv/runtime/bin/python3", *libraries]:
-            copy_system_program(rootfs, binary, provenance, libraries_only=True)
+        def prepare_system_libraries(platform, python, library):
+            for module in (python / "lib").rglob("_tkinter*.so"):
+                omitted.append(str(Path("opt/uenv/runtime") / module.relative_to(python)))
+                module.unlink()
+            libraries = [p for root in (python, library) for p in root.rglob("*.so*") if p.is_file()]
+            for binary in [python / "bin/python3", *libraries]:
+                copy_system_program(platform, binary, provenance, libraries_only=True)
+        prepare(rootfs, python_archive, python_sha256, stage / ("role-wheels" if openhands else "wheels"),
+                openhands, prepare_system_libraries=prepare_system_libraries)
         for alias in ("python", "python3", "python3.12"):
             wrapper = rootfs / "usr/bin" / alias
             wrapper.write_text('#!/bin/sh\nexec /opt/uenv/runtime/bin/python3 "$@"\n')

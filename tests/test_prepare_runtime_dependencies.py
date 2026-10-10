@@ -50,7 +50,7 @@ class LockedRuntimeTests(unittest.TestCase):
         self.lines.append(f"{name}==1.0 --hash=sha256:{hashlib.sha256(target.read_bytes()).hexdigest()}")
         return target
 
-    def prepare(self, probes=()):
+    def prepare(self, probes=(), prepare_system_libraries=None, bundle_system_runtime=None):
         self.lock.write_text("\n".join(self.lines) + "\n")
         real_run = subprocess.run
 
@@ -67,11 +67,35 @@ class LockedRuntimeTests(unittest.TestCase):
             return real_run(command, **kwargs, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
         with patch.object(prepare_runtime, "checked_archive", archive), \
-             patch.object(prepare_runtime, "bundle_system_runtime", return_value={}), \
+             patch.object(prepare_runtime, "bundle_system_runtime", side_effect=bundle_system_runtime, return_value={}), \
              patch.object(prepare_runtime.subprocess, "check_output", return_value="[3, 12]"), \
              patch.object(prepare_runtime.subprocess, "run", run):
             prepare_runtime.prepare(self.rootfs, self.root / "archive", "0" * 64, self.wheels,
-                                    requirements_lock=self.lock, probe_imports=probes)
+                                    requirements_lock=self.lock, probe_imports=probes,
+                                    prepare_system_libraries=prepare_system_libraries)
+
+    def test_release_libraries_are_prepared_after_wheels_before_sealing(self):
+        events = []
+        def provide(rootfs, python, library):
+            self.assertTrue((python / "bin/python3").is_file())
+            self.assertTrue((library / "uenv/worker/task_host.py").is_file())
+            (rootfs / "libpthread.so.0").write_bytes(b"trusted platform dependency")
+            events.append("prepared")
+        def seal(rootfs, python, library):
+            self.assertEqual(events, ["prepared"])
+            self.assertEqual((rootfs / "libpthread.so.0").read_bytes(), b"trusted platform dependency")
+            events.append("sealed")
+            return {}
+        self.prepare(prepare_system_libraries=provide, bundle_system_runtime=seal)
+        self.assertEqual(events, ["prepared", "sealed"])
+        self.assertTrue((self.rootfs / "opt/uenv/runtime.json").is_file())
+
+    def test_library_preparation_failure_does_not_publish(self):
+        def fail(*args):
+            raise ValueError("missing trusted library")
+        with self.assertRaisesRegex(ValueError, "missing trusted library"):
+            self.prepare(prepare_system_libraries=fail)
+        self.assert_unpublished()
 
     def assert_unpublished(self):
         base = self.rootfs / "opt/uenv"
