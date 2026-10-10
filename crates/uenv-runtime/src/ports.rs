@@ -96,6 +96,10 @@ pub trait AgentHost {
 }
 
 pub trait ScoringContext {
+    /// Only artifacts explicitly exported by this scoring invocation.
+    fn exported_artifacts(&self) -> Vec<Value> {
+        Vec::new()
+    }
     /// Reading private scoring inputs does not authorize publishing them as evidence.
     fn can_publish_artifact(&self, _reference: &Value) -> Result<bool> {
         Ok(false)

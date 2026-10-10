@@ -31,6 +31,8 @@ class WorkspaceToolsTests(unittest.TestCase):
         )
 
     def execute(self, name, **arguments):
+        if hasattr(self.context, "artifacts"):
+            self.session._artifacts = self.context.artifacts
         return asyncio.run(getattr(self.tools, name).execute(arguments, self.context))
 
     def test_write_read_and_command_share_one_workspace(self):

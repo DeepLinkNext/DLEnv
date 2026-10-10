@@ -67,6 +67,7 @@ class LockedRuntimeTests(unittest.TestCase):
             return real_run(command, **kwargs, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
         with patch.object(prepare_runtime, "checked_archive", archive), \
+             patch.object(prepare_runtime, "bundle_system_runtime", return_value={}), \
              patch.object(prepare_runtime.subprocess, "check_output", return_value="[3, 12]"), \
              patch.object(prepare_runtime.subprocess, "run", run):
             prepare_runtime.prepare(self.rootfs, self.root / "archive", "0" * 64, self.wheels,

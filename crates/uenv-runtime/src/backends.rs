@@ -23,8 +23,8 @@ use uenv_contracts::u64_field;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 // Isolated programs share writable task-local home/cache locations, never host ones.
 const WORKSPACE_ENV: [(&str, &str); 3] = [
-    ("HOME", "/tmp"),
-    ("XDG_CACHE_HOME", "/tmp/cache"),
+    ("HOME", "/workspace/.uenv-home"),
+    ("XDG_CACHE_HOME", "/workspace/.uenv-cache"),
     ("TMPDIR", "/workspace/.uenv-tmp"),
 ];
 // Libraries that cannot observe cgroup CPU quotas otherwise size pools from
@@ -1085,9 +1085,11 @@ impl LinuxBackend {
         self.mounted.push(path.clone());
         // Framework temporary history consumes the admitted task disk quota,
         // instead of exhausting the separate small container /tmp filesystem.
-        let temporary = path.join(".uenv-tmp");
-        fs::create_dir(&temporary).map_err(io_error)?;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o1777)).map_err(io_error)?;
+        for name in [".uenv-tmp", ".uenv-home", ".uenv-cache"] {
+            let directory = path.join(name);
+            fs::create_dir(&directory).map_err(io_error)?;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o1777)).map_err(io_error)?;
+        }
         Ok(path)
     }
 
@@ -1511,6 +1513,18 @@ impl Backend for LinuxBackend {
         if let Some(name) = &self.companion_name {
             self.stop_owned_container(name, timeout_ms)?;
         }
+        if matches!(self.engine, Engine::Docker { .. } | Engine::Podman { .. }) {
+            // Host close has completed final submission and RPC shutdown. Reap
+            // the owned task containers before sealing: attach-client exit alone
+            // does not prove that image processes released all writable handles.
+            for role in ["agent", "environment"] {
+                let remaining = timeout_ms
+                    .checked_sub(started.elapsed().as_millis() as u64)
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?;
+                self.stop_owned_container(&self.role_container_name(role), remaining)?;
+            }
+        }
         let remaining = timeout_ms
             .checked_sub(started.elapsed().as_millis() as u64)
             .filter(|n| *n > 0)
@@ -1789,8 +1803,8 @@ mod role_mount_tests {
                 for name in NUMERICAL_THREAD_ENV {
                     assert_eq!(container_env.get(name), Some(&expected));
                 }
-                assert_eq!(container_env.get("HOME"), Some(&"/tmp"));
-                assert_eq!(container_env.get("XDG_CACHE_HOME"), Some(&"/tmp/cache"));
+                assert_eq!(container_env.get("HOME"), Some(&"/workspace/.uenv-home"));
+                assert_eq!(container_env.get("XDG_CACHE_HOME"), Some(&"/workspace/.uenv-cache"));
                 assert_eq!(container_env.get("TMPDIR"), Some(&"/workspace/.uenv-tmp"));
                 assert!(
                     args.windows(2)

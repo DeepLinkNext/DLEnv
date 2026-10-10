@@ -26,6 +26,7 @@ pub struct BackendScoringContext<'a> {
     score_input: &'a Value,
     readable: RefCell<BTreeSet<Vec<u8>>>,
     publishable: RefCell<BTreeSet<Vec<u8>>>,
+    exported: Vec<Value>,
 }
 
 impl<'a> BackendScoringContext<'a> {
@@ -58,11 +59,15 @@ impl<'a> BackendScoringContext<'a> {
             score_input,
             readable: RefCell::new(readable),
             publishable: RefCell::new(publishable),
+            exported: Vec::new(),
         }
     }
 }
 
 impl ScoringContext for BackendScoringContext<'_> {
+    fn exported_artifacts(&self) -> Vec<Value> {
+        self.exported.clone()
+    }
     fn can_publish_artifact(&self, reference: &Value) -> Result<bool> {
         Ok(self
             .publishable
@@ -78,6 +83,9 @@ impl ScoringContext for BackendScoringContext<'_> {
             let key = uenv_contracts::canonical_bytes(&result)?;
             self.readable.borrow_mut().insert(key.clone());
             self.publishable.borrow_mut().insert(key);
+            if !self.exported.contains(&result) {
+                self.exported.push(result.clone());
+            }
         }
         self.remaining_timeout_ms()?;
         Ok(result)
@@ -179,6 +187,14 @@ pub fn run_score(
     match completed {
         Ok(result) => result,
         Err(error) => {
+            // Keep explicitly exported diagnostics even when a scorer raises.
+            // The same schema, publication grant and storage checks apply as
+            // on success; private inputs and invented references stay rejected.
+            let evidence: Vec<Value> = context.exported_artifacts().into_iter().filter(|reference| {
+                schema.validate_shape("ArtifactRef", reference).is_ok()
+                    && context.can_publish_artifact(reference).unwrap_or(false)
+                    && context.open_artifact(reference).is_ok()
+            }).collect();
             let code = match error.code.as_str() {
                 "EPISODE_CANCELLED" | "SCORER_TIMEOUT" => error.code.clone(),
                 _ => "SCORER_FAILED".to_owned(),
@@ -188,7 +204,7 @@ pub fn run_score(
                 "success": null,
                 "metrics": [],
                 "reward": null,
-                "evidence": [],
+                "evidence": evidence,
                 "scorer": scorer_ref,
                 "error": {
                     "code": code,

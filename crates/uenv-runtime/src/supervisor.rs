@@ -419,6 +419,12 @@ impl<'a> EpisodeSupervisor<'a> {
                 self.clock.unix_time_ms(),
             )
             .map_err(|error| error.in_phase("persist"))?;
+        // Final submission is now immutable in the artifact store. Release
+        // task role writers before remounting their shared workspace read-only.
+        // The separate scorer role retains its own capability and lifecycle.
+        agent_host.close().map_err(|error| error.in_phase("environment"))?;
+        tool_host.close().map_err(|error| error.in_phase("tool"))?;
+        environment_host.close().map_err(|error| error.in_phase("environment"))?;
         let backend_freeze_timeout_ms = budget
             .remaining_finalize_ms(self.clock)
             .map_err(|error| error.in_phase("environment"))?;

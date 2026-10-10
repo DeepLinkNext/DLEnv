@@ -8,6 +8,7 @@ import sys
 import tarfile
 from pathlib import Path
 from uuid import uuid4
+from uenv.sdk.errors import RpcError
 
 
 def prepare_repository(task, workspace, copy_artifact):
@@ -15,7 +16,7 @@ def prepare_repository(task, workspace, copy_artifact):
     def checked(argv):
         result = workspace.run(argv)
         if result["exit_code"]:
-            raise RuntimeError("REPOSITORY_PREPARATION_FAILED: " + result["stderr"].decode(errors="replace"))
+            raise RpcError("REPOSITORY_PREPARATION_FAILED")
         return result
     checked(["mkdir", staging])
     try:
@@ -87,7 +88,7 @@ def _prepare(request):
     # The immutable runtime carries ignored build dependencies (for example
     # FreeType/Qhull). Preserve those caches, as the upstream harness does.
     # Tracked candidate state and non-ignored additions are still removed.
-    for arguments in (["reset", "--hard", base], ["clean", "-fd"], ["rev-parse", "HEAD"]):
+    for arguments in (["reset", "--hard", "--quiet", base], ["clean", "-fdq"], ["rev-parse", "HEAD"]):
         result = run(command + arguments, cwd=str(destination))
         if result["exit_code"]:
             raise ValueError("REPOSITORY_PREPARATION_FAILED")
