@@ -4,6 +4,8 @@ Only tools selected in RunSpec.tools are instantiated, inside the task sandbox.
 Imports below publish metadata; they never create a Conversation or executor.
 """
 
+import shutil
+
 from openhands.sdk.tool.builtins.finish import (
     FinishTool,
     FinishAction,
@@ -84,7 +86,18 @@ think = export_native_tool(
     execution_scope="agent_state",
     side_effect="read_only",
 )
-terminal = export_native_tool(TerminalTool, TerminalAction, TERMINAL_DESCRIPTION)
+class PortableTerminalTool(TerminalTool):
+    @classmethod
+    def create(cls, conv_state, **kwargs):
+        # The upstream tmux probe only catches FileNotFoundError. An inaccessible
+        # PATH entry makes execvp raise PermissionError when tmux is absent.
+        # Reuse its supported subprocess backend without changing the task PATH.
+        if shutil.which("tmux") is None:
+            kwargs.setdefault("terminal_type", "subprocess")
+        return TerminalTool.create(conv_state, **kwargs)
+
+
+terminal = export_native_tool(PortableTerminalTool, TerminalAction, TERMINAL_DESCRIPTION)
 file_editor = export_native_tool(FileEditorTool, FileEditorAction, EDITOR_DESCRIPTION)
 task_tracker = export_native_tool(
     TaskTrackerTool,
