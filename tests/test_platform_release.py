@@ -21,6 +21,27 @@ from deploy.installer.release import release_directory, platform_wheels, main as
 
 
 class ReleaseVerification(unittest.TestCase):
+    def test_default_worker_components_install_from_bundled_publications(self):
+        import yaml
+        from build_deployment import DEFAULT_PACKAGES
+        from deploy.installer.content import selected_components
+        from uenv.sdk.package_release import build_release
+        from uenv.sdk.component_registry import install_components, installed_components, builtin_backends
+
+        with tempfile.TemporaryDirectory() as temp:
+            release = Path(temp) / "release"
+            for name, source in DEFAULT_PACKAGES.items():
+                build_release(ROOT / source, release / "defaults" / name)
+            config = yaml.safe_load((ROOT / "deploy/config/worker.yaml").read_text())
+            components = selected_components(release, config["components"])
+            rootfs = Path(temp) / "rootfs"
+            install_components(components, rootfs)
+            catalog = installed_components(components, rootfs, builtin_backends(["process"]))
+            self.assertEqual(
+                {item["component"]["id"] for item in catalog["packages"]},
+                {item["id"] for entries in components.values() for item in entries},
+            )
+
     def test_role_wheel_policy_keeps_pure_and_compatible_binary_wheels(self):
         from build_release import normalize_role_wheels
         names = ["pure-1.0-py3-none-any.whl", "native-1.0-cp312-cp312-manylinux_2_31_x86_64.whl",
