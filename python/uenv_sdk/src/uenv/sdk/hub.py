@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 import os
 import shutil
+import weakref
 from urllib.parse import quote, urlsplit
 
 from . import SchemaRegistry
@@ -53,6 +54,12 @@ class HubClient:
         self.publication_timeout = publication_timeout
         # Cache immutable bytes; each dataset read resolves its manifest.
         self.cache = Path(cache) if cache is not None else None
+        self._temporary_cache = tempfile.TemporaryDirectory(prefix="uenv-hub-cache-") if cache is None else None
+        if self._temporary_cache is not None:
+            weakref.finalize(self, self._temporary_cache.cleanup)
+        # Trust configuration is owned by this client, not rebuilt per file.
+        from .tls import context
+        self._tls_context = context() if parsed.scheme == "https" else None
         # Wire contracts belong to this client; per-dataset schemas stay separate.
         self._registry = SchemaRegistry.bundled()
 
@@ -62,8 +69,7 @@ class HubClient:
             if self.origin.scheme == "https"
             else http.client.HTTPConnection
         )
-        from .tls import context
-        options = {"context": context()} if self.origin.scheme == "https" else {}
+        options = {"context": self._tls_context} if self.origin.scheme == "https" else {}
         conn = cls(self.origin.hostname, self.origin.port, timeout=self.timeout if timeout is None else timeout, **options)
         try:
             conn.request(
@@ -160,10 +166,8 @@ class HubClient:
 
     def register_package_schemas(self, manifest, component, registry):
         """Load the selected package's schema contents, not merely their names."""
-        with tempfile.TemporaryDirectory(prefix="uenv-package-schemas-") as temporary:
-            for index, reference in enumerate(manifest["schemas"]):
-                path = Path(temporary) / str(index)
-                self._download({"package": component, "artifact": reference}, path)
+        for reference in manifest["schemas"]:
+            with self._cached_file({"package": component, "artifact": reference}) as path:
                 registry.register(json.loads(path.read_bytes()))
 
     def _download(self, query, destination):
@@ -434,9 +438,8 @@ class HubClient:
             "data": self.list_releases("data", id, offset=offset, limit=limit),
         }
 
-    @contextmanager
-    def cached_data_file(self, manifest, reference):
-        """Cached bytes must belong to the selected manifest."""
+    def _data_file_query(self, manifest, reference):
+        """Keep manifest membership independent of whether bytes need transfer."""
         allowed = [
             r
             for key in ("files", "schemas", "artifacts")
@@ -445,15 +448,23 @@ class HubClient:
         allowed.append(manifest["execution_index"])
         if reference not in allowed:
             raise ValueError("File is not declared by the selected data revision")
-        query = {"dataset": manifest["dataset"], "artifact": reference}
-        if self.cache is None:
-            with tempfile.TemporaryDirectory(prefix="uenv-hub-file-") as temporary:
-                path = Path(temporary) / "data"
-                self._download(query, path)
-                yield path
-            return
-        self.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-        path = self.cache / reference["digest"].removeprefix("sha256:")
+        return {"dataset": manifest["dataset"], "artifact": reference}
+
+    @contextmanager
+    def cached_data_file(self, manifest, reference):
+        """Cached bytes must belong to the selected manifest."""
+        with self._cached_file(self._data_file_query(manifest, reference)) as path:
+            yield path
+
+    @contextmanager
+    def _cached_file(self, query):
+        # Package schemas and data files share the same verified-byte cache.
+        # Validate even a cache hit, before deriving its filesystem name.
+        self._registry.validate("HubFileQuery", query)
+        reference = query['artifact']
+        cache = self.cache if self.cache is not None else Path(self._temporary_cache.name)
+        cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = cache / reference["digest"].removeprefix("sha256:")
         if path.is_file() and not path.is_symlink():
             hasher, size = _file_digest(path)
             if (hasher, size) == (reference["digest"], reference["size_bytes"]):
@@ -462,7 +473,7 @@ class HubClient:
         # Unique staging directories permit simultaneous readers. Publication
         # is atomic; an interrupted download never appears as a complete file.
         with tempfile.TemporaryDirectory(
-            prefix=".download-", dir=self.cache
+            prefix=".download-", dir=cache
         ) as temporary:
             stage = Path(temporary) / "data"
             self._download(query, stage)

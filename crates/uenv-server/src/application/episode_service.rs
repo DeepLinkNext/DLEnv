@@ -108,6 +108,36 @@ impl EpisodeApplication {
         self.dispatch_schema(&[(dispatch, false)])
     }
 
+    pub fn existing_input_file(&self, reference: &Value) -> Result<bool> {
+        self.schema.validate("ArtifactRef", reference)?;
+        // A result object is not an input capability. Reuse only content that
+        // already completed the ordinary input upload and registration path.
+        if !self
+            .repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .has_input_file(reference)?
+        {
+            return Ok(false);
+        }
+        let files = LocalFileStore::open(&self.files)?;
+        if !files.object_exists(reference)? {
+            return Ok(false);
+        }
+        drop(files.open_reader(reference).map_err(|error| {
+            if error.code == "ARTIFACT_INTEGRITY_MISMATCH" {
+                ControlError::new("INPUT_FILE_INTEGRITY_MISMATCH")
+            } else {
+                error
+            }
+        })?);
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .record_input_file(reference)?;
+        Ok(true)
+    }
+
     pub fn begin_input_upload(
         &self,
         reference: &Value,

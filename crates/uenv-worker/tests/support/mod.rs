@@ -19,6 +19,7 @@ pub fn preparation() -> Arc<PrewarmManager> {
         },
         manifest: json!({"provided_tools":[]}),
         tools: vec![],
+        schemas: vec![],
     };
     let mut datasets = uenv_common::dataset_catalog::DatasetCatalog::default();
     let mut selection = release.manifest["dataset"].clone();

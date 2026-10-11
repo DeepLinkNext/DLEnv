@@ -4373,8 +4373,17 @@
             "data"
           ],
           "not": {
-            "required": [
-              "artifact_ref"
+            "anyOf": [
+              {
+                "required": [
+                  "artifact_ref"
+                ]
+              },
+              {
+                "required": [
+                  "check_existing"
+                ]
+              }
             ]
           }
         }
@@ -4388,6 +4397,10 @@
           "type": "string",
           "contentEncoding": "base64",
           "description": "【功能：客户端上传任务输入文件】后续消息中的原始字节，每块最多 256 KiB；不属于任务字段"
+        },
+        "check_existing": {
+          "type": "boolean",
+          "description": "【功能：客户端上传任务输入文件】仅允许首条文件头；true 时只确认已登记且摘要完整的输入工件，不发送数据。缺失返回 INPUT_FILE_NOT_FOUND，由同一上传流程补传。"
         }
       },
       "required": []

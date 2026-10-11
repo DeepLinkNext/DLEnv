@@ -143,6 +143,25 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
                 .ok_or_else(|| Status::invalid_argument("INPUT_FILE_HEADER_REQUIRED"))?;
             let reference =
                 wire::to_json("ArtifactRef", &reference, &app.schema).map_err(status)?;
+            if first.check_existing.unwrap_or(false) {
+                if stream.message().await?.is_some() {
+                    return Err(Status::invalid_argument(
+                        "INPUT_FILE_CHECK_MUST_BE_HEADER_ONLY",
+                    ));
+                }
+                let schema = app.schema.clone();
+                let reference = tokio::task::spawn_blocking(move || {
+                    if !app.existing_input_file(&reference).map_err(status)? {
+                        return Err(Status::not_found("INPUT_FILE_NOT_FOUND"));
+                    }
+                    Ok(reference)
+                })
+                .await
+                .map_err(|_| Status::internal("INPUT_FILE_CHECK_FAILED"))??;
+                return wire::from_json("ArtifactRef", &reference, &schema)
+                    .map(Response::new)
+                    .map_err(status);
+            }
             let start = app.clone();
             let mut upload =
                 tokio::task::spawn_blocking(move || start.begin_input_upload(&reference))
@@ -150,7 +169,7 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
                     .map_err(|_| Status::internal("INPUT_UPLOAD_FAILED"))?
                     .map_err(status)?;
             while let Some(chunk) = stream.message().await? {
-                if chunk.artifact_ref.is_some() {
+                if chunk.artifact_ref.is_some() || chunk.check_existing.is_some() {
                     return Err(Status::invalid_argument("REPEATED_INPUT_FILE_HEADER"));
                 }
                 let bytes = chunk

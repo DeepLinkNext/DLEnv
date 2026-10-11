@@ -1,4 +1,5 @@
 //! File delivery for all attempts, independent of dataset, Agent and Backend.
+use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tonic::{Request, Status, transport::Channel};
@@ -24,7 +25,9 @@ pub async fn connect(endpoint: &str) -> Result<Client, Status> {
         .connect()
         .await
         .map_err(|_| Status::unavailable("SERVER_UNAVAILABLE"))?;
-    Ok(Client::new(channel))
+    Ok(Client::new(channel)
+        .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+        .accept_compressed(tonic::codec::CompressionEncoding::Gzip))
 }
 fn file_request(
     identity: &Value,
@@ -114,53 +117,83 @@ pub async fn upload_result_files(
     .await
     .map_err(|_| Status::internal("RESULT_FILE_LIST_FAILED"))?
     .map_err(status)?;
-    for reference in references {
-        let header = file_request(&report["result"], &report["lease"], &reference, &schema)?;
-        let (sender, receiver) = tokio::sync::mpsc::channel(2);
-        let path = root.clone();
-        let producer = tokio::task::spawn_blocking(move || -> Result<(), Status> {
-            use std::io::Read;
-            let files = LocalFileStore::open(&path).map_err(status)?;
-            let mut reader = files.open_reader(&reference).map_err(status)?;
-            sender
-                .blocking_send(pb::AttemptFileChunk {
-                    request: Some(header),
-                    data: None,
-                })
-                .map_err(|_| Status::cancelled("FILE_UPLOAD_CANCELLED"))?;
-            let mut bytes = vec![0; 256 * 1024];
-            loop {
-                let n = reader
-                    .read(&mut bytes)
-                    .map_err(|_| Status::internal("FILE_READ_FAILED"))?;
-                if n == 0 {
-                    break;
+    // Four streams per process retain the former aggregate transfer bound.
+    // Two files per attempt allow a single large result to use that capacity.
+    static TRANSFERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let mut transfers = stream::iter(references)
+        .map(|reference| {
+            let mut client = client.clone();
+            let root = root.clone();
+            let schema = schema.clone();
+            async move {
+                let _permit = TRANSFERS
+                    .acquire()
+                    .await
+                    .map_err(|_| Status::unavailable("FILE_TRANSFER_CLOSED"))?;
+                let header =
+                    file_request(&report["result"], &report["lease"], &reference, &schema)?;
+                let (sender, receiver) = tokio::sync::mpsc::channel(2);
+                let path = root.clone();
+                let producer = tokio::task::spawn_blocking(move || -> Result<(), Status> {
+                    use std::io::Read;
+                    let files = LocalFileStore::open(&path).map_err(status)?;
+                    let mut reader = files.open_reader(&reference).map_err(status)?;
+                    sender
+                        .blocking_send(pb::AttemptFileChunk {
+                            request: Some(header),
+                            data: None,
+                        })
+                        .map_err(|_| Status::cancelled("FILE_UPLOAD_CANCELLED"))?;
+                    let mut bytes = vec![0; 256 * 1024];
+                    loop {
+                        let n = reader
+                            .read(&mut bytes)
+                            .map_err(|_| Status::internal("FILE_READ_FAILED"))?;
+                        if n == 0 {
+                            break;
+                        }
+                        sender
+                            .blocking_send(pb::AttemptFileChunk {
+                                request: None,
+                                data: Some(bytes[..n].to_vec()),
+                            })
+                            .map_err(|_| Status::cancelled("FILE_UPLOAD_CANCELLED"))?;
+                    }
+                    Ok(())
+                });
+                let ack = tokio::time::timeout(
+                    Duration::from_secs(300),
+                    client.upload_result_file(request(
+                        tokio_stream::wrappers::ReceiverStream::new(receiver),
+                        worker_id,
+                    )),
+                )
+                .await
+                .map_err(|_| Status::deadline_exceeded("FILE_UPLOAD_TIMEOUT"))
+                .and_then(|result| result)
+                .map(|response| response.into_inner());
+                let produced = producer
+                    .await
+                    .map_err(|_| Status::internal("FILE_READ_FAILED"));
+                let ack = ack?;
+                produced??;
+                if ack.accepted != Some(true) {
+                    return Err(Status::failed_precondition("FILE_UPLOAD_NOT_ACCEPTED"));
                 }
-                sender
-                    .blocking_send(pb::AttemptFileChunk {
-                        request: None,
-                        data: Some(bytes[..n].to_vec()),
-                    })
-                    .map_err(|_| Status::cancelled("FILE_UPLOAD_CANCELLED"))?;
+                Ok::<_, Status>(())
             }
-            Ok(())
-        });
-        let ack = tokio::time::timeout(
-            Duration::from_secs(300),
-            client.upload_result_file(request(
-                tokio_stream::wrappers::ReceiverStream::new(receiver),
-                worker_id,
-            )),
-        )
-        .await
-        .map_err(|_| Status::deadline_exceeded("FILE_UPLOAD_TIMEOUT"))??
-        .into_inner();
-        producer
-            .await
-            .map_err(|_| Status::internal("FILE_READ_FAILED"))??;
-        if ack.accepted != Some(true) {
-            return Err(Status::failed_precondition("FILE_UPLOAD_NOT_ACCEPTED"));
+        })
+        .buffer_unordered(2);
+    // Drain every started transfer before returning a failure to the durable
+    // outbox, so an attempt never leaves detached uploads racing its retry.
+    let mut error = None;
+    while let Some(result) = transfers.next().await {
+        if let Err(failure) = result {
+            error.get_or_insert(failure);
         }
     }
-    Ok(())
+    match error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }

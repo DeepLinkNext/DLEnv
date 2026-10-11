@@ -21,6 +21,13 @@ fn ack() -> Response<pb::Ack> {
 
 #[derive(Clone)]
 pub struct ControlGrpc(pub Arc<ControlPlane>);
+impl ControlGrpc {
+    pub fn into_service(self) -> pb::control_plane_service_server::ControlPlaneServiceServer<Self> {
+        pb::control_plane_service_server::ControlPlaneServiceServer::new(self)
+            .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+            .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+    }
+}
 #[tonic::async_trait]
 impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
     type ReadInputFileStream = super::file_grpc::FileStream;

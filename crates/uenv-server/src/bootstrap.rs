@@ -157,9 +157,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .add_service(EpisodeGrpc::new(app).into_service())
                 .add_service(
-                    pb::control_plane_service_server::ControlPlaneServiceServer::new(ControlGrpc(
-                        control,
-                    )),
+                    ControlGrpc(control).into_service(),
                 )
                 .serve_with_shutdown(config.listen, async {
                     termination.await;

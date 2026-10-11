@@ -89,6 +89,38 @@ class SweSmithPublicationTests(unittest.TestCase):
                 self.assertNotIn('not-for-transport', str(raised.exception))
         workspace.export_file.assert_not_called()
 
+    def test_scoring_reset_preserves_editable_metadata_and_removes_untracked_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=root, stderr=subprocess.STDOUT)
+            git('init'); git('config', 'user.name', 'UEnv test'); git('config', 'user.email', 'test@invalid')
+            (root / '.gitignore').write_text('*.egg-info/\n')
+            (root / 'source.py').write_text('value = 1\n')
+            git('add', '.'); git('commit', '-m', 'fixture')
+            base = git('rev-parse', 'HEAD').decode().strip()
+            (root / 'example.egg-info').mkdir()
+            (root / 'example.egg-info/PKG-INFO').write_text('editable metadata')
+            (root / 'untracked').write_text('remove')
+            setup = [sys.executable, '-c', 'from pathlib import Path; assert Path("example.egg-info/PKG-INFO").is_file(); assert not Path("untracked").exists()']
+            data = {'base_commit': base, 'repo': 'swesmith/fixture'}
+            task_input = SimpleNamespace(model_dump=lambda: data, setup_argv=[setup])
+            plan = {'cwd': str(root), 'timeout_ms': 30000, 'setup_argv': [],
+                    'test_argv': [sys.executable, '-c', 'print("passed")']}
+            private = {'evaluation_plan': plan, 'test_patch': None, 'fail_to_pass': ['test'], 'pass_to_pass': []}
+            request = SimpleNamespace(task=SimpleNamespace(input=task_input),
+                                      private_data=SimpleNamespace(model_dump=lambda: private), final_answer=[])
+            def run(argv, timeout, *, cwd):
+                result = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout/1000)
+                return dict(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
+            workspace = SimpleNamespace(run=run, write_file=lambda *args: None)
+            with patch.object(scoring, 'scoring_base', return_value=base), patch(
+                    'swe_smith.official.profile', return_value=SimpleNamespace(_is_test_path=lambda *args: False)), patch(
+                    'swe_smith.official.grade', return_value={'success': True, 'tests_run': 1, 'tests_passed': 1, 'per_test': {}}):
+                result = scoring._run_swe(request, SimpleNamespace(), workspace, 'pytest')
+            self.assertEqual(result['status'], 'ok')
+            self.assertTrue(result['success'])
+
     def test_read_rows_filters_only_empty_and_uses_locked_versions(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

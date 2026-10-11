@@ -86,9 +86,12 @@ message WorkerDrainRequest {
 // First message: artifact_ref only. Remaining messages: data only.
 // The authenticated caller must transfer all bytes to gain submission access.
 message InputFileChunk {
-  option (message_rule) = "{\"description\":\"【功能：客户端上传任务输入文件】Bridge 先声明文件身份再分块上传；Server 校验完整字节后允许任务引用\",\"additionalProperties\":false,\"oneOf\":[{\"required\":[\"artifact_ref\"],\"not\":{\"required\":[\"data\"]}},{\"required\":[\"data\"],\"not\":{\"required\":[\"artifact_ref\"]}}]}";
+  option (message_rule) = "{\"description\":\"【功能：客户端上传任务输入文件】Bridge 先声明文件身份再分块上传；Server 校验完整字节后允许任务引用\",\"additionalProperties\":false,\"oneOf\":[{\"required\":[\"artifact_ref\"],\"not\":{\"required\":[\"data\"]}},{\"required\":[\"data\"],\"not\":{\"anyOf\":[{\"required\":[\"artifact_ref\"]},{\"required\":[\"check_existing\"]}]}}]}";
   optional ArtifactRef artifact_ref = 1 [(field_rule) = "{\"description\":\"【功能：客户端上传任务输入文件】Bridge 填写原文件引用；Server 校验完整内容后登记为可提交的输入文件\"}"];
   optional bytes data = 2 [(field_rule) = "{\"description\":\"【功能：客户端上传任务输入文件】后续消息中的原始字节，每块最多 256 KiB；不属于任务字段\"}"];
+  // A header-only check reuses this upload stage. The Server must verify both
+  // prior input-file registration and stored bytes before returning the ref.
+  optional bool check_existing = 3 [(field_rule) = "{\"description\":\"【功能：客户端上传任务输入文件】仅允许首条文件头；true 时只确认已登记且摘要完整的输入工件，不发送数据。缺失返回 INPUT_FILE_NOT_FOUND，由同一上传流程补传。\"}"];
 }
 
 message RunQuery {

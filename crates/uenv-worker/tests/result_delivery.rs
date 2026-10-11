@@ -9,7 +9,6 @@ use uenv_common::catalog::AgentToolProfile;
 use uenv_common::catalog::ComponentCatalog;
 use uenv_common::catalog::ComponentMetadata;
 use uenv_contracts::ContractSchema;
-use uenv_contracts::protocol as pb;
 use uenv_server::application::episode_service::EpisodeApplication;
 use uenv_server::infrastructure::sqlite_repository::SqliteEpisodeRepository as EpisodeRepository;
 
@@ -65,6 +64,7 @@ fn application(db: &Path) -> Arc<EpisodeApplication> {
                 tool: None,
 
                 requires_internet_access: false,
+                requires_scoring_internet_access: false,
                 supports_internet_access: false,
             })
             .unwrap();
@@ -238,9 +238,8 @@ async fn missing_result_file_does_not_block_other_reports() {
     let server = tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(
-                pb::control_plane_service_server::ControlPlaneServiceServer::new(
-                    uenv_server::interfaces::control_grpc::ControlGrpc(Arc::new(control)),
-                ),
+                uenv_server::interfaces::control_grpc::ControlGrpc(Arc::new(control))
+                    .into_service(),
             )
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
@@ -330,4 +329,89 @@ fn failure_cleanup_keeps_heartbeat_and_cancellation_responsive() {
     cancellation.unwrap();
     assert!(service.is_cancelled("episode-gsm8k").unwrap());
     assert_eq!(service.pending_reports().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn compressed_parallel_result_files_preserve_large_and_empty_content() {
+    use uenv_common::ports::FileStore;
+    use uenv_common::storage::LocalFileStore;
+    use uenv_worker::infrastructure::file_client;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("server.db");
+    let app = application(&db);
+    let now = 1_800_000_000_100;
+    let batch = fixture("batch_request");
+    app.submit(&batch, now).unwrap();
+    let registration = worker(&fixture("execution_plan"));
+    let dispatch = app
+        .dispatch(
+            batch["episodes"][0]["episode_id"].as_str().unwrap(),
+            &registration,
+            1,
+            now,
+            300000,
+        )
+        .unwrap();
+    let root = tmp.path().join("worker-files");
+    let mut files = LocalFileStore::open(&root).unwrap();
+    let payloads = [
+        vec![b'a'; 12 * 1024 * 1024],
+        vec![b'b'; 7 * 1024 * 1024],
+        vec![],
+    ];
+    let references: Vec<Value> = payloads
+        .iter()
+        .map(|bytes| files.put_bytes(bytes, "application/octet-stream").unwrap())
+        .collect();
+    let mut result = failed(&dispatch["plan"], now);
+    result["final_answer"] = json!(
+        references
+            .iter()
+            .map(|reference| json!({"kind":"artifact", "artifact":reference}))
+            .collect::<Vec<_>>()
+    );
+    let report = json!({"result":result,"lease":dispatch["lease"]});
+    let control = uenv_server::application::control_plane::ControlPlane::new(
+        app.clone(),
+        1,
+        uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(
+                uenv_server::interfaces::control_grpc::ControlGrpc(Arc::new(control))
+                    .into_service(),
+            )
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+    );
+    let mut client = file_client::connect(&format!("http://{address}"))
+        .await
+        .unwrap();
+    // Include replay: transfer completion remains idempotent before result ACK.
+    for _ in 0..2 {
+        file_client::upload_result_files(
+            &mut client,
+            "review-w1",
+            root.clone(),
+            &report,
+            app.schema.clone(),
+        )
+        .await
+        .unwrap();
+    }
+    app.accept_worker_result("review-w1", &report, now + 1)
+        .unwrap();
+    for (reference, expected) in references.iter().zip(&payloads) {
+        let query =
+            json!({"episode_id":result["episode_id"],"attempt_id":1,"artifact_ref":reference});
+        let mut reader = app.open_result_file_at(&query, now + 2).unwrap();
+        let mut actual = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut actual).unwrap();
+        assert_eq!(&actual, expected);
+    }
+    server.abort();
 }

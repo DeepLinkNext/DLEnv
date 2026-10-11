@@ -1,6 +1,7 @@
 """One preparation/submission path for YAML and Python callers."""
 
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 import random
 import time
 from urllib.parse import urlparse
@@ -171,6 +172,31 @@ class UEnvClient:
         from .management_client import RunManagementClient
         return RunManagementClient(self)
 
+    def _input_file_present(self, reference):
+        """The existing upload stage confirms registered, verified Server bytes."""
+        header = services_pb2.InputFileChunk(
+            artifact_ref=encode(reference, common_pb2.ArtifactRef, self.registry),
+            check_existing=True,
+        )
+        try:
+            result = _retry_capacity(
+                lambda timeout: self.stub.UploadInputFile(iter([header]), timeout=timeout),
+                "INPUT_UPLOAD_CAPACITY", self.rpc_timeout,
+            )
+        except grpc.RpcError as error:
+            if ((error.code() == grpc.StatusCode.NOT_FOUND
+                 and error.details() == "INPUT_FILE_NOT_FOUND")
+                    or (error.code() == grpc.StatusCode.FAILED_PRECONDITION
+                        and error.details() == "ARTIFACT_INTEGRITY_MISMATCH")):
+                # Older Servers ignore the optional check flag and reject the
+                # empty upload. Fall back to their unchanged byte upload path.
+                # Current Server corruption uses INPUT_FILE_INTEGRITY_MISMATCH.
+                return False
+            raise
+        if decode(result, self.registry) != reference:
+            raise ValueError("Input upload identity mismatch")
+        return True
+
     def upload_file(
         self, path, *, media_type="application/octet-stream", reference=None
     ):
@@ -197,6 +223,8 @@ class UEnvClient:
         self.registry.validate("ArtifactRef", expected)
         if expected["digest"] != digest or expected["size_bytes"] != size:
             raise ValueError("Input file integrity mismatch")
+        if self._input_file_present(expected):
+            return expected
 
         def chunks():
             yield services_pb2.InputFileChunk(
@@ -207,8 +235,9 @@ class UEnvClient:
                     yield services_pb2.InputFileChunk(data=chunk)
 
         actual = decode(
-            self.stub.UploadInputFile(
-                chunks(), timeout=self.rpc_timeout
+            _retry_capacity(
+                lambda timeout: self.stub.UploadInputFile(chunks(), timeout=timeout),
+                "INPUT_UPLOAD_CAPACITY", self.rpc_timeout,
             ),
             self.registry,
         )
@@ -335,9 +364,24 @@ class UEnvClient:
             for root in (episode["task"]["input"], episode.get("private_data")):
                 for reference in artifact_references(root):
                     references[tuple(sorted(reference.items()))] = reference
-        for reference in references.values():
+        def upload(reference):
+            hub._data_file_query(release["manifest"], reference)
+            if self._input_file_present(reference):
+                return
             with hub.cached_data_file(release["manifest"], reference) as path:
                 self.upload_file(path, reference=reference)
+        # Bound submitted work as well as threads. All dataset attachments use
+        # this same stage; failures are observed before preparation can return.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            pending = []
+            for reference in references.values():
+                pending.append(pool.submit(upload, reference))
+                if len(pending) == 4:
+                    for future in pending:
+                        future.result()
+                    pending.clear()
+            for future in pending:
+                future.result()
         return prepared
 
     def prepare_raw(

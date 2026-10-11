@@ -97,6 +97,119 @@ fn application(db: &Path) -> Arc<EpisodeApplication> {
 }
 
 #[tokio::test]
+async fn input_reuse_keeps_upload_integrity_and_input_provenance() {
+    use uenv_common::ports::FileStore;
+    use uenv_common::storage::LocalFileStore;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("input.db");
+    let app = application(&db);
+    let mut files = LocalFileStore::open(&db.with_extension("files")).unwrap();
+    let bytes = vec![b'x'; 2 * 1024 * 1024];
+    let reference = files.put_bytes(&bytes, "application/octet-stream").unwrap();
+    let artifact: pb::ArtifactRef =
+        wire::from_json("ArtifactRef", &reference, &app.schema).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = EpisodeGrpc::new(app);
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(service.into_service())
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let mut client =
+        pb::episode_service_client::EpisodeServiceClient::connect(format!("http://{address}"))
+            .await
+            .unwrap();
+    let header = |check| pb::InputFileChunk {
+        artifact_ref: Some(artifact.clone()),
+        data: None,
+        check_existing: check,
+    };
+    let data = |value| pb::InputFileChunk {
+        artifact_ref: None,
+        data: Some(value),
+        check_existing: None,
+    };
+    // A stored result/unregistered object is not an uploaded input.
+    let missing = client
+        .upload_input_file(tokio_stream::iter(vec![header(Some(true))]))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), tonic::Code::NotFound);
+    assert_eq!(missing.message(), "INPUT_FILE_NOT_FOUND");
+    let incomplete = client
+        .upload_input_file(tokio_stream::iter(vec![header(None)]))
+        .await
+        .unwrap_err();
+    assert_eq!(incomplete.message(), "ARTIFACT_INTEGRITY_MISMATCH");
+    let mut upload = vec![header(None)];
+    upload.extend(bytes.chunks(256 * 1024).map(|part| data(part.to_vec())));
+    let mut client_a = client.clone();
+    let mut client_b = client.clone();
+    let (a, b) = tokio::join!(
+        client_a.upload_input_file(tokio_stream::iter(upload.clone())),
+        client_b.upload_input_file(tokio_stream::iter(upload.clone())),
+    );
+    assert_eq!(a.unwrap().into_inner(), artifact);
+    assert_eq!(b.unwrap().into_inner(), artifact);
+    assert_eq!(
+        client
+            .upload_input_file(tokio_stream::iter(vec![header(Some(true))]))
+            .await
+            .unwrap()
+            .into_inner(),
+        artifact
+    );
+    let malformed = client
+        .upload_input_file(tokio_stream::iter(vec![header(Some(true)), data(vec![1])]))
+        .await
+        .unwrap_err();
+    assert_eq!(malformed.code(), tonic::Code::InvalidArgument);
+    // A normal upload still checks all bytes even if the object already exists.
+    let malformed = client
+        .upload_input_file(tokio_stream::iter(vec![header(None), data(vec![1])]))
+        .await
+        .unwrap_err();
+    assert_eq!(malformed.message(), "ARTIFACT_INTEGRITY_MISMATCH");
+    let digest = reference["digest"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("sha256:")
+        .unwrap();
+    let object = db
+        .with_extension("files")
+        .join("objects")
+        .join(&digest[..2])
+        .join(digest);
+    std::fs::remove_file(&object).unwrap();
+    assert_eq!(
+        client
+            .upload_input_file(tokio_stream::iter(vec![header(Some(true))]))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+    assert_eq!(
+        client
+            .upload_input_file(tokio_stream::iter(upload))
+            .await
+            .unwrap()
+            .into_inner(),
+        artifact
+    );
+    std::fs::write(&object, b"corrupted").unwrap();
+    let corrupt = client
+        .upload_input_file(tokio_stream::iter(vec![header(Some(true))]))
+        .await
+        .unwrap_err();
+    assert_eq!(corrupt.message(), "INPUT_FILE_INTEGRITY_MISMATCH");
+    server.abort();
+}
+
+#[tokio::test]
 async fn grpc_without_credentials_is_idempotent_and_cancellation_is_durable() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("episodes.db");
@@ -292,11 +405,7 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
     let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(episode_service)
-            .add_service(
-                pb::control_plane_service_server::ControlPlaneServiceServer::new(ControlGrpc(
-                    Arc::new(plane),
-                )),
-            )
+            .add_service(ControlGrpc(Arc::new(plane)).into_service())
             .serve_with_incoming_shutdown(
                 tokio_stream::wrappers::TcpListenerStream::new(listener),
                 async {
@@ -523,7 +632,7 @@ async fn worker_registers_without_preprovisioned_credentials() {
     let rpc = ControlGrpc(plane.clone());
     let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
-            .add_service(pb::control_plane_service_server::ControlPlaneServiceServer::new(rpc))
+            .add_service(rpc.into_service())
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
             .await
             .unwrap();

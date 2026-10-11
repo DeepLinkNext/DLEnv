@@ -86,3 +86,23 @@ class ValidationContextTests(unittest.TestCase):
         self.registry.validate('ArtifactRef', self.ref)
         self.registry.bound_schema()['$defs']['ArtifactRef'] = False
         self.registry.validate('ArtifactRef', self.ref)
+
+    def test_typed_config_selects_registered_schema_without_relaxing_shape(self):
+        identifiers = ['https://example.invalid/text', 'https://example.invalid/number']
+        self.registry.register({'$id': identifiers[0], 'type': 'object',
+                                'properties': {'text': {'type': 'string'}},
+                                'required': ['text'], 'additionalProperties': False})
+        self.registry.register({'$id': identifiers[1], 'type': 'integer', 'minimum': 1})
+        for good in ({'schema_ref': identifiers[0], 'data': {'text': 'ok'}},
+                     {'schema_ref': identifiers[1], 'data': 1}):
+            self.registry.validate('TypedConfig', good)
+        invalid = [None, [], {}, {'schema_ref': identifiers[0]},
+                   {'data': 1}, {'schema_ref': 'missing', 'data': 1},
+                   {'schema_ref': [], 'data': 1},
+                   {'schema_ref': identifiers[0], 'data': 1},
+                   {'schema_ref': identifiers[0], 'data': {'text': 'ok', 'extra': 1}},
+                   {'schema_ref': identifiers[1], 'data': 0},
+                   {'schema_ref': identifiers[1], 'data': 1, 'extra': True}]
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                self.registry.validate('TypedConfig', value)
