@@ -1,5 +1,7 @@
 """SWE-Smith 官方仓库配置；仅数据集包依赖它，公共调度路径不识别仓库。"""
 from functools import lru_cache
+import re
+import shlex
 
 
 @lru_cache(maxsize=512)
@@ -26,7 +28,24 @@ def installation_argv(repo):
     prefix = 'set -e\n'
     if isinstance(repository, PythonProfile):
         prefix += 'source /opt/miniconda3/bin/activate testbed\n'
-    return [['bash', '-lc', prefix + '\n'.join(commands)]]
+    return [['bash', '-lc', prefix + '\n'.join(_installation_command(cmd) for cmd in commands)]]
+
+
+def _installation_command(command):
+    # Profiles also run when rebuilding an image's copied checkout. A remote
+    # created during image construction must converge to the same profile URL.
+    if not re.fullmatch(r"git remote add [^\n]+", command):
+        return command
+    arguments = shlex.split(command)
+    if (len(arguments) != 5 or arguments[:3] != ['git', 'remote', 'add']
+            or not re.fullmatch(r'[A-Za-z0-9_.-]+', arguments[3])
+            or not arguments[4].startswith('https://')):
+        return command
+    name, url = map(shlex.quote, arguments[3:])
+    return (f'if git remote get-url -- {name} >/dev/null 2>&1; then '
+            f'git remote set-url -- {name} {url}; else '
+            f'git remote add -- {name} {url}; fi')
+
 
 
 def test_command(row):
