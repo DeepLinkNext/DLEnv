@@ -1,7 +1,7 @@
 """OpenHands SDK 1.15 integration: real Conversation and original executors.
 
-Agent._initialize and the narrow alias-collision _get_action_event hook are
-version-pinned and covered by real-session tests. The original loop remains in use.
+Agent._initialize, alias validation and step event ordering are version-pinned
+and covered by real-session tests. The original loop remains in use.
 Defaults, extra LLMs and parallel execution are disabled.
 The Worker retains the sole generation/tool budget and event writer.
 """
@@ -295,6 +295,35 @@ class OpenHandsIntegration:
                 from pathlib import Path
 
                 return str(Path(inspect.getfile(Agent)).parent / "prompts")
+
+            def step(self, conversation, on_event, on_token=None):
+                from openhands.sdk.event import ActionEvent, AgentErrorEvent
+
+                # SDK 1.15 emits validation feedback between ActionEvents from
+                # one response. Keep those calls contiguous so its serializer
+                # retains the original assistant message and append-only history.
+                # Validation and execution still belong to the original SDK loop.
+                feedback = []
+
+                def flush_feedback():
+                    pending = feedback[:]
+                    feedback.clear()
+                    for event in pending:
+                        on_event(event)
+
+                def ordered_event(event):
+                    if isinstance(event, AgentErrorEvent):
+                        feedback.append(event)
+                    else:
+                        if not isinstance(event, ActionEvent):
+                            flush_feedback()
+                        on_event(event)
+
+                try:
+                    return super().step(conversation, ordered_event, on_token)
+                finally:
+                    # Also retain feedback when every proposed call is invalid.
+                    flush_feedback()
 
             def _get_action_event(
                 self, tool_call, conversation, llm_response_id, on_event,
