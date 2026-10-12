@@ -22,16 +22,24 @@ def installation_argv(repo):
     # Other pinned profiles keep their own test command and image dependencies.
     commands = getattr(repository, "install_cmds", [])
     if repo == "swesmith/pydantic__pydantic.acb0f10f":
-        # The pinned image already contains uv and the OS dependencies. Its
-        # Makefile install target also installs developer Git hooks, which
-        # require unrelated network access and cannot run as the task user.
-        # Keep the exact frozen dependency sync used by that target; tests
-        # still run through the official uv command and unchanged lockfile.
-        commands = ["/root/.local/bin/uv sync --frozen --group all --all-extras"]
+        # OS dependencies belong to the pinned image. Its uv installation is
+        # inside root's private home, so bootstrap the tested version once in
+        # this task's writable home. Keep the Makefile's frozen dependency sync
+        # without developer Git hooks or privileged image-build commands.
+        commands = [
+            'if ! "$HOME/.local/bin/uv" --version >/dev/null 2>&1; then pipx install uv==0.13.0; fi',
+            '"$HOME/.local/bin/uv" sync --frozen --group all --all-extras',
+        ]
     if commands == []:
         return []
     if not isinstance(commands, list) or any(not isinstance(cmd, str) or not cmd.strip() for cmd in commands):
         raise ValueError('SWE_SMITH_INVALID_INSTALL_COMMANDS')
+    # These exact profile steps built the pinned image; checkout reinstallation
+    # runs as the task user and reuses those system packages.
+    commands = [cmd for cmd in commands
+                if not re.fullmatch(r"apt-get update && apt-get install [A-Za-z0-9_.+ =-]+", cmd)]
+    if not commands:
+        return []
     prefix = 'set -e\n'
     if isinstance(repository, PythonProfile):
         prefix += 'source /opt/miniconda3/bin/activate testbed\n'
@@ -39,6 +47,11 @@ def installation_argv(repo):
 
 
 def _installation_command(command):
+    # Pinned Scrapy setup excludes these tests during image construction.
+    # Preparation repeats in fresh and restored scoring trees, where the
+    # same excluded path may already be absent. Keep that exact exclusion.
+    if re.fullmatch(r"rm tests/[A-Za-z0-9_/.-]+\.py", command):
+        return shlex.join(["rm", "-f", "--", shlex.split(command)[1]])
     if re.fullmatch(r"git fetch [A-Za-z0-9_. -]+", command):
         from .repository import git_fetch_argv
         return shlex.join(git_fetch_argv(shlex.split(command)[1:]))
@@ -60,6 +73,10 @@ def _installation_command(command):
 
 def test_command(row):
     command, _ = profile(row['repo']).get_test_cmd(row)
+    if row['repo'] == "swesmith/pydantic__pydantic.acb0f10f":
+        # Same official runner and pytest flags; only relocate its executable
+        # from root's private installation to the task-local pinned uv above.
+        command = command.replace("/root/.local/bin/uv", '"$HOME/.local/bin/uv"', 1)
     # 官方 Mypy 配置以 -k 结尾，但源样本没有该配置期待的 PR test_patch。
     # 不构造虚假 PR；去掉空选择器后运行完整测试套件，仍核对全部目标测试。
     if command.rstrip().endswith(' -k'):
