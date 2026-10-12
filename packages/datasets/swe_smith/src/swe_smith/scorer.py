@@ -65,12 +65,13 @@ def _run_swe(request, scorer, sandbox, parser):
             return _error(str(error), logs)
         if (
             run(git + ["reset", "--hard", base])["exit_code"]
-            or run(git + ["clean", "-fd"])["exit_code"]
+            or run(git + ["clean", "-fd", "-e", "*.egg-info"])["exit_code"]
         ):
             return _error("TEST_EXECUTION_REPOSITORY_RESET_FAILED", logs)
         # This is a fresh scorer workspace, never the agent's working tree.
-        # Preserve ignored image build dependencies and editable-install metadata,
-        # as prepare_repository does; deleting egg-info leaves stale user egg-links
+        # Preserve ignored image build dependencies and explicitly exclude editable
+        # metadata, which is not ignored by every repository. Deleting egg-info
+        # leaves stale user egg-links
         # that make the next install fail against the read-only /testbed package.
         # Official scoring restores the parent that still contains hidden tests.
         # Its checkout has changed, so reapply the public setup for that tree.

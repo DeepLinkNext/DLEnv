@@ -51,3 +51,5 @@ python -m swe_smith.prepare_source data/*.parquet \
 Git 获取使用 HTTP/1.1，并最多尝试三次；最终失败仍作为基础设施错误退出，不改变提交或评分规则。
 仓库准备命令失败时，评分结果的 evidence 会保留 `repository-preparation-error.json`，包含退出码、命令及有长度限制的脱敏输出。
 评分测试准备失败时同样保留已有 `score-report.json`。通过 `uenv export --attachments` 获取这些证据；评分失败不等同于 reward 0。
+
+从 1.0.14 起，评分器恢复隐藏测试时的 Git 清理显式保留 `*.egg-info`，避免仓库未忽略该目录时，删除当前工作区的 editable 安装元数据，导致再次安装与镜像 `/testbed` 中的包冲突。其他未跟踪文件仍清理，官方测试和评分规则保持不变。
