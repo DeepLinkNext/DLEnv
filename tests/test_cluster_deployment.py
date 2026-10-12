@@ -52,6 +52,76 @@ class ClusterTests(unittest.TestCase):
         path.write_text(yaml.safe_dump(raw or self.raw), encoding="utf-8")
         return load_cluster(path, ROOT)
 
+    def test_systemd_slice_is_node_scoped_and_transported(self):
+        raw = deepcopy(self.raw)
+        raw["tls"]["mode"] = "disabled"
+        raw["hosts"]["server"]["systemd_slice"] = "benchmark.slice"
+        cluster = self.load(raw)
+        node = next(n for n in cluster.nodes if n.name == "server")
+        self.assertEqual(node.systemd_slice, "benchmark.slice")
+        self.assertIsNone(next(n for n in cluster.nodes if n.name == "hub").systemd_slice)
+        archive = self.folder / "slice-release.tar.gz"
+        archive.write_bytes(b"test archive")
+        client = Mock()
+        client.run.return_value = cluster_entry.file_digest(archive)
+        cluster_entry.upload_node(client, node, "/stage", cluster, archive, self.folder)
+        info = json.loads((self.folder / "node.json").read_text())
+        self.assertEqual(info["systemd_slice"], "benchmark.slice")
+
+    def test_systemd_slice_rejects_paths_and_unit_directive_injection(self):
+        for value in (None, 1, "", "/benchmark.slice", "../benchmark.slice",
+                      "benchmark.service", "a.slice\nMemoryMax=infinity", "a.slice\0", "a"*250+".slice"):
+            raw = deepcopy(self.raw)
+            raw["hosts"]["server"]["systemd_slice"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "systemd_slice"):
+                self.load(raw)
+
+    def test_installed_systemd_slice_cannot_silently_change(self):
+        self.execute_fixture()
+        raw = yaml.safe_load((self.folder / "custom-topology.yaml").read_text())
+        raw["hosts"]["server"]["systemd_slice"] = "benchmark.slice"
+        with self.assertRaisesRegex(ValueError, "systemd_slice.*installation setting"):
+            self.execute_fixture(raw=raw)
+
+    def test_all_role_units_use_the_declared_slice_and_default_is_unchanged(self):
+        settings = {"name": "slice-test", "roles": ["hub", "server", "worker"],
+                    "systemd_slice": "benchmark.slice"}
+        with patch.object(deploy, "control_resources", return_value={}):
+            units = deploy.render_units(self.folder, ROOT, self.folder, settings, {})
+            self.assertEqual(len(units), 3)
+            for text in units.values():
+                self.assertEqual(text.count("\nSlice=benchmark.slice\n"), 1)
+            del settings["systemd_slice"]
+            default = deploy.render_units(self.folder, ROOT, self.folder, settings, {})
+            self.assertTrue(all("\nSlice=" not in text for text in default.values()))
+
+    def test_worker_runtime_probe_uses_the_same_node_slice(self):
+        for selected_slice in (None, "benchmark.slice"):
+            generation = self.folder / (selected_slice or "default")
+            generation.mkdir()
+            settings = {"name": "slice-test"}
+            if selected_slice:
+                settings["systemd_slice"] = selected_slice
+            with patch.object(deploy, "load_configurations", return_value=({"worker": {
+                    "runtime": {"session_directory": "state/worker/sessions"}}}, {})), \
+                 patch.object(deploy, "probe_configuration", return_value="{}"), \
+                 patch.object(deploy, "control_resources", return_value={}), \
+                 patch.object(deploy, "run", return_value=Mock(stdout="{}")) as run:
+                deploy.prepare_worker(self.folder, ROOT, generation, settings)
+            command = run.call_args.args[0]
+            if selected_slice:
+                self.assertEqual(command[command.index("--slice")+1], selected_slice)
+            else:
+                self.assertNotIn("--slice", command)
+
+    def test_external_service_overrides_remain_rejected(self):
+        unit = "uenv-test-server.service"
+        result = Mock(stdout="FragmentPath="+str(deploy.UNIT_DIRECTORY/unit)+
+                      "\nDropInPaths=/run/systemd/system/uenv-test-.service.d/isolation.conf\n")
+        with patch.object(deploy.subprocess, "run", return_value=result), \
+             self.assertRaisesRegex(ValueError, "external unit or override"):
+            deploy.check_unit_origin(unit)
+
     def test_explicit_staging_directory_keeps_realpath_check(self):
         raw = deepcopy(self.raw)
         raw['hosts']['server']['staging_directory'] = '/data/yanziyi/staging'
@@ -266,7 +336,7 @@ class ClusterTests(unittest.TestCase):
         node = cluster.nodes[0]
         directory = self.folder / "node-config"
         directory.mkdir()
-        (directory / "node.json").write_text(json.dumps({"endpoints": {"server": cluster.endpoint("server")}, "client": {role: cluster.endpoint(role) for role in ("server", "hub")}, "publish_client_command": False}))
+        (directory / "node.json").write_text(json.dumps({"endpoints": {"server": cluster.endpoint("server")}, "client": {role: cluster.endpoint(role) for role in ("server", "hub")}, "publish_client_command": False, "systemd_slice": "benchmark.slice"}))
         command = cluster_entry.node_command(node, "/stage", cluster, plan=True)
         args = command[2:]
         args[args.index("--prefix") + 1] = str(self.folder / "installed")
@@ -281,6 +351,7 @@ class ClusterTests(unittest.TestCase):
             installer_cli.main(args)
         preflight.assert_called_once()
         self.assertIs(preflight.call_args.args[2]["publish_client_command"], False)
+        self.assertEqual(preflight.call_args.args[2]["systemd_slice"], "benchmark.slice")
 
     def test_invalid_topologies_fail_before_remote_operations(self):
         bad = []

@@ -23,6 +23,14 @@ def identifier(value):
     return value
 
 
+def systemd_slice(value):
+    """Validate one systemd unit name, never a path or arbitrary directive."""
+    if (not isinstance(value, str) or len(value) > 255
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.slice", value)):
+        raise ValueError("systemd_slice must name one systemd .slice unit")
+    return value
+
+
 def absolute(base, value):
     return (base / value).resolve(strict=True)
 
@@ -43,6 +51,7 @@ class Node:
     configs: dict
     publish_client_command: bool = True
     staging_directory: str | None = None
+    systemd_slice: str | None = None
 
 
 @dataclass
@@ -125,9 +134,10 @@ def load_cluster(path, release_root):
         identifier(key)
         row = mapping(
             row,
-            ["address", "connection", "ssh", "install_dir", "configs", "publish_client_command", "staging_directory"],
+            ["address", "connection", "ssh", "install_dir", "configs", "publish_client_command", "staging_directory", "systemd_slice"],
             key,
         )
+        selected_slice = systemd_slice(row["systemd_slice"]) if "systemd_slice" in row else None
         publish_client_command = row.get("publish_client_command", True)
         if type(publish_client_command) is not bool:
             raise ValueError(f"hosts.{key}.publish_client_command must be a boolean")
@@ -225,6 +235,7 @@ def load_cluster(path, release_root):
                 configs,
                 publish_client_command,
                 staging_directory,
+                selected_slice,
             )
         )
     external = raw.get("external_hub")

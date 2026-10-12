@@ -26,6 +26,7 @@ from deploy.installer.state import read, atomic, write_json, safe_home, deployme
 from deploy.installer.configuration import configuration_changes
 from deploy.installer.release import release_directory, validate_release, main as install_program
 from deploy.installer.release_files import file_digest, payload_files
+from deploy.installer.topology import systemd_slice
 
 ROOT = Path(__file__).resolve().parents[2]
 UNIT_DIRECTORY = Path("/etc/systemd/system")
@@ -85,6 +86,11 @@ def preflight(source, home, settings, state=None, action="install"):
         raise ValueError("Unsupported deployment resource format")
     if not Path("/run/systemd/system").is_dir():
         raise ValueError("Full deployment requires systemd as the host service manager")
+    if settings.get("systemd_slice") is not None:
+        selected_slice = systemd_slice(settings["systemd_slice"])
+        result = run(["systemctl", "show", selected_slice, "--property=LoadState", "--value"], capture_output=True, text=True)
+        if result.stdout.strip() != "loaded":
+            raise ValueError(f"Configured systemd slice is not installed: {selected_slice}")
     worker_enabled = "worker" in roles_for(settings)
     if worker_enabled:
         controllers = Path("/sys/fs/cgroup/cgroup.controllers").read_text().split()
@@ -476,6 +482,8 @@ def render_units(home, release, generation, settings, identities):
             text = text.replace("--config " + str(home / "config/worker.yaml"),
                 "--config " + str(home / "config/worker.yaml") + " --delegate-cgroup '" + json.dumps(control_resources(release, settings), separators=(',', ':')) + "'")
             text = text.replace("[Service]", "[Service]\nDelegate=cpu memory pids")
+        if settings.get("systemd_slice") is not None:
+            text = text.replace("[Service]", "[Service]\nSlice=" + systemd_slice(settings["systemd_slice"]))
         text = text.replace("[Service]", "[Service]\nEnvironment=UENV_INSTALL_ROOT=" + str(home))
         if settings.get("cluster") and (generation / "tls" / role / "ca.crt").is_file():
             text = text.replace("[Service]", "[Service]\nEnvironment=UENV_CA_CERT=" + str(generation / "tls" / role / "ca.crt"))
@@ -668,8 +676,12 @@ def prepare_worker(home, release, generation, settings):
     worker_settings = load_configurations(release, settings)[0]["worker"]
     owned_path(home, worker_settings["runtime"]["session_directory"], "state/worker").mkdir(mode=0o700, parents=True, exist_ok=True)
     probe_unit = f"uenv-{settings['name']}-probe-{secrets.token_hex(4)}"
+    slice_arguments = []
+    if settings.get("systemd_slice") is not None:
+        slice_arguments = ["--slice", systemd_slice(settings["systemd_slice"])]
     try:
         probe = run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit", probe_unit,
+            *slice_arguments,
             "--property=Delegate=cpu memory pids", "--setenv=UENV_INSTALL_ROOT=" + str(home), release / "bin/uenv-worker", "--config", "-",
             "--delegate-cgroup", json.dumps(control_resources(release, settings)), "--probe-runtime"], input=probe_configuration(home, release, generation, settings), text=True, capture_output=True, timeout=worker_startup_timeout(settings))
     except BaseException as error:
@@ -1205,6 +1217,8 @@ def execute(args):
             settings["endpoints"] = node_info["endpoints"]
             settings["client"] = node_info["client"]
             settings["publish_client_command"] = node_info.get("publish_client_command", True)
+            if "systemd_slice" in node_info:
+                settings["systemd_slice"] = systemd_slice(node_info["systemd_slice"])
             if type(settings["publish_client_command"]) is not bool:
                 raise ValueError("publish_client_command must be a boolean")
     if "hub" not in roles_for(settings) and not settings["hub_endpoint"]:
@@ -1381,6 +1395,7 @@ def inspect_installed(home):
     check_configuration(state)
     result = {"step": state.get("current_step"), "release": file_digest(release / "SHA256SUMS"),
               "publish_client_command": state["settings"].get("publish_client_command", True),
+              "systemd_slice": state["settings"].get("systemd_slice"),
               "configs": content(release, "configurations", {"directory": str(home / "config"),
                                                            "roles": list(state["units"])})}
     if result["step"] == "complete":
