@@ -30,6 +30,14 @@ def installation_argv(repo):
             'if ! "$HOME/.local/bin/uv" --version >/dev/null 2>&1; then pipx install uv==0.13.0; fi',
             '"$HOME/.local/bin/uv" sync --frozen --group all --all-extras',
         ]
+    if repo == "swesmith/facebookresearch__hydra.0f03eb60":
+        # Hydra's setup.py imports pkg_resources. Reuse the fixed image's
+        # setuptools 75.8.0 instead of resolving an incompatible build backend
+        # in pip's temporary environment. Install the actual copied checkout.
+        commands = [
+            "pip install --no-build-isolation -e ." if cmd == "pip install -e ." else cmd
+            for cmd in commands
+        ]
     if commands == []:
         return []
     if not isinstance(commands, list) or any(not isinstance(cmd, str) or not cmd.strip() for cmd in commands):

@@ -49,3 +49,9 @@ def test_official_test_exclusion_is_repeatable(tmp_path):
     for _ in range(2):
         subprocess.run(["bash", "-ec", command], cwd=tmp_path, check=True)
     assert not path.exists()
+
+
+def test_hydra_checkout_uses_fixed_image_build_dependencies():
+    from swe_smith.official import installation_argv
+    commands = installation_argv("swesmith/facebookresearch__hydra.0f03eb60")
+    assert commands == [["bash", "-lc", "set -e\nsource /opt/miniconda3/bin/activate testbed\npip install --no-build-isolation -e ."]]
