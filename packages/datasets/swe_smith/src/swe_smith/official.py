@@ -21,6 +21,13 @@ def installation_argv(repo):
     # install_cmds is a PythonProfile extension, not a RepoProfile field.
     # Other pinned profiles keep their own test command and image dependencies.
     commands = getattr(repository, "install_cmds", [])
+    if repo == "swesmith/pydantic__pydantic.acb0f10f":
+        # The pinned image already contains uv and the OS dependencies. Its
+        # Makefile install target also installs developer Git hooks, which
+        # require unrelated network access and cannot run as the task user.
+        # Keep the exact frozen dependency sync used by that target; tests
+        # still run through the official uv command and unchanged lockfile.
+        commands = ["/root/.local/bin/uv sync --frozen --group all --all-extras"]
     if commands == []:
         return []
     if not isinstance(commands, list) or any(not isinstance(cmd, str) or not cmd.strip() for cmd in commands):

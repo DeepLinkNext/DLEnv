@@ -25,3 +25,9 @@ def test_remote_setup_does_not_hide_git_errors(tmp_path):
 @pytest.mark.parametrize("command", ["python -m pip install -e .", "git remote add upstream https://example.invalid/repo.git && false", "git fetch upstream --tags && false"])
 def test_other_installation_commands_are_preserved(command):
     assert _installation_command(command) == command
+
+
+def test_pydantic_checkout_sync_uses_image_tools_without_developer_hooks():
+    from swe_smith.official import installation_argv
+    commands = installation_argv("swesmith/pydantic__pydantic.acb0f10f")
+    assert commands == [["bash", "-lc", "set -e\nsource /opt/miniconda3/bin/activate testbed\n/root/.local/bin/uv sync --frozen --group all --all-extras"]]
