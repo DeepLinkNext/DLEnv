@@ -428,6 +428,58 @@ class DeploymentBoundaries(unittest.TestCase):
         deploy.write_json(home / "deployment-state.json", state)
         return source, home, units, settings, state, release
 
+    def test_cluster_reinstall_from_formal_retired_journal_prepares_new_generation(self):
+        for retired_step in ("complete", "prepared"):
+            with self.subTest(retired_step=retired_step), tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+                source, home, units, settings, state, release = self.upgrade_fixture(Path(temporary))
+                state.update(format=1, home=str(home), current_step=retired_step,
+                             worker_prepared=True, completed={"runtime": True})
+                deploy.write_json(home / "deployment-state.json", state)
+                stack.enter_context(patch.object(deploy.os, "geteuid", return_value=0))
+                stack.enter_context(patch.object(deploy, "UNIT_DIRECTORY", units))
+                stack.enter_context(patch.object(deploy, "check_unit_origin"))
+                stop = stack.enter_context(patch.object(deploy, "quiesce"))
+                stack.enter_context(patch.object(deploy, "backup_state", return_value="retained-backup"))
+                stack.enter_context(patch.object(deploy, "relocate_uninstaller"))
+                def remove(home, current, *, inspect_only=False):
+                    if not inspect_only:
+                        (home / "current").unlink(missing_ok=True)
+                stack.enter_context(patch.object(deploy, "remove_owned_programs", side_effect=remove))
+                stack.enter_context(patch.object(deploy, "run", return_value=SimpleNamespace(stdout='{}')))
+                installer_cli.main(["--prefix", str(home), "--action", "uninstall", "--yes"])
+                retired = deploy.read(home / "deployment-state.json")
+                self.assertIsNone(retired["active"])
+                self.assertTrue(retired["uninstalled"])
+                self.assertEqual(retired["unit_hashes"], {})
+                self.assertEqual(retired["current_step"], retired_step)
+                self.assertFalse((home / "current").exists())
+                stack.enter_context(patch.object(deploy, "build_configuration"))
+                stack.enter_context(patch.object(deploy, "load_configurations", return_value=({"worker": {"components": {}, "runtime": {}}}, {})))
+                stack.enter_context(patch.object(deploy, "render_units", return_value={"uenv-test-worker.service": "new owned service"}))
+                deploy.deploy(source, home, settings, retired, "install", prepare_only=True)
+                self.assertEqual(retired["active"]["release"], str(release))
+                self.assertEqual(retired["current_step"], "prepared")
+                self.assertFalse(retired["worker_prepared"])
+                self.assertNotIn("uninstalled", retired)
+                self.assertEqual((home / "current").resolve(), release)
+                prepared = stack.enter_context(patch.object(deploy, "prepare_worker"))
+                stack.enter_context(patch.object(deploy, "content", return_value={"worker": {"components": {}}}))
+                stack.enter_context(patch.object(deploy, "wait_for", side_effect=lambda check, **kw: check()))
+                stack.enter_context(patch.object(deploy, "check_roles", return_value={}))
+                stack.enter_context(patch.object(deploy, "check_services", return_value={"services": "passed"}))
+                deploy.activate_role(home, retired, "worker")
+                prepared.assert_called_once()
+                deploy.activate_role(home, retired, "complete")
+                self.assertEqual(retired["current_step"], "complete")
+                self.assertTrue(retired["worker_prepared"])
+                # The reinstalled instance must remain maintainable, rather than
+                # being mistaken for the earlier already-uninstalled instance.
+                installer_cli.main(["--prefix", str(home), "--action", "uninstall", "--yes"])
+                again = deploy.read(home / "deployment-state.json")
+                self.assertIsNone(again["active"])
+                self.assertTrue(again["uninstalled"])
+                self.assertEqual(stop.call_count, 2)
+
     def test_rejected_install_never_mutates_state_or_installs_on_retry(self):
         with tempfile.TemporaryDirectory() as temporary:
             source, home, units, settings, state, release = self.upgrade_fixture(Path(temporary))

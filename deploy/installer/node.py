@@ -705,7 +705,7 @@ def deploy(source, home, settings, state, action, *, prepare_only=False):
         check_configuration(state)
     state_path = home / "deployment-state.json"
 
-    if prepare_only and state.get("current_step") in {"prepared", "complete"} and state.get("active", {}).get("release") == str(release):
+    if prepare_only and state.get("current_step") in {"prepared", "complete"} and (state.get("active") or {}).get("release") == str(release):
         if state["active"]["settings"] != settings:
             raise ValueError("Prepared node configuration changed; explicit maintenance required")
         check_configuration(state)
@@ -792,6 +792,10 @@ def deploy(source, home, settings, state, action, *, prepare_only=False):
         write_json(state_path, state)
         if prepare_only:
             run(["systemctl", "daemon-reload"])
+            # Preparation belongs to this generation, including after uninstall.
+            state["worker_prepared"] = False
+            state.pop("uninstalled", None)
+            state.pop("failure", None)
             state["current_step"] = "prepared"
             write_json(state_path, state)
             return
