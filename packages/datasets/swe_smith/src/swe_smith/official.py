@@ -32,6 +32,9 @@ def installation_argv(repo):
 
 
 def _installation_command(command):
+    if re.fullmatch(r"git fetch [A-Za-z0-9_. -]+", command):
+        from .repository import git_fetch_argv
+        return shlex.join(git_fetch_argv(shlex.split(command)[1:]))
     # Profiles also run when rebuilding an image's copied checkout. A remote
     # created during image construction must converge to the same profile URL.
     if not re.fullmatch(r"git remote add [^\n]+", command):

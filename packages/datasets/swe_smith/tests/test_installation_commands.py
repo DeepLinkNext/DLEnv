@@ -22,6 +22,6 @@ def test_remote_setup_does_not_hide_git_errors(tmp_path):
     assert subprocess.run(["bash", "-ec", command], cwd=tmp_path, capture_output=True).returncode != 0
 
 
-@pytest.mark.parametrize("command", ["python -m pip install -e .", "git fetch upstream --tags", "git remote add upstream https://example.invalid/repo.git && false"])
+@pytest.mark.parametrize("command", ["python -m pip install -e .", "git remote add upstream https://example.invalid/repo.git && false", "git fetch upstream --tags && false"])
 def test_other_installation_commands_are_preserved(command):
     assert _installation_command(command) == command

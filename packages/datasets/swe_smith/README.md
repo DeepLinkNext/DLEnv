@@ -44,3 +44,10 @@ python -m swe_smith.prepare_source data/*.parquet \
 从 1.0.5 起，初始说明同时明确工具提交模式：有文件编辑与 Git 导出工具时，以真实工作区变更生成补丁附件；无工具时仍接受直接 unified diff。PlainAgent 的 `final_answer_tool` 指向所选导出工具，使工具产物成为最终答案；模型生成与工具记录分别保留。评分器没有新增格式修补或宽松评分逻辑。配置见 `examples/datasets/swe_smith/train.yaml`。
 
 从 1.0.9 起，准备流程将 `install_cmds` 作为官方 profile 的可选扩展读取。Python 仓库仍按原配置重新安装当前工作区；没有该字段的 Go 和 JavaScript profile 不额外生成 Python 安装命令，保留其固定镜像依赖、官方测试命令和原评分规则。显式提供但格式非法的安装命令仍拒绝准备。旧数据版本不改写；完整数据需按原数据集 ID 重新准备并发布版本。
+
+
+## 仓库准备与失败诊断
+
+Git 获取使用 HTTP/1.1，并最多尝试三次；最终失败仍作为基础设施错误退出，不改变提交或评分规则。
+仓库准备命令失败时，评分结果的 evidence 会保留 `repository-preparation-error.json`，包含退出码、命令及有长度限制的脱敏输出。
+评分测试准备失败时同样保留已有 `score-report.json`。通过 `uenv export --attachments` 获取这些证据；评分失败不等同于 reward 0。

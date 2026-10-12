@@ -2,6 +2,7 @@
 import json
 from importlib.resources import files
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,12 +11,43 @@ from pathlib import Path
 from uuid import uuid4
 
 
+def git_fetch_argv(arguments):
+    """Bound retries to Git transport; retain the final nonzero status."""
+    command = shlex.join(["git", "-c", "http.version=HTTP/1.1", *arguments])
+    script = (
+        'for uenv_fetch_attempt in 1 2 3; do\n'
+        f'  if {command}; then exit 0; else uenv_fetch_status=$?; fi\n'
+        '  if [ "$uenv_fetch_attempt" -lt 3 ]; then sleep "$((uenv_fetch_attempt * 2))"; fi\n'
+        'done\nexit "$uenv_fetch_status"'
+    )
+    return ["bash", "-c", script]
+
+
+def _diagnostic_text(value):
+    text = value.decode(errors="replace") if isinstance(value, bytes) else str(value)
+    text = re.sub(r"(https?://)[^\s/@]+(?::[^\s/@]*)?@", r"\1[REDACTED]@", text)
+    text = re.sub(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)\S+", r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)((?:password|passwd|token|api[_-]?key|access[_-]?key|secret)\s*[=:]\s*['\"]?)[^\s&'\"]+", r"\1[REDACTED]", text)
+    # Keep the failure tail without allowing an unbounded diagnostic artifact.
+    return text[-65536:]
+
+
 def prepare_repository(task, workspace, copy_artifact):
     staging = ".uenv-repository-" + uuid4().hex
     def checked(argv):
         result = workspace.run(argv)
         if result["exit_code"]:
-            raise RuntimeError("REPOSITORY_PREPARATION_FAILED: " + result["stderr"].decode(errors="replace"))
+            from uenv.sdk.errors import RpcError
+            report = {
+                "stage": "repository_preparation", "exit_code": result["exit_code"],
+                "argv": [_diagnostic_text(value) for value in argv],
+                "stdout_tail": _diagnostic_text(result["stdout"]),
+                "stderr_tail": _diagnostic_text(result["stderr"]),
+            }
+            workspace.write_file("repository-preparation-error.json", json.dumps(report).encode())
+            # Runtime already retains explicitly exported evidence on score failure.
+            workspace.export_file("repository-preparation-error.json", media_type="application/json")
+            raise RpcError("REPOSITORY_PREPARATION_FAILED")
         return result
     checked(["mkdir", staging])
     try:
@@ -45,7 +77,7 @@ def prepare_repository(task, workspace, copy_artifact):
         checked([sys.executable, script, staging + "/request.json"])
     except BaseException:
         try:
-            checked([sys.executable, "-c", "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", staging])
+            workspace.run([sys.executable, "-c", "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", staging])
         except Exception:
             pass
         raise
@@ -61,6 +93,7 @@ def _prepare(request):
     if not destination.is_relative_to(root):
         raise ValueError("REPOSITORY_PATH_OUTSIDE_WORKSPACE")
     destination.mkdir(parents=True, exist_ok=True)
+    print("UENV_REPOSITORY_STAGE copy_source", file=sys.stderr, flush=True)
     if request["archives"]:
         for path in request["archives"]:
             with tarfile.open(path, mode="r:*") as archive:
@@ -80,8 +113,10 @@ def _prepare(request):
         raise ValueError("REPOSITORY_REQUIRES_EXACT_COMMIT")
     command = ["git", "-c", "safe.directory=" + str(destination), "-c", "core.hooksPath=/dev/null"]
     def run(argv, *, cwd):
+        print("UENV_REPOSITORY_COMMAND " + json.dumps([_diagnostic_text(arg) for arg in argv]), file=sys.stderr, flush=True)
         result = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
                                 stdout=(subprocess.PIPE if argv == command + ["rev-parse", "HEAD"] else None), stderr=None)
+        print("UENV_REPOSITORY_EXIT " + str(result.returncode), file=sys.stderr, flush=True)
         return dict(exit_code=result.returncode, stdout=result.stdout or b"", stderr=b"")
     # 旧镜像可能没有后来发布的任务分支。仅在固定提交缺失时获取该提交，
     # 不切换到可变分支；获取后仍由下面的 HEAD 校验保证版本一致。
@@ -89,7 +124,7 @@ def _prepare(request):
     if known["exit_code"]:
         if not re.fullmatch(r"swesmith/[A-Za-z0-9_.-]+", data["repo"]):
             raise ValueError("SWE_SMITH_UNKNOWN_REPOSITORY")
-        fetched = run(command + ["fetch", "--no-tags", "https://github.com/" + data["repo"] + ".git", base], cwd=str(destination))
+        fetched = run(git_fetch_argv(command[1:] + ["fetch", "--no-tags", "https://github.com/" + data["repo"] + ".git", base]), cwd=str(destination))
         if fetched["exit_code"]:
             raise ValueError("SWE_SMITH_FIXED_COMMIT_UNAVAILABLE")
 

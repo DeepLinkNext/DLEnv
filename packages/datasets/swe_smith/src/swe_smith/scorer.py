@@ -143,10 +143,10 @@ class SweSmithScorer(Scorer):
         workspace = self.workspace
         prepare_repository(request.task, workspace, self.copy_artifact)
         report = _run_swe(request, self, workspace, "django" if request.task.input.repo.strip().lower() == "django/django" else "pytest")
-        if report["status"] != "ok":
-            raise RpcError(report["error"]["code"])
         workspace.write_file("score-report.json", json.dumps(report["report"]).encode())
         evidence = workspace.export_file("score-report.json", media_type="application/json")
+        if report["status"] != "ok":
+            raise RpcError(report["error"]["code"])
         passed = report["success"]
         return ScoreResult(passed, [{"name": "resolved", "value": float(passed), "unit": "ratio", "direction": "higher"}],
                            float(passed), evidence=[evidence])
