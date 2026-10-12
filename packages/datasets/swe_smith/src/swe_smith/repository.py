@@ -86,6 +86,23 @@ def prepare_repository(task, workspace, copy_artifact):
         checked([sys.executable, "-c", "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", staging])
 
 
+def _ignore_editable_metadata(repository):
+    """Keep setup-generated metadata out of ordinary Git staging and exports."""
+    repository = Path(repository).resolve()
+    result = subprocess.run(
+        ["git", "-c", "safe.directory=" + str(repository), "rev-parse", "--git-path", "info/exclude"],
+        cwd=repository, check=True, capture_output=True, text=True,
+    )
+    exclude = (repository / result.stdout.strip()).resolve()
+    if not exclude.is_relative_to(repository):
+        raise ValueError("REPOSITORY_EXCLUDE_OUTSIDE_WORKSPACE")
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    current = exclude.read_text() if exclude.exists() else ""
+    if "*.egg-info" not in current.splitlines():
+        with exclude.open("a") as output:
+            output.write(("\n" if current and not current.endswith("\n") else "") + "*.egg-info\n")
+
+
 def _prepare(request):
     data = request["input"]
     root = Path.cwd().resolve()
@@ -137,6 +154,7 @@ def _prepare(request):
             raise ValueError("REPOSITORY_PREPARATION_FAILED")
     if result["stdout"].decode().strip().lower() != base.lower():
         raise ValueError("REPOSITORY_COMMIT_MISMATCH")
+    _ignore_editable_metadata(destination)
     for argv in data.get("setup_argv", []):
         if run(argv, cwd=str(destination))["exit_code"]:
             raise ValueError("REPOSITORY_SETUP_FAILED")
