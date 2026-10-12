@@ -18,7 +18,9 @@ pub async fn deliver(
     let channel = uenv_common::configuration::grpc_endpoint(endpoint.to_owned())
         .map_err(|_| Status::invalid_argument("INVALID_WORKER_ENDPOINT"))?
         .connect_timeout(Duration::from_secs(1))
-        .timeout(Duration::from_secs(2))
+        // A command includes verified task/private inputs and can span megabytes.
+        // Allow bounded-link delivery without changing the persisted episode deadline.
+        .timeout(Duration::from_secs(30))
         .connect()
         .await
         .map_err(|_| Status::unavailable("WORKER_UNAVAILABLE"))?;
