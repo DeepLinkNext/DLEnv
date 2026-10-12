@@ -1152,10 +1152,18 @@ const mixedProgress = {
 };
 const phaseValues = (overview) =>
   Object.fromEntries(
-    nodes(overview, (node) => node.type === "Metric").map((node) => [
-      node.props.label,
-      node.props.value,
-    ]),
+    [
+      ...nodes(overview, (node) => node.props?.className?.split(" ").includes("run-stage")).map((node) => [
+        progressText(nodes(node, (child) => child.type === "h3")[0]),
+        Number(progressText(nodes(node, (child) => child.type === "strong")[0])),
+      ]),
+      ...nodes(overview, (node) => node.type === "dl").flatMap((node) =>
+        nodes(node, (child) => child.type === "dt").map((term, index) => [
+          progressText(term),
+          Number(progressText(nodes(node, (child) => child.type === "dd")[index])),
+        ]),
+      ),
+    ],
   );
 tree = render(runs.RunProgressOverview, { status: mixedProgress });
 assert.deepEqual(phaseValues(tree), {
@@ -1167,11 +1175,7 @@ assert.deepEqual(phaseValues(tree), {
   超时: 1,
   已取消: 1,
 });
-const dispatchedMetric = nodes(
-  tree,
-  (node) => node.type === "Metric" && node.props.label === "已派发",
-)[0];
-assert.ok(progressText(dispatchedMetric.props.sub).includes("其中取消中 1"));
+assert.ok(progressText(tree).includes("其中取消中 1"));
 assert.ok(
   nodes(
     tree,

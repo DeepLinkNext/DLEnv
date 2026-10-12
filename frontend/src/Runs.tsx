@@ -890,68 +890,44 @@ export function RunProgressOverview({ status }: { status: RunStatus }) {
     count = (state: api.RunState) => counts.get(state) || 0,
     cancelling = count("cancel_requested");
   return (
-    <>
-      <Panel
-        title="流程进度"
-        extra={
-          <div className="run-progress-total">
-            <Badge value={progress.state} />
-            <span>
-              总 Episode <b>{progress.total}</b>
-            </span>
-          </div>
-        }
-      >
-        <div className="run-phase-grid">
-          <Metric
-            label="排队"
-            value={count("queued")}
-            sub="Server 等待分配 Worker"
-          />
-          <ArrowRight
-            className="run-phase-arrow"
-            size={20}
-            aria-hidden="true"
-          />
-          <Metric
-            label="已派发"
-            value={count("dispatched") + cancelling}
-            sub={
-              <>
-                {"Server 已分配 Worker"}
-                {cancelling > 0 && (
-                  <span className="run-cancelling">
-                    其中取消中 {cancelling}
-                  </span>
-                )}
-              </>
-            }
-          />
-          <ArrowRight
-            className="run-phase-arrow"
-            size={20}
-            aria-hidden="true"
-          />
-          <Metric
-            label="执行结束"
-            value={progress.ended}
-            sub="结束结果在下方分别统计"
-          />
+    <Panel className="run-overview">
+      <div className="run-overview-heading">
+        <div>
+          <span className="run-eyebrow">EPISODE 进度</span>
+          <h2>运行概览</h2>
         </div>
-      </Panel>
-      <Panel title="结束结果">
-        <div className="metrics four run-outcomes">
-          <Metric
-            label="正常完成"
-            value={count("completed")}
-            sub="执行完成，评分另行查看"
-          />
-          <Metric label="执行失败" value={count("failed")} />
-          <Metric label="超时" value={count("timeout")} />
-          <Metric label="已取消" value={count("cancelled")} />
+        <div className="run-progress-total">
+          <Badge value={progress.state} />
+          <span>总计 <b>{progress.total}</b> 个 Episode</span>
         </div>
-      </Panel>
-    </>
+      </div>
+      <div className="run-stages">
+        <div className={`run-stage ${count("queued") > 0 ? "has-active" : ""}`}>
+          <div className="run-stage-top"><span className="run-stage-number">01</span><strong>{count("queued")}</strong></div>
+          <h3>排队</h3>
+          <p>等待分配 Worker</p>
+        </div>
+        <div className={`run-stage ${count("dispatched") + cancelling > 0 ? "has-active" : ""}`}>
+          <div className="run-stage-top"><span className="run-stage-number">02</span><strong>{count("dispatched") + cancelling}</strong></div>
+          <h3>已派发</h3>
+          <p>已分配 Worker{cancelling > 0 && <span className="run-cancelling">其中取消中 {cancelling}</span>}</p>
+        </div>
+        <div className="run-stage">
+          <div className="run-stage-top"><span className="run-stage-number">03</span><strong>{progress.ended}</strong></div>
+          <h3>执行结束</h3>
+          <p>结束状态见下方统计</p>
+        </div>
+      </div>
+      <div className="run-outcome-strip">
+        <div className="run-outcome-caption"><h3>结束结果</h3><span>执行完成与评分分开展示</span></div>
+        <dl className="run-outcome-counts">
+          <div className="run-outcome-success"><dt><i />正常完成</dt><dd>{count("completed")}</dd></div>
+          <div className="run-outcome-failed"><dt><i />执行失败</dt><dd>{count("failed")}</dd></div>
+          <div className="run-outcome-timeout"><dt><i />超时</dt><dd>{count("timeout")}</dd></div>
+          <div className="run-outcome-cancelled"><dt><i />已取消</dt><dd>{count("cancelled")}</dd></div>
+        </dl>
+      </div>
+    </Panel>
   );
 }
 
@@ -1035,14 +1011,14 @@ export function RunDetail({ id }: { id: string }) {
     ).length,
     unscored = events.filter(({ result }) => !result.score).length;
   return (
-    <>
+    <div className="run-detail">
       <button className="back" onClick={() => go("/runs")}>
         <ArrowLeft size={15} />
         返回运行
       </button>
       <PageHead
-        title={configuration?.name || id}
-        description={id}
+        title={configuration?.name && configuration.name !== id ? configuration.name : "运行详情"}
+        description={`运行 ID · ${id}`}
         actions={
           <>
             <Button onClick={() => refresh((x) => x + 1)}>刷新</Button>
@@ -1089,7 +1065,7 @@ export function RunDetail({ id }: { id: string }) {
         </Panel>
       )}
       {tab === "results" && (
-        <Panel title="样本与评分结果">
+        <Panel title="样本与评分结果" className="run-results">
           {resultError && (
             <Notice tone="red">{resultError} 已展示内容可能尚未更新。</Notice>
           )}
@@ -1119,8 +1095,8 @@ export function RunDetail({ id }: { id: string }) {
               <tbody>
                 {events.map(({ sequence, result }) => (
                   <tr key={sequence}>
-                    <td>
-                      {result.sample_id}
+                    <td className="run-sample-cell">
+                      <span>{result.sample_id}</span>
                       <small>
                         {result.episode_id} · attempt {result.attempt_id}
                       </small>
@@ -1181,7 +1157,7 @@ export function RunDetail({ id }: { id: string }) {
             >
               上一页
             </Button>
-            <span>按结果事件游标读取，不生成模拟 Episode</span>
+            <span>第 {history.length + 1} 页 · 本页 {events.length} 条</span>
             <Button
               disabled={events.length < 20}
               onClick={() => {
@@ -1274,7 +1250,7 @@ export function RunDetail({ id }: { id: string }) {
           </Button>
         </Modal>
       )}
-    </>
+    </div>
   );
 }
 
