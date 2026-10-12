@@ -48,7 +48,7 @@ python -m swe_smith.prepare_source data/*.parquet \
 
 ## 仓库准备与失败诊断
 
-Git 获取使用 HTTP/1.1，并最多尝试三次；最终失败仍作为基础设施错误退出，不改变提交或评分规则。
+Git 获取使用 HTTP/1.1 和 TLS 1.2 兼容参数，并最多尝试三次；最终失败仍作为基础设施错误退出，不改变提交或评分规则。1.0.18 在同一 Pandas 镜像的完整获取上验证了该参数；升级需重新发布对应数据版本，旧版本保持原样。
 仓库准备命令失败时，评分结果的 evidence 会保留 `repository-preparation-error.json`，包含退出码、命令及有长度限制的脱敏输出。
 评分测试准备失败时同样保留已有 `score-report.json`。通过 `uenv export --attachments` 获取这些证据；评分失败不等同于 reward 0。
 

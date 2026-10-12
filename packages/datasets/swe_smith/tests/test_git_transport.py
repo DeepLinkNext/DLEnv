@@ -31,5 +31,5 @@ raise SystemExit(128 if len(lines)<int(os.environ['FAILURES']) else 0)
     import json
     rows=[json.loads(line) for line in calls.read_text().splitlines()]
     assert len(rows)==expected_calls
-    assert all(row==['-c','http.version=HTTP/1.1','fetch','upstream','--tags'] for row in rows)
+    assert all(row==['-c','http.version=HTTP/1.1','-c','http.sslVersion=tlsv1.2','fetch','upstream','--tags'] for row in rows)
     if official:assert (tmp_path/'after').exists()==(expected_code==0)

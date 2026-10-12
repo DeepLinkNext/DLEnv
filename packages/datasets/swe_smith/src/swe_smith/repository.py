@@ -13,7 +13,8 @@ from uuid import uuid4
 
 def git_fetch_argv(arguments):
     """Bound retries to Git transport; retain the final nonzero status."""
-    command = shlex.join(["git", "-c", "http.version=HTTP/1.1", *arguments])
+    command = shlex.join(["git", "-c", "http.version=HTTP/1.1",
+                          "-c", "http.sslVersion=tlsv1.2", *arguments])
     script = (
         'for uenv_fetch_attempt in 1 2 3; do\n'
         f'  if {command}; then exit 0; else uenv_fetch_status=$?; fi\n'
