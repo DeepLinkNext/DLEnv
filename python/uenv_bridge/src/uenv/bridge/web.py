@@ -37,7 +37,7 @@ def load_console_settings(path):
         return None
     path = Path(path).expanduser().absolute()
     value = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict) or set(value) - {"authentication", "token_file", "publication_enabled", "release_directory", "cluster_config", "deployment_python", "training"}:
+    if not isinstance(value, dict) or set(value) - {"authentication", "token_file", "publication_enabled", "release_directory", "cluster_config", "deployment_python", "training", "training_gateways"}:
         raise ValueError("INVALID_CONSOLE_SETTINGS")
     value = dict(value)
     for key in ("token_file", "release_directory", "cluster_config", "deployment_python"):
@@ -53,11 +53,14 @@ def load_console_settings(path):
         for key in ("python", "shared_directory"):
             target = path.parent / training[key]
             value["training"][key] = os.path.abspath(target) if key == "python" else str(target.resolve())
+    if "training_gateways" in value:
+        from .web_training_routing import gateway_settings
+        value["training_gateways"] = gateway_settings(value["training_gateways"], path.parent)
     return value
 
 
 def management_identity(settings, hub_origin):
-    return {"settings": {key: value for key, value in settings.items() if key not in {"token_file", "authentication"}},
+    return {"settings": {key: value for key, value in settings.items() if key not in {"token_file", "authentication", "training_gateways"}},
             "hub": hub_origin}
 
 
@@ -234,7 +237,9 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             raise response
         return response
 
-    app = web.Application(middlewares=[errors], client_max_size=16 * 1024 * 1024)
+    from .web_training_routing import owner_routing
+    routing = owner_routing(console_settings, lambda request, feature=None: require_management(request, feature), _management_token, slots)
+    app = web.Application(middlewares=[errors, routing], client_max_size=16 * 1024 * 1024)
 
     async def management_session(application):
         nonlocal session
