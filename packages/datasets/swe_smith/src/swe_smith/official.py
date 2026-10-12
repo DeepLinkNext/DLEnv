@@ -38,6 +38,18 @@ def installation_argv(repo):
             "pip install --no-build-isolation -e ." if cmd == "pip install -e ." else cmd
             for cmd in commands
         ]
+    if repo == "swesmith/davidhalter__parso.338a5760":
+        # setup.py imports Parso, but official task commits can remove imported
+        # modules containing hidden doctests. Reuse the pinned image's package
+        # metadata/dependencies and expose this checkout without importing it.
+        # Repeating this in the scorer points the same task-local link at its
+        # independent checkout after the hidden test tree is restored.
+        install = "python -c " + shlex.quote(
+            "import site; from pathlib import Path; "
+            "p = Path(site.getusersitepackages()); p.mkdir(parents=True, exist_ok=True); "
+            "(p / 'uenv-parso-checkout.pth').write_text(str(Path.cwd()) + '\\n')"
+        )
+        commands = [install if cmd == "python setup.py install" else cmd for cmd in commands]
     if commands == []:
         return []
     if not isinstance(commands, list) or any(not isinstance(cmd, str) or not cmd.strip() for cmd in commands):
