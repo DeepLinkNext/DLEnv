@@ -332,7 +332,7 @@ fn prepared_completion_survives_crash_on_either_side_of_terminal_write() {
 #[test]
 fn cleanup_retry_is_durable_bounded_and_never_rewrites_result() {
     use uenv_runtime::ControlError;
-    use uenv_worker::application::recovery::recover_interrupted;
+    use uenv_worker::application::recovery::{recover_interrupted, recover_exhausted_cleanup};
     let temp = tempfile::tempdir().unwrap();
     let schema = schema();
     let plan = fixture("execution_plan");
@@ -369,6 +369,9 @@ fn cleanup_retry_is_durable_bounded_and_never_rewrites_result() {
             .code,
         "WORKER_CLEANUP_PENDING"
     );
+    assert_eq!(recover_exhausted_cleanup(&mut ledger, plan["episode_id"].as_str().unwrap(), |_| {
+        panic!("automatic retries are not exhausted")
+    }).unwrap_err().code, "EXHAUSTED_CLEANUP_NOT_FOUND");
     for expected in 0..3 {
         assert_eq!(ledger.unresolved_cleanup().unwrap()[0].1, expected);
         ledger.begin_cleanup(&plan).unwrap();
@@ -378,7 +381,21 @@ fn cleanup_retry_is_durable_bounded_and_never_rewrites_result() {
     let mut ledger = WorkerLedger::open(&path).unwrap();
     assert_eq!(ledger.unresolved_cleanup().unwrap()[0].1, 3);
     assert_eq!(ledger.pending_reports().unwrap(), vec![report.clone()]);
-    ledger.complete_cleanup(&plan).unwrap();
+    assert_eq!(recover_exhausted_cleanup(&mut ledger, "another-episode", |_| {
+        panic!("must not recover an unrelated episode")
+    }).unwrap_err().code, "EXHAUSTED_CLEANUP_NOT_FOUND");
+    assert_eq!(recover_exhausted_cleanup(&mut ledger, plan["episode_id"].as_str().unwrap(), |_| {
+        Err(ControlError::new("TEST_CLEANUP_FAILED"))
+    }).unwrap_err().code, "TEST_CLEANUP_FAILED");
+    assert_eq!(ledger.unresolved_cleanup().unwrap()[0].1, 3);
+    let mut calls = 0;
+    let receipt = recover_exhausted_cleanup(&mut ledger, plan["episode_id"].as_str().unwrap(), |saved| {
+        assert_eq!(saved, &plan);
+        calls += 1;
+        Ok(())
+    }).unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(receipt["cleanup_completed"], true);
     assert!(ledger.unresolved_cleanup().unwrap().is_empty());
     assert_eq!(ledger.pending_reports().unwrap(), vec![report]);
     assert!(
@@ -618,4 +635,23 @@ fn drain_waits_for_execution_result_cleanup_and_spool_acknowledgements() {
     assert!(!ledger.ready_to_stop().unwrap());
     ledger.mark_spool_cleared(&plan).unwrap();
     assert!(ledger.ready_to_stop().unwrap());
+}
+
+#[test]
+fn exhausted_cleanup_recovery_refuses_live_attempts() {
+    use uenv_worker::application::recovery::recover_exhausted_cleanup;
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let plan = fixture("execution_plan");
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
+    let dispatch = json!({"plan":plan,
+        "lease":uenv_server::application::lease::issue("w1", 1, now+1000).unwrap(),
+        "remaining_timeout_ms":1000,
+        "consumed_usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+    let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
+    ledger.claim(&dispatch, &schema, "w1", 1, now, 1).unwrap();
+    assert_eq!(recover_exhausted_cleanup(&mut ledger, plan["episode_id"].as_str().unwrap(), |_| {
+        panic!("a live Worker must not be recovered")
+    }).unwrap_err().code, "WORKER_RECOVERY_BUSY");
+    assert_eq!(ledger.unfinished().unwrap(), vec![dispatch]);
 }

@@ -56,6 +56,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{control}");
         return Ok(());
     }
+    let cleanup_episode = if args.len() >= 5 && args[args.len() - 2] == "--recover-cleanup" {
+        Some(args.last().unwrap().clone())
+    } else {
+        None
+    };
+    let args = if cleanup_episode.is_some() { &args[..args.len() - 2] } else { &args[..] };
     let check_config = args.last().is_some_and(|arg| arg == "--check-config");
     let probe = args.last().is_some_and(|arg| arg == "--probe-runtime");
     let health_check = args.last().is_some_and(|arg| arg == "--check-health");
@@ -65,12 +71,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &args[..]
     };
     if !matches!(args.len(), 3 | 4 | 5)
-        || ((health_check || check_config) && args.len() != 3)
+        || ((health_check || check_config || cleanup_episode.is_some()) && args.len() != 3)
+        || (cleanup_episode.is_some() && (health_check || probe || check_config))
         || args[1] != "--config"
         || (args.len() >= 4 && args[3] != "--delegate-cgroup")
     {
         eprintln!(
-            "Usage: uenv-worker --config <deployment.yaml|-> [--delegate-cgroup] [--probe-runtime | --check-health | --check-config]"
+            "Usage: uenv-worker --config <deployment.yaml|-> [--delegate-cgroup] [--probe-runtime | --check-health | --check-config | --recover-cleanup <episode-id>]"
         );
         std::process::exit(2);
     }
@@ -119,6 +126,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             resolve(&root, &mut tls.private_key);
         }
         config.runtime.resolve_paths(&root);
+    }
+    if let Some(episode_id) = cleanup_episode {
+        // Administrative cleanup does not serve, install packages or take the
+        // daemon's database ownership lock. Only terminal, exhausted attempts
+        // may be recovered; the live coordinator confirms them to Server.
+        // Serialize operator commands separately from the serving Worker.
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false)
+            .read(true).write(true).open(config.database.with_extension("cleanup.lock"))?;
+        lock.try_lock().map_err(|_| "Worker cleanup recovery is already in progress")?;
+        config.runtime.dataset_selections = config.components.datasets;
+        let executor = ManagedExecutor {
+            settings:config.runtime,
+            schema:Arc::new(uenv_contracts::ContractSchema::bundled()),
+            capabilities:config.capabilities, files:config.files,
+        };
+        let mut ledger = WorkerLedger::open(&config.database)?;
+        let receipt = uenv_worker::application::recovery::recover_exhausted_cleanup(
+            &mut ledger, &episode_id, |plan| executor.recover(plan),
+        )?;
+        println!("{receipt}");
+        return Ok(());
     }
     // Build the runtime after cgroup delegation, using the daemon CPU budget
     // instead of creating one Tokio thread per physical host CPU.
