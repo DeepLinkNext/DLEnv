@@ -39,6 +39,14 @@ class InteractionStopped(BaseException):
     """Internal loop exit; not a fabricated tool result or final answer."""
 
 
+def _context_kwargs(system_prompt, current_datetime):
+    """Preserve the SDK clock default unless the caller supplies a fixed value."""
+    values = {"system_message_suffix": system_prompt}
+    if current_datetime:
+        values["current_datetime"] = current_datetime
+    return values
+
+
 # 管理一次 OpenHands 会话的接入状态。下方三个内部类共用本对象的工具表与调用记录。
 # 不同任务各自创建此对象，不共享对话历史、浏览器会话或待执行调用。
 class OpenHandsIntegration:
@@ -53,6 +61,7 @@ class OpenHandsIntegration:
         system_prompt="",
         final_answer_tool="",
         context_condensation=False,
+        current_datetime="",
     ):
         # Applied only when starting a task session, never while publishing
         # package metadata. tmux must not inherit the sandbox's /bin/false.
@@ -433,7 +442,7 @@ class OpenHandsIntegration:
             condenser=condenser,
             critic=None,
             tool_concurrency_limit=1,
-            agent_context=AgentContext(system_message_suffix=system_prompt),
+            agent_context=AgentContext(**_context_kwargs(system_prompt, current_datetime)),
         )
         # 不另存一套框架轨迹；正式轨迹由 Worker 记录。
         # 将 SDK 自身轮数上限设得足够大，实际生成次数、时间和工具次数仍受 UEnv 限制。
@@ -631,9 +640,10 @@ class OpenHandsAgent(AgentRunner):
         # Package-owned config; model, tools and budgets remain in the resolved plan.
         schema = model_json_schema(OpenHandsAgentConfig)
         # Defaults are filled at submission; this boundary validates the complete result.
-        # The new optional condenser keeps legacy complete configs valid; existing
+        # Optional context settings keep legacy complete configs valid; existing
         # fields retain their submission-time default filling and strict validation.
-        schema["required"] = [name for name in schema["properties"] if name != "context_condensation"]
+        schema["required"] = [name for name in schema["properties"]
+                              if name not in {"context_condensation", "current_datetime"}]
         try:
             Draft202012Validator(schema).validate(self.config)
         except ValidationError as error:
@@ -648,6 +658,7 @@ class OpenHandsAgent(AgentRunner):
             self.config["system_prompt"],
             self.config["final_answer_tool"],
             self.config.get("context_condensation", False),
+            self.config.get("current_datetime", ""),
         )
 
         return self.integration.tool_definitions()
