@@ -561,12 +561,15 @@ export function TrainingChart({
   const y = (value: number) => 210 - ((value - lo) / (hi - lo)) * 180;
   const last = points[points.length - 1];
   return (
-    <div className="training-chart">
+    <div
+      className={`training-chart${name === "actor/loss" ? " training-chart-loss" : ""}`}
+    >
       <div className="training-chart-caption">
-        <strong>{metricLabels[name] || name}</strong>
-        <span>
-          第 {last.step} 步 · {last.value.toPrecision(5)}
-        </span>
+        <div>
+          <span>{metricLabels[name] || name}</span>
+          <strong>{last.value.toPrecision(5)}</strong>
+        </div>
+        <span>第 {last.step} 步</span>
       </div>
       <svg
         viewBox="0 0 660 260"
@@ -606,7 +609,7 @@ export function TrainingChart({
             key={index}
             points={segment.map((p) => `${x(p.step)},${y(p.value)}`).join(" ")}
             fill="none"
-            stroke="#315dff"
+            stroke="var(--training-chart-color, #315dff)"
             strokeWidth="2"
           />
         ))}
@@ -616,7 +619,7 @@ export function TrainingChart({
             cx={x(p.step)}
             cy={y(p.value)}
             r="3.5"
-            fill="#315dff"
+            fill="var(--training-chart-color, #315dff)"
             tabIndex={0}
           >
             <title>
@@ -1007,7 +1010,7 @@ export function TrainingDetail({ id }: { id: string }) {
         ? "尚未保存"
         : "读取中…";
   return (
-    <>
+    <div className="run-detail training-detail">
       <button className="back" onClick={() => go("/runs")}>
         返回运行列表
       </button>
@@ -1022,7 +1025,6 @@ export function TrainingDetail({ id }: { id: string }) {
         <div>
           <div className="training-title">
             <h1>{detail?.name || "训练详情"}</h1>
-            <Badge value={state.status} label={state.statusLabel} />
           </div>
           <div className="training-id-line">
             <code>{id}</code>
@@ -1051,23 +1053,6 @@ export function TrainingDetail({ id }: { id: string }) {
       )}
       {detail && (
         <>
-          <div className="training-context">
-            <span title={modelPath}>
-              <b>模型</b>{" "}
-              {modelPath.split(/[\\/]/).filter(Boolean).at(-1) || modelPath}
-            </span>
-            <span>
-              <b>数据集</b> {String(dataset.id || "未记录")} /{" "}
-              {String(dataset.split || "未记录划分")}
-            </span>
-            <span>
-              <b>算法</b>{" "}
-              {typeof algorithm === "string"
-                ? algorithm.toUpperCase()
-                : "未记录"}
-            </span>
-            <span>{detail.mode === "sync" ? "同步训练" : "全异步训练"}</span>
-          </div>
           {detail.observation_error && (
             <Notice>
               后台观测暂不可用，保留上次确认的状态：{detail.observation_error}
@@ -1089,63 +1074,89 @@ export function TrainingDetail({ id }: { id: string }) {
           {checkpointError && (
             <Notice tone="orange">检查点读取失败：{checkpointError}。</Notice>
           )}
-          <div className="metrics four training-summary">
-            <Metric
-              label="训练进度"
-              value={
-                latest
-                  ? `${latest.step}${total ? ` / ${total}` : ""} 步`
-                  : metricsLoaded
-                    ? "尚无步数"
-                    : "读取中…"
-              }
-              sub={
-                latest && total ? (
-                  <Progress value={latest.step} total={total} label={false} />
-                ) : (
-                  "按训练指标记录"
-                )
-              }
-            />
-            <Metric
-              label="运行耗时"
-              value={durationText(
-                detail.job?.start_time_ms,
-                detail.job?.end_time_ms || (active ? updatedAt : undefined),
-              )}
-              sub={
-                <>
-                  <span>开始 {clockText(detail.job?.start_time_ms)}</span>
-                  {detail.job?.end_time_ms && (
-                    <span>结束 {clockText(detail.job.end_time_ms)}</span>
-                  )}
-                </>
-              }
-            />
-            <Metric
-              label="采样平均奖励"
-              value={finite(reward) ? reward.toFixed(4) : "—"}
-              sub={
-                latest ? `第 ${latest.step} 步 · 训练采样指标` : "等待指标记录"
-              }
-            />
-            <Metric
-              label="最新检查点"
-              value={checkpointLabel}
-              sub={
-                lastCheckpoint ? (
-                  <button
-                    className="training-inline-link"
-                    onClick={() => setTab("checkpoints")}
-                  >
-                    查看保存位置
-                  </button>
-                ) : (
-                  "仅统计已完成保存的检查点"
-                )
-              }
-            />
-          </div>
+          <section className="panel training-overview" aria-label="训练概览">
+            <div className="run-overview-heading">
+              <div>
+                <span className="run-eyebrow">TRAINING 进度</span>
+                <h2>训练概览</h2>
+              </div>
+              <Badge value={state.status} label={state.statusLabel} />
+            </div>
+            <div className="metrics four training-summary">
+              <Metric
+                label="训练进度"
+                value={
+                  latest
+                    ? `${latest.step}${total ? ` / ${total}` : ""} 步`
+                    : metricsLoaded
+                      ? "尚无步数"
+                      : "读取中…"
+                }
+                sub={
+                  latest && total ? (
+                    <Progress value={latest.step} total={total} label={false} />
+                  ) : (
+                    "按训练指标记录"
+                  )
+                }
+              />
+              <Metric
+                label="运行耗时"
+                value={durationText(
+                  detail.job?.start_time_ms,
+                  detail.job?.end_time_ms || (active ? updatedAt : undefined),
+                )}
+                sub={
+                  <>
+                    <span>开始 {clockText(detail.job?.start_time_ms)}</span>
+                    {detail.job?.end_time_ms && (
+                      <span>结束 {clockText(detail.job.end_time_ms)}</span>
+                    )}
+                  </>
+                }
+              />
+              <Metric
+                label="采样平均奖励"
+                value={finite(reward) ? reward.toFixed(4) : "—"}
+                sub={
+                  latest ? `第 ${latest.step} 步 · 训练采样指标` : "等待指标记录"
+                }
+              />
+              <Metric
+                label="最新检查点"
+                value={checkpointLabel}
+                sub={
+                  lastCheckpoint ? (
+                    <button
+                      className="training-inline-link"
+                      onClick={() => setTab("checkpoints")}
+                    >
+                      查看保存位置
+                    </button>
+                  ) : (
+                    "仅统计已完成保存的检查点"
+                  )
+                }
+              />
+            </div>
+            <div className="training-context">
+              <span title={modelPath}>
+                <b>模型</b>{" "}
+                {modelPath.split(/[\\/]/).filter(Boolean).at(-1) || modelPath}
+              </span>
+              <span>
+                <b>数据集</b> {String(dataset.id || "未记录")} /{" "}
+                {String(dataset.split || "未记录划分")}
+              </span>
+              <span>
+                <b>算法</b>{" "}
+                {typeof algorithm === "string"
+                  ? algorithm.toUpperCase()
+                  : "未记录"}
+              </span>
+              <span>{detail.mode === "sync" ? "同步训练" : "全异步训练"}</span>
+            </div>
+          </section>
           <div className="training-tabs">
             <Tabs
               value={tab}
@@ -1470,6 +1481,6 @@ export function TrainingDetail({ id }: { id: string }) {
           {exportMessage && <Notice>{exportMessage}</Notice>}
         </Modal>
       )}
-    </>
+    </div>
   );
 }
