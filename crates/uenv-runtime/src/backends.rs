@@ -80,6 +80,7 @@ pub struct LinuxBackend {
     frozen: bool,
     companion_name: Option<String>,
     internet_access: bool,
+    scoring_internet_access: bool,
     prepared_images: Vec<crate::images::PreparedImage>,
 }
 
@@ -245,6 +246,7 @@ impl LinuxBackend {
             frozen: false,
             companion_name: None,
             internet_access: false,
+            scoring_internet_access: false,
             prepared_images: vec![],
         })
     }
@@ -252,6 +254,15 @@ impl LinuxBackend {
     /// Resource names derive from the admitted plan, including attempt_id.
     /// Persist ownership before creating mounts, resource groups or processes.
     pub fn for_attempt(engine: Engine, parent: &Path, plan: &Value) -> Result<Self> {
+        let scoring_internet_access = plan
+            .get("scoring_internet_access")
+            .map(|value| {
+                value
+                    .as_bool()
+                    .ok_or_else(|| ControlError::new("INVALID_SCORING_INTERNET_ACCESS"))
+            })
+            .transpose()?
+            .unwrap_or(false);
         let parent = parent.canonicalize().map_err(io_error)?;
         let session_id = Self::attempt_name(plan, &parent)?;
         let owner = Self::owner(&engine, plan)?;
@@ -278,6 +289,7 @@ impl LinuxBackend {
             frozen: false,
             companion_name: None,
             internet_access: false,
+            scoring_internet_access,
             prepared_images: vec![],
         })
     }
@@ -391,6 +403,7 @@ impl LinuxBackend {
             frozen: false,
             companion_name: None,
             internet_access: false,
+            scoring_internet_access: false,
             prepared_images: vec![],
         };
         backend.close()
@@ -411,6 +424,15 @@ impl LinuxBackend {
         .arg(group)
         .args(argv);
         Ok(cmd)
+    }
+
+    /// Grading permission belongs to the locked plan, independently of task access.
+    fn role_internet_access(&self, role: &str) -> bool {
+        match role {
+            "sandbox" => self.scoring_internet_access,
+            "agent" | "environment" | "external_service" => self.internet_access,
+            _ => false,
+        }
     }
 
     /// Start a long-lived role inside the attempt's resource group. The
@@ -491,12 +513,7 @@ impl LinuxBackend {
             cmd.arg("--ro-bind").arg(source).arg(destination);
         }
         cmd.args(["--remount-ro", "/opt/uenv", "--remount-ro", "/packages"]);
-        if self.internet_access
-            && matches!(
-                role,
-                "agent" | "environment" | "sandbox" | "external_service"
-            )
-        {
+        if self.role_internet_access(role) {
             Self::enable_process_network(&mut cmd, rootfs)?;
         }
 
@@ -518,12 +535,7 @@ impl LinuxBackend {
         }
         self.process_workspace_environment(&mut cmd)?;
         cmd.args(["--setenv", "DO_NOT_TRACK", "1"]);
-        if !self.internet_access
-            || !matches!(
-                role,
-                "agent" | "environment" | "sandbox" | "external_service"
-            )
-        {
+        if !self.role_internet_access(role) {
             cmd.args(["--setenv", "HF_HUB_OFFLINE", "1"]);
         }
         cmd.args([
@@ -699,7 +711,7 @@ impl LinuxBackend {
         uenv_contracts::digest(&json!({"root":self.root,"session_id":self.session_id}))
     }
 
-    fn container_command(&self, name: &str, workspace: &Path) -> Result<Command> {
+    fn container_command(&self, role: &str, name: &str, workspace: &Path) -> Result<Command> {
         let resources = self
             .resources
             .as_ref()
@@ -742,7 +754,11 @@ impl LinuxBackend {
                 "--network",
                 network
                     .as_deref()
-                    .unwrap_or(if self.internet_access { "host" } else { "none" }),
+                    .unwrap_or(if self.role_internet_access(role) {
+                        "host"
+                    } else {
+                        "none"
+                    }),
                 "--read-only",
                 "--cap-drop",
                 "ALL",
@@ -864,6 +880,7 @@ impl LinuxBackend {
     ) -> Result<Command> {
         let mounts = Self::role_mounts(platform, package, bootstrap, &argv[0])?;
         let mut cmd = self.container_command(
+            role,
             &self.role_container_name(role),
             &self.root.join(if role == "sandbox" {
                 "scoring"
@@ -887,7 +904,7 @@ impl LinuxBackend {
                 ));
             }
         }
-        if !self.internet_access {
+        if !self.role_internet_access(role) {
             cmd.args(["--env", "HF_HUB_OFFLINE=1"]);
         }
         cmd.arg("--interactive")
@@ -933,7 +950,8 @@ impl LinuxBackend {
         let argv: Vec<String> = serde_json::from_value(spec["argv"].clone())
             .map_err(|_| ControlError::new("INVALID_COMPANION_COMMAND"))?;
         let name = format!("{}-companion", self.session_id);
-        let mut cmd = self.container_command(&name, &self.root.join("workspace"))?;
+        let mut cmd =
+            self.container_command("external_service", &name, &self.root.join("workspace"))?;
         cmd.args(["--entrypoint", &argv[0]])
             .arg(image)
             .args(&argv[1..]);
@@ -1088,7 +1106,8 @@ impl LinuxBackend {
         for name in [".uenv-tmp", ".uenv-home", ".uenv-cache"] {
             let directory = path.join(name);
             fs::create_dir(&directory).map_err(io_error)?;
-            fs::set_permissions(&directory, fs::Permissions::from_mode(0o1777)).map_err(io_error)?;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o1777))
+                .map_err(io_error)?;
         }
         Ok(path)
     }
@@ -1350,7 +1369,7 @@ impl LinuxBackend {
                     self.session_id,
                     SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
                 );
-                let mut cmd = self.container_command(&name, &workspace)?;
+                let mut cmd = self.container_command("agent", &name, &workspace)?;
                 cmd.arg("--entrypoint")
                     .arg(&argv[0])
                     .arg(self.image.as_ref().unwrap())
@@ -1768,6 +1787,166 @@ mod role_mount_tests {
     }
 
     #[test]
+    fn locked_scoring_network_is_independent_for_process_roles() {
+        for task in [false, true] {
+            for scoring in [None, Some(false), Some(true)] {
+                let root = tempfile::tempdir().unwrap();
+                for directory in ["sys", "etc", "packages/test", "opt/uenv/python"] {
+                    fs::create_dir_all(root.path().join(directory)).unwrap();
+                }
+                fs::write(root.path().join("etc/resolv.conf"), "").unwrap();
+                let engine = Engine::Process {
+                    profile_id: "test".into(),
+                    rootfs: root.path().into(),
+                    bubblewrap: "/unused".into(),
+                    cgroup_parent: root.path().into(),
+                };
+                let mut plan = json!({"plan_digest":"test", "internet_access":task});
+                if let Some(value) = scoring {
+                    plan["scoring_internet_access"] = json!(value);
+                }
+                let mut backend = LinuxBackend::for_attempt(engine, root.path(), &plan).unwrap();
+                backend.internet_access = task;
+                backend.cgroup = Some(root.path().join("unused-cgroup"));
+                backend.resources = Some(json!({"cpu_cores":1}));
+                for (role, enabled) in [
+                    ("agent", task),
+                    ("environment", task),
+                    ("external_service", task),
+                    ("sandbox", scoring.unwrap_or(false)),
+                    ("scorer", false),
+                ] {
+                    let cmd = backend
+                        .role_command(
+                            role,
+                            root.path(),
+                            Path::new("/packages/test"),
+                            &["python3".into()],
+                            "{}",
+                            1000,
+                        )
+                        .unwrap();
+                    let args: Vec<_> = cmd.get_args().map(|x| x.to_str().unwrap()).collect();
+                    assert_eq!(
+                        args.contains(&"--share-net"),
+                        enabled,
+                        "{task:?}/{scoring:?}/{role}"
+                    );
+                    assert_eq!(
+                        args.windows(3)
+                            .any(|x| x == ["--setenv", "HF_HUB_OFFLINE", "1"]),
+                        !enabled
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn locked_scoring_network_is_independent_for_container_roles() {
+        for docker in [true, false] {
+            for task in [false, true] {
+                for scoring in [None, Some(false), Some(true)] {
+                    let root = tempfile::tempdir().unwrap();
+                    let isolation = HostIsolation {
+                        bubblewrap: "/unused".into(),
+                        cgroup_parent: root.path().into(),
+                    };
+                    let engine = if docker {
+                        Engine::Docker {
+                            executable: "/unused".into(),
+                            socket: "/unused.sock".into(),
+                            isolation,
+                        }
+                    } else {
+                        Engine::Podman {
+                            executable: "/unused".into(),
+                            isolation,
+                        }
+                    };
+                    let mut plan = json!({"plan_digest":"test", "internet_access":task});
+                    if let Some(value) = scoring {
+                        plan["scoring_internet_access"] = json!(value);
+                    }
+                    let mut backend =
+                        LinuxBackend::for_attempt(engine, root.path(), &plan).unwrap();
+                    backend.internet_access = task;
+                    backend.cgroup = Some("/sys/fs/cgroup/uenv-unit-test-unused".into());
+                    backend.resources = Some(json!({"cpu_cores":1, "memory_bytes":1073741824,
+                        "process_limit":512, "disk_bytes":1073741824}));
+                    for (role, enabled) in [
+                        ("agent", task),
+                        ("environment", task),
+                        ("sandbox", scoring.unwrap_or(false)),
+                    ] {
+                        let name = backend.role_container_name(role);
+                        let cmd = backend.container_command(role, &name, root.path()).unwrap();
+                        let args: Vec<_> = cmd.get_args().map(|x| x.to_str().unwrap()).collect();
+                        let network = args.windows(2).find(|x| x[0] == "--network").unwrap()[1];
+                        assert_eq!(
+                            network,
+                            if enabled { "host" } else { "none" },
+                            "{docker}/{task}/{scoring:?}/{role}"
+                        );
+                    }
+                    backend.companion_name = Some("companion".into());
+                    for (role, name, expected) in [
+                        (
+                            "agent",
+                            backend.role_container_name("agent"),
+                            "container:companion",
+                        ),
+                        (
+                            "external_service",
+                            format!("{}-companion", backend.session_id),
+                            if task { "bridge" } else { "none" },
+                        ),
+                        (
+                            "sandbox",
+                            backend.role_container_name("sandbox"),
+                            if scoring.unwrap_or(false) {
+                                "host"
+                            } else {
+                                "none"
+                            },
+                        ),
+                    ] {
+                        let cmd = backend.container_command(role, &name, root.path()).unwrap();
+                        let args: Vec<_> = cmd.get_args().map(|x| x.to_str().unwrap()).collect();
+                        assert_eq!(
+                            args.windows(2).find(|x| x[0] == "--network").unwrap()[1],
+                            expected
+                        );
+                    }
+                    backend.cgroup = None;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_scoring_network_is_rejected_before_creating_an_attempt() {
+        let root = tempfile::tempdir().unwrap();
+        for value in [json!(null), json!("true"), json!(1)] {
+            let engine = Engine::Process {
+                profile_id: "test".into(),
+                rootfs: root.path().into(),
+                bubblewrap: "/unused".into(),
+                cgroup_parent: root.path().into(),
+            };
+            let result = LinuxBackend::for_attempt(
+                engine,
+                root.path(),
+                &json!({"scoring_internet_access":value}),
+            );
+            assert!(
+                matches!(result, Err(error) if error.code == "INVALID_SCORING_INTERNET_ACCESS")
+            );
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
     fn numerical_thread_defaults_follow_admitted_cpu_for_all_launchers() {
         for docker in [true, false] {
             let root = tempfile::tempdir().unwrap();
@@ -1791,7 +1970,7 @@ mod role_mount_tests {
                     })
                     .collect();
                 let container = backend
-                    .container_command("test-command", root.path())
+                    .container_command("agent", "test-command", root.path())
                     .unwrap();
                 let args: Vec<_> = container.get_args().map(|x| x.to_str().unwrap()).collect();
                 let container_env: std::collections::BTreeMap<_, _> = args
@@ -1804,7 +1983,10 @@ mod role_mount_tests {
                     assert_eq!(container_env.get(name), Some(&expected));
                 }
                 assert_eq!(container_env.get("HOME"), Some(&"/workspace/.uenv-home"));
-                assert_eq!(container_env.get("XDG_CACHE_HOME"), Some(&"/workspace/.uenv-cache"));
+                assert_eq!(
+                    container_env.get("XDG_CACHE_HOME"),
+                    Some(&"/workspace/.uenv-cache")
+                );
                 assert_eq!(container_env.get("TMPDIR"), Some(&"/workspace/.uenv-tmp"));
                 assert!(
                     args.windows(2)
