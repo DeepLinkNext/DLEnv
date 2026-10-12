@@ -453,6 +453,9 @@ class DeploymentBoundaries(unittest.TestCase):
                 self.assertEqual(retired["unit_hashes"], {})
                 self.assertEqual(retired["current_step"], retired_step)
                 self.assertFalse((home / "current").exists())
+                # A formally retired prefix can choose its new client paths;
+                # the previous instance's settings must not make it installed.
+                settings["registry_auth"] = {"docker_config": str(home / "new-registry-client")}
                 stack.enter_context(patch.object(deploy, "build_configuration"))
                 stack.enter_context(patch.object(deploy, "load_configurations", return_value=({"worker": {"components": {}, "runtime": {}}}, {})))
                 stack.enter_context(patch.object(deploy, "render_units", return_value={"uenv-test-worker.service": "new owned service"}))
@@ -461,6 +464,7 @@ class DeploymentBoundaries(unittest.TestCase):
                 self.assertEqual(retired["current_step"], "prepared")
                 self.assertFalse(retired["worker_prepared"])
                 self.assertNotIn("uninstalled", retired)
+                self.assertEqual(retired["settings"]["registry_auth"], settings["registry_auth"])
                 self.assertEqual((home / "current").resolve(), release)
                 prepared = stack.enter_context(patch.object(deploy, "prepare_worker"))
                 stack.enter_context(patch.object(deploy, "content", return_value={"worker": {"components": {}}}))
@@ -469,6 +473,7 @@ class DeploymentBoundaries(unittest.TestCase):
                 stack.enter_context(patch.object(deploy, "check_services", return_value={"services": "passed"}))
                 deploy.activate_role(home, retired, "worker")
                 prepared.assert_called_once()
+                self.assertEqual(prepared.call_args.args[3]["registry_auth"], settings["registry_auth"])
                 deploy.activate_role(home, retired, "complete")
                 self.assertEqual(retired["current_step"], "complete")
                 self.assertTrue(retired["worker_prepared"])
@@ -479,6 +484,52 @@ class DeploymentBoundaries(unittest.TestCase):
                 self.assertIsNone(again["active"])
                 self.assertTrue(again["uninstalled"])
                 self.assertEqual(stop.call_count, 2)
+
+    def test_cluster_prepare_and_activation_keep_the_same_explicit_registry_paths(self):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            source, home, units, settings, state, release = self.upgrade_fixture(Path(temporary))
+            auth = {"docker_config": str(home / 'registry client 100%'),
+                    "podman_auth_file": str(home / 'registry client 100%' / 'auth.json')}
+            settings["registry_auth"] = auth
+            state["active"] = None
+            template = release / "deploy/systemd/uenv-worker.service"
+            template.parent.mkdir(parents=True)
+            shutil.copy2(ROOT / "deploy/systemd/uenv-worker.service", template)
+            worker = {"worker": {"components": {}, "runtime": {"session_directory": "state/worker/sessions"}}}
+            stack.enter_context(patch.object(deploy, "UNIT_DIRECTORY", units))
+            stack.enter_context(patch.object(deploy, "build_configuration"))
+            stack.enter_context(patch.object(deploy, "load_configurations", return_value=(worker, {})))
+            stack.enter_context(patch.object(deploy, "control_resources", return_value={}))
+            stack.enter_context(patch.object(deploy, "probe_configuration", return_value="{}"))
+            run = stack.enter_context(patch.object(deploy, "run", return_value=SimpleNamespace(stdout='{}')))
+            stack.enter_context(patch.object(deploy, "content", return_value=worker))
+            stack.enter_context(patch.object(deploy, "wait_for", side_effect=lambda check, **kw: check()))
+            stack.enter_context(patch.object(deploy, "check_roles", return_value={}))
+            deploy.deploy(source, home, settings, state, "install", prepare_only=True)
+            owned_unit = (units / "uenv-test-worker.service").read_text()
+            self.assertIn('Environment="DOCKER_CONFIG='+auth['docker_config'].replace('%', '%%')+'"', owned_unit)
+            self.assertIn('Environment="REGISTRY_AUTH_FILE='+auth['podman_auth_file'].replace('%', '%%')+'"', owned_unit)
+            self.assertEqual(deploy.read(home / "deployment-state.json")["settings"]["registry_auth"], auth)
+            deploy.activate_role(home, state, "worker")
+            probes = [call.args[0] for call in run.call_args_list if call.args[0][0] == "systemd-run"]
+            self.assertEqual(len(probes), 1)
+            self.assertIn("--setenv=DOCKER_CONFIG="+auth['docker_config'], probes[0])
+            self.assertIn("--setenv=REGISTRY_AUTH_FILE="+auth['podman_auth_file'], probes[0])
+            self.assertTrue(state["worker_prepared"])
+            env = deploy.role_environment(home, state, "worker")
+            self.assertEqual(env["DOCKER_CONFIG"], auth["docker_config"])
+            self.assertEqual(env["REGISTRY_AUTH_FILE"], auth["podman_auth_file"])
+
+    def test_registry_auth_preflight_checks_target_paths_without_reading_credentials(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            missing = home / "not-prepared"
+            for auth in ({"docker_config": str(missing)}, {"podman_auth_file": str(home)}):
+                with self.subTest(auth=auth), \
+                     patch.object(deploy, "validate_release"), \
+                     patch.object(deploy, "read", return_value={"format": 1, "default_backend": "process"}), \
+                     self.assertRaisesRegex(ValueError, "registry_auth.*path does not exist"):
+                    deploy.preflight(ROOT, home, {"roles": ["worker"], "registry_auth": auth})
 
     def test_rejected_install_never_mutates_state_or_installs_on_retry(self):
         with tempfile.TemporaryDirectory() as temporary:

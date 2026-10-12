@@ -1,6 +1,6 @@
 """Cluster topology and effective node configuration; no remote side effects."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
 import ipaddress
@@ -31,6 +31,17 @@ def systemd_slice(value):
     return value
 
 
+def registry_auth(value):
+    """Explicit target-host client paths; never inline registry credentials."""
+    value = mapping(value, ["docker_config", "podman_auth_file"], "registry_auth")
+    for key, path in value.items():
+        if (not isinstance(path, str) or not path.startswith("/")
+                or len(path) > 4096 or ".." in PurePosixPath(path).parts
+                or any(ord(c) < 32 or ord(c) == 127 for c in path)):
+            raise ValueError(f"registry_auth.{key} requires an absolute target-host path without control characters or parent traversal")
+    return dict(value)
+
+
 def absolute(base, value):
     return (base / value).resolve(strict=True)
 
@@ -52,6 +63,7 @@ class Node:
     publish_client_command: bool = True
     staging_directory: str | None = None
     systemd_slice: str | None = None
+    registry_auth: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -134,10 +146,11 @@ def load_cluster(path, release_root):
         identifier(key)
         row = mapping(
             row,
-            ["address", "connection", "ssh", "install_dir", "configs", "publish_client_command", "staging_directory", "systemd_slice"],
+            ["address", "connection", "ssh", "install_dir", "configs", "publish_client_command", "staging_directory", "systemd_slice", "registry_auth"],
             key,
         )
         selected_slice = systemd_slice(row["systemd_slice"]) if "systemd_slice" in row else None
+        selected_auth = registry_auth(row.get("registry_auth", {}))
         publish_client_command = row.get("publish_client_command", True)
         if type(publish_client_command) is not bool:
             raise ValueError(f"hosts.{key}.publish_client_command must be a boolean")
@@ -236,6 +249,7 @@ def load_cluster(path, release_root):
                 publish_client_command,
                 staging_directory,
                 selected_slice,
+                selected_auth,
             )
         )
     external = raw.get("external_hub")

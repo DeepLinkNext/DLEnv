@@ -26,7 +26,7 @@ from deploy.installer.state import read, atomic, write_json, safe_home, deployme
 from deploy.installer.configuration import configuration_changes
 from deploy.installer.release import release_directory, validate_release, main as install_program
 from deploy.installer.release_files import file_digest, payload_files
-from deploy.installer.topology import systemd_slice
+from deploy.installer.topology import systemd_slice, registry_auth
 
 ROOT = Path(__file__).resolve().parents[2]
 UNIT_DIRECTORY = Path("/etc/systemd/system")
@@ -93,6 +93,9 @@ def preflight(source, home, settings, state=None, action="install"):
             raise ValueError(f"Configured systemd slice is not installed: {selected_slice}")
     worker_enabled = "worker" in roles_for(settings)
     if worker_enabled:
+        for key, path in registry_auth(settings.get("registry_auth", {})).items():
+            if not (Path(path).is_dir() if key == "docker_config" else Path(path).is_file()):
+                raise ValueError(f"Configured registry_auth.{key} path does not exist on this host")
         controllers = Path("/sys/fs/cgroup/cgroup.controllers").read_text().split()
         if not {"cpu", "memory", "pids"}.issubset(controllers):
             raise ValueError("cgroup v2 cpu,memory,pids controllers are required")
@@ -464,6 +467,18 @@ def control_resources(release, settings):
     return json.loads(result.stdout)
 
 
+def registry_environment(settings):
+    """Use the same explicit Engine client paths in units, probes and checks."""
+    names = {"docker_config": "DOCKER_CONFIG", "podman_auth_file": "REGISTRY_AUTH_FILE"}
+    return {names[key]: path for key, path in registry_auth(settings.get("registry_auth", {})).items()}
+
+
+def systemd_environment(name, value):
+    # Environment= uses systemd quoting (no shell); %% preserves literal path
+    # specifiers. JSON's string escaping covers quotes and backslashes here.
+    return "Environment=" + json.dumps(name + "=" + value.replace("%", "%%"), ensure_ascii=False)
+
+
 def render_units(home, release, generation, settings, identities):
     units = {}
     for role, name in unit_names(settings["name"], roles=roles_for(settings)).items():
@@ -482,6 +497,8 @@ def render_units(home, release, generation, settings, identities):
             text = text.replace("--config " + str(home / "config/worker.yaml"),
                 "--config " + str(home / "config/worker.yaml") + " --delegate-cgroup '" + json.dumps(control_resources(release, settings), separators=(',', ':')) + "'")
             text = text.replace("[Service]", "[Service]\nDelegate=cpu memory pids")
+            for key, value in registry_environment(settings).items():
+                text = text.replace("[Service]", "[Service]\n" + systemd_environment(key, value))
         if settings.get("systemd_slice") is not None:
             text = text.replace("[Service]", "[Service]\nSlice=" + systemd_slice(settings["systemd_slice"]))
         text = text.replace("[Service]", "[Service]\nEnvironment=UENV_INSTALL_ROOT=" + str(home))
@@ -679,9 +696,10 @@ def prepare_worker(home, release, generation, settings):
     slice_arguments = []
     if settings.get("systemd_slice") is not None:
         slice_arguments = ["--slice", systemd_slice(settings["systemd_slice"])]
+    auth_arguments = ["--setenv=" + key + "=" + value for key, value in registry_environment(settings).items()]
     try:
         probe = run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit", probe_unit,
-            *slice_arguments,
+            *slice_arguments, *auth_arguments,
             "--property=Delegate=cpu memory pids", "--setenv=UENV_INSTALL_ROOT=" + str(home), release / "bin/uenv-worker", "--config", "-",
             "--delegate-cgroup", json.dumps(control_resources(release, settings)), "--probe-runtime"], input=probe_configuration(home, release, generation, settings), text=True, capture_output=True, timeout=worker_startup_timeout(settings))
     except BaseException as error:
@@ -886,6 +904,8 @@ def relocate_uninstaller(home, config_dir=None):
 
 def role_environment(home, state, role):
     env = {**os.environ, "UENV_INSTALL_ROOT": str(home)}
+    if role == "worker":
+        env.update(registry_environment(state.get("settings", {})))
     ca = Path(state["active"]["generation"]) / "tls" / role / "ca.crt"
     if ca.exists():
         env["UENV_CA_CERT"] = str(ca)
@@ -1223,6 +1243,11 @@ def execute(args):
             settings["publish_client_command"] = node_info.get("publish_client_command", True)
             if "systemd_slice" in node_info:
                 settings["systemd_slice"] = systemd_slice(node_info["systemd_slice"])
+            selected_auth = registry_auth(node_info.get("registry_auth", {}))
+            if selected_auth:
+                settings["registry_auth"] = selected_auth
+            else:
+                settings.pop("registry_auth", None)
             if type(settings["publish_client_command"]) is not bool:
                 raise ValueError("publish_client_command must be a boolean")
     if "hub" not in roles_for(settings) and not settings["hub_endpoint"]:
@@ -1400,6 +1425,7 @@ def inspect_installed(home):
     result = {"step": state.get("current_step"), "release": file_digest(release / "SHA256SUMS"),
               "publish_client_command": state["settings"].get("publish_client_command", True),
               "systemd_slice": state["settings"].get("systemd_slice"),
+              "registry_auth": state["settings"].get("registry_auth", {}),
               "configs": content(release, "configurations", {"directory": str(home / "config"),
                                                            "roles": list(state["units"])})}
     if result["step"] == "complete":

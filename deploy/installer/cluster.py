@@ -120,7 +120,8 @@ def upload_node(client, node, stage, cluster, archive, folder):
             },
             "client": {role: cluster.endpoint(role) for role in ("server", "hub")},
             "publish_client_command": node.publish_client_command,
-            **({"systemd_slice": node.systemd_slice} if node.systemd_slice else {})
+            **({"systemd_slice": node.systemd_slice} if node.systemd_slice else {}),
+            **({"registry_auth": node.registry_auth} if node.registry_auth else {})
         },
     )
     files["node.json"] = info
@@ -216,6 +217,7 @@ print(json.dumps({"step": state.get("current_step"),
     "release": file_digest(release / "SHA256SUMS"),
     "publish_client_command": state["settings"].get("publish_client_command", True),
     "systemd_slice": state["settings"].get("systemd_slice"),
+    "registry_auth": state["settings"].get("registry_auth", {}),
     "configs": content(release, "configurations", {"directory": str(home / "config"),
         "roles": list(state["units"])})}))
 '''
@@ -307,7 +309,7 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True, nodes=
             raise ValueError("Removing nodes requires explicit maintenance; retained")
         for node in cluster.nodes:
             saved = previous.get("nodes", {}).get(node.name, {})
-            for key in ("address", "install_dir", "roles", "publish_client_command", "systemd_slice"):
+            for key in ("address", "install_dir", "roles", "publish_client_command", "systemd_slice", "registry_auth"):
                 if key in saved and saved[key] != getattr(node, key):
                     raise ValueError(
                         f"Changing installed node {node.name}/{key} installation setting requires explicit maintenance"
@@ -357,6 +359,8 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True, nodes=
                 installed = observed[node.name]
                 if installed and installed.get("systemd_slice") != node.systemd_slice:
                     raise ValueError(f"Changing installed node {node.name}/systemd_slice installation setting requires explicit maintenance")
+                if installed and installed.get("registry_auth", {}) != node.registry_auth:
+                    raise ValueError(f"Changing installed node {node.name}/registry_auth installation setting requires explicit maintenance")
                 if scoped_nodes is not None and node.name not in scoped_nodes:
                     if not installed or installed.get("step") != "complete":
                         raise ValueError(f"Node {node.name} outside --nodes must already be installed")
@@ -432,6 +436,7 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True, nodes=
                         "state": "prepared",
                         "publish_client_command": node.publish_client_command,
                         "systemd_slice": node.systemd_slice,
+                        "registry_auth": node.registry_auth,
                         "address": node.address,
                         "install_dir": node.install_dir,
                         "roles": node.roles,
@@ -786,6 +791,7 @@ def main(argv=None):
                 "connection": n.connection,
                 "install_dir": n.install_dir,
                 "systemd_slice": n.systemd_slice,
+                "registry_auth": n.registry_auth,
             }
             for n in cluster.nodes
         ],
