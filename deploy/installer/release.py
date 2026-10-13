@@ -158,7 +158,7 @@ def main(argv=None):
             copy_tree(name)
         if (source / "role-wheels").is_dir():
             copy_tree("role-wheels")
-        for name in ("deploy", "examples", "packages", "defaults", "runtime", "controller-wheels"):
+        for name in ("deploy", "examples", "training-config", "packages", "defaults", "runtime", "controller-wheels"):
             if (source / name).is_dir():
                 copy_tree(name)
         for name in ("deployment.json", "SHA256SUMS", "install.sh", "build-environment.json", "BUILD_INFO", "platform.json"):

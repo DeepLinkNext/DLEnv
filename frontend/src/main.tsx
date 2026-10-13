@@ -321,7 +321,7 @@ function App() {
         <div className="sidebar-bottom">
           <a
             className="help-link"
-            href="https://uenv.io"
+            href="http://uenv.io"
             target="_blank"
             rel="noopener noreferrer"
           >

@@ -235,6 +235,7 @@ def main(argv=None):
         if (ROOT / "examples").is_dir():
             shutil.copytree(ROOT / "examples", stage / "examples",
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(ROOT / "training-config", stage / "training-config")
         # Author packages own source preparation and fixed metadata; shipped
         # independently of the optional usage examples.
         for family in ("datasets", "tools"):

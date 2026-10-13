@@ -25,7 +25,7 @@ import yaml
 from ...training_data import prepare_training
 from ...result_export import training_run_ids
 from .sampling import validate_chat_template_kwargs
-from .configuration import load_template, agent_loop
+from .configuration import load_template
 
 
 _TERMINAL = {"SUCCEEDED", "FAILED", "STOPPED"}
@@ -166,6 +166,11 @@ def validate_config(settings, body):
         raise ValueError("TRAINING_RUN_REQUIRED")
 
     def merge(base, change, path=""):
+        if path == "/actor_rollout_ref/rollout/agent/agent_loop_config_path":
+            # A submitted recipe can come from another Python installation.
+            # This executable hook belongs to the operator's Bridge package;
+            # never open or execute the submitted path.
+            return deepcopy(base)
         if path == "/data/apply_chat_template_kwargs":
             return validate_chat_template_kwargs(change)
         if isinstance(base, dict):
@@ -311,8 +316,6 @@ def create(settings, identifier, fingerprint, body, *, client_factory=_client, p
         _write(root / "client.yaml", {"server": settings["server"], "hub": settings["hub"]}, as_yaml=True)
         cfg["data"]["train_files"] = [str(prepared / "samples.jsonl")]
         cfg["data"]["val_files"] = [str(validation / "samples.jsonl")]
-        _write(root / "agent-loop.yaml", agent_loop(), as_yaml=True)
-        cfg["actor_rollout_ref"]["rollout"]["agent"]["agent_loop_config_path"] = str(root / "agent-loop.yaml")
         cfg["trainer"]["default_local_dir"] = str(root / "checkpoints")
         cfg["trainer"]["logger"] = ["console", "file"]
         cfg["trainer"]["experiment_name"] = identifier

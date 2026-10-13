@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 from uenv.bridge.integrations.verl import jobs
+from uenv.bridge.integrations.verl.configuration import export_templates
 from uenv.bridge.result_export import training_results, training_run_ids
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +60,33 @@ class VeRLJobsTests(unittest.TestCase):
         body['validation_run']['dataset']['split'] = 'test'
         body['trainer']['data']['val_files'] = ['./validation-input/samples.jsonl']
         return body
+
+    def test_shipped_trainer_files_are_accepted_without_export(self):
+        for mode in ('sync', 'async'):
+            body = self.hub_validation_body()
+            body['mode'] = mode
+            body['trainer'] = yaml.safe_load((ROOT / 'training-config' / f'verl_{mode}.yaml').read_text())
+            body['trainer']['actor_rollout_ref']['model']['path'] = body['run']['model']['model_id']
+            result = jobs.validate_config(self.settings, body)
+            self.assertTrue(Path(result['actor_rollout_ref']['rollout']['agent']['agent_loop_config_path']).is_file())
+        self.client.submit_job.assert_not_called()
+
+    def test_exported_recipes_use_operator_package_for_both_modes(self):
+        out = export_templates(self.root / 'export')
+        for mode in ('sync', 'async'):
+            body = self.hub_validation_body()
+            body['mode'] = mode
+            body['trainer'] = yaml.safe_load((out / f'verl_{mode}.yaml').read_text())
+            body['trainer']['actor_rollout_ref']['model']['path'] = body['run']['model']['model_id']
+            agent = body['trainer']['actor_rollout_ref']['rollout']['agent']
+            expected = jobs.template(self.settings, mode)['actor_rollout_ref']['rollout']['agent']['agent_loop_config_path']
+            for submitted in (agent['agent_loop_config_path'], '/other/python/agent-loop.yaml',
+                              './agent-loop.yaml', None, '${oc.env:UNTRUSTED}'):
+                agent['agent_loop_config_path'] = submitted
+                cfg = jobs.validate_config(self.settings, body)
+                self.assertEqual(cfg['actor_rollout_ref']['rollout']['agent']['agent_loop_config_path'], expected)
+                self.assertEqual(agent['agent_loop_config_path'], submitted)
+        self.client.submit_job.assert_not_called()
 
     def test_integral_json_numbers_preserve_floating_recipe_semantics(self):
         body = self.hub_validation_body()
@@ -156,6 +184,9 @@ class VeRLJobsTests(unittest.TestCase):
         self.assertEqual(cfg['data']['val_files'], [str(root / 'validation/samples.jsonl')])
         self.assertEqual(json.loads((root / 'validation/partition-audit.json').read_text())['overlap'], 0)
         self.assertEqual(cfg['trainer']['logger'], ['console', 'file'])
+        loop = Path(cfg['actor_rollout_ref']['rollout']['agent']['agent_loop_config_path'])
+        self.assertTrue(loop.is_file())
+        self.assertFalse((root / 'agent-loop.yaml').exists())
         self.assertEqual(cfg['uenv']['output_dir'], str(root / 'runs'))
         self.assertEqual(kwargs['runtime_env']['env_vars']['VERL_FILE_LOGGER_PATH'], str(root / 'metrics.jsonl'))
         self.assertEqual(shlex.split(kwargs['runtime_env']['py_executable']), [self.settings['python']])
