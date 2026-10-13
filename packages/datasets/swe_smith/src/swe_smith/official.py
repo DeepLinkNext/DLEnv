@@ -70,6 +70,12 @@ def installation_argv(repo):
                     ' --requirement "$HOME/.uenv-dspy-proxy-requirements.txt"',
                     '"$HOME/.uenv-dspy-proxy/bin/python" -m pip install --ignore-installed --no-deps ' +
                     '"litellm==1.74.3"',
+                    "python -c " + shlex.quote(
+                        "import os; from pathlib import Path; root=Path(os.environ['HOME']); "
+                        "directory=root/'.uenv-dspy-proxy-cli'; directory.mkdir(exist_ok=True); "
+                        "link=directory/'litellm'; link.unlink(missing_ok=True); "
+                        "link.symlink_to(root/'.uenv-dspy-proxy/bin/litellm')"
+                    ),
                     "python -m pip install --user --constraint " + constraints +
                     " pytest==8.3.5 pytest-mock==3.14.0 pytest-asyncio==0.26.0"
                     " Pillow==11.1.0 datamodel-code-generator==0.26.3 mcp==1.5.0"]
@@ -191,7 +197,7 @@ def test_command(row):
         # task-local venv, while pytest still uses the image Python and MCP 1.5.
         if 'pytest ' not in command:
             raise ValueError('SWE_SMITH_UNEXPECTED_DSPY_TEST_COMMAND')
-        command = command.replace('pytest ', 'env PATH="$HOME/.uenv-dspy-proxy/bin:$PATH" pytest ', 1)
+        command = command.replace('pytest ', 'env PATH="$HOME/.uenv-dspy-proxy-cli:$PATH" pytest ', 1)
     return command
 
 

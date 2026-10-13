@@ -1,5 +1,6 @@
 import json
 import shlex
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -68,8 +69,23 @@ def test_dspy_proxy_path_is_set_after_conda_activation_and_keeps_pytest():
            'instance_id': 'stanfordnlp__dspy.651a4c71.case'}
     command = official_test_command(row)
     assert command.index('conda activate testbed;') < command.index('env PATH=')
-    assert 'env PATH="$HOME/.uenv-dspy-proxy/bin:$PATH" pytest --disable-warnings' in command
+    assert 'env PATH="$HOME/.uenv-dspy-proxy-cli:$PATH" pytest --disable-warnings' in command
     assert '--verbose' in command and '--tb=short' in command
+
+
+def test_dspy_proxy_path_exposes_only_proxy_cli_and_keeps_image_python(tmp_path):
+    import os, shutil, subprocess, sys
+    env = dict(os.environ, HOME=str(tmp_path))
+    proxy = tmp_path / '.uenv-dspy-proxy/bin'; proxy.mkdir(parents=True)
+    (proxy / 'litellm').write_text('#!/bin/sh\nexit 0\n'); (proxy / 'litellm').chmod(0o755)
+    (proxy / 'python').write_text('must never be resolved by the MCP test server')
+    setup = installation_argv('swesmith/stanfordnlp__dspy.651a4c71')[0][2]
+    line = next(line for line in setup.splitlines() if 'link.symlink_to' in line)
+    argv = shlex.split(line); argv[0] = sys.executable
+    subprocess.run(argv, env=env, check=True)
+    path = str(tmp_path / '.uenv-dspy-proxy-cli') + os.pathsep + os.environ['PATH']
+    assert Path(shutil.which('litellm', path=path)).resolve() == (proxy/'litellm').resolve()
+    assert shutil.which('python', path=path) == shutil.which('python')
 
 
 def test_repository_timeout_retains_partial_stage_logs_and_original_code():
