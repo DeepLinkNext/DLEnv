@@ -34,9 +34,10 @@ def _diagnostic_text(value):
 
 
 def prepare_repository(task, workspace, copy_artifact):
+    from .command_output import run_captured
     staging = ".uenv-repository-" + uuid4().hex
     def checked(argv):
-        result = workspace.run(argv)
+        result = run_captured(workspace, argv, prefix='/workspace/.uenv-prepare')
         if result["exit_code"]:
             from uenv.sdk.errors import RpcError
             report = {
@@ -44,11 +45,12 @@ def prepare_repository(task, workspace, copy_artifact):
                 "argv": [_diagnostic_text(value) for value in argv],
                 "stdout_tail": _diagnostic_text(result["stdout"]),
                 "stderr_tail": _diagnostic_text(result["stderr"]),
+                **({"timed_out": True, "error_code": result["error_code"]} if result.get('timed_out') else {}),
             }
             workspace.write_file("repository-preparation-error.json", json.dumps(report).encode())
             # Runtime already retains explicitly exported evidence on score failure.
             diagnostic = workspace.export_file("repository-preparation-error.json", media_type="application/json")
-            raise RpcError("REPOSITORY_PREPARATION_FAILED", diagnostic_ref=diagnostic)
+            raise RpcError(result.get('error_code', "REPOSITORY_PREPARATION_FAILED"), diagnostic_ref=diagnostic)
         return result
     checked(["mkdir", staging])
     try:

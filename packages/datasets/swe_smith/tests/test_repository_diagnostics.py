@@ -14,10 +14,16 @@ class FailingWorkspace:
         self.files = {}
         self.exported = []
 
-    def run(self, argv):
+    def run(self, argv, timeout_ms=None, cwd='.'):
+        stdout, stderr = argv[4:6]
+        argv = argv[6:]
         failed = len(argv) > 1 and argv[1].endswith('/prepare.py')
-        return {'exit_code': 9 if failed else 0, 'stdout': b'compiler output',
-                'stderr': b'fatal: https://user:secret@example.test/repo token=abc123\n'}
+        self.files[stdout] = b'compiler output'
+        self.files[stderr] = b'fatal: https://user:secret@example.test/repo token=abc123\n'
+        return {'exit_code': 9 if failed else 0, 'stdout': b'', 'stderr': b''}
+
+    def read_file(self, path):
+        return self.files[path]
 
     def write_file(self, path, content):
         self.files[path] = content

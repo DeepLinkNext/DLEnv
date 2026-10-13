@@ -1,0 +1,97 @@
+import json
+import shlex
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from swe_smith.official import installation_argv, test_command as official_test_command, profile
+from swe_smith.repository import prepare_repository
+from swe_smith.scorer import SweSmithScorer
+from uenv.sdk.errors import RpcError
+
+
+def test_modin_minimal_file_union_keeps_all_original_graded_nodes():
+    repo = 'swesmith/modin-project__modin.8c7799fd'
+    f2p = ['modin/tests/numpy/test_array.py::test_array_where']
+    p2p = ['modin/tests/numpy/test_array.py::test_array_repr',
+           'modin/tests/numpy/test_array_logic.py::test_logic']
+    row = {'repo': repo, 'instance_id': 'modin-project__modin.8c7799fd.case', 'FAIL_TO_PASS': f2p, 'PASS_TO_PASS': p2p}
+    original, files = profile(repo).get_test_cmd(row)
+    files = [str(path) for path in files]
+    assert files.count('modin/tests/numpy/test_array.py') == 2
+    result = official_test_command(row)
+    assert result.count('modin/tests/numpy/test_array.py') == 1
+    assert result.endswith(shlex.join(list(dict.fromkeys(files))))
+    assert row['FAIL_TO_PASS'] == f2p and row['PASS_TO_PASS'] == p2p
+
+
+def test_dspy_constraints_keep_image_core_and_include_its_declared_proxy_fixture():
+    script = installation_argv('swesmith/stanfordnlp__dspy.651a4c71')[0][2]
+    assert "m.requires('litellm')" in shlex.split(script.splitlines()[2])[2]
+    for command in profile('swesmith/stanfordnlp__dspy.651a4c71').install_cmds:
+        assert 'PIP_CONSTRAINT="$HOME/.uenv-dspy-image-constraints.txt" ' + command in script
+    assert '--requirement "$HOME/.uenv-dspy-proxy-requirements.txt"' in script
+    for dependency in ['pytest==8.3.5', 'pytest-mock==3.14.0', 'pytest-asyncio==0.26.0',
+                       'Pillow==11.1.0', 'datamodel-code-generator==0.26.3', 'mcp==1.5.0']:
+        assert dependency in script
+    assert 'pip install -e .[dev]' not in script
+    assert 'python -m venv --system-site-packages "$HOME/.uenv-dspy-proxy"' in script
+    assert '"litellm==1.74.3"' in script
+
+
+def test_hydra_uses_sdk_binding_before_scoring_without_rewriting_test_ids():
+    order = []
+    workspace = SimpleNamespace(
+        configure_bindings=lambda bindings: order.append(('binding', bindings)),
+        write_file=lambda *args: None,
+        export_file=lambda *args, **kwargs: {'uri': 'test:report'},
+    )
+    scorer = SweSmithScorer(workspace=workspace, workspace_factory=lambda *_: None,
+                           read_artifact=lambda *_: None, read_trajectory=lambda *_: None)
+    request = SimpleNamespace(task=SimpleNamespace(input=SimpleNamespace(
+        repo='swesmith/facebookresearch__hydra.0f03eb60', workspace_path='/workspace/repo')))
+    report = {'status': 'ok', 'success': True, 'report': {'per_test': {'test[/testbed/conf]': True}}}
+    def grade(*args):
+        order.append(('score', None))
+        return report
+    with patch('swe_smith.scorer.prepare_repository', side_effect=lambda *args: order.append(('prepare', None))), \
+         patch('swe_smith.scorer._run_swe', side_effect=grade):
+        result = scorer.score(request)
+    assert result.reward == 1
+    assert order == [('prepare', None), ('binding', [{'source': 'repo', 'destination': '/testbed'}]), ('score', None)]
+    assert list(report['report']['per_test']) == ['test[/testbed/conf]']
+
+
+def test_dspy_proxy_path_is_set_after_conda_activation_and_keeps_pytest():
+    row = {'repo': 'swesmith/stanfordnlp__dspy.651a4c71',
+           'instance_id': 'stanfordnlp__dspy.651a4c71.case'}
+    command = official_test_command(row)
+    assert command.index('conda activate testbed;') < command.index('env PATH=')
+    assert 'env PATH="$HOME/.uenv-dspy-proxy/bin:$PATH" pytest --disable-warnings' in command
+    assert '--verbose' in command and '--tb=short' in command
+
+
+def test_repository_timeout_retains_partial_stage_logs_and_original_code():
+    class Workspace:
+        def __init__(self): self.files = {}; self.failed = False
+        def write_file(self, path, content): self.files[path] = content
+        def read_file(self, path): return self.files[path]
+        def export_file(self, path, **kwargs):
+            return {'uri': 'test:' + path, 'digest': 'sha256:' + 'a' * 64,
+                    'size_bytes': len(self.files[path]), 'media_type': 'application/json'}
+        def run(self, argv, timeout_ms=None, cwd='.'):
+            if len(argv) > 7 and argv[7].endswith('/prepare.py'):
+                self.files[argv[4]] = b'copy completed\n'
+                self.files[argv[5]] = b'UENV_REPOSITORY_STAGE checkout\n'
+                raise RpcError('PROCESS_TIMEOUT')
+            return {'exit_code': 0, 'stdout': b'', 'stderr': b''}
+    workspace = Workspace()
+    task = SimpleNamespace(input=SimpleNamespace(runtime_assets=[], model_dump=lambda: {}))
+    with pytest.raises(RpcError) as error:
+        prepare_repository(task, workspace, lambda *_: None)
+    assert error.value.code == 'PROCESS_TIMEOUT'
+    assert error.value.diagnostic_ref['uri'] == 'test:repository-preparation-error.json'
+    report = json.loads(workspace.files['repository-preparation-error.json'])
+    assert report['timed_out'] and report['stdout_tail'] == 'copy completed\n'
+    assert report['stderr_tail'].endswith('checkout\n')

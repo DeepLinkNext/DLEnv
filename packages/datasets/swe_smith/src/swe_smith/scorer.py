@@ -1,4 +1,5 @@
 from .repository import prepare_repository
+from .command_output import run_captured as _run_test
 import re
 
 import time
@@ -30,37 +31,6 @@ def _error(code, report):
     }
 
 
-def _run_test(sandbox, argv, timeout_ms, cwd):
-    """Preserve complete test logs through the existing Workspace file API.
-
-    The command RPC remains bounded at 1 MiB. The same file capture pattern
-    used by SWE-bench Verified retains argv, exit status, timeout, and the
-    existing Workspace file-size and safety checks.
-    """
-    stdout_path = "/workspace/.uenv-test.stdout"
-    stderr_path = "/workspace/.uenv-test.stderr"
-    sandbox.write_file(stdout_path, b"")
-    sandbox.write_file(stderr_path, b"")
-    timed_out = False
-    try:
-        result = sandbox.run([
-            "/bin/sh", "-c",
-            'stdout=$1; stderr=$2; shift 2; exec "$@" >"$stdout" 2>"$stderr"',
-            "uenv-swe-test", stdout_path, stderr_path, *argv,
-        ], timeout_ms, cwd=cwd)
-    except RpcError as error:
-        if not error.code.endswith("TIMEOUT"):
-            raise
-        timed_out = True
-        result = {"exit_code": -1}
-    captured = {"exit_code": result["exit_code"],
-                "stdout": sandbox.read_file(stdout_path),
-                "stderr": sandbox.read_file(stderr_path)}
-    if timed_out:
-        captured["timed_out"] = True
-    return captured
-
-
 def _run_swe(request, scorer, sandbox, parser):
     private = request.private_data.model_dump()
     plan = private["evaluation_plan"]
@@ -68,7 +38,11 @@ def _run_swe(request, scorer, sandbox, parser):
     if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base):
         raise ValueError("REPOSITORY_REQUIRES_EXACT_COMMIT")
     cwd = plan["cwd"]
-    git = ["git", "-c", "safe.directory=" + cwd, "-c", "core.hooksPath=/dev/null"]
+    # Hydra parameterizes its official test IDs with absolute image paths.
+    # Execute the same checkout at its declared image path through the SDK
+    # binding, rather than rewriting expected IDs or grading aliases.
+    image_cwd = "/testbed" if getattr(request.task.input, 'repo', None) == "swesmith/facebookresearch__hydra.0f03eb60" else cwd
+    git = ["git", "-c", "safe.directory=" + image_cwd, "-c", "core.hooksPath=/dev/null"]
     logs = []
     deadline = time.monotonic() + plan["timeout_ms"] / 1000
 
@@ -76,15 +50,20 @@ def _run_swe(request, scorer, sandbox, parser):
         remaining = int((deadline - time.monotonic()) * 1000)
         if remaining <= 0:
             raise TimeoutError("SCORER_TIMEOUT")
-        result = (_run_test(sandbox, argv, remaining, cwd) if test_output
-                  else sandbox.run(argv, remaining, cwd=cwd))
+        execution_argv = argv
+        if image_cwd != cwd:
+            execution_argv = ["bash", "-c", 'cd -- "$1" || exit; shift; exec "$@"',
+                              "uenv-swe-image-cwd", image_cwd, *argv]
+        result = _run_test(sandbox, execution_argv, remaining, cwd)
         logs.append(
             {
                 "argv": argv,
+                "cwd": image_cwd,
                 "exit_code": result["exit_code"],
                 "stdout": result["stdout"].decode(errors="replace"),
                 "stderr": result["stderr"].decode(errors="replace"),
                 **({"timed_out": True} if result.get("timed_out") else {}),
+                **({"error_code": result["error_code"]} if result.get("error_code") else {}),
             }
         )
         return result
@@ -182,6 +161,10 @@ class SweSmithScorer(Scorer):
     def score(self, request: ScoreInput) -> ScoreResult:
         workspace = self.workspace
         prepare_repository(request.task, workspace, self.copy_artifact)
+        if request.task.input.repo == "swesmith/facebookresearch__hydra.0f03eb60":
+            from pathlib import PurePosixPath
+            source = str(PurePosixPath(request.task.input.workspace_path).relative_to('/workspace'))
+            workspace.configure_bindings([{"source": source, "destination": "/testbed"}])
         report = _run_swe(request, self, workspace, "django" if request.task.input.repo.strip().lower() == "django/django" else "pytest")
         workspace.write_file("score-report.json", json.dumps(report["report"]).encode())
         evidence = workspace.export_file("score-report.json", media_type="application/json")

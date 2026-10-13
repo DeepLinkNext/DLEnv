@@ -54,8 +54,7 @@ def test_go_runner_preserves_image_path_without_changing_official_command():
     assert official_test_argv(row) == ['bash', '-c', profile(row['repo']).test_cmd]
 
 
-@pytest.mark.parametrize('repo', ['swesmith/stanfordnlp__dspy.651a4c71',
-                                 'swesmith/Project-MONAI__MONAI.a09c1f08'])
+@pytest.mark.parametrize('repo', ['swesmith/Project-MONAI__MONAI.a09c1f08'])
 def test_missing_image_test_driver_is_installed_in_task_home(repo):
     script = installation_argv(repo)[0][2]
     assert script.endswith('python -m pip install --user pytest==8.3.5')

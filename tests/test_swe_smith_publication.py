@@ -114,13 +114,14 @@ class SweSmithPublicationTests(unittest.TestCase):
             private = {'evaluation_plan': plan, 'test_patch': None, 'fail_to_pass': ['test'], 'pass_to_pass': []}
             request = SimpleNamespace(task=SimpleNamespace(input=task_input),
                                       private_data=SimpleNamespace(model_dump=lambda: private), final_answer=[])
+            captures = root / '.git/uenv-workspace'; captures.mkdir()
             def run(argv, timeout, *, cwd):
-                argv = [str(root / Path(v).name) if v.startswith('/workspace/.uenv-') else v for v in argv]
+                argv = [str(captures / Path(v).name) if v.startswith('/workspace/.uenv-') else v for v in argv]
                 result = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout/1000)
                 return dict(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
             workspace = SimpleNamespace(run=run,
-                write_file=lambda path, content: (root / Path(path).name).write_bytes(content),
-                read_file=lambda path: (root / Path(path).name).read_bytes())
+                write_file=lambda path, content: (captures / Path(path).name).write_bytes(content),
+                read_file=lambda path: (captures / Path(path).name).read_bytes())
             with patch.object(scoring, 'scoring_base', return_value=base), patch(
                     'swe_smith.official.profile', return_value=SimpleNamespace(_is_test_path=lambda *args: False)), patch(
                     'swe_smith.official.grade', return_value={'success': True, 'tests_run': 1, 'tests_passed': 1, 'per_test': {}}):

@@ -33,6 +33,14 @@ def test_hidden_test_reset_preserves_editable_metadata(tmp_path, ignored):
 
     class Sandbox:
         def run(self, argv, timeout, *, cwd):
+            stdout, stderr = argv[4:6]
+            original = argv[6:]
+            result = self._run(original, cwd)
+            self.write_file(stdout, result['stdout'])
+            self.write_file(stderr, result['stderr'])
+            return dict(exit_code=result['exit_code'], stdout=b'', stderr=b'')
+
+        def _run(self, argv, cwd):
             if argv == ["stop-after-install"]:
                 return dict(exit_code=7, stdout=b"", stderr=b"expected fixture stop")
             if argv == ["verify-install"]:
@@ -47,9 +55,14 @@ def test_hidden_test_reset_preserves_editable_metadata(tmp_path, ignored):
             return dict(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
 
         def write_file(self, path, content):
-            assert path == "/workspace/.uenv-candidate.patch"
-            assert content.startswith(b"diff --git")
-            (tmp_path / '.candidate.patch').write_bytes(content)
+            if path == "/workspace/.uenv-candidate.patch":
+                assert content.startswith(b"diff --git")
+                (tmp_path / '.candidate.patch').write_bytes(content)
+            else:
+                (tmp_path / path.rsplit('/', 1)[1]).write_bytes(content)
+
+        def read_file(self, path):
+            return (tmp_path / path.rsplit('/', 1)[1]).read_bytes()
 
     task_input = SimpleNamespace(
         setup_argv=[["verify-install"]], model_dump=lambda: {"base_commit": base}

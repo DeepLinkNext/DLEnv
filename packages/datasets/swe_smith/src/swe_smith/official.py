@@ -45,7 +45,35 @@ def installation_argv(repo):
         # This immutable checkout declares the legacy Flit metadata table;
         # Flit 4 removed it. Install the compatible backend in the task home.
         commands = ["python -m pip install 'flit_core>=3.4,<4'", "python -m pip install --no-build-isolation -e ."]
-    if repo in {"swesmith/stanfordnlp__dspy.651a4c71", "swesmith/Project-MONAI__MONAI.a09c1f08"}:
+    if repo == "swesmith/stanfordnlp__dspy.651a4c71":
+        # The image contains the core runtime, but not the test dependencies
+        # declared by this checkout. Freeze image versions before installing
+        # the declared test dependencies, including the local LiteLLM proxy
+        # fixture. Read its extras from the image's fixed LiteLLM metadata.
+        constraints = '"$HOME/.uenv-dspy-image-constraints.txt"'
+        freeze = (
+            "import importlib.metadata as m, os; from pathlib import Path; "
+            "from packaging.requirements import Requirement; "
+            "extra=[r for text in m.requires('litellm') or [] if (r:=Requirement(text)).marker "
+            "and 'extra' in str(r.marker) and r.marker.evaluate({'extra':'proxy'})]; "
+            "mutable={'dspy',*[r.name.lower().replace('_','-') for r in extra]}; "
+            "rows=sorted({d.metadata['Name']+'=='+d.version for d in m.distributions() "
+            "if d.metadata.get('Name') and d.metadata['Name'].lower().replace('_','-') not in mutable}); "
+            "Path(os.environ['HOME'],'.uenv-dspy-image-constraints.txt').write_text('\\n'.join(rows)+'\\n'); "
+            "Path(os.environ['HOME'],'.uenv-dspy-proxy-requirements.txt').write_text("
+            "'\\n'.join(str(r).split(';',1)[0].strip() for r in extra)+'\\n')"
+        )
+        commands = ["python -c " + shlex.quote(freeze),
+                    *["PIP_CONSTRAINT=" + constraints + " " + cmd for cmd in commands],
+                    'python -m venv --system-site-packages "$HOME/.uenv-dspy-proxy"',
+                    '"$HOME/.uenv-dspy-proxy/bin/python" -m pip install --constraint ' + constraints +
+                    ' --requirement "$HOME/.uenv-dspy-proxy-requirements.txt"',
+                    '"$HOME/.uenv-dspy-proxy/bin/python" -m pip install --ignore-installed --no-deps ' +
+                    '"litellm==1.74.3"',
+                    "python -m pip install --user --constraint " + constraints +
+                    " pytest==8.3.5 pytest-mock==3.14.0 pytest-asyncio==0.26.0"
+                    " Pillow==11.1.0 datamodel-code-generator==0.26.3 mcp==1.5.0"]
+    if repo == "swesmith/Project-MONAI__MONAI.a09c1f08":
         # These pinned images carry a pytest launcher without the pytest
         # distribution. Supply the test driver in the writable task home;
         # retain the repository's installation, plugins and graded targets.
@@ -132,7 +160,20 @@ def restored_test_paths(repo, paths, expected):
 
 
 def test_command(row):
-    command, _ = profile(row['repo']).get_test_cmd(row)
+    from swesmith.profiles.python import PythonProfile
+    repository = profile(row['repo'])
+    command, paths = repository.get_test_cmd(row)
+    if isinstance(repository, PythonProfile) and repository.min_testing and paths:
+        # Upstream deduplicates F2P and P2P files separately, then concatenates
+        # them. Running a shared file twice can change process-global fixtures
+        # (e.g. Modin's warn-once cache). Keep the stable union of every file.
+        paths = [str(path) for path in paths]
+        unique = list(dict.fromkeys(paths))
+        if len(unique) != len(paths):
+            suffix = ' ' + ' '.join(paths)
+            if not command.endswith(suffix):
+                raise ValueError('SWE_SMITH_UNEXPECTED_TEST_FILE_SUFFIX')
+            command = command[:-len(suffix)] + ' ' + shlex.join(unique)
     if row['repo'] == "swesmith/pydantic__pydantic.acb0f10f":
         # Same official runner and pytest flags; only relocate its executable
         # from root's private installation to the task-local pinned uv above.
@@ -144,6 +185,13 @@ def test_command(row):
     # Preserve the official selection and warning policy while retaining the
     # traceback needed to distinguish a candidate failure from a broken image.
     command = command.replace('--tb=no', '--tb=short')
+    if row['repo'] == 'swesmith/stanfordnlp__dspy.651a4c71':
+        # The historical DSPy MCP tests expect the 1.5 API; the image's pinned
+        # LiteLLM proxy declares MCP 1.10. Keep its official CLI in a separate
+        # task-local venv, while pytest still uses the image Python and MCP 1.5.
+        if 'pytest ' not in command:
+            raise ValueError('SWE_SMITH_UNEXPECTED_DSPY_TEST_COMMAND')
+        command = command.replace('pytest ', 'env PATH="$HOME/.uenv-dspy-proxy/bin:$PATH" pytest ', 1)
     return command
 
 
