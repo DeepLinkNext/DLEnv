@@ -66,7 +66,7 @@ def installation_argv(repo):
             "'\\n'.join(str(r).split(';',1)[0].strip() for r in extra)+'\\n')"
         )
         commands = [f'export PIP_NO_INDEX=1 PIP_FIND_LINKS="$HOME/{WHEELHOUSE_DIRECTORY}" PIP_DISABLE_PIP_VERSION_CHECK=1',
-                    "python -c " + shlex.quote(freeze),
+                    "python -s -c " + shlex.quote(freeze),
                     *["PIP_CONSTRAINT=" + constraints + " " + cmd for cmd in commands],
                     'python -m venv --system-site-packages "$HOME/.uenv-dspy-proxy"',
                     '"$HOME/.uenv-dspy-proxy/bin/python" -m pip install --constraint ' + constraints +

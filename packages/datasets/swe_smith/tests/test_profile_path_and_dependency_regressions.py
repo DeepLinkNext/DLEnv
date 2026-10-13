@@ -29,7 +29,7 @@ def test_modin_minimal_file_union_keeps_all_original_graded_nodes():
 
 def test_dspy_constraints_keep_image_core_and_include_its_declared_proxy_fixture():
     script = installation_argv('swesmith/stanfordnlp__dspy.651a4c71')[0][2]
-    freeze=next(shlex.split(line)[2] for line in script.splitlines() if line.startswith('python -c ') and 'm.requires' in line)
+    freeze=next(shlex.split(line)[3] for line in script.splitlines() if line.startswith('python -s -c ') and 'm.requires' in line)
     assert "m.requires('litellm')" in freeze
     for command in profile('swesmith/stanfordnlp__dspy.651a4c71').install_cmds:
         assert 'PIP_CONSTRAINT="$HOME/.uenv-dspy-image-constraints.txt" ' + command in script
@@ -121,3 +121,29 @@ def test_repository_timeout_retains_partial_stage_logs_and_original_code():
     report = json.loads(workspace.files['repository-preparation-error.json'])
     assert report['timed_out'] and report['stdout_tail'] == 'copy completed\n'
     assert report['stderr_tail'].endswith('checkout\n')
+
+
+def test_dspy_image_constraints_ignore_user_dependencies_on_repeated_setup(tmp_path):
+    import os, subprocess, sys, packaging
+    image=tmp_path/'image';image.mkdir()
+    metadata=image/'litellm-1.74.3.dist-info';metadata.mkdir()
+    (metadata/'METADATA').write_text('Metadata-Version: 2.1\nName: litellm\nVersion: 1.74.3\nProvides-Extra: proxy\nRequires-Dist: mcp==1.10.0; extra == "proxy"\n')
+    userbase=tmp_path/'user'
+    usersite=userbase/'lib'/('python'+str(sys.version_info.major)+'.'+str(sys.version_info.minor))/'site-packages'
+    usermeta=usersite/'uenv_user_dependency-99.9.dist-info';usermeta.mkdir(parents=True)
+    (usermeta/'METADATA').write_text('Metadata-Version: 2.1\nName: uenv-user-dependency\nVersion: 99.9\n')
+    home=tmp_path/'home';home.mkdir()
+    env=dict(os.environ,HOME=str(home),PYTHONUSERBASE=str(userbase),PYTHONPATH=os.pathsep.join([str(image),str(Path(packaging.__file__).parent.parent)]))
+    env.pop('PYTHONNOUSERSITE',None)
+    probe=[sys._base_executable,'-c',"import importlib.metadata as m;print(m.version('uenv-user-dependency'))"]
+    assert subprocess.check_output(probe,env=env,text=True).strip()=='99.9'
+    script=installation_argv('swesmith/stanfordnlp__dspy.651a4c71')[0][2]
+    line=next(line for line in script.splitlines() if 'm.requires' in line)
+    argv=shlex.split(line);argv[0]=sys._base_executable
+    # The second freeze must still describe the fixed image, even when task
+    # dependencies installed by the first preparation remain in this HOME.
+    for _ in range(2):
+        subprocess.run(argv,env=env,check=True)
+        constraints=(home/'.uenv-dspy-image-constraints.txt').read_text()
+        assert 'uenv-user-dependency' not in constraints
+        assert 'mcp==1.10.0' in (home/'.uenv-dspy-proxy-requirements.txt').read_text()
