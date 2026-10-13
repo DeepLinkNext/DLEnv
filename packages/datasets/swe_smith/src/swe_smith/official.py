@@ -46,6 +46,7 @@ def installation_argv(repo):
         # Flit 4 removed it. Install the compatible backend in the task home.
         commands = ["python -m pip install 'flit_core>=3.4,<4'", "python -m pip install --no-build-isolation -e ."]
     if repo == "swesmith/stanfordnlp__dspy.651a4c71":
+        from .repository import WHEELHOUSE_DIRECTORY
         # The image contains the core runtime, but not the test dependencies
         # declared by this checkout. Freeze image versions before installing
         # the declared test dependencies, including the local LiteLLM proxy
@@ -64,7 +65,8 @@ def installation_argv(repo):
             "Path(os.environ['HOME'],'.uenv-dspy-proxy-requirements.txt').write_text("
             "'\\n'.join(str(r).split(';',1)[0].strip() for r in extra)+'\\n')"
         )
-        commands = ["python -c " + shlex.quote(freeze),
+        commands = [f'export PIP_NO_INDEX=1 PIP_FIND_LINKS="$HOME/{WHEELHOUSE_DIRECTORY}" PIP_DISABLE_PIP_VERSION_CHECK=1',
+                    "python -c " + shlex.quote(freeze),
                     *["PIP_CONSTRAINT=" + constraints + " " + cmd for cmd in commands],
                     'python -m venv --system-site-packages "$HOME/.uenv-dspy-proxy"',
                     '"$HOME/.uenv-dspy-proxy/bin/python" -m pip install --constraint ' + constraints +

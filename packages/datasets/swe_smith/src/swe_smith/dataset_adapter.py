@@ -7,6 +7,7 @@ from pathlib import Path
 from uenv.sdk import DatasetAdapter, PreparedSample
 
 from .models import SweSmithInput, SweSmithPrivateData
+from .repository import WHEELHOUSE_MEDIA_TYPE, WHEELHOUSE_FILENAME
 
 
 class SweSmithAdapter(DatasetAdapter):
@@ -26,10 +27,25 @@ class SweSmithAdapter(DatasetAdapter):
                 repo = lock["repositories"][row["repo"]]
                 row["base_commit"] = repo["commits"][row["instance_id"]]
                 row["image_name"] = repo["images"][row["image_name"]]
+            if row.get('repo') == 'swesmith/stanfordnlp__dspy.651a4c71' and not any(
+                    isinstance(ref, dict) and ref.get('media_type') == WHEELHOUSE_MEDIA_TYPE
+                    for ref in row.get('runtime_assets', [])):
+                wheelhouse = Path(path).parent / WHEELHOUSE_FILENAME
+                if not wheelhouse.is_file():
+                    raise ValueError('SWE_SMITH_PUBLIC_DEPENDENCY_ASSET_REQUIRED')
+                row['_dependency_archive_path'] = str(wheelhouse)
             yield row
 
     def normalize(self, row: dict) -> PreparedSample:
         row = prepare_row(row, self)
+        if row['repo'] == 'swesmith/stanfordnlp__dspy.651a4c71' and not any(
+                isinstance(ref, dict) and ref.get('media_type') == WHEELHOUSE_MEDIA_TYPE
+                for ref in row['runtime_assets']):
+            path = row.get('_dependency_archive_path')
+            if path is None:
+                raise ValueError('SWE_SMITH_PUBLIC_DEPENDENCY_ASSET_REQUIRED')
+            reference = self.store_file(path, media_type=WHEELHOUSE_MEDIA_TYPE)
+            row['runtime_assets'] = [*row['runtime_assets'], reference]
         return PreparedSample(
             sample_id=str(row["instance_id"]),
             runtime=sample_runtime(row),

@@ -1,5 +1,6 @@
 """Prepare the immutable source repository in an Environment or scoring workspace."""
 import json
+import os
 from importlib.resources import files
 import re
 import shlex
@@ -7,8 +8,12 @@ import shutil
 import subprocess
 import sys
 import tarfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
+
+WHEELHOUSE_MEDIA_TYPE = 'application/vnd.swe-smith.python-wheelhouse+tar'
+WHEELHOUSE_FILENAME = 'uenv-dspy-wheels-cp310-linux-x86_64.tar'
+WHEELHOUSE_DIRECTORY = '.uenv-dspy-wheels'
 
 
 def git_fetch_argv(arguments):
@@ -55,8 +60,10 @@ def prepare_repository(task, workspace, copy_artifact):
     checked(["mkdir", staging])
     try:
         archives = []
+        dependency_archives = []
         for index, reference in enumerate(task.input.runtime_assets):
-            if reference["media_type"] not in {"application/x-tar", "application/gzip"}:
+            media_type = reference['media_type']
+            if media_type not in {"application/x-tar", "application/gzip", WHEELHOUSE_MEDIA_TYPE}:
                 raise ValueError("REPOSITORY_ASSET_REQUIRES_TAR")
             path = f"{staging}/{index}.tar"
             workspace.write_file(path, b"")
@@ -71,11 +78,12 @@ def prepare_repository(task, workspace, copy_artifact):
                             path, staging + "/chunk"])
                     return len(content)
             copy_artifact(reference, ArchiveWriter())
-            archives.append(path)
+            (dependency_archives if media_type == WHEELHOUSE_MEDIA_TYPE else archives).append(path)
         script = staging + "/prepare.py"
         workspace.write_file(script, files(__package__).joinpath("repository.py").read_bytes())
         workspace.write_file(staging + "/request.json", json.dumps({
             "input": task.input.model_dump(), "archives": archives,
+            "dependency_archives": dependency_archives,
         }).encode())
         checked([sys.executable, script, staging + "/request.json"])
     except BaseException:
@@ -106,6 +114,33 @@ def _ignore_editable_metadata(repository):
             output.write(("\n" if current and not current.endswith("\n") else "") + "*.egg-info\n")
 
 
+def _extract_dependency_wheels(paths, root):
+    """Public dependency assets are separate from source/hidden test trees."""
+    home = Path(os.environ['HOME']).resolve()
+    if not home.is_relative_to(root):
+        raise ValueError('SWE_SMITH_WHEELHOUSE_OUTSIDE_WORKSPACE')
+    destination = home / WHEELHOUSE_DIRECTORY
+    if destination.is_symlink():
+        raise ValueError('SWE_SMITH_WHEELHOUSE_LINK_NOT_ALLOWED')
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for path in paths:
+        with tarfile.open(path, 'r:*') as archive:
+            members = archive.getmembers()
+            if not members:
+                raise ValueError('SWE_SMITH_EMPTY_WHEELHOUSE')
+            for member in members:
+                name = PurePosixPath(member.name)
+                if (len(name.parts) != 1 or name.is_absolute()
+                        or not member.isfile() or not member.name.endswith('.whl')):
+                    raise ValueError('SWE_SMITH_INVALID_WHEELHOUSE_ENTRY')
+                target = destination / member.name
+                if target.is_symlink() or (target.exists() and (not target.is_file() or target.stat().st_nlink != 1)):
+                    raise ValueError('SWE_SMITH_WHEELHOUSE_LINK_NOT_ALLOWED')
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+                with archive.extractfile(member) as source, os.fdopen(os.open(target, flags, 0o600), 'wb') as output:
+                    shutil.copyfileobj(source, output)
+
+
 def _prepare(request):
     data = request["input"]
     root = Path.cwd().resolve()
@@ -113,6 +148,9 @@ def _prepare(request):
     if not destination.is_relative_to(root):
         raise ValueError("REPOSITORY_PATH_OUTSIDE_WORKSPACE")
     destination.mkdir(parents=True, exist_ok=True)
+    if request.get('dependency_archives'):
+        print('UENV_REPOSITORY_STAGE public_dependencies', file=sys.stderr, flush=True)
+        _extract_dependency_wheels(request['dependency_archives'], root)
     print("UENV_REPOSITORY_STAGE copy_source", file=sys.stderr, flush=True)
     if request["archives"]:
         for path in request["archives"]:

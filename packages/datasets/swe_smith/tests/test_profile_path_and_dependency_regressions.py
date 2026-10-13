@@ -29,7 +29,8 @@ def test_modin_minimal_file_union_keeps_all_original_graded_nodes():
 
 def test_dspy_constraints_keep_image_core_and_include_its_declared_proxy_fixture():
     script = installation_argv('swesmith/stanfordnlp__dspy.651a4c71')[0][2]
-    assert "m.requires('litellm')" in shlex.split(script.splitlines()[2])[2]
+    freeze=next(shlex.split(line)[2] for line in script.splitlines() if line.startswith('python -c ') and 'm.requires' in line)
+    assert "m.requires('litellm')" in freeze
     for command in profile('swesmith/stanfordnlp__dspy.651a4c71').install_cmds:
         assert 'PIP_CONSTRAINT="$HOME/.uenv-dspy-image-constraints.txt" ' + command in script
     assert '--requirement "$HOME/.uenv-dspy-proxy-requirements.txt"' in script
@@ -38,9 +39,10 @@ def test_dspy_constraints_keep_image_core_and_include_its_declared_proxy_fixture
         assert dependency in script
     assert 'pip install -e .[dev]' not in script
     assert 'python -m venv --system-site-packages "$HOME/.uenv-dspy-proxy"' in script
-    assert "m.version('litellm')=='1.74.3'" in shlex.split(script.splitlines()[2])[2]
+    assert "m.version('litellm')=='1.74.3'" in freeze
     assert 'pip install --ignore-installed' not in script
     assert 'sse-starlette==3.0.3 starlette==0.46.2' in script
+    assert 'PIP_NO_INDEX=1 PIP_FIND_LINKS="$HOME/.uenv-dspy-wheels"' in script
 
 
 def test_hydra_uses_sdk_binding_before_scoring_without_rewriting_test_ids():
