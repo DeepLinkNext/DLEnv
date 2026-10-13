@@ -50,7 +50,7 @@ class SweSmithPublicationTests(unittest.TestCase):
                 self.assertEqual(prepared['FAIL_TO_PASS'], ['target'])
                 from swe_smith.official import profile
                 self.assertEqual(prepared['evaluation_plan']['test_argv'],
-                                 ['bash', '-lc', profile(repo).test_cmd])
+                                 ['bash', '-c' if 'ariga__atlas' in repo else '-lc', profile(repo).test_cmd])
 
     def test_malformed_install_extension_is_not_treated_as_absent(self):
         for commands in (None, False, 0, '', 'python -m pip install -e .', ['']):
@@ -77,6 +77,9 @@ class SweSmithPublicationTests(unittest.TestCase):
 
     def test_infrastructure_errors_preserve_stable_category(self):
         workspace = MagicMock()
+        reference = {'uri': 'uenv-file://sha256:' + 'a' * 64, 'digest': 'sha256:' + 'a' * 64,
+                     'size_bytes': 31, 'media_type': 'application/json'}
+        workspace.export_file.return_value = reference
         scorer = scoring.SweSmithScorer(workspace=workspace, workspace_factory=MagicMock(),
             read_artifact=MagicMock(), read_trajectory=MagicMock(), copy_artifact=MagicMock())
         request = SimpleNamespace(task=SimpleNamespace(input=SimpleNamespace(repo='swesmith/example')))
@@ -86,8 +89,9 @@ class SweSmithPublicationTests(unittest.TestCase):
                 with self.assertRaises(RpcError) as raised:
                     scorer.score(request)
                 self.assertEqual(raised.exception.code, code)
+                self.assertEqual(raised.exception.diagnostic_ref, reference)
                 self.assertNotIn('not-for-transport', str(raised.exception))
-        workspace.export_file.assert_not_called()
+        self.assertEqual(workspace.export_file.call_count, 3)
 
     def test_scoring_reset_preserves_editable_metadata_and_removes_untracked_files(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -104,16 +108,19 @@ class SweSmithPublicationTests(unittest.TestCase):
             (root / 'untracked').write_text('remove')
             setup = [sys.executable, '-c', 'from pathlib import Path; assert Path("example.egg-info/PKG-INFO").is_file(); assert not Path("untracked").exists()']
             data = {'base_commit': base, 'repo': 'swesmith/fixture'}
-            task_input = SimpleNamespace(model_dump=lambda: data, setup_argv=[setup])
+            task_input = SimpleNamespace(model_dump=lambda: data, setup_argv=[setup], repo=data['repo'])
             plan = {'cwd': str(root), 'timeout_ms': 30000, 'setup_argv': [],
                     'test_argv': [sys.executable, '-c', 'print("passed")']}
             private = {'evaluation_plan': plan, 'test_patch': None, 'fail_to_pass': ['test'], 'pass_to_pass': []}
             request = SimpleNamespace(task=SimpleNamespace(input=task_input),
                                       private_data=SimpleNamespace(model_dump=lambda: private), final_answer=[])
             def run(argv, timeout, *, cwd):
+                argv = [str(root / Path(v).name) if v.startswith('/workspace/.uenv-') else v for v in argv]
                 result = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout/1000)
                 return dict(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
-            workspace = SimpleNamespace(run=run, write_file=lambda *args: None)
+            workspace = SimpleNamespace(run=run,
+                write_file=lambda path, content: (root / Path(path).name).write_bytes(content),
+                read_file=lambda path: (root / Path(path).name).read_bytes())
             with patch.object(scoring, 'scoring_base', return_value=base), patch(
                     'swe_smith.official.profile', return_value=SimpleNamespace(_is_test_path=lambda *args: False)), patch(
                     'swe_smith.official.grade', return_value={'success': True, 'tests_run': 1, 'tests_passed': 1, 'per_test': {}}):
@@ -198,13 +205,14 @@ class SweSmithPublicationTests(unittest.TestCase):
                 def sandbox_run(argv, timeout_ms=None, cwd="."):
                     argv=[str(workspace / Path(v).name) if v.startswith("/workspace/.uenv-") else v for v in argv]
                     return run(argv, cwd=cwd)
-                sandbox=SimpleNamespace(run=sandbox_run,write_file=write_file)
+                sandbox=SimpleNamespace(run=sandbox_run,write_file=write_file,
+                    read_file=lambda path: (workspace / Path(path).name).read_bytes())
                 values={"test_patch":None,"fail_to_pass":["test_fix.py::test_answer"],"pass_to_pass":[],
                     "evaluation_plan":{"timeout_ms":10000,"setup_argv":[],"cwd":cwd,"test_argv":[sys.executable,"-c",
                         "import test_fix; test_fix.check(); print('test_fix.py::test_answer PASSED')"]}}
                 input_values={"base_commit":base,"repo":"swesmith/oauthlib__oauthlib.1fd52536"}
                 request=SimpleNamespace(private_data=SimpleNamespace(model_dump=lambda:values),
-                    task=SimpleNamespace(input=SimpleNamespace(model_dump=lambda:input_values, setup_argv=[])),
+                    task=SimpleNamespace(input=SimpleNamespace(model_dump=lambda:input_values, setup_argv=[], repo=input_values['repo'])),
                     final_answer=[{"kind":"text","text":answer}])
                 result=scoring._run_swe(request,SimpleNamespace(),sandbox,"pytest")
                 self.assertEqual(result["status"], "ok", result)

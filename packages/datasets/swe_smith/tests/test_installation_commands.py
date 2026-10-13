@@ -32,7 +32,7 @@ def test_pydantic_checkout_sync_uses_task_local_uv_without_developer_hooks():
     repo = "swesmith/pydantic__pydantic.acb0f10f"
     commands = installation_argv(repo)
     assert commands == [["bash", "-lc", 'set -e\nsource /opt/miniconda3/bin/activate testbed\nif ! "$HOME/.local/bin/uv" --version >/dev/null 2>&1; then pipx install uv==0.13.0; fi\n"$HOME/.local/bin/uv" sync --frozen --group all --all-extras']]
-    assert test_command({"repo": repo, "instance_id": "pydantic__pydantic.acb0f10f.func_pm_op_change__vxs2e40i"}) == '"$HOME/.local/bin/uv" run pytest --disable-warnings --color=no --tb=no --verbose'
+    assert test_command({"repo": repo, "instance_id": "pydantic__pydantic.acb0f10f.func_pm_op_change__vxs2e40i"}) == '"$HOME/.local/bin/uv" run pytest --disable-warnings --color=no --tb=short --verbose'
 
 
 def test_checkout_setup_reuses_system_dependencies_from_fixed_image():

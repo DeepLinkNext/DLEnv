@@ -27,14 +27,21 @@ const WORKSPACE_ENV: [(&str, &str); 3] = [
     ("XDG_CACHE_HOME", "/workspace/.uenv-cache"),
     ("TMPDIR", "/workspace/.uenv-tmp"),
 ];
-// Libraries that cannot observe cgroup CPU quotas otherwise size pools from
+// Libraries and test runners that cannot observe cgroup CPU quotas size pools from
 // the host. These are task defaults, not a security boundary: the admitted
 // cgroup quota remains authoritative and packages can use fewer threads.
-const NUMERICAL_THREAD_ENV: [&str; 4] = [
+const CPU_PARALLELISM_ENV: [&str; 11] = [
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
     "MKL_NUM_THREADS",
     "NUMEXPR_NUM_THREADS",
+    "GOMAXPROCS",
+    "PYTEST_XDIST_AUTO_NUM_WORKERS",
+    "MODIN_CPUS",
+    "RAY_num_server_call_thread",
+    "RAY_gcs_server_rpc_client_thread_num",
+    "RAY_gcs_server_rpc_server_thread_num",
+    "RAY_object_manager_rpc_threads_num",
 ];
 mod program_files;
 
@@ -576,7 +583,7 @@ impl LinuxBackend {
             .into_iter()
             .map(|(name, value)| (name, value.to_owned()))
             .chain(
-                NUMERICAL_THREAD_ENV
+                CPU_PARALLELISM_ENV
                     .into_iter()
                     .map(|name| (name, threads.clone())),
             )
@@ -1967,7 +1974,7 @@ mod role_mount_tests {
     }
 
     #[test]
-    fn numerical_thread_defaults_follow_admitted_cpu_for_all_launchers() {
+    fn cpu_parallelism_defaults_follow_admitted_cpu_for_all_launchers() {
         for docker in [true, false] {
             let root = tempfile::tempdir().unwrap();
             let mut backend = image_engine(root.path(), docker);
@@ -1999,7 +2006,7 @@ mod role_mount_tests {
                     .map(|x| x[1].split_once('=').unwrap())
                     .collect();
                 assert_eq!(process_env, container_env);
-                for name in NUMERICAL_THREAD_ENV {
+                for name in CPU_PARALLELISM_ENV {
                     assert_eq!(container_env.get(name), Some(&expected));
                 }
                 assert_eq!(container_env.get("HOME"), Some(&"/workspace/.uenv-home"));

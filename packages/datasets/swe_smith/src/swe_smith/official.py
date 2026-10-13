@@ -45,6 +45,16 @@ def installation_argv(repo):
         # This immutable checkout declares the legacy Flit metadata table;
         # Flit 4 removed it. Install the compatible backend in the task home.
         commands = ["python -m pip install 'flit_core>=3.4,<4'", "python -m pip install --no-build-isolation -e ."]
+    if repo in {"swesmith/stanfordnlp__dspy.651a4c71", "swesmith/Project-MONAI__MONAI.a09c1f08"}:
+        # These pinned images carry a pytest launcher without the pytest
+        # distribution. Supply the test driver in the writable task home;
+        # retain the repository's installation, plugins and graded targets.
+        commands = [*commands, "python -m pip install --user pytest==8.3.5"]
+    if repo == "swesmith/sunpy__sunpy.f8edfd5c":
+        # The image's March 2025 IERS data expires before this experiment.
+        # Refresh only the public data distribution (Bulletin C 72; expires
+        # June 2027), preserving Astropy and pytest's strict warning policy.
+        commands = [*commands, "python -m pip install --user astropy-iers-data==0.2026.10.12.1.3.27"]
     if repo == "swesmith/davidhalter__parso.338a5760":
         # setup.py imports Parso, but official task commits can remove imported
         # modules containing hidden doctests. Reuse the pinned image's package
@@ -131,11 +141,18 @@ def test_command(row):
     # test_argv supplies every original graded node instead.
     if command.rstrip().endswith(' -k'):
         command = command.rstrip()[:-3]
+    # Preserve the official selection and warning policy while retaining the
+    # traceback needed to distinguish a candidate failure from a broken image.
+    command = command.replace('--tb=no', '--tb=short')
     return command
 
 
 def test_argv(row):
+    from swesmith.profiles.golang import GoProfile
     command = test_command(row)
+    if isinstance(profile(row['repo']), GoProfile):
+        # A login shell discards the pinned Go image's /usr/local/go/bin PATH.
+        return ['bash', '-c', command]
     if row['repo'] == 'swesmith/python__mypy.e93f06ce':
         # Upstream expects PR test_patch to fill -k, absent in this corpus.
         # Pass every original graded node, including all PASS_TO_PASS nodes,

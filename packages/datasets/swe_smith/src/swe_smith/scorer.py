@@ -92,7 +92,7 @@ def _run_swe(request, scorer, sandbox, parser):
     official = private.get("test_patch") is None
     if official:
         try:
-            base = scoring_base(base, git, run)
+            base = scoring_base(base, git, run, repo=getattr(request.task.input, "repo", None))
         except ValueError as error:
             return _error(str(error), logs)
         if (
@@ -192,18 +192,36 @@ class SweSmithScorer(Scorer):
                            float(passed), evidence=[evidence])
 
 
-def scoring_base(base, git, run):
-    """只接受官方隐藏测试移除提交，返回经 Git 解析的完整父提交。"""
+def scoring_base(base, git, run, *, repo=None):
+    """Restore hidden tests without ever discarding the task's bug commit."""
     message = run(git + ["show", "-s", "--format=%s", base])
     parent = run(git + ["rev-parse", base + "^"])
     changes = run(git + ["diff-tree", "--no-commit-id", "--name-status", "-r", base])
     if any(result["exit_code"] for result in (message, parent, changes)):
         raise ValueError("SWE_SMITH_TEST_COMMIT_UNAVAILABLE")
-    if message["stdout"].decode().strip() != "Remove F2P Tests":
+    marker = message["stdout"].decode().strip()
+    entries = changes["stdout"].decode().splitlines()
+    if marker == "Remove F2P Tests":
+        if any(not line.startswith("D\t") for line in entries):
+            raise ValueError("SWE_SMITH_UNEXPECTED_TASK_COMMIT")
+        resolved = parent["stdout"].decode().strip()
+    elif marker == "Bug Patch" and repo == "swesmith/markedjs__marked.dbf29d91":
+        # This pinned JavaScript profile leaves tests in the public task tree.
+        # Its parent is clean source: scoring there would silently erase the
+        # bug. Accept only source modifications and keep this exact bug commit.
+        from pathlib import PurePosixPath
+        from .official import profile
+        repository = profile(repo)
+        if not entries or any(not line.startswith("M\t") or repository._is_test_path(
+                str(PurePosixPath(line[2:]).parent), PurePosixPath(line[2:]).name)
+                for line in entries):
+            raise ValueError("SWE_SMITH_UNEXPECTED_TASK_COMMIT")
+        commit = run(git + ["rev-parse", "--verify", base + "^{commit}"])
+        if commit["exit_code"]:
+            raise ValueError("SWE_SMITH_TEST_COMMIT_UNAVAILABLE")
+        resolved = commit["stdout"].decode().strip()
+    else:
         raise ValueError("SWE_SMITH_UNEXPECTED_TASK_COMMIT")
-    if any(not line.startswith("D\t") for line in changes["stdout"].decode().splitlines()):
-        raise ValueError("SWE_SMITH_UNEXPECTED_TASK_COMMIT")
-    resolved = parent["stdout"].decode().strip()
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", resolved):
         raise ValueError("SWE_SMITH_INVALID_TEST_COMMIT")
     return resolved
