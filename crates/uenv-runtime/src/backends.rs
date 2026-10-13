@@ -961,7 +961,12 @@ impl LinuxBackend {
         Ok(format!("http://127.0.0.1:{}", u64_field(spec, "port")?))
     }
 
-    fn owned_container_id(&self, name: &str) -> Result<Option<String>> {
+    fn owned_container_id(&self, name: &str, timeout_ms: u64) -> Result<Option<String>> {
+        let started = Instant::now();
+        let remaining = || {
+            let left = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+            if left == 0 { Err(ControlError::new("PROCESS_TIMEOUT")) } else { Ok(left) }
+        };
         let listed = checked(
             self.engine_command()?.args([
                 "container",
@@ -971,7 +976,7 @@ impl LinuxBackend {
                 "--filter",
                 &format!("name=^/{name}$"),
             ]),
-            5000,
+            remaining()?.min(30_000),
         )?;
         let id = std::str::from_utf8(&listed.stdout)
             .map_err(|_| ControlError::new("CONTAINER_ID_INVALID"))?
@@ -990,7 +995,7 @@ impl LinuxBackend {
                 "--format",
                 "{{json .Config.Labels}}",
             ]),
-            5000,
+            remaining()?.min(30_000),
         )?;
         let labels: Value = serde_json::from_slice(&inspected.stdout)
             .map_err(|_| ControlError::new("CONTAINER_OWNER_INVALID"))?;
@@ -1001,7 +1006,8 @@ impl LinuxBackend {
     }
 
     fn stop_owned_container(&self, name: &str, timeout_ms: u64) -> Result<()> {
-        let Some(id) = self.owned_container_id(name)? else {
+        let started = Instant::now();
+        let Some(id) = self.owned_container_id(name, timeout_ms)? else {
             return Ok(());
         };
         // Keep the stopped container record until namespace consumers are removed.
@@ -1009,7 +1015,7 @@ impl LinuxBackend {
         let stopped = run(
             self.engine_command()?
                 .args(["kill", "--signal", "KILL", &id]),
-            timeout_ms,
+            timeout_ms.saturating_sub(started.elapsed().as_millis() as u64).max(1),
             OUTPUT_LIMIT,
         )?;
         if stopped.exit_code != 0 {
@@ -1031,7 +1037,8 @@ impl LinuxBackend {
     }
 
     fn remove_owned_container(&self, name: &str, timeout_ms: u64) -> Result<bool> {
-        let Some(id) = self.owned_container_id(name)? else {
+        let started = Instant::now();
+        let Some(id) = self.owned_container_id(name, timeout_ms)? else {
             return Ok(false);
         };
         // Delete the inspected immutable ID, never a name that could be reused.
@@ -1042,10 +1049,13 @@ impl LinuxBackend {
             // A tool deadline must revoke writes immediately, like Docker rm -f.
             remove.args(["--time", "0"]);
         }
-        let started = Instant::now();
         // An engine request can finish after its client loses the reply. Keep
         // the immutable ID and reconcile absence before releasing reservations.
-        let _removal = run(remove.arg(&id), (timeout_ms / 2).clamp(1, 30_000), OUTPUT_LIMIT);
+        let remaining_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+        if remaining_ms == 0 {
+            return Err(ControlError::new("CONTAINER_CLEANUP_FAILED"));
+        }
+        let _removal = run(remove.arg(&id), (remaining_ms / 2).clamp(1, 30_000), OUTPUT_LIMIT);
         loop {
             let remaining_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
             if remaining_ms == 0 {
@@ -2487,7 +2497,7 @@ mod removal_reconciliation_tests {
     use super::*;
     #[test]
     fn removal_reconciles_lost_reply_and_never_releases_a_live_container() {
-        for mode in ["gone", "delayed", "lost-reply", "still-present", "foreign"] {
+        for mode in ["gone", "delayed", "slow-owner", "owner-budget", "lost-reply", "still-present", "foreign"] {
             let root = tempfile::tempdir().unwrap();
             let executable = root.path().join("engine");
             let backend = LinuxBackend::new(Engine::Docker {
@@ -2499,15 +2509,16 @@ mod removal_reconciliation_tests {
             let marker = root.path().join("removed");
             let record = root.path().join("delete-id");
             let remove = match mode {
-                "gone" => format!("touch '{}'; exit 1", marker.display()),
+                "gone" | "slow-owner" => format!("touch '{}'; exit 1", marker.display()),
                 "delayed" => format!("sleep 0.06; touch '{}'; exit 0", marker.display()),
                 "lost-reply" => format!("touch '{}'; sleep 10", marker.display()),
                 _ => "exit 0".to_owned(),
             };
+            let owner_delay = match mode { "slow-owner" => "sleep 0.08;", "owner-budget" => "sleep 0.3;", _ => "" };
             fs::write(&executable, format!(r#"#!/bin/sh
 case "$*" in
-  *"container inspect"*) printf '%s\n' '{{"uenv.session_digest":"{owner}"}}' ;;
-  *"name=^/"*) printf '%s\n' '{id}' ;;
+  *"container inspect"*) {owner_delay} printf '%s\n' '{{"uenv.session_digest":"{owner}"}}' ;;
+  *"name=^/"*) {owner_delay} printf '%s\n' '{id}' ;;
   *"id={id}"*) if [ ! -f '{marker}' ]; then printf '%s\n' '{id}'; fi ;;
   *"rm -f"*) printf '%s\n' "$*" > '{record}'; {remove} ;;
   *) exit 2 ;;
@@ -2516,7 +2527,11 @@ esac
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
             let started=Instant::now();
             let result=backend.remove_owned_container("owned-task", 400);
-            if mode == "foreign" {
+            if mode == "owner-budget" {
+                assert_eq!(result.unwrap_err().code, "PROCESS_TIMEOUT");
+                assert!(!record.exists());
+                assert!(started.elapsed().as_secs_f64() < 0.7);
+            } else if mode == "foreign" {
                 assert_eq!(result.unwrap_err().code,"CONTAINER_OWNER_MISMATCH");
                 assert!(!record.exists());
             } else if mode == "still-present" {

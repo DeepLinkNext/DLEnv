@@ -2,11 +2,11 @@
 from functools import lru_cache
 import re
 import shlex
+from swesmith.profiles import registry
 
 
 @lru_cache(maxsize=512)
 def profile(repo):
-    from swesmith.profiles import registry
     return registry.get(repo)
 
 

@@ -173,7 +173,8 @@ def _run_swe(request, scorer, sandbox, parser):
         "success": grade["success"],
         "tests_run": grade["tests_run"],
         "tests_passed": grade["tests_passed"],
-        "report": {"per_test": grade["per_test"], "commands": logs},
+        "report": {"tests_run": grade["tests_run"], "tests_passed": grade["tests_passed"],
+                   "per_test": grade["per_test"], "commands": logs},
     }
 
 
