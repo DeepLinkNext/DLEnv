@@ -38,7 +38,9 @@ def test_dspy_constraints_keep_image_core_and_include_its_declared_proxy_fixture
         assert dependency in script
     assert 'pip install -e .[dev]' not in script
     assert 'python -m venv --system-site-packages "$HOME/.uenv-dspy-proxy"' in script
-    assert '"litellm==1.74.3"' in script
+    assert "m.version('litellm')=='1.74.3'" in shlex.split(script.splitlines()[2])[2]
+    assert 'pip install --ignore-installed' not in script
+    assert 'sse-starlette==3.0.3 starlette==0.46.2' in script
 
 
 def test_hydra_uses_sdk_binding_before_scoring_without_rewriting_test_ids():
@@ -77,15 +79,21 @@ def test_dspy_proxy_path_exposes_only_proxy_cli_and_keeps_image_python(tmp_path)
     import os, shutil, subprocess, sys
     env = dict(os.environ, HOME=str(tmp_path))
     proxy = tmp_path / '.uenv-dspy-proxy/bin'; proxy.mkdir(parents=True)
-    (proxy / 'litellm').write_text('#!/bin/sh\nexit 0\n'); (proxy / 'litellm').chmod(0o755)
-    (proxy / 'python').write_text('must never be resolved by the MCP test server')
+    (proxy / 'python').symlink_to(sys.executable)
+    origin=tmp_path / 'image original cli.py';origin.write_text('import sys,json;print(json.dumps({"args":sys.argv[1:],"python":sys.executable}))\n')
     setup = installation_argv('swesmith/stanfordnlp__dspy.651a4c71')[0][2]
-    line = next(line for line in setup.splitlines() if 'link.symlink_to' in line)
+    line = next(line for line in setup.splitlines() if 'shim.write_text' in line)
     argv = shlex.split(line); argv[0] = sys.executable
+    argv[3]=str(origin);argv[4]=str(proxy/'python')
     subprocess.run(argv, env=env, check=True)
     path = str(tmp_path / '.uenv-dspy-proxy-cli') + os.pathsep + os.environ['PATH']
-    assert Path(shutil.which('litellm', path=path)).resolve() == (proxy/'litellm').resolve()
+    cli=tmp_path/'.uenv-dspy-proxy-cli/litellm'
+    assert Path(shutil.which('litellm', path=path)) == cli
     assert shutil.which('python', path=path) == shutil.which('python')
+    literal='$(touch bad); spaced " value'
+    result=json.loads(subprocess.check_output([str(cli),literal],text=True))
+    assert result['args']==[literal] and result['python']==str(proxy/'python')
+    assert not (tmp_path/'bad').exists()
 
 
 def test_repository_timeout_retains_partial_stage_logs_and_original_code():

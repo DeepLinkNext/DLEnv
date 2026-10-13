@@ -53,6 +53,7 @@ def installation_argv(repo):
         constraints = '"$HOME/.uenv-dspy-image-constraints.txt"'
         freeze = (
             "import importlib.metadata as m, os; from pathlib import Path; "
+            "assert m.version('litellm')=='1.74.3', 'SWE_SMITH_UNEXPECTED_LITELLM_IMAGE_VERSION'; "
             "from packaging.requirements import Requirement; "
             "extra=[r for text in m.requires('litellm') or [] if (r:=Requirement(text)).marker "
             "and 'extra' in str(r.marker) and r.marker.evaluate({'extra':'proxy'})]; "
@@ -67,15 +68,17 @@ def installation_argv(repo):
                     *["PIP_CONSTRAINT=" + constraints + " " + cmd for cmd in commands],
                     'python -m venv --system-site-packages "$HOME/.uenv-dspy-proxy"',
                     '"$HOME/.uenv-dspy-proxy/bin/python" -m pip install --constraint ' + constraints +
-                    ' --requirement "$HOME/.uenv-dspy-proxy-requirements.txt"',
-                    '"$HOME/.uenv-dspy-proxy/bin/python" -m pip install --ignore-installed --no-deps ' +
-                    '"litellm==1.74.3"',
+                    ' --requirement "$HOME/.uenv-dspy-proxy-requirements.txt"'
+                    ' sse-starlette==3.0.3 starlette==0.46.2',
                     "python -c " + shlex.quote(
-                        "import os; from pathlib import Path; root=Path(os.environ['HOME']); "
+                        "import os,sys,shlex; from pathlib import Path; root=Path(os.environ['HOME']); "
+                        "origin=Path(sys.argv[1]); python=Path(sys.argv[2]); "
+                        "assert origin.is_file() and python.is_file(); "
                         "directory=root/'.uenv-dspy-proxy-cli'; directory.mkdir(exist_ok=True); "
-                        "link=directory/'litellm'; link.unlink(missing_ok=True); "
-                        "link.symlink_to(root/'.uenv-dspy-proxy/bin/litellm')"
-                    ),
+                        "shim=directory/'litellm'; shim.unlink(missing_ok=True); "
+                        "shim.write_text('#!/bin/sh\\nexec '+shlex.join([str(python),str(origin)])+' \\\"$@\\\"\\n'); "
+                        "shim.chmod(0o755)"
+                    ) + ' /opt/miniconda3/envs/testbed/bin/litellm "$HOME/.uenv-dspy-proxy/bin/python"',
                     "python -m pip install --user --constraint " + constraints +
                     " pytest==8.3.5 pytest-mock==3.14.0 pytest-asyncio==0.26.0"
                     " Pillow==11.1.0 datamodel-code-generator==0.26.3 mcp==1.5.0"]
