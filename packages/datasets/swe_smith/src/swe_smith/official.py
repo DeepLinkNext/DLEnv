@@ -38,6 +38,13 @@ def installation_argv(repo):
             "pip install --no-build-isolation -e ." if cmd == "pip install -e ." else cmd
             for cmd in commands
         ]
+    if repo == "swesmith/pudo__dataset.5c2dc8d3":
+        # Image-build easy_install defaults to the read-only Conda prefix.
+        commands = ["python setup.py install --user" if cmd == "python setup.py install" else cmd for cmd in commands]
+    if repo == "swesmith/cloudpipe__cloudpickle.6220b0ce":
+        # This immutable checkout declares the legacy Flit metadata table;
+        # Flit 4 removed it. Install the compatible backend in the task home.
+        commands = ["python -m pip install 'flit_core>=3.4,<4'", "python -m pip install --no-build-isolation -e ."]
     if repo == "swesmith/davidhalter__parso.338a5760":
         # setup.py imports Parso, but official task commits can remove imported
         # modules containing hidden doctests. Reuse the pinned image's package
@@ -70,8 +77,9 @@ def _installation_command(command):
     # Pinned Scrapy setup excludes these tests during image construction.
     # Preparation repeats in fresh and restored scoring trees, where the
     # same excluded path may already be absent. Keep that exact exclusion.
-    if re.fullmatch(r"rm tests/[A-Za-z0-9_/.-]+\.py", command):
-        return shlex.join(["rm", "-f", "--", shlex.split(command)[1]])
+    excluded = _excluded_test_path(command)
+    if excluded is not None:
+        return shlex.join(["rm", "-f", "--", excluded])
     if re.fullmatch(r"git fetch [A-Za-z0-9_. -]+", command):
         from .repository import git_fetch_argv
         return shlex.join(git_fetch_argv(shlex.split(command)[1:]))
@@ -91,17 +99,53 @@ def _installation_command(command):
 
 
 
+def _excluded_test_path(command):
+    if re.fullmatch(r"rm tests/[A-Za-z0-9_/.-]+\.py", command):
+        return shlex.split(command)[1]
+    return None
+
+
+def restored_test_paths(repo, paths, expected):
+    """Restore hidden tests while retaining the pinned profile's exclusions.
+
+    Exclusions are image-construction rules, never a way to drop a graded
+    target. Conflicting official materials must fail explicitly.
+    """
+    from pathlib import PurePosixPath
+    repository = profile(repo)
+    excluded = {path for cmd in getattr(repository, 'install_cmds', [])
+                if (path := _excluded_test_path(cmd)) is not None}
+    if any(target.split('::', 1)[0].removeprefix('./') in excluded for target in expected):
+        raise ValueError('SWE_SMITH_EXCLUDED_GRADED_TEST')
+    return [path for path in paths if path not in excluded and
+            repository._is_test_path(str(PurePosixPath(path).parent), PurePosixPath(path).name)]
+
+
 def test_command(row):
     command, _ = profile(row['repo']).get_test_cmd(row)
     if row['repo'] == "swesmith/pydantic__pydantic.acb0f10f":
         # Same official runner and pytest flags; only relocate its executable
         # from root's private installation to the task-local pinned uv above.
         command = command.replace("/root/.local/bin/uv", '"$HOME/.local/bin/uv"', 1)
-    # 官方 Mypy 配置以 -k 结尾，但源样本没有该配置期待的 PR test_patch。
-    # 不构造虚假 PR；去掉空选择器后运行完整测试套件，仍核对全部目标测试。
+    # The corpus has no PR test_patch for the upstream empty -k.
+    # test_argv supplies every original graded node instead.
     if command.rstrip().endswith(' -k'):
         command = command.rstrip()[:-3]
     return command
+
+
+def test_argv(row):
+    command = test_command(row)
+    if row['repo'] == 'swesmith/python__mypy.e93f06ce':
+        # Upstream expects PR test_patch to fill -k, absent in this corpus.
+        # Pass every original graded node, including all PASS_TO_PASS nodes,
+        # as separate arguments; never silently select only easy/F2P cases.
+        from .dataset_adapter import normalize_test_ids
+        targets = list(dict.fromkeys(normalize_test_ids(row['FAIL_TO_PASS']) + normalize_test_ids(row['PASS_TO_PASS'])))
+        if not targets or any('::' not in target for target in targets):
+            raise ValueError('SWE_SMITH_INVALID_MYPY_TEST_NODES')
+        return ['bash', '-lc', command + ' -- "$@"', 'uenv-smith-tests', *targets]
+    return ['bash', '-lc', command]
 
 
 def grade(repo, output, fail_to_pass, pass_to_pass):

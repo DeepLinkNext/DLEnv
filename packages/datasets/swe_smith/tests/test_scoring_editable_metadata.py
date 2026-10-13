@@ -17,6 +17,7 @@ def test_hidden_test_reset_preserves_editable_metadata(tmp_path, ignored):
     git("config", "user.name", "test")
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests/test_hidden.py").write_text("def test_hidden(): pass\n")
+    (tmp_path / "package.py").write_text("value = 1\n")
     (tmp_path / ".gitignore").write_text("*.egg-info/\n" if ignored else "")
     git("add", ".")
     git("commit", "-qm", "Bug Patch")
@@ -32,19 +33,23 @@ def test_hidden_test_reset_preserves_editable_metadata(tmp_path, ignored):
 
     class Sandbox:
         def run(self, argv, timeout, *, cwd):
+            if argv == ["stop-after-install"]:
+                return dict(exit_code=7, stdout=b"", stderr=b"expected fixture stop")
             if argv == ["verify-install"]:
                 setup_calls.append(True)
                 assert (metadata / "PKG-INFO").is_file()
                 assert (tmp_path / "tests/test_hidden.py").is_file()
                 assert not (tmp_path / "untracked.py").exists()
                 return dict(exit_code=0, stdout=b"", stderr=b"")
+            if len(argv)>1 and argv[0]=='git' and 'apply' in argv:
+                argv=[*argv[:-1],str(tmp_path / '.candidate.patch')]
             result = subprocess.run(argv, cwd=cwd, capture_output=True)
             return dict(exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr)
 
         def write_file(self, path, content):
             assert path == "/workspace/.uenv-candidate.patch"
-            assert content == b"not a patch\n"
-            # End after setup at the existing malformed-patch outcome.
+            assert content.startswith(b"diff --git")
+            (tmp_path / '.candidate.patch').write_bytes(content)
 
     task_input = SimpleNamespace(
         setup_argv=[["verify-install"]], model_dump=lambda: {"base_commit": base}
@@ -52,11 +57,12 @@ def test_hidden_test_reset_preserves_editable_metadata(tmp_path, ignored):
     request = SimpleNamespace(
         task=SimpleNamespace(input=task_input),
         private_data=SimpleNamespace(model_dump=lambda: {
-            "evaluation_plan": {"cwd": str(tmp_path), "timeout_ms": 10000}
+            "evaluation_plan": {"cwd": str(tmp_path), "timeout_ms": 10000, "setup_argv": [["stop-after-install"]]}
         }),
-        final_answer=[{"kind": "text", "text": "not a patch"}],
+        final_answer=[{"kind": "text", "text": "diff --git a/package.py b/package.py\n--- a/package.py\n+++ b/package.py\n@@ -1 +1 @@\n-value = 1\n+value = 2\n"}],
     )
     outcome = _run_swe(request, None, Sandbox(), "pytest")
     assert setup_calls == [True]
-    assert outcome["report"]["reason"] == "candidate_patch_rejected"
-    assert outcome["success"] is False
+    assert outcome["status"] == "error"
+    assert outcome["error"]["code"] == "TEST_EXECUTION_SETUP_FAILED"
+    assert outcome["success"] is None

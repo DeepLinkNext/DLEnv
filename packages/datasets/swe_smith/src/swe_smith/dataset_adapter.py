@@ -88,11 +88,11 @@ def evaluation_plan(row):
             raise ValueError("CONFLICTING_SWE_EVALUATION_CONFIGURATION")
         return deepcopy(row["evaluation_plan"])
     if row["repo"].startswith("swesmith/") and row.get("test_patch") is None:
-        from .official import installation_argv, test_command
+        from .official import installation_argv, test_argv
         if any(row.get(key) for key in ("test_cmd", "install_cmd", "pre_test_cmd")):
             raise ValueError("SWE_SMITH_PROVIDE_EXPLICIT_EVALUATION_PLAN")
         return {"setup_argv": installation_argv(row["repo"]), "pre_test_argv": [],
-                "test_argv": ["bash", "-lc", test_command(row)],
+                "test_argv": test_argv(row),
                 "cwd": row["workspace_path"], "timeout_ms": 600000}
     repo = row["repo"].strip().lower()
     runner = (

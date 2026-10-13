@@ -647,7 +647,7 @@ impl LinuxBackend {
         if cleaned.exists() {
             return Ok(());
         }
-        let removed = self.remove_owned_container(name)?;
+        let removed = self.remove_owned_container(name, 60_000)?;
         if pending.exists() {
             if fs::read(&pending).map_err(io_error)? != name.as_bytes() {
                 return Err(ControlError::new("CONTAINER_OWNER_INVALID"));
@@ -1030,7 +1030,7 @@ impl LinuxBackend {
         Ok(())
     }
 
-    fn remove_owned_container(&self, name: &str) -> Result<bool> {
+    fn remove_owned_container(&self, name: &str, timeout_ms: u64) -> Result<bool> {
         let Some(id) = self.owned_container_id(name)? else {
             return Ok(false);
         };
@@ -1042,8 +1042,15 @@ impl LinuxBackend {
             // A tool deadline must revoke writes immediately, like Docker rm -f.
             remove.args(["--time", "0"]);
         }
-        let removed = run(remove.arg(&id), 5000, OUTPUT_LIMIT)?;
-        if removed.exit_code != 0 {
+        let started = Instant::now();
+        // An engine request can finish after its client loses the reply. Keep
+        // the immutable ID and reconcile absence before releasing reservations.
+        let _removal = run(remove.arg(&id), (timeout_ms / 2).clamp(1, 30_000), OUTPUT_LIMIT);
+        loop {
+            let remaining_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+            if remaining_ms == 0 {
+                return Err(ControlError::new("CONTAINER_CLEANUP_FAILED"));
+            }
             let remaining = checked(
                 self.engine_command()?.args([
                     "container",
@@ -1053,13 +1060,16 @@ impl LinuxBackend {
                     "--filter",
                     &format!("id={id}"),
                 ]),
-                5000,
-            )?;
-            if !remaining.stdout.is_empty() {
-                return Err(ControlError::new("CONTAINER_CLEANUP_FAILED"));
+                remaining_ms.min(5000),
+            );
+            match remaining {
+                Ok(result) if result.stdout.iter().all(u8::is_ascii_whitespace) => return Ok(true),
+                Ok(_) => {},
+                Err(error) if error.code == "PROCESS_TIMEOUT" => {},
+                Err(error) => return Err(error),
             }
+            std::thread::sleep(std::time::Duration::from_millis(100.min(remaining_ms)));
         }
-        Ok(true)
     }
 
     fn engine_command(&self) -> Result<Command> {
@@ -2468,5 +2478,59 @@ mod scoring_binding_tests {
         assert_eq!(backend.scoring_generation, 1);
         assert_eq!(backend.scoring_bindings[0].destination, "/app");
         assert!(grading.join("repo").is_dir());
+    }
+}
+
+
+#[cfg(test)]
+mod removal_reconciliation_tests {
+    use super::*;
+    #[test]
+    fn removal_reconciles_lost_reply_and_never_releases_a_live_container() {
+        for mode in ["gone", "delayed", "lost-reply", "still-present", "foreign"] {
+            let root = tempfile::tempdir().unwrap();
+            let executable = root.path().join("engine");
+            let backend = LinuxBackend::new(Engine::Docker {
+                executable: executable.clone(), socket: root.path().join("socket"),
+                isolation: HostIsolation { bubblewrap: "/unused".into(), cgroup_parent: root.path().into() },
+            }, root.path()).unwrap();
+            let id = "a".repeat(64);
+            let owner = if mode == "foreign" { "foreign".to_owned() } else { backend.container_owner().unwrap() };
+            let marker = root.path().join("removed");
+            let record = root.path().join("delete-id");
+            let remove = match mode {
+                "gone" => format!("touch '{}'; exit 1", marker.display()),
+                "delayed" => format!("sleep 0.06; touch '{}'; exit 0", marker.display()),
+                "lost-reply" => format!("touch '{}'; sleep 10", marker.display()),
+                _ => "exit 0".to_owned(),
+            };
+            fs::write(&executable, format!(r#"#!/bin/sh
+case "$*" in
+  *"container inspect"*) printf '%s\n' '{{"uenv.session_digest":"{owner}"}}' ;;
+  *"name=^/"*) printf '%s\n' '{id}' ;;
+  *"id={id}"*) if [ ! -f '{marker}' ]; then printf '%s\n' '{id}'; fi ;;
+  *"rm -f"*) printf '%s\n' "$*" > '{record}'; {remove} ;;
+  *) exit 2 ;;
+esac
+"#, marker=marker.display(), record=record.display())).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let started=Instant::now();
+            let result=backend.remove_owned_container("owned-task", 400);
+            if mode == "foreign" {
+                assert_eq!(result.unwrap_err().code,"CONTAINER_OWNER_MISMATCH");
+                assert!(!record.exists());
+            } else if mode == "still-present" {
+                assert_eq!(result.unwrap_err().code,"CONTAINER_CLEANUP_FAILED");
+                assert!(!marker.exists());
+            } else {
+                assert_eq!(result.unwrap(),true,"{mode}");
+            }
+            if record.exists() {
+                let args=fs::read_to_string(&record).unwrap();
+                assert!(args.trim_end().ends_with(&id));
+                assert!(!args.contains("owned-task"));
+            }
+            assert!(started.elapsed().as_secs_f64()<2.0,"{mode}");
+        }
     }
 }

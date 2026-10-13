@@ -24,7 +24,8 @@ class FailingWorkspace:
 
     def export_file(self, path, **options):
         self.exported.append(path)
-        return {'uri': 'test:' + path}
+        return {'uri': 'test:' + path, 'digest': 'sha256:' + 'a' * 64,
+                'size_bytes': len(self.files[path]), 'media_type': 'application/json'}
 
 
 def test_prepare_error_exports_exit_and_output_before_raising():
@@ -33,6 +34,7 @@ def test_prepare_error_exports_exit_and_output_before_raising():
     with pytest.raises(RpcError) as error:
         prepare_repository(task, workspace, lambda *_: None)
     assert error.value.code == 'REPOSITORY_PREPARATION_FAILED'
+    assert error.value.diagnostic_ref['uri'] == 'test:repository-preparation-error.json'
     assert workspace.exported == ['repository-preparation-error.json']
     report = json.loads(workspace.files[workspace.exported[0]])
     assert report['exit_code'] == 9
@@ -60,5 +62,6 @@ def test_scoring_command_error_keeps_existing_report():
         with pytest.raises(RpcError) as error:
             scorer.score(request)
     assert error.value.code == 'TEST_EXECUTION_SETUP_FAILED'
+    assert error.value.diagnostic_ref['uri'] == 'test:score-report.json'
     assert workspace.exported == ['score-report.json']
     assert json.loads(workspace.files['score-report.json']) == report['report']

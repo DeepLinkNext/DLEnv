@@ -1,6 +1,5 @@
 from .repository import prepare_repository
 import re
-from pathlib import Path
 
 import time
 import json
@@ -12,12 +11,12 @@ def _answer(request, scorer):
     values = []
     for part in request.final_answer:
         if part["kind"] == "text":
-            values.append(part["text"])
+            values.append(part["text"].encode("utf-8"))
         elif part["kind"] == "artifact":
-            values.append(scorer.read_artifact(part["artifact"]).decode())
+            values.append(scorer.read_artifact(part["artifact"]))
         else:
             raise ValueError("TEST_EXECUTION_EXPECTS_TEXT_SUBMISSION")
-    return "\n".join(values)
+    return b"\n".join(values)
 
 
 def _error(code, report):
@@ -42,14 +41,24 @@ def _run_test(sandbox, argv, timeout_ms, cwd):
     stderr_path = "/workspace/.uenv-test.stderr"
     sandbox.write_file(stdout_path, b"")
     sandbox.write_file(stderr_path, b"")
-    result = sandbox.run([
-        "/bin/sh", "-c",
-        'stdout=$1; stderr=$2; shift 2; exec "$@" >"$stdout" 2>"$stderr"',
-        "uenv-swe-test", stdout_path, stderr_path, *argv,
-    ], timeout_ms, cwd=cwd)
-    return {"exit_code": result["exit_code"],
-            "stdout": sandbox.read_file(stdout_path),
-            "stderr": sandbox.read_file(stderr_path)}
+    timed_out = False
+    try:
+        result = sandbox.run([
+            "/bin/sh", "-c",
+            'stdout=$1; stderr=$2; shift 2; exec "$@" >"$stdout" 2>"$stderr"',
+            "uenv-swe-test", stdout_path, stderr_path, *argv,
+        ], timeout_ms, cwd=cwd)
+    except RpcError as error:
+        if not error.code.endswith("TIMEOUT"):
+            raise
+        timed_out = True
+        result = {"exit_code": -1}
+    captured = {"exit_code": result["exit_code"],
+                "stdout": sandbox.read_file(stdout_path),
+                "stderr": sandbox.read_file(stderr_path)}
+    if timed_out:
+        captured["timed_out"] = True
+    return captured
 
 
 def _run_swe(request, scorer, sandbox, parser):
@@ -75,6 +84,7 @@ def _run_swe(request, scorer, sandbox, parser):
                 "exit_code": result["exit_code"],
                 "stdout": result["stdout"].decode(errors="replace"),
                 "stderr": result["stderr"].decode(errors="replace"),
+                **({"timed_out": True} if result.get("timed_out") else {}),
             }
         )
         return result
@@ -97,16 +107,13 @@ def _run_swe(request, scorer, sandbox, parser):
         # that make the next install fail against the read-only /testbed package.
         # Official scoring restores the parent that still contains hidden tests.
         # Its checkout has changed, so reapply the public setup for that tree.
-        for argv in request.task.input.setup_argv:
-            if run(argv)["exit_code"]:
-                return _error("TEST_EXECUTION_REPOSITORY_SETUP_FAILED", logs)
     patch = _answer(request, scorer)
     # Text responses can end at EOS without a final LF. This is the package's
     # explicit transport normalization, not patch repair; retain the original answer.
-    if patch and not patch.endswith('\n'):
-        patch += '\n'
+    if patch and not patch.endswith(b'\n'):
+        patch += b'\n'
     candidate = "/workspace/.uenv-candidate.patch"
-    sandbox.write_file(candidate, patch.encode())
+    sandbox.write_file(candidate, patch)
     if patch.strip() and run(git + ["apply", "--", str(candidate)])["exit_code"]:
         return {
             "status": "ok",
@@ -115,17 +122,24 @@ def _run_swe(request, scorer, sandbox, parser):
             "tests_passed": 0,
             "report": {"reason": "candidate_patch_rejected", "commands": logs},
         }
+    if official:
+        for argv in request.task.input.setup_argv:
+            if run(argv)["exit_code"]:
+                return _error("TEST_EXECUTION_REPOSITORY_SETUP_FAILED", logs)
     for argv in plan["setup_argv"]:
         if run(argv)["exit_code"]:
             return _error("TEST_EXECUTION_SETUP_FAILED", logs)
     if official:
-        from .official import profile
-        repository_profile = profile(request.task.input.model_dump()["repo"])
-        tracked = run(git + ["ls-tree", "-r", "--name-only", "-z", base])
+        from .official import restored_test_paths
+        tracked = run(git + ["ls-tree", "-r", "--name-only", "-z", base], test_output=True)
         if tracked["exit_code"]:
             return _error("SWE_SMITH_TEST_TREE_UNAVAILABLE", logs)
         paths = [p for p in tracked["stdout"].decode().split("\0") if p]
-        tests = [p for p in paths if repository_profile._is_test_path(str(Path(p).parent), Path(p).name)]
+        try:
+            tests = restored_test_paths(request.task.input.repo, paths,
+                                        [*private["fail_to_pass"], *private["pass_to_pass"]])
+        except ValueError as error:
+            return _error(str(error), logs)
         for start in range(0, len(tests), 128):
             literals = [":(literal)" + p for p in tests[start:start + 128]]
             if run(git + ["checkout", base, "--", *literals])["exit_code"]:
@@ -139,6 +153,8 @@ def _run_swe(request, scorer, sandbox, parser):
         if run(argv)["exit_code"]:
             return _error("TEST_EXECUTION_PRE_TEST_FAILED", logs)
     test = run(plan["test_argv"], test_output=True)
+    if test.get("timed_out"):
+        return _error("SCORER_TIMEOUT", logs)
     output = (
         test["stdout"].decode(errors="replace")
         + "\n"
@@ -169,7 +185,7 @@ class SweSmithScorer(Scorer):
         workspace.write_file("score-report.json", json.dumps(report["report"]).encode())
         evidence = workspace.export_file("score-report.json", media_type="application/json")
         if report["status"] != "ok":
-            raise RpcError(report["error"]["code"])
+            raise RpcError(report["error"]["code"], diagnostic_ref=evidence)
         passed = report["success"]
         return ScoreResult(passed, [{"name": "resolved", "value": float(passed), "unit": "ratio", "direction": "higher"}],
                            float(passed), evidence=[evidence])

@@ -47,8 +47,8 @@ def prepare_repository(task, workspace, copy_artifact):
             }
             workspace.write_file("repository-preparation-error.json", json.dumps(report).encode())
             # Runtime already retains explicitly exported evidence on score failure.
-            workspace.export_file("repository-preparation-error.json", media_type="application/json")
-            raise RpcError("REPOSITORY_PREPARATION_FAILED")
+            diagnostic = workspace.export_file("repository-preparation-error.json", media_type="application/json")
+            raise RpcError("REPOSITORY_PREPARATION_FAILED", diagnostic_ref=diagnostic)
         return result
     checked(["mkdir", staging])
     try:
