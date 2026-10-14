@@ -16,10 +16,22 @@ WHEELHOUSE_FILENAME = 'uenv-dspy-wheels-cp310-linux-x86_64.tar'
 WHEELHOUSE_DIRECTORY = '.uenv-dspy-wheels'
 
 
+_GIT_TRANSPORT_CONFIG = (("http.version", "HTTP/1.1"), ("http.sslVersion", "tlsv1.2"))
+
+
+def git_transport_environment():
+    """Apply the same transport policy to Git children launched by pip."""
+    values = {"GIT_CONFIG_COUNT": str(len(_GIT_TRANSPORT_CONFIG))}
+    for index, (key, value) in enumerate(_GIT_TRANSPORT_CONFIG):
+        values[f"GIT_CONFIG_KEY_{index}"] = key
+        values[f"GIT_CONFIG_VALUE_{index}"] = value
+    return values
+
+
 def git_fetch_argv(arguments):
     """Bound retries to Git transport; retain the final nonzero status."""
-    command = shlex.join(["git", "-c", "http.version=HTTP/1.1",
-                          "-c", "http.sslVersion=tlsv1.2", *arguments])
+    options = [arg for key, value in _GIT_TRANSPORT_CONFIG for arg in ("-c", f"{key}={value}")]
+    command = shlex.join(["git", *options, *arguments])
     script = (
         'for uenv_fetch_attempt in 1 2 3; do\n'
         f'  if {command}; then exit 0; else uenv_fetch_status=$?; fi\n'

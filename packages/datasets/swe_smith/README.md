@@ -23,13 +23,15 @@ python -m swe_smith.prepare_source data/*.parquet \
 
 准备工具读取官方仓库的任务分支提交和 Docker Hub 镜像摘要，不下载镜像、不启动容器。锁文件由工具填写，Adapter 读取其中的 `repositories[].commits` 和 `repositories[].images`，写入标准任务的 `base_commit` 和 `runtime.image`。来源版本、子集名称和样本计数只用于说明与核对，不替代 RunSpec。
 
-DSPy 的固定镜像缺少测试依赖。发布前在数据文件同目录准备 `uenv-dspy-wheels-cp310-linux-x86_64.tar`：只包含与该镜像 Python 3.10、Linux x86_64 匹配的公开 `.whl` 普通文件，文件名平铺，不放入源码或测试。Adapter 通过 SDK 的 `store_file` 将其作为公开 `runtime_assets` 上传，按内容摘要复用。已提供同类型文件引用时直接复用；缺少材料会在数据准备阶段报错。其他仓库不需要该文件。
+DSPy 和 MONAI 的固定镜像缺少部分测试依赖。发布前在数据文件同目录准备 `uenv-dspy-wheels-cp310-linux-x86_64.tar`：只包含与该镜像 Python 3.10、Linux x86_64 匹配的公开 `.whl` 普通文件，文件名平铺，不放入源码或测试。Adapter 通过 SDK 的 `store_file` 将其作为公开 `runtime_assets` 上传，按内容摘要复用。已提供同类型文件引用时直接复用；缺少材料会在数据准备阶段报错。此历史文件名继续用于这两个固定 profile 的同一公开 wheel 材料；其他仓库不需要该文件。
 
 Environment 和评分器均通过既有文件接口读取材料，解压到各自 HOME 下的 `.uenv-dspy-wheels`；仓库基线与测试材料保持独立。DSPy 安装使用这些本地 wheel，不再查询 PyPI；LiteLLM 代理与测试所需的 MCP 版本分别安装，保留固定镜像中的核心依赖版本。此设置只影响 Python 依赖安装，不改变任务或评分的联网权限。 镜像版本约束通过禁用 user-site 的 Python 进程读取；环境准备与评分再次安装时，任务 HOME 中已经安装的测试依赖不会被误当作镜像固定版本。任务依赖的安装和使用仍保留原行为。
 
 先用 `uenv package publish` 发布本包并保存引用；数据目录的 `dataset.yaml` 列出 11 个 Parquet，再执行 `uenv data publish 数据目录 --package 代码引用.json`。Hub 保存标准 JSONL；Worker 不再读取锁文件或原始 Parquet。
 
 ## 任务与评分
+
+从 1.0.27 起，MONAI 也通过同一公开 wheel 资产通道补充 pytest，并在环境和评分安装前用 `python -s` 读取固定镜像的依赖版本约束。原 `python -m pip install -U -r requirements-dev.txt` 和 Git 依赖声明继续执行，已由镜像满足的 ITK 等依赖保持该镜像版本，不再从 PyPI 无界升级；当前源码仍可编辑安装，原测试、评分与资源预算保持不变。公开 Git 依赖仍按原声明获取，此设置不把任务改成无网络环境。旧组件和数据 revision 不覆盖，升级需要重新准备、发布和正式验收。
 
 从 1.0.26 起，MONAI 的当前工作区可编辑安装复用固定镜像中已满足项目构建要求的 Torch、wheel、setuptools、ninja 和 packaging，不再由临时 PEP 517 构建环境重新解析另一套 Torch/CUDA 依赖。仍执行原 profile 的开发依赖安装、当前源码安装及 pytest 准备；环境与评分分别安装，原始测试、评分和资源预算不变。已发布的旧组件和数据 revision 保留，升级需重新准备并发布新版本。
 

@@ -10,6 +10,12 @@ from .models import SweSmithInput, SweSmithPrivateData
 from .repository import WHEELHOUSE_MEDIA_TYPE, WHEELHOUSE_FILENAME
 
 
+_PUBLIC_DEPENDENCY_REPOSITORIES = frozenset({
+    'swesmith/stanfordnlp__dspy.651a4c71',
+    'swesmith/Project-MONAI__MONAI.a09c1f08',
+})
+
+
 class SweSmithAdapter(DatasetAdapter):
     """Dataset-owned normalization; runtime resources are prepared by Environment."""
 
@@ -27,7 +33,7 @@ class SweSmithAdapter(DatasetAdapter):
                 repo = lock["repositories"][row["repo"]]
                 row["base_commit"] = repo["commits"][row["instance_id"]]
                 row["image_name"] = repo["images"][row["image_name"]]
-            if row.get('repo') == 'swesmith/stanfordnlp__dspy.651a4c71' and not any(
+            if row.get('repo') in _PUBLIC_DEPENDENCY_REPOSITORIES and not any(
                     isinstance(ref, dict) and ref.get('media_type') == WHEELHOUSE_MEDIA_TYPE
                     for ref in row.get('runtime_assets', [])):
                 wheelhouse = Path(path).parent / WHEELHOUSE_FILENAME
@@ -38,7 +44,7 @@ class SweSmithAdapter(DatasetAdapter):
 
     def normalize(self, row: dict) -> PreparedSample:
         row = prepare_row(row, self)
-        if row['repo'] == 'swesmith/stanfordnlp__dspy.651a4c71' and not any(
+        if row['repo'] in _PUBLIC_DEPENDENCY_REPOSITORIES and not any(
                 isinstance(ref, dict) and ref.get('media_type') == WHEELHOUSE_MEDIA_TYPE
                 for ref in row['runtime_assets']):
             path = row.get('_dependency_archive_path')

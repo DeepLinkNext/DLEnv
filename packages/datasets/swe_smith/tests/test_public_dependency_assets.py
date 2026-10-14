@@ -26,9 +26,10 @@ def wheel_archive(path, name='public.whl', *, symlink=False):
             archive.addfile(member,io.BytesIO(content))
 
 
-def test_normalization_uses_official_file_capability_and_preserves_source_materials(tmp_path):
+@pytest.mark.parametrize('repo', ['swesmith/stanfordnlp__dspy.651a4c71', 'swesmith/Project-MONAI__MONAI.a09c1f08'])
+def test_normalization_uses_official_file_capability_and_preserves_source_materials(tmp_path, repo):
     original={'uri':'test:original','digest':'sha256:'+'a'*64,'size_bytes':1,'media_type':'application/x-tar'}
-    row={'instance_id':'stanfordnlp__dspy.651a4c71.case','repo':'swesmith/stanfordnlp__dspy.651a4c71',
+    row={'instance_id':repo.removeprefix('swesmith/')+'.case','repo':repo,
          'problem_statement':'Repair the original task.','base_commit':'1'*40,'runtime_assets':[original],
          'FAIL_TO_PASS':['tests/test_one.py::test_original'],'PASS_TO_PASS':[]}
     source=tmp_path/'samples.jsonl';source.write_text(json.dumps(row)+'\n');before=source.read_bytes()
@@ -47,9 +48,10 @@ def test_normalization_uses_official_file_capability_and_preserves_source_materi
     assert source.read_bytes()==before
 
 
-def test_missing_public_dependency_fails_during_preparation(tmp_path):
+@pytest.mark.parametrize('repo', ['swesmith/stanfordnlp__dspy.651a4c71', 'swesmith/Project-MONAI__MONAI.a09c1f08'])
+def test_missing_public_dependency_fails_during_preparation(tmp_path, repo):
     source=tmp_path/'samples.jsonl';source.write_text(json.dumps({
-        'repo':'swesmith/stanfordnlp__dspy.651a4c71','problem_statement':'Repair task.',
+        'repo':repo,'problem_statement':'Repair task.',
         'base_commit':'1'*40})+'\n')
     with pytest.raises(ValueError,match='PUBLIC_DEPENDENCY_ASSET_REQUIRED'):
         list(SweSmithAdapter.read_rows(source))

@@ -94,10 +94,29 @@ def installation_argv(repo):
             if cmd == "python -m pip install -e ." else cmd
             for cmd in commands
         ]
-        # These pinned images carry a pytest launcher without the pytest
-        # distribution. Supply the test driver in the writable task home;
-        # retain the repository's installation, plugins and graded targets.
-        commands = [*commands, "python -m pip install --user pytest==8.3.5"]
+        from .repository import WHEELHOUSE_DIRECTORY, git_transport_environment
+        # All declared version requirements are already satisfied by this
+        # immutable image. Keep the original -U development installer while
+        # constraining it to those versions, rather than fetching new ITK/CUDA
+        # distributions for every environment and scoring checkout.
+        freeze = (
+            "import importlib.metadata as m, os; from pathlib import Path; "
+            "assert m.version('torch')=='2.5.1', 'SWE_SMITH_UNEXPECTED_MONAI_IMAGE_VERSION'; "
+            "rows=sorted({d.metadata['Name']+'=='+d.version for d in m.distributions() "
+            "if d.metadata.get('Name') and d.metadata['Name'].lower().replace('_','-')!='monai'}); "
+            "Path(os.environ['HOME'],'.uenv-monai-image-constraints.txt').write_text('\\n'.join(rows)+'\\n')"
+        )
+        # The public wheel asset supplies pytest, absent from the image.
+        # -s reads only image metadata again on the scoring installation;
+        # normal installation and tests still retain their task user-site.
+        commands = [
+            f'export PIP_NO_INDEX=1 PIP_FIND_LINKS="$HOME/{WHEELHOUSE_DIRECTORY}" PIP_DISABLE_PIP_VERSION_CHECK=1',
+            'python -s -c ' + shlex.quote(freeze),
+            'export PIP_CONSTRAINT="$HOME/.uenv-monai-image-constraints.txt"',
+            'export ' + shlex.join(f'{key}={value}' for key, value in git_transport_environment().items()),
+            *commands,
+            "python -m pip install --user pytest==8.3.5",
+        ]
     if repo == "swesmith/sunpy__sunpy.f8edfd5c":
         # The image's March 2025 IERS data expires before this experiment.
         # Refresh only the public data distribution (Bulletin C 72; expires
