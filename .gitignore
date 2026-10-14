@@ -7,7 +7,10 @@
 .pytest_cache/
 .dependencies/
 .cargo/config.toml
-secrets/
+# Local credentials: ignore everything under secrets/ except the public README.
+secrets/*
+!secrets/README.md
+# secrets/A100测试机联调指南.md and SSH keys/scripts are covered by secrets/*
 .env
 *.env
 !*.env.example
@@ -34,3 +37,8 @@ vendor/
 Thumbs.db
 *.swp
 *.swo
+# Local agent skills.
+.cursor/skills/architecture-review-and-implementation/SKILL.md
+.agents/skills/architecture-review-and-implementation/SKILL.md
+# Local reference materials.
+docs/worker/261011/DeepSeek-Elastic-Compute-DSec-2609.22978.pdf
