@@ -85,6 +85,15 @@ def installation_argv(repo):
                     " pytest==8.3.5 pytest-mock==3.14.0 pytest-asyncio==0.26.0"
                     " Pillow==11.1.0 datamodel-code-generator==0.26.3 mcp==1.5.0"]
     if repo == "swesmith/Project-MONAI__MONAI.a09c1f08":
+        # This fixed image already satisfies MONAI's build-system requirements,
+        # including Torch 2.5.1. A fresh PEP 517 build environment resolves the
+        # unbounded torch>=1.13.1 requirement again (and a different CUDA stack).
+        # Build the copied checkout with its existing compatible image runtime.
+        commands = [
+            "python -m pip install --no-build-isolation -e ."
+            if cmd == "python -m pip install -e ." else cmd
+            for cmd in commands
+        ]
         # These pinned images carry a pytest launcher without the pytest
         # distribution. Supply the test driver in the writable task home;
         # retain the repository's installation, plugins and graded targets.
