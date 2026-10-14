@@ -417,14 +417,21 @@ impl Backend for RoleBackend {
             return Err(ControlError::new("SCORING_SANDBOX_NOT_ACTIVE"));
         }
         if matches!(request, ScoringSandboxRequest::Close { .. }) {
-            self.scoring_process.take().unwrap().close();
-            self.backend.close_scoring()?;
+            // Remove the owner-verified container before revoking its attached RPC.
+            // Revoking first can start asynchronous engine exit cleanup, blocking
+            // the subsequent ownership inspection on the container's exit lock.
+            let process = self.scoring_process.take().unwrap();
+            let cleanup = self.backend.close_scoring();
+            process.close();
+            cleanup?;
             return Ok(Value::Null);
         }
         if let ScoringSandboxRequest::ConfigureBindings { bindings, .. } = request {
             self.backend.validate_scoring_bindings(bindings)?;
-            self.scoring_process.take().unwrap().close();
-            self.backend.configure_scoring_bindings(bindings)?;
+            let process = self.scoring_process.take().unwrap();
+            let configured = self.backend.configure_scoring_bindings(bindings);
+            process.close();
+            configured?;
             let process = self.launch_scoring_process(remaining()?)?;
             self.scoring_process = Some(process);
             return Ok(Value::Null);
@@ -476,6 +483,9 @@ impl Backend for RoleBackend {
         process.call(&format!("sandbox.{operation}"), params, remaining()?)
     }
     fn close(&mut self) -> Result<()> {
+        // The backend owns container/cgroup revocation; reap RPC transports
+        // afterwards, including when resource cleanup reports an error.
+        let cleanup = self.backend.close();
         if let Some(process) = self.scoring_process.take() {
             process.close();
         }
@@ -484,7 +494,7 @@ impl Backend for RoleBackend {
                 p.close();
             }
         }
-        self.backend.close()
+        cleanup
     }
 }
 impl AttemptExecutor for ManagedExecutor {
@@ -802,3 +812,7 @@ use uenv_runtime::backends::Engine;
 #[cfg(test)]
 #[path = "pro_native_scoring_acceptance.rs"]
 mod pro_native_scoring_acceptance;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "role_close_tests.rs"]
+mod role_close_tests;
