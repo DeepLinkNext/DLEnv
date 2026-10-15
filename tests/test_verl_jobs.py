@@ -43,6 +43,20 @@ class VeRLJobsTests(unittest.TestCase):
         self.factory = Mock(return_value=self.client)
         self.prepare = Mock(side_effect=self.prepare_files)
 
+    def test_sync_partial_batch_setting_preserves_boolean_contract(self):
+        self.assertIs(self.body['trainer']['data']['drop_last'], True)
+        for value in (True, False):
+            body = deepcopy(self.body)
+            body['trainer']['data']['drop_last'] = value
+            self.assertIs(jobs.validate_config(self.settings, body)['data']['drop_last'], value)
+        for value in (0, 1, 'false', None, {}, []):
+            body = deepcopy(self.body)
+            body['trainer']['data']['drop_last'] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'INVALID_TRAINING_SETTING_TYPE'):
+                jobs.validate_config(self.settings, body)
+        self.client.submit_job.assert_not_called()
+
+
     def prepare_files(self, run, destination, *, config):
         self.assertEqual(yaml.safe_load(Path(run).read_text())['purpose'], 'training')
         self.assertEqual(yaml.safe_load(Path(config).read_text()), {'server': 'http://server', 'hub': 'http://hub'})

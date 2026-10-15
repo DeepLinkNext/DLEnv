@@ -12,6 +12,7 @@ data:
   train_files: [./training-input/samples.jsonl]
   val_files: [./validation-input/samples.jsonl]  # Prepare disjoint held-out samples; native VeRL requires a nonempty loader.
   train_batch_size: 8
+  drop_last: true  # false retains the final partial batch; requires VeRL tail-batch support.
   max_prompt_length: 2048
   max_response_length: 1024
   seed: 1
