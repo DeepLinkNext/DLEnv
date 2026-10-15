@@ -55,6 +55,12 @@ REPAIRS = {
 }
 
 
+# Zero weight does not mask NaN/Inf from torch.empty. Pin this source edit
+# instead of changing allocation behavior or tolerance during scoring.
+INITIAL_ACCUMULATOR_SOURCE_SHA = "cb982294e1df9530d813b6bb5d85e22d12354e92759da1a8b8514d5d264373cc"
+INITIAL_ACCUMULATOR_CORRECTED_SHA = "ceea6d25e94ad52e971c2b073e31840128d668d9f9aaaf012de8606a484091f5"
+
+
 def repair_rows(rows):
     """Return a new full input and per-field provenance; leave the source untouched."""
     result = deepcopy(rows)
@@ -73,4 +79,21 @@ def repair_rows(rows):
         indexed[sample_id][field] = corrected
         changes.append(dict(sample_id=sample_id, field=field, before_sha256=digest,
                             after_sha256=hashlib.sha256(corrected.encode()).hexdigest()))
+    matched = [row for row in result
+               if hashlib.sha256(row["ground_truth_code"].encode()).hexdigest()
+               == INITIAL_ACCUMULATOR_SOURCE_SHA]
+    if len(matched) != 1:
+        raise ValueError("DSCODEBENCH_INITIAL_ACCUMULATOR_SOURCE_CHANGED")
+    row = matched[0]
+    original = row["ground_truth_code"]
+    if original.count("torch.empty(3)") != 2:
+        raise ValueError("DSCODEBENCH_INITIAL_ACCUMULATOR_SOURCE_CHANGED")
+    corrected = original.replace("torch.empty(3)", "torch.zeros(3)")
+    corrected_sha = hashlib.sha256(corrected.encode()).hexdigest()
+    if corrected_sha != INITIAL_ACCUMULATOR_CORRECTED_SHA:
+        raise ValueError("DSCODEBENCH_INITIAL_ACCUMULATOR_REPAIR_CHANGED")
+    row["ground_truth_code"] = corrected
+    changes.append(dict(sample_id=row["problem_id"], field="ground_truth_code",
+                        before_sha256=INITIAL_ACCUMULATOR_SOURCE_SHA,
+                        after_sha256=corrected_sha))
     return result, changes
