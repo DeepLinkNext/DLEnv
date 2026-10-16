@@ -206,6 +206,7 @@ message ResultEvent {
   option (message_rule) = "{\"description\":\"【功能：Server 流式返回结果】Durably accepted final result; sequence is the Server notification cursor\",\"additionalProperties\":false}";
   optional int64 sequence = 1 [json_name = "sequence", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Server 流式返回结果】Server 为当前结果流分配连续序号；客户端用它保存游标并断点续读\"}"];
   optional EpisodeResult result = 2 [json_name = "result", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 流式返回结果】Server 从权威结果表返回 EpisodeResult；Bridge 将同一对象交给评测、训练或轨迹采集调用方\"}"];
+  optional int64 files_expires_at_ms = 3 [(field_rule) = "{\"description\":\"【功能：存储管理】files_expires_at_ms\",\"minimum\":0}"];
 }
 
 message WorkerStatus {

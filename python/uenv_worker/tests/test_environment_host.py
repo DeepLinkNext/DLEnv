@@ -128,7 +128,7 @@ class EnvironmentHostTests(unittest.TestCase):
         response = {"model": plan["model"]["model_id"], "choices": [
             {"finish_reason": "stop", "message": {"content": "answer"}}
         ], "usage": {"completion_tokens": 1}}
-        with patch("uenv.worker.openai_model_provider.urlopen",
+        with patch("uenv.worker.openai_model_provider.open_model_request",
                    return_value=io.BytesIO(json.dumps(response).encode())) as send:
             answer = asyncio.run(agent.run(context))
         self.assertEqual(answer, [{"kind": "text", "text": "answer"}])

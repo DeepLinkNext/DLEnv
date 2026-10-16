@@ -10,7 +10,7 @@ import json
 import sys
 import time
 from copy import deepcopy
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, ProxyHandler, HTTPSHandler, HTTPRedirectHandler
 from urllib.parse import urlsplit
 from urllib.error import HTTPError, URLError
 from http.client import HTTPException
@@ -55,6 +55,16 @@ def retry_after_ms(headers, now=None):
             return 1000
 
 
+class _NoModelRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_model_request(request, *, timeout, context):
+    """Keep credentials on the selected service; no ambient proxy or redirects."""
+    return build_opener(ProxyHandler({}), HTTPSHandler(context=context), _NoModelRedirect()).open(request, timeout=timeout)
+
+
 class OpenAIModelProvider:
     def __init__(
         self, definitions, resolve_credential=lambda ref: "", read_artifact=None
@@ -94,7 +104,7 @@ class OpenAIModelProvider:
         if timeout <= 0:
             raise RpcError("MODEL_REQUEST_TIMEOUT")
         try:
-            with urlopen(request, timeout=timeout, context=tls_context()) as response:
+            with open_model_request(request, timeout=timeout, context=tls_context()) as response:
                 raw = response.read(8 * 1024 * 1024 + 1)
                 remaining = getattr(response, "length", None)
                 if len(raw) > 8 * 1024 * 1024:
@@ -254,7 +264,7 @@ class OpenAIModelProvider:
             # describes completed HTTP responses only.
             raise RpcError("MODEL_REQUEST_TIMEOUT")
         try:
-            with urlopen(
+            with open_model_request(
                 request, timeout=remaining_timeout,
                 context=tls_context(),
             ) as response:

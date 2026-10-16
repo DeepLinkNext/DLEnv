@@ -113,14 +113,21 @@ const WORKSPACE_ENV: [(&str, &str); 3] = [
     ("XDG_CACHE_HOME", "/workspace/.uenv-cache"),
     ("TMPDIR", "/workspace/.uenv-tmp"),
 ];
-// Libraries that cannot observe cgroup CPU quotas otherwise size pools from
+// Libraries and test runners that cannot observe cgroup CPU quotas size pools from
 // the host. These are task defaults, not a security boundary: the admitted
 // cgroup quota remains authoritative and packages can use fewer threads.
-const NUMERICAL_THREAD_ENV: [&str; 4] = [
+const CPU_PARALLELISM_ENV: [&str; 11] = [
     "OMP_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
     "MKL_NUM_THREADS",
     "NUMEXPR_NUM_THREADS",
+    "GOMAXPROCS",
+    "PYTEST_XDIST_AUTO_NUM_WORKERS",
+    "MODIN_CPUS",
+    "RAY_num_server_call_thread",
+    "RAY_gcs_server_rpc_client_thread_num",
+    "RAY_gcs_server_rpc_server_thread_num",
+    "RAY_object_manager_rpc_threads_num",
 ];
 mod program_files;
 
@@ -166,6 +173,7 @@ pub struct LinuxBackend {
     frozen: bool,
     companion_name: Option<String>,
     internet_access: bool,
+    scoring_internet_access: bool,
     prepared_images: Vec<crate::images::PreparedImage>,
 }
 
@@ -331,6 +339,7 @@ impl LinuxBackend {
             frozen: false,
             companion_name: None,
             internet_access: false,
+            scoring_internet_access: false,
             prepared_images: vec![],
         })
     }
@@ -338,6 +347,15 @@ impl LinuxBackend {
     /// Resource names derive from the admitted plan, including attempt_id.
     /// Persist ownership before creating mounts, resource groups or processes.
     pub fn for_attempt(engine: Engine, parent: &Path, plan: &Value) -> Result<Self> {
+        let scoring_internet_access = plan
+            .get("scoring_internet_access")
+            .map(|value| {
+                value
+                    .as_bool()
+                    .ok_or_else(|| ControlError::new("INVALID_SCORING_INTERNET_ACCESS"))
+            })
+            .transpose()?
+            .unwrap_or(false);
         let parent = parent.canonicalize().map_err(io_error)?;
         let session_id = Self::attempt_name(plan, &parent)?;
         let owner = Self::owner(&engine, plan)?;
@@ -364,6 +382,7 @@ impl LinuxBackend {
             frozen: false,
             companion_name: None,
             internet_access: false,
+            scoring_internet_access,
             prepared_images: vec![],
         })
     }
@@ -477,6 +496,7 @@ impl LinuxBackend {
             frozen: false,
             companion_name: None,
             internet_access: false,
+            scoring_internet_access: false,
             prepared_images: vec![],
         };
         backend.close()
@@ -497,6 +517,15 @@ impl LinuxBackend {
         .arg(group)
         .args(argv);
         Ok(cmd)
+    }
+
+    /// Grading permission belongs to the locked plan, independently of task access.
+    fn role_internet_access(&self, role: &str) -> bool {
+        match role {
+            "sandbox" => self.scoring_internet_access,
+            "agent" | "environment" | "external_service" => self.internet_access,
+            _ => false,
+        }
     }
 
     /// Start a long-lived role inside the attempt's resource group. The
@@ -577,12 +606,7 @@ impl LinuxBackend {
             cmd.arg("--ro-bind").arg(source).arg(destination);
         }
         cmd.args(["--remount-ro", "/opt/uenv", "--remount-ro", "/packages"]);
-        if self.internet_access
-            && matches!(
-                role,
-                "agent" | "environment" | "sandbox" | "external_service"
-            )
-        {
+        if self.role_internet_access(role) {
             Self::enable_process_network(&mut cmd, rootfs)?;
         }
 
@@ -604,12 +628,7 @@ impl LinuxBackend {
         }
         self.process_workspace_environment(&mut cmd)?;
         cmd.args(["--setenv", "DO_NOT_TRACK", "1"]);
-        if !self.internet_access
-            || !matches!(
-                role,
-                "agent" | "environment" | "sandbox" | "external_service"
-            )
-        {
+        if !self.role_internet_access(role) {
             cmd.args(["--setenv", "HF_HUB_OFFLINE", "1"]);
         }
         cmd.args([
@@ -650,7 +669,7 @@ impl LinuxBackend {
             .into_iter()
             .map(|(name, value)| (name, value.to_owned()))
             .chain(
-                NUMERICAL_THREAD_ENV
+                CPU_PARALLELISM_ENV
                     .into_iter()
                     .map(|name| (name, threads.clone())),
             )
@@ -721,7 +740,7 @@ impl LinuxBackend {
         if cleaned.exists() {
             return Ok(());
         }
-        let removed = self.remove_owned_container(name)?;
+        let removed = self.remove_owned_container(name, 60_000)?;
         if pending.exists() {
             if fs::read(&pending).map_err(io_error)? != name.as_bytes() {
                 return Err(ControlError::new("CONTAINER_OWNER_INVALID"));
@@ -785,7 +804,7 @@ impl LinuxBackend {
         uenv_contracts::digest(&json!({"root":self.root,"session_id":self.session_id}))
     }
 
-    fn container_command(&self, name: &str, workspace: &Path) -> Result<Command> {
+    fn container_command(&self, role: &str, name: &str, workspace: &Path) -> Result<Command> {
         let resources = self
             .resources
             .as_ref()
@@ -828,7 +847,11 @@ impl LinuxBackend {
                 "--network",
                 network
                     .as_deref()
-                    .unwrap_or(if self.internet_access { "host" } else { "none" }),
+                    .unwrap_or(if self.role_internet_access(role) {
+                        "host"
+                    } else {
+                        "none"
+                    }),
                 "--read-only",
                 "--cap-drop",
                 "ALL",
@@ -950,6 +973,7 @@ impl LinuxBackend {
     ) -> Result<Command> {
         let mounts = Self::role_mounts(platform, package, bootstrap, &argv[0])?;
         let mut cmd = self.container_command(
+            role,
             &self.role_container_name(role),
             &self.root.join(if role == "sandbox" {
                 "scoring"
@@ -973,7 +997,7 @@ impl LinuxBackend {
                 ));
             }
         }
-        if !self.internet_access {
+        if !self.role_internet_access(role) {
             cmd.args(["--env", "HF_HUB_OFFLINE=1"]);
         }
         cmd.arg("--interactive")
@@ -1019,7 +1043,8 @@ impl LinuxBackend {
         let argv: Vec<String> = serde_json::from_value(spec["argv"].clone())
             .map_err(|_| ControlError::new("INVALID_COMPANION_COMMAND"))?;
         let name = format!("{}-companion", self.session_id);
-        let mut cmd = self.container_command(&name, &self.root.join("workspace"))?;
+        let mut cmd =
+            self.container_command("external_service", &name, &self.root.join("workspace"))?;
         cmd.args(["--entrypoint", &argv[0]])
             .arg(image)
             .args(&argv[1..]);
@@ -1029,7 +1054,12 @@ impl LinuxBackend {
         Ok(format!("http://127.0.0.1:{}", u64_field(spec, "port")?))
     }
 
-    fn owned_container_id(&self, name: &str) -> Result<Option<String>> {
+    fn owned_container_id(&self, name: &str, timeout_ms: u64) -> Result<Option<String>> {
+        let started = Instant::now();
+        let remaining = || {
+            let left = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+            if left == 0 { Err(ControlError::new("PROCESS_TIMEOUT")) } else { Ok(left) }
+        };
         let listed = checked(
             self.engine_command()?.args([
                 "container",
@@ -1039,7 +1069,7 @@ impl LinuxBackend {
                 "--filter",
                 &format!("name=^/{name}$"),
             ]),
-            5000,
+            remaining()?.min(30_000),
         )?;
         let id = std::str::from_utf8(&listed.stdout)
             .map_err(|_| ControlError::new("CONTAINER_ID_INVALID"))?
@@ -1058,7 +1088,7 @@ impl LinuxBackend {
                 "--format",
                 "{{json .Config.Labels}}",
             ]),
-            5000,
+            remaining()?.min(30_000),
         )?;
         let labels: Value = serde_json::from_slice(&inspected.stdout)
             .map_err(|_| ControlError::new("CONTAINER_OWNER_INVALID"))?;
@@ -1069,7 +1099,8 @@ impl LinuxBackend {
     }
 
     fn stop_owned_container(&self, name: &str, timeout_ms: u64) -> Result<()> {
-        let Some(id) = self.owned_container_id(name)? else {
+        let started = Instant::now();
+        let Some(id) = self.owned_container_id(name, timeout_ms)? else {
             return Ok(());
         };
         // Keep the stopped container record until namespace consumers are removed.
@@ -1077,7 +1108,7 @@ impl LinuxBackend {
         let stopped = run(
             self.engine_command()?
                 .args(["kill", "--signal", "KILL", &id]),
-            timeout_ms,
+            timeout_ms.saturating_sub(started.elapsed().as_millis() as u64).max(1),
             OUTPUT_LIMIT,
         )?;
         if stopped.exit_code != 0 {
@@ -1098,8 +1129,9 @@ impl LinuxBackend {
         Ok(())
     }
 
-    fn remove_owned_container(&self, name: &str) -> Result<bool> {
-        let Some(id) = self.owned_container_id(name)? else {
+    fn remove_owned_container(&self, name: &str, timeout_ms: u64) -> Result<bool> {
+        let started = Instant::now();
+        let Some(id) = self.owned_container_id(name, timeout_ms)? else {
             return Ok(false);
         };
         // Delete the inspected immutable ID, never a name that could be reused.
@@ -1110,8 +1142,18 @@ impl LinuxBackend {
             // A tool deadline must revoke writes immediately, like Docker rm -f.
             remove.args(["--time", "0"]);
         }
-        let removed = run(remove.arg(&id), 5000, OUTPUT_LIMIT)?;
-        if removed.exit_code != 0 {
+        // An engine request can finish after its client loses the reply. Keep
+        // the immutable ID and reconcile absence before releasing reservations.
+        let remaining_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+        if remaining_ms == 0 {
+            return Err(ControlError::new("CONTAINER_CLEANUP_FAILED"));
+        }
+        let _removal = run(remove.arg(&id), (remaining_ms / 2).clamp(1, 30_000), OUTPUT_LIMIT);
+        loop {
+            let remaining_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+            if remaining_ms == 0 {
+                return Err(ControlError::new("CONTAINER_CLEANUP_FAILED"));
+            }
             let remaining = checked(
                 self.engine_command()?.args([
                     "container",
@@ -1121,13 +1163,16 @@ impl LinuxBackend {
                     "--filter",
                     &format!("id={id}"),
                 ]),
-                5000,
-            )?;
-            if !remaining.stdout.is_empty() {
-                return Err(ControlError::new("CONTAINER_CLEANUP_FAILED"));
+                remaining_ms.min(5000),
+            );
+            match remaining {
+                Ok(result) if result.stdout.iter().all(u8::is_ascii_whitespace) => return Ok(true),
+                Ok(_) => {},
+                Err(error) if error.code == "PROCESS_TIMEOUT" => {},
+                Err(error) => return Err(error),
             }
+            std::thread::sleep(std::time::Duration::from_millis(100.min(remaining_ms)));
         }
-        Ok(true)
     }
 
     fn engine_command(&self) -> Result<Command> {
@@ -1437,7 +1482,7 @@ impl LinuxBackend {
                     self.session_id,
                     SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
                 );
-                let mut cmd = self.container_command(&name, &workspace)?;
+                let mut cmd = self.container_command("agent", &name, &workspace)?;
                 cmd.arg("--entrypoint")
                     .arg(&argv[0])
                     .arg(self.image.as_ref().unwrap())
@@ -1935,7 +1980,167 @@ mod role_mount_tests {
     }
 
     #[test]
-    fn numerical_thread_defaults_follow_admitted_cpu_for_all_launchers() {
+    fn locked_scoring_network_is_independent_for_process_roles() {
+        for task in [false, true] {
+            for scoring in [None, Some(false), Some(true)] {
+                let root = tempfile::tempdir().unwrap();
+                for directory in ["sys", "etc", "packages/test", "opt/uenv/python"] {
+                    fs::create_dir_all(root.path().join(directory)).unwrap();
+                }
+                fs::write(root.path().join("etc/resolv.conf"), "").unwrap();
+                let engine = Engine::Process {
+                    profile_id: "test".into(),
+                    rootfs: root.path().into(),
+                    bubblewrap: "/unused".into(),
+                    cgroup_parent: root.path().into(),
+                };
+                let mut plan = json!({"plan_digest":"test", "internet_access":task});
+                if let Some(value) = scoring {
+                    plan["scoring_internet_access"] = json!(value);
+                }
+                let mut backend = LinuxBackend::for_attempt(engine, root.path(), &plan).unwrap();
+                backend.internet_access = task;
+                backend.cgroup = Some(root.path().join("unused-cgroup"));
+                backend.resources = Some(json!({"cpu_cores":1}));
+                for (role, enabled) in [
+                    ("agent", task),
+                    ("environment", task),
+                    ("external_service", task),
+                    ("sandbox", scoring.unwrap_or(false)),
+                    ("scorer", false),
+                ] {
+                    let cmd = backend
+                        .role_command(
+                            role,
+                            root.path(),
+                            Path::new("/packages/test"),
+                            &["python3".into()],
+                            "{}",
+                            1000,
+                        )
+                        .unwrap();
+                    let args: Vec<_> = cmd.get_args().map(|x| x.to_str().unwrap()).collect();
+                    assert_eq!(
+                        args.contains(&"--share-net"),
+                        enabled,
+                        "{task:?}/{scoring:?}/{role}"
+                    );
+                    assert_eq!(
+                        args.windows(3)
+                            .any(|x| x == ["--setenv", "HF_HUB_OFFLINE", "1"]),
+                        !enabled
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn locked_scoring_network_is_independent_for_container_roles() {
+        for docker in [true, false] {
+            for task in [false, true] {
+                for scoring in [None, Some(false), Some(true)] {
+                    let root = tempfile::tempdir().unwrap();
+                    let isolation = HostIsolation {
+                        bubblewrap: "/unused".into(),
+                        cgroup_parent: root.path().into(),
+                    };
+                    let engine = if docker {
+                        Engine::Docker {
+                            executable: "/unused".into(),
+                            socket: "/unused.sock".into(),
+                            isolation,
+                        }
+                    } else {
+                        Engine::Podman {
+                            executable: "/unused".into(),
+                            isolation,
+                        }
+                    };
+                    let mut plan = json!({"plan_digest":"test", "internet_access":task});
+                    if let Some(value) = scoring {
+                        plan["scoring_internet_access"] = json!(value);
+                    }
+                    let mut backend =
+                        LinuxBackend::for_attempt(engine, root.path(), &plan).unwrap();
+                    backend.internet_access = task;
+                    backend.cgroup = Some("/sys/fs/cgroup/uenv-unit-test-unused".into());
+                    backend.resources = Some(json!({"cpu_cores":1, "memory_bytes":1073741824,
+                        "process_limit":512, "disk_bytes":1073741824}));
+                    for (role, enabled) in [
+                        ("agent", task),
+                        ("environment", task),
+                        ("sandbox", scoring.unwrap_or(false)),
+                    ] {
+                        let name = backend.role_container_name(role);
+                        let cmd = backend.container_command(role, &name, root.path()).unwrap();
+                        let args: Vec<_> = cmd.get_args().map(|x| x.to_str().unwrap()).collect();
+                        let network = args.windows(2).find(|x| x[0] == "--network").unwrap()[1];
+                        assert_eq!(
+                            network,
+                            if enabled { "host" } else { "none" },
+                            "{docker}/{task}/{scoring:?}/{role}"
+                        );
+                    }
+                    backend.companion_name = Some("companion".into());
+                    for (role, name, expected) in [
+                        (
+                            "agent",
+                            backend.role_container_name("agent"),
+                            "container:companion",
+                        ),
+                        (
+                            "external_service",
+                            format!("{}-companion", backend.session_id),
+                            if task { "bridge" } else { "none" },
+                        ),
+                        (
+                            "sandbox",
+                            backend.role_container_name("sandbox"),
+                            if scoring.unwrap_or(false) {
+                                "host"
+                            } else {
+                                "none"
+                            },
+                        ),
+                    ] {
+                        let cmd = backend.container_command(role, &name, root.path()).unwrap();
+                        let args: Vec<_> = cmd.get_args().map(|x| x.to_str().unwrap()).collect();
+                        assert_eq!(
+                            args.windows(2).find(|x| x[0] == "--network").unwrap()[1],
+                            expected
+                        );
+                    }
+                    backend.cgroup = None;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_scoring_network_is_rejected_before_creating_an_attempt() {
+        let root = tempfile::tempdir().unwrap();
+        for value in [json!(null), json!("true"), json!(1)] {
+            let engine = Engine::Process {
+                profile_id: "test".into(),
+                rootfs: root.path().into(),
+                bubblewrap: "/unused".into(),
+                cgroup_parent: root.path().into(),
+            };
+            let result = LinuxBackend::for_attempt(
+                engine,
+                root.path(),
+                &json!({"scoring_internet_access":value}),
+            );
+            assert!(
+                matches!(result, Err(error) if error.code == "INVALID_SCORING_INTERNET_ACCESS")
+            );
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn cpu_parallelism_defaults_follow_admitted_cpu_for_all_launchers() {
         for docker in [true, false] {
             let root = tempfile::tempdir().unwrap();
             let mut backend = image_engine(root.path(), docker);
@@ -1958,7 +2163,7 @@ mod role_mount_tests {
                     })
                     .collect();
                 let container = backend
-                    .container_command("test-command", root.path())
+                    .container_command("agent", "test-command", root.path())
                     .unwrap();
                 let args: Vec<_> = container.get_args().map(|x| x.to_str().unwrap()).collect();
                 let container_env: std::collections::BTreeMap<_, _> = args
@@ -1967,7 +2172,7 @@ mod role_mount_tests {
                     .map(|x| x[1].split_once('=').unwrap())
                     .collect();
                 assert_eq!(process_env, container_env);
-                for name in NUMERICAL_THREAD_ENV {
+                for name in CPU_PARALLELISM_ENV {
                     assert_eq!(container_env.get(name), Some(&expected));
                 }
                 assert_eq!(container_env.get("HOME"), Some(&"/workspace/.uenv-home"));
@@ -2456,5 +2661,64 @@ mod scoring_binding_tests {
         assert_eq!(backend.scoring_generation, 1);
         assert_eq!(backend.scoring_bindings[0].destination, "/app");
         assert!(grading.join("repo").is_dir());
+    }
+}
+
+
+#[cfg(test)]
+mod removal_reconciliation_tests {
+    use super::*;
+    #[test]
+    fn removal_reconciles_lost_reply_and_never_releases_a_live_container() {
+        for mode in ["gone", "delayed", "slow-owner", "owner-budget", "lost-reply", "still-present", "foreign"] {
+            let root = tempfile::tempdir().unwrap();
+            let executable = root.path().join("engine");
+            let backend = LinuxBackend::new(Engine::Docker {
+                executable: executable.clone(), socket: root.path().join("socket"),
+                isolation: HostIsolation { bubblewrap: "/unused".into(), cgroup_parent: root.path().into() },
+            }, root.path()).unwrap();
+            let id = "a".repeat(64);
+            let owner = if mode == "foreign" { "foreign".to_owned() } else { backend.container_owner().unwrap() };
+            let marker = root.path().join("removed");
+            let record = root.path().join("delete-id");
+            let remove = match mode {
+                "gone" | "slow-owner" => format!("touch '{}'; exit 1", marker.display()),
+                "delayed" => format!("sleep 0.06; touch '{}'; exit 0", marker.display()),
+                "lost-reply" => format!("touch '{}'; sleep 10", marker.display()),
+                _ => "exit 0".to_owned(),
+            };
+            let owner_delay = match mode { "slow-owner" => "sleep 0.08;", "owner-budget" => "sleep 0.3;", _ => "" };
+            fs::write(&executable, format!(r#"#!/bin/sh
+case "$*" in
+  *"container inspect"*) {owner_delay} printf '%s\n' '{{"uenv.session_digest":"{owner}"}}' ;;
+  *"name=^/"*) {owner_delay} printf '%s\n' '{id}' ;;
+  *"id={id}"*) if [ ! -f '{marker}' ]; then printf '%s\n' '{id}'; fi ;;
+  *"rm -f"*) printf '%s\n' "$*" > '{record}'; {remove} ;;
+  *) exit 2 ;;
+esac
+"#, marker=marker.display(), record=record.display())).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let started=Instant::now();
+            let result=backend.remove_owned_container("owned-task", 400);
+            if mode == "owner-budget" {
+                assert_eq!(result.unwrap_err().code, "PROCESS_TIMEOUT");
+                assert!(!record.exists());
+                assert!(started.elapsed().as_secs_f64() < 0.7);
+            } else if mode == "foreign" {
+                assert_eq!(result.unwrap_err().code,"CONTAINER_OWNER_MISMATCH");
+                assert!(!record.exists());
+            } else if mode == "still-present" {
+                assert_eq!(result.unwrap_err().code,"CONTAINER_CLEANUP_FAILED");
+                assert!(!marker.exists());
+            } else {
+                assert_eq!(result.unwrap(),true,"{mode}");
+            }
+            if record.exists() {
+                let args=fs::read_to_string(&record).unwrap();
+                assert!(args.trim_end().ends_with(&id));
+                assert!(!args.contains("owned-task"));
+            }
+            assert!(started.elapsed().as_secs_f64()<2.0,"{mode}");
+        }
     }
 }

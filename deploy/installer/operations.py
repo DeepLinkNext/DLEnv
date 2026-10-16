@@ -12,12 +12,14 @@ from deploy.installer import node
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("inspect", "recover", "configure", "worker", "publish", "credentials"))
+    parser.add_argument("operation", choices=("inspect", "recover", "configure", "worker", "publish", "credentials", "adopt"))
     parser.add_argument("--prefix", required=True, type=Path)
     parser.add_argument("--endpoint")
     args = parser.parse_args(argv)
     home = node.safe_home(args.prefix)
-    if args.operation == "inspect":
+    if args.operation == "adopt":
+        result = node.adopt_worker(home, **json.load(sys.stdin))
+    elif args.operation == "inspect":
         result = node.inspect_installed(home)
     elif args.operation == "recover":
         result = node.recover_installed_configuration(home)

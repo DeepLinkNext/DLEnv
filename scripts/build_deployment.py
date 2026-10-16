@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import tarfile
 import tempfile
+import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -21,6 +22,33 @@ DEFAULT_PACKAGES = {
     "arithmetic": "packages/tools/arithmetic",
     "workspace": "packages/tools/workspace",
 }
+
+
+
+def dataset_runtime_requirements(source):
+    """Resolve role dependencies from the dataset projects shipped in this release."""
+    requirements = set()
+    for project in sorted((source / "packages/datasets").glob("*/pyproject.toml")):
+        requirements.update(tomllib.loads(project.read_text(encoding="utf-8"))["project"].get("dependencies", []))
+    return sorted(requirements)
+
+
+def write_runtime_lock(wheelhouse, destination):
+    """Lock the complete resolved role wheel set for the existing offline installer."""
+    from packaging.utils import parse_wheel_filename
+    versions = {}
+    for wheel in sorted(wheelhouse.glob("*.whl")):
+        name, version, _, _ = parse_wheel_filename(wheel.name)
+        prior = versions.setdefault(name, (version, []))
+        if prior[0] != version:
+            raise ValueError(f"Conflicting role runtime versions: {name}")
+        prior[1].append(file_digest(wheel))
+    if "uenv-worker-python" not in versions:
+        raise ValueError("Role runtime wheels must include uenv-worker-python")
+    destination.write_text("".join(
+        f"{name}=={version} " + " ".join(f"--hash=sha256:{digest}" for digest in sorted(set(hashes))) + "\n"
+        for name, (version, hashes) in sorted(versions.items())), encoding="utf-8")
+    return destination
 
 
 def copy_system_program(rootfs, program, provenance, *, libraries_only=False, destination=None):
@@ -147,8 +175,11 @@ def build_defaults(source, stage, python_archive, python_sha256, openhands=False
             libraries = [p for root in (python, library) for p in root.rglob("*.so*") if p.is_file()]
             for binary in [python / "bin/python3", *libraries]:
                 copy_system_program(platform, binary, provenance, libraries_only=True)
-        prepare(rootfs, python_archive, python_sha256, stage / ("role-wheels" if openhands else "wheels"),
-                openhands, prepare_system_libraries=prepare_system_libraries)
+        wheelhouse = stage / ("role-wheels" if openhands else "wheels")
+        lock = write_runtime_lock(wheelhouse, runtime / "requirements.lock")
+        prepare(rootfs, python_archive, python_sha256, wheelhouse,
+                openhands, requirements_lock=lock,
+                prepare_system_libraries=prepare_system_libraries)
         for alias in ("python", "python3", "python3.12"):
             wrapper = rootfs / "usr/bin" / alias
             wrapper.write_text('#!/bin/sh\nexec /opt/uenv/runtime/bin/python3 "$@"\n')

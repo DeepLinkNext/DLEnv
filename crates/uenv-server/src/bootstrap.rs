@@ -19,6 +19,9 @@ enum CommandOptions<'a> {
     PruneTrajectories {
         apply: bool,
     },
+    PruneResults {
+        apply: bool,
+    },
     ThawResourceProfile {
         profile_key: &'a str,
         reason: &'a str,
@@ -34,6 +37,12 @@ fn parse_command_options(options: &[String]) -> Option<CommandOptions<'_>> {
         }
         [flag, apply] if flag == "--prune-expired-trajectories" && apply == "--apply" => {
             Some(CommandOptions::PruneTrajectories { apply: true })
+        }
+        [flag] if flag == "--prune-expired-results" => {
+            Some(CommandOptions::PruneResults { apply: false })
+        }
+        [flag, apply] if flag == "--prune-expired-results" && apply == "--apply" => {
+            Some(CommandOptions::PruneResults { apply: true })
         }
         [flag, profile_key, reason_flag, reason]
             if flag == "--thaw-resource-profile"
@@ -56,7 +65,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let command = parse_command_options(options);
     if args.get(1).is_none_or(|s| s != "--config") || command.is_none() {
         eprintln!(
-            "Usage: uenv-server --config <deployment.yaml> [--check-config | --prune-expired-trajectories [--apply] | --thaw-resource-profile <profile_key> --reason <review-reason>]\nThis executable serves only the unified uenv.v1 protocol. Profile thaw uses the invoking Unix effective UID as the audited operator."
+            "Usage: uenv-server --config <deployment.yaml> [--check-config | --prune-expired-trajectories [--apply] | --prune-expired-results [--apply] | --thaw-resource-profile <profile_key> --reason <review-reason>]\nThis executable serves only the unified uenv.v1 protocol. Profile thaw uses the invoking Unix effective UID as the audited operator."
         );
         std::process::exit(2);
     }
@@ -76,6 +85,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(CommandOptions::PruneTrajectories { apply }) = &command {
         use uenv_common::ports::Clock;
         let summary = crate::application::trajectory_retention::prune(
+            &repository,
+            &config.files,
+            uenv_common::ports::SystemClock.unix_time_ms(),
+            *apply,
+        )?;
+        println!("{summary}");
+        return Ok(());
+    }
+    if let Some(CommandOptions::PruneResults { apply }) = &command {
+        use uenv_common::ports::Clock;
+        let summary = crate::application::trajectory_retention::prune_results(
             &repository,
             &config.files,
             uenv_common::ports::SystemClock.unix_time_ms(),
@@ -200,6 +220,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    uenv_common::service_auth::validate()?;
+    if std::env::var_os("UENV_SERVICE_AUTH_FILE").is_some() && config.tls.is_none() && !config.listen.ip().is_loopback() { return Err("SERVICE_AUTH_REQUIRES_TLS".into()); }
     let mut server = Server::builder();
     if let Some(tls) = config.tls {
         server = server.tls_config(ServerTlsConfig::new().identity(Identity::from_pem(
@@ -223,8 +245,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             server
                 .add_service(health_service)
                 .add_service(
-                    pb::run_management_service_server::RunManagementServiceServer::new(
+                    pb::run_management_service_server::RunManagementServiceServer::with_interceptor(
                         crate::interfaces::management_grpc::ManagementGrpc(management),
+                        uenv_common::service_auth::Incoming("server.management"),
                     ),
                 )
                 .add_service(EpisodeGrpc::new(app).into_service())

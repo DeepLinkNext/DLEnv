@@ -51,7 +51,7 @@ actor_rollout_ref:
     agent:
       num_workers: 1
       default_agent_loop: uenv
-      agent_loop_config_path: ./agent-loop.yaml
+      agent_loop_config_path: null  # Bridge resolves its installed package resource.
   ref:
     log_prob_micro_batch_size_per_gpu: 1
 

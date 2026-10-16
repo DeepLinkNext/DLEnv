@@ -528,6 +528,9 @@ fn error_record(error: &ControlError, phase: &str) -> Value {
             Value::String(operation_id.clone()),
         );
     }
+    if let Some(reference) = &error.diagnostic_ref {
+        record["diagnostic_ref"] = reference.clone();
+    }
     record
 }
 

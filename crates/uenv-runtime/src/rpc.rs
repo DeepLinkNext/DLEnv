@@ -258,7 +258,11 @@ impl RpcProcess {
                     let response = match callback(method, &frame["params"]) {
                         Ok(value) => json!({"jsonrpc":"2.0","id":frame["id"],"result":value}),
                         Err(error) => {
-                            json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32000,"message":"Worker rejected operation","data":{"code":error.code}}})
+                            let mut data = json!({"code":error.code});
+                            if let Some(reference) = error.diagnostic_ref {
+                                data["diagnostic_ref"] = reference;
+                            }
+                            json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32000,"message":"Worker rejected operation","data":data}})
                         }
                     };
                     self.send(response)?;
@@ -267,7 +271,12 @@ impl RpcProcess {
                         return Err(ControlError::new("RPC_RESPONSE_ID_MISMATCH"));
                     }
                     if let Some(code) = frame.pointer("/error/data/code").and_then(Value::as_str) {
-                        return Err(ControlError::new(code));
+                        let mut error = ControlError::new(code);
+                        if let Some(reference) = frame.pointer("/error/data/diagnostic_ref") {
+                            uenv_contracts::ContractSchema::bundled().validate_shape("ArtifactRef", reference)?;
+                            error.diagnostic_ref = Some(reference.clone());
+                        }
+                        return Err(error);
                     }
                     return frame
                         .get("result")
@@ -560,7 +569,15 @@ impl ScorerHost for RpcScorerHost {
                     _ => Err(ControlError::new("RPC_METHOD_NOT_ALLOWED")),
                 }
             },
-        )
+        ).map_err(|error| {
+            if let Some(reference) = &error.diagnostic_ref {
+                if !context.can_publish_artifact(reference).unwrap_or(false)
+                    || context.open_artifact(reference).is_err() {
+                    return ControlError::new("SCORING_ARTIFACT_ACCESS_DENIED");
+                }
+            }
+            error
+        })
     }
     fn close(&mut self) -> Result<()> {
         self.0.shutdown()
@@ -580,6 +597,16 @@ fn call_with_files(
     let mut writes = PublicArtifactWrites::default();
     process.call_with(method, params, ms, &mut |method, params| {
         public_file_request(method, params, files, readable, &mut readers, &mut writes)
+    }).map_err(|error| {
+        if let Some(reference) = &error.diagnostic_ref {
+            // A component may only publish task-granted or explicitly exported bytes.
+            let allowed = uenv_contracts::canonical_bytes(reference)
+                .map(|key| readable.borrow().contains(&key)).unwrap_or(false);
+            if !allowed || files.borrow().open_reader(reference).is_err() {
+                return ControlError::new("ENVIRONMENT_ARTIFACT_ACCESS_DENIED");
+            }
+        }
+        error
     })
 }
 

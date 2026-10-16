@@ -121,12 +121,16 @@ class RunManagementTests(unittest.TestCase):
         config.write_text("server: http://server\nhub: http://hub\nmanagement: http://manager\n")
         run=Path(self.temp.name)/"run.yaml";run.write_text("dataset: {}\n")
         self.client.prepare_hub.return_value=self.prepared
-        with patch("uenv.bridge.cli.UEnvClient",return_value=self.client), patch("uenv.bridge.management_gateway.ManagementGatewayClient") as gateway, patch("uenv.bridge.evaluation.observe_prepared",return_value={"exit_code":0}) as observe, redirect_stdout(io.StringIO()):
-            gateway.return_value.submit_prepared.return_value={"run_id":"run-id","state":"accepted"}
-            self.assertEqual(main(["--config",str(config),"--run",str(run),"--wait"]),0)
-            gateway.return_value.submit_prepared.assert_called_once_with(self.prepared,batch_size=100)
-            observe.assert_called_once()
+        with patch("uenv.bridge.cli.UEnvClient",side_effect=AssertionError("CLI must not prepare Hub rows")), patch("uenv.bridge.management_gateway.ManagementGatewayClient") as gateway, patch("uenv.bridge.evaluation.observe_run",return_value={"exit_code":0}) as observe, redirect_stdout(io.StringIO()):
+            gateway.return_value.submit_run.return_value={"id":"submission-01","run_id":"run-id","state":"accepted"}
+            gateway.return_value.wait_submission.return_value="run-id"
+            self.assertEqual(main(["--config",str(config),"--run",str(run),"--id","request-01","--wait"]),0)
+            gateway.return_value.submit_run.assert_called_once_with({"dataset":{}},identifier="request-01",batch_size=100,name="")
+            observe.assert_called_once_with(gateway.return_value, "run-id", output=None, stop_event=None)
             self.client.submit_prepared.assert_not_called()
+            gateway.reset_mock()
+            main(["--config",str(config),"--run",str(run),"--id","request-02","--name","my evaluation"])
+            gateway.return_value.submit_run.assert_called_once_with({"dataset":{}},identifier="request-02",batch_size=100,name="my evaluation")
 
     def test_training_intent_survives_exit_before_background_submission_starts(self):
         self.journal.begin_operation("training-01", "training", "fingerprint", {})

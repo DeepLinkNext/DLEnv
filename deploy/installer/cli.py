@@ -13,7 +13,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="Install UEnv on one machine or a cluster; maintain an existing node.")
     parser.add_argument("--cluster", type=Path, help="Required for service installation: deploy/config/cluster-local.yaml or your multi-host YAML")
-    parser.add_argument("--nodes", nargs="+", help="Install/check only these Worker-only topology nodes; keep existing dependency services unchanged")
+    parser.add_argument("--nodes", nargs="+", help="Install/check Worker-only nodes; upgrade/rollback exactly one Server/Worker node while preserving dependencies")
     parser.add_argument("--bundle", type=Path)
     parser.add_argument("--roles", help=argparse.SUPPRESS)
     parser.add_argument("--cluster-node", action="store_true", help=argparse.SUPPRESS)

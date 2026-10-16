@@ -31,6 +31,22 @@ class HubPagingTests(unittest.TestCase):
             self.assertEqual(self.hub.dataset_directory(id="test"),{"versions":[row]})
             self.assertEqual(request.call_args.args[0],"/data/versions")
 
+    def test_scoped_queries_require_acknowledgement_even_for_empty_scope(self):
+        from uenv.sdk.schema_registry import canonical_bytes
+        scope = {"versions": []}
+        digest = "sha256:" + hashlib.sha256(canonical_bytes(scope)).hexdigest()
+        for method, args, key in ((self.hub.dataset_directory, {}, "datasets"),
+                (self.hub.dataset_directory, {"id":"test"}, "versions"),
+                (self.hub.list_datasets, {}, "datasets"), (self.hub.package_catalog, {}, "packages"),
+                (self.hub.list_packages, {}, "releases"),
+                (self.hub.list_releases, {"kind":"data","id":"test"}, "releases")):
+            for ack in ({}, {"scope_digest":"sha256:" + "0"*64}):
+                with patch.object(self.hub, "_json", return_value={key:[], **ack}), self.assertRaisesRegex(ValueError, "HUB_SCOPE_NOT_SUPPORTED"):
+                    method(**args, scope=scope)
+            with patch.object(self.hub, "_json", return_value={key:[],"scope_digest":digest}) as request:
+                method(**args, scope=scope)
+                self.assertEqual(request.call_args.args[1]["scope"], scope)
+
     def fetch(self, **options):
         calls = []
         def request(path, query):

@@ -2641,6 +2641,11 @@
         "result": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/EpisodeResult",
           "description": "【功能：Server 流式返回结果】Server 从权威结果表返回 EpisodeResult；Bridge 将同一对象交给评测、训练或轨迹采集调用方"
+        },
+        "files_expires_at_ms": {
+          "type": "integer",
+          "description": "【功能：存储管理】files_expires_at_ms",
+          "minimum": 0
         }
       },
       "required": [
@@ -2724,6 +2729,48 @@
         "reservations"
       ]
     },
+    "HubVersionRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：Hub 版本访问范围】Hub 授权的精确版本身份",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "【功能：Hub 版本访问范围】已有资源 ID"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "【功能：Hub 版本访问范围】代码 version 或数据 revision"
+        }
+      },
+      "required": [
+        "id",
+        "version"
+      ]
+    },
+    "HubReadScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：Hub 版本访问范围】可信网关生成的查询范围，空数组禁止返回任何版本",
+      "properties": {
+        "versions": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/HubVersionRef"
+          },
+          "maxItems": 10000,
+          "uniqueItems": true,
+          "description": "【功能：Hub 版本访问范围】允许返回的精确版本，不使用前缀匹配"
+        }
+      },
+      "required": [
+        "versions"
+      ]
+    },
     "HubDatasetQuery": {
       "type": "object",
       "additionalProperties": false,
@@ -2751,6 +2798,10 @@
           "minimum": 1,
           "maximum": 100,
           "description": "【功能：Hub 数据浏览】调用方指定每页数量，Hub 限制返回规模"
+        },
+        "scope": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/HubReadScope",
+          "description": "【功能：Hub 版本访问范围】可信网关提供的版本范围；必须在统计和分页之前生效"
         }
       },
       "required": [
@@ -2795,6 +2846,11 @@
           "type": "integer",
           "minimum": 0,
           "description": "【功能：Hub 数据浏览】Hub 仅在有后续记录时填写，客户端继续分页"
+        },
+        "scope_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "【功能：Hub 版本访问范围】已应用 scope 的规范 JSON 摘要，用于拒绝忽略 scope 的旧 Hub"
         }
       },
       "required": [
@@ -2831,6 +2887,10 @@
           "minimum": 1,
           "maximum": 100,
           "description": "【功能：Hub 版本浏览】调用方限制每页条数；Hub 限制查询和响应大小"
+        },
+        "scope": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/HubReadScope",
+          "description": "【功能：Hub 版本访问范围】可信网关提供的版本范围；必须在统计和分页之前生效"
         }
       },
       "required": [
@@ -2864,6 +2924,11 @@
           "type": "integer",
           "minimum": 0,
           "description": "【功能：Hub 版本浏览】Hub 仅在还有下一页时返回；客户端用于继续查询"
+        },
+        "scope_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "【功能：Hub 版本访问范围】已应用 scope 的规范 JSON 摘要，用于拒绝忽略 scope 的旧 Hub"
         }
       },
       "required": [
@@ -2894,6 +2959,10 @@
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$",
           "maxLength": 1024,
           "description": "【功能：Hub 镜像导入】样本已有的固定镜像引用，不接受可变标签"
+        },
+        "storage": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/HubImageStoragePolicy",
+          "description": "【功能：存储管理】storage"
         }
       },
       "required": [
@@ -3158,6 +3227,10 @@
           "minimum": 1,
           "maximum": 100,
           "description": "【功能：Hub 组件目录】有界页大小"
+        },
+        "scope": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/HubReadScope",
+          "description": "【功能：Hub 版本访问范围】可信网关提供的版本范围；必须在统计和分页之前生效"
         }
       },
       "required": [
@@ -3225,6 +3298,11 @@
         "next_offset": {
           "type": "integer",
           "description": "【功能：后续页起点】"
+        },
+        "scope_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "【功能：Hub 版本访问范围】已应用 scope 的规范 JSON 摘要，用于拒绝忽略 scope 的旧 Hub"
         }
       },
       "required": [
@@ -3293,6 +3371,11 @@
         "next_offset": {
           "type": "integer",
           "description": "【功能：后续页起点】"
+        },
+        "scope_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "【功能：Hub 版本访问范围】已应用 scope 的规范 JSON 摘要，用于拒绝忽略 scope 的旧 Hub"
         }
       },
       "required": [
@@ -3395,16 +3478,110 @@
           "type": "integer",
           "minimum": 0,
           "description": "【功能：下一页目录起点】"
+        },
+        "scope_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "【功能：Hub 版本访问范围】已应用 scope 的规范 JSON 摘要，用于拒绝忽略 scope 的旧 Hub"
         }
       },
       "required": [
         "packages"
       ]
     },
+    "HubImageStoragePolicy": {
+      "type": "object",
+      "description": "【功能：存储管理】HubImageStoragePolicy",
+      "additionalProperties": false,
+      "properties": {
+        "workspace_id": {
+          "type": "string",
+          "description": "【功能：存储管理】workspace_id",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "max_bytes": {
+          "type": "integer",
+          "description": "【功能：存储管理】max_bytes",
+          "minimum": 1
+        },
+        "retention_days": {
+          "type": "integer",
+          "description": "【功能：存储管理】retention_days",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "workspace_id",
+        "max_bytes",
+        "retention_days"
+      ]
+    },
+    "HubImageStorageQuery": {
+      "type": "object",
+      "description": "【功能：存储管理】HubImageStorageQuery",
+      "additionalProperties": false,
+      "properties": {
+        "workspace_id": {
+          "type": "string",
+          "description": "【功能：存储管理】workspace_id",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        }
+      },
+      "required": [
+        "workspace_id"
+      ]
+    },
+    "HubImageStorageSnapshot": {
+      "type": "object",
+      "description": "【功能：存储管理】HubImageStorageSnapshot",
+      "additionalProperties": false,
+      "properties": {
+        "workspace_id": {
+          "type": "string",
+          "description": "【功能：存储管理】workspace_id",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "charged_bytes": {
+          "type": "integer",
+          "description": "【功能：存储管理】charged_bytes",
+          "minimum": 0
+        },
+        "images": {
+          "type": "integer",
+          "description": "【功能：存储管理】images",
+          "minimum": 0
+        },
+        "reserved_images": {
+          "type": "integer",
+          "description": "【功能：存储管理】reserved_images",
+          "minimum": 0
+        },
+        "expired_images": {
+          "type": "integer",
+          "description": "【功能：存储管理】expired_images",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "workspace_id",
+        "charged_bytes",
+        "images",
+        "reserved_images",
+        "expired_images"
+      ]
+    },
     "ManagedRunRegistration": {
       "type": "object",
       "description": "【功能：运行管理】冻结受管批次元数据；执行配置仍由 SubmitBatch 接纳",
       "additionalProperties": false,
+      "dependentRequired": {
+        "workspace_id": [
+          "submitted_by"
+        ],
+        "submitted_by": [
+          "workspace_id"
+        ]
+      },
       "properties": {
         "run_id": {
           "type": "string",
@@ -3448,6 +3625,22 @@
           "description": "【功能：运行管理】所属训练；独立 Run 省略",
           "minLength": 1,
           "maxLength": 256
+        },
+        "workspace_id": {
+          "type": "string",
+          "description": "【功能：平台权限】由可信管理网关注入的工作空间身份；内部历史记录省略",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "submitted_by": {
+          "type": "string",
+          "description": "【功能：平台权限】由可信管理网关注入的提交人身份；内部历史记录省略",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "training_attempt_id": {
+          "type": "string",
+          "description": "【功能：平台运行控制】training_attempt_id",
+          "minLength": 1,
+          "maxLength": 256
         }
       },
       "required": [
@@ -3459,10 +3652,80 @@
         "planned_episodes"
       ]
     },
+    "RunEpisodeIdentity": {
+      "type": "object",
+      "description": "【功能：结果观察】已准备 episode 的公开身份，不含输入、评分材料或文件引用",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "description": "【功能：结果观察】固定 episode 身份",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "sample_id": {
+          "type": "string",
+          "description": "【功能：结果观察】固定样本身份",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "dataset": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/DatasetRef",
+          "description": "【功能：结果观察】固定数据分区"
+        }
+      },
+      "required": [
+        "episode_id",
+        "sample_id",
+        "dataset"
+      ]
+    },
+    "RunObservationPlan": {
+      "type": "object",
+      "description": "【功能：结果观察】Web 从原提交窗口投影的只读结果身份清单，不可作为执行请求",
+      "additionalProperties": false,
+      "properties": {
+        "registration": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ManagedRunRegistration",
+          "description": "【功能：结果观察】与 Server 核对的原始运行登记"
+        },
+        "episodes": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/RunEpisodeIdentity"
+          },
+          "description": "【功能：结果观察】结果身份及完整性校验清单",
+          "minItems": 1
+        },
+        "scoring_enabled": {
+          "type": "boolean",
+          "description": "【功能：结果观察】是否要求每个 episode 有有效评分"
+        },
+        "total_timeout_ms": {
+          "type": "integer",
+          "description": "【功能：结果观察】原任务预算，用于首次提交观察等待上限",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "registration",
+        "episodes",
+        "scoring_enabled",
+        "total_timeout_ms"
+      ]
+    },
     "TrainingRegistration": {
       "type": "object",
       "description": "【功能：运行管理】训练登记不包含 Ray 实现或秘密配置",
       "additionalProperties": false,
+      "dependentRequired": {
+        "workspace_id": [
+          "submitted_by"
+        ],
+        "submitted_by": [
+          "workspace_id"
+        ]
+      },
       "properties": {
         "training_id": {
           "type": "string",
@@ -3515,6 +3778,24 @@
           "type": "integer",
           "description": "【功能：运行管理】原始提交时间；历史未知时省略",
           "minimum": 0
+        },
+        "workspace_id": {
+          "type": "string",
+          "description": "【功能：平台权限】由可信管理网关注入的工作空间身份；内部历史记录省略",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "submitted_by": {
+          "type": "string",
+          "description": "【功能：平台权限】由可信管理网关注入的提交人身份；内部历史记录省略",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "execution": {
+          "type": "string",
+          "description": "【功能：平台运行控制】execution",
+          "enum": [
+            "local",
+            "ray"
+          ]
         }
       },
       "required": [
@@ -3545,6 +3826,12 @@
           "description": "【功能：运行管理】稳定身份",
           "minLength": 1,
           "maxLength": 256
+        },
+        "expected_training_attempt_id": {
+          "type": "string",
+          "description": "【功能：运行管理】停止训练时原子核对的执行尝试；查询省略",
+          "minLength": 1,
+          "maxLength": 256
         }
       },
       "required": [
@@ -3564,6 +3851,12 @@
         "owner": {
           "type": "string",
           "description": "【功能：运行管理】进程唯一身份",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "training_attempt_id": {
+          "type": "string",
+          "description": "【功能：平台运行控制】training_attempt_id",
           "minLength": 1,
           "maxLength": 256
         }
@@ -3690,6 +3983,12 @@
         "sampling_cancelled": {
           "type": "boolean",
           "description": "【功能：运行管理】训练后端确认关联采样取消完毕"
+        },
+        "training_attempt_id": {
+          "type": "string",
+          "description": "【功能：平台运行控制】training_attempt_id",
+          "minLength": 1,
+          "maxLength": 256
         }
       },
       "required": [
@@ -3772,6 +4071,19 @@
           "type": "integer",
           "description": "【功能：运行管理】Server 收到观测的时间",
           "minimum": 0
+        },
+        "current_attempt_id": {
+          "type": "string",
+          "description": "【功能：平台运行控制】current_attempt_id",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "attempts": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/TrainingAttemptRecord"
+          },
+          "description": "【功能：平台运行控制】attempts"
         }
       },
       "required": [
@@ -3839,6 +4151,11 @@
           "description": "【功能：运行管理】仅某训练的采样记录",
           "minLength": 1,
           "maxLength": 256
+        },
+        "workspace_id": {
+          "type": "string",
+          "description": "【功能：平台权限】由可信管理网关注入的工作空间身份；内部历史记录省略",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
         }
       },
       "required": [
@@ -4003,11 +4320,303 @@
           "type": "integer",
           "description": "【功能：运行管理】下一页位置",
           "minimum": 0
+        },
+        "workspace_id": {
+          "type": "string",
+          "description": "【功能：平台权限】服务端确认已在过滤、计数与分页前应用的工作空间范围",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
         }
       },
       "required": [
         "items",
         "total"
+      ]
+    },
+    "ModelSessionDescriptor": {
+      "type": "object",
+      "description": "【功能：本机模型通道】一条主动出站连接的身份；断线不重放推理",
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "description": "【功能：本机模型通道】Web 分配的连接身份",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "endpoint": {
+          "type": "string",
+          "description": "【功能：本机模型通道】仅平台 Worker 调用的模型入口",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "generation": {
+          "type": "integer",
+          "description": "【功能：本机模型通道】连接代次；重连保持原会话身份",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "session_id",
+        "endpoint",
+        "generation"
+      ]
+    },
+    "ModelSessionRequest": {
+      "type": "object",
+      "description": "【功能：本机模型通道】原模型请求的传输信封，不修改采样参数",
+      "additionalProperties": false,
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "description": "【功能：本机模型通道】通道内唯一请求身份",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "generation_id": {
+          "type": "string",
+          "description": "【功能：本机模型通道】原 Worker generation_id",
+          "maxLength": 512
+        },
+        "payload": {
+          "description": "【功能：本机模型通道】原 OpenAI 兼容请求",
+          "type": "object"
+        }
+      },
+      "required": [
+        "request_id",
+        "generation_id",
+        "payload"
+      ]
+    },
+    "ModelSessionResponse": {
+      "type": "object",
+      "description": "【功能：本机模型通道】与请求对应的原模型响应",
+      "additionalProperties": false,
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "description": "【功能：本机模型通道】对应请求身份",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "status": {
+          "type": "integer",
+          "description": "【功能：本机模型通道】本机模型 HTTP 状态",
+          "minimum": 200,
+          "maximum": 599
+        },
+        "payload": {
+          "description": "【功能：本机模型通道】原模型响应或错误",
+          "type": "object"
+        }
+      },
+      "required": [
+        "request_id",
+        "status",
+        "payload"
+      ]
+    },
+    "TrainingAttemptRequest": {
+      "type": "object",
+      "description": "【功能：平台运行控制】TrainingAttemptRequest",
+      "additionalProperties": false,
+      "properties": {
+        "training_id": {
+          "type": "string",
+          "description": "【功能：平台运行控制】training_id",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "attempt_id": {
+          "type": "string",
+          "description": "【功能：平台运行控制】attempt_id",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "previous_attempt_id": {
+          "type": "string",
+          "description": "【功能：平台运行控制】previous_attempt_id",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "fingerprint": {
+          "type": "string",
+          "description": "【功能：平台运行控制】fingerprint",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "checkpoint_path": {
+          "type": "string",
+          "description": "【功能：平台运行控制】checkpoint_path",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "checkpoint_step": {
+          "type": "integer",
+          "description": "【功能：平台运行控制】checkpoint_step",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "training_id",
+        "attempt_id",
+        "fingerprint"
+      ]
+    },
+    "TrainingAttemptRecord": {
+      "type": "object",
+      "description": "【功能：平台运行控制】TrainingAttemptRecord",
+      "additionalProperties": false,
+      "properties": {
+        "request": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/TrainingAttemptRequest",
+          "description": "【功能：平台运行控制】request"
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "description": "【功能：平台运行控制】created_at_ms",
+          "minimum": 0
+        },
+        "observation": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ManagementObservation",
+          "description": "【功能：平台运行控制】observation"
+        }
+      },
+      "required": [
+        "request",
+        "created_at_ms"
+      ]
+    },
+    "WorkspaceQuotaPolicy": {
+      "type": "object",
+      "description": "【功能：平台运行控制】WorkspaceQuotaPolicy",
+      "additionalProperties": false,
+      "properties": {
+        "max_pending_runs": {
+          "type": "integer",
+          "description": "【功能：平台运行控制】max_pending_runs",
+          "minimum": 1
+        },
+        "max_queued_episodes": {
+          "type": "integer",
+          "description": "【功能：平台运行控制】max_queued_episodes",
+          "minimum": 1
+        },
+        "max_running_episodes": {
+          "type": "integer",
+          "description": "【功能：平台运行控制】max_running_episodes",
+          "minimum": 1
+        },
+        "max_preparing_episodes": {
+          "type": "integer",
+          "description": "【功能：平台运行控制】max_preparing_episodes",
+          "minimum": 1
+        },
+        "max_upload_bytes": {
+          "type": "integer",
+          "description": "【功能：平台运行控制】max_upload_bytes",
+          "minimum": 1
+        },
+        "max_stored_bytes": {
+          "type": "integer",
+          "description": "【功能：平台运行控制】max_stored_bytes",
+          "minimum": 1
+        },
+        "max_transfers": {
+          "type": "integer",
+          "description": "【功能：平台运行控制】max_transfers",
+          "minimum": 1
+        },
+        "max_result_bytes": {
+          "type": "integer",
+          "description": "【功能：存储管理】max_result_bytes",
+          "minimum": 1
+        },
+        "max_image_bytes": {
+          "type": "integer",
+          "description": "【功能：存储管理】max_image_bytes",
+          "minimum": 1
+        },
+        "result_retention_days": {
+          "type": "integer",
+          "description": "【功能：存储管理】result_retention_days",
+          "minimum": 1
+        },
+        "image_retention_days": {
+          "type": "integer",
+          "description": "【功能：存储管理】image_retention_days",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "max_pending_runs",
+        "max_queued_episodes",
+        "max_running_episodes",
+        "max_preparing_episodes",
+        "max_upload_bytes",
+        "max_stored_bytes",
+        "max_transfers"
+      ]
+    },
+    "WorkspaceQuotaRequest": {
+      "type": "object",
+      "description": "【功能：平台运行控制】WorkspaceQuotaRequest",
+      "additionalProperties": false,
+      "properties": {
+        "workspace_id": {
+          "type": "string",
+          "description": "【功能：平台运行控制】workspace_id",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "policy": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/WorkspaceQuotaPolicy",
+          "description": "【功能：平台运行控制】policy"
+        }
+      },
+      "required": [
+        "workspace_id"
+      ]
+    },
+    "WorkspaceQuotaSnapshot": {
+      "type": "object",
+      "description": "【功能：平台运行控制】WorkspaceQuotaSnapshot",
+      "additionalProperties": false,
+      "properties": {
+        "workspace_id": {
+          "type": "string",
+          "description": "【功能：平台运行控制】workspace_id",
+          "pattern": "^[A-Za-z0-9_-]{1,128}$"
+        },
+        "policy": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/WorkspaceQuotaPolicy",
+          "description": "【功能：平台运行控制】policy"
+        },
+        "pending_runs": {
+          "type": "integer",
+          "description": "【功能：平台运行控制】pending_runs",
+          "minimum": 0
+        },
+        "queued_episodes": {
+          "type": "integer",
+          "description": "【功能：平台运行控制】queued_episodes",
+          "minimum": 0
+        },
+        "running_episodes": {
+          "type": "integer",
+          "description": "【功能：平台运行控制】running_episodes",
+          "minimum": 0
+        },
+        "result_charged_bytes": {
+          "type": "integer",
+          "description": "【功能：存储管理】result_charged_bytes",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "workspace_id",
+        "policy",
+        "pending_runs",
+        "queued_episodes",
+        "running_episodes"
       ]
     },
     "CompanionContainer": {

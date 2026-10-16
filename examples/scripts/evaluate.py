@@ -28,15 +28,15 @@ def main() -> None:
     if output.exists():
         raise FileExistsError(f"保留已有结果，请更换输出路径：{output}")
     connection = load_client_settings(args.config)
-    manager = ManagementGatewayClient(connection.management, token_file=connection.management_token_file)
     hub = HubClient(connection.hub)
     with UEnvClient(
         connection.server
     ) as client:
         prepared = client.prepare_hub(run, hub=hub, seed=0)
         print("run_id:", prepared["run_spec"]["run_id"])
+        manager = ManagementGatewayClient(connection.management, token_file=connection.management_token_file, registry=client.registry)
         manager.submit_prepared(prepared, batch_size=100)
-        summary = observe_prepared(client, prepared, output=output)
+        summary = observe_prepared(manager, prepared, output=output)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 

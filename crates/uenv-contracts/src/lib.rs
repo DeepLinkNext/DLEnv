@@ -291,6 +291,7 @@ pub struct ControlError {
     pub retryable: bool,
     pub phase: Option<&'static str>,
     pub operation_id: Option<String>,
+    pub diagnostic_ref: Option<Value>,
 }
 
 impl ControlError {
@@ -300,6 +301,7 @@ impl ControlError {
             retryable: false,
             phase: None,
             operation_id: None,
+            diagnostic_ref: None,
         }
     }
 
@@ -309,6 +311,7 @@ impl ControlError {
             retryable: true,
             phase: None,
             operation_id: None,
+            diagnostic_ref: None,
         }
     }
 
@@ -316,6 +319,11 @@ impl ControlError {
         if self.phase.is_none() {
             self.phase = Some(phase);
         }
+        self
+    }
+
+    pub fn with_diagnostic(mut self, reference: Value) -> Self {
+        self.diagnostic_ref = Some(reference);
         self
     }
 

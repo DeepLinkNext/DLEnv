@@ -31,6 +31,182 @@ fn fixture(name: &str) -> Value {
 }
 
 #[test]
+fn result_storage_reserves_before_grant_and_refunds_only_verified_reclamation() {
+    use sha2::Digest;
+    use uenv_common::storage::StorageAccess;
+    use uenv_server::application::trajectory_retention::prune_results;
+    use uenv_server::domain::run_management::RunManagementRepository;
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let db = temp.path().join("server.db");
+    let root = temp.path().join("files");
+    let mut server = EpisodeRepository::open(&db, 10).unwrap();
+    let batch = fixture("batch_request");
+    let plan = fixture("execution_plan");
+    let run = plan["run_id"].as_str().unwrap();
+    let id = plan["episode_id"].as_str().unwrap();
+    let policy = json!({"max_pending_runs":32,"max_queued_episodes":256,"max_running_episodes":8,"max_preparing_episodes":2,"max_upload_bytes":1024,"max_stored_bytes":4096,"max_transfers":2,"max_result_bytes":10,"result_retention_days":1});
+    server
+        .workspace_quota(&json!({"workspace_id":"space","policy":policy}))
+        .unwrap();
+    server.register_managed("run",&json!({"run_id":run,"name":"storage","purpose":"evaluation","planned_episodes":1,"dataset_package":batch["run_spec"]["dataset_package"],"datasets":[plan["task"]["dataset"]],"workspace_id":"space","submitted_by":"user"}),1).unwrap();
+    server
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let dispatch = server.dispatch(id, &worker, 1, now, 5000).unwrap();
+    let digest = format!("sha256:{:x}", sha2::Sha256::digest(b"12345678"));
+    let reference = json!({"uri":format!("uenv-file://{digest}"),"digest":digest,"size_bytes":8,"media_type":"application/octet-stream"});
+    let mut request =
+        json!({"episode_id":id,"attempt_id":1,"lease":dispatch["lease"],"artifact_ref":reference});
+    assert!(
+        server
+            .reserve_attempt_file("other-worker", &request)
+            .is_err()
+    );
+    server.reserve_attempt_file("w1", &request).unwrap();
+    server.reserve_attempt_file("w1", &request).unwrap();
+    assert_eq!(
+        server
+            .workspace_quota(&json!({"workspace_id":"space"}))
+            .unwrap()["result_charged_bytes"],
+        8
+    );
+    assert!(
+        !server
+            .attempt_file_references(id, 1)
+            .unwrap()
+            .contains(&uenv_contracts::canonical_bytes(&reference).unwrap())
+    );
+    let mut files = LocalFileStore::open(&root).unwrap();
+    let mut upload = files.begin_upload(&reference).unwrap();
+    upload.write_chunk(b"12345678").unwrap();
+    upload.finish().unwrap();
+    server.grant_attempt_file("w1", &request).unwrap();
+    let blocked = json!({"uri":"blob","digest":format!("sha256:{}","a".repeat(64)),"size_bytes":3,"media_type":"application/octet-stream"});
+    request["artifact_ref"] = blocked;
+    assert_eq!(
+        server
+            .reserve_attempt_file("w1", &request)
+            .unwrap_err()
+            .code,
+        "WORKSPACE_RESULT_STORAGE_QUOTA"
+    );
+    let protected = files.put_json(&json!(0)).unwrap();
+    request["artifact_ref"] = protected.clone();
+    server.grant_attempt_file("w1", &request).unwrap();
+    server.record_input_file(&protected).unwrap();
+    let orphan_digest = format!("sha256:{:x}", sha2::Sha256::digest(b"z"));
+    request["artifact_ref"] = json!({"uri":format!("uenv-file://{orphan_digest}"),"digest":orphan_digest,"size_bytes":1,"media_type":"application/octet-stream"});
+    server.reserve_attempt_file("w1", &request).unwrap(); // upload interrupted before durable bytes
+    let access = StorageAccess::service(&root).unwrap();
+    uenv_server::infrastructure::storage_binding::bind_server(
+        &access,
+        &server.storage_identity().unwrap(),
+    )
+    .unwrap();
+    assert!(prune_results(&server, &root, now + 90_000_000, false).is_err());
+    drop(access);
+    drop(files);
+    assert_eq!(
+        prune_results(&server, &root, now + 90_000_000, false)
+            .unwrap_err()
+            .code,
+        "UNRELEASED_ATTEMPTS_BLOCK_MAINTENANCE"
+    );
+    let result = json!({"run_id":run,"episode_id":id,"attempt_id":1,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now+10,"final_answer":[{"kind":"artifact","artifact":reference}],"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+    server
+        .accept_result(
+            &json!({"lease":dispatch["lease"],"result":result}),
+            &schema,
+            now + 10,
+        )
+        .unwrap();
+    let expires = server.result_files_expires_at(id, 1).unwrap().unwrap();
+    drop(server);
+    let server = EpisodeRepository::open(&db, 10).unwrap();
+    let app = uenv_server::application::episode_service::EpisodeApplication::new(
+        std::sync::Arc::new(schema),
+        Default::default(),
+        Default::default(),
+        vec![],
+        server,
+        root.clone(),
+    )
+    .unwrap();
+    let query = json!({"episode_id":id,"attempt_id":1,"artifact_ref":reference});
+    let mut bytes = Vec::new();
+    app.open_result_file_at(&query, expires - 1)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"12345678");
+    match app.open_result_file_at(&query, expires) {
+        Err(error) => assert_eq!(error.code, "RESULT_FILES_EXPIRED"),
+        Ok(_) => panic!("expired file was downloadable"),
+    }
+    drop(app);
+    let server = EpisodeRepository::open(&db, 10).unwrap();
+    assert_eq!(
+        prune_results(&server, &root, expires - 1, false).unwrap()["candidate_files"],
+        0
+    );
+    assert_eq!(
+        prune_results(&server, &root, expires, false).unwrap()["candidate_bytes"],
+        9
+    );
+    let hex = reference["digest"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("sha256:")
+        .unwrap();
+    let object = root.join("objects").join(&hex[..2]).join(hex);
+    std::fs::write(&object, b"corrupted").unwrap();
+    assert!(prune_results(&server, &root, expires, true).is_err());
+    let mut server = server;
+    assert!(
+        server
+            .workspace_quota(&json!({"workspace_id":"space"}))
+            .unwrap()["result_charged_bytes"]
+            .as_u64()
+            .unwrap()
+            >= 9
+    );
+    std::fs::write(&object, b"12345678").unwrap();
+    assert_eq!(
+        prune_results(&server, &root, expires, true).unwrap()["removed_files"],
+        1
+    );
+    assert_eq!(
+        prune_results(&server, &root, expires, true).unwrap()["removed_files"],
+        0
+    );
+    assert_eq!(server.attempt_result(id, 1).unwrap(), result);
+    assert_eq!(
+        server
+            .result_events(&json!({"run_id":run,"limit":10}))
+            .unwrap()[0]["files_expires_at_ms"],
+        expires
+    );
+    let mut server = server;
+    assert_eq!(
+        server
+            .workspace_quota(&json!({"workspace_id":"space"}))
+            .unwrap()["result_charged_bytes"],
+        1
+    );
+    request["artifact_ref"] = reference;
+    assert_eq!(
+        server
+            .reserve_attempt_file("w1", &request)
+            .unwrap_err()
+            .code,
+        "RESULT_FILE_RECLAIMED"
+    );
+}
+
+#[test]
 fn full_validation_rejects_nested_wrong_types_and_unknown_business_fields() {
     let schema = schema();
     let batch = fixture("batch_request");

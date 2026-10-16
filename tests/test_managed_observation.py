@@ -19,6 +19,29 @@ class RpcFailure(grpc.RpcError):
 
 
 class ManagedObservationTests(unittest.TestCase):
+    def test_projection_rejects_duplicates_incomplete_selection_and_extra_material(self):
+        from copy import deepcopy
+        from uenv.bridge.management_client import observation_plan, validate_observation_plan
+        from uenv.bridge.evaluation import observe_run
+        plan = observation_plan(self.prepared)
+        validate_observation_plan(self.client.registry,plan)
+        for mutation in ("duplicate", "count", "dataset", "private"):
+            invalid = deepcopy(plan)
+            if mutation == "duplicate":
+                invalid["episodes"] *= 2
+                invalid["registration"]["planned_episodes"] *= 2
+            elif mutation == "count":
+                invalid["registration"]["planned_episodes"] += 1
+            elif mutation == "dataset":
+                invalid["episodes"][0]["dataset"]["revision"] = "other"
+            else:
+                invalid["episodes"][0]["private_data"] = {"secret":"hidden"}
+            self.client.observation_plan.return_value=invalid
+            with self.assertRaises(Exception):
+                observe_run(self.client,plan["registration"]["run_id"])
+        self.client.results.assert_not_called()
+        self.client.submit_prepared.assert_not_called()
+
     def setUp(self):
         self.client=Mock()
         self.client.registry=SchemaRegistry.bundled()

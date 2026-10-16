@@ -19,3 +19,7 @@ class OpenHandsAgentConfig(UEnvModel):
     context_condensation: Annotated[
         bool, Field("启用官方上下文摘要；摘要使用本任务同一模型、生成预算与轨迹，默认关闭。")
     ] = False
+
+    current_datetime: Annotated[
+        str, Field("OpenHands 上下文的固定日期时间字符串；为空时沿用 SDK 当前时间。只在会话初始化时设置。")
+    ] = ""

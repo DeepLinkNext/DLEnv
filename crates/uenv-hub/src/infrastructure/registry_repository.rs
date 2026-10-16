@@ -7,6 +7,10 @@ use serde_json::Value;
 use sqlx::Row;
 use sqlx::SqlitePool;
 
+fn scope_versions(query: &Value) -> Option<String> {
+    query.get("scope").map(|scope| scope["versions"].to_string())
+}
+
 pub(crate) struct SampleIndex {
     pub sample_id: String,
     pub position: i64,
@@ -27,10 +31,12 @@ pub(crate) async fn list_datasets(pool: &SqlitePool, query: &Value) -> Result<Ve
              AND d.revision=json_extract(r.body,'$.dataset.revision')
              AND json_array_length(d.declaration,'$.partitions') !=
                  (SELECT COUNT(*) FROM unified_releases p WHERE p.kind='data' AND p.id=d.id AND json_extract(p.body,'$.dataset.revision')=d.revision))
+         AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(?) allowed WHERE json_extract(allowed.value,'$.id')=r.id AND json_extract(allowed.value,'$.version')=json_extract(r.body,'$.dataset.revision')))
          ORDER BY r.id, json_extract(r.body,'$.dataset.revision'), json_extract(r.body,'$.dataset.split'), json_extract(r.body,'$.dataset.subset'), r.revision
          LIMIT ? OFFSET ?",
     )
     .bind(id).bind(id).bind(query["search"].as_str().unwrap_or(""))
+    .bind(scope_versions(query)).bind(scope_versions(query))
     .bind(query["limit"].as_i64().unwrap() + 1)
     .bind(query["offset"].as_i64().unwrap())
     .fetch_all(pool).await?;
@@ -64,8 +70,9 @@ async fn visible_packages(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>
          AND (? IS NULL OR CASE
            WHEN json_type(body,'$.entrypoints.environment')='text' THEN 'dataset'
            WHEN json_type(body,'$.entrypoints.agent')='text' THEN 'agent'
-           ELSE 'tools' END=?)"
-    ).bind(query["search"].as_str().unwrap_or("")).bind(role).bind(role).fetch_all(pool).await?;
+           ELSE 'tools' END=?)
+         AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(?) allowed WHERE json_extract(allowed.value,'$.id')=r.id AND json_extract(allowed.value,'$.version')=r.revision))"
+    ).bind(query["search"].as_str().unwrap_or("")).bind(role).bind(role).bind(scope_versions(query)).bind(scope_versions(query)).fetch_all(pool).await?;
     let mut rows = bodies
         .into_iter()
         .map(|body| Ok(serde_json::from_str(&body)?))
@@ -104,9 +111,11 @@ pub(crate) async fn list(
     id: &str,
     offset: i64,
     limit: i64,
+    scope: Option<&Value>,
 ) -> Result<Vec<Value>> {
     if kind == "package" {
-        let query = serde_json::json!({"search":id,"offset":0,"limit":100});
+        let mut query = serde_json::json!({"search":id,"offset":0,"limit":100});
+        if let Some(scope) = scope { query["scope"] = scope.clone(); }
         let rows = visible_packages(pool, &query)
             .await?
             .into_iter()
@@ -116,11 +125,13 @@ pub(crate) async fn list(
             .take(limit as usize)
             .collect());
     }
+    let versions = scope.map(|s| s["versions"].to_string());
     let bodies: Vec<String> = sqlx::query_scalar(
         "SELECT body FROM unified_releases r WHERE kind=? AND id=?
          AND (kind!='data' OR NOT EXISTS (SELECT 1 FROM archived_data_publications a WHERE a.id=r.id AND a.revision=json_extract(r.body,'$.dataset.revision')))
+         AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(?) allowed WHERE json_extract(allowed.value,'$.id')=r.id AND json_extract(allowed.value,'$.version')=json_extract(r.body,'$.dataset.revision')))
          ORDER BY COALESCE(json_extract(body,'$.dataset.revision'), revision), revision LIMIT ? OFFSET ?",
-    ).bind(kind).bind(id).bind(limit).bind(offset).fetch_all(pool).await?;
+    ).bind(kind).bind(id).bind(&versions).bind(&versions).bind(limit).bind(offset).fetch_all(pool).await?;
     bodies
         .into_iter()
         .map(|body| Ok(serde_json::from_str(&body)?))
@@ -300,7 +311,7 @@ mod binding_tests {
 /// Reuse completed image imports across datasets and publication retries.
 pub async fn image(pool: &SqlitePool, image: &str, platform: &str) -> Result<Option<Value>> {
     let body: Option<String> =
-        sqlx::query_scalar("SELECT body FROM unified_registry_images WHERE image=? AND platform=?")
+        sqlx::query_scalar("SELECT body FROM unified_registry_images WHERE image=? AND platform=? AND reclaimed=0")
             .bind(image)
             .bind(platform)
             .fetch_optional(pool)
@@ -313,9 +324,10 @@ pub async fn store_image(
     reference: &str,
     platform: &str,
     body: &Value,
+    managed: bool,
 ) -> Result<Value> {
-    sqlx::query("INSERT INTO unified_registry_images(image,platform,body) VALUES(?,?,?) ON CONFLICT DO NOTHING")
-        .bind(reference).bind(platform).bind(canonical(body)?).execute(pool).await?;
+    sqlx::query("INSERT INTO unified_registry_images(image,platform,body,managed_storage) VALUES(?,?,?,?) ON CONFLICT(image,platform) DO UPDATE SET reclaimed=0, managed_storage=MIN(managed_storage,excluded.managed_storage)")
+        .bind(reference).bind(platform).bind(canonical(body)?).bind(managed).execute(pool).await?;
     let stored = image(pool, reference, platform)
         .await?
         .ok_or_else(|| crate::domain::registry::invalid("IMAGE_IMPORT_NOT_RECORDED"))?;
@@ -371,9 +383,9 @@ mod catalogue_tests {
             get(&pool, "package", "a", "1.0.2").await.unwrap()["version"],
             "1.0.2"
         );
-        let selectable = list(&pool, "package", "a", 0, 1).await.unwrap();
+        let selectable = list(&pool, "package", "a", 0, 1, None).await.unwrap();
         assert_eq!(selectable[0]["version"], "1.0.10");
-        let tail = list(&pool, "package", "a", 1, 1).await.unwrap();
+        let tail = list(&pool, "package", "a", 1, 1, None).await.unwrap();
         assert_eq!(tail[0]["version"], "1.0.11");
         assert_eq!(
             package_catalog(&pool, &query).await.unwrap()[0]["version_count"],
@@ -526,9 +538,11 @@ pub async fn catalog(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
         UNION SELECT id,revision FROM data_publications
         ) publications WHERE NOT EXISTS (SELECT 1 FROM archived_data_publications a WHERE a.id=publications.id AND a.revision=publications.revision)
         AND instr(lower(id),lower(?))>0 AND (? IS NULL OR id=?)
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(?) allowed WHERE json_extract(allowed.value,'$.id')=publications.id AND json_extract(allowed.value,'$.version')=publications.revision))
         GROUP BY id ORDER BY id LIMIT ? OFFSET ?")
         .bind(query["search"].as_str().unwrap_or(""))
         .bind(query["id"].as_str()).bind(query["id"].as_str())
+        .bind(scope_versions(query)).bind(scope_versions(query))
         .bind(query["limit"].as_i64().unwrap()+1).bind(query["offset"].as_i64().unwrap())
         .fetch_all(pool).await?;
     rows.into_iter().map(|r| Ok(serde_json::json!({"id":r.try_get::<String,_>("id")?, "version_count":r.try_get::<i64,_>("versions")?}))).collect()
@@ -543,8 +557,9 @@ pub async fn versions(pool: &SqlitePool, query: &Value) -> Result<Vec<Value>> {
         SELECT json_extract(body,'$.dataset.revision') AS revision FROM unified_releases WHERE kind='data' AND id=?
         UNION SELECT revision FROM data_publications WHERE id=?
         ) publications WHERE NOT EXISTS (SELECT 1 FROM archived_data_publications a WHERE a.id=? AND a.revision=publications.revision)
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(?) allowed WHERE json_extract(allowed.value,'$.id')=? AND json_extract(allowed.value,'$.version')=publications.revision))
         ORDER BY revision LIMIT ? OFFSET ?")
-        .bind(id).bind(id).bind(id).bind(query["limit"].as_i64().unwrap()+1).bind(query["offset"].as_i64().unwrap())
+        .bind(id).bind(id).bind(id).bind(scope_versions(query)).bind(scope_versions(query)).bind(id).bind(query["limit"].as_i64().unwrap()+1).bind(query["offset"].as_i64().unwrap())
         .fetch_all(&mut *tx).await?;
     let mut result = Vec::new();
     for revision in revisions {
@@ -645,6 +660,42 @@ mod publication_tests {
         .await
         .unwrap();
         (dir, pool)
+    }
+    #[tokio::test]
+    async fn scope_filters_versions_counts_and_pages_before_returning_rows() {
+        let (_dir, pool) = pool().await;
+        for id in ["a", "b", "c"] {
+            for revision in ["private", "public"] {
+                let mut value = partition(id, "train", "1");
+                value["dataset"]["revision"] = json!(revision);
+                store(&pool, &value).await.unwrap();
+            }
+            for version in ["1.0.0", "2.0.0"] {
+                let body = json!({"id":id,"version":version,"entrypoints":{"agent":"x:Y"}});
+                publish(&pool,"package",id,version,&body,&[]).await.unwrap();
+            }
+        }
+        let scope = json!({"versions":[{"id":"b","version":"public"}]});
+        let q = json!({"offset":0,"limit":1,"scope":scope});
+        assert_eq!(catalog(&pool,&q).await.unwrap(), vec![json!({"id":"b","version_count":1})]);
+        assert_eq!(list_datasets(&pool,&q).await.unwrap().len(),1);
+        let q = json!({"id":"b","offset":0,"limit":1,"scope":scope});
+        assert_eq!(versions(&pool,&q).await.unwrap()[0]["revision"],"public");
+        assert_eq!(list(&pool,"data","b",0,1,Some(&scope)).await.unwrap()[0]["dataset"]["revision"],"public");
+        let scope = json!({"versions":[{"id":"b","version":"2.0.0"}]});
+        let q = json!({"offset":0,"limit":1,"scope":scope});
+        assert_eq!(package_catalog(&pool,&q).await.unwrap(),vec![json!({"id":"b","version_count":1})]);
+        assert_eq!(list_packages(&pool,&q).await.unwrap()[0]["version"],"2.0.0");
+        assert_eq!(list(&pool,"package","b",0,1,Some(&scope)).await.unwrap()[0]["version"],"2.0.0");
+        assert!(list(&pool,"package","b",1,1,Some(&scope)).await.unwrap().is_empty());
+        let empty = json!({"versions":[]});
+        let q = json!({"id":"b","offset":0,"limit":1,"scope":empty});
+        assert!(versions(&pool,&q).await.unwrap().is_empty());
+        assert!(catalog(&pool,&q).await.unwrap().is_empty());
+        assert!(list_datasets(&pool,&q).await.unwrap().is_empty());
+        assert!(list_packages(&pool,&q).await.unwrap().is_empty());
+        assert!(package_catalog(&pool,&q).await.unwrap().is_empty());
+        assert!(list(&pool,"data","b",0,1,Some(&empty)).await.unwrap().is_empty());
     }
     #[tokio::test]
     async fn partial_publication_is_visible_but_not_runnable_and_retry_completes_it() {
@@ -780,7 +831,7 @@ mod publication_tests {
         let q = json!({"id":"a","offset":0,"limit":20});
         assert!(versions(&pool, &q).await.unwrap().is_empty());
         assert!(list_datasets(&pool, &q).await.unwrap().is_empty());
-        assert!(list(&pool, "data", "a", 0, 20).await.unwrap().is_empty());
+        assert!(list(&pool, "data", "a", 0, 20, None).await.unwrap().is_empty());
         assert_eq!(
             get(
                 &pool,

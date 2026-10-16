@@ -62,7 +62,7 @@ class FeatureCompletionTests(unittest.TestCase):
                 {"execution_status":"completed","score":{"status":"ok","reward":1e308}},
                 {"execution_status":"failed"}]
         client=SimpleNamespace(registry=SimpleNamespace(validate=lambda *args:None),
-                               submit_prepared=lambda chunk:None, results=lambda *args,**kw:[
+                               submit_prepared=lambda chunk:{"batch_id":chunk["batch_id"],"episode_ids":[e["episode_id"] for e in chunk["episodes"]]}, results=lambda *args,**kw:[
                                    {"sequence":i+1,"result":dict(value,episode_id=str(i),run_id="run",sample_id=str(i),dataset={})}
                                    for i,value in enumerate(values) if i+1>kw.get("after_sequence",0)])
         with tempfile.TemporaryDirectory() as directory:
@@ -84,7 +84,8 @@ class FeatureCompletionTests(unittest.TestCase):
                     value["score"]={"status":"ok","reward":1.0}
                 yield {"sequence":i,"result":value}
         client=SimpleNamespace(registry=SimpleNamespace(validate=lambda *args:None),
-                               submit_prepared=lambda chunk:submitted.append(deepcopy(chunk)),results=results)
+                               submit_prepared=lambda chunk:(submitted.append(deepcopy(chunk)) or {"batch_id":chunk["batch_id"],
+                                   "episode_ids":[e["episode_id"] for e in chunk["episodes"]]}),results=results)
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/"results.jsonl"
             summary=evaluate_prepared(client,request,batch_size=2,output=path)
@@ -101,7 +102,7 @@ class FeatureCompletionTests(unittest.TestCase):
         request = {"batch_id": "batch", "run_spec": {"run_id": "run", "scoring": {"enabled": True}},
                    "episodes": [{"episode_id": "one", "task":{"sample_id":"one","dataset":{}}}]}
         client = SimpleNamespace(registry=SimpleNamespace(validate=lambda *args: None),
-            submit_prepared=lambda chunk: None,
+            submit_prepared=lambda chunk: {"batch_id":chunk["batch_id"],"episode_ids":[e["episode_id"] for e in chunk["episodes"]]},
             results=lambda *args, **kwargs: [{"sequence":1,"result":{"episode_id":"one","run_id":"run","sample_id":"one","dataset":{},"execution_status": "completed"}}])
         with tempfile.TemporaryDirectory() as directory:
             summary = evaluate_prepared(client, request, output=Path(directory) / "results.jsonl")

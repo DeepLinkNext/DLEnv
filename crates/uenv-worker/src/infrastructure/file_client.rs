@@ -2,10 +2,10 @@
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use tonic::{Request, Status, transport::Channel};
+use tonic::{Request, Status};
 use uenv_common::{ports::FileStore, storage::LocalFileStore};
 use uenv_contracts::{ContractSchema, ControlError, protocol as pb, wire};
-type Client = pb::control_plane_service_client::ControlPlaneServiceClient<Channel>;
+type Client = pb::control_plane_service_client::ControlPlaneServiceClient<uenv_common::service_auth::AuthChannel>;
 fn status(error: ControlError) -> Status {
     Status::failed_precondition(error.code)
 }
@@ -25,7 +25,7 @@ pub async fn connect(endpoint: &str) -> Result<Client, Status> {
         .connect()
         .await
         .map_err(|_| Status::unavailable("SERVER_UNAVAILABLE"))?;
-    Ok(Client::new(channel)
+    Ok(pb::control_plane_service_client::ControlPlaneServiceClient::with_interceptor(channel, uenv_common::service_auth::Outgoing(endpoint.to_owned()))
         .send_compressed(tonic::codec::CompressionEncoding::Gzip)
         .accept_compressed(tonic::codec::CompressionEncoding::Gzip))
 }

@@ -13,6 +13,10 @@
 
 修改所引用的服务 YAML 后，重新执行原 `install.sh --cluster ...` 命令，即可更新 Worker 组件及普通服务参数；未变化的服务不重启。支持范围、任务等待和失败处理见[修改组件与服务配置](../../docs/user/02-安装部署与环境准备/2.5-部署配置.md#修改组件与服务配置)。地址、TLS、存储路径和执行后端结构变更需要迁移；安装目录中的配置副本受完整性检查保护。
 
+需要将节点服务纳入已有的整组资源预算时，在首次安装前设置 `hosts.<节点>.systemd_slice: benchmark.slice`。管理员先在目标机配置并安装这个 systemd slice 的 CPU、内存和 IO 限额；安装器校验该 slice 存在，将本节点的 Hub、Server、Worker 和 Worker 安装探针统一放入其中。省略时保持 systemd 的默认 slice。此项是节点安装设置，已安装节点不能通过普通配置更新更换。服务仍由安装器管理，不需要额外修改 unit 或添加覆盖文件。
+
+Docker/Podman 守护进程及其创建的容器由后端运行配置管理，须另行保证它们的 cgroup parent 也处于同一预算；`systemd_slice` 不会移动已有外部服务。
+
 ## SSH 登录与不同机器的密码
 
 每个远程节点在自己的 `hosts.<节点>.ssh` 中填写 `user`、`auth` 和可选的 `port`（默认 `22`），没有顶层 SSH 设置。密码按节点分别隐藏输入，不写入 YAML；使用私钥时在该节点中填写 `auth: key` 及需要的 `identity_file`。普通用户需要 sudo 权限。

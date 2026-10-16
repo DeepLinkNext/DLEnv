@@ -26,6 +26,7 @@ from deploy.installer.state import read, atomic, write_json, safe_home, deployme
 from deploy.installer.configuration import configuration_changes
 from deploy.installer.release import release_directory, validate_release, main as install_program
 from deploy.installer.release_files import file_digest, payload_files
+from deploy.installer.topology import systemd_slice, registry_auth, service_auth
 
 ROOT = Path(__file__).resolve().parents[2]
 UNIT_DIRECTORY = Path("/etc/systemd/system")
@@ -85,8 +86,19 @@ def preflight(source, home, settings, state=None, action="install"):
         raise ValueError("Unsupported deployment resource format")
     if not Path("/run/systemd/system").is_dir():
         raise ValueError("Full deployment requires systemd as the host service manager")
+    if settings.get("systemd_slice") is not None:
+        selected_slice = systemd_slice(settings["systemd_slice"])
+        result = run(["systemctl", "show", selected_slice, "--property=LoadState", "--value"], capture_output=True, text=True)
+        if result.stdout.strip() != "loaded":
+            raise ValueError(f"Configured systemd slice is not installed: {selected_slice}")
     worker_enabled = "worker" in roles_for(settings)
+    for auth in service_auth(settings.get("service_auth",{})).values():
+        path=Path(auth)
+        if not path.is_file() or path.is_symlink() or path.stat().st_mode & 0o077: raise ValueError("Service authentication file must exist and have private permissions")
     if worker_enabled:
+        for key, path in registry_auth(settings.get("registry_auth", {})).items():
+            if not (Path(path).is_dir() if key == "docker_config" else Path(path).is_file()):
+                raise ValueError(f"Configured registry_auth.{key} path does not exist on this host")
         controllers = Path("/sys/fs/cgroup/cgroup.controllers").read_text().split()
         if not {"cpu", "memory", "pids"}.issubset(controllers):
             raise ValueError("cgroup v2 cpu,memory,pids controllers are required")
@@ -355,6 +367,36 @@ def prepare_model_credentials(home, worker, identity):
     own(path, identity, 0o600)
 
 
+def prepare_generation_access(home, generation, expected_configuration_hashes, *, apply=True):
+    """Allow role traversal of verified shared ancestors, never private contents."""
+    import stat
+
+    home, generation = Path(home), Path(generation)
+    if (not home.is_absolute() or home.is_symlink() or home.resolve(strict=True) != home
+            or generation.is_symlink() or generation.resolve(strict=True) != generation
+            or generation.parent != home / "generations"):
+        raise ValueError("Invalid owned configuration generation")
+    ancestors = [home, home / "releases", home / "generations", generation,
+                 generation / "config", generation / "tls"]
+    for path in ancestors:
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise ValueError("Configuration ancestor differs")
+    for directory in (generation / "config", generation / "tls"):
+        for path in directory.rglob("*"):
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise ValueError("Configuration generation has an unsafe path")
+    if (not expected_configuration_hashes
+            or configuration_hashes(generation) != expected_configuration_hashes):
+        raise ValueError("Configuration generation bytes differ")
+    paths = [path for path in ancestors if path.exists()]
+    changes = sum(stat.S_IMODE(path.stat().st_mode) & 0o011 != 0o011 for path in paths)
+    if apply:
+        for path in paths:
+            path.chmod(stat.S_IMODE(path.stat().st_mode) | 0o011)
+    return {"generation": str(generation), "verified_configuration_files": len(expected_configuration_hashes),
+            "ancestor_mode_changes": changes, "private_files_unchanged": True, "applied": apply}
+
+
 def build_configuration(home, release, generation, settings, identities):
     configs, hashes = load_configurations(release, settings)
     cfg = generation / "config"
@@ -425,6 +467,7 @@ def build_configuration(home, release, generation, settings, identities):
             directory = path.parent if value == paths[0] else path
             directory.mkdir(parents=True, exist_ok=True)
             own(directory, identities.get(role, (0, 0)), 0o700)
+    prepare_generation_access(home, generation, configuration_hashes(generation))
 
 
 def probe_configuration(home, release, generation, settings):
@@ -458,6 +501,18 @@ def control_resources(release, settings):
     return json.loads(result.stdout)
 
 
+def registry_environment(settings):
+    """Use the same explicit Engine client paths in units, probes and checks."""
+    names = {"docker_config": "DOCKER_CONFIG", "podman_auth_file": "REGISTRY_AUTH_FILE"}
+    return {names[key]: path for key, path in registry_auth(settings.get("registry_auth", {})).items()}
+
+
+def systemd_environment(name, value):
+    # Environment= uses systemd quoting (no shell); %% preserves literal path
+    # specifiers. JSON's string escaping covers quotes and backslashes here.
+    return "Environment=" + json.dumps(name + "=" + value.replace("%", "%%"), ensure_ascii=False)
+
+
 def render_units(home, release, generation, settings, identities):
     units = {}
     for role, name in unit_names(settings["name"], roles=roles_for(settings)).items():
@@ -476,9 +531,16 @@ def render_units(home, release, generation, settings, identities):
             text = text.replace("--config " + str(home / "config/worker.yaml"),
                 "--config " + str(home / "config/worker.yaml") + " --delegate-cgroup '" + json.dumps(control_resources(release, settings), separators=(',', ':')) + "'")
             text = text.replace("[Service]", "[Service]\nDelegate=cpu memory pids")
+            for key, value in registry_environment(settings).items():
+                text = text.replace("[Service]", "[Service]\n" + systemd_environment(key, value))
+        if settings.get("systemd_slice") is not None:
+            text = text.replace("[Service]", "[Service]\nSlice=" + systemd_slice(settings["systemd_slice"]))
         text = text.replace("[Service]", "[Service]\nEnvironment=UENV_INSTALL_ROOT=" + str(home))
         if settings.get("cluster") and (generation / "tls" / role / "ca.crt").is_file():
             text = text.replace("[Service]", "[Service]\nEnvironment=UENV_CA_CERT=" + str(generation / "tls" / role / "ca.crt"))
+        auth=service_auth(settings.get("service_auth",{})).get(role)
+        if auth:
+            text=text.replace("[Service]","[Service]\n"+systemd_environment("UENV_SERVICE_AUTH_FILE",auth))
         units[name] = text
     return units
 
@@ -668,8 +730,15 @@ def prepare_worker(home, release, generation, settings):
     worker_settings = load_configurations(release, settings)[0]["worker"]
     owned_path(home, worker_settings["runtime"]["session_directory"], "state/worker").mkdir(mode=0o700, parents=True, exist_ok=True)
     probe_unit = f"uenv-{settings['name']}-probe-{secrets.token_hex(4)}"
+    slice_arguments = []
+    if settings.get("systemd_slice") is not None:
+        slice_arguments = ["--slice", systemd_slice(settings["systemd_slice"])]
+    role_env = role_environment(home, {"settings": settings, "active": {"generation": str(generation)}}, "worker")
+    probe_names = {*registry_environment(settings), "UENV_CA_CERT", "UENV_SERVICE_AUTH_FILE"}
+    auth_arguments = ["--setenv=" + key + "=" + role_env[key] for key in sorted(probe_names) if key in role_env]
     try:
         probe = run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit", probe_unit,
+            *slice_arguments, *auth_arguments,
             "--property=Delegate=cpu memory pids", "--setenv=UENV_INSTALL_ROOT=" + str(home), release / "bin/uenv-worker", "--config", "-",
             "--delegate-cgroup", json.dumps(control_resources(release, settings)), "--probe-runtime"], input=probe_configuration(home, release, generation, settings), text=True, capture_output=True, timeout=worker_startup_timeout(settings))
     except BaseException as error:
@@ -693,7 +762,7 @@ def deploy(source, home, settings, state, action, *, prepare_only=False):
         check_configuration(state)
     state_path = home / "deployment-state.json"
 
-    if prepare_only and state.get("current_step") in {"prepared", "complete"} and state.get("active", {}).get("release") == str(release):
+    if prepare_only and state.get("current_step") in {"prepared", "complete"} and (state.get("active") or {}).get("release") == str(release):
         if state["active"]["settings"] != settings:
             raise ValueError("Prepared node configuration changed; explicit maintenance required")
         check_configuration(state)
@@ -780,6 +849,10 @@ def deploy(source, home, settings, state, action, *, prepare_only=False):
         write_json(state_path, state)
         if prepare_only:
             run(["systemctl", "daemon-reload"])
+            # Preparation belongs to this generation, including after uninstall.
+            state["worker_prepared"] = False
+            state.pop("uninstalled", None)
+            state.pop("failure", None)
             state["current_step"] = "prepared"
             write_json(state_path, state)
             return
@@ -870,9 +943,14 @@ def relocate_uninstaller(home, config_dir=None):
 
 def role_environment(home, state, role):
     env = {**os.environ, "UENV_INSTALL_ROOT": str(home)}
+    if role == "worker":
+        env.update(registry_environment(state.get("settings", {})))
     ca = Path(state["active"]["generation"]) / "tls" / role / "ca.crt"
     if ca.exists():
         env["UENV_CA_CERT"] = str(ca)
+    auth=service_auth(state.get("settings",{}).get("service_auth",{})).get(role)
+    if auth: env["UENV_SERVICE_AUTH_FILE"]=auth
+    else: env.pop("UENV_SERVICE_AUTH_FILE",None)
     return env
 
 
@@ -1168,6 +1246,8 @@ def execute(args):
     state = read(state_path) if state_path.exists() else {}
     if state and (state.get("format") != 1 or state.get("home") != str(home)):
         raise ValueError("Deployment journal identity/version does not match this prefix")
+    if state.get("adoption") and args.action != "check":
+        raise RequestError("Adopted program-only installations support existing configuration, credential and Worker maintenance operations; full program upgrade/removal requires an explicit generation migration")
     if home.exists() and not state and any(home.iterdir()):
         raise ValueError("Prefix is nonempty and is not an owned deployment")
     settings = state.get("settings") or {"name": args.name, "mode": mode,
@@ -1205,6 +1285,14 @@ def execute(args):
             settings["endpoints"] = node_info["endpoints"]
             settings["client"] = node_info["client"]
             settings["publish_client_command"] = node_info.get("publish_client_command", True)
+            if "systemd_slice" in node_info:
+                settings["systemd_slice"] = systemd_slice(node_info["systemd_slice"])
+            settings["service_auth"]=service_auth(node_info.get("service_auth",{}))
+            selected_auth = registry_auth(node_info.get("registry_auth", {}))
+            if selected_auth:
+                settings["registry_auth"] = selected_auth
+            else:
+                settings.pop("registry_auth", None)
             if type(settings["publish_client_command"]) is not bool:
                 raise ValueError("publish_client_command must be a boolean")
     if "hub" not in roles_for(settings) and not settings["hub_endpoint"]:
@@ -1381,6 +1469,9 @@ def inspect_installed(home):
     check_configuration(state)
     result = {"step": state.get("current_step"), "release": file_digest(release / "SHA256SUMS"),
               "publish_client_command": state["settings"].get("publish_client_command", True),
+              "systemd_slice": state["settings"].get("systemd_slice"),
+              "registry_auth": state["settings"].get("registry_auth", {}),
+              "service_auth":state["settings"].get("service_auth",{}),
               "configs": content(release, "configurations", {"directory": str(home / "config"),
                                                            "roles": list(state["units"])})}
     if result["step"] == "complete":
@@ -1389,6 +1480,106 @@ def inspect_installed(home):
         except Exception as error:
             result["health_error"] = str(error)
     return result
+
+
+def adopt_worker(home, *, unit, expected, check_only=False):
+    """Import a running program-only Worker into the existing maintenance journal.
+
+    No service, configuration, runtime or credential is changed. External program
+    and runtime directories are deliberately not claimed for garbage collection.
+    """
+    import shlex
+    from deploy.installer.release_files import read_checksums
+    required = {"unit_sha256", "config_sha256", "release_sha256", "worker_id"}
+    if (not isinstance(expected, dict) or set(expected) != required or type(check_only) is not bool
+            or not isinstance(unit, str) or not re.fullmatch(r"uenv-([a-z][a-z0-9-]{0,15})-worker\.service", unit)):
+        raise ValueError("INVALID_ADOPTION_REQUEST")
+    with deployment_lock(home):
+        if (home / "deployment-state.json").exists():
+            raise ValueError("Deployment already has an owner journal; use existing maintenance")
+        release = (home / "current").resolve(strict=True)
+        if not (home / "current").is_symlink() or not (release / "INSTALLATION_COMPLETE").is_file():
+            raise ValueError("Adoption requires an installed program-only release")
+        digest = file_digest(release / "SHA256SUMS")
+        if digest != expected["release_sha256"] or (release / ".INSTALL_SOURCE").read_text() != digest:
+            raise ValueError("Installed release changed since adoption review")
+        for name, checksum in read_checksums(release).items():
+            path = release / name
+            if path.is_symlink() or not path.is_file() or file_digest(path) != checksum:
+                raise ValueError("Installed release integrity mismatch: " + name)
+        config = home / "config/worker.yaml"
+        unit_path = UNIT_DIRECTORY / unit
+        check_unit_origin(unit)
+        if (unit_path.is_symlink() or config.is_symlink()
+                or file_digest(unit_path) != expected["unit_sha256"]
+                or file_digest(config) != expected["config_sha256"]):
+            raise ValueError("Worker unit/configuration changed since adoption review")
+        directives = {}
+        for line in unit_path.read_text().splitlines():
+            if '=' in line and not line.lstrip().startswith('#'):
+                key, value = line.split('=', 1)
+                directives.setdefault(key, []).append(value)
+        if (directives.get('KillMode') != ['mixed'] or directives.get('TimeoutStopSec') != ['infinity']
+                or directives.get('User', ['root']) != ['root'] or len(directives.get('ExecStart', [])) != 1):
+            raise ValueError("Worker unit does not preserve the managed shutdown contract")
+        command = shlex.split(directives['ExecStart'][0])
+        if (len(command) != 5 or Path(command[0]).resolve() != release / 'bin/uenv-worker'
+                or command[1:3] != ['--config', str(config)] or command[3] != '--delegate-cgroup'):
+            raise ValueError("Worker execution does not match the selected installation")
+        environment = {}
+        if directives.get('EnvironmentFile'):
+            raise ValueError("Resolve external unit environment files before adoption")
+        for value in directives.get('Environment', []):
+            for item in shlex.split(value):
+                key, value = item.split('=', 1)
+                if key in environment and environment[key] != value:
+                    raise ValueError("Conflicting Worker environment")
+                environment[key] = value
+        if environment.get('UENV_INSTALL_ROOT') != str(home):
+            raise ValueError("Worker installation root differs")
+        def process():
+            if not active(unit):
+                raise ValueError("Only a healthy running Worker can be adopted")
+            pid = int(run(['systemctl', 'show', unit, '--property=MainPID', '--value'], capture_output=True, text=True).stdout.strip())
+            proc = Path('/proc') / str(pid)
+            actual = (proc / 'cmdline').read_bytes().rstrip(b'\0').decode().split('\0')
+            if pid <= 0 or (proc / 'exe').resolve() != release / 'bin/uenv-worker' or actual != command:
+                raise ValueError("Running Worker differs from the reviewed unit")
+            live = dict(item.decode().split('=', 1) for item in (proc / 'environ').read_bytes().split(b'\0') if b'=' in item)
+            if any(live.get(k) != v for k, v in environment.items()):
+                raise ValueError("Worker has not loaded the reviewed environment")
+            return pid
+        pid = process()
+        settings = {'name': unit[5:-15], 'mode': 'worker', 'roles': ['worker'], 'cluster': True,
+                    'config_dir': str(home / 'config'), 'publish_client_command': False,
+                    'service_auth': {'worker': environment['UENV_SERVICE_AUTH_FILE']} if environment.get('UENV_SERVICE_AUTH_FILE') else {},
+                    'registry_auth': {key: environment[name] for key, name in
+                        [('docker_config', 'DOCKER_CONFIG'), ('podman_auth_file', 'REGISTRY_AUTH_FILE')] if name in environment}}
+        values = content(release, 'configurations', {'directory': str(home / 'config'), 'roles': ['worker']})['worker']
+        if values['worker_id'] != expected['worker_id']:
+            raise ValueError("Worker identity differs")
+        settings['hub_endpoint'] = values['hub']['endpoint']
+        configuration_settings(release, home, settings)
+        state = {'format': 1, 'home': str(home), 'settings': settings, 'units': {'worker': unit},
+                 'unit_hashes': {unit: expected['unit_sha256']}, 'configuration_hashes': configuration_hashes(home),
+                 'active': {'release': str(release), 'generation': str(home), 'settings': settings},
+                 'owned_releases': [], 'owned_generations': [], 'current_step': 'complete',
+                 'worker_prepared': True, 'adoption': {'at': time.time(), 'pid': pid, 'release_sha256': digest}}
+        env = role_environment(home, state, 'worker')
+        if environment.get('UENV_CA_CERT') != env.get('UENV_CA_CERT'):
+            raise ValueError("Worker CA must use the installed role TLS location")
+        run([release / 'bin/uenv-worker', '--config', config, '--check-config'], env=env, capture_output=True)
+        run([release / 'bin/uenv-worker', '--config', config, '--check-health'], env=env, capture_output=True)
+        # Never approve a journal if an experiment or another operator changed
+        # the unit/configuration/process while checks were running.
+        check_units(state)
+        check_configuration(state)
+        if process() != pid or (home / 'current').resolve() != release:
+            raise ValueError("Worker changed during adoption")
+        if not check_only:
+            write_json(home / 'deployment-state.json', state)
+        return {'adopted': not check_only, 'worker_id': values['worker_id'], 'pid': pid,
+                'service_restarted': False, 'release': str(release)}
 
 
 def recover_installed_configuration(home):

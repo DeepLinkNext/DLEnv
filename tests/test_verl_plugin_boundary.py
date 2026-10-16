@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from omegaconf import OmegaConf
+from uenv.bridge.client_settings import ClientSettings
 
 
 def extract(test, relative, name, namespace, owner=None, source=None):
@@ -142,7 +143,7 @@ class PluginLifecycleTests(unittest.IsolatedAsyncioTestCase):
             "actor_rollout_ref":{"model":{"path":"model"},"rollout":{"prompt_length":16,"response_length":8}}})
         self.manager=Mock()
         tokenizer=NS(is_fast=True,chat_template="t",special_tokens_map={},backend_tokenizer=NS(to_str=lambda:"v"))
-        with patch.object(self.module,"load_client_settings",return_value=NS(server="http://localhost:1",hub="http://localhost:2")):
+        with patch.object(self.module,"load_client_settings",return_value=ClientSettings(server="http://localhost:1",hub="http://localhost:2")):
             self.agent=self.module.UEnvAgentLoop(trainer_config=NS(config=config),server_manager=self.manager,tokenizer=tokenizer)
         self.agent.preparation.resolve=AsyncMock(return_value=(self.authored,{},None))
 

@@ -444,6 +444,8 @@ impl EpisodeApplication {
                 string(query, "episode_id")?,
                 uenv_contracts::u64_field(query, "attempt_id")?,
             )?;
+        let expires = self.repository.lock().map_err(|_|ControlError::new("DATABASE_LOCK_POISONED"))?.result_files_expires_at(string(query,"episode_id")?,uenv_contracts::u64_field(query,"attempt_id")?)?;
+        if expires.is_some_and(|expiry|now>=expiry) { return Err(ControlError::new("RESULT_FILES_EXPIRED")); }
         let reference = &query["artifact_ref"];
         let encoded = uenv_contracts::canonical_bytes(reference)?;
         if !self.result_file_grants(query)?.contains(&encoded) {

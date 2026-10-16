@@ -468,6 +468,9 @@ fn finish_shadow_observations(
 }
 
 mod management;
+mod quota;
+mod result_storage;
+mod retention;
 use uenv_common::ports::Clock;
 
 pub struct SqliteEpisodeRepository {
@@ -642,6 +645,8 @@ impl SqliteEpisodeRepository {
         db.execute("INSERT INTO server_metadata(key,value) VALUES('storage_identity',?) ON CONFLICT DO NOTHING",
             [uuid::Uuid::new_v4().to_string()]).map_err(db_error)?;
         management::initialize(&db)?;
+        quota::initialize(&db)?;
+        result_storage::initialize(&db)?;
         Ok(Self { db, capacity })
     }
 }
@@ -714,84 +719,16 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             )
             .map_err(db_error)
     }
-    fn retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot> {
-        use std::collections::BTreeSet;
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
-        let active: u64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM dispatches WHERE released_at_ms IS NULL",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(db_error)?;
-        if active > 0 {
-            return Err(ControlError::new("UNRELEASED_ATTEMPTS_BLOCK_MAINTENANCE"));
-        }
-        let mut protected = BTreeSet::new();
-        let mut collect = |value: &Value| -> Result<()> {
-            let mut refs = BTreeSet::new();
-            uenv_common::references::collect_references(value, &mut refs);
-            for reference in refs {
-                let reference: Value = serde_json::from_slice(&reference)
-                    .map_err(|_| ControlError::new("CORRUPT_DATABASE_RECORD"))?;
-                protected.insert(string(&reference, "digest")?.to_owned());
-            }
-            if protected.len() > 1_000_000 {
-                return Err(ControlError::new("MAINTENANCE_REFERENCE_LIMIT"));
-            }
-            Ok(())
-        };
-        for sql in [
-            "SELECT reference FROM input_files",
-            "SELECT request FROM episodes",
-            "SELECT plan FROM episodes",
-        ] {
-            let mut query = tx.prepare(sql).map_err(db_error)?;
-            let rows = query
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(db_error)?;
-            for raw in rows {
-                collect(&decode(raw.map_err(db_error)?)?)?;
-            }
-        }
-        let mut trajectories = Vec::new();
-        {
-            let mut query = tx.prepare("SELECT a.result,a.accepted_at_ms,r.spec FROM attempts a JOIN episodes e ON e.episode_id=a.episode_id JOIN runs r ON r.run_id=e.run_id").map_err(db_error)?;
-            let rows = query
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, u64>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(db_error)?;
-            for raw in rows {
-                let (result, accepted, run) = raw.map_err(db_error)?;
-                let mut result = decode(result)?;
-                let expiry = accepted.saturating_add(
-                    u64_field(&decode(run)?, "trajectory_retention_days")?
-                        .saturating_mul(86_400_000),
-                );
-                if let Some(reference) = result.as_object_mut().unwrap().remove("trajectory_ref") {
-                    let mut identity = json!({"trajectory_ref":reference});
-                    for key in ["run_id", "episode_id", "attempt_id", "dataset", "sample_id"] {
-                        identity[key] = result[key].clone();
-                    }
-                    trajectories.push((identity, now >= expiry));
-                    if trajectories.len() > 100_000 {
-                        return Err(ControlError::new("MAINTENANCE_TRAJECTORY_LIMIT"));
-                    }
-                }
-                // Final answers, evidence and every non-trajectory reference remain live.
-                collect(&result)?;
-            }
-        }
-        tx.commit().map_err(db_error)?;
-        Ok(crate::domain::retention::RetentionSnapshot {
-            protected_digests: protected,
-            trajectories,
-        })
+    fn retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot> { retention::snapshot(&self.db,now,false) }
+    fn result_retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot> { retention::snapshot(&self.db,now,true) }
+    fn result_files_expires_at(&self, episode: &str, attempt: u64) -> Result<Option<u64>> { result_storage::expires(&self.db,episode,attempt) }
+    fn record_reclaimed_file(&self, reference: &Value) -> Result<()> {
+        self.db.execute("UPDATE attempt_files SET reclaimed=1 WHERE json_extract(reference,'$.digest')=?",[string(reference,"digest")?]).map_err(db_error)?;
+        Ok(())
+    }
+    fn reserve_attempt_file(&mut self, worker: &str, request: &Value) -> Result<()> {
+        self.file_dispatch(worker,request)?;
+        result_storage::reserve(&mut self.db,request)
     }
 
     fn scheduling_metrics(&self) -> Result<crate::domain::monitoring::SchedulingMetrics> {
@@ -1025,6 +962,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
                 if queued.saturating_add(added) > self.capacity {
                     return Err(ControlError::retryable("QUEUE_CAPACITY_EXCEEDED"));
                 }
+                quota::admission(&tx, run_id, 1)?;
                 let plan = resolve(episode, run)?;
                 schema.validate("ExecutionPlan", &plan)?;
                 validate_execution_plan(&plan, schema)?;
@@ -1221,11 +1159,9 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let ids: Vec<String> = {
-            let mut q = tx.prepare("SELECT e.episode_id FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE state='queued' AND COALESCE(r.not_before_ms,0)<=? AND json_extract(plan,'$.deadline_at_ms')>? ORDER BY e.rowid").map_err(db_error)?;
-            q.query_map(params![now, now], |r| r.get(0))
-                .map_err(db_error)?
-                .collect::<std::result::Result<_, _>>()
-                .map_err(db_error)?
+            let mut q = tx.prepare("SELECT episode_id FROM (SELECT e.episode_id,e.rowid AS sequence,ROW_NUMBER() OVER(PARTITION BY COALESCE(json_extract(m.registration,'$.workspace_id'),'') ORDER BY e.rowid) AS position,COALESCE(t.turn,0) AS turn FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id LEFT JOIN managed_records m ON m.kind='run' AND m.id=e.run_id LEFT JOIN workspace_turns t ON t.workspace_id=COALESCE(json_extract(m.registration,'$.workspace_id'),'') WHERE e.state='queued' AND COALESCE(r.not_before_ms,0)<=? AND json_extract(e.plan,'$.deadline_at_ms')>?) ORDER BY position,turn,sequence").map_err(db_error)?;
+            q.query_map(params![now, now], |r| r.get(0)).map_err(db_error)?
+                .collect::<std::result::Result<_, _>>().map_err(db_error)?
         };
         if ids.is_empty() {
             return Ok(());
@@ -1754,10 +1690,10 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         Ok(dispatch)
     }
     fn grant_attempt_file(&mut self, worker_id: &str, request: &Value) -> Result<()> {
-        self.file_dispatch(worker_id, request)?;
+        self.reserve_attempt_file(worker_id, request)?;
         self.db
             .execute(
-                "INSERT INTO attempt_files VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                "UPDATE attempt_files SET uploaded=1 WHERE episode_id=? AND attempt_id=? AND reference=? AND reclaimed=0",
                 params![
                     string(request, "episode_id")?,
                     u64_field(request, "attempt_id")?,
@@ -1791,7 +1727,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         }
         let mut query = self
             .db
-            .prepare("SELECT reference FROM attempt_files WHERE episode_id=? AND attempt_id=?")
+            .prepare("SELECT reference FROM attempt_files WHERE episode_id=? AND attempt_id=? AND uploaded=1 AND reclaimed=0")
             .map_err(db_error)?;
         for raw in query
             .query_map(params![episode_id, attempt_id], |r| r.get::<_, String>(0))
@@ -1879,7 +1815,11 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         .map_err(db_error)?
         .map(|row| {
             let (sequence, payload) = row.map_err(db_error)?;
-            Ok(json!({"sequence":sequence,"result":decode(payload)?}))
+            let result=decode(payload)?;
+            let expires=result_storage::expires(&self.db,string(&result,"episode_id")?,u64_field(&result,"attempt_id")?)?;
+            let mut event=json!({"sequence":sequence,"result":result});
+            if let Some(expires)=expires { event["files_expires_at_ms"]=json!(expires); }
+            Ok(event)
         })
         .collect()
     }
@@ -2321,6 +2261,10 @@ fn reserve_in(
         .map_err(db_error)?;
     let Some(raw) = raw else { return Ok(None) };
     let plan = decode(raw)?;
+    let run_id = string(&plan, "run_id")?.to_owned();
+    if !quota::available(tx, &run_id)? {
+        return Ok(None);
+    }
     // Dynamic placement is closed until the same transactional shadow-gate
     // projection used by monitoring passes. A degraded gate immediately falls
     // back to static resources while shadow observations continue.
@@ -2332,6 +2276,7 @@ fn reserve_in(
     if u64_field(&plan, "deadline_at_ms")? <= now {
         return Ok(None);
     }
+    let may_prepare = quota::preparation_available(tx, &run_id, snapshots)?;
     let mut candidates = Vec::new();
     let profile_key = if resource_shadow {
         Some(crate::domain::resource_estimate::profile_key(&plan)?)
@@ -2389,6 +2334,7 @@ fn reserve_in(
         if !resource_fit::fits(placement_capacity, &allocations)? {
             continue;
         }
+        if !may_prepare && plan.get("preparation_key").is_some_and(|key| !hb["ready_preparations"].as_array().is_some_and(|items|items.contains(key))) { continue; }
         candidates.push(Candidate {
             registration: worker.clone(),
             effective_load: effective,
@@ -2460,6 +2406,7 @@ fn reserve_in(
         )?;
     }
     tx.execute("INSERT INTO placement_cursor VALUES(1,?) ON CONFLICT(id) DO UPDATE SET last_worker=excluded.last_worker",[id]).map_err(db_error)?;
+    quota::scheduled(tx,&run_id)?;
     Ok(Some(dispatch))
 }
 
@@ -2520,7 +2467,7 @@ mod monitoring_tests {
             repository.db.execute("INSERT INTO episodes(episode_id,request_id,run_id,request,plan,state) VALUES(?1,?1,?1,'{}','{}','completed')", [id]).unwrap();
         }
         for id in ["a", "b", "a", "b", "a"] {
-            repository.db.execute("INSERT INTO notifications(episode_id,payload) VALUES(?1,json_object('episode_id',?1))", [id]).unwrap();
+            repository.db.execute("INSERT INTO notifications(episode_id,payload) VALUES(?1,json_object('episode_id',?1,'attempt_id',1))", [id]).unwrap();
         }
         // An existing database acquires the access path at normal startup.
         repository

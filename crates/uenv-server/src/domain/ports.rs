@@ -8,6 +8,10 @@ pub type SharedEpisodeRepository = Arc<Mutex<Box<dyn EpisodeRepository>>>;
 pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagementRepository {
     fn storage_identity(&self) -> Result<String>;
     fn retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot>;
+    fn result_retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot>;
+    fn result_files_expires_at(&self, episode: &str, attempt: u64) -> Result<Option<u64>>;
+    fn record_reclaimed_file(&self, reference: &Value) -> Result<()>;
+    fn reserve_attempt_file(&mut self, worker: &str, request: &Value) -> Result<()>;
     fn scheduling_metrics(&self) -> Result<crate::domain::monitoring::SchedulingMetrics>;
     fn shadow_gate_status(&self) -> Result<crate::domain::monitoring::ShadowGateStatus>;
     /// Audited, operator-reviewed recovery from an automatically frozen resource profile.

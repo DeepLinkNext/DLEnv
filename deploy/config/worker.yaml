@@ -35,6 +35,10 @@ runtime:
   # config points to the active deployment configuration.
   platform_rootfs: config/../rootfs
   session_directory: state/worker/sessions
+  preparation:
+    # eager prepares every selected image before admission; on_demand prepares
+    # an image through the same runtime interface when an attempt needs it.
+    mode: eager
   default_process_profile: tutorial
   process_profiles:
     tutorial:

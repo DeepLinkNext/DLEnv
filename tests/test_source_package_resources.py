@@ -4,10 +4,12 @@ from importlib.resources import files
 import json
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 from uenv.sdk.source_files import download
-from uenv.bridge.integrations.verl.configuration import export_templates
+from uenv.bridge.integrations.verl.configuration import export_templates, agent_loop_path
 from uenv.bridge.integrations.verl import jobs
 
 class SourceResourcesTests(unittest.TestCase):
@@ -45,11 +47,33 @@ class SourceResourcesTests(unittest.TestCase):
             root=Path(d)
             settings={"release_directory": str(root / "does-not-exist")}
             out=export_templates(root / "config")
+            self.assertEqual({p.name for p in out.iterdir()}, {"verl_sync.yaml", "verl_async.yaml"})
+            moved = root / "moved-config"
+            out.rename(moved)
+            out = moved
             for mode in ("sync", "async"):
                 native=yaml.safe_load((out / f"verl_{mode}.yaml").read_text())
                 managed=jobs.template(settings, mode)
                 loop=native["actor_rollout_ref"]["rollout"]["agent"]["agent_loop_config_path"]
                 self.assertTrue(Path(loop).is_file())
+                self.assertNotIn(out, Path(loop).parents)
+                self.assertEqual(native, managed)
+                self.assertEqual(yaml.safe_load(Path(loop).read_text()),
+                    [{"name": "uenv", "_target_": "uenv.bridge.integrations.verl.agent_loop.UEnvAgentLoop"}])
                 self.assertEqual(native["data"],managed["data"])
                 self.assertEqual(native["algorithm"],managed["algorithm"])
             with self.assertRaises(FileExistsError):export_templates(out)
+
+    def test_shipped_training_configs_are_ready_without_export(self):
+        import yaml
+        root = Path(__file__).resolve().parents[1]
+        for mode in ("sync", "async"):
+            ready = yaml.safe_load((root / "training-config" / f"verl_{mode}.yaml").read_text())
+            packaged = yaml.safe_load(files("uenv.bridge.integrations.verl").joinpath("recipes", f"verl_{mode}.yaml").read_text())
+            self.assertEqual(ready, packaged)
+        with tempfile.TemporaryDirectory() as d:
+            result = subprocess.run([sys.executable, "-m", "uenv.bridge.integrations.verl.configuration",
+                                     "--agent-loop-path"], cwd=d, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.strip(), agent_loop_path())
+            self.assertTrue(Path(result.stdout.strip()).is_file())
+            self.assertEqual(list(Path(d).iterdir()), [])

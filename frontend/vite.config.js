@@ -10,5 +10,10 @@ export default defineConfig(({ mode }) => {
       changeOrigin: false,
     },
   };
-  return { server: { proxy }, preview: { proxy } };
+  return {
+    // The console has one entry bundle and no modulepreload links to polyfill.
+    build: { modulePreload: { polyfill: false } },
+    server: { proxy },
+    preview: { proxy },
+  };
 });

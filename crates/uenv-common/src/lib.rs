@@ -5,6 +5,7 @@ pub use uenv_contracts::Result;
 pub mod catalog;
 pub mod catalog_loader;
 pub mod configuration;
+pub mod service_auth;
 pub mod lease;
 pub mod ports;
 pub mod references;

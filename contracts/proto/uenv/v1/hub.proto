@@ -6,6 +6,18 @@ import "uenv/v1/task.proto";
 
 // 本文件功能：Hub 数据访问：描述组件查询、数据集清单、样本读取和受控文件读取。
 
+// Trusted gateway supplies exact permitted versions; this is a query constraint,
+// not authentication. An explicit empty scope matches nothing.
+message HubVersionRef {
+  option (message_rule) = "{\"additionalProperties\": false, \"description\": \"【功能：Hub 版本访问范围】Hub 授权的精确版本身份\"}";
+  optional string id = 1 [(required)=true, (field_rule)="{\"minLength\": 1, \"maxLength\": 256, \"description\": \"【功能：Hub 版本访问范围】已有资源 ID\"}"];
+  optional string version = 2 [(required)=true, (field_rule)="{\"minLength\": 1, \"maxLength\": 256, \"description\": \"【功能：Hub 版本访问范围】代码 version 或数据 revision\"}"];
+}
+message HubReadScope {
+  option (message_rule) = "{\"additionalProperties\": false, \"description\": \"【功能：Hub 版本访问范围】可信网关生成的查询范围，空数组禁止返回任何版本\"}";
+  repeated HubVersionRef versions = 1 [(required)=true, (field_rule)="{\"maxItems\": 10000, \"uniqueItems\": true, \"description\": \"【功能：Hub 版本访问范围】允许返回的精确版本，不使用前缀匹配\"}"];
+}
+
 // HTTP request bodies use the same generated JSON contracts as all other edges.
 message HubDatasetQuery {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 数据浏览】调用方浏览已发布的数据版本；Hub 按查询条件过滤并分页，不选择运行配置\"}";
@@ -13,6 +25,7 @@ message HubDatasetQuery {
   optional string search = 2 [(field_rule) = "{\"maxLength\":256,\"description\":\"【功能：Hub 数据浏览】调用方填写 ID 搜索词；Hub 按字面子串搜索，不解释 SQL 通配符\"}"];
   optional int64 offset = 3 [(required) = true, (field_rule) = "{\"minimum\":0,\"maximum\":9223372036854775807,\"description\":\"【功能：Hub 数据浏览】调用方指定分页起点，Hub 跳过对应数量的可见记录\"}"];
   optional int64 limit = 4 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":100,\"description\":\"【功能：Hub 数据浏览】调用方指定每页数量，Hub 限制返回规模\"}"];
+  optional HubReadScope scope = 5 [(field_rule)="{\"description\": \"【功能：Hub 版本访问范围】可信网关提供的版本范围；必须在统计和分页之前生效\"}"];
 }
 message HubDatasetSummary {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 数据浏览】Hub 从已发布数据及其样本索引生成的查询摘要，不由作者填写\"}";
@@ -23,6 +36,7 @@ message HubDatasetPage {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Hub 数据浏览】Hub 返回查询匹配的数据版本页，客户端浏览目录\"}";
   repeated HubDatasetSummary datasets = 1 [(required) = true, (field_rule) = "{\"maxItems\":100,\"description\":\"【功能：Hub 数据浏览】Hub 返回数据版本摘要，每项对应确定的版本、划分和子集\"}"];
   optional int64 next_offset = 2 [(field_rule) = "{\"minimum\":0,\"description\":\"【功能：Hub 数据浏览】Hub 仅在有后续记录时填写，客户端继续分页\"}"];
+  optional string scope_digest = 3 [(field_rule)="{\"pattern\": \"^sha256:[0-9a-f]{64}$\", \"description\": \"【功能：Hub 版本访问范围】已应用 scope 的规范 JSON 摘要，用于拒绝忽略 scope 的旧 Hub\"}"];
 }
 
 message HubReleaseQuery {
@@ -31,11 +45,13 @@ message HubReleaseQuery {
   optional string id = 2 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：Hub 版本浏览】调用方填写既有包或数据集 id；Hub 据此查询，不根据名称推断二者关联\"}"];
   optional int64 offset = 3 [(required) = true, (field_rule) = "{\"minimum\":0,\"maximum\":9223372036854775807,\"description\":\"【功能：Hub 版本浏览】调用方填写分页起点；首次为 0\"}"];
   optional int64 limit = 4 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":100,\"description\":\"【功能：Hub 版本浏览】调用方限制每页条数；Hub 限制查询和响应大小\"}"];
+  optional HubReadScope scope = 5 [(field_rule)="{\"description\": \"【功能：Hub 版本访问范围】可信网关提供的版本范围；必须在统计和分页之前生效\"}"];
 }
 message HubReleasePage {
   option (message_rule) = "{\"description\":\"【功能：Hub 版本浏览】Hub 返回已有发布清单，不复制清单中的版本与文件字段\",\"additionalProperties\":false}";
   optional bytes releases = 1 [(json_value) = true, (required) = true, (field_rule) = "{\"type\":\"array\",\"maxItems\":100,\"items\":{\"oneOf\":[{\"$ref\":\"#/$defs/PackageManifest\"},{\"$ref\":\"#/$defs/HubDataManifest\"}]},\"description\":\"【功能：Hub 版本浏览】Hub 返回有权读取的版本清单；客户端展示或选择版本\"}"];
   optional int64 next_offset = 2 [(field_rule) = "{\"minimum\":0,\"description\":\"【功能：Hub 版本浏览】Hub 仅在还有下一页时返回；客户端用于继续查询\"}"];
+  optional string scope_digest = 3 [(field_rule)="{\"pattern\": \"^sha256:[0-9a-f]{64}$\", \"description\": \"【功能：Hub 版本访问范围】已应用 scope 的规范 JSON 摘要，用于拒绝忽略 scope 的旧 Hub\"}"];
 }
 
 message HubPackageQuery {
@@ -45,6 +61,7 @@ message HubPackageQuery {
 message HubImageImport {
   option (message_rule) = "{\"additionalProperties\": false, \"description\": \"【功能：Hub 镜像导入】发布客户端从样本提取固定镜像引用；Hub 按服务配置同步到内部 Registry 并校验平台\"}";
   optional string image = 1 [(required) = true, (field_rule) = "{\"pattern\": \"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$\", \"maxLength\": 1024, \"description\": \"【功能：Hub 镜像导入】样本已有的固定镜像引用，不接受可变标签\"}"];
+  optional HubImageStoragePolicy storage = 2 [(field_rule) = "{\"description\":\"【功能：存储管理】storage\"}"];
 }
 
 message DatasetImage {
@@ -103,6 +120,7 @@ message HubPackageListQuery {
   optional string search = 2 [(field_rule) = "{\"maxLength\":256,\"description\":\"【功能：Hub 组件目录】按包 ID 字面子串搜索\"}"];
   optional int64 offset = 3 [(required) = true, (field_rule) = "{\"minimum\":0,\"maximum\":9223372036854775807,\"description\":\"【功能：Hub 组件目录】分页起点\"}"];
   optional int64 limit = 4 [(required) = true, (field_rule) = "{\"minimum\":1,\"maximum\":100,\"description\":\"【功能：Hub 组件目录】有界页大小\"}"];
+  optional HubReadScope scope = 5 [(field_rule)="{\"description\": \"【功能：Hub 版本访问范围】可信网关提供的版本范围；必须在统计和分页之前生效\"}"];
 }
 
 
@@ -121,6 +139,7 @@ message HubDatasetCatalogPage {
   option (message_rule) = "{\"description\":\"【功能：数据目录分页】沿用数据身份与 revision，不另设版本号。\",\"additionalProperties\":false}";
   repeated HubDatasetCatalogEntry datasets = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：当前页的数据目录】\"}"];
   optional int64 next_offset = 2 [(field_rule) = "{\"description\":\"【功能：后续页起点】\"}"];
+  optional string scope_digest = 3 [(field_rule)="{\"pattern\": \"^sha256:[0-9a-f]{64}$\", \"description\": \"【功能：Hub 版本访问范围】已应用 scope 的规范 JSON 摘要，用于拒绝忽略 scope 的旧 Hub\"}"];
 }
 message HubDatasetVersion {
   option (message_rule) = "{\"description\":\"【功能：数据版本摘要】沿用数据身份与 revision，不另设版本号。\",\"additionalProperties\":false}";
@@ -135,6 +154,7 @@ message HubDatasetVersionPage {
   option (message_rule) = "{\"description\":\"【功能：数据版本分页】沿用数据身份与 revision，不另设版本号。\",\"additionalProperties\":false}";
   repeated HubDatasetVersion versions = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：当前页的数据版本】\"}"];
   optional int64 next_offset = 2 [(field_rule) = "{\"description\":\"【功能：后续页起点】\"}"];
+  optional string scope_digest = 3 [(field_rule)="{\"pattern\": \"^sha256:[0-9a-f]{64}$\", \"description\": \"【功能：Hub 版本访问范围】已应用 scope 的规范 JSON 摘要，用于拒绝忽略 scope 的旧 Hub\"}"];
 }
 
 // Archive selection metadata while immutable reads remain available to historical jobs.
@@ -161,4 +181,26 @@ message HubPackageCatalogPage {
  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：代码包聚合目录】只统计可选版本，不隐式选择或启用。\"}";
  repeated HubPackageCatalogEntry packages = 1 [(required)=true, (field_rule)="{\"description\":\"【功能：代码包聚合目录】目录身份或条目\"}"];
  optional int64 next_offset = 2 [(field_rule)="{\"minimum\":0,\"description\":\"【功能：下一页目录起点】\"}"];
+  optional string scope_digest = 3 [(field_rule)="{\"pattern\": \"^sha256:[0-9a-f]{64}$\", \"description\": \"【功能：Hub 版本访问范围】已应用 scope 的规范 JSON 摘要，用于拒绝忽略 scope 的旧 Hub\"}"];
+}
+
+message HubImageStoragePolicy {
+  option (message_rule) = "{\"description\": \"【功能：存储管理】HubImageStoragePolicy\", \"additionalProperties\": false}";
+  optional string workspace_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：存储管理】workspace_id\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
+  optional int64 max_bytes = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：存储管理】max_bytes\",\"minimum\":1}"];
+  optional int64 retention_days = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：存储管理】retention_days\",\"minimum\":1}"];
+}
+
+message HubImageStorageQuery {
+  option (message_rule) = "{\"description\": \"【功能：存储管理】HubImageStorageQuery\", \"additionalProperties\": false}";
+  optional string workspace_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：存储管理】workspace_id\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
+}
+
+message HubImageStorageSnapshot {
+  option (message_rule) = "{\"description\": \"【功能：存储管理】HubImageStorageSnapshot\", \"additionalProperties\": false}";
+  optional string workspace_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：存储管理】workspace_id\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
+  optional int64 charged_bytes = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：存储管理】charged_bytes\",\"minimum\":0}"];
+  optional int64 images = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：存储管理】images\",\"minimum\":0}"];
+  optional int64 reserved_images = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：存储管理】reserved_images\",\"minimum\":0}"];
+  optional int64 expired_images = 5 [(required) = true, (field_rule) = "{\"description\":\"【功能：存储管理】expired_images\",\"minimum\":0}"];
 }
