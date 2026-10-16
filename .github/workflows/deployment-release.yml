@@ -55,7 +55,7 @@ jobs:
           rustup toolchain install 1.96.0 --profile minimal
           rustup default 1.96.0
           python -m pip install -c scripts/requirements-runtime.txt setuptools wheel
-          python -m pip install -c scripts/requirements-runtime.txt -e 'python/uenv_sdk[build,grpc]' -e python/uenv_worker -e 'python/uenv_bridge[training,web]'
+          python -m pip install -c scripts/requirements-runtime.txt -e 'python/uenv_sdk[build,grpc]' -e python/uenv_worker -e 'python/uenv_bridge'
       - name: Build pinned sandbox launcher
         run: |
           curl --fail --location --proto '=https' --proto-redir '=https' --max-time 300 \

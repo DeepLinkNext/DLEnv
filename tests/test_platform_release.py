@@ -411,7 +411,7 @@ class ReleaseVerification(unittest.TestCase):
                 set(platform_wheels(directory)),
                 {
                     "uenv-sdk[grpc,build]==1.0",
-                    "uenv-bridge[training,web]==1.0",
+                    "uenv-bridge==1.0",
                     "uenv-worker-python==1.0",
                 },
             )

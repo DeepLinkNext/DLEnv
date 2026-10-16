@@ -21,7 +21,7 @@
 使用 rust-toolchain.toml 指定的 Rust 和 Python 3.12。先安装 scripts/requirements-runtime.txt 约束下的 SDK、Bridge 与 Worker Python 依赖。
 从源码安装三个 Python 包：
 
-    python -m pip install --no-build-isolation -e 'python/uenv_sdk[build,grpc]' -e python/uenv_worker -e 'python/uenv_bridge[training,web]'
+    python -m pip install --no-build-isolation -e 'python/uenv_sdk[build,grpc]' -e python/uenv_worker -e 'python/uenv_bridge'
     python -m pip install -r contracts/tools/requirements-contracts.txt -r deploy/installer/requirements-deployment.txt
     make contracts
     make build

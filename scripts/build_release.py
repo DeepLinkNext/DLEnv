@@ -198,7 +198,7 @@ def main(argv=None):
             str(stage / "wheels"),
             projects["python/uenv_sdk"] + "[build]",
             projects["python/uenv_worker"],
-            projects["python/uenv_bridge"] + "[training,web]",
+            projects["python/uenv_bridge"],
             *(dataset_requirements if not args.with_openhands else []),
         )
         if args.deployment:

@@ -52,7 +52,7 @@ export function CommandGuide({ initialPurpose = "evaluation", trainingId, mode =
     <section>
       <h3>1. 安装客户端</h3>
       <p>在 Python 3.12 环境中，进入与平台版本匹配的发行包目录执行：</p>
-        <CopyCommand command={'python -m pip install --no-index --find-links ./wheels --force-reinstall "uenv-bridge[training]"'} />
+        <CopyCommand command={'python -m pip install -U --no-index --find-links ./wheels uenv-bridge'} />
         {purpose === "training" && <p className="muted">训练还需按手册准备 GPU 驱动、PyTorch、VeRL、vLLM 和模型权重。</p>}
     </section>
     <section>
