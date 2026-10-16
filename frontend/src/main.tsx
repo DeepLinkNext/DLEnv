@@ -277,6 +277,7 @@ function App() {
     view = null;
   else if (page === "cluster") view = canViewCluster ? <Cluster key={route} /> : (
     <Empty title={capabilities ? "此页面仅对平台管理员开放" : "正在确认访问权限…"}
+      detail="你可以返回运行页面，查看自己的任务与结果。"
       action={<Button onClick={() => go("/runs")}>返回运行</Button>} />
   );
   else if (page === "help") view = <Help />;

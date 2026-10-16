@@ -417,7 +417,7 @@ export function ResourceDelivery({
               {targets && (
                 <>
                   {!targets.workers.length && (
-                    <Empty title="暂无可部署的节点" />
+                    <Empty title="暂无可部署的节点" detail="请联系平台管理员添加执行节点。" />
                   )}
                   {targets.workers.map((worker) => (
                     <label className="toggle-row" key={worker.worker_id}>
