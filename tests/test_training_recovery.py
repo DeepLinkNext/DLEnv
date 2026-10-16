@@ -74,6 +74,46 @@ class TrainingRecoveryTests(unittest.TestCase):
 
 
 class ServiceInstallationTests(unittest.TestCase):
+    def test_installer_drain_carries_credentials_over_the_real_rpc(self):
+        import concurrent.futures
+        import grpc
+        from deploy.installer.content import drain
+        from uenv.v1 import common_pb2 as pb, services_pb2_grpc as rpc
+        token = 'maintenance_' + 'x' * 40
+        class Worker(rpc.WorkerServiceServicer):
+            def DrainWorker(self, request, context):
+                if dict(context.invocation_metadata()).get('authorization') != 'Bearer ' + token:
+                    context.abort(grpc.StatusCode.UNAUTHENTICATED, 'SERVICE_AUTH_REQUIRED')
+                return pb.Ack(accepted=True, code='DRAINED')
+        server = grpc.server(concurrent.futures.ThreadPoolExecutor(max_workers=1))
+        rpc.add_WorkerServiceServicer_to_server(Worker(), server)
+        port = server.add_insecure_port('127.0.0.1:0')
+        server.start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                auth = Path(directory) / 'services.json'
+                origin = f'http://127.0.0.1:{port}'
+                auth.write_text(json.dumps({'incoming': [], 'outgoing': {origin: token}}))
+                auth.chmod(0o600)
+                config = {'endpoint': origin, 'worker_id': 'worker-a'}
+                with patch.dict(local.os.environ, {'UENV_SERVICE_AUTH_FILE': str(auth)}):
+                    self.assertEqual(drain(config, 5), {'drain': 'passed'})
+                    auth.write_text(json.dumps({'incoming': [], 'outgoing': {origin: 'wrong_' + 'y' * 40}}))
+                    with self.assertRaises(grpc.RpcError) as denied:
+                        drain(config, 5)
+                    self.assertEqual(denied.exception.code(), grpc.StatusCode.UNAUTHENTICATED)
+        finally:
+            server.stop(0).wait()
+
+    def test_only_trusted_training_process_receives_service_file(self):
+        from uenv.bridge.web import _process_environment
+        with patch.dict(local.os.environ, {'UENV_SERVICE_AUTH_FILE': '/private/services.json',
+                                          'MODEL_API_KEY': 'must-not-leak'}):
+            self.assertNotIn('UENV_SERVICE_AUTH_FILE', _process_environment())
+            trusted = _process_environment(service_credentials=True)
+            self.assertEqual(trusted['UENV_SERVICE_AUTH_FILE'], '/private/services.json')
+            self.assertNotIn('MODEL_API_KEY', trusted)
+
     def test_role_environment_selects_only_the_declared_private_file(self):
         from deploy.installer import node,topology
         with tempfile.TemporaryDirectory() as temporary:

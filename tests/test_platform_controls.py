@@ -83,6 +83,9 @@ class PlatformControlTests(unittest.TestCase):
             try:
                 with grpc.insecure_channel(f'127.0.0.1:{port}') as bare:
                     grpc.channel_ready_future(bare).result(timeout=15)
+                    from deploy.installer.content import health
+                    with patch('uenv.sdk.hub.HubClient'):
+                        self.assertEqual(health('server', {**config, 'health_endpoint': origin}), {'health': 'passed'})
                     with self.assertRaises(grpc.RpcError) as denied:
                         management_pb2_grpc.RunManagementServiceStub(bare).GetRecord(pb.ManagedQuery(kind='training',id='one'))
                     self.assertEqual(denied.exception.code(),grpc.StatusCode.UNAUTHENTICATED)

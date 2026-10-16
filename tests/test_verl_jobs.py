@@ -1,6 +1,7 @@
 """CPU-only contract tests for Ray submission identity and native VeRL outputs."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -236,6 +237,15 @@ class VeRLJobsTests(unittest.TestCase):
         self.assertEqual(kwargs['runtime_env']['env_vars']['VERL_FILE_LOGGER_PATH'], str(root / 'metrics.jsonl'))
         self.assertEqual(shlex.split(kwargs['runtime_env']['py_executable']), [self.settings['python']])
         self.assertEqual(set(kwargs['runtime_env']), {'py_executable', 'env_vars'})
+
+    def test_training_transport_paths_reach_ray_without_unrelated_secrets(self):
+        with patch.dict(os.environ, {'UENV_SERVICE_AUTH_FILE': '/private/services.json',
+                                     'UENV_CA_CERT': '/private/ca.crt', 'MODEL_API_KEY': 'private'}):
+            self.create()
+        env = self.client.submit_job.call_args.kwargs['runtime_env']['env_vars']
+        self.assertEqual(env['UENV_SERVICE_AUTH_FILE'], '/private/services.json')
+        self.assertEqual(env['UENV_CA_CERT'], '/private/ca.crt')
+        self.assertNotIn('MODEL_API_KEY', env)
 
     def test_ray_worker_uses_operator_python_with_spaces_and_shell_characters(self):
         interpreter = self.root / "operator python's environment" / 'python'

@@ -82,10 +82,14 @@ def _management_token(settings):
     return token
 
 
-def _process_environment():
+def _process_environment(*, service_credentials=False):
     # Do not hand the Web process's API tokens to publication/build subprocesses.
     # This is not an OS sandbox: publishing code remains an administrator action.
     allowed = {"PATH", "HOME", "LANG", "LC_ALL", "SYSTEMROOT", "TMPDIR", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "UENV_CA_CERT"}
+    # Only the installed, operator-owned training entrypoint may use internal
+    # service credentials. Uploaded package/build subprocesses keep the default.
+    if service_credentials:
+        allowed.add("UENV_SERVICE_AUTH_FILE")
     return {key: value for key, value in os.environ.items() if key in allowed}
 
 
@@ -1107,7 +1111,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         return _python_operation([settings["python"], "-m", "uenv.bridge.integrations.verl.jobs", action],
             {"settings": settings, "id": identifier, "fingerprint": fingerprint,
              "request": {key: saved[key] for key in ("run", "trainer", "mode", "validation_run") if key in saved}, **(body or {})},
-            timeout=3900 if action == "create" else 120)
+            timeout=3900 if action == "create" else 120,
+            environment=_process_environment(service_credentials=True))
 
     def operation_error(error):
         value = str(error)
