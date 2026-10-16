@@ -157,4 +157,45 @@ class NodePhaseContract(unittest.TestCase):
             self.assertEqual(seen[0][0],'backend_probe');self.assertEqual(seen[0][1]['service_auth'],settings['service_auth']);self.assertEqual(seen[1],('hub',settings['service_auth']['worker']))
             self.assertEqual(worker['runtime']['resource_budget'],runtime)
 
+
+class FreshMaintenanceStageTests(unittest.TestCase):
+    def test_release_uploads_are_isolated_and_preserve_previous_stage(self):
+        import tempfile, subprocess, shutil, tarfile
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            class LocalClient:
+                def run(self, argv, **kwargs):
+                    return subprocess.run(argv,check=True,capture_output=True,text=True).stdout
+                def upload(self, source, target):
+                    shutil.copyfile(source,target)
+            client=LocalClient()
+            cluster=SimpleNamespace(name='test')
+            node=SimpleNamespace(name='local',staging_directory=str(root/'cache'),roles=[],publish_client_command=False,systemd_slice=None,registry_auth=None,service_auth={})
+            cluster.tls={'mode':'disabled'}
+            cluster.endpoint=lambda role:'https://localhost:1'
+            old_stage=owner.stage_path(client,cluster,node)
+            (Path(old_stage)/'release').mkdir()
+            (Path(old_stage)/'release'/'old-wheel.whl').write_text('old')
+            (Path(old_stage)/'sentinel').write_text('preserve')
+            stages=[]
+            for identity,name in [('a'*64,'first.whl'),('b'*64,'second.whl')]:
+                source=root/identity;source.mkdir()
+                (source/name).write_text(identity)
+                (source/'SHA256SUMS').write_text('manifest')
+                archive=root/(identity+'.tar.gz')
+                with tarfile.open(archive,'w:gz') as bundle:
+                    bundle.add(source,arcname='release')
+                stage=owner.stage_path(client,cluster,node,identity)
+                folder=root/('config-'+identity);folder.mkdir()
+                with patch.object(owner,'effective_configs',return_value={}):
+                    owner.upload_node(client,node,stage,cluster,archive,folder)
+                self.assertEqual(set(p.name for p in (Path(stage)/'release').iterdir()),{name,'SHA256SUMS'})
+                stages.append(stage)
+            self.assertNotEqual(*stages)
+            self.assertEqual(owner.stage_path(client,cluster,node,'a'*64),stages[0])
+            self.assertEqual((Path(old_stage)/'sentinel').read_text(),'preserve')
+            self.assertEqual((Path(old_stage)/'release'/'old-wheel.whl').read_text(),'old')
+            self.assertTrue((Path(stages[0])/'release'/'first.whl').is_file())
+
 if __name__=='__main__':unittest.main()

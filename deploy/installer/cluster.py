@@ -29,7 +29,7 @@ from deploy.installer.ssh import connection
 from deploy.installer.tls import certificates
 
 
-def stage_path(client, cluster, node):
+def stage_path(client, cluster, node, release_identity=None):
     # Names are validated before reaching the shell. Never accept a target path
     # supplied by a remote response without checking its canonical ownership.
     cache = node.staging_directory or client.run(
@@ -39,6 +39,10 @@ def stage_path(client, cluster, node):
     if not root.is_absolute() or any(c in cache for c in "\n\r\0") or ".." in root.parts:
         raise ValueError("Invalid target cache directory")
     path = str(root / "uenv-clusters" / cluster.name / node.name)
+    if release_identity is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", release_identity):
+            raise ValueError("Invalid staging release identity")
+        path = str(PurePosixPath(path) / "releases" / release_identity)
     client.run(["mkdir", "-p", "--", path])
     actual = client.run(["realpath", "--", path]).strip()
     if actual != path:
@@ -666,7 +670,7 @@ def maintain_cluster_node(cluster, source, state_dir, *, action, nodes, interact
                     expected={name:file_digest(state_dir/'certificates'/target.name/role/name) for name in ('ca.crt','certificate.pem')}
                     if identity['tls'].get(role)!=expected:
                         raise ValueError('Maintenance TLS identity differs from the installed node')
-            stage = stage_path(clients[target.name],cluster,target)
+            stage = stage_path(clients[target.name],cluster,target,file_digest(source / "SHA256SUMS"))
             archive = state_dir/'maintenance-release.tar.gz'
             pack_release(source,archive)
             folder = state_dir/(target.name+'-maintenance');folder.mkdir(exist_ok=True,mode=0o700)
