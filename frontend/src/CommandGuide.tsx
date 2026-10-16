@@ -30,7 +30,7 @@ export function CopyCommand({ command }: { command: string }) {
 export function RunStart({ initialPurpose = "evaluation" }: { initialPurpose?: Purpose }) {
   return <>
     <PageHead title="创建运行" description="准备 YAML 配置，在自己的终端执行命令。" />
-    <Panel><CommandGuide initialPurpose={initialPurpose} /></Panel>
+    <Panel className="padded"><CommandGuide initialPurpose={initialPurpose} /></Panel>
   </>;
 }
 
