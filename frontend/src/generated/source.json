@@ -2310,38 +2310,6 @@
     "examples/tutorial_tools/src/tutorial_tools/__init__.py": "\n",
     "examples/tutorial_tools/tests/test_tools.py": "\"\"\"Behavior checks for the tools shipped with this author template.\"\"\"\nimport asyncio\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom types import SimpleNamespace\nimport unittest\n\nfrom jsonschema import Draft202012Validator, ValidationError\nfrom uenv.sdk import Observation\nfrom tutorial_tools.tools import GreetingConfig, add, greet, read_text\n\n\nclass TutorialToolsTests(unittest.TestCase):\n    def test_add_returns_text_observation(self):\n        result = asyncio.run(add.execute({\"left\": 2, \"right\": 3}, None))\n        self.assertEqual(result, Observation('5'))\n\n    def test_add_rejects_invalid_model_arguments(self):\n        validator = Draft202012Validator(add.input_schema)\n        for arguments in ({\"left\": \"2\", \"right\": 3}, {\"left\": 2},\n                          {\"left\": 2, \"right\": 3, \"extra\": 1}):\n            with self.subTest(arguments=arguments), self.assertRaises(ValidationError):\n                validator.validate(arguments)\n\n    def test_greet_uses_default_and_configured_prefix(self):\n        for config, expected in ((GreetingConfig(), \"你好，小明\"),\n                                 (GreetingConfig(prefix=\"欢迎，\"), \"欢迎，小明\")):\n            context = SimpleNamespace(config={\"prefix\": config.prefix})\n            result = asyncio.run(greet.execute({\"name\": \"小明\"}, context))\n            self.assertEqual(result, Observation(expected))\n\n    def test_read_text_decodes_workspace_utf8(self):\n        with TemporaryDirectory() as directory:\n            root = Path(directory)\n            (root / \"notes.txt\").write_bytes(\"本题只处理整数。\".encode(\"utf-8\"))\n            context = SimpleNamespace(workspace=SimpleNamespace(\n                read_file=lambda path: (root / path).read_bytes()))\n            result = asyncio.run(read_text.execute({\"path\": \"notes.txt\"}, context))\n            self.assertEqual(result, Observation('本题只处理整数。'))\n\n    def test_missing_file_is_not_reported_as_success(self):\n        with TemporaryDirectory() as directory:\n            root = Path(directory)\n            context = SimpleNamespace(workspace=SimpleNamespace(\n                read_file=lambda path: (root / path).read_bytes()))\n            with self.assertRaises(FileNotFoundError):\n                asyncio.run(read_text.execute({\"path\": \"missing.txt\"}, context))\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
   },
-  "manual": {
-    "01-认识UEnv/1.1-UEnv的定位与使用场景.md": "",
-    "01-认识UEnv/1.2-系统组成与任务执行流程.md": "",
-    "02-安装部署与环境准备/2.1-安装与运行环境准备.md": "",
-    "02-安装部署与环境准备/2.2-单机部署.md": "",
-    "02-安装部署与环境准备/2.3-多机部署.md": "",
-    "02-安装部署与环境准备/2.5-部署配置.md": "",
-    "03-配置与运行任务/3.2-运行评测.md": "",
-    "03-配置与运行任务/3.3-以轨迹采集为目的运行任务.md": "",
-    "03-配置与运行任务/3.4-使用VeRL训练.md": "",
-    "04-扩展UEnv/4.1-接入新的数据集.md": "",
-    "04-扩展UEnv/4.2-定义新的智能体.md": "",
-    "04-扩展UEnv/4.3-定义新的工具.md": "",
-    "04-扩展UEnv/4.4-接入新的训练框架.md": "",
-    "examples/datasets/dscodebench/README.md": "",
-    "examples/datasets/gsm8k/README.md": "",
-    "examples/datasets/olymmath/README.md": "",
-    "examples/datasets/pubmedqa/README.md": "",
-    "examples/datasets/README.md": "",
-    "examples/datasets/scitab/README.md": "",
-    "examples/datasets/swe_lite/README.md": "",
-    "examples/datasets/swe_pro/README.md": "",
-    "examples/datasets/swe_smith/README.md": "",
-    "examples/datasets/swe_verified/README.md": "",
-    "README.md": "",
-    "维护者说明/Registry迁移.md": "",
-    "维护者说明/仓库修改说明.md": "",
-    "维护者说明/真实部署验收.md": "",
-    "维护者说明/示例覆盖与验证.md": "",
-    "维护者说明/自动部署实现与验收.md": "",
-    "维护者说明/自定义部署与源码构建.md": ""
-  },
   "verl": {
     "sync": {
       "defaults": [

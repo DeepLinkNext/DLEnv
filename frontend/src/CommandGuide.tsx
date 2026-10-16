@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { createRequestId, type DatasetRef } from "./api";
-import { Purpose, go } from "./domain";
+import { Purpose, DOCS_URL } from "./domain";
 import { Button, Modal, Notice, Tabs, PageHead, Panel } from "./ui";
 import { useStore } from "./store";
 
@@ -79,7 +79,7 @@ export function CommandGuide({ initialPurpose = "evaluation", dataset }: {
           ? "训练将在已连接的集群上运行，请填写训练节点可访问的模型路径。"
           : "训练期间保持本地进程和网络在线，可以关闭网页。模型权重与检查点保存在本机。"}</Notice>}
     </section>
-    <div><Button onClick={() => go("/help")}>安装与使用说明</Button></div>
+    <div><a className="btn" href={DOCS_URL} target="_blank" rel="noopener noreferrer">安装与使用说明</a></div>
   </div>;
 }
 

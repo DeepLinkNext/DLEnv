@@ -2376,93 +2376,6 @@ td b {
 .worker-card-foot button {
   font-size: 12px;
 }
-.help-layout {
-  display: grid;
-  grid-template-columns: 250px minmax(0, 1fr);
-  gap: 23px;
-  align-items: start;
-}
-.help-nav {
-  max-height: calc(100vh - 180px);
-  position: sticky;
-  top: 92px;
-  overflow: auto;
-}
-.help-nav .padded {
-  padding: 15px;
-}
-.help-nav .search {
-  min-width: 0;
-}
-.help-nav > button {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  background: #fff;
-  border: 0;
-  text-align: left;
-  padding: 13px 17px;
-  width: 100%;
-  color: #4e5969;
-  font-size: 14px;
-  line-height: 1.7;
-}
-.help-nav > button.active {
-  background: #eef5ff;
-  color: #5d88c0;
-}
-.help-nav > button span {
-  overflow-wrap: anywhere;
-}
-.manual-article {
-  padding: 30px 37px;
-}
-.manual-origin {
-  display: flex;
-  justify-content: space-between;
-  gap: 20px;
-  color: #4e5969;
-  font-size: 12px;
-  margin-bottom: 28px;
-  border-bottom: 1px solid #edf1f6;
-  padding-bottom: 16px;
-}
-.manual-origin > span:last-child {
-  overflow-wrap: anywhere;
-  text-align: right;
-}
-.manual-article h1 {
-  font-size: 23px;
-}
-.manual-article h2 {
-  font-size: 18px;
-  margin: 32px 0 19px;
-}
-.manual-article h3 {
-  font-size: 14px;
-  margin: 25px 0 15px;
-}
-.manual-article p {
-  font-size: 14px;
-  color: #4e5969;
-  line-height: 2;
-  overflow-wrap: anywhere;
-  margin: 12px 0;
-}
-.manual-article pre {
-  background: #f3f6fb;
-  color: #4e5969;
-  padding: 20px;
-  border: 1px solid #e8eef7;
-  border-radius: 4px;
-  font-size: 14px;
-  margin: 18px 0;
-  max-height: 450px;
-  overflow: auto;
-}
-.manual-bullet {
-  padding-left: 12px;
-}
 dialog {
   border: 1px solid #e1e9f4;
   border-radius: 4px;
@@ -2778,9 +2691,6 @@ dialog::backdrop {
   .trace-layout {
     grid-template-columns: 280px minmax(0, 1fr);
   }
-  .help-layout {
-    grid-template-columns: 210px minmax(0, 1fr);
-  }
 }
 @media (max-width: 1050px) {
   .topbar-actions {
@@ -2829,20 +2739,6 @@ dialog::backdrop {
   }
   .trace-banner {
     gap: 14px;
-  }
-  .help-layout {
-    grid-template-columns: 1fr;
-  }
-  .help-nav {
-    position: static;
-    max-height: 230px;
-  }
-  .help-nav > button {
-    display: inline-flex;
-    width: auto;
-  }
-  .manual-article {
-    padding: 25px;
   }
   .app-footer {
     font-size: 12px;
@@ -3141,23 +3037,6 @@ dialog::backdrop {
   .code-head {
     font-size: 12px;
     padding: 12px;
-  }
-  .help-layout {
-    gap: 16px;
-  }
-  .manual-article {
-    padding: 21px;
-  }
-  .manual-article h1 {
-    font-size: 20px;
-  }
-  .manual-origin {
-    display: block;
-    line-height: 1.8;
-  }
-  .manual-origin span {
-    display: block;
-    text-align: left !important;
   }
   .modal-head {
     padding: 21px;

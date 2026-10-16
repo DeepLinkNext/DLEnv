@@ -18,7 +18,7 @@ import {
   OperationStatus,
   useOperation,
 } from "./ResourceDelivery";
-import { download, go, number, sources } from "./domain";
+import { download, go, number, sources, DOCS_URL } from "./domain";
 import type { ResourcePublication } from "./domain";
 import { useStore } from "./store";
 import {
@@ -595,7 +595,7 @@ export function ComponentEditor({
                   ? "通过 SDK 调用模型和工具，支持预算限制、任务取消与轨迹记录。"
                   : "工具声明参数与配置约束，通过 SDK 上下文执行。"}
             </p>
-            <a href="#/help">查看 SDK 手册</a>
+            <a href={DOCS_URL} target="_blank" rel="noopener noreferrer">查看 SDK 手册</a>
           </div>
         </Panel>
       </div>

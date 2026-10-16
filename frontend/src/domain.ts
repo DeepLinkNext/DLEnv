@@ -7,13 +7,14 @@ export const sources = source as unknown as {
   examples: Record<string, Config>;
   configs: Record<string, Config>;
   templates: Record<string, string>;
-  manual: Record<string, string>;
   verl: Record<string, Config>;
   plainSchema: Config;
   agents: Record<string, Config>;
   tools: Record<string, Config>;
   openhandsNativeTools: string[];
 };
+export const DOCS_URL = "http://uenv.io";
+
 export type Purpose = "evaluation" | "trajectory_collection" | "training";
 
 export function runDisplay(config: JsonObject) {

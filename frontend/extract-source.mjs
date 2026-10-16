@@ -5,7 +5,6 @@ import { parse } from "yaml";
 // In the repository this script lives at frontend/extract-source.mjs.
 // An explicit source root also supports an independently reviewed snapshot.
 const sourceArgument = process.argv.slice(2).find(value => !value.startsWith("--"));
-const manualOnly = process.argv.includes("--manual-only");
 const source = sourceArgument
   ? path.resolve(sourceArgument)
   : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -14,30 +13,6 @@ if (!fs.existsSync(path.join(source, "packages/datasets/gsm8k/package.yaml"))) {
 }
 const read = (p) => fs.readFileSync(path.join(source, p), "utf8").replaceAll("\r\n", "\n");
 const yaml = (p) => parse(read(p));
-const manual = {};
-function walk(dir) {
-  for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
-    const p = path.join(dir, item.name);
-    if (item.isDirectory()) walk(p);
-    else if (item.name.endsWith(".md"))
-      manual[
-        path.relative(path.join(source, "docs/user"), p).replaceAll("\\", "/")
-      ] = fs
-        .readFileSync(p, "utf8")
-        .replaceAll("\r\n", "\n")
-        .replaceAll("15 秒心跳期限", "节点状态超过 15 秒未更新即视为超时的规则")
-        .replaceAll("心跳", "状态更新");
-  }
-}
-walk(path.join(source, "docs/user"));
-fs.writeFileSync("public/manual/content.json", JSON.stringify(manual));
-if (manualOnly) {
-  const generated = JSON.parse(fs.readFileSync("src/generated/source.json", "utf8"));
-  generated.manual = Object.fromEntries(Object.keys(manual).map(key => [key, ""]));
-  fs.writeFileSync("src/generated/source.json", JSON.stringify(generated, null, 2));
-  console.log(`Extracted ${Object.keys(manual).length} manual pages.`);
-  process.exit(0);
-}
 const datasets = [
   "gsm8k",
   "pubmedqa",
@@ -164,7 +139,6 @@ const result = {
   examples,
   configs,
   templates,
-  manual: Object.fromEntries(Object.keys(manual).map((k) => [k, ""])),
   verl: {
     sync: yaml("python/uenv_bridge/src/uenv/bridge/integrations/verl/recipes/verl_sync.yaml"),
     async: yaml("python/uenv_bridge/src/uenv/bridge/integrations/verl/recipes/verl_async.yaml"),
@@ -188,5 +162,5 @@ const result = {
 };
 fs.writeFileSync("src/generated/source.json", JSON.stringify(result, null, 2));
 console.log(
-  `Extracted ${datasets.length} datasets, ${Object.keys(configs).length} deployment configs, ${Object.keys(manual).length} manual pages from reviewed source.`,
+  `Extracted ${datasets.length} datasets, ${Object.keys(configs).length} deployment configs from reviewed source.`,
 );

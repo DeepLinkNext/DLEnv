@@ -186,8 +186,10 @@ training_gateways:
 平台 Hub 目录支持“可用资源 / 公共 Hub / 当前空间”，沿用既有目录和固定版本接口，并由 Web 身份生成权限范围。个人用户通过 CLI 自助发布；网页运维上传按钮仅按原 publication 能力展示。详细权限、CLI 查询和内部服务边界见 `docs/development/platform_access.md`。
 
 
-个人平台能力由 Web capabilities 驱动：submissions 展示评测／采集命令，local_training 展示本机 VeRL 命令，environment_publication 展示原 CLI 发布指引。页面只生成配置与命令，不远程启动客户 GPU。个人训练复用 TrainingDetail，展示最新观测与关联采样；完整日志、检查点保留本机，隐藏相应远端读取与整训练导出按钮。依赖、模型会话和发布配置见 docs/development/platform_access.md。
+个人平台能力由 Web capabilities 驱动：submissions 展示评测／采集命令，local_training 展示本机 VeRL 命令，environment_publication 展示原 CLI 发布指引。页面只展示执行命令，不远程启动客户 GPU。个人训练复用 TrainingDetail，展示最新观测与关联采样；完整日志、检查点保留本机，隐藏相应远端读取与整训练导出按钮。依赖、模型会话和发布配置见 docs/development/platform_access.md。
 
 页面文案面向用户的操作与结果，不展示“真实后端”或内部状态读取链路。普通平台账户不显示集群、管理操作中心；集群直达路由也按现有 management 能力限制。节点部署入口及目标查询沿用 deployment 能力，发布完成不会自动读取无权访问的节点。内部控制台保留原集群查看方式；服务端授权仍是权限边界。
 
 CLI 安装、登录与执行命令及两份 YAML 保持原接口；登录指引链接到账户设置中的 API 令牌。发布信息、源码、日志、原始配置与错误原因仍可查看，用于复现和排错；普通状态提示使用中文，未知状态不伪装为成功或运行中。
+
+使用指南、安装与使用说明、SDK 手册统一链接到 http://uenv.io。旧的 `#/help` 地址自动跳转到文档站；控制台不再内置、生成或打包用户手册副本。

@@ -4,7 +4,6 @@ import { Login } from './Login';
 import {
   ArrowRight,
   ArrowUpRight,
-  BookOpen,
   Bot,
   Wrench,
   CheckCircle2,
@@ -23,7 +22,7 @@ import {
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Cluster } from "./Cluster";
-import { go, sources } from "./domain";
+import { go, DOCS_URL } from "./domain";
 import {
   ComponentEditor,
   ComponentCatalog,
@@ -41,8 +40,6 @@ import {
   Empty,
   Modal,
   Notice,
-  PageHead,
-  Panel,
   Progress,
   SearchBox,
 } from "./ui";
@@ -53,86 +50,6 @@ const nav = [
   { id: "tools", label: "工具", icon: Wrench, group: "资源" },
   { id: "cluster", label: "集群", icon: Server, group: "系统" },
 ];
-function Help() {
-  const [manual, setManual] = useState<Record<string, string>>({}),
-    [error, setError] = useState("");
-  useEffect(() => {
-    fetch("/manual/content.json")
-      .then((r) => {
-        if (!r.ok) throw Error("手册读取失败");
-        return r.json();
-      })
-      .then(setManual)
-      .catch(() => setError("手册暂时无法读取，请刷新页面重试。"));
-  }, []);
-  const [query, setQuery] = useState(""),
-    [selected, setSelected] = useState(
-      Object.keys(sources.manual).find((k) => k.includes("3.2-")) ||
-        Object.keys(sources.manual)[0],
-    );
-  const entries = Object.keys(sources.manual).filter(
-    (p) =>
-      !p.startsWith("维护者") && p.toLowerCase().includes(query.toLowerCase()),
-  );
-  const text = manual[selected] || error || "正在读取手册…";
-  const pieces = text.split(/```/);
-  return (
-    <>
-      <PageHead
-        title="使用指南"
-        description="查看安装、配置与运行指南。"
-      />
-      <div className="help-layout">
-        <Panel className="help-nav">
-          <div className="padded">
-            <SearchBox
-              value={query}
-              onChange={setQuery}
-              placeholder="搜索章节"
-            />
-          </div>
-          {entries.map((p) => (
-            <button
-              className={p === selected ? "active" : ""}
-              key={p}
-              onClick={() => setSelected(p)}
-            >
-              <BookOpen size={14} />
-              <span>{p.split("/").pop()?.replace(".md", "")}</span>
-            </button>
-          ))}
-        </Panel>
-        <Panel className="manual-article">
-          <div className="manual-origin">
-            <span>用户手册</span>
-            <span>{selected.split("/").pop()?.replace(".md", "")}</span>
-          </div>
-          {pieces.map((part, i) =>
-            i % 2 ? (
-              <pre key={i}>{part.replace(/^\w*\n/, "")}</pre>
-            ) : (
-              part.split("\n").map((line, j) =>
-                line.startsWith("# ") ? (
-                  <h1 key={`${i}-${j}`}>{line.slice(2)}</h1>
-                ) : line.startsWith("## ") ? (
-                  <h2 key={`${i}-${j}`}>{line.slice(3)}</h2>
-                ) : line.startsWith("### ") ? (
-                  <h3 key={`${i}-${j}`}>{line.slice(4)}</h3>
-                ) : line.startsWith("- ") ? (
-                  <p className="manual-bullet" key={`${i}-${j}`}>
-                    • {line.slice(2)}
-                  </p>
-                ) : line.trim() ? (
-                  <p key={`${i}-${j}`}>{line.replace(/\*\*/g, "")}</p>
-                ) : null,
-              )
-            ),
-          )}
-        </Panel>
-      </div>
-    </>
-  );
-}
 function App() {
   const {
     operations,
@@ -181,6 +98,10 @@ function App() {
     return () => window.removeEventListener("keydown", handler);
   }, []);
   useEffect(() => {
+    if (route.split("?")[0] === "/help") {
+      location.replace(DOCS_URL);
+      return;
+    }
     if (
       route.split("?")[0] === "/components" ||
       route.split("?")[0] === "/components/new"
@@ -280,7 +201,7 @@ function App() {
       detail="你可以返回运行页面，查看自己的任务与结果。"
       action={<Button onClick={() => go("/runs")}>返回运行</Button>} />
   );
-  else if (page === "help") view = <Help />;
+  else if (page === "help") view = null;
   else
     view = (
       <Empty
@@ -317,7 +238,7 @@ function App() {
         <div className="sidebar-bottom">
           <a
             className="help-link"
-            href="http://uenv.io"
+            href={DOCS_URL}
             target="_blank"
             rel="noopener noreferrer"
           >
