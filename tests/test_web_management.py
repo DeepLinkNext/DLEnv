@@ -320,6 +320,21 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 409)
         self.client.prepare.assert_not_called()
 
+    async def test_offline_history_does_not_require_credential_delivery_but_rejoin_does(self):
+        retired = deepcopy(self.workers[0])
+        retired['registration']['worker_id'] = 'retired-worker'
+        if 'heartbeat' in retired:
+            retired['heartbeat']['worker_id'] = 'retired-worker'
+        retired.update(state='offline', ready=False)
+        self.workers.append(retired)
+        response = await self.post('/api/credentials', {'secret': 'relay-secret'})
+        self.assertEqual(response.status, 202, await response.text())
+        self.assertEqual((await self.finished())['state'], 'succeeded')
+        for state in ('ready', 'unready', 'missing_heartbeat', 'draining'):
+            retired.update(state=state, ready=state == 'ready')
+            response = await self.post('/api/credentials', {'secret': 'relay-secret'}, key='another-key-01')
+            self.assertEqual(response.status, 400, state)
+
     async def test_missing_training_is_404_without_submission_or_private_details(self):
         response = await self.http.get('/api/trainings/missing-training-1', headers=self.headers)
         self.assertEqual(response.status, 404, await response.text())

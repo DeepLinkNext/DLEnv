@@ -748,7 +748,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         # observed candidate outside the confirmed set requires an explicit sync.
         covered = {worker["worker_id"] for worker in record["result"]["workers"] if worker["state"] == "succeeded"}
         snapshot = await load_workers()
-        if not {w["registration"]["worker_id"] for w in snapshot} <= covered:
+        if not {w["registration"]["worker_id"] for w in snapshot if w["state"] != "offline"} <= covered:
             raise web.HTTPConflict(text="CREDENTIAL_DELIVERY_REFRESH_REQUIRED")
 
     async def validate_run(request):
@@ -1405,7 +1405,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         if not targets["workers"]:
             raise ValueError("NO_MANAGED_WORKERS")
         snapshot = await load_workers()
-        if not {w["registration"]["worker_id"] for w in snapshot} <= {w["worker_id"] for w in targets["workers"]}:
+        if not {w["registration"]["worker_id"] for w in snapshot if w["state"] != "offline"} <= {w["worker_id"] for w in targets["workers"]}:
             raise ValueError("UNMANAGED_WORKER_CREDENTIAL_DELIVERY")
         return start_operation(request, "credential_register", {"reference": "console_"+key}, secret=body["secret"])
 
