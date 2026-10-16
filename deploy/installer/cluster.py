@@ -589,6 +589,8 @@ print(json.dumps({'roles':sorted(state['units']),'previous_release':file_digest(
 def maintenance_auth_check(client, node, stage, cluster):
     """Use the candidate SDK credential owner before any service changes."""
     request = {"roles": node.roles, "files": node.service_auth,
+               "server_origin":cluster.endpoint("server"),
+               "worker_origin":effective_configs(cluster,node).get("worker",{}).get("endpoint"),
                "origins": sorted({cluster.endpoint("hub"), cluster.endpoint("server"),
                    *([effective_configs(cluster, node)["worker"]["endpoint"]] if "worker" in node.roles else [])}),
                "worker_id": effective_configs(cluster, node).get("worker", {}).get("worker_id"),
@@ -600,12 +602,12 @@ wheels=list((stage/'release/wheels').glob('uenv_sdk-*.whl'))+list((stage/'releas
 contents={zipfile.ZipFile(p).read('uenv/sdk/service_auth.py') for p in wheels}
 if len(contents)!=1:raise ValueError('CANDIDATE_SERVICE_AUTH_OWNER_REQUIRED')
 owner=type(sys)('candidate_service_auth');exec(compile(next(iter(contents)),'candidate_sdk/service_auth.py','exec'),owner.__dict__)
-result={}
+result={};role_credentials={}
 for role in request['roles']:
  path=request['files'].get(role)
  if not path:raise ValueError('ROLE_SERVICE_AUTH_REQUIRED')
  os.environ['UENV_SERVICE_AUTH_FILE']=path
- value=owner.credentials()
+ value=owner.credentials();role_credentials[role]=value
  allowed={'server.episode','server.control','server.management'} if role=='server' else {'worker.dispatch'}
  scopes={scope for item in value['incoming'] for scope in item['scopes']}
  if scopes!=allowed:raise ValueError('ROLE_SERVICE_AUTH_SCOPES_DIVERGED')
@@ -613,10 +615,88 @@ for role in request['roles']:
  if role=='server' and any('server.control' in item['scopes'] and item.get('worker_id') not in request['worker_ids'] for item in value['incoming']):raise ValueError('CONTROL_SERVICE_AUTH_IDENTITY_DIVERGED')
  for origin in request['origins']:owner.authorization(origin)
  result[role]={'incoming_count':len(value['incoming']),'outgoing_count':len(value['outgoing']),'scopes_verified':True,'destinations_verified':True}
+if {'server','worker'}<=role_credentials.keys():
+ server=role_credentials['server'];worker=role_credentials['worker']
+ for sender,receiver,origin,scope in [(worker,server,request['server_origin'],'server.control'),(server,worker,request['worker_origin'],'worker.dispatch')]:
+  token=sender['outgoing'].get(origin)
+  if not token or not any(entry['token']==token and scope in entry['scopes'] and (scope!='server.control' or entry.get('worker_id')==request['worker_id']) for entry in receiver['incoming']):
+   raise ValueError('ROLE_SERVICE_AUTH_MUTUAL_TRUST_DIVERGED')
 print(json.dumps(result))
 """
     return json.loads(client.run(["python3", "-I", "-B", "-c", script, stage],
                                  input=json.dumps(request), root=True))
+
+
+def prepared_program_access(client, target, candidate, *, apply=False):
+    """Run the management source's verified access owners without changing the release."""
+    owners={}
+    for name in ('release','node'):
+        data=(ROOT/'deploy/installer'/f'{name}.py').read_bytes()
+        owners[name]={'source':data.decode('utf-8'),'sha256':hashlib.sha256(data).hexdigest()}
+    script=r"""import hashlib,json,sys,types
+from pathlib import Path
+request=json.load(sys.stdin);home=Path(sys.argv[1])
+sys.path.insert(0,str((home/'current').resolve()))
+import deploy.installer
+for name in ('release','node'):
+ item=request['owners'][name];source=item['source']
+ if hashlib.sha256(source.encode('utf-8')).hexdigest()!=item['sha256']:raise ValueError('Management access owner source hash differs')
+ fullname='deploy.installer.'+name
+ module=types.ModuleType(fullname);module.__file__=str(home/'current/deploy/installer'/ (name+'.py'));module.__package__='deploy.installer'
+ sys.modules[fullname]=module;setattr(deploy.installer,name,module)
+ exec(compile(source,module.__file__,'exec'),module.__dict__)
+from deploy.installer import node,release
+home=node.safe_home(home);state=node.read(home/'deployment-state.json')
+if state.get('home')!=str(home) or state.get('format')!=1 or state.get('current_step')!='prepared':raise ValueError('Prepared access journal differs')
+node.check_units(state);node.check_configuration(state)
+active=state['active']
+if (home/'current').resolve()!=Path(active['release']):raise ValueError('Prepared access current identity differs')
+program=release.prepare_program_access(Path(active['release']),request['candidate'],apply=request['apply'])
+generation=node.prepare_generation_access(home,Path(active['generation']),state['configuration_hashes'],apply=request['apply'])
+print(json.dumps({'program':program,'generation':generation,'owner_sha256':{k:v['sha256'] for k,v in request['owners'].items()}}))
+"""
+    return json.loads(client.run([target.install_dir+'/current/venv/bin/python','-I','-B','-c',script,target.install_dir],
+        input=json.dumps({'owners':owners,'candidate':candidate,'apply':apply}),root=True))
+
+
+def prepared_maintenance_phases(client, target, stage, candidate):
+    """Validate the existing prepared generation without preparing it again."""
+    script = r"""import json,sys
+from pathlib import Path
+home=Path(sys.argv[1]);stage=Path(sys.argv[2]);candidate=sys.argv[3]
+sys.path.insert(0,str((home/'current').resolve()))
+from deploy.installer import node
+from deploy.installer.release import validate_release
+from deploy.installer.release_files import file_digest
+home=node.safe_home(home);state=node.read(home/'deployment-state.json')
+if state.get('format')!=1 or state.get('home')!=str(home) or state.get('current_step')!='prepared' or state.get('configuration_update'):
+ raise ValueError('Prepared maintenance journal identity diverged')
+active=state['active'];release=Path(active['release']);generation=Path(active['generation'])
+if release.parent!=home/'releases' or generation.parent!=home/'generations' or release.resolve()!=release or generation.resolve()!=generation:
+ raise ValueError('Prepared maintenance generation ownership diverged')
+if (home/'current').resolve()!=release or file_digest(release/'SHA256SUMS')!=candidate:
+ raise ValueError('Prepared maintenance active release diverged')
+node.check_units(state);node.check_configuration(state);validate_release(stage/'release')
+_,expected_release,expected_generation=node.deployment_paths(stage/'release',home,state['settings'])
+if release!=expected_release or generation!=expected_generation:raise ValueError('Prepared generation differs from the declared candidate and configuration')
+if file_digest(stage/'release/SHA256SUMS')!=candidate:raise ValueError('Prepared stage candidate diverged')
+info=node.read(stage/'config/node.json')
+for key in ('endpoints','client','publish_client_command','systemd_slice','registry_auth','service_auth'):
+ default=True if key=='publish_client_command' else None if key=='systemd_slice' else {}
+ if info.get(key,default)!=state['settings'].get(key,default):raise ValueError('Prepared stage settings diverged')
+from deploy.installer.configuration import configuration_changes
+actual=node.content(release,'configurations',{'directory':str(home/'config'),'roles':list(state['units'])})
+staged=node.content(stage/'release','configurations',{'directory':str(stage/'config'),'roles':list(state['units'])})
+if configuration_changes(actual,staged):raise ValueError('Prepared stage configuration diverged')
+pending=[]
+for role in ('server','worker'):
+ if role not in state['units']:continue
+ try:node.check_roles(home,state,[role])
+ except Exception:pending.append(role)
+ if role=='worker' and not state.get('worker_prepared') and role not in pending:pending.append(role)
+print(json.dumps(pending+['complete']))
+"""
+    return json.loads(client.run([target.install_dir+'/current/venv/bin/python','-I','-B','-c',script,target.install_dir,stage,candidate],root=True))
 
 
 def maintain_cluster_node(cluster, source, state_dir, *, action, nodes, interactive=True, plan_only=False):
@@ -637,15 +717,21 @@ def maintain_cluster_node(cluster, source, state_dir, *, action, nodes, interact
                     raise ValueError("Maintenance cannot change node installation identity")
     if cluster.tls['mode'] == 'managed' and not (state_dir/'certificates').is_dir():
         raise ValueError("Maintenance requires the existing cluster TLS identity")
+    resume_record_path=state_dir/'maintenance.json'
+    resume_record=json.loads(resume_record_path.read_text()) if resume_record_path.is_file() else {}
+    candidate=file_digest(source/'SHA256SUMS')
     cache = {}
     try:
         with ExitStack() as stack:
             clients = {node.name: stack.enter_context(connection(node, cache, interactive=interactive,
                        known_hosts=state_dir/'known_hosts')) for node in cluster.nodes}
             observed = {node.name: installed_configuration(clients[node.name], node) for node in cluster.nodes}
+            resuming=action=='upgrade' and (observed.get(target.name) or {}).get('step')=='prepared'
+            if resuming and (resume_record.get('state')!='planned' or resume_record.get('action')!='upgrade' or resume_record.get('target')!=target.name or resume_record.get('candidate_release')!=candidate):
+                raise ValueError('Prepared maintenance does not match its planned operation')
             for node in cluster.nodes:
                 current = observed[node.name]
-                if not current or current.get('step') != 'complete':
+                if not current or (current.get('step') != 'complete' and not (resuming and node.name==target.name)):
                     raise ValueError("Maintenance requires complete installed dependency identities")
                 for key in ('publish_client_command','systemd_slice','registry_auth'):
                     default = True if key == 'publish_client_command' else {} if key == 'registry_auth' else None
@@ -661,6 +747,8 @@ def maintain_cluster_node(cluster, source, state_dir, *, action, nodes, interact
             identity=installed_maintenance_identity(clients[target.name],target)
             if identity['roles']!=sorted(target.roles):
                 raise ValueError('Maintenance target roles differ from its installed journal')
+            if resuming and (observed[target.name]['release']!=candidate or identity['previous_release']!=resume_record.get('previous_release') or observed[target.name].get('service_auth',{})!=target.service_auth):
+                raise ValueError('Prepared maintenance release or authentication identity diverged')
             if action=='rollback' and not identity['previous_release']:
                 raise ValueError('No previous release is recorded for maintenance rollback')
             if cluster.tls['mode']=='provided':
@@ -671,23 +759,30 @@ def maintain_cluster_node(cluster, source, state_dir, *, action, nodes, interact
                     if identity['tls'].get(role)!=expected:
                         raise ValueError('Maintenance TLS identity differs from the installed node')
             stage = stage_path(clients[target.name],cluster,target,file_digest(source / "SHA256SUMS"))
-            archive = state_dir/'maintenance-release.tar.gz'
-            pack_release(source,archive)
-            folder = state_dir/(target.name+'-maintenance');folder.mkdir(exist_ok=True,mode=0o700)
-            # Reuse original managed certificates; never rotate dependencies here.
-            upload_node(clients[target.name],target,stage,cluster,archive,folder)
+            if not resuming:
+                archive = state_dir/'maintenance-release.tar.gz'
+                pack_release(source,archive)
+                folder = state_dir/(target.name+'-maintenance');folder.mkdir(exist_ok=True,mode=0o700)
+                upload_node(clients[target.name],target,stage,cluster,archive,folder)
+            phases=prepared_maintenance_phases(clients[target.name],target,stage,candidate) if resuming else None
             auth = maintenance_auth_check(clients[target.name],target,stage,cluster) if action=='upgrade' else None
-            args = node_command(target,stage,cluster,phase='prepare' if action=='upgrade' else None,action=action,plan=True)
-            clients[target.name].run(args,root=True)
+            access=prepared_program_access(clients[target.name],target,candidate,apply=False) if resuming else None
+            if not resuming:
+                args = node_command(target,stage,cluster,phase='prepare' if action=='upgrade' else None,action=action,plan=True)
+                clients[target.name].run(args,root=True)
             result={'action':action,'target':target.name,'preserved_nodes':[n.name for n in cluster.nodes if n.name!=target.name],
-                    'candidate_release':file_digest(source/'SHA256SUMS'),'previous_release':observed[target.name]['release'],
+                    'candidate_release':file_digest(source/'SHA256SUMS'),'previous_release':identity['previous_release'] if resuming else observed[target.name]['release'],
                     'service_auth_change':observed[target.name].get('service_auth',{})!=target.service_auth,
-                    'service_auth_check':auth,'state':'planned'}
+                    'service_auth_check':auth,'program_access_check':access,'resuming':resuming,'pending_phases':phases,'state':'planned'}
             if plan_only:return result
             write_json(state_dir/'maintenance.json',result)
-            clients[target.name].run(node_command(target,stage,cluster,phase='prepare' if action=='upgrade' else None,action=action),root=True,timeout=None)
+            if resuming:
+                result['program_access']=prepared_program_access(clients[target.name],target,candidate,apply=True)
+                write_json(state_dir/'maintenance.json',result)
+            if not resuming:
+                clients[target.name].run(node_command(target,stage,cluster,phase='prepare' if action=='upgrade' else None,action=action),root=True,timeout=None)
             if action=='upgrade':
-                for role in ('server','worker','complete'):
+                for role in (phases if resuming else ('server','worker','complete')):
                     if role!='complete' and role not in target.roles:continue
                     clients[target.name].run(node_command(target,stage,cluster,phase=role),root=True,timeout=None)
             current=installed_node(clients[target.name],target)

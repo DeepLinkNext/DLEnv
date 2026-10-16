@@ -18,8 +18,101 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 sys.dont_write_bytecode = True
-from deploy.installer.release_files import verify_checksums, file_digest
+from deploy.installer.release_files import verify_checksums, file_digest, read_checksums, _editable_configuration
 from deploy.runtime.prepare_runtime import offline_install_env
+
+
+# These are the program-installation copy owners, excluding build-only records.
+PROGRAM_REQUIRED_TREES = ("bin", "docs", "wheels", "scripts")
+PROGRAM_OPTIONAL_TREES = ("role-wheels", "deploy", "examples", "training-config",
+                          "packages", "defaults", "runtime", "controller-wheels")
+PROGRAM_METADATA_FILES = ("deployment.json", "SHA256SUMS", "install.sh",
+                          "build-environment.json", "BUILD_INFO", "platform.json")
+
+
+def prepare_program_access(prefix, expected_identity, *, apply=True):
+    """Bind public program access to verified installed bytes, never instance data.
+
+    Restrictive caller umasks must not prevent service users from traversing the
+    public release or importing its generated venv. Credential/configuration
+    generations and unlisted trees are outside this installation owner.
+    """
+    import stat
+
+    prefix = Path(prefix)
+    if (not prefix.is_absolute() or prefix.is_symlink() or not prefix.is_dir()
+            or prefix.resolve(strict=True) != prefix):
+        raise ValueError("Invalid owned program prefix")
+    marker = prefix / ".INSTALL_SOURCE"
+    if (not marker.is_file() or marker.is_symlink()
+            or marker.read_text() != expected_identity
+            or file_digest(prefix / "SHA256SUMS") != expected_identity):
+        raise ValueError("Installed program identity differs")
+    manifest = read_checksums(prefix)
+    trees = set(PROGRAM_REQUIRED_TREES + PROGRAM_OPTIONAL_TREES)
+    installed = {name: digest for name, digest in manifest.items()
+                 if Path(name).parts[0] in trees or name in PROGRAM_METADATA_FILES}
+    directories, files = {prefix}, set()
+    editable = set()
+    for name in trees - {"training-config"}:
+        directory = prefix / name
+        if directory.is_symlink():
+            raise ValueError("Installed program directory is a symlink")
+        if directory.is_dir():
+            directories.add(directory)
+    for name, digest in installed.items():
+        path = prefix / name
+        if (path.is_symlink() or not path.is_file()
+                or path.resolve(strict=True).is_relative_to(prefix) is False):
+            raise ValueError("Installed program path differs")
+        parents = []
+        for parent in path.parents:
+            if parent == prefix:
+                break
+            if parent.is_symlink():
+                raise ValueError("Installed program directory is a symlink")
+            parents.append(parent)
+        if _editable_configuration(name):
+            editable.add(path)
+            continue  # Preserve editable input bytes and private access modes.
+        directories.update(parents)
+        if file_digest(path) != digest:
+            raise ValueError("Installed program bytes differ")
+        files.add(path)
+    # The installer creates this public environment; it contains no role secrets.
+    environment = prefix / "venv"
+    if environment.is_symlink():
+        raise ValueError("Installed program environment is a symlink")
+    if environment.exists():
+        directories.add(environment)
+        for path in environment.rglob("*"):
+            if path.is_symlink():
+                continue  # Never chmod a symlink target, including system Python.
+            if path.is_dir():
+                directories.add(path)
+            elif path.is_file():
+                files.add(path)
+            else:
+                raise ValueError("Unsupported installed environment path")
+    directory_changes = sum(stat.S_IMODE(path.stat().st_mode) != 0o755
+                            for path in directories)
+    file_modes = {}
+    for path in files:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        # Preserve owner writability/read-only files and existing special bits.
+        file_modes[path] = (mode & 0o7700) | (0o055 if mode & 0o100 else 0o044)
+    file_changes = sum(stat.S_IMODE(path.stat().st_mode) != mode
+                       for path, mode in file_modes.items())
+    if apply:
+        for path in directories:
+            path.chmod(0o755)
+        for path, mode in file_modes.items():
+            path.chmod(mode)
+    return {"identity": expected_identity, "verified_program_files": len(installed) - len(editable),
+            "editable_configuration_files_preserved": len(editable),
+            "build_only_manifest_files": len(manifest) - len(installed),
+            "directory_mode_changes": directory_changes,
+            "file_mode_changes": file_changes, "applied": apply}
 
 
 def validate_release(source):
@@ -154,14 +247,12 @@ def main(argv=None):
             (prefix / name).mkdir(exist_ok=True)
         # A failure leaves this newly-created prefix for inspection; no old
         # installation, configuration, service or symlink is replaced.
-        for name in ("bin", "docs", "wheels", "scripts"):
+        for name in PROGRAM_REQUIRED_TREES:
             copy_tree(name)
-        if (source / "role-wheels").is_dir():
-            copy_tree("role-wheels")
-        for name in ("deploy", "examples", "training-config", "packages", "defaults", "runtime", "controller-wheels"):
+        for name in PROGRAM_OPTIONAL_TREES:
             if (source / name).is_dir():
                 copy_tree(name)
-        for name in ("deployment.json", "SHA256SUMS", "install.sh", "build-environment.json", "BUILD_INFO", "platform.json"):
+        for name in PROGRAM_METADATA_FILES:
             if (source / name).is_file():
                 if (prefix / name).is_symlink() or ((prefix / name).exists() and file_digest(source / name) != file_digest(prefix / name)):
                     raise ValueError(f"Modified installation file: {prefix / name}")
@@ -203,6 +294,7 @@ def main(argv=None):
             if link.is_symlink() and str(link.readlink()) == target:
                 continue
             link.symlink_to(target)
+        prepare_program_access(prefix, identity)
         (prefix / "INSTALLATION_COMPLETE").write_text(
             "Verified platform installation\n", encoding="utf-8"
         )

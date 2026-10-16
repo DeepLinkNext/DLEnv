@@ -34,9 +34,49 @@ class MaintenanceTests(unittest.TestCase):
         from contextlib import ExitStack
         result_release=kwargs.pop('result_release',None);previous_release=kwargs.pop('previous_release','previous')
         with ExitStack() as stack:
-            for name,value in [('connection',lambda n,*a,**k:nullcontext(clients[n.name])),('installed_configuration',lambda c,n:deepcopy(observed[n.name])),('host_inventory',lambda *a:{}),('installed_maintenance_identity',lambda c,n:{'roles':sorted(n.roles),'previous_release':previous_release,'tls':{r:{name:owner.file_digest(state/'certificates'/n.name/r/name) for name in ('ca.crt','certificate.pem')} for r in n.roles}}),('check_hosts',lambda *a:None),('stage_path',lambda *a:'/owned/stage'),('pack_release',lambda *a:None),('upload_node',lambda *a:None),('maintenance_auth_check',lambda *a:{'verified':True}),('report_workers',lambda *a:{'ready':['worker-1']}),('installed_node',lambda *a:{'step':'complete','release':(result_release or owner.file_digest(source/'SHA256SUMS')),'configs':effective_configs(cluster,owner.selected_maintenance_node(cluster,['worker-1'])),'report':{'verified_worker':{'worker_id':effective_configs(cluster,owner.selected_maintenance_node(cluster,['worker-1']))['worker']['worker_id'],'endpoint':effective_configs(cluster,owner.selected_maintenance_node(cluster,['worker-1']))['worker']['endpoint']}}})]:
+            for name,value in [('connection',lambda n,*a,**k:nullcontext(clients[n.name])),('installed_configuration',lambda c,n:deepcopy(observed[n.name])),('host_inventory',lambda *a:{}),('installed_maintenance_identity',lambda c,n:{'roles':sorted(n.roles),'previous_release':previous_release,'tls':{r:{name:owner.file_digest(state/'certificates'/n.name/r/name) for name in ('ca.crt','certificate.pem')} for r in n.roles}}),('check_hosts',lambda *a:None),('stage_path',lambda *a:'/owned/stage'),('pack_release',lambda *a:None),('upload_node',lambda *a:None),('prepared_program_access',lambda *a,**k:{'apply':k['apply']}),('prepared_maintenance_phases',lambda *a:['worker','complete']),('maintenance_auth_check',lambda *a:{'verified':True}),('report_workers',lambda *a:{'ready':['worker-1']}),('installed_node',lambda *a:{'step':'complete','release':(result_release or owner.file_digest(source/'SHA256SUMS')),'configs':effective_configs(cluster,owner.selected_maintenance_node(cluster,['worker-1'])),'report':{'verified_worker':{'worker_id':effective_configs(cluster,owner.selected_maintenance_node(cluster,['worker-1']))['worker']['worker_id'],'endpoint':effective_configs(cluster,owner.selected_maintenance_node(cluster,['worker-1']))['worker']['endpoint']}}})]:
                 stack.enter_context(patch.object(owner,name,side_effect=value))
             return owner.maintain_cluster_node(cluster,source,state,action=kwargs.pop('action','upgrade'),nodes=['worker-1'],**kwargs)
+
+    def test_prepared_resume_reuses_stage_and_skips_prepare(self):
+        import json
+        c,s,d,clients,observed=self.fixture()
+        candidate=owner.file_digest(s/'SHA256SUMS')
+        observed['worker-1'].update(step='prepared',release=candidate)
+        (d/'maintenance.json').write_text(json.dumps({'state':'planned','action':'upgrade','target':'worker-1','candidate_release':candidate,'previous_release':'previous'}))
+        with patch.object(owner,'pack_release',side_effect=AssertionError('must not repack')),patch.object(owner,'upload_node',side_effect=AssertionError('must not upload')):
+            result=self.invoke(c,s,d,clients,observed)
+        self.assertTrue(result['resuming'])
+        self.assertFalse(result['program_access_check']['apply'])
+        self.assertTrue(result['program_access']['apply'])
+        commands=[x.args[0] for x in clients['worker-1'].run.call_args_list]
+        self.assertEqual([x[x.index('--phase')+1] for x in commands],['worker','complete'])
+        self.assertEqual(result['previous_release'],'previous')
+
+    def test_prepared_resume_plan_does_not_apply_program_access(self):
+        import json
+        c,s,d,clients,observed=self.fixture()
+        candidate=owner.file_digest(s/'SHA256SUMS')
+        observed['worker-1'].update(step='prepared',release=candidate)
+        (d/'maintenance.json').write_text(json.dumps({'state':'planned','action':'upgrade','target':'worker-1','candidate_release':candidate,'previous_release':'previous'}))
+        result=self.invoke(c,s,d,clients,observed,plan_only=True)
+        self.assertFalse(result['program_access_check']['apply'])
+        self.assertNotIn('program_access',result)
+        self.assertFalse(clients['worker-1'].run.called)
+
+    def test_prepared_resume_rejects_candidate_or_previous_identity_change(self):
+        import json
+        for changed in ['candidate_release','previous_release']:
+            c,s,d,clients,observed=self.fixture()
+            candidate=owner.file_digest(s/'SHA256SUMS')
+            observed['worker-1'].update(step='prepared',release=candidate)
+            receipt={'state':'planned','action':'upgrade','target':'worker-1','candidate_release':candidate,'previous_release':'previous'}
+            receipt[changed]='different'
+            (d/'maintenance.json').write_text(json.dumps(receipt))
+            with self.assertRaises(ValueError):self.invoke(c,s,d,clients,observed)
+            self.assertFalse(clients['worker-1'].run.called)
+            import shutil
+            shutil.rmtree(s);shutil.rmtree(d)
 
     def test_upgrade_preflights_then_uses_existing_node_phases(self):
         c,s,d,clients,observed=self.fixture();result=self.invoke(c,s,d,clients,observed)
@@ -150,6 +190,12 @@ class NodePhaseContract(unittest.TestCase):
             self.assertEqual(prepared['current_step'],'prepared');self.assertEqual(prepared['active']['release'],str(release));self.assertEqual(prepared['previous']['release'],old['release'])
             self.assertEqual(prepared['settings']['service_auth'],settings['service_auth']);self.assertFalse(prepared['worker_prepared'])
             args=dict(mode=None,bundle=source,prefix=home,name='test',roles='worker',cluster_node=True,config_dir=None,tls_config=None,action='install',plan=False,yes=True,hub_endpoint='',json=False)
+            with patch.object(node,'prepare_worker',side_effect=ValueError('simulated owned probe failure')):
+                with self.assertRaises(ValueError):node.execute(SimpleNamespace(**args,phase='worker'))
+            failed=node.read(home/'deployment-state.json')
+            self.assertEqual(failed['current_step'],'prepared')
+            self.assertFalse(failed['worker_prepared'])
+            self.assertEqual(failed['active'],prepared['active'])
             node.execute(SimpleNamespace(**args,phase='worker'))
             middle=node.read(home/'deployment-state.json');self.assertTrue(middle['worker_prepared']);self.assertEqual(middle['current_step'],'prepared')
             node.execute(SimpleNamespace(**args,phase='complete'))

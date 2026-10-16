@@ -367,6 +367,36 @@ def prepare_model_credentials(home, worker, identity):
     own(path, identity, 0o600)
 
 
+def prepare_generation_access(home, generation, expected_configuration_hashes, *, apply=True):
+    """Allow role traversal of verified shared ancestors, never private contents."""
+    import stat
+
+    home, generation = Path(home), Path(generation)
+    if (not home.is_absolute() or home.is_symlink() or home.resolve(strict=True) != home
+            or generation.is_symlink() or generation.resolve(strict=True) != generation
+            or generation.parent != home / "generations"):
+        raise ValueError("Invalid owned configuration generation")
+    ancestors = [home, home / "releases", home / "generations", generation,
+                 generation / "config", generation / "tls"]
+    for path in ancestors:
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise ValueError("Configuration ancestor differs")
+    for directory in (generation / "config", generation / "tls"):
+        for path in directory.rglob("*"):
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise ValueError("Configuration generation has an unsafe path")
+    if (not expected_configuration_hashes
+            or configuration_hashes(generation) != expected_configuration_hashes):
+        raise ValueError("Configuration generation bytes differ")
+    paths = [path for path in ancestors if path.exists()]
+    changes = sum(stat.S_IMODE(path.stat().st_mode) & 0o011 != 0o011 for path in paths)
+    if apply:
+        for path in paths:
+            path.chmod(stat.S_IMODE(path.stat().st_mode) | 0o011)
+    return {"generation": str(generation), "verified_configuration_files": len(expected_configuration_hashes),
+            "ancestor_mode_changes": changes, "private_files_unchanged": True, "applied": apply}
+
+
 def build_configuration(home, release, generation, settings, identities):
     configs, hashes = load_configurations(release, settings)
     cfg = generation / "config"
@@ -437,6 +467,7 @@ def build_configuration(home, release, generation, settings, identities):
             directory = path.parent if value == paths[0] else path
             directory.mkdir(parents=True, exist_ok=True)
             own(directory, identities.get(role, (0, 0)), 0o700)
+    prepare_generation_access(home, generation, configuration_hashes(generation))
 
 
 def probe_configuration(home, release, generation, settings):
