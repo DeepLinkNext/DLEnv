@@ -62,9 +62,13 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        project: [uenv-sdk, uenv-bridge]
+        include:
+          - project: uenv-sdk
+            environment: pypi
+          - project: uenv-bridge
+            environment: pypi-bridge
     environment:
-      name: pypi
+      name: ${{ matrix.environment }}
     permissions:
       id-token: write
     steps:
