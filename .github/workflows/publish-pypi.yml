@@ -1,0 +1,80 @@
+name: Publish Python packages to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Upload validated packages to PyPI
+        type: boolean
+        default: false
+      project:
+        description: Package to publish (both for the first release)
+        type: choice
+        options: [both, uenv-sdk, uenv-bridge]
+        default: both
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build existing SDK and Bridge packages
+        run: |
+          python -m pip install build twine
+          python -m build python/uenv_sdk --outdir dist/uenv-sdk
+          python -m build python/uenv_bridge --outdir dist/uenv-bridge
+          python -m twine check --strict dist/uenv-sdk/* dist/uenv-bridge/*
+      - name: Verify installation from built wheels
+        run: |
+          python -m venv /tmp/uenv-client-check
+          /tmp/uenv-client-check/bin/python -m pip install dist/uenv-sdk/*.whl dist/uenv-bridge/*.whl
+          /tmp/uenv-client-check/bin/python -m pip check
+          /tmp/uenv-client-check/bin/python -I - <<'PY'
+          from importlib import metadata, util
+          from uenv.sdk import SchemaRegistry
+          from uenv.bridge import UEnvClient
+          from uenv.bridge.integrations.verl import local, jobs
+          import aiohttp
+          SchemaRegistry.bundled()
+          assert all(util.find_spec(name) is None for name in ('torch', 'verl', 'vllm'))
+          print('Installed SDK', metadata.version('uenv-sdk'), 'Bridge', metadata.version('uenv-bridge'))
+          PY
+          /tmp/uenv-client-check/bin/uenv --help
+          /tmp/uenv-client-check/bin/uenv run --help
+          /tmp/uenv-client-check/bin/uenv training start --help
+          /tmp/uenv-client-check/bin/uenv data publish --help
+          /tmp/uenv-client-check/bin/uenv login --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pypi-packages
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        project: [uenv-sdk, uenv-bridge]
+    environment:
+      name: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        if: inputs.project == 'both' || inputs.project == matrix.project
+        with:
+          name: pypi-packages
+          path: dist/
+      - name: Publish selected package through PyPI Trusted Publishing
+        if: inputs.project == 'both' || inputs.project == matrix.project
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/${{ matrix.project }}/
