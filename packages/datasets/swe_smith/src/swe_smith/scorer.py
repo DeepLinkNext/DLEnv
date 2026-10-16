@@ -133,6 +133,20 @@ def _run_swe(request, scorer, sandbox, parser):
             return _error("TEST_EXECUTION_PRE_TEST_FAILED", logs)
     test = run(plan["test_argv"], test_output=True)
     if test.get("timed_out"):
+        if test.get("error_code") == "PROCESS_TIMEOUT":
+            # Only the original test command's process deadline is a failed
+            # candidate. Setup and platform/outer deadlines retain error semantics.
+            # Do not grade a partial log as a complete successful test run.
+            return {
+                "status": "ok",
+                "success": False,
+                "tests_run": 0,
+                "tests_passed": 0,
+                "report": {"reason": "candidate_test_timeout",
+                           "test_run_complete": False,
+                           "test_counts_available": False,
+                           "commands": logs},
+            }
         return _error("SCORER_TIMEOUT", logs)
     output = (
         test["stdout"].decode(errors="replace")
