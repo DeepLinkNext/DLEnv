@@ -31,7 +31,8 @@ from .client import UEnvClient, resolve_hub_run
 from .client_settings import load_client_settings
 from .platform_identity import IdentityError, IdentityStore
 from .web_access import PRINCIPAL, authorize_route, owned_run, stored_result, can_manage_run
-from .web_identity import bearer, install_identity_routes
+from .web_identity import bearer, install_identity_routes, SESSION_COOKIE
+from .web_github_login import GitHubLogin, AUTH_PATHS
 from .web_hub_access import scope_query, require_resource, install_resource_routes
 
 
@@ -42,9 +43,12 @@ def load_console_settings(path):
         return None
     path = Path(path).expanduser().absolute()
     value = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict) or set(value) - {"authentication", "token_file", "publication_enabled", "publication_image_prefixes", "release_directory", "cluster_config", "deployment_python", "training", "training_gateways", "model_sessions"}:
+    if not isinstance(value, dict) or set(value) - {"authentication", "token_file", "publication_enabled", "publication_image_prefixes", "release_directory", "cluster_config", "deployment_python", "training", "training_gateways", "model_sessions", "github_login"}:
         raise ValueError("INVALID_CONSOLE_SETTINGS")
     value = dict(value)
+    if 'github_login' in value:
+        value['github_login'] = dict(value['github_login'])
+        value['github_login']['client_secret_file'] = str((path.parent / value['github_login']['client_secret_file']).absolute())
     for key in ("token_file", "release_directory", "cluster_config", "deployment_python"):
         if key in value:
             target = path.parent / value[key]
@@ -68,7 +72,7 @@ def load_console_settings(path):
 
 
 def management_identity(settings, hub_origin):
-    return {"settings": {key: value for key, value in settings.items() if key not in {"token_file", "authentication", "training_gateways", "publication_image_prefixes", "model_sessions"}},
+    return {"settings": {key: value for key, value in settings.items() if key not in {"token_file", "authentication", "training_gateways", "publication_image_prefixes", "model_sessions", "github_login"}},
             "hub": hub_origin}
 
 
@@ -232,6 +236,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     from .web_model_sessions import ModelSessions
     model_sessions = ModelSessions(console_settings.get("model_sessions") if platform_mode else None,
         lambda: identities, registry, model_run_record, model_run_stop)
+    github_login = GitHubLogin(console_settings.get('github_login') if platform_mode else None, lambda: identities)
 
     @web.middleware
     async def errors(request, handler):
@@ -239,20 +244,30 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             origin = request.headers.get("Origin")
             if origin and urlsplit(origin).netloc != request.host:
                 raise web.HTTPForbidden(text="ORIGIN_NOT_ALLOWED")
+            cookie_auth = bool(request.cookies.get(SESSION_COOKIE) and not request.headers.getall('Authorization', []))
+            if cookie_auth and request.method not in {'GET', 'HEAD', 'OPTIONS'}:
+                if origin != 'https://' + request.host:
+                    raise IdentityError('SESSION_ORIGIN_REQUIRED', 403)
+            public_login = platform_mode and request.path in AUTH_PATHS
             worker_model_request = model_sessions.worker_route(request)
             if worker_model_request:
                 model_sessions.authorize_worker(request)
-            if platform_mode and request.path.startswith("/api/") and not worker_model_request:
-                identity_paths = {"/api/identity", "/api/session/revoke"}
-                if request.path not in identity_paths and not (request.path == "/api/capabilities" and not request.headers.getall("Authorization", [])):
+            if platform_mode and request.path.startswith("/api/") and not worker_model_request and not public_login:
+                identity_paths = {"/api/identity", "/api/session/revoke", "/api/session/token"}
+                if request.path not in identity_paths and not (request.path == "/api/capabilities" and not request.headers.getall("Authorization", []) and not cookie_auth):
                     supplied = request.headers.getall("Authorization", [])
                     operator = len(supplied) == 1 and hmac.compare_digest(supplied[0], "Bearer " + _management_token(console_settings))
                     if not operator:
-                        principal = identities.authenticate(bearer(request))
-                        request[PRINCIPAL] = principal
-                        authorize_route(request, principal)
+                        try:
+                            principal = identities.authenticate(bearer(request))
+                        except IdentityError:
+                            if not (cookie_auth and request.path == '/api/capabilities'):
+                                raise
+                        else:
+                            request[PRINCIPAL] = principal
+                            authorize_route(request, principal)
             query_posts = {"/api/datasets/resolve", "/api/datasets/samples", "/api/packages/resolve", "/api/packages/source", "/api/runs/validate", "/api/trajectory"}
-            if not worker_model_request and PRINCIPAL not in request and console_settings is not None and request.method not in {"GET", "HEAD", "OPTIONS"} and request.path.startswith("/api/") and request.path not in query_posts and request.path not in {"/api/identity", "/api/session/revoke"}:
+            if not worker_model_request and PRINCIPAL not in request and console_settings is not None and request.method not in {"GET", "HEAD", "OPTIONS"} and request.path.startswith("/api/") and request.path not in query_posts and request.path not in {"/api/identity", "/api/session/revoke", "/api/session/token"}:
                 require_management(request)
             response = await handler(request)
         except IdentityError as error:
@@ -290,6 +305,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     from .web_training_routing import owner_routing
     routing = owner_routing(console_settings, lambda request, feature=None: require_management(request, feature), _management_token, slots)
     app = web.Application(middlewares=[errors, routing], client_max_size=16 * 1024 * 1024)
+    github_login.install(app)
 
     async def management_session(application):
         nonlocal session
@@ -1228,7 +1244,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
 
     async def capabilities(request):
         if platform_mode and (PRINCIPAL in request or not request.headers.getall("Authorization", [])):
-            return web.json_response({"platform": True, "local_training": bool(PRINCIPAL in request and request[PRINCIPAL].role in {'member','admin'} and model_sessions.settings),
+            return web.json_response({"platform": True, "github_login": bool(github_login.settings), "session_authenticated": PRINCIPAL in request, "local_training": bool(PRINCIPAL in request and request[PRINCIPAL].role in {'member','admin'} and model_sessions.settings),
                 "environment_publication": bool(PRINCIPAL in request and request[PRINCIPAL].role in {"member", "admin"} and console_settings.get("publication_enabled") and hub is not None),
                 "submissions": bool(PRINCIPAL in request and request[PRINCIPAL].role in {"admin","member"} and model_sessions.settings), "management": False, "publication": False,
                 "deployment": False, "training": False, "authorization_required": True})

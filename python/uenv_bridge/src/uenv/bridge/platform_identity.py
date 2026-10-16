@@ -78,6 +78,10 @@ class IdentityStore:
                 created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
                 revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)));
             CREATE INDEX IF NOT EXISTS token_owner ON tokens(user_id,created_at,id);
+            CREATE TABLE IF NOT EXISTS external_identities (
+                provider TEXT NOT NULL, subject TEXT NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(id),
+                PRIMARY KEY(provider,subject), UNIQUE(provider,user_id));
         """)
 
         from .platform_resources import ResourcePolicy
@@ -90,15 +94,38 @@ class IdentityStore:
 
     def create_user(self, name):
         name = _name(name)
-        user_id, workspace_id = str(uuid4()), str(uuid4())
         try:
             with self._lock, self._db:
-                self._db.execute("INSERT INTO users(id,name) VALUES (?,?)", (user_id, name))
-                self._db.execute("INSERT INTO workspaces VALUES (?,?,?)", (workspace_id, "personal-" + user_id, user_id))
-                self._db.execute("INSERT INTO memberships VALUES (?,?,?)", (workspace_id, user_id, "admin"))
+                return self._create_user(name)
         except sqlite3.IntegrityError:
             raise IdentityError("ACCOUNT_ALREADY_EXISTS", 409) from None
+
+    def _create_user(self, name):
+        # Caller owns the transaction; OAuth binding and account creation commit
+        # together, sharing the existing personal-workspace rules.
+        user_id, workspace_id = str(uuid4()), str(uuid4())
+        self._db.execute("INSERT INTO users(id,name) VALUES (?,?)", (user_id, name))
+        self._db.execute("INSERT INTO workspaces VALUES (?,?,?)", (workspace_id, "personal-" + user_id, user_id))
+        self._db.execute("INSERT INTO memberships VALUES (?,?,?)", (workspace_id, user_id, "admin"))
         return {"user_id": user_id, "name": name, "workspace_id": workspace_id}
+
+    def github_account(self, subject, login):
+        if (type(subject) is not int or not 0 < subject < 2**63 or not isinstance(login, str)
+                or not re.fullmatch(r'[A-Za-z0-9-]{1,39}', login)):
+            raise IdentityError('INVALID_GITHUB_IDENTITY')
+        with self._lock, self._db:
+            row = self._db.execute('''SELECT u.id,u.name,u.active,w.id AS workspace_id
+                FROM external_identities e JOIN users u ON u.id=e.user_id
+                JOIN workspaces w ON w.personal_owner=u.id
+                WHERE e.provider='github' AND e.subject=?''', (str(subject),)).fetchone()
+            if row is not None:
+                if not row['active']:
+                    raise IdentityError('ACCOUNT_DISABLED', 403)
+                return {'user_id': row['id'], 'name': row['name'], 'workspace_id': row['workspace_id']}
+            # Never merge by mutable login/email: only the verified GitHub ID.
+            account = self._create_user('gh-' + login.lower()[:28] + '-' + str(subject) + '-' + secrets.token_hex(4))
+            self._db.execute('INSERT INTO external_identities VALUES (?,?,?)', ('github', str(subject), account['user_id']))
+            return account
 
     def create_workspace(self, name):
         name = _name(name)

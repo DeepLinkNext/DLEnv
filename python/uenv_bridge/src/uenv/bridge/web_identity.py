@@ -2,9 +2,13 @@
 from aiohttp import web
 from .platform_identity import IdentityError
 
+SESSION_COOKIE = '__Host-uenv_session'
+
 
 def bearer(request):
     values = request.headers.getall("Authorization", [])
+    if not values and request.cookies.get(SESSION_COOKIE):
+        return request.cookies[SESSION_COOKIE]
     if len(values) != 1 or not values[0].startswith("Bearer "):
         raise IdentityError("PLATFORM_AUTH_REQUIRED", 401)
     return values[0][7:]
@@ -35,7 +39,15 @@ def install_identity_routes(app, get_store, require_operator):
         await body(request, ())
         current = store()
         principal = current.authenticate(bearer(request))
-        return web.json_response(current.revoke_token(principal.token_id, user_id=principal.user_id))
+        response = web.json_response(current.revoke_token(principal.token_id, user_id=principal.user_id))
+        response.del_cookie(SESSION_COOKIE, path='/', secure=True, httponly=True, samesite='Lax')
+        return response
+
+    async def personal_token(request):
+        await body(request, ())
+        current = store()
+        principal = current.authenticate(bearer(request))
+        return web.json_response(current.issue_token(principal.user_id, principal.workspace_id, 30 * 86400), status=201)
 
     async def users(request):
         require_operator(request)
@@ -76,6 +88,7 @@ def install_identity_routes(app, get_store, require_operator):
 
     app.router.add_get("/api/identity", identity)
     app.router.add_post("/api/session/revoke", revoke_session)
+    app.router.add_post("/api/session/token", personal_token)
     app.router.add_post("/api/platform/users", users)
     app.router.add_post("/api/platform/workspaces", workspaces)
     app.router.add_post("/api/platform/members", members)

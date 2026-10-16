@@ -1,4 +1,5 @@
 import { StorageQuota } from "./StorageQuota";
+import { Login } from './Login';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -31,7 +32,7 @@ import {
 } from "./Resources";
 import { Episode, RunDetail, Runs, RunWizard } from "./Runs";
 import { Store, useStore } from "./store";
-import { revokeSession } from "./api";
+import { revokeSession, createPersonalToken } from "./api";
 import { OperationStatus } from "./ResourceDelivery";
 import "./styles.css";
 import { TrainingDetail, TrainingNew } from "./Training";
@@ -152,6 +153,7 @@ function App() {
     tokenRevision,
   } = useStore();
   const [tokenInput, setTokenInput] = useState("");
+  const [cliToken, setCliToken] = useState('');
   const [route, setRoute] = useState(location.hash.slice(1) || "/runs"),
     [drawer, setDrawer] = useState(false),
     [search, setSearch] = useState(false),
@@ -286,6 +288,7 @@ function App() {
         action={<Button onClick={() => go("/runs")}>返回运行</Button>}
       />
     );
+  if (capabilities?.platform && !identity && !capabilities.management) return <Login/>;
   return (
     <div className="app-shell">
       <aside className={`sidebar ${mobile ? "mobile-open" : ""}`}>
@@ -528,10 +531,16 @@ function App() {
           <Notice>
             服务连接与管理目标由后端配置。
             {capabilities?.authorization_required &&
-              "令牌仅保留在当前标签页内存，不保存到浏览器存储、任务配置或导出文件。"}
+              (capabilities.session_authenticated ? "网页登录状态由安全会话保存。" : "手动输入的令牌仅保留在当前标签页内存。")}
           </Notice>
           {capabilityError && <Notice tone="red">{capabilityError}</Notice>}
           {identity && <p>当前账号：{identity.user_name}；工作空间：{identity.personal ? "个人空间" : identity.workspace_name}；角色：{({reader:"只读成员",member:"成员",admin:"空间管理员"})[identity.role]}。</p>}
+          {identity && <section><Button onClick={async()=>{
+            try { const issued=await createPersonalToken(); setCliToken(issued.token); }
+            catch { notify('创建 CLI 令牌失败，请重试。'); }
+          }}>创建 CLI 登录令牌</Button>
+          {cliToken && <label>仅显示本次创建的令牌（30 天有效）<input readOnly type="password" value={cliToken}/><Button onClick={async()=>{await navigator.clipboard.writeText(cliToken);notify('已复制');}}>复制</Button></label>}
+          </section>}
           {capabilities && (
             <p>
               任务提交：{capabilities.submissions ? "已配置" : "未配置"}；发布：
@@ -571,7 +580,7 @@ function App() {
               </Button>
               {tokenPresent && <p>已提供令牌，每次请求仍由服务端校验权限。</p>}
               {identity && <Button onClick={async () => {
-                try { await revokeSession(); setToken(""); setTokenInput(""); notify("已退出并撤销此令牌，使用同一令牌的 CLI 也将失效。"); }
+                try { await revokeSession(); setToken(""); setTokenInput(""); setCliToken(''); notify("已退出当前登录。"); }
                 catch { notify("撤销未确认，请重试；当前连接仍保留。"); }
               }}>退出并撤销此令牌</Button>}
             </>

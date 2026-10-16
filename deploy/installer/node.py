@@ -1213,6 +1213,8 @@ def execute(args):
     state = read(state_path) if state_path.exists() else {}
     if state and (state.get("format") != 1 or state.get("home") != str(home)):
         raise ValueError("Deployment journal identity/version does not match this prefix")
+    if state.get("adoption") and args.action != "check":
+        raise RequestError("Adopted program-only installations support existing configuration, credential and Worker maintenance operations; full program upgrade/removal requires an explicit generation migration")
     if home.exists() and not state and any(home.iterdir()):
         raise ValueError("Prefix is nonempty and is not an owned deployment")
     settings = state.get("settings") or {"name": args.name, "mode": mode,
@@ -1445,6 +1447,106 @@ def inspect_installed(home):
         except Exception as error:
             result["health_error"] = str(error)
     return result
+
+
+def adopt_worker(home, *, unit, expected, check_only=False):
+    """Import a running program-only Worker into the existing maintenance journal.
+
+    No service, configuration, runtime or credential is changed. External program
+    and runtime directories are deliberately not claimed for garbage collection.
+    """
+    import shlex
+    from deploy.installer.release_files import read_checksums
+    required = {"unit_sha256", "config_sha256", "release_sha256", "worker_id"}
+    if (not isinstance(expected, dict) or set(expected) != required or type(check_only) is not bool
+            or not isinstance(unit, str) or not re.fullmatch(r"uenv-([a-z][a-z0-9-]{0,15})-worker\.service", unit)):
+        raise ValueError("INVALID_ADOPTION_REQUEST")
+    with deployment_lock(home):
+        if (home / "deployment-state.json").exists():
+            raise ValueError("Deployment already has an owner journal; use existing maintenance")
+        release = (home / "current").resolve(strict=True)
+        if not (home / "current").is_symlink() or not (release / "INSTALLATION_COMPLETE").is_file():
+            raise ValueError("Adoption requires an installed program-only release")
+        digest = file_digest(release / "SHA256SUMS")
+        if digest != expected["release_sha256"] or (release / ".INSTALL_SOURCE").read_text() != digest:
+            raise ValueError("Installed release changed since adoption review")
+        for name, checksum in read_checksums(release).items():
+            path = release / name
+            if path.is_symlink() or not path.is_file() or file_digest(path) != checksum:
+                raise ValueError("Installed release integrity mismatch: " + name)
+        config = home / "config/worker.yaml"
+        unit_path = UNIT_DIRECTORY / unit
+        check_unit_origin(unit)
+        if (unit_path.is_symlink() or config.is_symlink()
+                or file_digest(unit_path) != expected["unit_sha256"]
+                or file_digest(config) != expected["config_sha256"]):
+            raise ValueError("Worker unit/configuration changed since adoption review")
+        directives = {}
+        for line in unit_path.read_text().splitlines():
+            if '=' in line and not line.lstrip().startswith('#'):
+                key, value = line.split('=', 1)
+                directives.setdefault(key, []).append(value)
+        if (directives.get('KillMode') != ['mixed'] or directives.get('TimeoutStopSec') != ['infinity']
+                or directives.get('User', ['root']) != ['root'] or len(directives.get('ExecStart', [])) != 1):
+            raise ValueError("Worker unit does not preserve the managed shutdown contract")
+        command = shlex.split(directives['ExecStart'][0])
+        if (len(command) != 5 or Path(command[0]).resolve() != release / 'bin/uenv-worker'
+                or command[1:3] != ['--config', str(config)] or command[3] != '--delegate-cgroup'):
+            raise ValueError("Worker execution does not match the selected installation")
+        environment = {}
+        if directives.get('EnvironmentFile'):
+            raise ValueError("Resolve external unit environment files before adoption")
+        for value in directives.get('Environment', []):
+            for item in shlex.split(value):
+                key, value = item.split('=', 1)
+                if key in environment and environment[key] != value:
+                    raise ValueError("Conflicting Worker environment")
+                environment[key] = value
+        if environment.get('UENV_INSTALL_ROOT') != str(home):
+            raise ValueError("Worker installation root differs")
+        def process():
+            if not active(unit):
+                raise ValueError("Only a healthy running Worker can be adopted")
+            pid = int(run(['systemctl', 'show', unit, '--property=MainPID', '--value'], capture_output=True, text=True).stdout.strip())
+            proc = Path('/proc') / str(pid)
+            actual = (proc / 'cmdline').read_bytes().rstrip(b'\0').decode().split('\0')
+            if pid <= 0 or (proc / 'exe').resolve() != release / 'bin/uenv-worker' or actual != command:
+                raise ValueError("Running Worker differs from the reviewed unit")
+            live = dict(item.decode().split('=', 1) for item in (proc / 'environ').read_bytes().split(b'\0') if b'=' in item)
+            if any(live.get(k) != v for k, v in environment.items()):
+                raise ValueError("Worker has not loaded the reviewed environment")
+            return pid
+        pid = process()
+        settings = {'name': unit[5:-15], 'mode': 'worker', 'roles': ['worker'], 'cluster': True,
+                    'config_dir': str(home / 'config'), 'publish_client_command': False,
+                    'service_auth': {'worker': environment['UENV_SERVICE_AUTH_FILE']} if environment.get('UENV_SERVICE_AUTH_FILE') else {},
+                    'registry_auth': {key: environment[name] for key, name in
+                        [('docker_config', 'DOCKER_CONFIG'), ('podman_auth_file', 'REGISTRY_AUTH_FILE')] if name in environment}}
+        values = content(release, 'configurations', {'directory': str(home / 'config'), 'roles': ['worker']})['worker']
+        if values['worker_id'] != expected['worker_id']:
+            raise ValueError("Worker identity differs")
+        settings['hub_endpoint'] = values['hub']['endpoint']
+        configuration_settings(release, home, settings)
+        state = {'format': 1, 'home': str(home), 'settings': settings, 'units': {'worker': unit},
+                 'unit_hashes': {unit: expected['unit_sha256']}, 'configuration_hashes': configuration_hashes(home),
+                 'active': {'release': str(release), 'generation': str(home), 'settings': settings},
+                 'owned_releases': [], 'owned_generations': [], 'current_step': 'complete',
+                 'worker_prepared': True, 'adoption': {'at': time.time(), 'pid': pid, 'release_sha256': digest}}
+        env = role_environment(home, state, 'worker')
+        if environment.get('UENV_CA_CERT') != env.get('UENV_CA_CERT'):
+            raise ValueError("Worker CA must use the installed role TLS location")
+        run([release / 'bin/uenv-worker', '--config', config, '--check-config'], env=env, capture_output=True)
+        run([release / 'bin/uenv-worker', '--config', config, '--check-health'], env=env, capture_output=True)
+        # Never approve a journal if an experiment or another operator changed
+        # the unit/configuration/process while checks were running.
+        check_units(state)
+        check_configuration(state)
+        if process() != pid or (home / 'current').resolve() != release:
+            raise ValueError("Worker changed during adoption")
+        if not check_only:
+            write_json(home / 'deployment-state.json', state)
+        return {'adopted': not check_only, 'worker_id': values['worker_id'], 'pid': pid,
+                'service_restarted': False, 'release': str(release)}
 
 
 def recover_installed_configuration(home):

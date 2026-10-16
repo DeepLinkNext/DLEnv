@@ -1235,6 +1235,8 @@ export function exportTraining(
 export type PackageRole = "dataset" | "agent" | "tools";
 export interface Capabilities {
   platform?: boolean;
+  github_login?: boolean;
+  session_authenticated?: boolean;
   local_training?: boolean;
   environment_publication?: boolean;
   submissions: boolean;
@@ -1266,6 +1268,10 @@ export async function getIdentity(signal?: AbortSignal): Promise<PlatformIdentit
 export async function revokeSession(): Promise<void> {
   const v = object(await request("/session/revoke", undefined, {}));
   if (v.revoked !== true) invalid();
+}
+export async function createPersonalToken(): Promise<{token: string; expires_at: number}> {
+  const v = object(await request('/session/token', undefined, {}));
+  return {token: text(v.token), expires_at: integer(v.expires_at)};
 }
 export interface UploadedFile {
   id: string;
@@ -1536,6 +1542,8 @@ export async function getCapabilities(
     training: boolean(v.training),
     authorization_required: boolean(v.authorization_required),
     platform: v.platform === undefined ? false : boolean(v.platform),
+    github_login: v.github_login === undefined ? false : boolean(v.github_login),
+    session_authenticated: v.session_authenticated === undefined ? false : boolean(v.session_authenticated),
     local_training: v.local_training === undefined ? false : boolean(v.local_training),
     environment_publication: v.environment_publication === undefined ? false : boolean(v.environment_publication),
   };

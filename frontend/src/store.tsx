@@ -31,13 +31,13 @@ export function Store({ children }: { children: React.ReactNode }) {
   const [enteredToken, setTokenPresent] = useState(false),
     [tokenRevision, setTokenRevision] = useState(0),
     [toast, notify] = useState("");
-  const tokenPresent = enteredToken || Boolean(capabilities?.management && !capabilities.authorization_required);
+  const tokenPresent = enteredToken || Boolean(identity) || Boolean(capabilities?.management && !capabilities.authorization_required);
   useEffect(() => {
     const controller = new AbortController();
     api
       .getCapabilities(controller.signal)
       .then(async (value) => {
-        const verified = value.platform && enteredToken ? await api.getIdentity(controller.signal) : undefined;
+        const verified = value.platform && (enteredToken || value.session_authenticated) ? await api.getIdentity(controller.signal) : undefined;
         if (!controller.signal.aborted) {
           setCapabilities(value);
           setIdentity(verified);
