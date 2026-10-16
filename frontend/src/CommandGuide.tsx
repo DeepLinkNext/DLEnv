@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, ExternalLink } from "lucide-react";
 import { createRequestId, type DatasetRef } from "./api";
 import { Purpose, DOCS_URL } from "./domain";
 import { Button, Modal, Notice, Tabs, PageHead, Panel } from "./ui";
@@ -89,6 +89,7 @@ export function PublicationGuide() {
     <Button onClick={() => setOpen(true)}>通过 CLI 发布环境</Button>
     {open && <Modal title="发布自定义环境" onClose={() => setOpen(false)} wide>
       <section className="command-guide">
+        <div><a className="btn" href={`${DOCS_URL}?page=custom-dataset`} target="_blank" rel="noopener noreferrer"><ExternalLink size={16} />查看环境接入与发布手册</a></div>
         <h3>1. 登录并查看当前空间命名空间</h3>
         <CopyCommand command={`uenv login --url ${location.origin}`} />
         <CopyCommand command="uenv hub namespace" />
