@@ -385,11 +385,20 @@ class SubmissionJournal:
             if not row:
                 self._db.execute("INSERT INTO management_binding VALUES (?)", (encoded,))
 
-    def relocate_management(self, expected, replacement):
+    def relocate_management(self, expected, replacement, *, cluster_targets=None):
         """Offline operator relocation of local programs, never management targets."""
         before = json.dumps(expected, sort_keys=True, allow_nan=False)
         after = json.dumps(replacement, sort_keys=True, allow_nan=False)
         old, new = json.loads(before), json.loads(after)
+        if cluster_targets is not None:
+            # First attachment only: retain the journal's Server/Hub and all
+            # existing training destinations. Never silently replace a cluster.
+            path = Path(new['settings'].get('cluster_config', ''))
+            if ('cluster_config' in old['settings'] or not path.is_absolute() or not path.is_file()
+                    or not isinstance(cluster_targets, dict) or not cluster_targets.get('workers')
+                    or cluster_targets.get('hub') != old.get('hub')):
+                raise ValueError('CONSOLE_CLUSTER_ATTACHMENT_INVALID')
+            new['settings'].pop('cluster_config')
         for field in ("deployment_python", "release_directory"):
             if (field in old["settings"]) != (field in new["settings"]):
                 raise ValueError("CONSOLE_RELOCATION_TARGET_CHANGED")
@@ -413,6 +422,10 @@ class SubmissionJournal:
             if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
                 raise ValueError("CONSOLE_RELOCATION_PATH_INVALID")
         with self._lock, self._db:
+            if cluster_targets is not None:
+                endpoint = self._db.execute('SELECT origin FROM endpoint').fetchone()[0]
+                if cluster_targets.get('server') != endpoint:
+                    raise ValueError('CONSOLE_CLUSTER_ATTACHMENT_TARGET_CHANGED')
             row = self._db.execute("SELECT identity FROM management_binding").fetchone()
             if row is None or row[0] != before:
                 raise ValueError("CONSOLE_RELOCATION_BINDING_CHANGED")

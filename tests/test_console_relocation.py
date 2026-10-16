@@ -66,6 +66,29 @@ class ConsoleRelocationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'PATH_INVALID'):
             self.journal.relocate_management(self.old, self.new)
 
+    def test_first_cluster_attachment_keeps_server_hub_and_history(self):
+        topology = self.root / 'cluster.yaml'
+        topology.write_text('name: existing')
+        self.new['settings']['cluster_config'] = str(topology)
+        targets = {'server': 'http://server:5000', 'hub': 'https://hub:8090',
+                   'workers': [{'worker_id': 'existing-worker'}]}
+        with self.assertRaisesRegex(ValueError, 'TARGET_CHANGED'):
+            self.journal.relocate_management(self.old, self.new)
+        with self.assertRaisesRegex(ValueError, 'TARGET_CHANGED'):
+            self.journal.relocate_management(self.old, self.new,
+                cluster_targets={**targets, 'server': 'http://other:5000'})
+        with self.assertRaisesRegex(ValueError, 'ATTACHMENT_INVALID'):
+            self.journal.relocate_management(self.old, self.new,
+                cluster_targets={**targets, 'hub': 'https://other:8090'})
+        self.journal.bind_management(self.old)
+        self.journal.begin('old-run-001', 'fp', 'Preserved')
+        self.journal.failed('old-run-001', 'FAILED')
+        self.journal.relocate_management(self.old, self.new, cluster_targets=targets)
+        self.journal.bind_management(self.new)
+        self.assertEqual(self.journal.get('old-run-001')['name'], 'Preserved')
+        with self.assertRaisesRegex(ValueError, 'ATTACHMENT_INVALID'):
+            self.journal.relocate_management(self.new, self.new, cluster_targets=targets)
+
     def test_refuses_running_console(self):
         with self.assertRaises(BlockingIOError):
             SubmissionJournal(self.state, 'http://server:5000', recover_interrupted=False)

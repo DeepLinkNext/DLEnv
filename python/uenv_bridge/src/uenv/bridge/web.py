@@ -1653,9 +1653,13 @@ def main(argv=None):
     parser.add_argument("--console-config", type=Path, help="Operator-owned publication/deployment/training settings")
     parser.add_argument("--relocate-console-from", type=Path,
                         help="While Web is stopped and idle, relocate local program paths from this old console config to --console-config, then exit")
+    parser.add_argument('--attach-cluster', action='store_true',
+                        help='With offline relocation, attach the first installer topology after verifying the same Server and Hub')
     parser.add_argument("--listen", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8090)
     args = parser.parse_args(argv)
+    if args.attach_cluster and args.relocate_console_from is None:
+        parser.error('--attach-cluster requires --relocate-console-from')
     if not ipaddress.ip_address(args.listen).is_loopback:
         parser.error(
             "Bind a loopback address; expose remotely through your TLS proxy"
@@ -1671,9 +1675,18 @@ def main(argv=None):
         origin = hub.origin.geturl() if hub is not None else None
         previous = management_identity(load_console_settings(args.relocate_console_from), origin)
         replacement = management_identity(load_console_settings(args.console_config), origin)
+        targets = None
+        if args.attach_cluster:
+            settings = replacement['settings']
+            if 'cluster_config' not in settings:
+                parser.error('--attach-cluster requires cluster_config')
+            targets = _python_operation([settings.get('deployment_python', sys.executable),
+                str(Path(settings['release_directory']) / 'deploy/installer/cluster.py'),
+                '--cluster', settings['cluster_config'], '--action', 'targets'], {}, timeout=30,
+                environment=dict(os.environ))
         journal = SubmissionJournal(args.state_dir, args.endpoint, recover_interrupted=False)
         try:
-            journal.relocate_management(previous, replacement)
+            journal.relocate_management(previous, replacement, cluster_targets=targets)
         finally:
             journal.close()
         print(json.dumps({"relocated": True}))
