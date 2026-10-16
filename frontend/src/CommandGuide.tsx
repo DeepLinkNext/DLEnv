@@ -75,9 +75,7 @@ export function CommandGuide({ initialPurpose = "evaluation", dataset }: {
         {command ? <CopyCommand command={command} />
           : <Notice>{purpose !== "training" ? "当前账号的任务提交尚未开放。" : "本机训练接入尚未开放；可以先准备配置。开放后由一条 CLI 命令完成启动。"}</Notice>}
         <p className="muted">复制命令不会提交任务；在终端执行命令后，可回到运行页查看进度。</p>
-        {purpose === "training" && (localTraining || internalTraining) && <Notice>{internalTraining
-          ? "训练将在已连接的集群上运行，请填写训练节点可访问的模型路径。"
-          : "训练期间保持本地进程和网络在线，可以关闭网页。模型权重与检查点保存在本机。"}</Notice>}
+        {purpose === "training" && internalTraining && <Notice>训练将在已连接的集群上运行，请填写训练节点可访问的模型路径。</Notice>}
     </section>
     <div><a className="btn" href={DOCS_URL} target="_blank" rel="noopener noreferrer">安装与使用说明</a></div>
   </div>;
