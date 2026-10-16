@@ -43,6 +43,24 @@ class ClientSettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError): load_client_settings(server="http://other")
         self.assertEqual(load_client_settings(server="http://other", require_hub=False).server, "http://other")
 
+    def test_training_two_yaml_command_extracts_validation_without_changing_files(self):
+        import yaml
+        self.config.write_text("server: http://server\nhub: http://hub\nmanagement: https://web.example\n")
+        task = {'purpose':'training', 'dataset':{'id':'data','split':'train'}}
+        validation = {**task, 'dataset':{'id':'data','split':'test'}}
+        recipe = {'uenv':{'validation_run':validation,'timeout':900}, 'trainer':{'n_gpus_per_node':1}}
+        task_path, recipe_path = self.root/'train.yaml', self.root/'trainer.yaml'
+        task_path.write_text(yaml.safe_dump(task)); recipe_path.write_text(yaml.safe_dump(recipe))
+        before = (task_path.read_bytes(), recipe_path.read_bytes())
+        with patch('uenv.bridge.management_gateway.ManagementGatewayClient.request', return_value={'id':'training-example'}) as request, redirect_stdout(io.StringIO()):
+            main(['--config',str(self.config),'training','start','--id','training-example',
+                  '--run',str(task_path),'--trainer',str(recipe_path),'--name','my training'])
+        self.assertEqual(request.call_args.args, ('/trainings', {'run':task, 'trainer':{
+            'uenv':{'timeout':900}, 'trainer':{'n_gpus_per_node':1}}, 'mode':'sync',
+            'validation_run':validation, 'name':'my training'}))
+        self.assertEqual(request.call_args.kwargs, {'identifier':'training-example'})
+        self.assertEqual((task_path.read_bytes(),recipe_path.read_bytes()),before)
+
     def test_installed_interpreter_uses_its_own_configuration(self):
         venv = self.root / "nondefault-install/release/venv"
         venv.mkdir(parents=True)
@@ -80,6 +98,8 @@ class ClientSettingsTests(unittest.TestCase):
 
     def test_evaluation_creates_parent_but_never_overwrites_results(self):
         client=Mock()
+        client.submit_prepared.side_effect = lambda chunk: {"batch_id": chunk["batch_id"],
+            "episode_ids": [e["episode_id"] for e in chunk["episodes"]]}
         client.results.return_value=[{'sequence':1,'result':{'episode_id':'episode','run_id':'run','sample_id':'one','dataset':{},'execution_status':'completed','score':{'status':'ok','reward':0}}}]
         prepared={'batch_id':'batch','run_spec':{'run_id':'run'},'episodes':[{'episode_id':'episode','task':{'sample_id':'one','dataset':{}}}]}
         output=self.root/'nested/results.jsonl'
@@ -103,7 +123,10 @@ class ClientSettingsTests(unittest.TestCase):
             episode = submitted[-1]["episodes"][0]
             return [{"sequence": 1, "result": {"episode_id": episode["episode_id"],
                 "dataset":episode["task"]["dataset"],"sample_id":episode["task"]["sample_id"], "run_id": "run", "execution_status": "completed"}}]
-        client = SimpleNamespace(registry=Mock(), submit_prepared=submitted.append, results=results)
+        def submit(chunk):
+            submitted.append(chunk)
+            return {"batch_id": chunk["batch_id"], "episode_ids": [e["episode_id"] for e in chunk["episodes"]]}
+        client = SimpleNamespace(registry=Mock(), submit_prepared=submit, results=results)
         client.iter_results = MethodType(UEnvClient.iter_results, client)
         with patch("uenv.bridge.client.time.monotonic", side_effect=[0, 601, 1202, 1803]), \
              patch("uenv.bridge.client.time.sleep"), redirect_stdout(io.StringIO()):
@@ -265,6 +288,10 @@ class ClientSettingsTests(unittest.TestCase):
              patch("sys.argv", ["evaluate.py", "--directory", str(self.root), "--config", str(self.config)]), \
              patch("uenv.bridge.client.time.monotonic", side_effect=[0, 0, 601]), redirect_stdout(io.StringIO()):
             constructor.return_value.__enter__.return_value = client
+            gateway.return_value.registry = client.registry
+            gateway.return_value.management = client.management
+            gateway.return_value.results = client.results
+            gateway.return_value.run_status = client.run_status
             runpy.run_path(str(ROOT / "examples/scripts/evaluate.py"), run_name="__main__")
         result = json.loads((self.root / "results/evaluation-python.jsonl").read_text())
         self.assertEqual(result["execution_status"], "completed")
@@ -385,3 +412,85 @@ class InstalledClientConfigurationTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
+
+class RpcBudgetTests(unittest.TestCase):
+    def client(self):
+        from uenv.bridge.client import UEnvClient
+        client = UEnvClient.__new__(UEnvClient)
+        client.rpc_timeout = 30
+        client.registry = Mock()
+        client.stub = Mock()
+        return client
+
+    def test_optional_rpc_overrides_only_shorten_each_formal_operation(self):
+        client = self.client()
+        with patch('uenv.bridge.client.encode', side_effect=lambda value, *args: value), \
+             patch('uenv.bridge.client.decode', side_effect=lambda value, *args: value), \
+             patch('uenv.bridge.client.time.monotonic', return_value=0):
+            for override, expected in ((None, 30), (1, 1), (60, 30)):
+                client.stub.SubmitBatch.return_value = {}
+                client.submit_prepared({}, timeout=override)
+                self.assertEqual(client.stub.SubmitBatch.call_args.kwargs['timeout'], expected)
+                client.stub.ReadResults.return_value = []
+                client.results('run', timeout=override)
+                self.assertEqual(client.stub.ReadResults.call_args.kwargs['timeout'], expected)
+                client.cancel_run('run', timeout=override)
+                self.assertEqual(client.stub.CancelRun.call_args.kwargs['timeout'], expected)
+                self.assertEqual(client.rpc_timeout, 30)
+
+    def test_invalid_rpc_overrides_fail_before_wire_or_rpc(self):
+        client = self.client()
+        for invalid in (-1, 0, True, float('nan'), float('inf'), '1'):
+            for method, value in ((client.submit_prepared, {}), (client.results, 'run'), (client.cancel_run, 'run')):
+                with self.subTest(invalid=invalid, method=method.__name__), \
+                     patch('uenv.bridge.client.encode') as encode, self.assertRaises(ValueError):
+                    method(value, timeout=invalid)
+                encode.assert_not_called()
+        self.assertFalse(client.stub.mock_calls)
+
+    def test_submission_override_bounds_existing_capacity_retries_without_ambiguous_retry(self):
+        import grpc
+        class Refused(grpc.RpcError):
+            def __init__(self, code, details):
+                self._code, self._details = code, details
+            def code(self): return self._code
+            def details(self): return self._details
+        client = self.client()
+        now = [0.0]
+        refused = Refused(grpc.StatusCode.RESOURCE_EXHAUSTED, 'SUBMISSION_CAPACITY')
+        client.stub.SubmitBatch.side_effect = refused
+        with patch('uenv.bridge.client.encode', side_effect=lambda value, *args: value), \
+             patch('uenv.bridge.client.time.monotonic', lambda: now[0]), \
+             patch('uenv.bridge.client.time.sleep', lambda delay: now.__setitem__(0, now[0]+delay)), \
+             patch('uenv.bridge.client.random.uniform', side_effect=lambda low, high: low):
+            with self.assertRaises(grpc.RpcError) as caught:
+                client.submit_prepared({}, timeout=.2)
+        self.assertIs(caught.exception, refused)
+        self.assertAlmostEqual(now[0], .2)
+        budgets = [call.kwargs['timeout'] for call in client.stub.SubmitBatch.call_args_list]
+        self.assertGreater(len(budgets), 1)
+        self.assertEqual(budgets, sorted(budgets, reverse=True))
+        self.assertTrue(all(0 < value <= .2 for value in budgets))
+        self.assertEqual(client.rpc_timeout, 30)
+        client.stub.SubmitBatch.reset_mock()
+        ambiguous = Refused(grpc.StatusCode.UNAVAILABLE, 'lost reply')
+        client.stub.SubmitBatch.side_effect = ambiguous
+        with patch('uenv.bridge.client.encode', return_value={}), self.assertRaises(grpc.RpcError):
+            client.submit_prepared({}, timeout=.2)
+        client.stub.SubmitBatch.assert_called_once()
+
+    def test_exhausted_override_during_encoding_does_not_dispatch_any_rpc(self):
+        client = self.client()
+        for method, value in ((client.submit_prepared, {}), (client.results, 'run'), (client.cancel_run, 'run')):
+            now = [0.0]
+            def encode(value, *args):
+                now[0] += 1
+                return value
+            with self.subTest(method=method.__name__), \
+                 patch('uenv.bridge.client.time.monotonic', lambda: now[0]), \
+                 patch('uenv.bridge.client.encode', side_effect=encode), \
+                 self.assertRaisesRegex(TimeoutError, 'before dispatch'):
+                method(value, timeout=.1)
+        self.assertFalse(client.stub.mock_calls)
+        self.assertEqual(client.rpc_timeout, 30)

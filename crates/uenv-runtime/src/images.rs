@@ -38,7 +38,9 @@ fn validate(image: &str) -> Result<()> {
     }
     Ok(())
 }
-fn execution_image<'a>(image: &'a str, registry_image: Option<&'a str>) -> Result<&'a str> {
+/// Validate an immutable source/Registry mapping without engine I/O. Startup
+/// readiness and attempt preparation share this exact validation.
+pub fn execution_image<'a>(image: &'a str, registry_image: Option<&'a str>) -> Result<&'a str> {
     validate(image)?;
     let target = registry_image.unwrap_or(image);
     validate(target)?;

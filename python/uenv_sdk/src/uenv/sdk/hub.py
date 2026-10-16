@@ -13,6 +13,7 @@ import weakref
 from urllib.parse import quote, urlsplit
 
 from . import SchemaRegistry
+from .service_auth import authorization
 from .data_preparation import validate_sample
 from .package_release import verify_release, install_release, _relative, _file_digest
 # Compatibility for the former offline metadata import paths.
@@ -27,6 +28,17 @@ def _refs(manifest):
         if "output_schema" in tool:
             refs += [tool["output_schema"]]
     return list({r["uri"]: r for r in refs}.values())
+
+
+def _check_scope(scope, page):
+    if scope is not None:
+        expected = "sha256:" + hashlib.sha256(canonical_bytes(scope)).hexdigest()
+        if not isinstance(page, dict) or page.get("scope_digest") != expected:
+            raise ValueError("HUB_SCOPE_NOT_SUPPORTED")
+
+
+class ImageStorageQuotaExceeded(ValueError):
+    """The Hub rejected an image before reserving or copying its contents."""
 
 
 class _SampleResponseTooLarge(ValueError):
@@ -76,7 +88,7 @@ class HubClient:
                 method,
                 "/api/v1" + path,
                 body=body,
-                headers=headers or {},
+                headers={**(headers or {}), **authorization(self.origin.geturl())},
             )
             response = conn.getresponse()
             if not 200 <= response.status < 300:
@@ -89,6 +101,8 @@ class HubClient:
                 message = error.get("message", "") if isinstance(error, dict) else ""
                 if path == "/data/samples" and response.status == 422 and message == "SAMPLE_RESPONSE_TOO_LARGE":
                     raise _SampleResponseTooLarge("HUB_HTTP_422: SAMPLE_RESPONSE_TOO_LARGE")
+                if path == "/images/import" and response.status == 422 and message == "WORKSPACE_IMAGE_STORAGE_QUOTA":
+                    raise ImageStorageQuotaExceeded(message)
                 detail = ": " + message if isinstance(message, str) and message else ""
                 raise ValueError(f"HUB_HTTP_{response.status}{detail}")
             return conn, response
@@ -229,8 +243,19 @@ class HubClient:
         }
         return self.publish_data_manifest(manifest)
 
-    def import_image(self, image):
+    def image_storage(self, workspace_id):
+        request = {"workspace_id": workspace_id}
+        self._registry.validate("HubImageStorageQuery", request)
+        result = self._json("/images/storage", request)
+        self._registry.validate("HubImageStorageSnapshot", result)
+        if result["workspace_id"] != workspace_id:
+            raise ValueError("HUB_WORKSPACE_IDENTITY_MISMATCH")
+        return result
+
+    def import_image(self, image, *, storage=None):
         request = {"image": image}
+        if storage is not None:
+            request["storage"] = deepcopy(storage)
         self._registry.validate("HubImageImport", request)
         result = self._json("/images/import", request, timeout=max(self.publication_timeout, 3700))
         self._registry.validate("DatasetImage", result)
@@ -295,12 +320,15 @@ class HubClient:
             raise ValueError("Hub publication identity mismatch")
         return result
 
-    def dataset_directory(self, *, id=None, search="", offset=0, limit=20):
+    def dataset_directory(self, *, id=None, search="", offset=0, limit=20, scope=None):
         query = dict(search=search, offset=offset, limit=limit)
         if id is not None:
             query["id"] = id
+        if scope is not None:
+            query["scope"] = scope
         self._registry.validate("HubDatasetQuery", query)
         result = self._json("/data/versions" if id is not None else "/data/catalog", query)
+        _check_scope(scope, result)
         self._registry.validate("HubDatasetVersionPage" if id is not None else "HubDatasetCatalogPage", result)
         rows = result["versions" if id is not None else "datasets"]
         keys = [row["revision"] if id is not None else row["id"] for row in rows]
@@ -324,14 +352,17 @@ class HubClient:
                     raise ValueError("Invalid Hub publication completeness")
         return result
 
-    def list_datasets(self, *, id=None, search="", offset=0, limit=100):
+    def list_datasets(self, *, id=None, search="", offset=0, limit=100, scope=None):
         """Browse data versions and indexed counts without downloads."""
         query = dict(search=search, offset=offset, limit=limit)
         if id is not None:
             query["id"] = id
         registry = self._registry
+        if scope is not None:
+            query["scope"] = scope
         registry.validate("HubDatasetQuery", query)
         page = self._json("/data/list", query)
+        _check_scope(scope, page)
         registry.validate("HubDatasetPage", page)
         if len(page["datasets"]) > limit:
             raise ValueError("Invalid Hub dataset page")
@@ -355,13 +386,16 @@ class HubClient:
             raise ValueError("Hub package archive identity mismatch")
         return result
 
-    def package_catalog(self, *, role=None, search="", offset=0, limit=100):
+    def package_catalog(self, *, role=None, search="", offset=0, limit=100, scope=None):
         """One row per package; no version is implicitly selected or enabled."""
         query = dict(search=search, offset=offset, limit=limit)
         if role is not None:
             query["role"] = role
+        if scope is not None:
+            query["scope"] = scope
         self._registry.validate("HubPackageListQuery", query)
         page = self._json("/packages/catalog", query)
+        _check_scope(scope, page)
         self._registry.validate("HubPackageCatalogPage", page)
         rows = page["packages"]
         if len(rows) > limit or len({row["id"] for row in rows}) != len(rows):
@@ -370,14 +404,17 @@ class HubClient:
             raise ValueError("Invalid Hub package catalog cursor")
         return page
 
-    def list_packages(self, *, role=None, search="", offset=0, limit=100):
+    def list_packages(self, *, role=None, search="", offset=0, limit=100, scope=None):
         """Discover immutable code releases using their declared role, not ID prefixes."""
         from .package_loader import package_role
         query = {"search": search, "offset": offset, "limit": limit}
         if role is not None:
             query["role"] = role
+        if scope is not None:
+            query["scope"] = scope
         self._registry.validate("HubPackageListQuery", query)
         page = self._json("/packages/list", query)
+        _check_scope(scope, page)
         self._registry.validate("HubReleasePage", page)
         identities = set()
         for manifest in page["releases"]:
@@ -408,11 +445,14 @@ class HubClient:
             self._download({"package": resolved, "artifact": reference}, path)
             return {"component": resolved, "files": read_source_archive(path)}
 
-    def list_releases(self, kind, id, *, offset=0, limit=100):
+    def list_releases(self, kind, id, *, offset=0, limit=100, scope=None):
         query = dict(kind=kind, id=id, offset=offset, limit=limit)
         registry = self._registry
+        if scope is not None:
+            query["scope"] = scope
         registry.validate("HubReleaseQuery", query)
         page = self._json("/releases/list", query)
+        _check_scope(scope, page)
         registry.validate("HubReleasePage", page)
         if len(page["releases"]) > limit:
             raise ValueError("Invalid Hub release page")

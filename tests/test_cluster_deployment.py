@@ -52,6 +52,160 @@ class ClusterTests(unittest.TestCase):
         path.write_text(yaml.safe_dump(raw or self.raw), encoding="utf-8")
         return load_cluster(path, ROOT)
 
+    def test_systemd_slice_is_node_scoped_and_transported(self):
+        raw = deepcopy(self.raw)
+        raw["tls"]["mode"] = "disabled"
+        raw["hosts"]["server"]["systemd_slice"] = "benchmark.slice"
+        cluster = self.load(raw)
+        node = next(n for n in cluster.nodes if n.name == "server")
+        self.assertEqual(node.systemd_slice, "benchmark.slice")
+        self.assertIsNone(next(n for n in cluster.nodes if n.name == "hub").systemd_slice)
+        archive = self.folder / "slice-release.tar.gz"
+        archive.write_bytes(b"test archive")
+        client = Mock()
+        client.run.return_value = cluster_entry.file_digest(archive)
+        cluster_entry.upload_node(client, node, "/stage", cluster, archive, self.folder)
+        info = json.loads((self.folder / "node.json").read_text())
+        self.assertEqual(info["systemd_slice"], "benchmark.slice")
+
+    def test_registry_auth_paths_are_node_scoped_and_transported_without_bytes(self):
+        raw = deepcopy(self.raw)
+        raw["tls"]["mode"] = "disabled"
+        auth = {"docker_config": '/data/registry client/100% "literal"',
+                "podman_auth_file": "/data/podman/auth.json"}
+        raw["hosts"]["worker-1"]["registry_auth"] = auth
+        cluster = self.load(raw)
+        node = next(n for n in cluster.nodes if n.name == "worker-1")
+        self.assertEqual(node.registry_auth, auth)
+        self.assertEqual(next(n for n in cluster.nodes if n.name == "worker-2").registry_auth, {})
+        archive = self.folder / "auth-release.tar.gz"
+        archive.write_bytes(b"test archive")
+        client = Mock()
+        client.run.return_value = cluster_entry.file_digest(archive)
+        cluster_entry.upload_node(client, node, "/stage", cluster, archive, self.folder)
+        info = json.loads((self.folder / "node.json").read_text())
+        self.assertEqual(info["registry_auth"], auth)
+        self.assertFalse(any("registry client" in str(c.args) or "auth.json" in str(c.args)
+                             for c in client.upload.call_args_list))
+
+    def test_registry_auth_rejects_inline_values_unknown_keys_and_unsafe_paths(self):
+        bad = (None, "secret", {"auth": "inline-secret"}, {"docker_config": "relative"},
+               {"docker_config": "/data/../root"}, {"podman_auth_file": 1},
+               {"docker_config": "/data/auth\nEnvironment=SECRET=x"},
+               {"docker_config": "/data/auth\0"}, {"docker_config": "/data/auth\t"})
+        for value in bad:
+            raw = deepcopy(self.raw)
+            raw["hosts"]["worker-1"]["registry_auth"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "registry_auth"):
+                self.load(raw)
+
+    def test_registry_auth_units_quote_paths_and_do_not_change_other_roles_or_defaults(self):
+        auth = {"docker_config": '/data/client 100% "quote" \\ $literal',
+                "podman_auth_file": "/data/auth.json"}
+        settings = {"name": "auth-test", "roles": ["hub", "server", "worker"], "registry_auth": auth}
+        with patch.object(deploy, "control_resources", return_value={}):
+            units = deploy.render_units(self.folder, ROOT, self.folder, settings, {})
+            expected = 'Environment=' + json.dumps('DOCKER_CONFIG=' + auth['docker_config'].replace('%', '%%'))
+            self.assertIn(expected + "\n", units["uenv-auth-test-worker.service"])
+            self.assertIn('Environment="REGISTRY_AUTH_FILE=/data/auth.json"\n', units["uenv-auth-test-worker.service"])
+            for role in ("hub", "server"):
+                self.assertNotIn("DOCKER_CONFIG", units[f"uenv-auth-test-{role}.service"])
+                self.assertNotIn("REGISTRY_AUTH_FILE", units[f"uenv-auth-test-{role}.service"])
+            del settings["registry_auth"]
+            default = deploy.render_units(self.folder, ROOT, self.folder, settings, {})
+            self.assertTrue(all("DOCKER_CONFIG" not in text and "REGISTRY_AUTH_FILE" not in text for text in default.values()))
+
+    def test_registry_auth_probe_and_worker_check_override_inherited_client_paths(self):
+        auth = {"docker_config": "/data/test client/100%", "podman_auth_file": "/data/test/auth.json"}
+        generation = self.folder / "auth-generation"
+        generation.mkdir()
+        settings = {"name": "auth-test", "registry_auth": auth}
+        inherited = {"DOCKER_CONFIG": "/unrelated/client", "REGISTRY_AUTH_FILE": "/unrelated/auth.json"}
+        with patch.dict(os.environ, inherited), \
+             patch.object(deploy, "load_configurations", return_value=({"worker": {"runtime": {"session_directory": "state/worker/sessions"}}}, {})), \
+             patch.object(deploy, "probe_configuration", return_value="{}"), \
+             patch.object(deploy, "control_resources", return_value={}), \
+             patch.object(deploy, "run", return_value=Mock(stdout="{}")) as run:
+            deploy.prepare_worker(self.folder, ROOT, generation, settings)
+            command = run.call_args.args[0]
+            self.assertIn("--setenv=DOCKER_CONFIG="+auth['docker_config'], command)
+            self.assertIn("--setenv=REGISTRY_AUTH_FILE="+auth['podman_auth_file'], command)
+            state = {"settings": settings, "active": {"generation": str(generation)}}
+            env = deploy.role_environment(self.folder, state, "worker")
+            self.assertEqual(env['DOCKER_CONFIG'], auth['docker_config'])
+            self.assertEqual(env['REGISTRY_AUTH_FILE'], auth['podman_auth_file'])
+            self.assertEqual(deploy.role_environment(self.folder, state, "server")['DOCKER_CONFIG'], inherited['DOCKER_CONFIG'])
+            state['units'] = {'worker': 'owned-worker.service'}
+            state['active']['release'] = str(ROOT)
+            worker = {'worker': {'worker_id': 'owned-worker', 'endpoint': 'http://127.0.0.1:19110'}}
+            with patch.object(deploy, 'active', return_value=True), \
+                 patch.object(deploy, 'content', side_effect=[worker, {'components': []}]):
+                deploy.check_roles(self.folder, state, ['worker'])
+            health_env = run.call_args.kwargs['env']
+            self.assertEqual(health_env['DOCKER_CONFIG'], auth['docker_config'])
+            self.assertEqual(health_env['REGISTRY_AUTH_FILE'], auth['podman_auth_file'])
+
+    def test_installed_registry_auth_cannot_silently_change(self):
+        self.execute_fixture()
+        raw = yaml.safe_load((self.folder / "custom-topology.yaml").read_text())
+        raw["hosts"]["compute"]["registry_auth"] = {"docker_config": "/data/isolated-client"}
+        with self.assertRaisesRegex(ValueError, "registry_auth.*installation setting"):
+            self.execute_fixture(raw=raw)
+
+    def test_systemd_slice_rejects_paths_and_unit_directive_injection(self):
+        for value in (None, 1, "", "/benchmark.slice", "../benchmark.slice",
+                      "benchmark.service", "a.slice\nMemoryMax=infinity", "a.slice\0", "a"*250+".slice"):
+            raw = deepcopy(self.raw)
+            raw["hosts"]["server"]["systemd_slice"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "systemd_slice"):
+                self.load(raw)
+
+    def test_installed_systemd_slice_cannot_silently_change(self):
+        self.execute_fixture()
+        raw = yaml.safe_load((self.folder / "custom-topology.yaml").read_text())
+        raw["hosts"]["server"]["systemd_slice"] = "benchmark.slice"
+        with self.assertRaisesRegex(ValueError, "systemd_slice.*installation setting"):
+            self.execute_fixture(raw=raw)
+
+    def test_all_role_units_use_the_declared_slice_and_default_is_unchanged(self):
+        settings = {"name": "slice-test", "roles": ["hub", "server", "worker"],
+                    "systemd_slice": "benchmark.slice"}
+        with patch.object(deploy, "control_resources", return_value={}):
+            units = deploy.render_units(self.folder, ROOT, self.folder, settings, {})
+            self.assertEqual(len(units), 3)
+            for text in units.values():
+                self.assertEqual(text.count("\nSlice=benchmark.slice\n"), 1)
+            del settings["systemd_slice"]
+            default = deploy.render_units(self.folder, ROOT, self.folder, settings, {})
+            self.assertTrue(all("\nSlice=" not in text for text in default.values()))
+
+    def test_worker_runtime_probe_uses_the_same_node_slice(self):
+        for selected_slice in (None, "benchmark.slice"):
+            generation = self.folder / (selected_slice or "default")
+            generation.mkdir()
+            settings = {"name": "slice-test"}
+            if selected_slice:
+                settings["systemd_slice"] = selected_slice
+            with patch.object(deploy, "load_configurations", return_value=({"worker": {
+                    "runtime": {"session_directory": "state/worker/sessions"}}}, {})), \
+                 patch.object(deploy, "probe_configuration", return_value="{}"), \
+                 patch.object(deploy, "control_resources", return_value={}), \
+                 patch.object(deploy, "run", return_value=Mock(stdout="{}")) as run:
+                deploy.prepare_worker(self.folder, ROOT, generation, settings)
+            command = run.call_args.args[0]
+            if selected_slice:
+                self.assertEqual(command[command.index("--slice")+1], selected_slice)
+            else:
+                self.assertNotIn("--slice", command)
+
+    def test_external_service_overrides_remain_rejected(self):
+        unit = "uenv-test-server.service"
+        result = Mock(stdout="FragmentPath="+str(deploy.UNIT_DIRECTORY/unit)+
+                      "\nDropInPaths=/run/systemd/system/uenv-test-.service.d/isolation.conf\n")
+        with patch.object(deploy.subprocess, "run", return_value=result), \
+             self.assertRaisesRegex(ValueError, "external unit or override"):
+            deploy.check_unit_origin(unit)
+
     def test_explicit_staging_directory_keeps_realpath_check(self):
         raw = deepcopy(self.raw)
         raw['hosts']['server']['staging_directory'] = '/data/yanziyi/staging'
@@ -266,7 +420,8 @@ class ClusterTests(unittest.TestCase):
         node = cluster.nodes[0]
         directory = self.folder / "node-config"
         directory.mkdir()
-        (directory / "node.json").write_text(json.dumps({"endpoints": {"server": cluster.endpoint("server")}, "client": {role: cluster.endpoint(role) for role in ("server", "hub")}, "publish_client_command": False}))
+        auth = {"docker_config": "/data/formal-client", "podman_auth_file": "/data/formal-auth.json"}
+        (directory / "node.json").write_text(json.dumps({"endpoints": {"server": cluster.endpoint("server")}, "client": {role: cluster.endpoint(role) for role in ("server", "hub")}, "publish_client_command": False, "systemd_slice": "benchmark.slice", "registry_auth": auth}))
         command = cluster_entry.node_command(node, "/stage", cluster, plan=True)
         args = command[2:]
         args[args.index("--prefix") + 1] = str(self.folder / "installed")
@@ -281,6 +436,8 @@ class ClusterTests(unittest.TestCase):
             installer_cli.main(args)
         preflight.assert_called_once()
         self.assertIs(preflight.call_args.args[2]["publish_client_command"], False)
+        self.assertEqual(preflight.call_args.args[2]["systemd_slice"], "benchmark.slice")
+        self.assertEqual(preflight.call_args.args[2]["registry_auth"], auth)
 
     def test_invalid_topologies_fail_before_remote_operations(self):
         bad = []

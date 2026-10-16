@@ -1,24 +1,15 @@
 # VeRL 原生训练接入
 
-正式默认配方随 Bridge wheel 交付。先导出可编辑的运行配置（目标目录必须不存在）：
-
-```bash
-python -m uenv.bridge.integrations.verl.configuration --output ./training-config
-```
-
-后续修改导出的模型、资源与输入路径；正式训练不读取 `examples/`。
-
 
 从 VeRL 的训练入口启动，UEnv 作为 AgentLoop 插件执行任务。VeRL 管理模型、优化器、训练批次、检查点与权重同步；Bridge 使用现有 `UEnvClient`、`TrainingSampleBuilder`、`VerlAdapter` 返回真实 token、logprob、奖励和轨迹引用。
 
 ## 配置与入口
 
-- `verl_sync.yaml`：同步训练的完整配置。
-- `verl_async.yaml`：全异步训练的完整配置，包含独立的训练与采样资源设置。
-- `agent-loop.yaml`：由 VeRL 加载的具名 UEnv AgentLoop 注册列表。
+- [`training-config/verl_sync.yaml`](../../training-config/verl_sync.yaml)：同步训练的完整配置。
+- [`training-config/verl_async.yaml`](../../training-config/verl_async.yaml)：全异步训练的完整配置，包含独立的训练与采样资源设置。
 - `train.yaml`：用户的 UEnv 任务配置，参照[强化学习训练](../../docs/user/03-配置与运行任务/3.4-使用VeRL训练.md)。
 
-两份训练配置相互独立，只需修改和使用所选的一份。`agent-loop.yaml` 是插件注册文件，通常无需修改。
+仓库和发行包根目录已经提供这两份文件，无需先导出。两份训练配置相互独立，只需修改和使用所选的一份。UEnv 采样插件的注册配置由 Bridge 包自动提供，无需导出或维护额外文件。
 
 当前原生配方接受 PlainAgent、文本消息与 `max_generations: 1`。无工具行为不变；配置工具时，使用模型对应的 `actor_rollout_ref.rollout.multi_turn.format: qwen3_coder` 解析同一次真实生成中的调用，再由 Worker 校验和执行。截断或未闭合的工具输出不执行。工具结果可以作为最终产物，但不替换生成 token/logprob。尚不接受多轮生成或多模态输入。
 
@@ -34,8 +25,11 @@ python -m uenv.bridge.integrations.verl.setup --source ./verl-source
 python -m uenv.bridge.integrations.verl.setup --source ./verl-source --check
 uenv training prepare --run train.yaml --output training-input
 python -m verl.trainer.main_ppo --config-path "$PWD/training-config" --config-name verl_sync \
-  actor_rollout_ref.model.path=/absolute/path/to/model
+  actor_rollout_ref.model.path=/absolute/path/to/model \
+  actor_rollout_ref.rollout.agent.agent_loop_config_path="$(python -m uenv.bridge.integrations.verl.configuration --agent-loop-path)"
 ```
+
+从仓库或发行包根目录执行上述命令。先编辑 `training-config/` 中所选文件的模型、资源与输入路径；启动命令自动查询当前 Python 环境中的注册文件，多机节点使用相同的 Bridge 安装路径。
 
 `train.yaml` 的 `model.model_id` 同样填写该模型目录。准备命令保存 `training-input/train.yaml` 和标准样本，VeRL 使用这份已解析的任务配置；修改任务 YAML 后重新准备。网关地址由 AgentLoop 执行任务时写入请求，用户在 `uenv.listen_host`、`uenv.advertise_host` 和 `uenv.tls` 中配置可达地址及证书。远程 UEnv Worker 要能访问每台 AgentLoop 所在机器；多机 Ray 使用各节点可访问的模型、任务文件和输出目录。
 
@@ -44,7 +38,8 @@ python -m verl.trainer.main_ppo --config-path "$PWD/training-config" --config-na
 ```bash
 python -m verl.experimental.fully_async_policy.fully_async_main \
   --config-path "$PWD/training-config" --config-name verl_async \
-  actor_rollout_ref.model.path=/absolute/path/to/model
+  actor_rollout_ref.model.path=/absolute/path/to/model \
+  actor_rollout_ref.rollout.agent.agent_loop_config_path="$(python -m uenv.bridge.integrations.verl.configuration --agent-loop-path)"
 ```
 
 同步配置使用一张训练 GPU；全异步示例为训练和采样各分配一张，设备与批次需要按实际资源调整。VeRL 决定每轮批次及尾批处理，准备完整数据不等于每轮必然使用最后不足一批的样本。

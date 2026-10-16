@@ -74,8 +74,10 @@ class WebBridgeTests(unittest.IsolatedAsyncioTestCase):
             "/api/runs/run-a/results?after_sequence=8&limit=2"
         )
         self.client.results.assert_called_once_with("run-a", after_sequence=8, limit=2)
-        await self.http.post("/api/runs/run-a/cancel",  json={})
-        self.client.cancel_run.assert_called_once_with("run-a")
+        response = await self.http.post("/api/runs/run-a/cancel",  json={})
+        self.assertEqual(response.status, 200)
+        self.client.management.stop.assert_called_once_with("run", "run-a")
+        self.client.cancel_run.assert_not_called()
         result = {"episode_id": "e1"}
         response = await self.http.post(
             "/api/trajectory",  json={"result": result}

@@ -1,6 +1,6 @@
 from .repository import prepare_repository
+from .command_output import run_captured as _run_test
 import re
-from pathlib import Path
 
 import time
 import json
@@ -12,12 +12,12 @@ def _answer(request, scorer):
     values = []
     for part in request.final_answer:
         if part["kind"] == "text":
-            values.append(part["text"])
+            values.append(part["text"].encode("utf-8"))
         elif part["kind"] == "artifact":
-            values.append(scorer.read_artifact(part["artifact"]).decode())
+            values.append(scorer.read_artifact(part["artifact"]))
         else:
             raise ValueError("TEST_EXECUTION_EXPECTS_TEXT_SUBMISSION")
-    return "\n".join(values)
+    return b"\n".join(values)
 
 
 def _error(code, report):
@@ -38,21 +38,32 @@ def _run_swe(request, scorer, sandbox, parser):
     if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base):
         raise ValueError("REPOSITORY_REQUIRES_EXACT_COMMIT")
     cwd = plan["cwd"]
-    git = ["git", "-c", "safe.directory=" + cwd, "-c", "core.hooksPath=/dev/null"]
+    # Hydra parameterizes its official test IDs with absolute image paths.
+    # Execute the same checkout at its declared image path through the SDK
+    # binding, rather than rewriting expected IDs or grading aliases.
+    image_cwd = "/testbed" if getattr(request.task.input, 'repo', None) == "swesmith/facebookresearch__hydra.0f03eb60" else cwd
+    git = ["git", "-c", "safe.directory=" + image_cwd, "-c", "core.hooksPath=/dev/null"]
     logs = []
     deadline = time.monotonic() + plan["timeout_ms"] / 1000
 
-    def run(argv):
+    def run(argv, *, test_output=False):
         remaining = int((deadline - time.monotonic()) * 1000)
         if remaining <= 0:
             raise TimeoutError("SCORER_TIMEOUT")
-        result = sandbox.run(argv, remaining, cwd=cwd)
+        execution_argv = argv
+        if image_cwd != cwd:
+            execution_argv = ["bash", "-c", 'cd -- "$1" || exit; shift; exec "$@"',
+                              "uenv-swe-image-cwd", image_cwd, *argv]
+        result = _run_test(sandbox, execution_argv, remaining, cwd)
         logs.append(
             {
                 "argv": argv,
+                "cwd": image_cwd,
                 "exit_code": result["exit_code"],
                 "stdout": result["stdout"].decode(errors="replace"),
                 "stderr": result["stderr"].decode(errors="replace"),
+                **({"timed_out": True} if result.get("timed_out") else {}),
+                **({"error_code": result["error_code"]} if result.get("error_code") else {}),
             }
         )
         return result
@@ -60,30 +71,28 @@ def _run_swe(request, scorer, sandbox, parser):
     official = private.get("test_patch") is None
     if official:
         try:
-            base = scoring_base(base, git, run)
+            base = scoring_base(base, git, run, repo=getattr(request.task.input, "repo", None))
         except ValueError as error:
             return _error(str(error), logs)
         if (
             run(git + ["reset", "--hard", base])["exit_code"]
-            or run(git + ["clean", "-fd"])["exit_code"]
+            or run(git + ["clean", "-fd", "-e", "*.egg-info"])["exit_code"]
         ):
             return _error("TEST_EXECUTION_REPOSITORY_RESET_FAILED", logs)
         # This is a fresh scorer workspace, never the agent's working tree.
-        # Preserve ignored image build dependencies and editable-install metadata,
-        # as prepare_repository does; deleting egg-info leaves stale user egg-links
+        # Preserve ignored image build dependencies and explicitly exclude editable
+        # metadata, which is not ignored by every repository. Deleting egg-info
+        # leaves stale user egg-links
         # that make the next install fail against the read-only /testbed package.
         # Official scoring restores the parent that still contains hidden tests.
         # Its checkout has changed, so reapply the public setup for that tree.
-        for argv in request.task.input.setup_argv:
-            if run(argv)["exit_code"]:
-                return _error("TEST_EXECUTION_REPOSITORY_SETUP_FAILED", logs)
     patch = _answer(request, scorer)
     # Text responses can end at EOS without a final LF. This is the package's
     # explicit transport normalization, not patch repair; retain the original answer.
-    if patch and not patch.endswith('\n'):
-        patch += '\n'
+    if patch and not patch.endswith(b'\n'):
+        patch += b'\n'
     candidate = "/workspace/.uenv-candidate.patch"
-    sandbox.write_file(candidate, patch.encode())
+    sandbox.write_file(candidate, patch)
     if patch.strip() and run(git + ["apply", "--", str(candidate)])["exit_code"]:
         return {
             "status": "ok",
@@ -92,17 +101,24 @@ def _run_swe(request, scorer, sandbox, parser):
             "tests_passed": 0,
             "report": {"reason": "candidate_patch_rejected", "commands": logs},
         }
+    if official:
+        for argv in request.task.input.setup_argv:
+            if run(argv)["exit_code"]:
+                return _error("TEST_EXECUTION_REPOSITORY_SETUP_FAILED", logs)
     for argv in plan["setup_argv"]:
         if run(argv)["exit_code"]:
             return _error("TEST_EXECUTION_SETUP_FAILED", logs)
     if official:
-        from .official import profile
-        repository_profile = profile(request.task.input.model_dump()["repo"])
-        tracked = run(git + ["ls-tree", "-r", "--name-only", "-z", base])
+        from .official import restored_test_paths
+        tracked = run(git + ["ls-tree", "-r", "--name-only", "-z", base], test_output=True)
         if tracked["exit_code"]:
             return _error("SWE_SMITH_TEST_TREE_UNAVAILABLE", logs)
         paths = [p for p in tracked["stdout"].decode().split("\0") if p]
-        tests = [p for p in paths if repository_profile._is_test_path(str(Path(p).parent), Path(p).name)]
+        try:
+            tests = restored_test_paths(request.task.input.repo, paths,
+                                        [*private["fail_to_pass"], *private["pass_to_pass"]])
+        except ValueError as error:
+            return _error(str(error), logs)
         for start in range(0, len(tests), 128):
             literals = [":(literal)" + p for p in tests[start:start + 128]]
             if run(git + ["checkout", base, "--", *literals])["exit_code"]:
@@ -115,7 +131,23 @@ def _run_swe(request, scorer, sandbox, parser):
     for argv in plan.get("pre_test_argv", []):
         if run(argv)["exit_code"]:
             return _error("TEST_EXECUTION_PRE_TEST_FAILED", logs)
-    test = run(plan["test_argv"])
+    test = run(plan["test_argv"], test_output=True)
+    if test.get("timed_out"):
+        if test.get("error_code") == "PROCESS_TIMEOUT":
+            # Only the original test command's process deadline is a failed
+            # candidate. Setup and platform/outer deadlines retain error semantics.
+            # Do not grade a partial log as a complete successful test run.
+            return {
+                "status": "ok",
+                "success": False,
+                "tests_run": 0,
+                "tests_passed": 0,
+                "report": {"reason": "candidate_test_timeout",
+                           "test_run_complete": False,
+                           "test_counts_available": False,
+                           "commands": logs},
+            }
+        return _error("SCORER_TIMEOUT", logs)
     output = (
         test["stdout"].decode(errors="replace")
         + "\n"
@@ -134,7 +166,8 @@ def _run_swe(request, scorer, sandbox, parser):
         "success": grade["success"],
         "tests_run": grade["tests_run"],
         "tests_passed": grade["tests_passed"],
-        "report": {"per_test": grade["per_test"], "commands": logs},
+        "report": {"tests_run": grade["tests_run"], "tests_passed": grade["tests_passed"],
+                   "per_test": grade["per_test"], "commands": logs},
     }
 
 
@@ -142,28 +175,50 @@ class SweSmithScorer(Scorer):
     def score(self, request: ScoreInput) -> ScoreResult:
         workspace = self.workspace
         prepare_repository(request.task, workspace, self.copy_artifact)
+        if request.task.input.repo == "swesmith/facebookresearch__hydra.0f03eb60":
+            from pathlib import PurePosixPath
+            source = str(PurePosixPath(request.task.input.workspace_path).relative_to('/workspace'))
+            workspace.configure_bindings([{"source": source, "destination": "/testbed"}])
         report = _run_swe(request, self, workspace, "django" if request.task.input.repo.strip().lower() == "django/django" else "pytest")
-        if report["status"] != "ok":
-            raise RpcError(report["error"]["code"])
         workspace.write_file("score-report.json", json.dumps(report["report"]).encode())
         evidence = workspace.export_file("score-report.json", media_type="application/json")
+        if report["status"] != "ok":
+            raise RpcError(report["error"]["code"], diagnostic_ref=evidence)
         passed = report["success"]
         return ScoreResult(passed, [{"name": "resolved", "value": float(passed), "unit": "ratio", "direction": "higher"}],
                            float(passed), evidence=[evidence])
 
 
-def scoring_base(base, git, run):
-    """只接受官方隐藏测试移除提交，返回经 Git 解析的完整父提交。"""
+def scoring_base(base, git, run, *, repo=None):
+    """Restore hidden tests without ever discarding the task's bug commit."""
     message = run(git + ["show", "-s", "--format=%s", base])
     parent = run(git + ["rev-parse", base + "^"])
     changes = run(git + ["diff-tree", "--no-commit-id", "--name-status", "-r", base])
     if any(result["exit_code"] for result in (message, parent, changes)):
         raise ValueError("SWE_SMITH_TEST_COMMIT_UNAVAILABLE")
-    if message["stdout"].decode().strip() != "Remove F2P Tests":
+    marker = message["stdout"].decode().strip()
+    entries = changes["stdout"].decode().splitlines()
+    if marker == "Remove F2P Tests":
+        if any(not line.startswith("D\t") for line in entries):
+            raise ValueError("SWE_SMITH_UNEXPECTED_TASK_COMMIT")
+        resolved = parent["stdout"].decode().strip()
+    elif marker == "Bug Patch" and repo == "swesmith/markedjs__marked.dbf29d91":
+        # This pinned JavaScript profile leaves tests in the public task tree.
+        # Its parent is clean source: scoring there would silently erase the
+        # bug. Accept only source modifications and keep this exact bug commit.
+        from pathlib import PurePosixPath
+        from .official import profile
+        repository = profile(repo)
+        if not entries or any(not line.startswith("M\t") or repository._is_test_path(
+                str(PurePosixPath(line[2:]).parent), PurePosixPath(line[2:]).name)
+                for line in entries):
+            raise ValueError("SWE_SMITH_UNEXPECTED_TASK_COMMIT")
+        commit = run(git + ["rev-parse", "--verify", base + "^{commit}"])
+        if commit["exit_code"]:
+            raise ValueError("SWE_SMITH_TEST_COMMIT_UNAVAILABLE")
+        resolved = commit["stdout"].decode().strip()
+    else:
         raise ValueError("SWE_SMITH_UNEXPECTED_TASK_COMMIT")
-    if any(not line.startswith("D\t") for line in changes["stdout"].decode().splitlines()):
-        raise ValueError("SWE_SMITH_UNEXPECTED_TASK_COMMIT")
-    resolved = parent["stdout"].decode().strip()
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", resolved):
         raise ValueError("SWE_SMITH_INVALID_TEST_COMMIT")
     return resolved

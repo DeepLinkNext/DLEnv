@@ -16,7 +16,7 @@ CLI、Python 客户端和浏览器共用 UEnvClient；不存在任务专用启�
 
 run.yaml 和 SDK 传入的 RunSpec 是同一份配置。标准化样本每行包含 task 和可选 private_data。
 原始样本先由数据集包的 DatasetAdapter 准备；Bridge 不实现数据集评分或特殊调度。
-训练器负责模型服务与权重更新，原生 VeRL 入口和配置在 examples/verl/；VeRL 专用接入实现在 integrations/verl/，公共数据准备由 training_data.py 和 uenv training prepare 提供，使用现有 Bridge 提交、轨迹校验与转换路径。
+训练器负责模型服务与权重更新，可编辑的 VeRL 配置在仓库及发行包根目录 training-config/，原生入口说明在 examples/verl/；VeRL 专用接入实现在 integrations/verl/，公共数据准备由 training_data.py 和 uenv training prepare 提供，使用现有 Bridge 提交、轨迹校验与转换路径。
 
 评测批量输出仍使用同一客户端：
 

@@ -39,9 +39,9 @@ def write_checksums(root):
     )
 
 
-def _deployment_configuration(name):
+def _editable_configuration(name):
     path = PurePosixPath(name)
-    return path.parent == PurePosixPath("deploy/config") and path.suffix == ".yaml"
+    return path.parent in {PurePosixPath("deploy/config"), PurePosixPath("training-config")} and path.suffix == ".yaml"
 
 
 def read_checksums(root):
@@ -67,10 +67,10 @@ def read_checksums(root):
 
 
 def verify_checksums(root, *, allow_config_edits=False):
-    """Verify release bytes, optionally accepting editable deployment YAML.
+    """Verify release bytes, optionally accepting editable deployment and training YAML.
 
     Packaging remains strict. Installation accepts changed or additional YAML
-    directly in deploy/config; missing shipped files and unsafe paths still fail.
+    directly in deploy/config or training-config; missing shipped files and unsafe paths still fail.
     Configuration consumers remain responsible for schema and content validation.
     """
     root = Path(root)
@@ -78,10 +78,10 @@ def verify_checksums(root, *, allow_config_edits=False):
     actual = payload_files(root)
     missing = expected.keys() - actual.keys()
     unexpected = actual.keys() - expected.keys()
-    if missing or any(not (allow_config_edits and _deployment_configuration(name)) for name in unexpected):
+    if missing or any(not (allow_config_edits and _editable_configuration(name)) for name in unexpected):
         raise ValueError("Release file set does not match SHA256SUMS")
     for name, path in actual.items():
-        if allow_config_edits and _deployment_configuration(name):
+        if allow_config_edits and _editable_configuration(name):
             continue
         if file_digest(path) != expected[name]:
             raise ValueError(f"Release integrity mismatch: {name}")

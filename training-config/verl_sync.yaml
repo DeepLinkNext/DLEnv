@@ -1,0 +1,104 @@
+# 同步训练完整配置；填写模型路径及训练资源。
+defaults:
+  - ppo_trainer
+  - _self_
+
+hydra:
+  searchpath: [pkg://verl.trainer.config]
+
+data:
+  continuous_token: {enable: false, model_family: auto}
+  apply_chat_template_kwargs: {}  # Model template options; native token-record format remains fixed.
+  train_files: [./training-input/samples.jsonl]
+  val_files: [./validation-input/samples.jsonl]  # Prepare disjoint held-out samples; native VeRL requires a nonempty loader.
+  train_batch_size: 8
+  drop_last: true  # false retains the final partial batch; requires VeRL tail-batch support.
+  max_prompt_length: 2048
+  max_response_length: 1024
+  seed: 1
+  custom_cls:
+    path: pkg://uenv.bridge.integrations.verl.dataset
+    name: UEnvDataset
+
+actor_rollout_ref:
+  model:
+    path: ???  # Model directory accessible on every VeRL GPU node.
+    lora_rank: 0  # 0 keeps full-parameter training; positive values select native PEFT LoRA.
+    lora_alpha: 16
+    target_modules: [q_proj, k_proj, v_proj, o_proj]  # For LoRA, select projections supported by both engines.
+  actor:
+    strategy: fsdp  # Select fsdp2 explicitly in a validated FSDP2 environment.
+    fsdp_config:
+      model_dtype: bfloat16  # Native VeRL FSDP parameter dtype.
+      param_offload: true  # Restore parameters to GPU after native rollout weight synchronization.
+      optimizer_offload: false  # Enable only with a CPU-memory budget for optimizer states.
+      offload_policy: false  # FSDP2 CPU offload policy; validate framework and host-memory capacity.
+    ppo_mini_batch_size: 8
+    ppo_micro_batch_size_per_gpu: 1
+    checkpoint:
+      save_lora_only: false  # Native adapter-only model state; optimizer and RNG remain saved.
+    use_kl_loss: false
+    entropy_coeff: 0.0
+    optim:
+      lr: 1.0e-6
+  rollout:
+    name: vllm
+    load_format: safetensors  # Native vLLM model loader.
+    layered_summon: true  # Bound FSDP rollout weight gathering to each layer.
+    mode: async  # Model serving mode; the trainer remains synchronous.
+    n: 4
+    temperature: 1.0
+    top_p: 1.0
+    top_k: -1
+    calculate_log_probs: true
+    multi_turn:
+      enable: false  # Enable with data.continuous_token for OpenHands; UEnv executes the tools.
+      format: hermes  # Native tool-response parser; use qwen3_coder for Qwen XML tools.
+    log_prob_micro_batch_size_per_gpu: 1
+    tensor_model_parallel_size: 1
+    gpu_memory_utilization: 0.35
+    enforce_eager: true
+    max_num_seqs: 1024  # Bound concurrent sequences for large models after sizing KV and state caches.
+    val_kwargs:
+      temperature: 1.0
+      top_p: 1.0
+      top_k: -1
+    agent:
+      num_workers: 1
+      default_agent_loop: uenv
+      agent_loop_config_path: null  # Bridge resolves its installed package resource.
+  ref:
+    log_prob_micro_batch_size_per_gpu: 1
+
+algorithm:
+  adv_estimator: grpo
+  use_kl_in_reward: false
+
+trainer:
+  use_v1: false  # Preserve the installed VeRL 0.9 worker path.
+  del_local_ckpt_after_load: false  # Retain local checkpoint evidence after loading.
+  use_legacy_worker_impl: disable  # Forward the actual parameter version to each rollout.
+  nnodes: 1
+  n_gpus_per_node: 1
+  total_epochs: 1
+  total_training_steps: null  # Set a step budget for a bounded training experiment.
+  resume_mode: auto
+  resume_from_path: null  # Explicit native checkpoint path when resume_mode is resume_path.
+  max_actor_ckpt_to_keep: 2
+  max_critic_ckpt_to_keep: 2
+  val_before_train: false
+  test_freq: -1
+  save_freq: 10
+  logger: [console]
+  project_name: uenv
+  experiment_name: native-sync
+  default_local_dir: ./results/verl-checkpoints
+
+uenv:
+  run_spec_path: ./training-input/train.yaml  # Resolved task configuration from uenv training prepare.
+  client_config: null  # null uses the installed UEnv client configuration.
+  output_dir: ./results/uenv-training  # Shared directory when VeRL runs on multiple nodes.
+  timeout: 900
+  listen_host: 127.0.0.1  # For remote/container Workers use a reachable address and TLS.
+  advertise_host: 127.0.0.1
+  tls: null  # Remote gateway: {cert: /path/server.crt, key: /path/server.key}

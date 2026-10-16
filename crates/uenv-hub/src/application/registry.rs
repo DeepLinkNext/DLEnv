@@ -26,6 +26,7 @@ use uenv_contracts::ContractSchema;
 pub struct Registry {
     pool: SqlitePool,
     pub files: BlobStore,
+    _storage_access: uenv_common::storage::StorageAccess,
     image_imports: Arc<Mutex<BTreeMap<String, Weak<Mutex<()>>>>>,
     image_import_slots: Arc<Semaphore>,
 }
@@ -50,6 +51,9 @@ impl Registry {
                     .checked_add(limit as i64)
                     .ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?
             );
+        }
+        if let Some(scope) = query.get("scope") {
+            page["scope_digest"] = json!(digest(scope)?);
         }
         contract("HubPackageCatalogPage", &page)?;
         Ok(page)
@@ -92,6 +96,9 @@ impl Registry {
                     .ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?
             );
         }
+        if let Some(scope) = query.get("scope") {
+            page["scope_digest"] = json!(digest(scope)?);
+        }
         contract(
             if versions {
                 "HubDatasetVersionPage"
@@ -119,6 +126,9 @@ impl Registry {
                     .ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?
             );
         }
+        if let Some(scope) = query.get("scope") {
+            page["scope_digest"] = json!(digest(scope)?);
+        }
         contract("HubReleasePage", &page)?;
         Ok(page)
     }
@@ -138,6 +148,9 @@ impl Registry {
                     .ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?
             );
         }
+        if let Some(scope) = query.get("scope") {
+            page["scope_digest"] = json!(digest(scope)?);
+        }
         Ok(page)
     }
     pub async fn list_releases(&self, query: &Value) -> Result<Value> {
@@ -152,6 +165,7 @@ impl Registry {
             id,
             offset,
             limit + 1,
+            query.get("scope"),
         )
         .await?;
         let more = releases.len() > limit as usize;
@@ -164,10 +178,17 @@ impl Registry {
                     .ok_or_else(|| invalid("INVALID_PAGE_OFFSET"))?
             );
         }
+        if let Some(scope) = query.get("scope") {
+            response["scope_digest"] = json!(digest(scope)?);
+        }
         Ok(response)
     }
     pub async fn open(store: &SqliteStore, root: &Path) -> Result<Self> {
+        let access = uenv_common::storage::StorageAccess::service(root)
+            .map_err(|e| invalid(e.to_string()))?;
+        crate::infrastructure::image_storage::bind(store.pool(), &access).await?;
         Ok(Self {
+            _storage_access: access,
             pool: store.pool().clone(),
             files: BlobStore::open(root)?,
             image_imports: Arc::new(Mutex::new(BTreeMap::new())),
@@ -204,9 +225,55 @@ impl Registry {
             .acquire()
             .await
             .map_err(|_| invalid("IMAGE_IMPORT_CLOSED"))?;
+        if let Some(policy) = request.get("storage") {
+            let saved = repository::image(&self.pool, image, &config.platform).await?;
+            let inspect = saved
+                .as_ref()
+                .and_then(|v| v["registry_image"].as_str())
+                .unwrap_or(image);
+            let size = match crate::infrastructure::images::content_bytes(inspect).await {
+                Ok(size) => size,
+                // Reuse mirror's recovery path when an operator/Registry has
+                // removed content but the original receipt still exists.
+                Err(_) if inspect != image => {
+                    crate::infrastructure::images::content_bytes(image).await?
+                }
+                Err(error) => return Err(error),
+            };
+            crate::infrastructure::image_storage::reserve(
+                &self.pool,
+                policy,
+                image,
+                &config.platform,
+                &crate::infrastructure::images::reference(config, image)?,
+                size,
+                crate::domain::models::now() as u64 * 1000,
+            )
+            .await?;
+        }
         let result = crate::infrastructure::images::mirror(config, image).await?;
         contract("DatasetImage", &result)?;
-        repository::store_image(&self.pool, image, &config.platform, &result).await
+        let result = repository::store_image(
+            &self.pool,
+            image,
+            &config.platform,
+            &result,
+            request.get("storage").is_some(),
+        )
+        .await?;
+        if let Some(policy) = request.get("storage") {
+            sqlx::query("UPDATE image_storage SET state='ready' WHERE workspace_id=? AND image=? AND platform=?").bind(policy["workspace_id"].as_str().unwrap()).bind(image).bind(&config.platform).execute(&self.pool).await?;
+        }
+        Ok(result)
+    }
+
+    pub async fn image_storage(&self, query: &Value) -> Result<Value> {
+        crate::infrastructure::image_storage::snapshot(
+            &self.pool,
+            query,
+            crate::domain::models::now() as u64 * 1000,
+        )
+        .await
     }
 
     pub async fn record_upload(&self, hash: &str, size: u64) -> Result<()> {

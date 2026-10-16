@@ -11,11 +11,13 @@ service RunManagementService {
   rpc RequestStop(ManagedQuery) returns (ManagedRecord);
   rpc Claim(ManagementClaim) returns (ManagementLease);
   rpc Observe(ManagementObservation) returns (ManagedRecord);
+  rpc BeginTrainingAttempt(TrainingAttemptRequest) returns (ManagedRecord);
+  rpc WorkspaceQuota(WorkspaceQuotaRequest) returns (WorkspaceQuotaSnapshot);
   rpc ListCatalog(RunCatalogQuery) returns (RunCatalogPage);
 }
 
 message ManagedRunRegistration {
-  option (message_rule) = "{\"description\":\"【功能：运行管理】冻结受管批次元数据；执行配置仍由 SubmitBatch 接纳\",\"additionalProperties\":false}";
+  option (message_rule) = "{\"description\":\"【功能：运行管理】冻结受管批次元数据；执行配置仍由 SubmitBatch 接纳\",\"additionalProperties\":false,\"dependentRequired\":{\"workspace_id\":[\"submitted_by\"],\"submitted_by\":[\"workspace_id\"]}}";
   optional string run_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】现有 Run 身份\",\"minLength\":1,\"maxLength\":256}"];
   optional string name = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】用户显示名称\",\"maxLength\":200}"];
   optional string purpose = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】运行用途\",\"enum\":[\"evaluation\",\"trajectory_collection\",\"training\"]}"];
@@ -23,10 +25,28 @@ message ManagedRunRegistration {
   repeated DatasetRef datasets = 5 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】已准备样本中的固定数据身份\",\"maxItems\":1000}"];
   optional int64 planned_episodes = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】准备后的完整样本数\",\"minimum\":0}"];
   optional string training_id = 7 [(field_rule) = "{\"description\":\"【功能：运行管理】所属训练；独立 Run 省略\",\"minLength\":1,\"maxLength\":256}"];
+  optional string workspace_id = 8 [(field_rule) = "{\"description\":\"【功能：平台权限】由可信管理网关注入的工作空间身份；内部历史记录省略\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
+  optional string submitted_by = 9 [(field_rule) = "{\"description\":\"【功能：平台权限】由可信管理网关注入的提交人身份；内部历史记录省略\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
+  optional string training_attempt_id = 12 [(field_rule) = "{\"description\":\"【功能：平台运行控制】training_attempt_id\",\"minLength\":1,\"maxLength\":256}"];
+}
+
+message RunEpisodeIdentity {
+  option (message_rule) = "{\"description\":\"【功能：结果观察】已准备 episode 的公开身份，不含输入、评分材料或文件引用\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：结果观察】固定 episode 身份\",\"minLength\":1,\"maxLength\":256}"];
+  optional string sample_id = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：结果观察】固定样本身份\",\"minLength\":1,\"maxLength\":256}"];
+  optional DatasetRef dataset = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：结果观察】固定数据分区\"}"];
+}
+
+message RunObservationPlan {
+  option (message_rule) = "{\"description\":\"【功能：结果观察】Web 从原提交窗口投影的只读结果身份清单，不可作为执行请求\",\"additionalProperties\":false}";
+  optional ManagedRunRegistration registration = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：结果观察】与 Server 核对的原始运行登记\"}"];
+  repeated RunEpisodeIdentity episodes = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：结果观察】结果身份及完整性校验清单\",\"minItems\":1}"];
+  optional bool scoring_enabled = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：结果观察】是否要求每个 episode 有有效评分\"}"];
+  optional int64 total_timeout_ms = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：结果观察】原任务预算，用于首次提交观察等待上限\",\"minimum\":1}"];
 }
 
 message TrainingRegistration {
-  option (message_rule) = "{\"description\":\"【功能：运行管理】训练登记不包含 Ray 实现或秘密配置\",\"additionalProperties\":false}";
+  option (message_rule) = "{\"description\":\"【功能：运行管理】训练登记不包含 Ray 实现或秘密配置\",\"additionalProperties\":false,\"dependentRequired\":{\"workspace_id\":[\"submitted_by\"],\"submitted_by\":[\"workspace_id\"]}}";
   optional string training_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】稳定训练身份\",\"minLength\":1,\"maxLength\":256}"];
   optional string name = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】显示名称\",\"maxLength\":200}"];
   optional string mode = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】训练模式\",\"enum\":[\"sync\",\"async\"]}"];
@@ -36,18 +56,23 @@ message TrainingRegistration {
   optional string backend_id = 7 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】实际后端作业身份\",\"minLength\":1,\"maxLength\":256}"];
   optional int64 total_steps = 8 [(field_rule) = "{\"description\":\"【功能：运行管理】明确配置的目标步数\",\"minimum\":1}"];
   optional int64 submitted_at_ms = 9 [(field_rule) = "{\"description\":\"【功能：运行管理】原始提交时间；历史未知时省略\",\"minimum\":0}"];
+  optional string workspace_id = 10 [(field_rule) = "{\"description\":\"【功能：平台权限】由可信管理网关注入的工作空间身份；内部历史记录省略\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
+  optional string submitted_by = 11 [(field_rule) = "{\"description\":\"【功能：平台权限】由可信管理网关注入的提交人身份；内部历史记录省略\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
+  optional string execution = 12 [(field_rule) = "{\"description\":\"【功能：平台运行控制】execution\",\"enum\":[\"local\",\"ray\"]}"];
 }
 
 message ManagedQuery {
   option (message_rule) = "{\"description\":\"【功能：运行管理】管理记录身份\",\"additionalProperties\":false}";
   optional string kind = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】记录种类\",\"enum\":[\"run\",\"training\"]}"];
   optional string id = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】稳定身份\",\"minLength\":1,\"maxLength\":256}"];
+  optional string expected_training_attempt_id = 3 [(field_rule) = "{\"description\":\"【功能：运行管理】停止训练时原子核对的执行尝试；查询省略\",\"minLength\":1,\"maxLength\":256}"];
 }
 
 message ManagementClaim {
   option (message_rule) = "{\"description\":\"【功能：运行管理】领取或续租单个推进/观测所有权\",\"additionalProperties\":false}";
   optional ManagedQuery target = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】目标\"}"];
   optional string owner = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】进程唯一身份\",\"minLength\":1,\"maxLength\":256}"];
+  optional string training_attempt_id = 3 [(field_rule) = "{\"description\":\"【功能：平台运行控制】training_attempt_id\",\"minLength\":1,\"maxLength\":256}"];
 }
 
 message ManagementLease {
@@ -77,6 +102,7 @@ message ManagementObservation {
   optional int64 finished_at_ms = 8 [(field_rule) = "{\"description\":\"【功能：运行管理】真实后端结束时间\",\"minimum\":0}"];
   optional bool outputs_complete = 9 [(field_rule) = "{\"description\":\"【功能：运行管理】输出同步完成\"}"];
   optional bool sampling_cancelled = 10 [(field_rule) = "{\"description\":\"【功能：运行管理】训练后端确认关联采样取消完毕\"}"];
+  optional string training_attempt_id = 11 [(field_rule) = "{\"description\":\"【功能：平台运行控制】training_attempt_id\",\"minLength\":1,\"maxLength\":256}"];
 }
 
 message ManagedRecord {
@@ -88,6 +114,8 @@ message ManagedRecord {
   optional bool stop_requested = 5 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】持久化停止意图\"}"];
   optional ManagementObservation observation = 6 [(field_rule) = "{\"description\":\"【功能：运行管理】最后接纳的观测\"}"];
   optional int64 observed_at_ms = 7 [(field_rule) = "{\"description\":\"【功能：运行管理】Server 收到观测的时间\",\"minimum\":0}"];
+  optional string current_attempt_id = 8 [(field_rule) = "{\"description\":\"【功能：平台运行控制】current_attempt_id\",\"minLength\":1,\"maxLength\":256}"];
+  repeated TrainingAttemptRecord attempts = 9 [(field_rule) = "{\"description\":\"【功能：平台运行控制】attempts\"}"];
 }
 
 message RunCatalogQuery {
@@ -99,6 +127,7 @@ message RunCatalogQuery {
   optional string state = 5 [(field_rule) = "{\"description\":\"【功能：运行管理】统一执行状态过滤\",\"enum\":[\"preparing\",\"queued\",\"dispatched\",\"running\",\"cancel_requested\",\"completed\",\"failed\",\"cancelled\",\"timeout\",\"unknown\"]}"];
   optional string sort = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】稳定排序\",\"enum\":[\"newest\",\"oldest\",\"name\"]}"];
   optional string training_id = 7 [(field_rule) = "{\"description\":\"【功能：运行管理】仅某训练的采样记录\",\"minLength\":1,\"maxLength\":256}"];
+  optional string workspace_id = 8 [(field_rule) = "{\"description\":\"【功能：平台权限】由可信管理网关注入的工作空间身份；内部历史记录省略\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
 }
 
 message RunResultSummary {
@@ -130,4 +159,74 @@ message RunCatalogPage {
   repeated RunCatalogItem items = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】当前页\"}"];
   optional int64 total = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】过滤后总数\",\"minimum\":0}"];
   optional int64 next_offset = 3 [(field_rule) = "{\"description\":\"【功能：运行管理】下一页位置\",\"minimum\":0}"];
+  optional string workspace_id = 4 [(field_rule) = "{\"description\":\"【功能：平台权限】服务端确认已在过滤、计数与分页前应用的工作空间范围\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
+}
+
+message ModelSessionDescriptor {
+  option (message_rule) = "{\"description\":\"【功能：本机模型通道】一条主动出站连接的身份；断线不重放推理\",\"additionalProperties\":false}";
+  optional string session_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：本机模型通道】Web 分配的连接身份\",\"minLength\":1,\"maxLength\":128}"];
+  optional string endpoint = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：本机模型通道】仅平台 Worker 调用的模型入口\",\"minLength\":1,\"maxLength\":2048}"];
+  optional int64 generation = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：本机模型通道】连接代次；重连保持原会话身份\",\"minimum\":1}"];
+}
+
+message ModelSessionRequest {
+  option (message_rule) = "{\"description\":\"【功能：本机模型通道】原模型请求的传输信封，不修改采样参数\",\"additionalProperties\":false}";
+  optional string request_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：本机模型通道】通道内唯一请求身份\",\"minLength\":1,\"maxLength\":128}"];
+  optional string generation_id = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：本机模型通道】原 Worker generation_id\",\"maxLength\":512}"];
+  optional bytes payload = 3 [(json_value) = true, (required) = true, (field_rule) = "{\"description\":\"【功能：本机模型通道】原 OpenAI 兼容请求\",\"type\":\"object\"}"];
+}
+
+message ModelSessionResponse {
+  option (message_rule) = "{\"description\":\"【功能：本机模型通道】与请求对应的原模型响应\",\"additionalProperties\":false}";
+  optional string request_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：本机模型通道】对应请求身份\",\"minLength\":1,\"maxLength\":128}"];
+  optional int32 status = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：本机模型通道】本机模型 HTTP 状态\",\"minimum\":200,\"maximum\":599}"];
+  optional bytes payload = 3 [(json_value) = true, (required) = true, (field_rule) = "{\"description\":\"【功能：本机模型通道】原模型响应或错误\",\"type\":\"object\"}"];
+}
+
+message TrainingAttemptRequest {
+  option (message_rule) = "{\"description\":\"【功能：平台运行控制】TrainingAttemptRequest\",\"additionalProperties\":false}";
+  optional string training_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】training_id\",\"minLength\":1,\"maxLength\":256}"];
+  optional string attempt_id = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】attempt_id\",\"minLength\":1,\"maxLength\":256}"];
+  optional string previous_attempt_id = 3 [(field_rule) = "{\"description\":\"【功能：平台运行控制】previous_attempt_id\",\"minLength\":1,\"maxLength\":256}"];
+  optional string fingerprint = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】fingerprint\",\"pattern\":\"^[a-f0-9]{64}$\"}"];
+  optional string checkpoint_path = 5 [(field_rule) = "{\"description\":\"【功能：平台运行控制】checkpoint_path\",\"minLength\":1,\"maxLength\":4096}"];
+  optional int64 checkpoint_step = 6 [(field_rule) = "{\"description\":\"【功能：平台运行控制】checkpoint_step\",\"minimum\":0}"];
+}
+
+message TrainingAttemptRecord {
+  option (message_rule) = "{\"description\":\"【功能：平台运行控制】TrainingAttemptRecord\",\"additionalProperties\":false}";
+  optional TrainingAttemptRequest request = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】request\"}"];
+  optional int64 created_at_ms = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】created_at_ms\",\"minimum\":0}"];
+  optional ManagementObservation observation = 3 [(field_rule) = "{\"description\":\"【功能：平台运行控制】observation\"}"];
+}
+
+message WorkspaceQuotaPolicy {
+  option (message_rule) = "{\"description\":\"【功能：平台运行控制】WorkspaceQuotaPolicy\",\"additionalProperties\":false}";
+  optional int64 max_pending_runs = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】max_pending_runs\",\"minimum\":1}"];
+  optional int64 max_queued_episodes = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】max_queued_episodes\",\"minimum\":1}"];
+  optional int64 max_running_episodes = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】max_running_episodes\",\"minimum\":1}"];
+  optional int64 max_preparing_episodes = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】max_preparing_episodes\",\"minimum\":1}"];
+  optional int64 max_upload_bytes = 5 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】max_upload_bytes\",\"minimum\":1}"];
+  optional int64 max_stored_bytes = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】max_stored_bytes\",\"minimum\":1}"];
+  optional int64 max_transfers = 7 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】max_transfers\",\"minimum\":1}"];
+  optional int64 max_result_bytes = 8 [(field_rule) = "{\"description\":\"【功能：存储管理】max_result_bytes\",\"minimum\":1}"];
+  optional int64 max_image_bytes = 9 [(field_rule) = "{\"description\":\"【功能：存储管理】max_image_bytes\",\"minimum\":1}"];
+  optional int64 result_retention_days = 10 [(field_rule) = "{\"description\":\"【功能：存储管理】result_retention_days\",\"minimum\":1}"];
+  optional int64 image_retention_days = 11 [(field_rule) = "{\"description\":\"【功能：存储管理】image_retention_days\",\"minimum\":1}"];
+}
+
+message WorkspaceQuotaRequest {
+  option (message_rule) = "{\"description\":\"【功能：平台运行控制】WorkspaceQuotaRequest\",\"additionalProperties\":false}";
+  optional string workspace_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】workspace_id\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
+  optional WorkspaceQuotaPolicy policy = 2 [(field_rule) = "{\"description\":\"【功能：平台运行控制】policy\"}"];
+}
+
+message WorkspaceQuotaSnapshot {
+  option (message_rule) = "{\"description\":\"【功能：平台运行控制】WorkspaceQuotaSnapshot\",\"additionalProperties\":false}";
+  optional string workspace_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】workspace_id\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
+  optional WorkspaceQuotaPolicy policy = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】policy\"}"];
+  optional int64 pending_runs = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】pending_runs\",\"minimum\":0}"];
+  optional int64 queued_episodes = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】queued_episodes\",\"minimum\":0}"];
+  optional int64 running_episodes = 5 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】running_episodes\",\"minimum\":0}"];
+  optional int64 result_charged_bytes = 6 [(field_rule) = "{\"description\":\"【功能：存储管理】result_charged_bytes\",\"minimum\":0}"];
 }

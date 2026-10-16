@@ -105,7 +105,7 @@ class ReleaseVerification(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "source"
             root.mkdir()
-            for name in ("scripts", "deploy", "examples", "packages/datasets", "packages/tools"):
+            for name in ("scripts", "deploy", "examples", "training-config", "packages/datasets", "packages/tools"):
                 shutil.copytree(ROOT / name, root / name,
                                 ignore=shutil.ignore_patterns("build", "dist", "*.egg-info", "__pycache__"))
             for name in ("python/uenv_sdk", "python/uenv_worker", "python/uenv_bridge", "packages/agents/openhands"):
@@ -153,6 +153,10 @@ class ReleaseVerification(unittest.TestCase):
                 for name in ("docs/development/operational_entrypoints.md",
                              "deploy/systemd/uenv-web.service", "deploy/systemd/uenv-registry.service"):
                     self.assertEqual(files[name].read_bytes(), (ROOT / name).read_bytes())
+                for mode in ("sync", "async"):
+                    name = f"training-config/verl_{mode}.yaml"
+                    self.assertEqual(files[name].read_bytes(), (ROOT / name).read_bytes())
+                self.assertNotIn("training-config/agent-loop.yaml", files)
                 # Compare the clean snapshot, not caches left by earlier tests.
                 for source in (root / "examples/tutorial_qa").rglob("*"):
                     if source.is_file():
@@ -318,10 +322,29 @@ class ReleaseVerification(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "file set"):
                 verify_checksums(root, allow_config_edits=True)
 
+    def test_training_files_can_be_edited_but_not_removed_before_install(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "training-config"
+            config.mkdir()
+            for mode in ("sync", "async"):
+                (config / f"verl_{mode}.yaml").write_bytes(
+                    (ROOT / "training-config" / f"verl_{mode}.yaml").read_bytes())
+            write_checksums(root)
+            trainer = config / "verl_sync.yaml"
+            trainer.write_text(trainer.read_text() + "\n# user model and GPU settings\n")
+            verify_checksums(root, allow_config_edits=True)
+            with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+                verify_checksums(root)
+            trainer.unlink()
+            with self.assertRaisesRegex(ValueError, "file set"):
+                verify_checksums(root, allow_config_edits=True)
+
     def test_editable_yaml_does_not_exempt_programs_or_other_directories(self):
         names = ["install.sh", "deploy/installer/cli.py", "bin/uenv-worker",
                  "wheels/sdk.whl", "runtime/rootfs.tar.gz", "defaults/plain/manifest.json",
                  "deploy/config/helper.py", "deploy/config/nested/worker.yaml",
+                 "training-config/helper.py", "training-config/nested/verl_sync.yaml",
                  "deploy/unsupported/worker.yaml", "platform.json"]
         for name in names:
             for change in ("modified", "added"):

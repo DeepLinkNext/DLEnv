@@ -27,7 +27,7 @@ fn original_image_installed_scorer_executes_original_verifier() {
         .open(
             &case["plan"]["backend"],
             Some(&case["runtime"]),
-            case["plan"]["scoring_internet_access"].as_bool().unwrap(),
+            case["plan"]["internet_access"].as_bool().unwrap(),
             budget,
         )
         .unwrap();

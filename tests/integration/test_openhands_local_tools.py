@@ -411,6 +411,93 @@ class OpenHandsLocalTools(unittest.TestCase):
                     integration.close()
                     asyncio.run(host.freeze())
 
+    def test_mixed_invalid_calls_preserve_one_assistant_message(self):
+        from copy import deepcopy
+        from uenv.sdk import SchemaRegistry
+        from uenv.worker.tool_host import ToolHost
+        from uenv.worker.agent_context import WorkerAgentContext
+        from uenv_openhands_agent.agent import OpenHandsIntegration
+        from uenv_openhands_agent import tools as native_tools
+
+        for invalid_position in range(3):
+            with self.subTest(invalid_position=invalid_position), tempfile.TemporaryDirectory() as directory:
+                identity = {"id": "agents/openhands", "version": "1.0.8", "digest": "sha256:" + "1" * 64}
+                selected = {"terminal": native_tools.terminal, "task_tracker": native_tools.task_tracker,
+                            "finish": native_tools.finish}
+                bindings = [{"name": name, "implementation": {**identity, "id": identity["id"] + "/tools/" + name},
+                             "native_agent": identity, "execution_scope": definition.execution_scope,
+                             "required_capabilities": [], "config": {"schema_ref": "uenv://schemas/vnext/EmptyConfig", "data": {}}}
+                            for name, definition in selected.items()]
+                generations, admitted, completed = [], [], []
+                original_calls = []
+
+                class Peer:
+                    def request(self, method, value):
+                        if method == "step.begin":
+                            admitted.append(deepcopy(value))
+                            return {"call": deepcopy(value)}
+                        assert method == "step.complete", method
+                        completed.append(deepcopy(value))
+                        return deepcopy(value)
+
+                class Context(WorkerAgentContext):
+                    async def generate(self, messages):
+                        index = len(generations)
+                        generations.append(deepcopy(messages))
+                        if index == 0:
+                            proposals = [("terminal", {"command": "printf first > first.txt", "timeout": 5}),
+                                         ("terminal", {"command": "printf second > second.txt", "timeout": 5})]
+                            proposals.insert(invalid_position, ("task_tracker", {
+                                "command": "plan", "task_list": '[{"title":"repair", "status":"in_progress", "todo"}]'}))
+                        else:
+                            assert index == 1, "Invalid call must not break the next generation"
+                            proposals = [("finish", {"message": "done"})]
+                        calls = []
+                        for position, (name, arguments) in enumerate(proposals):
+                            binding = next(b for b in bindings if b["name"] == name)
+                            calls.append({"tool_call_id": f"call-{index}-{position}", "generation_id": f"gen-{index}",
+                                          "name": name, "arguments": arguments, "implementation": binding["implementation"],
+                                          "timeout_ms": 10000})
+                        if index == 0:
+                            original_calls.extend(deepcopy(calls))
+                        event = {"generation_id": f"gen-{index}", "model_id": "test-model", "source": "real", "messages": messages,
+                                 "response": [], "tool_calls": calls, "finish_reason": "tool_calls", "duration_ms": 1,
+                                 "output_token_count": 1, "output_token_ids": [42], "input_token_ids": [1, 2],
+                                 "output_logprobs": [-0.5], "loss_mask": [1], "parameter_version": 7}
+                        SchemaRegistry.bundled().validate("GenerationEvent", event)
+                        return event
+
+                host = ToolHost(SchemaRegistry.bundled())
+                context = Context(Peer(), SchemaRegistry.bundled(), bindings, execute_tool=host.execute)
+                integration = OpenHandsIntegration(context, bindings,
+                    {b["implementation"]["id"]: selected[b["name"]].native_factory for b in bindings},
+                    {}, directory, "test-model")
+                definitions = integration.tool_definitions()
+                host.prepare(bindings, {b["implementation"]["id"]: definitions[b["name"]] for b in bindings},
+                             {b["name"]: SimpleNamespace(config={}, environment=None) for b in bindings}, identity)
+                try:
+                    answer = asyncio.run(integration.run_async({"content": [{"kind": "text", "text": "Handle invalid planning arguments."}],
+                                                               "terminated": False, "episode_truncated": False}))
+                    self.assertEqual(answer, [{"kind": "text", "text": "done"}])
+                    self.assertEqual(len(generations), 2)
+                    assistant = [m for m in generations[1] if m.get("tool_calls")]
+                    self.assertEqual(len(assistant), 1)
+                    self.assertEqual(assistant[0]["tool_calls"], original_calls)
+                    invalid_id = f"call-0-{invalid_position}"
+                    feedback = [m for m in generations[1] if m.get("tool_call_id") == invalid_id]
+                    self.assertEqual(len(feedback), 1)
+                    self.assertEqual(feedback[0]["role"], "tool")
+                    self.assertTrue(feedback[0]["content"])
+                    self.assertEqual([c["name"] for c in admitted], ["terminal", "terminal", "finish"])
+                    self.assertEqual(len(completed), 3)
+                    self.assertEqual(Path(directory, "first.txt").read_text(), "first")
+                    self.assertEqual(Path(directory, "second.txt").read_text(), "second")
+                    self.assertIsNone(integration.failure)
+                    self.assertIsNone(context._tool_failure)
+                finally:
+                    integration.close()
+                    asyncio.run(host.freeze())
+
     def test_partial_initialization_closes_unregistered_native_executors(self):
         from uenv_openhands_agent.agent import OpenHandsAgent
         from uenv.sdk.errors import RpcError

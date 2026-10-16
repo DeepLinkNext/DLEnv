@@ -64,6 +64,14 @@ impl RunManagementApplication {
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
             .observe_management(value, now)
     }
+    pub fn workspace_quota(&self, value: &Value) -> Result<Value> {
+        self.schema.validate("WorkspaceQuotaRequest",value)?;
+        self.repository.lock().map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?.workspace_quota(value)
+    }
+    pub fn begin_training_attempt(&self, value: &Value, now: u64) -> Result<Value> {
+        self.schema.validate("TrainingAttemptRequest",value)?;
+        self.repository.lock().map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?.begin_training_attempt(value,now)
+    }
     pub fn catalog(&self, value: &Value, now: u64) -> Result<Value> {
         self.schema.validate("RunCatalogQuery", value)?;
         let result = self

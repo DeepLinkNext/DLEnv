@@ -331,7 +331,7 @@ class PublicationEntrypointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             component = Path(temporary) / "code.json"
             component.write_text(json.dumps({"id": "datasets/demo"}))
-            settings = SimpleNamespace(hub="http://hub:19120")
+            settings = SimpleNamespace(hub="http://hub:19120", platform=False)
             with patch("uenv.bridge.commands.load_client_settings", return_value=settings), \
                  patch("uenv.sdk.hub.HubClient") as hub, \
                  patch("uenv.sdk.data_publication.publish_prepared_directory", return_value=[]) as publish, \
@@ -346,7 +346,7 @@ class PublicationEntrypointTests(unittest.TestCase):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as temporary:
             component = Path(temporary) / "code.json"; component.write_text("{}")
-            with patch("uenv.bridge.commands.load_client_settings", return_value=SimpleNamespace(hub="http://hub:19120")), \
+            with patch("uenv.bridge.commands.load_client_settings", return_value=SimpleNamespace(hub="http://hub:19120", platform=False)), \
                  patch("uenv.sdk.hub.HubClient") as hub, \
                  patch("uenv.sdk.data_publication.prepare_dataset_directory", return_value=["0"]) as prepare, \
                  patch("uenv.sdk.data_publication.publish_prepared_directory") as publish, \
@@ -397,7 +397,7 @@ class PublicationEntrypointTests(unittest.TestCase):
     def test_training_status_and_stop_use_the_same_management_endpoint(self):
         from uenv.bridge.commands import main
         from types import SimpleNamespace
-        settings = SimpleNamespace(management="http://gateway:8090", management_token_file=None)
+        settings = SimpleNamespace(management="http://gateway:8090", management_token_file=None, platform=False)
         with patch("uenv.bridge.commands.load_client_settings", return_value=settings), \
              patch("uenv.bridge.management_gateway.ManagementGatewayClient") as manager, \
              redirect_stdout(io.StringIO()):

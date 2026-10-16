@@ -497,3 +497,76 @@ fn legacy_deployment_drain_flag_does_not_override_worker_heartbeat() {
     assert_eq!(repo.workers().unwrap()[0]["draining"], false);
     assert!(reserve(&mut repo, "e-0", now + 1).is_some());
 }
+
+#[test]
+fn workspace_queue_is_transactional_and_dispatch_is_fair() {
+    use uenv_server::domain::run_management::RunManagementRepository;
+    let tmp=tempfile::tempdir().unwrap();
+    let mut repo=EpisodeRepository::open(&tmp.path().join("quota.db"),100).unwrap();
+    let policy=json!({"max_pending_runs":10,"max_queued_episodes":2,"max_running_episodes":3,"max_preparing_episodes":3,"max_upload_bytes":1000,"max_stored_bytes":10000,"max_transfers":2});
+    let mut saved_plan=Value::Null;
+    for (space,count) in [("a",3),("b",1)] {
+        repo.workspace_quota(&json!({"workspace_id":space,"policy":policy})).unwrap();
+        let mut batch=fixture("batch_request");
+        batch["batch_id"]=json!(format!("batch-{space}")); batch["run_spec"]["run_id"]=json!(format!("run-{space}"));
+        let template=batch["episodes"][0].clone();
+        batch["episodes"]=json!((0..count).map(|i| { let mut e=template.clone(); e["batch_id"]=batch["batch_id"].clone();e["episode_id"]=json!(format!("{space}-{i}"));e["request_id"]=json!(format!("{space}-{i}"));e["sample_index"]=json!(i);e }).collect::<Vec<_>>());
+        let registration=json!({"run_id":batch["run_spec"]["run_id"],"name":"","purpose":batch["run_spec"]["purpose"],"planned_episodes":count,"dataset_package":batch["run_spec"]["dataset_package"],"datasets":[template["task"]["dataset"]],"workspace_id":space,"submitted_by":"user"});
+        repo.register_managed("run",&registration,1).unwrap();
+        let resolve=|e:&Value,run:&Value| { let mut p=fixture("execution_plan"); p["run_id"]=run["run_id"].clone();p["episode_id"]=e["episode_id"].clone();p["backend"]["resources"]=resources(1.0,12);p.as_object_mut().unwrap().remove("plan_digest");p["plan_digest"]=json!(uenv_contracts::digest(&p).unwrap());Ok(p) };
+        if space=="a" {
+            assert_eq!(repo.submit(&batch,&schema(),&resolve).unwrap_err().code,"WORKSPACE_QUEUE_QUOTA");
+            assert_eq!(repo.workspace_quota(&json!({"workspace_id":space})).unwrap()["queued_episodes"],0);
+            let mut larger=policy.clone();larger["max_queued_episodes"]=json!(4);
+            repo.workspace_quota(&json!({"workspace_id":space,"policy":larger})).unwrap();
+        }
+        let receipt=repo.submit(&batch,&schema(),&resolve).unwrap();
+        assert_eq!(repo.submit(&batch,&schema(),&resolve).unwrap(),receipt);
+        saved_plan=resolve(&batch["episodes"][0],&batch["run_spec"]).unwrap();
+    }
+    let mut w=worker(&saved_plan,"shared",2);w["resource_capacity"]=resources(16.0,32);
+    w["resource_capacity"]["disk_bytes"]=json!(30000000000u64);
+    w["resource_capacity"]["process_limit"]=json!(4096);
+    repo.register_worker(&w).unwrap();repo.heartbeat_worker(&hb("shared",2),1).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded,1,2,10000).unwrap();
+    for space in ["a","b"] {
+        assert_eq!(repo.workspace_quota(&json!({"workspace_id":space})).unwrap()["running_episodes"],1);
+    }
+    repo.cancel_run("run-a",3).unwrap();
+    let usage=repo.workspace_quota(&json!({"workspace_id":"a"})).unwrap();
+    assert_eq!(usage["queued_episodes"],0);
+    assert_eq!(usage["running_episodes"],1); // The original reservation lives until cleanup.
+}
+
+#[test]
+fn workspace_preparation_budget_defers_cold_work_until_worker_reports_ready() {
+    use uenv_server::domain::run_management::RunManagementRepository;
+    let temp=tempfile::tempdir().unwrap();
+    let mut repo=EpisodeRepository::open(&temp.path().join("quota.db"),100).unwrap();
+    let policy=json!({"max_pending_runs":10,"max_queued_episodes":10,"max_running_episodes":2,"max_preparing_episodes":1,"max_upload_bytes":1000,"max_stored_bytes":10000,"max_transfers":2});
+    repo.workspace_quota(&json!({"workspace_id":"space","policy":policy})).unwrap();
+    let batch=fixture("batch_request");
+    let registration=json!({"run_id":batch["run_spec"]["run_id"],"name":"","purpose":batch["run_spec"]["purpose"],
+        "dataset_package":batch["run_spec"]["dataset_package"],"datasets":[batch["episodes"][0]["task"]["dataset"]],
+        "planned_episodes":2,"workspace_id":"space","submitted_by":"user"});
+    repo.register_managed("run",&registration,1).unwrap();
+    let plans=enqueue(&mut repo,2);
+    let key=format!("sha256:{}","a".repeat(64));
+    let db=rusqlite::Connection::open(temp.path().join("quota.db")).unwrap();
+    for mut plan in plans.clone() {
+        plan["preparation_key"]=json!(key);
+        plan.as_object_mut().unwrap().remove("plan_digest");
+        plan["plan_digest"]=json!(uenv_contracts::digest(&plan).unwrap());
+        db.execute("UPDATE episodes SET plan=? WHERE episode_id=?",[plan.to_string(),plan["episode_id"].as_str().unwrap().to_owned()]).unwrap();
+    }
+    let now=plans[0]["deadline_at_ms"].as_u64().unwrap()-10000;
+    let mut w=worker(&plans[0],"worker",2);
+    w["resource_capacity"]=json!({"cpu_cores":16,"memory_bytes":32,"disk_bytes":30000000000u64,"process_limit":4096});
+    repo.register_worker(&w).unwrap();repo.heartbeat_worker(&hb("worker",2),now).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded,1,now,10000).unwrap();
+    assert_eq!(repo.assigned("worker").unwrap().len(),1);
+    let mut ready=hb("worker",1);ready["ready_preparations"]=json!([key]);
+    repo.heartbeat_worker(&ready,now+1).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded,1,now+1,10000).unwrap();
+    assert_eq!(repo.assigned("worker").unwrap().len(),2);
+}

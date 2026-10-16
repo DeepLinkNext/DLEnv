@@ -7,6 +7,13 @@ from pathlib import Path
 from uenv.sdk import DatasetAdapter, PreparedSample
 
 from .models import SweSmithInput, SweSmithPrivateData
+from .repository import WHEELHOUSE_MEDIA_TYPE, WHEELHOUSE_FILENAME
+
+
+_PUBLIC_DEPENDENCY_REPOSITORIES = frozenset({
+    'swesmith/stanfordnlp__dspy.651a4c71',
+    'swesmith/Project-MONAI__MONAI.a09c1f08',
+})
 
 
 class SweSmithAdapter(DatasetAdapter):
@@ -26,10 +33,25 @@ class SweSmithAdapter(DatasetAdapter):
                 repo = lock["repositories"][row["repo"]]
                 row["base_commit"] = repo["commits"][row["instance_id"]]
                 row["image_name"] = repo["images"][row["image_name"]]
+            if row.get('repo') in _PUBLIC_DEPENDENCY_REPOSITORIES and not any(
+                    isinstance(ref, dict) and ref.get('media_type') == WHEELHOUSE_MEDIA_TYPE
+                    for ref in row.get('runtime_assets', [])):
+                wheelhouse = Path(path).parent / WHEELHOUSE_FILENAME
+                if not wheelhouse.is_file():
+                    raise ValueError('SWE_SMITH_PUBLIC_DEPENDENCY_ASSET_REQUIRED')
+                row['_dependency_archive_path'] = str(wheelhouse)
             yield row
 
     def normalize(self, row: dict) -> PreparedSample:
         row = prepare_row(row, self)
+        if row['repo'] in _PUBLIC_DEPENDENCY_REPOSITORIES and not any(
+                isinstance(ref, dict) and ref.get('media_type') == WHEELHOUSE_MEDIA_TYPE
+                for ref in row['runtime_assets']):
+            path = row.get('_dependency_archive_path')
+            if path is None:
+                raise ValueError('SWE_SMITH_PUBLIC_DEPENDENCY_ASSET_REQUIRED')
+            reference = self.store_file(path, media_type=WHEELHOUSE_MEDIA_TYPE)
+            row['runtime_assets'] = [*row['runtime_assets'], reference]
         return PreparedSample(
             sample_id=str(row["instance_id"]),
             runtime=sample_runtime(row),
@@ -88,11 +110,11 @@ def evaluation_plan(row):
             raise ValueError("CONFLICTING_SWE_EVALUATION_CONFIGURATION")
         return deepcopy(row["evaluation_plan"])
     if row["repo"].startswith("swesmith/") and row.get("test_patch") is None:
-        from .official import installation_argv, test_command
+        from .official import installation_argv, test_argv
         if any(row.get(key) for key in ("test_cmd", "install_cmd", "pre_test_cmd")):
             raise ValueError("SWE_SMITH_PROVIDE_EXPLICIT_EVALUATION_PLAN")
         return {"setup_argv": installation_argv(row["repo"]), "pre_test_argv": [],
-                "test_argv": ["bash", "-lc", test_command(row)],
+                "test_argv": test_argv(row),
                 "cwd": row["workspace_path"], "timeout_ms": 600000}
     repo = row["repo"].strip().lower()
     runner = (

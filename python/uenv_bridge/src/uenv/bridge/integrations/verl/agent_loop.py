@@ -36,8 +36,8 @@ class _WorkerPreparation:
         self.tokenizer = deepcopy(tokenizer)
         self.identity = tokenizer_identity(self.tokenizer)
         self.authored = load_yaml(Path(settings["run_spec_path"]))
-        self.connection = load_client_settings(settings.get("client_config"))
-        self.hub = HubClient(self.connection.hub, cache=Path(settings["output_dir"]) / "hub-cache")
+        self.connection = load_client_settings(settings.get("client_config"),allow_platform=True)
+        self.hub = None if self.connection.platform else HubClient(self.connection.hub, cache=Path(settings["output_dir"]) / "hub-cache")
         self.output = Path(settings["output_dir"])
         self.output.mkdir(parents=True, exist_ok=True)
         self.tls = None
@@ -45,9 +45,15 @@ class _WorkerPreparation:
             self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             self.tls.load_cert_chain(settings["tls"]["cert"], settings["tls"]["key"])
         self._catalogs = {}
+        self.platform_slots = asyncio.Semaphore(4) if self.connection.platform else None
 
     def _resolve(self, dataset):
         authored = deepcopy(self.authored)
+        if self.connection.platform:
+            # The local launcher saved Web's resolved public projection. VeRL
+            # never downloads Hub scoring records or constructs execution plans.
+            validate_run(authored)
+            return authored, None, SchemaRegistry.bundled()
         selected = authored.get("dataset")
         if selected is not None and {k: selected.get(k) for k in dataset} != dataset:
             raise ValueError("DATASET_IDENTITY_MISMATCH")
@@ -122,8 +128,14 @@ class UEnvAgentLoop(AgentLoopBase):
             continuous_token_builder=continuous_builder)
         gateway = ModelGateway(sampler.generate, max_concurrent=1)
         client = None
+        outbound = None
+        slot_acquired = False
         try:
-            bound = await gateway.start(host=settings["listen_host"], ssl_context=preparation.tls)
+            if preparation.platform_slots is not None:
+                await preparation.platform_slots.acquire()
+                slot_acquired = True
+            bound = await gateway.start(host='127.0.0.1' if preparation.connection.platform else settings["listen_host"],
+                ssl_context=None if preparation.connection.platform else preparation.tls)
             host = settings["advertise_host"]
             if ":" in host and not host.startswith("["):
                 host = f"[{host}]"
@@ -137,6 +149,24 @@ class UEnvAgentLoop(AgentLoopBase):
                 raise ValueError("UEnv output budget exceeds VeRL response_length")
             run["run_id"] = str(uuid4())
             sample = {"task": deepcopy(task)}
+            if preparation.connection.platform:
+                if private_data is not None:
+                    raise ValueError('PLATFORM_PRIVATE_DATA_NOT_ACCEPTED')
+                from uenv.bridge.model_sessions import OutboundModelSession
+                from uenv.bridge.management_gateway import ManagementGatewayClient
+                from uenv.bridge.gateway_training import GatewayTrainingClient
+                manager = ManagementGatewayClient(preparation.connection.management,
+                    token_file=preparation.connection.management_token_file)
+                outbound = await OutboundModelSession(manager,bound).__aenter__()
+                client = GatewayTrainingClient(preparation.connection,
+                    session_id=outbound.descriptor['session_id'],training_id=settings['training_id'],training_attempt_id=settings.get('training_attempt_id'))
+                # The registered task template retains its original endpoint.
+                # Web replaces it with the session route after authorization.
+                run['model']['endpoint'] = template['model']['endpoint']
+                results = await outbound.wait(VerlAdapter.run_batch(client,run,[sample],tokenizer=sampler.identity,
+                    timeout=settings['timeout'],seed=random.getrandbits(31)))
+                if len(results)!=1: raise ValueError('VERL_EPISODE_RESULT_COUNT_MISMATCH')
+                return results[0]
             if private_data is not None:
                 sample["private_data"] = deepcopy(private_data)
             # The verified catalog already contains this exact dataset. Without
@@ -166,4 +196,8 @@ class UEnvAgentLoop(AgentLoopBase):
                 if client is not None:
                     await asyncio.to_thread(client.close)
             finally:
-                await gateway.close()
+                try:
+                    if outbound is not None: await outbound.__aexit__(None,None,None)
+                finally:
+                    await gateway.close()
+                    if slot_acquired: preparation.platform_slots.release()

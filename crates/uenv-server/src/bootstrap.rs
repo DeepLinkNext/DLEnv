@@ -16,7 +16,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     let maintenance = args
         .get(3)
-        .is_some_and(|s| s == "--prune-expired-trajectories");
+        .is_some_and(|s| matches!(s.as_str(), "--prune-expired-trajectories" | "--prune-expired-results"));
     let apply = args.get(4).is_some_and(|s| s == "--apply");
     let check = args.len() == 4 && args[3] == "--check-config";
     if args.get(1).is_none_or(|s| s != "--config")
@@ -25,7 +25,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             || (maintenance && (args.len() == 4 || (apply && args.len() == 5))))
     {
         eprintln!(
-            "Usage: uenv-server --config <deployment.yaml> [--check-config | --prune-expired-trajectories [--apply]]\nThis executable serves only the unified uenv.v1 protocol."
+            "Usage: uenv-server --config <deployment.yaml> [--check-config | --prune-expired-trajectories [--apply] | --prune-expired-results [--apply]]\nThis executable serves only the unified uenv.v1 protocol."
         );
         std::process::exit(2);
     }
@@ -44,7 +44,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let repository = SqliteEpisodeRepository::open(&config.database, config.queue_capacity)?;
     if maintenance {
         use uenv_common::ports::Clock;
-        let summary = crate::application::trajectory_retention::prune(
+        let prune = if args[3] == "--prune-expired-results" { crate::application::trajectory_retention::prune_results } else { crate::application::trajectory_retention::prune };
+        let summary = prune(
             &repository,
             &config.files,
             uenv_common::ports::SystemClock.unix_time_ms(),
@@ -128,6 +129,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    uenv_common::service_auth::validate()?;
+    if std::env::var_os("UENV_SERVICE_AUTH_FILE").is_some() && config.tls.is_none() && !config.listen.ip().is_loopback() { return Err("SERVICE_AUTH_REQUIRES_TLS".into()); }
     let mut server = Server::builder();
     if let Some(tls) = config.tls {
         server = server.tls_config(ServerTlsConfig::new().identity(Identity::from_pem(
@@ -151,8 +154,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             server
                 .add_service(health_service)
                 .add_service(
-                    pb::run_management_service_server::RunManagementServiceServer::new(
+                    pb::run_management_service_server::RunManagementServiceServer::with_interceptor(
                         crate::interfaces::management_grpc::ManagementGrpc(management),
+                        uenv_common::service_auth::Incoming("server.management"),
                     ),
                 )
                 .add_service(EpisodeGrpc::new(app).into_service())

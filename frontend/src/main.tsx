@@ -1,3 +1,5 @@
+import { Settings, AccountAvatar, accountName } from "./Settings";
+import { Login } from './Login';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -21,7 +23,7 @@ import {
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Cluster } from "./Cluster";
-import { Config, go, sources } from "./domain";
+import { go, sources } from "./domain";
 import {
   ComponentEditor,
   ComponentCatalog,
@@ -36,7 +38,6 @@ import { TrainingDetail, TrainingNew } from "./Training";
 import {
   Badge,
   Button,
-  ConfigEditor,
   Empty,
   Modal,
   Notice,
@@ -143,9 +144,11 @@ function App() {
     nextOperationOffset,
     setOperationOffset,
     capabilities,
+    identity,
     capabilityError,
     setToken,
     tokenPresent,
+    tokenRevision,
   } = useStore();
   const [tokenInput, setTokenInput] = useState("");
   const [route, setRoute] = useState(location.hash.slice(1) || "/runs"),
@@ -154,9 +157,6 @@ function App() {
     [q, setQ] = useState(""),
     [connection, setConnection] = useState(false),
     [mobile, setMobile] = useState(false);
-  const [connectionConfig, setConnectionConfig] = useState<Config>({
-    name: "研究工作空间",
-  });
   useEffect(() => {
     const fn = () => {
       setRoute(location.hash.slice(1) || "/runs");
@@ -282,6 +282,7 @@ function App() {
         action={<Button onClick={() => go("/runs")}>返回运行</Button>}
       />
     );
+  if (capabilities?.platform && !identity && !capabilities.management) return <Login/>;
   return (
     <div className="app-shell">
       <aside className={`sidebar ${mobile ? "mobile-open" : ""}`}>
@@ -298,8 +299,8 @@ function App() {
         >
           <span className="workspace-icon">研</span>
           <span>
-            <b>{connectionConfig.name}</b>
-            <small>管理入口 /api</small>
+            <b>{identity ? identity.personal ? "个人空间" : identity.workspace_name : capabilities?.platform ? "待登录" : "研究工作空间"}</b>
+            <small>{identity ? accountName(identity) : "工作空间"}</small>
           </span>
           <ChevronDown size={14} />
         </button>
@@ -321,7 +322,7 @@ function App() {
         <div className="sidebar-bottom">
           <a
             className="help-link"
-            href="https://uenv.io"
+            href="http://uenv.io"
             target="_blank"
             rel="noopener noreferrer"
           >
@@ -330,14 +331,14 @@ function App() {
             <ArrowUpRight size={14} />
           </a>
           <div className="profile">
-            <span>研</span>
+            <>{identity ? <AccountAvatar identity={identity} /> : <span>研</span>}</>
             <div>
-              <b>研究工作空间</b>
+              <b>{identity ? accountName(identity) : (capabilities?.platform ? "待登录" : "研究工作空间")}</b>
               <small>UEnv Console</small>
             </div>
             <button
               onClick={() => setConnection(true)}
-              aria-label="工作空间设置"
+              aria-label="账户设置"
             >
               <Settings2 size={16} />
             </button>
@@ -398,7 +399,7 @@ function App() {
             <span className="avatar">研</span>
           </div>
         </header>
-        <main key={page}>{view}</main>
+        <main key={`${page}:${tokenRevision}:${capabilities ? capabilities.platform ? identity?.user_id + ":" + identity?.workspace_id : "internal" : "checking"}`}>{view}</main>
         <footer className="app-footer">
           <span>UEnv Console</span>
           <span>任务、资源与训练状态来自后端服务</span>
@@ -428,7 +429,7 @@ function App() {
               操作记录保存在服务端。界面刷新不改变任务执行，成功状态由所属模块确认。
             </p>
             {!tokenPresent && (
-              <Notice>查看管理操作需要在工作空间设置中提供管理令牌。</Notice>
+              <Notice>查看管理操作需要使用管理令牌登录。</Notice>
             )}
             {operationError && <Notice tone="red">{operationError}</Notice>}
             <Button
@@ -515,64 +516,16 @@ function App() {
           </div>
         </Modal>
       )}
-      {connection && (
-        <Modal
-          title="工作空间设置"
-          onClose={() => setConnection(false)}
-          footer={<Button onClick={() => setConnection(false)}>关闭</Button>}
-        >
-          <Notice>
-            服务连接与管理目标由后端配置。
-            {capabilities?.authorization_required &&
-              "令牌仅保留在当前标签页内存，不保存到浏览器存储、任务配置或导出文件。"}
-          </Notice>
-          {capabilityError && <Notice tone="red">{capabilityError}</Notice>}
-          {capabilities && (
-            <p>
-              任务提交：{capabilities.submissions ? "已配置" : "未配置"}；发布：
-              {capabilities.publication ? "已配置" : "未启用"}；节点维护：
-              {capabilities.deployment ? "已配置" : "未配置"}；训练：
-              {capabilities.training ? "已配置" : "未配置"}。
-            </p>
-          )}
-          {capabilities?.authorization_required && (
-            <>
-              <label>
-                管理令牌
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={tokenInput}
-                  onChange={(event) => setTokenInput(event.target.value)}
-                />
-              </label>
-              <Button
-                onClick={() => {
-                  setToken(tokenInput);
-                  setTokenInput("");
-                  refreshOperations();
-                }}
-              >
-                应用到当前标签页
-              </Button>
-              <Button
-                disabled={!tokenPresent}
-                onClick={() => {
-                  setToken("");
-                  setTokenInput("");
-                }}
-              >
-                清除令牌
-              </Button>
-              {tokenPresent && <p>已提供令牌，每次请求仍由服务端校验权限。</p>}
-            </>
-          )}
-          <ConfigEditor
-            value={connectionConfig}
-            onChange={setConnectionConfig}
-          />
-        </Modal>
-      )}
+      {connection && identity && <Settings key={`${identity.user_id}:${identity.workspace_id}:${identity.token_id}`} onClose={() => setConnection(false)} />}
+      {connection && !identity && <Modal title="连接设置" onClose={() => setConnection(false)}>
+        {capabilityError && <Notice tone="red">{capabilityError}</Notice>}
+        <div className="settings-section">
+          <label className="operator-token">管理令牌<input type="password" autoComplete="off" value={tokenInput} onChange={event => setTokenInput(event.target.value)} /></label>
+          <div className="actions"><Button disabled={!tokenInput.trim()} onClick={() => { setToken(tokenInput); setTokenInput(""); setConnection(false); }}>连接</Button>
+          <Button disabled={!tokenPresent} onClick={() => { setToken(""); setTokenInput(""); setConnection(false); }}>断开连接</Button></div>
+        </div>
+      </Modal>}
+
     </div>
   );
 }

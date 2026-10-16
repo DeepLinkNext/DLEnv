@@ -184,6 +184,8 @@ def main(argv=None):
                 raise ValueError(f"Missing platform binary: {source}")
             shutil.copy2(source, stage / "bin" / binary)
         (stage / "wheels").mkdir()
+        from build_deployment import dataset_runtime_requirements
+        dataset_requirements = dataset_runtime_requirements(ROOT) if args.deployment else []
         run(
             sys.executable,
             "-m",
@@ -197,6 +199,7 @@ def main(argv=None):
             projects["python/uenv_sdk"] + "[build]",
             projects["python/uenv_worker"],
             projects["python/uenv_bridge"] + "[training,web]",
+            *(dataset_requirements if not args.with_openhands else []),
         )
         if args.deployment:
             run(sys.executable, "-m", "pip", "wheel", "--wheel-dir", str(stage / "controller-wheels"),
@@ -218,6 +221,7 @@ def main(argv=None):
                 projects["python/uenv_sdk"],
                 projects["python/uenv_worker"] + "[mcp]",
                 projects["packages/agents/openhands"],
+                *dataset_requirements,
             )
             (stage / "role-wheel-compatibility.json").write_text(
                 json.dumps(normalize_role_wheels(stage / "role-wheels", machine), indent=2),
@@ -235,6 +239,7 @@ def main(argv=None):
         if (ROOT / "examples").is_dir():
             shutil.copytree(ROOT / "examples", stage / "examples",
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copytree(ROOT / "training-config", stage / "training-config")
         # Author packages own source preparation and fixed metadata; shipped
         # independently of the optional usage examples.
         for family in ("datasets", "tools"):

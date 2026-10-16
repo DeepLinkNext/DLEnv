@@ -1,0 +1,169 @@
+"""Exercise recovery orchestration; no claim of GPU optimizer recovery is made."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from uenv.bridge.integrations.verl import local
+from uenv.bridge.management_gateway import GatewayError
+
+
+class TrainingRecoveryTests(unittest.TestCase):
+    def test_transient_observation_retry_preserves_attempt_and_never_retries_auth(self):
+        manager=Mock()
+        manager.request.side_effect=[TimeoutError(),{'stop_requested':False}]
+        with patch.object(local.time,'sleep'):
+            self.assertFalse(local.report(manager,'/training',{'state':'running'},'a',10,None)['stop_requested'])
+        self.assertEqual(manager.request.call_args_list[0].args,manager.request.call_args_list[1].args)
+        self.assertEqual(manager.request.call_args.args[1]['training_attempt_id'],'a')
+        manager.reset_mock();manager.request.side_effect=GatewayError(403,'FORBIDDEN')
+        with self.assertRaises(GatewayError):local.report(manager,'/training',{},'a',10,None)
+        self.assertEqual(manager.request.call_count,1)
+
+    def test_unreachable_web_has_bounded_retry(self):
+        manager=Mock();manager.request.side_effect=TimeoutError()
+        with patch.object(local.time,'monotonic',side_effect=[0,0,11]):
+            with self.assertRaisesRegex(RuntimeError,'TRAINING_RECONNECT_TIMEOUT'):
+                local.report(manager,'/training',{},'a',10,None)
+
+    def test_recovery_uses_same_training_configuration_and_committed_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);previous=root/'previous';previous.mkdir()
+            checkpoints=previous/'checkpoints';checkpoints.mkdir()
+            good=checkpoints/'global_step_10';good.mkdir()
+            incomplete=checkpoints/'global_step_20';incomplete.mkdir()
+            (checkpoints/'latest_checkpointed_iteration.txt').write_text('10')
+            (previous/'process.json').write_text(json.dumps({'pid':123456}))
+            (previous/'registration.json').write_text(json.dumps({'training_id':'stable','training_attempt_id':'old'}))
+            request={'launch_id':'old','run':{'model':'original'},'trainer':{'lr':.001},'validation_run':{'dataset':'heldout'},'mode':'async','name':'experiment'}
+            (previous/'registration-intent.json').write_text(json.dumps({'request':request}))
+            manager=Mock();manager.request.return_value={'current_attempt_id':'old','observation':{'state':'failed'}}
+            with patch.object(local.os,'killpg',side_effect=ProcessLookupError()),patch.object(local,'start',return_value={'state':'completed'}) as start:
+                local.resume(manager,previous,good,directory=root/'new')
+                self.assertEqual(start.call_args.args,(manager,'stable',request['run'],request['trainer']))
+                recovery=start.call_args.kwargs['recovery']
+                self.assertEqual(recovery['checkpoint_step'],10)
+                self.assertEqual(recovery['configuration'],{k:v for k,v in request.items() if k!='launch_id'})
+                self.assertEqual(start.call_args.kwargs['mode'],'async')
+                with self.assertRaisesRegex(ValueError,'CHECKPOINT_NOT_COMMITTED'):
+                    local.resume(manager,previous,incomplete,directory=root/'new')
+                manager.request.return_value={'current_attempt_id':'new'}
+                with self.assertRaisesRegex(ValueError,'STALE_TRAINING_ATTEMPT'):
+                    local.resume(manager,previous,good,directory=root/'new')
+            with self.assertRaisesRegex(ValueError,'CHECKPOINT_OUTSIDE_TRAINING_DIRECTORY'):
+                local.resume(manager,previous,root,directory=root/'new')
+
+    def test_native_recipe_gets_attempt_and_resume_path_without_changing_saved_configuration(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)/'new'
+            body={'run':{},'trainer':{},'validation_run':{},'mode':'sync','name':'original'}
+            recovery={'previous_attempt_id':'old','checkpoint_path':'/local/global_step_10','checkpoint_step':10,'configuration':body}
+            manager=Mock()
+            manager.request.side_effect=[{'training_id':'stable','training_attempt_id':'new'},
+                {'run':{},'samples':[{'task':{'sample_id':'train'}}]},
+                {'run':{},'samples':[{'task':{'sample_id':'heldout'}}]}]
+            cfg={'uenv':{},'trainer':{}}
+            with patch.object(local,'launch_request',return_value=body),patch.object(local.jobs,'validate_config',return_value=cfg),\
+                 patch.object(local.jobs,'_sample_identities',side_effect=[{'train'},{'heldout'}]),patch.object(local.jobs,'configure_recipe') as configure:
+                local.prepare(manager,'stable',{}, {},mode='sync',name='original',directory=root,config=None,recovery=recovery)
+            self.assertEqual(configure.call_args.args[0]['uenv']['training_attempt_id'],'new')
+            self.assertEqual(cfg['trainer'],{'resume_mode':'resume_path','resume_from_path':'/local/global_step_10','del_local_ckpt_after_load':False})
+            self.assertEqual(body['trainer'],{})
+            self.assertEqual(manager.request.call_args_list[0].args[0],'/local-trainings/stable/resume')
+
+
+class ServiceInstallationTests(unittest.TestCase):
+    def test_installer_drain_carries_credentials_over_the_real_rpc(self):
+        import concurrent.futures
+        import grpc
+        from deploy.installer.content import drain
+        from uenv.v1 import common_pb2 as pb, services_pb2_grpc as rpc
+        token = 'maintenance_' + 'x' * 40
+        class Worker(rpc.WorkerServiceServicer):
+            def DrainWorker(self, request, context):
+                if dict(context.invocation_metadata()).get('authorization') != 'Bearer ' + token:
+                    context.abort(grpc.StatusCode.UNAUTHENTICATED, 'SERVICE_AUTH_REQUIRED')
+                return pb.Ack(accepted=True, code='DRAINED')
+        server = grpc.server(concurrent.futures.ThreadPoolExecutor(max_workers=1))
+        rpc.add_WorkerServiceServicer_to_server(Worker(), server)
+        port = server.add_insecure_port('127.0.0.1:0')
+        server.start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                auth = Path(directory) / 'services.json'
+                origin = f'http://127.0.0.1:{port}'
+                auth.write_text(json.dumps({'incoming': [], 'outgoing': {origin: token}}))
+                auth.chmod(0o600)
+                config = {'endpoint': origin, 'worker_id': 'worker-a'}
+                with patch.dict(local.os.environ, {'UENV_SERVICE_AUTH_FILE': str(auth)}):
+                    self.assertEqual(drain(config, 5), {'drain': 'passed'})
+                    auth.write_text(json.dumps({'incoming': [], 'outgoing': {origin: 'wrong_' + 'y' * 40}}))
+                    with self.assertRaises(grpc.RpcError) as denied:
+                        drain(config, 5)
+                    self.assertEqual(denied.exception.code(), grpc.StatusCode.UNAUTHENTICATED)
+        finally:
+            server.stop(0).wait()
+
+    def test_only_trusted_training_process_receives_service_file(self):
+        from uenv.bridge.web import _process_environment
+        with patch.dict(local.os.environ, {'UENV_SERVICE_AUTH_FILE': '/private/services.json',
+                                          'MODEL_API_KEY': 'must-not-leak'}):
+            self.assertNotIn('UENV_SERVICE_AUTH_FILE', _process_environment())
+            trusted = _process_environment(service_credentials=True)
+            self.assertEqual(trusted['UENV_SERVICE_AUTH_FILE'], '/private/services.json')
+            self.assertNotIn('MODEL_API_KEY', trusted)
+
+    def test_role_environment_selects_only_the_declared_private_file(self):
+        from deploy.installer import node,topology
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            settings={'service_auth':{'server':'/private/server.json','worker':'/private/worker.json'}}
+            with patch.dict(local.os.environ,{'UENV_SERVICE_AUTH_FILE':'/wrong/inherited'}):
+                server=node.role_environment(root,{'settings':settings,'active':{'generation':str(root)}},'server')
+                worker=node.role_environment(root,{'settings':settings,'active':{'generation':str(root)}},'worker')
+                hub=node.role_environment(root,{'settings':settings,'active':{'generation':str(root)}},'hub')
+            self.assertEqual(server['UENV_SERVICE_AUTH_FILE'],'/private/server.json')
+            self.assertEqual(worker['UENV_SERVICE_AUTH_FILE'],'/private/worker.json')
+            self.assertNotIn('UENV_SERVICE_AUTH_FILE',hub)
+            for value in ({'server':'relative'},{'server':'/private/../secret'},{'unknown':'/private/key'}):
+                with self.assertRaises(ValueError):topology.service_auth(value)
+
+
+class ReadReconnectTests(unittest.TestCase):
+    def test_read_retries_original_cursor_but_mutation_does_not_retry(self):
+        import io
+        from urllib.error import URLError
+        from uenv.bridge.management_gateway import ManagementGatewayClient
+        manager=ManagementGatewayClient('http://127.0.0.1')
+        with patch.object(manager,'_open',side_effect=[URLError('offline'),io.BytesIO(b'[]')]) as call:
+            self.assertEqual(manager.request('/runs/one/results?after_sequence=7'),[])
+            self.assertEqual(call.call_count,2)
+            self.assertEqual(call.call_args_list[0].args,call.call_args_list[1].args)
+        with patch.object(manager,'_open',side_effect=URLError('offline')) as call:
+            with self.assertRaises(URLError): manager.request('/runs',{})
+            self.assertEqual(call.call_count,1)
+
+    def test_authorization_error_is_not_retried(self):
+        from uenv.bridge.management_gateway import ManagementGatewayClient,GatewayError
+        manager=ManagementGatewayClient('http://127.0.0.1')
+        with patch.object(manager,'_open',side_effect=GatewayError(401)) as call:
+            with self.assertRaises(GatewayError): manager.request('/runs')
+            self.assertEqual(call.call_count,1)
+
+
+class ModelReconnectExpiryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_expiry_uses_original_stop_and_cannot_stop_new_transport(self):
+        import asyncio
+        from unittest.mock import AsyncMock,Mock
+        from uenv.bridge.web_model_sessions import ModelSessions
+        stop=AsyncMock()
+        sessions=ModelSessions(None,None,None,None,stop)
+        sessions.reconnect_timeout=.001
+        entry={'socket':Mock(closed=True),'generation':2,'ready':asyncio.Event(),'run_id':'run-1'}
+        sessions.entries['session']=entry
+        await sessions._expire('session',entry,1)
+        stop.assert_not_awaited()
+        await sessions._expire('session',entry,2)
+        stop.assert_awaited_once_with('run-1')
+        self.assertNotIn('session',sessions.entries)

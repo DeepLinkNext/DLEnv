@@ -33,6 +33,7 @@ impl EpisodeApplication {
     }
     pub fn begin_attempt_upload(&self, worker: &str, request: &Value) -> Result<FileUpload> {
         self.file_dispatch(worker, request)?;
+        self.repository.lock().map_err(|_|ControlError::new("DATABASE_LOCK_POISONED"))?.reserve_attempt_file(worker,request)?;
         LocalFileStore::open(&self.files)?.begin_upload(&request["artifact_ref"])
     }
     pub fn finish_attempt_upload(

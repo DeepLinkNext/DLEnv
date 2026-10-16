@@ -3,6 +3,7 @@
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 import random
+import math
 import time
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -28,6 +29,23 @@ _DATASET_IDENTITY_FIELDS = ("id", "revision", "split", "subset")
 _HUB_PAGE_SIZE = 1000
 _DEFAULT_HUB_LIMIT = object()
 
+
+def _rpc_timeout(configured, override):
+    """A caller may shorten this operation without mutating client settings."""
+    if override is None:
+        return configured
+    if type(override) not in (int, float) or not math.isfinite(override) or override <= 0:
+        raise ValueError("RPC timeout override must be positive and finite")
+    return min(configured, override)
+
+
+def _remaining_rpc_timeout(budget, deadline):
+    if deadline is None:
+        return budget
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("RPC timeout override exhausted before dispatch")
+    return remaining
 
 
 def _retry_capacity(operation, capacity_code, timeout, *, may_retry=None):
@@ -164,6 +182,9 @@ class UEnvClient:
                 if parsed.scheme == "https"
                 else grpc.insecure_channel(parsed.netloc)
             )
+        if self._owns_channel:
+            from uenv.sdk.service_auth import authenticated_channel
+            channel = authenticated_channel(channel, endpoint)
         self.channel = channel
         self.stub = services_pb2_grpc.EpisodeServiceStub(channel)
 
@@ -517,22 +538,25 @@ class UEnvClient:
 
         return evaluate_prepared(self, prepared, **options)
 
-    def submit_prepared(self, prepared):
+    def submit_prepared(self, prepared, *, timeout=None):
+        """Submit using the existing capacity retry within an optional shorter RPC budget."""
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
         request = encode(deepcopy(prepared), pb.BatchRequest, self.registry)
         receipt = _retry_capacity(
             lambda remaining: self.stub.SubmitBatch(request, timeout=remaining),
-            "SUBMISSION_CAPACITY", self.rpc_timeout,
+            "SUBMISSION_CAPACITY", _remaining_rpc_timeout(budget, deadline),
         )
         return decode(receipt, self.registry)
 
-    def results(self, run_id, *, after_sequence=0, episode_id=None, limit=100):
+    def results(self, run_id, *, after_sequence=0, episode_id=None, limit=100, timeout=None):
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
         query = {"run_id": run_id, "after_sequence": after_sequence, "limit": limit}
         if episode_id is not None:
             query["episode_id"] = episode_id
-        response = self.stub.ReadResults(
-            encode(query, pb.CursorRequest, self.registry),
-            timeout=self.rpc_timeout,
-        )
+        request = encode(query, pb.CursorRequest, self.registry)
+        response = self.stub.ReadResults(request, timeout=_remaining_rpc_timeout(budget, deadline))
         return [decode(event, self.registry) for event in response]
 
     def read_result_file(self, result, reference):
@@ -633,13 +657,13 @@ class UEnvClient:
             self.registry,
         )
 
-    def cancel_run(self, run_id):
+    def cancel_run(self, run_id, *, timeout=None):
         """Record cancellation for the run; active attempts clean up normally."""
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
+        request = encode({"run_id": run_id}, services_pb2.RunQuery, self.registry)
         return decode(
-            self.stub.CancelRun(
-                encode({"run_id": run_id}, services_pb2.RunQuery, self.registry),
-                timeout=self.rpc_timeout,
-            ),
+            self.stub.CancelRun(request, timeout=_remaining_rpc_timeout(budget, deadline)),
             self.registry,
         )
 

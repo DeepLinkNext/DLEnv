@@ -12,6 +12,7 @@ data:
   train_files: [./training-input/samples.jsonl]
   val_files: [./validation-input/samples.jsonl]  # Prepare disjoint held-out samples; native VeRL requires a nonempty loader.
   train_batch_size: 8
+  drop_last: true  # false retains the final partial batch; requires VeRL tail-batch support.
   max_prompt_length: 2048
   max_response_length: 1024
   seed: 1
@@ -65,7 +66,7 @@ actor_rollout_ref:
     agent:
       num_workers: 1
       default_agent_loop: uenv
-      agent_loop_config_path: ./agent-loop.yaml
+      agent_loop_config_path: null  # Bridge resolves its installed package resource.
   ref:
     log_prob_micro_batch_size_per_gpu: 1
 

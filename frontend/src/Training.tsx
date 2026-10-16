@@ -1,7 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { scopedDraftKey } from "./domain";
+import { stringify } from "yaml";
+import { CommandGuide } from "./CommandGuide";
+import { useEffect, useState } from "react";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import * as api from "./api";
-import { makeConfig, go, download } from "./domain";
+import { makeConfig, go, download, configurationDataset } from "./domain";
 import { PackagePicker } from "./Resources";
 import { DatasetPicker } from "./DatasetBrowser";
 import { OperationStatus } from "./ResourceDelivery";
@@ -27,7 +30,6 @@ const message = (e: unknown) =>
   e instanceof Error ? e.message : "训练请求失败。";
 const object = (value: api.Json | undefined): api.JsonObject =>
   value && typeof value === "object" && !Array.isArray(value) ? value : {};
-const pendingTrainingKey = "uenv-pending-training-v1";
 const trainPath = (id: string) => "/runs/training/" + encodeURIComponent(id);
 
 function runConfig(value: unknown): api.JsonObject {
@@ -52,17 +54,18 @@ function runConfig(value: unknown): api.JsonObject {
   return config;
 }
 export function TrainingNew() {
-  const { tokenRevision } = useStore();
+  const { tokenRevision, capabilities, identity } = useStore();
+  const draftKey = scopedDraftKey("uenv-training-run-draft", capabilities, identity);
   const [step, setStep] = useState(0);
-  const steps = ["选择数据", "智能体", "训练模型", "训练参数", "检查并提交"];
+  const steps = ["选择数据", "智能体", "训练模型", "训练参数", "检查并下载"];
   const [name, setName] = useState(""),
     [mode, setMode] = useState<"sync" | "async">("sync");
   const [run, setRun] = useState<api.JsonObject>(() => {
     try {
       const saved = JSON.parse(
-        localStorage.getItem("uenv-training-run-draft") || "null",
+        (draftKey ? localStorage.getItem(draftKey) : null) || "null",
       );
-      return runConfig(saved);
+      if (!new URLSearchParams(location.hash.split("?")[1]).has("dataset")) return runConfig(saved);
     } catch {
       /* Invalid drafts never become executable input. */
     }
@@ -81,28 +84,24 @@ export function TrainingNew() {
     [revision, refresh] = useState(0);
   const [runDirty, setRunDirty] = useState(false),
     [trainerDirty, setTrainerDirty] = useState(false);
-  const pending = useRef<{ input: string; id: string }>(),
-    lock = useRef(false);
-  const [previousId, setPreviousId] = useState(() => {
-    const value = localStorage.getItem(pendingTrainingKey) || "";
-    return /^[A-Za-z0-9_-]{8,128}$/.test(value) ? value : "";
-  });
-  const [previous, setPrevious] = useState<api.Operation>();
+  const [trainingId] = useState(api.createRequestId);
+  const [downloaded, setDownloaded] = useState(false);
+  async function selectTrainingDataset(row: Pick<api.DatasetSummary, "dataset">, signal?: AbortSignal) {
+    setBusy(true); setError("");
+    try {
+      const manifest = await api.getDatasetManifest(row.dataset, signal);
+      if (!signal?.aborted) setRun(value => ({ ...value, dataset: { ...row.dataset }, dataset_package: manifest.dataset_package }));
+    } catch (e) { if (!signal?.aborted) setError(message(e)); }
+    finally { if (!signal?.aborted) setBusy(false); }
+  }
   useEffect(() => {
-    if (!previousId) return;
     const controller = new AbortController();
-    api
-      .getOperation(previousId, controller.signal)
-      .then((op) => {
-        if (op.kind !== "training") throw Error("原请求不属于训练操作。");
-        if (!controller.signal.aborted) setPrevious(op);
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted)
-          setError("原训练请求尚未核对：" + message(e));
-      });
+    try {
+      const selected = configurationDataset();
+      if (selected) void selectTrainingDataset({ dataset: selected }, controller.signal);
+    } catch (e) { setError(message(e)); }
     return () => controller.abort();
-  }, [previousId, tokenRevision, revision]);
+  }, []);
   useEffect(() => {
     const controller = new AbortController();
     setTrainer(undefined);
@@ -131,6 +130,10 @@ export function TrainingNew() {
   const modelPath = trainer
     ? object(object(trainer.actor_rollout_ref).model).path
     : "";
+  const authoredTrainer = trainer && { ...trainer, uenv: { ...object(trainer.uenv),
+    ...(validation ? { validation_run: { ...run, dataset: { ...validation.dataset },
+      dataset_package: validation.dataset_package } } : {}),
+  }};
   return (
     <div className="run-create">
       <button className="back" onClick={() => go("/runs")}>
@@ -139,7 +142,7 @@ export function TrainingNew() {
       </button>
       <PageHead
         title="创建运行"
-        description="选择训练数据、智能体和模型，检查配置后提交。"
+        description="准备任务和训练器两份配置，再从终端提交训练。"
       />
       {recipeError && (
         <Notice tone="red">
@@ -150,34 +153,6 @@ export function TrainingNew() {
         </Notice>
       )}
       {error && <Notice tone="red">{error}</Notice>}
-      {previousId && (
-        <Panel title="恢复原训练请求">
-          <div className="padded">
-            <Notice>已保存提交记录 {previousId}，可继续查询提交状态。</Notice>
-            {previous && (
-              <OperationStatus
-                operation={previous}
-                onRefresh={() => refresh((v) => v + 1)}
-              />
-            )}
-            <Button onClick={() => go(trainPath(previousId))}>
-              查看原训练
-            </Button>
-            <Button onClick={() => refresh((v) => v + 1)}>核对原请求</Button>
-            <Button
-              disabled={!previous || busy}
-              onClick={() => {
-                localStorage.removeItem(pendingTrainingKey);
-                setPreviousId("");
-                setPrevious(undefined);
-                pending.current = undefined;
-              }}
-            >
-              创建另一份训练（保留原任务）
-            </Button>
-          </div>
-        </Panel>
-      )}
       <RunCreationLayout
         steps={steps}
         current={step}
@@ -225,76 +200,26 @@ export function TrainingNew() {
                 <ArrowRight size={15} />
               </Button>
             ) : (
-              <Button
-                variant="primary"
-                disabled={
-                  step !== 4 ||
-                  busy ||
-                  !trainer ||
-                  !!previousId ||
-                  runDirty ||
-                  trainerDirty
-                }
+              <Button variant="primary" disabled={busy || !trainer || runDirty || trainerDirty}
                 onClick={async () => {
-                  if (
-                    step !== 4 ||
-                    lock.current ||
-                    !trainer ||
-                    previousId ||
-                    runDirty ||
-                    trainerDirty
-                  )
-                    return;
-                  lock.current = true;
-                  setBusy(true);
-                  setError("");
+                  if (busy || !trainer || runDirty || trainerDirty) return;
                   try {
-                    if (!validation) throw Error("请选择独立验证集后再启动训练。");
-                    if (api.datasetKey(validation.dataset) === api.datasetKey(object(run.dataset) as unknown as api.DatasetRef))
+                    if (!trainer || !validation) throw Error("请选择独立验证集。");
+                    if (api.datasetKey(validation.dataset) === api.datasetKey(selectedDataset))
                       throw Error("训练集与验证集不能选择同一个数据划分。");
                     if (typeof modelPath !== "string" || !modelPath.trim() || modelPath === "???")
-                      throw Error("请填写共享模型目录。");
+                      throw Error("请填写训练模型目录或模型身份。");
                     const checkedRun = runConfig(run);
-                    const body = { name, mode, run: checkedRun, trainer,
-                      validation_run: { ...checkedRun, dataset: { ...validation.dataset },
-                        dataset_package: validation.dataset_package } },
-                      encoded = JSON.stringify(body);
-                    if (pending.current?.input !== encoded)
-                      pending.current = {
-                        input: encoded,
-                        id: api.createRequestId(),
-                      };
-                    localStorage.setItem(
-                      pendingTrainingKey,
-                      pending.current.id,
-                    );
-                    setPreviousId(pending.current.id);
-                    const op = await api.createTraining(
-                      body,
-                      pending.current.id,
-                    );
-                    setPrevious(op);
-                    localStorage.removeItem(pendingTrainingKey);
-                    setPreviousId("");
-                    go(trainPath(op.id));
-                  } catch (e) {
-                    if (
-                      e instanceof api.ApiError &&
-                      [400, 401, 403, 413, 422].includes(e.status)
-                    ) {
-                      localStorage.removeItem(pendingTrainingKey);
-                      setPreviousId("");
-                      pending.current = undefined;
-                    }
-                    setError(message(e));
-                  } finally {
-                    lock.current = false;
-                    setBusy(false);
-                  }
-                }}
-              >
-                {busy ? "登记训练请求…" : "启动真实训练"}
-              </Button>
+                    if (object(checkedRun.model).model_id !== modelPath)
+                      throw Error("任务模型身份必须与训练模型路径一致。");
+                    setBusy(true);
+                    await api.validateTraining({run: checkedRun, trainer: authoredTrainer!, mode});
+                    download("train.yaml", stringify(checkedRun), "application/yaml");
+                    download("trainer.yaml", stringify(authoredTrainer), "application/yaml");
+                    setDownloaded(true); setError("");
+                  } catch (e) { setError(message(e)); }
+                  finally { setBusy(false); }
+                }}>下载两份 YAML</Button>
             )}
           </>
         }
@@ -324,13 +249,7 @@ export function TrainingNew() {
             </Field>
           </div>
           <DatasetPicker label="训练数据" selected={selectedDataset} exclude={validation?.dataset} disabled={busy}
-            onSelect={async row => {
-              setBusy(true); setError("");
-              try {
-                const manifest = await api.getDatasetManifest(row.dataset);
-                setRun(value => ({ ...value, dataset: { ...row.dataset }, dataset_package: manifest.dataset_package }));
-              } catch (e) { setError(message(e)); } finally { setBusy(false); }
-            }} />
+            onSelect={selectTrainingDataset} />
           <DatasetPicker label="独立验证集" selected={validation?.dataset} exclude={selectedDataset} disabled={busy}
             hint="选择与训练数据不同的划分，用于检查训练效果；不会参与参数更新。"
             onSelect={async row => {
@@ -361,7 +280,7 @@ export function TrainingNew() {
           {" "}
           <div className="form-stack">
             <Field
-              label="共享模型路径"
+              label="训练模型路径"
               hint="填写所有训练节点均可访问的模型目录。"
             >
               <input
@@ -408,7 +327,7 @@ export function TrainingNew() {
                 </p>
                 <YamlView
                   value={run}
-                  name="train-run.yaml"
+                  name="train.yaml"
                   editable
                   disabled={busy}
                   applyLabel="保存并应用"
@@ -417,8 +336,8 @@ export function TrainingNew() {
                   onApply={(value) => {
                     try {
                       const next = runConfig(value);
-                      localStorage.setItem(
-                        "uenv-training-run-draft",
+                      if (draftKey) localStorage.setItem(
+                        draftKey,
                         JSON.stringify(next),
                       );
                       setRun(next);
@@ -439,7 +358,7 @@ export function TrainingNew() {
                   </p>
                   <YamlView
                     value={trainer}
-                    name={"verl-" + mode + ".yaml"}
+                    name="trainer.yaml"
                     editable
                     disabled={busy}
                     applyLabel="应用训练参数"
@@ -463,7 +382,9 @@ export function TrainingNew() {
           </div>
         </div>
         <div hidden={step !== 4} className="creation-step">
-          <p>检查本次训练的配置。提交后可在运行列表查看进度和结果。</p>
+          <CommandGuide initialPurpose="training" trainingId={trainingId} mode={mode} name={name} assistant={false} />
+          {downloaded && <Notice>已生成 train.yaml 和 trainer.yaml。若浏览器拦截第二个下载，请允许本页下载多个文件。</Notice>}
+          <p>检查并下载两份配置。下载不会启动训练；本机执行命令后查看真实运行。</p>
           <dl className="training-config-grid">
             <dt>名称</dt>
             <dd>{name || "未填写"}</dd>
@@ -490,12 +411,12 @@ export function TrainingNew() {
           </dl>
           <details className="advanced-settings">
             <summary>查看任务配置</summary>
-            <YamlView value={run} name="train-run.yaml" />
+            <YamlView value={run} name="train.yaml" />
           </details>
-          {trainer && (
+          {authoredTrainer && (
             <details className="advanced-settings">
               <summary>查看训练参数</summary>
-              <YamlView value={trainer} name={"verl-" + mode + ".yaml"} />
+              <YamlView value={authoredTrainer} name="trainer.yaml" />
             </details>
           )}
         </div>{" "}
@@ -561,12 +482,15 @@ export function TrainingChart({
   const y = (value: number) => 210 - ((value - lo) / (hi - lo)) * 180;
   const last = points[points.length - 1];
   return (
-    <div className="training-chart">
+    <div
+      className={`training-chart${name === "actor/loss" ? " training-chart-loss" : ""}`}
+    >
       <div className="training-chart-caption">
-        <strong>{metricLabels[name] || name}</strong>
-        <span>
-          第 {last.step} 步 · {last.value.toPrecision(5)}
-        </span>
+        <div>
+          <span>{metricLabels[name] || name}</span>
+          <strong>{last.value.toPrecision(5)}</strong>
+        </div>
+        <span>第 {last.step} 步</span>
       </div>
       <svg
         viewBox="0 0 660 260"
@@ -606,7 +530,7 @@ export function TrainingChart({
             key={index}
             points={segment.map((p) => `${x(p.step)},${y(p.value)}`).join(" ")}
             fill="none"
-            stroke="#315dff"
+            stroke="var(--training-chart-color, #315dff)"
             strokeWidth="2"
           />
         ))}
@@ -616,7 +540,7 @@ export function TrainingChart({
             cx={x(p.step)}
             cy={y(p.value)}
             r="3.5"
-            fill="#315dff"
+            fill="var(--training-chart-color, #315dff)"
             tabIndex={0}
           >
             <title>
@@ -924,14 +848,14 @@ export function TrainingDetail({ id }: { id: string }) {
       }
       if (!controller.signal.aborted) timer = setTimeout(load, 15000);
     }
-    void load();
+    if (!detail?.local_execution) void load();
     return () => {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [id, outputsReady, revision, tokenRevision]);
+  }, [id, outputsReady, revision, tokenRevision, detail?.local_execution]);
   useEffect(() => {
-    if (tab !== "logs" || !outputsReady) return;
+    if (tab !== "logs" || !outputsReady || detail?.local_execution) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>,
       offset = 0;
@@ -1007,11 +931,23 @@ export function TrainingDetail({ id }: { id: string }) {
         ? "尚未保存"
         : "读取中…";
   return (
-    <>
+    <div className="run-detail training-detail">
       <button className="back" onClick={() => go("/runs")}>
         返回运行列表
       </button>
-      {detail && !detail.execution_config && (
+      {detail?.local_execution && <Notice>训练在你的 GPU 机器上运行。平台显示状态、最近一次指标和采样结果；完整日志与检查点保存在本机输出目录，轨迹可从采样记录逐项导出。</Notice>}
+      {detail?.local_execution && !!detail.attempts?.length && <section className="panel">
+        <h3>执行尝试</h3>
+        <table><thead><tr><th>尝试</th><th>恢复起点</th><th>最后观测步数</th><th>状态</th></tr></thead>
+          <tbody>{detail.attempts.map(a => <tr key={a.request.attempt_id}>
+            <td>{a.request.attempt_id}{a.request.attempt_id === detail.current_attempt_id ? "（当前）" : ""}</td>
+            <td>{a.request.checkpoint_step === undefined ? "首次启动" : `检查点 ${a.request.checkpoint_step}`}</td>
+            <td>{a.observation?.metrics?.step ?? "尚未上报"}</td><td>{a.observation?.state ?? "准备中"}</td>
+          </tr>)}</tbody></table>
+        <p className="muted">原进程结束后，在 GPU 机器上用原输出目录和检查点恢复；每次恢复使用新的输出目录。</p>
+        <code>uenv training resume --from-directory ./results/previous --checkpoint ./results/previous/checkpoints/global_step_10 --output ./results/resumed</code>
+      </section>}
+      {detail && !detail.local_execution && !detail.execution_config && (
         <Notice tone="orange">
           {detail.configuration_error
             ? `启动配方读取失败：${detail.configuration_error}`
@@ -1022,7 +958,6 @@ export function TrainingDetail({ id }: { id: string }) {
         <div>
           <div className="training-title">
             <h1>{detail?.name || "训练详情"}</h1>
-            <Badge value={state.status} label={state.statusLabel} />
           </div>
           <div className="training-id-line">
             <code>{id}</code>
@@ -1031,7 +966,7 @@ export function TrainingDetail({ id }: { id: string }) {
         </div>
         <div className="training-actions">
           <Button onClick={() => refresh((n) => n + 1)}>刷新</Button>
-          <Button disabled={!outputsReady} onClick={() => setShowExport(true)}>
+          <Button disabled={!outputsReady || detail?.local_execution} onClick={() => setShowExport(true)}>
             导出轨迹
           </Button>
           {active && (
@@ -1051,23 +986,6 @@ export function TrainingDetail({ id }: { id: string }) {
       )}
       {detail && (
         <>
-          <div className="training-context">
-            <span title={modelPath}>
-              <b>模型</b>{" "}
-              {modelPath.split(/[\\/]/).filter(Boolean).at(-1) || modelPath}
-            </span>
-            <span>
-              <b>数据集</b> {String(dataset.id || "未记录")} /{" "}
-              {String(dataset.split || "未记录划分")}
-            </span>
-            <span>
-              <b>算法</b>{" "}
-              {typeof algorithm === "string"
-                ? algorithm.toUpperCase()
-                : "未记录"}
-            </span>
-            <span>{detail.mode === "sync" ? "同步训练" : "全异步训练"}</span>
-          </div>
           {detail.observation_error && (
             <Notice>
               后台观测暂不可用，保留上次确认的状态：{detail.observation_error}
@@ -1089,63 +1007,89 @@ export function TrainingDetail({ id }: { id: string }) {
           {checkpointError && (
             <Notice tone="orange">检查点读取失败：{checkpointError}。</Notice>
           )}
-          <div className="metrics four training-summary">
-            <Metric
-              label="训练进度"
-              value={
-                latest
-                  ? `${latest.step}${total ? ` / ${total}` : ""} 步`
-                  : metricsLoaded
-                    ? "尚无步数"
-                    : "读取中…"
-              }
-              sub={
-                latest && total ? (
-                  <Progress value={latest.step} total={total} label={false} />
-                ) : (
-                  "按训练指标记录"
-                )
-              }
-            />
-            <Metric
-              label="运行耗时"
-              value={durationText(
-                detail.job?.start_time_ms,
-                detail.job?.end_time_ms || (active ? updatedAt : undefined),
-              )}
-              sub={
-                <>
-                  <span>开始 {clockText(detail.job?.start_time_ms)}</span>
-                  {detail.job?.end_time_ms && (
-                    <span>结束 {clockText(detail.job.end_time_ms)}</span>
-                  )}
-                </>
-              }
-            />
-            <Metric
-              label="采样平均奖励"
-              value={finite(reward) ? reward.toFixed(4) : "—"}
-              sub={
-                latest ? `第 ${latest.step} 步 · 训练采样指标` : "等待指标记录"
-              }
-            />
-            <Metric
-              label="最新检查点"
-              value={checkpointLabel}
-              sub={
-                lastCheckpoint ? (
-                  <button
-                    className="training-inline-link"
-                    onClick={() => setTab("checkpoints")}
-                  >
-                    查看保存位置
-                  </button>
-                ) : (
-                  "仅统计已完成保存的检查点"
-                )
-              }
-            />
-          </div>
+          <section className="panel training-overview" aria-label="训练概览">
+            <div className="run-overview-heading">
+              <div>
+                <span className="run-eyebrow">TRAINING 进度</span>
+                <h2>训练概览</h2>
+              </div>
+              <Badge value={state.status} label={state.statusLabel} />
+            </div>
+            <div className="metrics four training-summary">
+              <Metric
+                label="训练进度"
+                value={
+                  latest
+                    ? `${latest.step}${total ? ` / ${total}` : ""} 步`
+                    : metricsLoaded
+                      ? "尚无步数"
+                      : "读取中…"
+                }
+                sub={
+                  latest && total ? (
+                    <Progress value={latest.step} total={total} label={false} />
+                  ) : (
+                    "按训练指标记录"
+                  )
+                }
+              />
+              <Metric
+                label="运行耗时"
+                value={durationText(
+                  detail.job?.start_time_ms,
+                  detail.job?.end_time_ms || (active ? updatedAt : undefined),
+                )}
+                sub={
+                  <>
+                    <span>开始 {clockText(detail.job?.start_time_ms)}</span>
+                    {detail.job?.end_time_ms && (
+                      <span>结束 {clockText(detail.job.end_time_ms)}</span>
+                    )}
+                  </>
+                }
+              />
+              <Metric
+                label="采样平均奖励"
+                value={finite(reward) ? reward.toFixed(4) : "—"}
+                sub={
+                  latest ? `第 ${latest.step} 步 · 训练采样指标` : "等待指标记录"
+                }
+              />
+              <Metric
+                label="最新检查点"
+                value={checkpointLabel}
+                sub={
+                  lastCheckpoint ? (
+                    <button
+                      className="training-inline-link"
+                      onClick={() => setTab("checkpoints")}
+                    >
+                      查看保存位置
+                    </button>
+                  ) : (
+                    "仅统计已完成保存的检查点"
+                  )
+                }
+              />
+            </div>
+            <div className="training-context">
+              <span title={modelPath}>
+                <b>模型</b>{" "}
+                {modelPath.split(/[\\/]/).filter(Boolean).at(-1) || modelPath}
+              </span>
+              <span>
+                <b>数据集</b> {String(dataset.id || "未记录")} /{" "}
+                {String(dataset.split || "未记录划分")}
+              </span>
+              <span>
+                <b>算法</b>{" "}
+                {typeof algorithm === "string"
+                  ? algorithm.toUpperCase()
+                  : "未记录"}
+              </span>
+              <span>{detail.mode === "sync" ? "同步训练" : "全异步训练"}</span>
+            </div>
+          </section>
           <div className="training-tabs">
             <Tabs
               value={tab}
@@ -1156,7 +1100,7 @@ export function TrainingDetail({ id }: { id: string }) {
                 { id: "checkpoints", label: "检查点" },
                 { id: "logs", label: "日志" },
                 { id: "config", label: "配置" },
-              ]}
+              ].filter(item => !detail.local_execution || !["checkpoints", "logs"].includes(item.id))}
             />
             <small>
               状态更新{" "}
@@ -1405,7 +1349,7 @@ export function TrainingDetail({ id }: { id: string }) {
             <input
               type="checkbox"
               checked={cancelSampling}
-              disabled={busy}
+              disabled={busy || detail?.local_execution}
               onChange={(e) => setCancelSampling(e.target.checked)}
             />
             同时取消尚未完成的采样任务
@@ -1470,6 +1414,6 @@ export function TrainingDetail({ id }: { id: string }) {
           {exportMessage && <Notice>{exportMessage}</Notice>}
         </Modal>
       )}
-    </>
+    </div>
   );
 }

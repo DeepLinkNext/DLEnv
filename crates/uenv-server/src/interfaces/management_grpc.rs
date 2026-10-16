@@ -7,6 +7,8 @@ pub struct ManagementGrpc(pub Arc<RunManagementApplication>);
 fn status(e: ControlError) -> Status {
     if e.code.ends_with("NOT_FOUND") {
         Status::not_found(e.code)
+    } else if e.code == "WORKSPACE_PENDING_QUOTA" {
+        Status::resource_exhausted(e.code)
     } else if e.code == "MANAGEMENT_BUSY" {
         Status::aborted(e.code)
     } else {
@@ -115,6 +117,22 @@ impl pb::run_management_service_server::RunManagementService for ManagementGrpc 
         })
         .await
         .map_err(|_| Status::internal("MANAGEMENT_TASK_FAILED"))?
+    }
+    async fn workspace_quota(&self, request: Request<pb::WorkspaceQuotaRequest>) -> Result<Response<pb::WorkspaceQuotaSnapshot>,Status> {
+        let app=self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let value=wire::to_json("WorkspaceQuotaRequest",&request.into_inner(),&app.schema).map_err(status)?;
+            let result=app.workspace_quota(&value).map_err(status)?;
+            wire::from_json("WorkspaceQuotaSnapshot",&result,&app.schema).map(Response::new).map_err(status)
+        }).await.map_err(|_| Status::internal("MANAGEMENT_TASK_FAILED"))?
+    }
+    async fn begin_training_attempt(&self, request: Request<pb::TrainingAttemptRequest>) -> Result<Response<pb::ManagedRecord>,Status> {
+        let app=self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let value=wire::to_json("TrainingAttemptRequest",&request.into_inner(),&app.schema).map_err(status)?;
+            let result=app.begin_training_attempt(&value,SystemClock.unix_time_ms()).map_err(status)?;
+            wire::from_json("ManagedRecord",&result,&app.schema).map(Response::new).map_err(status)
+        }).await.map_err(|_| Status::internal("MANAGEMENT_TASK_FAILED"))?
     }
     async fn list_catalog(
         &self,

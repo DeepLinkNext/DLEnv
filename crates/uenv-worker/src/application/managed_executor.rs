@@ -349,13 +349,8 @@ impl Backend for RoleBackend {
                 if let Some(ca) = std::env::var_os("UENV_CA_CERT") {
                     c.env("UENV_CA_CERT", ca);
                 }
-                if let Some(path) = &self.settings.model_credentials_file {
-                    c.env(
-                        "UENV_MODEL_CREDENTIALS",
-                        std::fs::read_to_string(path)
-                            .map_err(|_| ControlError::new("MODEL_CREDENTIAL_FILE_UNREADABLE"))?,
-                    );
-                }
+                c.env("UENV_MODEL_CREDENTIALS", selected_model_credentials(
+                    self.settings.model_credentials_file.as_deref(), &task_bootstrap["model"])?);
                 c
             } else {
                 self.backend.role_command(
@@ -417,14 +412,21 @@ impl Backend for RoleBackend {
             return Err(ControlError::new("SCORING_SANDBOX_NOT_ACTIVE"));
         }
         if matches!(request, ScoringSandboxRequest::Close { .. }) {
-            self.scoring_process.take().unwrap().close();
-            self.backend.close_scoring()?;
+            // Remove the owner-verified container before revoking its attached RPC.
+            // Revoking first can start asynchronous engine exit cleanup, blocking
+            // the subsequent ownership inspection on the container's exit lock.
+            let process = self.scoring_process.take().unwrap();
+            let cleanup = self.backend.close_scoring();
+            process.close();
+            cleanup?;
             return Ok(Value::Null);
         }
         if let ScoringSandboxRequest::ConfigureBindings { bindings, .. } = request {
             self.backend.validate_scoring_bindings(bindings)?;
-            self.scoring_process.take().unwrap().close();
-            self.backend.configure_scoring_bindings(bindings)?;
+            let process = self.scoring_process.take().unwrap();
+            let configured = self.backend.configure_scoring_bindings(bindings);
+            process.close();
+            configured?;
             let process = self.launch_scoring_process(remaining()?)?;
             self.scoring_process = Some(process);
             return Ok(Value::Null);
@@ -476,6 +478,9 @@ impl Backend for RoleBackend {
         process.call(&format!("sandbox.{operation}"), params, remaining()?)
     }
     fn close(&mut self) -> Result<()> {
+        // The backend owns container/cgroup revocation; reap RPC transports
+        // afterwards, including when resource cleanup reports an error.
+        let cleanup = self.backend.close();
         if let Some(process) = self.scoring_process.take() {
             process.close();
         }
@@ -484,7 +489,7 @@ impl Backend for RoleBackend {
                 p.close();
             }
         }
-        self.backend.close()
+        cleanup
     }
 }
 impl AttemptExecutor for ManagedExecutor {
@@ -589,7 +594,7 @@ impl AttemptExecutor for ManagedExecutor {
                         .values()
                         .any(|selected| selected.component == p.location.component)
             }))?;
-        let bootstrap = json!({"schemas":role_schemas,"package_directory":directory,"dataset_package":plan["dataset_package"],"agent_id":plan["agent"]["implementation"]["id"],"agent_package":&agent_package.location,"component_packages":selected_packages.values().collect::<Vec<_>>(),"native_factories":native_factories,"tool_schemas":tool_schemas,"tool_bindings":plan["tools"]});
+        let bootstrap = json!({"schemas":role_schemas,"package_directory":directory,"dataset_package":plan["dataset_package"],"agent_id":plan["agent"]["implementation"]["id"],"agent_package":&agent_package.location,"component_packages":selected_packages.values().collect::<Vec<_>>(),"native_factories":native_factories,"tool_schemas":tool_schemas,"tool_bindings":plan["tools"],"model":plan["model"]});
         let shared: Rc<RefCell<dyn FileStore>> =
             Rc::new(RefCell::new(LocalFileStore::open(&self.files)?));
         let mut roles: BTreeMap<String, RoleProcess> = BTreeMap::new();
@@ -777,9 +782,35 @@ impl RuntimeSettings {
     }
 }
 
+fn selected_model_credentials(path: Option<&Path>, model: &Value) -> Result<String> {
+    let reference = string(model, "credential_ref")?;
+    if reference.is_empty() {
+        return Ok("{}".into());
+    }
+    let path = path.ok_or_else(|| ControlError::new("MODEL_CREDENTIAL_NOT_FOUND"))?;
+    let raw = std::fs::read_to_string(path)
+        .map_err(|_| ControlError::new("MODEL_CREDENTIAL_FILE_UNREADABLE"))?;
+    let values: Value = serde_json::from_str(&raw)
+        .map_err(|_| ControlError::new("MODEL_CREDENTIAL_FILE_INVALID"))?;
+    let credential = values.get(reference).and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ControlError::new("MODEL_CREDENTIAL_NOT_FOUND"))?;
+    Ok(json!({reference: credential}).to_string())
+}
+
 #[cfg(test)]
 mod companion_tests {
     use super::*;
+    #[test]
+    fn model_process_receives_only_the_selected_credential() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("credentials.json");
+        std::fs::write(&path, r#"{"one":"first-secret","two":"second-secret"}"#).unwrap();
+        let selected = selected_model_credentials(Some(&path), &json!({"credential_ref":"one"})).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&selected).unwrap(), json!({"one":"first-secret"}));
+        assert_eq!(selected_model_credentials(None, &json!({"credential_ref":""})).unwrap(), "{}");
+        assert_eq!(selected_model_credentials(Some(&path), &json!({"credential_ref":"missing"})).unwrap_err().code, "MODEL_CREDENTIAL_NOT_FOUND");
+    }
     #[test]
     fn selected_tools_share_one_exact_service_or_fail_without_replacing_it() {
         let first = json!({"image":"registry/browser@sha256:aaa","argv":["/browser"],"port":9222});
@@ -802,3 +833,7 @@ use uenv_runtime::backends::Engine;
 #[cfg(test)]
 #[path = "pro_native_scoring_acceptance.rs"]
 mod pro_native_scoring_acceptance;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "role_close_tests.rs"]
+mod role_close_tests;

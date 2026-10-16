@@ -199,7 +199,7 @@ pub fn run_score(
                 "EPISODE_CANCELLED" | "SCORER_TIMEOUT" => error.code.clone(),
                 _ => "SCORER_FAILED".to_owned(),
             };
-            json!({
+            let mut failure = json!({
                 "status": "error",
                 "success": null,
                 "metrics": [],
@@ -212,7 +212,13 @@ pub fn run_score(
                     "message": error.code,
                     "retryable": error.retryable
                 }
-            })
+            });
+            if let Some(reference) = error.diagnostic_ref {
+                if evidence.contains(&reference) {
+                    failure["error"]["diagnostic_ref"] = reference;
+                }
+            }
+            failure
         }
     }
 }

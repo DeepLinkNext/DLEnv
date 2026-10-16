@@ -1,5 +1,6 @@
+import { PublicationGuide } from "./CommandGuide";
+import { HubViewTabs } from "./HubView";
 import { DatasetBrowser } from "./DatasetBrowser";
-export { DatasetDetail } from "./DatasetBrowser";
 import { useEffect, useRef, useState } from "react";
 import { parse, stringify } from "yaml";
 import {
@@ -43,35 +44,62 @@ const roleName: Record<api.PackageRole, string> = {
 const scopeOf = (role: api.PackageRole): ResourcePublication["kind"] =>
   role === "tools" ? "tool" : role;
 
-export function Datasets() {
-  const [tab, setTab] = useState("data");
+export function DatasetDetail({ id }: { id: string }) {
+  return <Datasets exactId={decodeURIComponent(id)} />;
+}
+
+export function Datasets({ exactId }: { exactId?: string } = {}) {
+  const [importKind, setImportKind] = useState<"code" | "data">();
+  const [component, setComponent] = useState<api.ResolvedComponent>();
+  const [revision, refresh] = useState(0);
+  const closeImport = () => {
+    setImportKind(undefined);
+    setComponent(undefined);
+    refresh((value) => value + 1);
+  };
   return (
     <>
-      <Tabs
-        value={tab}
-        onChange={setTab}
-        items={[
-          { id: "data", label: "数据集" },
-          { id: "code", label: "数据集代码与导入" },
-        ]}
+      <DatasetBrowser
+        initialSearch={exactId || new URLSearchParams(location.hash.split("?")[1]).get("search") || ""}
+        exactId={exactId}
+        revision={revision}
+        onImportCode={() => setImportKind("code")}
+        onImportData={() => setImportKind("data")}
       />
-      {tab === "data" ? (
-        <DatasetBrowser
-          initialSearch={
-            new URLSearchParams(location.hash.split("?")[1]).get("search") || ""
-          }
-          onImport={() => setTab("code")}
+      {importKind === "code" && (
+        <ResourceDelivery
+          resource={{ kind: "dataset", id: "", version: "" }}
+          onClose={closeImport}
         />
-      ) : (
-        <PackageBrowser role="dataset" />
+      )}
+      {importKind === "data" && !component && (
+        <Modal wide title="导入数据文件" onClose={closeImport}>
+          <p>先选择已发布的数据集代码包版本，再上传包含 dataset.yaml 和原始数据文件的 ZIP。数据版本将绑定所选代码版本。</p>
+          <PackagePicker
+            label="选择数据集代码包"
+            role="dataset"
+            defaultId=""
+            disabled={false}
+            onSelect={(selected) => setComponent(selected)}
+          />
+        </Modal>
+      )}
+      {importKind === "data" && component && (
+        <ResourceDelivery
+          resource={{ kind: "dataset", id: component.id, version: component.version }}
+          component={component}
+          onClose={closeImport}
+        />
       )}
     </>
   );
 }
 export function ComponentCatalog({ kind }: { kind: "agent" | "tool" }) {
-  return <PackageBrowser role={kind === "tool" ? "tools" : kind} />;
+  return <ComponentBrowser role={kind === "tool" ? "tools" : kind} />;
 }
-function PackageBrowser({ role }: { role: api.PackageRole }) {
+function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
+  const { identity, capabilities } = useStore();
+  const [view, setView] = useState<api.HubView>("all");
   const [search, setSearch] = useState(
       new URLSearchParams(location.hash.split("?")[1]).get("search") || "",
     ),
@@ -88,7 +116,7 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
     setPage(undefined);
     setError("");
     api
-      .packageCatalog(role, search, offset, 20, controller.signal)
+      .packageCatalog(role, search, offset, 20, controller.signal, view)
       .then((value) => {
         if (!controller.signal.aborted) setPage(value);
       })
@@ -96,7 +124,7 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
         if (!controller.signal.aborted) setError(message(e));
       });
     return () => controller.abort();
-  }, [role, search, offset, revision]);
+  }, [role, search, offset, revision, view]);
   return (
     <>
       <PageHead
@@ -105,16 +133,13 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
         actions={
           <>
             <Button onClick={() => refresh((n) => n + 1)}>刷新</Button>
-            <Button onClick={() => setUpload(true)}>上传代码项目</Button>
+            <PublicationGuide />
+            {capabilities?.publication && <Button onClick={() => setUpload(true)}>上传代码项目</Button>}
             <Button
               variant="primary"
               onClick={() =>
                 go(
-                  role === "dataset"
-                    ? "/datasets/new"
-                    : role === "agent"
-                      ? "/agents/new"
-                      : "/tools/new",
+                  role === "agent" ? "/agents/new" : "/tools/new",
                 )
               }
             >
@@ -123,12 +148,7 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
           </>
         }
       />
-      {role === "dataset" && (
-        <Notice>
-          导入数据时，先选择已发布的数据集代码版本，再上传包含 dataset.yaml
-          的数据目录。
-        </Notice>
-      )}
+      {identity && <HubViewTabs value={view} onChange={value => { setView(value); setOffsets([0]); setPage(undefined); setPackageId(undefined); setSelected(undefined); }} />}
       <Panel>
         <div className="table-toolbar">
           <SearchBox
@@ -204,6 +224,7 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
       {packageId && (
         <PackageVersions
           id={packageId}
+          view={view}
           onClose={() => setPackageId(undefined)}
           onSelect={(release) => {
             setPackageId(undefined);
@@ -236,7 +257,7 @@ function PackageSheet({
   onClose,
 }: {
   release: api.PackageRelease;
-  role: api.PackageRole;
+  role: "agent" | "tools";
   onClose: () => void;
 }) {
   const [resolved, setResolved] = useState<api.ResolvedComponent>(),
@@ -290,7 +311,7 @@ function PackageSheet({
             disabled={!resolved}
             onClick={() => setDelivery(true)}
           >
-            {role === "dataset" ? "发布数据与启用" : "在 Worker 启用"}
+            在 Worker 启用
           </Button>
         </>
       }
@@ -727,10 +748,12 @@ export function PackagePicker({
 
 function PackageVersions({
   id,
+  view,
   onClose,
   onSelect,
 }: {
   id: string;
+  view: api.HubView;
   onClose: () => void;
   onSelect: (release: api.PackageRelease) => void;
 }) {
@@ -743,7 +766,7 @@ function PackageVersions({
     setPage(undefined);
     setError("");
     api
-      .listPackageReleases(id, offset, 20, controller.signal)
+      .listPackageReleases(id, offset, 20, controller.signal, view)
       .then((value) => {
         if (!controller.signal.aborted) setPage(value);
       })
@@ -751,7 +774,7 @@ function PackageVersions({
         if (!controller.signal.aborted) setError(message(e));
       });
     return () => controller.abort();
-  }, [id, offset]);
+  }, [id, offset, view]);
   return (
     <Modal title={id + " · 代码版本"} onClose={onClose}>
       {error && <Notice tone="red">{error}</Notice>}
