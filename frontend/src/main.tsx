@@ -1,3 +1,4 @@
+import { RunStart } from "./CommandGuide";
 import { Settings, AccountAvatar, accountName } from "./Settings";
 import { Login } from './Login';
 import {
@@ -29,11 +30,11 @@ import {
   DatasetDetail,
   Datasets,
 } from "./Resources";
-import { Episode, RunDetail, Runs, RunWizard } from "./Runs";
+import { Episode, RunDetail, Runs } from "./Runs";
 import { Store, useStore } from "./store";
 import { OperationStatus } from "./ResourceDelivery";
 import "./styles.css";
-import { TrainingDetail, TrainingNew } from "./Training";
+import { TrainingDetail } from "./Training";
 import {
   Badge,
   Button,
@@ -224,7 +225,7 @@ function App() {
     view =
       parts[1] === "training" ? (
         parts[2] === "new" ? (
-          <TrainingNew key={route} />
+          <RunStart key={route} initialPurpose="training" />
         ) : parts[2] === "integration" ? (
           <Runs key={route} />
         ) : parts[2] ? (
@@ -235,9 +236,9 @@ function App() {
       ) : parts[1] === "new" ? (
         new URLSearchParams(route.split("?")[1]).get("purpose") ===
         "training" ? (
-          <TrainingNew key={route} />
+          <RunStart key={route} initialPurpose="training" />
         ) : (
-          <RunWizard key={route} />
+          <RunStart key={route} initialPurpose={new URLSearchParams(route.split("?")[1]).get("purpose") === "trajectory_collection" ? "trajectory_collection" : "evaluation"} />
         )
       ) : parts[2] === "episodes" ? (
         <Episode

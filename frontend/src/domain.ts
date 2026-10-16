@@ -16,31 +16,6 @@ export const sources = source as unknown as {
 };
 export type Purpose = "evaluation" | "trajectory_collection" | "training";
 
-// A draft is local convenience, never permission. Do not restore an internal or
-// another workspace's draft while the current identity is still being checked.
-export function scopedDraftKey(base: string, capabilities?: api.Capabilities, identity?: api.PlatformIdentity): string | undefined {
-  if (!capabilities) return undefined;
-  if (!capabilities.platform) return base;
-  return identity ? `${base}:${identity.user_id}:${identity.workspace_id}` : undefined;
-}
-
-// A Hub detail can carry an exact partition into the existing configuration
-// assistant. This is selection input, never an authorization or a run template.
-export function configurationDataset(): api.DatasetRef | undefined {
-  const query = new URLSearchParams(location.hash.split("?")[1]);
-  if (!query.has("dataset")) return undefined;
-  const values = query.getAll("dataset");
-  if (values.length !== 1 || values[0].length > 4096) throw Error("数据集选择链接无效。");
-  let value: unknown;
-  try { value = JSON.parse(values[0]); } catch { throw Error("数据集选择链接无效。"); }
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("数据集选择链接无效。");
-  const ref = value as Record<string, unknown>;
-  if (Object.keys(ref).length !== 4 || !["id", "revision", "split", "subset"].every(key => typeof ref[key] === "string") ||
-      !ref.id || !ref.split || !/^sha256:[a-f0-9]{64}$/.test(String(ref.revision)))
-    throw Error("数据集选择链接缺少固定版本或划分。");
-  return { id: String(ref.id), revision: String(ref.revision), split: String(ref.split), subset: String(ref.subset) };
-}
-
 export function runDisplay(config: JsonObject) {
   const object = (value: Json | undefined): JsonObject =>
     value !== null && typeof value === "object" && !Array.isArray(value)
@@ -72,7 +47,7 @@ export function runDisplay(config: JsonObject) {
 }
 
 // These are editing templates, not a catalogue of published data or deployed code.
-// The live wizard replaces identities with Hub selections before SDK validation.
+// Execution resolves published identities through the existing CLI and backend.
 export function makeConfig(
   id = "gsm8k",
   purpose: Purpose = "evaluation",

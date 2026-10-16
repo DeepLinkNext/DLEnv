@@ -1,9 +1,7 @@
 import {
   AlertCircle,
   ArrowUpRight,
-  Check,
   CheckCircle2,
-  ChevronRight,
   Download,
   Info,
   Plus,
@@ -294,67 +292,6 @@ export function Modal({
       <div className="modal-body">{children}</div>
       {footer && <div className="modal-foot">{footer}</div>}
     </dialog>
-  );
-}
-export function RunCreationLayout({
-  steps,
-  current,
-  children,
-  summary,
-  footer,
-}: {
-  steps: string[];
-  current: number;
-  children: React.ReactNode;
-  summary: React.ReactNode;
-  footer: React.ReactNode;
-}) {
-  useEffect(() => {
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }, [current]);
-  return (
-    <>
-      <Steps labels={steps} current={current} />
-      <div className="wizard-layout">
-        <Panel className="wizard-body">
-          {children}
-          <div className="wizard-footer">{footer}</div>
-        </Panel>
-        <aside className="wizard-summary">
-          <h3>本次运行</h3>
-          {summary}
-        </aside>
-      </div>
-    </>
-  );
-}
-export function Steps({
-  labels,
-  current,
-}: {
-  labels: string[];
-  current: number;
-}) {
-  return (
-    <div className="steps">
-      {labels.map((s, i) => (
-        <React.Fragment key={s}>
-          <div
-            className={i === current ? "current" : i < current ? "done" : ""}
-          >
-            <span>
-              {i < current ? (
-                <Check size={14} />
-              ) : (
-                String(i + 1).padStart(2, "0")
-              )}
-            </span>
-            {s}
-          </div>
-          {i < labels.length - 1 && <ChevronRight size={15} />}
-        </React.Fragment>
-      ))}
-    </div>
   );
 }
 const labels: Record<string, string> = {

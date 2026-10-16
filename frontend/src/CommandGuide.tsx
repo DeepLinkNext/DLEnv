@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { Check, Copy } from "lucide-react";
-import type { DatasetRef } from "./api";
+import { createRequestId, type DatasetRef } from "./api";
 import { Purpose, go } from "./domain";
-import { Button, Modal, Notice, Tabs } from "./ui";
+import { Button, Modal, Notice, Tabs, PageHead, Panel } from "./ui";
 import { useStore } from "./store";
 
-export const taskFiles: Record<Purpose, string> = {
+const taskFiles: Record<Purpose, string> = {
   evaluation: "evaluate.yaml",
   trajectory_collection: "collect.yaml",
   training: "train.yaml",
@@ -27,28 +27,33 @@ export function CopyCommand({ command }: { command: string }) {
   </div>;
 }
 
-const shellArgument = (value: string) => "'" + value.replace(/'/g, "'\"'\"'") + "'";
+export function RunStart({ initialPurpose = "evaluation" }: { initialPurpose?: Purpose }) {
+  return <>
+    <PageHead title="创建运行" description="准备 YAML 配置，在自己的终端执行命令。" />
+    <Panel><CommandGuide initialPurpose={initialPurpose} /></Panel>
+  </>;
+}
 
-export function CommandGuide({ initialPurpose = "evaluation", trainingId, mode = "sync", name = "", assistant = true, dataset }: {
-  initialPurpose?: Purpose; trainingId?: string; mode?: "sync" | "async"; name?: string; assistant?: boolean; dataset?: DatasetRef;
+export function CommandGuide({ initialPurpose = "evaluation", dataset }: {
+  initialPurpose?: Purpose; dataset?: DatasetRef;
 }) {
   const [purpose, setPurpose] = useState<Purpose>(initialPurpose);
+  const [trainingId] = useState(createRequestId);
   const { capabilities } = useStore();
   const platform = capabilities?.platform === true;
   const localTraining = capabilities?.local_training === true;
   const filename = taskFiles[purpose];
   const internalTraining = !platform && capabilities?.training === true;
-  const named = name ? ` --name ${shellArgument(name)}` : "";
   const command = purpose === "training"
-    ? (trainingId && (localTraining || internalTraining)
-      ? `uenv ${localTraining ? "" : "--config managed-client.yaml "}training start ${localTraining ? "--execution local " : ""}--id ${trainingId} --run train.yaml --trainer trainer.yaml --mode ${mode}${named}` : "")
+    ? (localTraining || internalTraining
+      ? `uenv ${localTraining ? "" : "--config managed-client.yaml "}training start ${localTraining ? "--execution local " : ""}--id ${trainingId} --run train.yaml --trainer trainer.yaml --mode sync` : "")
     : platform && !capabilities?.submissions ? ""
-      : `uenv ${platform ? "" : "--config managed-client.yaml "}run --run ${filename} --wait --batch-size 10${named}`;
+      : `uenv ${platform ? "" : "--config managed-client.yaml "}run --run ${filename} --wait --batch-size 10`;
   return <div className="command-guide">
-    {assistant && <Tabs value={purpose} onChange={v => setPurpose(v as Purpose)} items={[
+    <Tabs value={purpose} onChange={v => setPurpose(v as Purpose)} items={[
       { id: "evaluation", label: "评测" }, { id: "trajectory_collection", label: "轨迹采集" }, { id: "training", label: "训练" },
-    ]} />}
-    {dataset && <p className="muted">使用：{dataset.id} / {dataset.split}{dataset.subset ? " / " + dataset.subset : ""} · {dataset.revision}</p>}
+    ]} />
+    {dataset && <p className="muted">在任务 YAML 中填写数据：{dataset.id} / {dataset.split}{dataset.subset ? " / " + dataset.subset : ""} · {dataset.revision}</p>}
     <section>
       <h3>1. 安装客户端</h3>
       <p>在 Python 3.11 或更高版本的环境中执行：</p>
@@ -67,10 +72,9 @@ export function CommandGuide({ initialPurpose = "evaluation", trainingId, mode =
       <p>{purpose === "training"
         ? "准备 train.yaml 和 trainer.yaml，填写训练节点可达的模型、GPU、训练参数与独立验证集。"
         : `准备 ${filename}，填写有权使用的固定环境版本、数据、智能体和模型地址。`}</p>
-        {assistant && <Button onClick={() => go("/runs/new?purpose=" + purpose + (dataset ? "&dataset=" + encodeURIComponent(JSON.stringify(dataset)) : ""))}>打开配置助手</Button>}
         {command ? <CopyCommand command={command} />
-          : <Notice>{purpose !== "training" ? "当前账号的任务提交尚未开放。" : localTraining ? "先用配置助手生成两份 YAML 和本次训练命令。" : "本机训练接入尚未开放；可以先准备配置。开放后由一条 CLI 命令完成启动。"}</Notice>}
-        <p className="muted">复制和下载不会提交任务；在终端执行命令后，可回到运行页查看进度。</p>
+          : <Notice>{purpose !== "training" ? "当前账号的任务提交尚未开放。" : "本机训练接入尚未开放；可以先准备配置。开放后由一条 CLI 命令完成启动。"}</Notice>}
+        <p className="muted">复制命令不会提交任务；在终端执行命令后，可回到运行页查看进度。</p>
         {purpose === "training" && (localTraining || internalTraining) && <Notice>{internalTraining
           ? "训练将在已连接的集群上运行，请填写训练节点可访问的模型路径。"
           : "训练期间保持本地进程和网络在线，可以关闭网页。模型权重与检查点保存在本机。"}</Notice>}
