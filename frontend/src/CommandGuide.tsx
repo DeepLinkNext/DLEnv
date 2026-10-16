@@ -86,7 +86,7 @@ export function PublicationGuide({ role }: { role: PackageRole }) {
   const { capabilities } = useStore();
   if (!capabilities?.environment_publication) return null;
   const publication = {
-    dataset: { label: "环境", directory: "my-environment", declaration: "package.yaml 和 dataset.yaml", chapter: "custom-dataset" },
+    dataset: { label: "环境", directory: "my-environment/code", declaration: "package.yaml 和 dataset.yaml", chapter: "custom-dataset" },
     agent: { label: "智能体", directory: "my-agent", declaration: "agent.yaml", chapter: "custom-agent" },
     tools: { label: "工具", directory: "my-tools", declaration: "tools.yaml", chapter: "custom-tool" },
   }[role];
@@ -103,7 +103,7 @@ export function PublicationGuide({ role }: { role: PackageRole }) {
         <CopyCommand command={`uenv package publish ./${publication.directory} --output component.json`} />
         {dataset && <>
           <h3>3. 发布数据</h3>
-          <CopyCommand command="uenv data publish ./my-data --package component.json" />
+          <CopyCommand command="uenv data publish ./my-environment/data --package component.json" />
         </>}
         <Notice>在本机构建并发布，发布后默认仅当前空间可见。{dataset && "使用容器镜像时需指定镜像摘要，并确认当前空间已有镜像仓库访问权限。"}</Notice>
         {dataset
