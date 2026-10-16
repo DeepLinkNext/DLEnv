@@ -13,7 +13,7 @@ export const sources = source as unknown as {
   tools: Record<string, Config>;
   openhandsNativeTools: string[];
 };
-export const DOCS_URL = "http://uenv.io";
+export const DOCS_URL = "http://uenv.io/docs/";
 
 export type Purpose = "evaluation" | "trajectory_collection" | "training";
 
