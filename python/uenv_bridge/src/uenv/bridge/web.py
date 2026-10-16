@@ -25,9 +25,14 @@ import yaml
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from jsonschema import ValidationError
 from uenv.sdk import SchemaRegistry
+from uenv.sdk.hub import ImageStorageQuotaExceeded
 from uenv.sdk.tls import context as tls_context
 from .client import UEnvClient, resolve_hub_run
 from .client_settings import load_client_settings
+from .platform_identity import IdentityError, IdentityStore
+from .web_access import PRINCIPAL, authorize_route, owned_run, stored_result, can_manage_run
+from .web_identity import bearer, install_identity_routes
+from .web_hub_access import scope_query, require_resource, install_resource_routes
 
 
 
@@ -37,7 +42,7 @@ def load_console_settings(path):
         return None
     path = Path(path).expanduser().absolute()
     value = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict) or set(value) - {"authentication", "token_file", "publication_enabled", "release_directory", "cluster_config", "deployment_python", "training", "training_gateways"}:
+    if not isinstance(value, dict) or set(value) - {"authentication", "token_file", "publication_enabled", "publication_image_prefixes", "release_directory", "cluster_config", "deployment_python", "training", "training_gateways", "model_sessions"}:
         raise ValueError("INVALID_CONSOLE_SETTINGS")
     value = dict(value)
     for key in ("token_file", "release_directory", "cluster_config", "deployment_python"):
@@ -53,6 +58,9 @@ def load_console_settings(path):
         for key in ("python", "shared_directory"):
             target = path.parent / training[key]
             value["training"][key] = os.path.abspath(target) if key == "python" else str(target.resolve())
+    if "model_sessions" in value:
+        value["model_sessions"] = dict(value["model_sessions"])
+        value["model_sessions"]["token_file"] = str((path.parent / value["model_sessions"]["token_file"]).absolute())
     if "training_gateways" in value:
         from .web_training_routing import gateway_settings
         value["training_gateways"] = gateway_settings(value["training_gateways"], path.parent)
@@ -60,7 +68,7 @@ def load_console_settings(path):
 
 
 def management_identity(settings, hub_origin):
-    return {"settings": {key: value for key, value in settings.items() if key not in {"token_file", "authentication", "training_gateways"}},
+    return {"settings": {key: value for key, value in settings.items() if key not in {"token_file", "authentication", "training_gateways", "publication_image_prefixes", "model_sessions"}},
             "hub": hub_origin}
 
 
@@ -175,9 +183,9 @@ def _author_directory(state, identifier, body, marker):
 def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                metrics_endpoint=None, state_dir=None, console_settings=None):
     if console_settings is not None:
-        if console_settings.get("authentication", "token") not in {"token", "loopback"}:
+        if console_settings.get("authentication", "token") not in {"token", "loopback", "platform"}:
             raise ValueError("INVALID_CONSOLE_AUTHENTICATION")
-        if console_settings.get("authentication", "token") == "token":
+        if console_settings.get("authentication", "token") in {"token", "platform"}:
             _management_token(console_settings)
         if state_dir is None:
             raise ValueError("Management requires a private state directory")
@@ -202,8 +210,24 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         metrics_endpoint = metrics_endpoint.rstrip("/")
     session = None
     journal = None
+    identities = None
+    platform_mode = bool(console_settings and console_settings.get("authentication") == "platform")
     submissions = set()
     threads = set()
+
+    async def model_run_record(run_id):
+        def read():
+            with client_factory(endpoint) as client:
+                return client.management.get("run",run_id)
+        return await offload(read)
+    async def model_run_stop(run_id):
+        def stop():
+            with client_factory(endpoint) as client:
+                return client.management.stop("run",run_id)
+        return await offload(stop)
+    from .web_model_sessions import ModelSessions
+    model_sessions = ModelSessions(console_settings.get("model_sessions") if platform_mode else None,
+        lambda: identities, registry, model_run_record, model_run_stop)
 
     @web.middleware
     async def errors(request, handler):
@@ -211,17 +235,39 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             origin = request.headers.get("Origin")
             if origin and urlsplit(origin).netloc != request.host:
                 raise web.HTTPForbidden(text="ORIGIN_NOT_ALLOWED")
+            worker_model_request = model_sessions.worker_route(request)
+            if worker_model_request:
+                model_sessions.authorize_worker(request)
+            if platform_mode and request.path.startswith("/api/") and not worker_model_request:
+                identity_paths = {"/api/identity", "/api/session/revoke"}
+                if request.path not in identity_paths and not (request.path == "/api/capabilities" and not request.headers.getall("Authorization", [])):
+                    supplied = request.headers.getall("Authorization", [])
+                    operator = len(supplied) == 1 and hmac.compare_digest(supplied[0], "Bearer " + _management_token(console_settings))
+                    if not operator:
+                        principal = identities.authenticate(bearer(request))
+                        request[PRINCIPAL] = principal
+                        authorize_route(request, principal)
             query_posts = {"/api/datasets/resolve", "/api/datasets/samples", "/api/packages/resolve", "/api/packages/source", "/api/runs/validate", "/api/trajectory"}
-            if console_settings is not None and request.method not in {"GET", "HEAD", "OPTIONS"} and request.path.startswith("/api/") and request.path not in query_posts:
+            if not worker_model_request and PRINCIPAL not in request and console_settings is not None and request.method not in {"GET", "HEAD", "OPTIONS"} and request.path.startswith("/api/") and request.path not in query_posts and request.path not in {"/api/identity", "/api/session/revoke"}:
                 require_management(request)
             response = await handler(request)
+        except IdentityError as error:
+            response = web.json_response({"error": error.code}, status=error.status)
         except grpc.RpcError as error:
             status = {
                 grpc.StatusCode.PERMISSION_DENIED: 403,
+                grpc.StatusCode.RESOURCE_EXHAUSTED: 429,
+                grpc.StatusCode.FAILED_PRECONDITION: 409,
+                grpc.StatusCode.ABORTED: 409,
                 grpc.StatusCode.NOT_FOUND: 404,
                 grpc.StatusCode.INVALID_ARGUMENT: 400,
             }.get(error.code(), 502)
-            response = web.json_response({"error": error.code().name}, status=status)
+            details = {"error": error.code().name}
+            if error.details() in {"WORKSPACE_PENDING_QUOTA","WORKSPACE_QUEUE_QUOTA","STALE_TRAINING_ATTEMPT","TRAINING_RECOVERY_CONFIG_CONFLICT","PREVIOUS_TRAINER_TERMINATION_UNCONFIRMED","RESULT_FILES_EXPIRED","TRAJECTORY_EXPIRED","WORKSPACE_RESULT_STORAGE_QUOTA"}:
+                details["error"] = error.details()
+            if error.code() == grpc.StatusCode.NOT_FOUND and error.details() == "RUN_NOT_FOUND":
+                details["reason"] = "RUN_NOT_FOUND"
+            response = web.json_response(details, status=status)
         except FileExistsError:
             response = web.json_response({"error": "IDEMPOTENCY_CONFLICT"}, status=409)
         except (OSError, UpstreamHTTPError):
@@ -278,17 +324,26 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                     continue
 
     async def submission_lifecycle(application):
-        nonlocal journal
+        nonlocal journal, identities
         if state_dir is not None:
             from .web_state import SubmissionJournal
             journal = SubmissionJournal(state_dir, endpoint)
             if console_settings is not None:
                 journal.bind_management(management_identity(console_settings, hub.origin.geturl() if hub is not None else None))
+        if platform_mode:
+            try:
+                identities = IdentityStore(state_dir)
+            except BaseException:
+                if journal is not None:
+                    journal.close()
+                    journal = None
+                raise
         reconciler = asyncio.create_task(reconcile_training_stops())
         run_reconciler = asyncio.create_task(reconcile_runs())
         try:
             yield
         finally:
+            await model_sessions.close(application)
             reconciler.cancel()
             run_reconciler.cancel()
             await asyncio.gather(reconciler, run_reconciler, return_exceptions=True)
@@ -297,6 +352,9 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                 await asyncio.gather(*submissions, return_exceptions=True)
             if threads:
                 await asyncio.gather(*threads, return_exceptions=True)
+            if identities is not None:
+                identities.close()
+                identities = None
             if journal is not None:
                 journal.close()
                 journal = None
@@ -355,6 +413,9 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             raise web.HTTPServiceUnavailable(text="HUB_NOT_CONFIGURED")
         try:
             return await offload(lambda: callback(hub))
+        except ImageStorageQuotaExceeded:
+            # A typed, payload-free admission refusal is handled by publication.
+            raise
         except ValueError as error:
             # HubClient exposes a stable HTTP code; never disclose its payload,
             # exception text, server paths or credentials to the browser.
@@ -383,31 +444,34 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         return value
 
     async def dataset_directory(request):
-        query_fields(request, {"id", "search", "offset", "limit"})
+        query_fields(request, {"id", "search", "offset", "limit", "view"})
         query = {"search": request.query.get("search", ""),
                  "offset": page_number(request, "offset", 0),
                  "limit": page_number(request, "limit", 20, 100)}
         if "id" in request.query:
             query["id"] = request.query["id"]
+        scope_query(request, identities, query, 'data')
         registry.validate("HubDatasetQuery", query)
         return web.json_response(await invoke_hub(lambda client: client.dataset_directory(**query)))
 
     async def datasets(request):
-        query_fields(request, {"id", "search", "offset", "limit"})
+        query_fields(request, {"id", "search", "offset", "limit", "view"})
         query = {"search": request.query.get("search", ""),
                  "offset": page_number(request, "offset", 0),
                  "limit": page_number(request, "limit", 50, 100)}
         if "id" in request.query:
             query["id"] = request.query["id"]
+        scope_query(request, identities, query, 'data')
         registry.validate("HubDatasetQuery", query)
         result = await invoke_hub(lambda client: client.list_datasets(**query))
         return web.json_response(result)
 
     async def releases(request):
-        query_fields(request, {"kind", "id", "offset", "limit"})
+        query_fields(request, {"kind", "id", "offset", "limit", "view"})
         query = {"kind": request.query["kind"], "id": request.query["id"],
                  "offset": page_number(request, "offset", 0),
                  "limit": page_number(request, "limit", 50, 100)}
+        scope_query(request, identities, query, query["kind"])
         registry.validate("HubReleaseQuery", query)
         result = await invoke_hub(lambda client: client.list_releases(**query))
         return web.json_response(result)
@@ -415,6 +479,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     async def dataset_manifest(request):
         dataset = await request.json()
         registry.validate("DatasetRef", dataset)
+        require_resource(request, identities, "data", dataset, permission="discover")
         return web.json_response(await invoke_hub(lambda client: client.data(dataset)))
 
     async def dataset_samples(request):
@@ -424,6 +489,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         query = {"dataset": body["dataset"], "offset": body.get("offset", 0),
                  "limit": body.get("limit", 20)}
         registry.validate("HubSampleQuery", query)
+        require_resource(request, identities, "data", query["dataset"], permission="inputs")
         if type(query["limit"]) is not int or not 1 <= query["limit"] <= 100:
             raise ValueError("Preview limit must be in 1..100")
         rows = await invoke_hub(lambda client: client.samples(**query))
@@ -434,6 +500,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     async def package_manifest(request):
         component = await request.json()
         registry.validate("ComponentRef", component)
+        require_resource(request, identities, "package", component, permission="discover")
         manifest, identity = await invoke_hub(lambda client: client.package(component))
         return web.json_response({"manifest": manifest, "component": identity})
 
@@ -528,16 +595,22 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
 
     def safe_error(error):
         if isinstance(error, grpc.RpcError):
+            if error.details() in {"WORKSPACE_PENDING_QUOTA","WORKSPACE_QUEUE_QUOTA","STALE_TRAINING_ATTEMPT"}: return error.details()
             return error.code().name
         if isinstance(error, (ValidationError, ValueError, TypeError, KeyError)):
             return "CONFIG_OR_SAMPLE_INVALID"
         return "SUBMISSION_UNAVAILABLE"
 
-    def perform_submission(identifier, run=None, samples=None, prepared=None):
+    def perform_submission(identifier, run=None, samples=None, prepared=None, batch_size=100, principal=None, model_session_id=None, training_id=None, training_attempt_id=None):
         try:
             with client_factory(endpoint, index=index, **({"hub": hub} if hub is not None else {})) as client:
+                selected_hub = hub
+                if principal is not None:
+                    from .authorized_hub import AuthorizedHub
+                    identities.submission_owner(journal.ownership(identifier))
+                    selected_hub = AuthorizedHub(hub,identities.resources,principal)
                 if prepared is None:
-                    prepared = (client.prepare_hub(run, hub=hub) if samples is None
+                    prepared = (client.prepare_hub(run, hub=selected_hub) if samples is None
                                 else client.prepare(run, samples))
                     # Commit BEFORE the first network submission. All future
                     # attempts reuse these exact batch/episode/request identities.
@@ -549,7 +622,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                     if restored != prepared["run_spec"]:
                         raise ValueError("Saved configuration changed")
                 from .run_management import RunController
-                RunController(journal).accept(client, identifier, prepared, name=journal.get(identifier)["name"])
+                RunController(journal).accept(client, identifier, prepared, name=journal.get(identifier)["name"], batch_size=batch_size)
         except Exception as error:
             journal.failed(identifier, safe_error(error))
 
@@ -562,6 +635,25 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                 done.exception()
         task.add_done_callback(finished)
 
+    async def invoke_run(request, identifier, callback, *, write=False):
+        def read(client):
+            owned_run(client, request.get(PRINCIPAL), identifier, write=write)
+            return callback(client)
+        return await invoke(request, read)
+
+    def submission_ownership(request, body):
+        principal = request.get(PRINCIPAL)
+        if principal is not None:
+            if "owner" in body:
+                raise IdentityError("SUBMISSION_OWNER_IS_SERVER_ASSIGNED", 403)
+            return {"workspace_id": principal.workspace_id, "submitted_by": principal.user_id}
+        if "owner" not in body:
+            return None
+        if not platform_mode:
+            raise ValueError("OWNER_REQUIRES_PLATFORM")
+        require_management(request)
+        return identities.submission_owner(body["owner"])
+
     async def list_runs(request):
         query_fields(request, {"limit", "offset"})
         limit, offset = page_number(request, "limit", 50, 100), page_number(request, "offset", 0)
@@ -573,20 +665,37 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         query = {"limit": page_number(request, "limit", 20, 100), "offset": page_number(request, "offset", 0),
                  "sort": request.query.get("sort", "newest")}
         query.update({key: request.query[key] for key in ("search", "purpose", "state", "training_id") if request.query.get(key)})
+        if PRINCIPAL in request:
+            query["workspace_id"] = request[PRINCIPAL].workspace_id
         registry.validate("RunCatalogQuery", query)
-        return web.json_response(await invoke(request, lambda client: client.management.catalog(**query)))
+        def read(client):
+            page = client.management.catalog(**query)
+            if PRINCIPAL in request:
+                workspace = request[PRINCIPAL].workspace_id
+                if page.get("workspace_id") != workspace or any(
+                    item["record"].get(item["record"]["target"]["kind"], {}).get("workspace_id") != workspace
+                    for item in page["items"]):
+                    # An older Server ignores unknown protobuf fields. Never return
+                    # its unscoped totals/page during a partial rolling upgrade.
+                    raise IdentityError("WORKSPACE_QUERY_NOT_SUPPORTED", 502)
+            return page
+        return web.json_response(await invoke(request, read))
 
     async def managed_run(request):
         query_fields(request, set())
         body = await request.json()
-        if not isinstance(body, dict) or set(body) - {"prepared", "name", "batch_size"} or "prepared" not in body:
+        if not isinstance(body, dict) or set(body) - {"prepared", "name", "batch_size", "owner"} or "prepared" not in body:
             raise ValueError("EXPECTED_PREPARED_RUN")
         state = require_journal()
         identifier = request.headers.get("Idempotency-Key", "")
+        if len(request.headers.getall("Idempotency-Key", [])) != 1:
+            raise ValueError("Expected one submission identity")
         state.validate_id(identifier)
         name = body.get("name", "")
         if not isinstance(name, str) or len(name) > 200:
             raise ValueError("INVALID_RUN_NAME")
+        ownership = submission_ownership(request, body)
+        identifier = state.scoped_identifier(identifier, "prepared_run", ownership)
         prepared = body["prepared"]
         await credential_ready(prepared["run_spec"])
         def accept(client):
@@ -598,7 +707,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                     raise ValueError("PREPARED_CONFIG_CHANGED")
             client.registry.validate("BatchRequest", prepared)
             try:
-                state.begin(identifier, fingerprint(body), name)
+                state.begin(identifier, fingerprint(body), name, ownership=ownership)
             except FileExistsError:
                 raise web.HTTPConflict(text="IDEMPOTENCY_CONFLICT") from None
             RunController(state).accept(client, identifier, prepared, name=name, batch_size=body.get("batch_size", 100))
@@ -631,7 +740,9 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         if hub is None:
             raise web.HTTPServiceUnavailable(text="HUB_NOT_CONFIGURED")
         def validate(client):
-            resolved, _ = resolve_hub_run(run, hub, client.registry)
+            from .authorized_hub import AuthorizedHub
+            selected = AuthorizedHub(hub,identities.resources,request[PRINCIPAL]) if PRINCIPAL in request else hub
+            resolved, _ = resolve_hub_run(run, selected, client.registry)
             return {"run_spec": resolved}
         return web.json_response(await invoke(request, validate))
 
@@ -641,6 +752,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         if not isinstance(body, dict):
             raise ValueError("Expected a request object")
         key = request.headers.get("Idempotency-Key")
+        if PRINCIPAL in request and (key is None or "samples" in body or "model_session_id" not in body):
+            raise IdentityError("PLATFORM_SESSION_AND_HUB_RUN_REQUIRED",403)
         if key is None:
             # Existing CLI/simple-page callers keep the exact original contract.
             if set(body) != {"run", "samples"}:
@@ -652,10 +765,31 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             raise ValueError("Duplicate submission identity")
         state = require_journal()
         state.validate_id(key)
-        if "run" not in body or set(body) - {"run", "samples", "name"}:
+        if "run" not in body or set(body) - {"run", "samples", "name", "owner", "batch_size", "model_session_id", "training_id", "training_attempt_id"}:
             raise ValueError("Unexpected submission fields")
         run = run_document(body["run"])
-        await credential_ready(run)
+        principal = request.get(PRINCIPAL)
+        if principal is not None:
+            quota_policy = identities.quotas.get(principal.workspace_id)
+            await invoke(request,lambda c:c.management.workspace_quota(principal.workspace_id,quota_policy))
+            if run.get("purpose") == "training":
+                if not body.get("training_id"):
+                    raise IdentityError("LOCAL_TRAINING_REGISTRATION_REQUIRED",403)
+                await local_training.authorize_rollout(request,body['training_id'],run,body.get('training_attempt_id'))
+            elif 'training_id' in body:
+                raise ValueError('TRAINING_PURPOSE_REQUIRED')
+            if model_sessions.settings is None:
+                raise IdentityError("MODEL_SESSIONS_NOT_CONFIGURED",503)
+            if run.get("model",{}).get("credential_ref") or run.get("model",{}).get("tokenization"):
+                raise IdentityError("LOCAL_MODEL_SESSION_REQUIRES_NO_PLATFORM_SECRET_OR_TOKENIZER",403)
+            from .authorized_hub import AuthorizedHub
+            selected_hub = AuthorizedHub(hub,identities.resources,principal)
+            resolved,_ = await offload(lambda: resolve_hub_run(run, selected_hub, SchemaRegistry.bundled()))
+            await credential_ready({"model":{"credential_ref":model_sessions.settings["credential_ref"]}})
+        else:
+            if "model_session_id" in body or "training_id" in body:
+                raise IdentityError("WORKSPACE_IDENTITY_REQUIRED",403)
+            await credential_ready(run)
         name = body.get("name", "")
         if not isinstance(name, str) or len(name) > 200:
             raise ValueError("Invalid display name")
@@ -664,7 +798,23 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             raise ValueError("Expected nonempty standardized samples")
         if samples is None and (hub is None or "dataset" not in run):
             raise web.HTTPBadRequest(text="HUB_DATASET_REQUIRED")
+        ownership = submission_ownership(request, body)
+        key = state.scoped_identifier(key, "run", ownership)
+        if ownership and "run_id" in run:
+            raise ValueError("OWNED_RUN_ID_IS_SERVER_ASSIGNED")
+        batch_size = body.get("batch_size", 100)
+        if type(batch_size) is not int or not 1 <= batch_size <= 1000:
+            raise ValueError("INVALID_SUBMISSION_WINDOW")
         value = {"run": run, "name": name}
+        if principal is not None:
+            value["model_session_id"] = body["model_session_id"]
+            if 'training_id' in body:
+                value['training_id'] = body['training_id']
+                value['training_attempt_id'] = body['training_attempt_id']
+        if batch_size != 100:
+            value["batch_size"] = batch_size
+        if ownership:
+            value["owner"] = ownership
         if samples is not None:
             value["samples"] = samples
         fingerprint = hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
@@ -675,24 +825,48 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             except KeyError:
                 raise web.HTTPServiceUnavailable(text="SUBMISSION_CAPACITY") from None
         try:
-            current, created = state.begin(key, fingerprint, name)
+            intent = {"run": run, "batch_size": batch_size}
+            if principal is not None:
+                intent["model_session_id"] = body["model_session_id"]
+                if 'training_id' in body:
+                    intent['training_id'] = body['training_id']
+                    intent['training_attempt_id'] = body['training_attempt_id']
+            if samples is not None:
+                intent["samples"] = samples
+            current, created = state.begin(key, fingerprint, name, ownership=ownership, intent=intent, pending_limit=quota_policy["max_pending_runs"] if principal else None)
         except FileExistsError:
             raise web.HTTPConflict(text="IDEMPOTENCY_CONFLICT") from None
+        if principal is not None:
+            try:
+                routed_model = model_sessions.bind(principal,body["model_session_id"],current["run_id"],resolved["model"],resolved.get('training'))
+                if 'training_id' in body:
+                    state.training_link(key,body['training_id'],body['training_attempt_id'])
+            except Exception:
+                if created: state.failed(key,"MODEL_SESSION_NOT_BOUND")
+                raise
         if created:
-            launch_submission(lambda: perform_submission(key, run, samples))
+            work = state.preparation(key)
+            if principal is not None:
+                work["run"]["model"] = routed_model
+            launch_submission(lambda: perform_submission(key, **work, principal=principal))
         return web.json_response(current, status=200 if current["state"] == "accepted" else 202)
 
     async def submission_status(request):
         query_fields(request, set())
         try:
-            return web.json_response(require_journal().get(request.match_info["submission_id"]))
+            state = require_journal()
+            identifier = request.match_info["submission_id"]
+            if PRINCIPAL in request and state.ownership(identifier).get("workspace_id") != request[PRINCIPAL].workspace_id:
+                raise KeyError(identifier)
+            return web.json_response(state.get(identifier))
         except KeyError:
             raise web.HTTPNotFound(text="SUBMISSION_NOT_FOUND") from None
 
     async def submission_list(request):
         query_fields(request, {"limit", "offset"})
         return web.json_response(require_journal().list(
-            page_number(request, "limit", 20, 100), page_number(request, "offset", 0)))
+            page_number(request, "limit", 20, 100), page_number(request, "offset", 0),
+            workspace_id=request[PRINCIPAL].workspace_id if PRINCIPAL in request else None))
 
     async def retry_submission(request):
         query_fields(request, set())
@@ -703,22 +877,51 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         state = require_journal()
         identifier = request.match_info["submission_id"]
         try:
-            current, prepared = state.retry(identifier)
+            owner = state.ownership(identifier)
+            if platform_mode and owner:
+                identities.submission_owner(owner)
+            current, work = state.retry(identifier)
         except KeyError:
             raise web.HTTPNotFound(text="SUBMISSION_NOT_FOUND") from None
-        if prepared is not None:
-            launch_submission(lambda: perform_submission(identifier, prepared=prepared))
+        if work is not None:
+            try:
+                await credential_ready(work["prepared"]["run_spec"] if "prepared" in work else work["run"])
+            except Exception as error:
+                state.failed(identifier, safe_error(error))
+                raise
+            launch_submission(lambda: perform_submission(identifier, **work))
         return web.json_response(current, status=200 if current["state"] == "accepted" else 202)
 
     async def run_config(request):
         query_fields(request, set())
         identifier = request.match_info["run_id"]
         registry.validate("RunQuery", {"run_id": identifier})
-        spec = await invoke(request, lambda client: client.run_spec(identifier))
-        response = {"run_spec": spec}
+        def read(client):
+            principal = request.get(PRINCIPAL)
+            record = owned_run(client, principal, identifier)
+            return {"run_spec": client.run_spec(identifier),
+                    "can_cancel": can_manage_run(principal, record["run"] if record else {})}
+        response = await invoke(request, read)
         if journal is not None:
             response["name"] = journal.name(identifier)
         return web.json_response(response)
+
+    async def run_observation_plan(request):
+        query_fields(request, set())
+        identifier = request.match_info["run_id"]
+        registry.validate("RunQuery", {"run_id": identifier})
+        def read(client):
+            owned_run(client, request.get(PRINCIPAL), identifier)
+            try:
+                plan = require_journal().observation_plan(identifier)
+            except KeyError:
+                raise web.HTTPNotFound(text="RUN_OBSERVATION_NOT_FOUND") from None
+            registry.validate("RunObservationPlan", plan)
+            content = json.dumps(plan, allow_nan=False)
+            if len(content.encode()) > 16 * 1024 * 1024:
+                raise web.HTTPRequestEntityTooLarge(max_size=16 * 1024 * 1024, actual_size=len(content.encode()))
+            return content
+        return web.Response(text=await invoke(request, read), content_type="application/json")
 
     async def export_run(request):
         query_fields(request, {"attachments"})
@@ -741,6 +944,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         root = Path(temporary.name)
         def archive(client):
             try:
+                owned_run(client, request.get(PRINCIPAL), identifier)
                 report = export_results(client, read_results(client),
                                         root / "results", attachments=attachments == "true",
                                         max_bytes=256 * 1024 * 1024)
@@ -793,8 +997,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         query_fields(request, set())
         registry.validate("RunQuery", {"run_id": request.match_info["run_id"]})
         return web.json_response(
-            await invoke(
-                request, lambda client: client.run_status(request.match_info["run_id"])
+            await invoke_run(
+                request, request.match_info["run_id"], lambda client: client.run_status(request.match_info["run_id"])
             )
         )
 
@@ -806,7 +1010,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         if "episode_id" in request.query:
             query["episode_id"] = request.query["episode_id"]
         registry.validate("CursorRequest", query)
-        return web.json_response(await invoke(request, lambda client: client.results(query["run_id"], **{key: value for key, value in query.items() if key != "run_id"})))
+        return web.json_response(await invoke_run(request, query["run_id"], lambda client: client.results(query["run_id"], **{key: value for key, value in query.items() if key != "run_id"})))
 
     async def cancel(request):
         query_fields(request, set())
@@ -814,8 +1018,33 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         if request.can_read_body and await request.json() != {}:
             raise ValueError("Cancellation does not take execution parameters")
         identifier = request.match_info["run_id"]
-        await invoke(request, lambda client: client.management.stop("run", identifier))
+        await invoke_run(request, identifier, lambda client: client.management.stop("run", identifier), write=True)
         return web.json_response({"run_id": identifier, "accepted": True})
+
+    async def management_record(request):
+        if console_settings is not None and PRINCIPAL not in request:
+            require_management(request)
+        query_fields(request, set())
+        kind, identifier = request.match_info["kind"], request.match_info["identifier"]
+        def read(client):
+            owned_run(client, request.get(PRINCIPAL), identifier)
+            return client.management.get(kind, identifier)
+        return web.json_response(await invoke(request, read))
+
+    async def result_file(request):
+        query_fields(request, set())
+        body = await request.json()
+        if not isinstance(body, dict) or set(body) != {"result", "reference"}:
+            raise ValueError("Expected stored result and file reference")
+        registry.validate("EpisodeResult", body["result"])
+        registry.validate("ArtifactRef", body["reference"])
+        # Existing gRPC reader proves membership and checks digest/size. Bound
+        # this bytes-returning adapter; large archives use the existing exporter.
+        if body["reference"]["size_bytes"] > 16 * 1024 * 1024:
+            raise web.HTTPRequestEntityTooLarge(max_size=16 * 1024 * 1024, actual_size=body["reference"]["size_bytes"])
+        content = await invoke(request, lambda client: client.read_result_file(
+            stored_result(client, request.get(PRINCIPAL), body["result"]), body["reference"]))
+        return web.Response(body=content, content_type="application/octet-stream")
 
     async def trajectory(request):
         body = await request.json()
@@ -824,7 +1053,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
 
         def read(client):
             client.registry.validate("EpisodeResult", body["result"])
-            manifest, events = client.load_trajectory(body["result"])
+            manifest, events = client.load_trajectory(stored_result(client, request.get(PRINCIPAL), body["result"]))
             return {"manifest": manifest, "events": events}
 
         return web.json_response(await invoke(request, read))
@@ -869,6 +1098,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     def training_call(action, identifier, body=None):
         state = require_journal()
         kind, saved = state.operation_request(identifier)
+        if kind == 'local_training':
+            raise web.HTTPConflict(text='LOCAL_LAUNCH_CANNOT_BE_REPLAYED')
         if kind != "training":
             raise ValueError("NOT_A_TRAINING_OPERATION")
         settings = training_settings()
@@ -883,6 +1114,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         if re.fullmatch(r"[A-Z][A-Z0-9_]{2,80}", value):
             return value
         if isinstance(error, grpc.RpcError):
+            if error.details() in {"WORKSPACE_PENDING_QUOTA","WORKSPACE_QUEUE_QUOTA","STALE_TRAINING_ATTEMPT"}: return error.details()
             return error.code().name
         return type(error).__name__
 
@@ -990,32 +1222,40 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         return web.json_response(current, status=200 if current["state"] == "succeeded" else 202)
 
     async def capabilities(request):
+        if platform_mode and (PRINCIPAL in request or not request.headers.getall("Authorization", [])):
+            return web.json_response({"platform": True, "local_training": bool(PRINCIPAL in request and request[PRINCIPAL].role in {'member','admin'} and model_sessions.settings),
+                "environment_publication": bool(PRINCIPAL in request and request[PRINCIPAL].role in {"member", "admin"} and console_settings.get("publication_enabled") and hub is not None),
+                "submissions": bool(PRINCIPAL in request and request[PRINCIPAL].role in {"admin","member"} and model_sessions.settings), "management": False, "publication": False,
+                "deployment": False, "training": False, "authorization_required": True})
         return web.json_response({"submissions": journal is not None, "management": console_settings is not None,
             "publication": bool(console_settings and console_settings.get("publication_enabled")),
             "deployment": bool(console_settings and "cluster_config" in console_settings),
-            "training": bool(console_settings and "training" in console_settings), "authorization_required": bool(console_settings and console_settings.get("authentication", "token") == "token")})
+            "training": bool(console_settings and "training" in console_settings), "authorization_required": bool(console_settings and console_settings.get("authentication", "token") in {"token", "platform"})})
 
     async def packages(request):
-        query_fields(request, {"role", "search", "offset", "limit"})
+        query_fields(request, {"role", "search", "offset", "limit", "view"})
         query = {"search": request.query.get("search", ""), "offset": page_number(request, "offset", 0),
                  "limit": page_number(request, "limit", 20, 100)}
         if "role" in request.query:
             query["role"] = request.query["role"]
+        scope_query(request, identities, query, 'package')
         registry.validate("HubPackageListQuery", query)
         return web.json_response(await invoke_hub(lambda client: client.list_packages(**query)))
 
     async def package_catalog(request):
-        query_fields(request, {"role", "search", "offset", "limit"})
+        query_fields(request, {"role", "search", "offset", "limit", "view"})
         query = {"search": request.query.get("search", ""), "offset": page_number(request, "offset", 0),
                  "limit": page_number(request, "limit", 20, 100)}
         if "role" in request.query:
             query["role"] = request.query["role"]
+        scope_query(request, identities, query, 'package')
         registry.validate("HubPackageListQuery", query)
         return web.json_response(await invoke_hub(lambda client: client.package_catalog(**query)))
 
     async def package_source(request):
         reference = await request.json()
         registry.validate("ResolvedComponent", reference)
+        require_resource(request, identities, "package", reference, permission="source")
         def read(client):
             try:
                 return client.package_sources(reference)
@@ -1167,6 +1407,10 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             raise ValueError("RETRY_CANNOT_REPLACE_INPUT")
         identifier = request.match_info["operation_id"]
         kind, saved = state.operation_request(identifier)
+        if kind == 'local_training':
+            raise web.HTTPConflict(text='LOCAL_LAUNCH_CANNOT_BE_REPLAYED')
+        if kind == 'image_import':
+            raise web.HTTPConflict(text='RETRY_IMAGE_THROUGH_PUBLICATION')
         require_management(request, "publication" if kind.startswith("package_") or kind == "dataset_publish" else "training" if kind == "training" else "deployment")
         if len(submissions) >= 8:
             raise web.HTTPServiceUnavailable(text="OPERATION_CAPACITY")
@@ -1175,27 +1419,33 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         return web.json_response(state.get_operation(identifier), status=202)
 
     async def training_templates(request):
-        require_management(request, "training")
+        if PRINCIPAL not in request: require_management(request)
         query_fields(request, {"mode"})
         from .integrations.verl.jobs import template
-        return web.json_response({"trainer": template(training_settings(), request.query.get("mode", "sync"))})
+        return web.json_response({"trainer": template({}, request.query.get("mode", "sync"))})
 
-    async def create_training(request):
-        require_management(request, "training")
+    async def validated_training(request):
         if hub is None:
             raise web.HTTPServiceUnavailable(text="HUB_NOT_CONFIGURED")
         body = await request.json()
         if not isinstance(body, dict) or not {"run", "trainer", "mode"} <= set(body) or set(body) - {"run", "trainer", "mode", "name", "validation_run"}:
             raise ValueError("EXPECTED_TRAINING_CONFIG")
+        from .integrations.verl.configuration import launch_request
+        authored = launch_request(body["run"], body["trainer"], mode=body["mode"], validation_run=body.get("validation_run"))
+        body = {**body, **authored}
         body["run"] = run_document(body["run"])
-        await credential_ready(body["run"])
+        if PRINCIPAL not in request:
+            await credential_ready(body["run"])
+        elif body['run'].get('model',{}).get('credential_ref') or body['run'].get('model',{}).get('tokenization'):
+            raise IdentityError('LOCAL_MODEL_MUST_OWN_TOKENIZATION',403)
         if not isinstance(body.get("name", ""), str) or len(body.get("name", "")) > 200:
             raise ValueError("INVALID_TRAINING_NAME")
         from .integrations.verl.jobs import validate_config
         if "validation_run" in body:
             body["validation_run"] = run_document(body["validation_run"])
         try:
-            validate_config(training_settings(), {key: body[key] for key in ("run", "trainer", "mode", "validation_run") if key in body})
+            settings = training_settings() if console_settings and "training" in console_settings else {}
+            validate_config(settings, {key: body[key] for key in ("run", "trainer", "mode", "validation_run") if key in body})
         except ValueError as error:
             # Only stable configuration codes are public, never exception payloads.
             code = str(error)
@@ -1204,12 +1454,25 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                         "TRAINING_MODEL_REQUIRED", "TRAINING_MODEL_MISMATCH",
                         "UNKNOWN_TRAINING_SETTING", "INVALID_TRAINING_SETTING_TYPE",
                         "INVALID_TRAINING_RESOURCES"}:
-                return web.json_response({"error": code}, status=400)
+                raise web.HTTPBadRequest(text=json.dumps({"error": code}), content_type="application/json") from None
             raise
         # Resolve both partitions through the same official package/schema rules.
-        await invoke(request, lambda client: resolve_hub_run(body["run"], hub, client.registry))
+        from .authorized_hub import AuthorizedHub
+        selected_hub = AuthorizedHub(hub,identities.resources,request[PRINCIPAL]) if PRINCIPAL in request else hub
+        await invoke(request, lambda client: resolve_hub_run(body["run"], selected_hub, client.registry))
         if "validation_run" in body:
-            await invoke(request, lambda client: resolve_hub_run(body["validation_run"], hub, client.registry))
+            await invoke(request, lambda client: resolve_hub_run(body["validation_run"], selected_hub, client.registry))
+        return body
+
+    async def validate_training(request):
+        if PRINCIPAL not in request: require_management(request)
+        query_fields(request, set())
+        await validated_training(request)
+        return web.json_response({"valid": True})
+
+    async def create_training(request):
+        require_management(request, "training")
+        body = await validated_training(request)
         return start_operation(request, "training", body)
 
     async def training_list(request):
@@ -1219,6 +1482,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             purpose="training", limit=page_number(request, "limit", 20, 100), offset=page_number(request, "offset", 0))))
 
     async def training_detail(request):
+        if PRINCIPAL in request:
+            return await local_training.detail(request)
         state = require_management(request, "training")
         identifier = request.match_info["training_id"]
         try:
@@ -1248,6 +1513,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         return web.json_response(result)
 
     async def stop_training(request):
+        if PRINCIPAL in request:
+            return await local_training.stop(request,from_console=True)
         require_management(request, "training")
         body = await request.json()
         if not isinstance(body, dict) or set(body) != {"cancel_sampling"} or type(body["cancel_sampling"]) is not bool:
@@ -1260,6 +1527,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         return web.json_response(await offload(lambda: training_call("stop", identifier, body)))
 
     async def training_output(request):
+        if PRINCIPAL in request:
+            return await local_training.output(request)
         require_management(request, "training")
         query_fields(request, {"offset", "limit"})
         action = request.match_info["output"]
@@ -1282,6 +1551,19 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         return web.json_response(await invoke(request, lambda client: migrate_training(
             state, client, hub, body["training_id"], training_call, apply=body["apply"])))
 
+    install_identity_routes(app, lambda: identities, require_management)
+    from .platform_quota import install_quota_routes
+    install_quota_routes(app, lambda: identities, invoke, require_management, invoke_hub)
+    install_resource_routes(app, lambda: identities, require_management, invoke_hub, registry)
+    from .web_publication import install_publication_routes
+    install_publication_routes(app, lambda: identities, require_journal, invoke_hub, registry,
+        lambda: bool(console_settings and console_settings.get("publication_enabled") and hub is not None),
+        (console_settings or {}).get("publication_image_prefixes"))
+    from .web_local_training import LocalTraining
+    local_training = LocalTraining(lambda:identities,require_journal,hub,invoke,lambda:bool(model_sessions.settings))
+    local_training.install(app)
+    app.router.add_get("/api/model-sessions",model_sessions.connect)
+    app.router.add_post(ModelSessions.relay_route,model_sessions.relay)
     app.router.add_get("/api/capabilities", capabilities)
     app.router.add_get("/api/packages", packages)
     app.router.add_get("/api/packages/catalog", package_catalog)
@@ -1298,6 +1580,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     app.router.add_get("/api/operations/{operation_id}", operation_detail)
     app.router.add_post("/api/operations/{operation_id}/retry", operation_retry)
     app.router.add_get("/api/trainings/templates", training_templates)
+    app.router.add_post("/api/trainings/validate", validate_training)
     app.router.add_get("/api/trainings", training_list)
     app.router.add_post("/api/trainings", create_training)
     app.router.add_get("/api/trainings/{training_id}", training_detail)
@@ -1318,6 +1601,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     app.router.add_get("/api/submissions", submission_list)
     app.router.add_get("/api/submissions/{submission_id}", submission_status)
     app.router.add_post("/api/submissions/{submission_id}/retry", retry_submission)
+    app.router.add_get("/api/runs/{run_id}/observation-plan", run_observation_plan)
     app.router.add_post("/api/runs/validate", validate_run)
     app.router.add_get("/api/runs/{run_id}/config", run_config)
     app.router.add_get("/api/runs/{run_id}/export", export_run)
@@ -1330,6 +1614,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     app.router.add_get("/api/runs/{run_id}/results", results)
     app.router.add_post("/api/runs/{run_id}/cancel", cancel)
     app.router.add_post("/api/trajectory", trajectory)
+    app.router.add_post("/api/result-files", result_file)
+    app.router.add_get("/api/management/{kind:run|training}/{identifier}", management_record)
     return app
 
 
@@ -1371,8 +1657,14 @@ def main(argv=None):
             journal.close()
         print(json.dumps({"relocated": True}))
         return
+    settings=load_console_settings(args.console_config)
+    if settings and settings.get("authentication")=="platform":
+        from uenv.sdk.service_auth import credentials,authorization
+        if credentials() is None: parser.error("Platform mode requires UENV_SERVICE_AUTH_FILE for internal services")
+        authorization(args.endpoint)
+        if args.hub: authorization(args.hub)
     web.run_app(
-        create_app(args.endpoint, hub=hub, state_dir=args.state_dir, console_settings=load_console_settings(args.console_config),
+        create_app(args.endpoint, hub=hub, state_dir=args.state_dir, console_settings=settings,
                    **({"metrics_endpoint": args.metrics_endpoint} if args.metrics_endpoint else {})),
         host=args.listen,
         port=args.port,

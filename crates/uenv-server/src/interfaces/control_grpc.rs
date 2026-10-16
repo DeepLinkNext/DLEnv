@@ -22,10 +22,10 @@ fn ack() -> Response<pb::Ack> {
 #[derive(Clone)]
 pub struct ControlGrpc(pub Arc<ControlPlane>);
 impl ControlGrpc {
-    pub fn into_service(self) -> pb::control_plane_service_server::ControlPlaneServiceServer<Self> {
-        pb::control_plane_service_server::ControlPlaneServiceServer::new(self)
+    pub fn into_service(self) -> tonic::service::interceptor::InterceptedService<pb::control_plane_service_server::ControlPlaneServiceServer<Self>, uenv_common::service_auth::Incoming> {
+        tonic::service::interceptor::InterceptedService::new(pb::control_plane_service_server::ControlPlaneServiceServer::new(self)
             .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
-            .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+            .send_compressed(tonic::codec::CompressionEncoding::Gzip), uenv_common::service_auth::Incoming("server.control"))
     }
 }
 #[tonic::async_trait]

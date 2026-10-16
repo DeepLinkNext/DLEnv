@@ -15,13 +15,13 @@ class RunController:
         client.registry.validate("BatchRequest", prepared)
         # Exact prepared identities must be durable before any remote side effect.
         self.journal.save_window(identifier, prepared, batch_size)
-        client.management.register_run(run_registration(prepared, name=name))
+        client.management.register_run({**run_registration(prepared, name=name), **self.journal.ownership(identifier), **self.journal.training_link(identifier)})
 
     def advance(self, client, identifier):
         work = self.journal.read_window(identifier)
         prepared = work["prepared"]
         run_id = prepared["run_spec"]["run_id"]
-        registration = run_registration(prepared, name=self.journal.get(identifier)["name"])
+        registration = {**run_registration(prepared, name=self.journal.get(identifier)["name"]), **self.journal.ownership(identifier), **self.journal.training_link(identifier)}
         record = client.management.register_run(registration)
         lease = client.management.claim("run", run_id, self.owner)
         observation = {"lease": lease, "sequence": record.get("observation", {}).get("sequence", 0) + 1, "source": "bridge"}

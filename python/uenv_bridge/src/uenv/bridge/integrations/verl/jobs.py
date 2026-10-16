@@ -25,7 +25,7 @@ import yaml
 from ...training_data import prepare_training
 from ...result_export import training_run_ids
 from .sampling import validate_chat_template_kwargs
-from .configuration import load_template
+from .configuration import load_template, launch_request
 
 
 _TERMINAL = {"SUCCEEDED", "FAILED", "STOPPED"}
@@ -85,6 +85,8 @@ def template(settings, mode):
 
 def _validation_input(settings, cfg, run):
     """Accept an operator-prepared held-out input, never arbitrary data paths."""
+    if "shared_directory" not in settings:
+        raise ValueError("HELD_OUT_VALIDATION_INPUT_REQUIRED")
     files = cfg["data"].get("val_files")
     if not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], str):
         raise ValueError("HELD_OUT_VALIDATION_INPUT_REQUIRED")
@@ -161,6 +163,9 @@ def validate_config(settings, body):
     if not isinstance(body, dict) or not {"run", "trainer", "mode"} <= set(body) or set(body) - {"run", "trainer", "mode", "validation_run"}:
         raise ValueError("EXPECTED_RUN_TRAINER_MODE")
     mode, run, supplied = body["mode"], body["run"], body["trainer"]
+    authored = launch_request(run, supplied, mode=mode, validation_run=body.get("validation_run"))
+    supplied = authored["trainer"]
+    body = {**body, **authored}
     expected = template(settings, mode)
     if not isinstance(run, dict) or run.get("purpose") != "training":
         raise ValueError("TRAINING_RUN_REQUIRED")
@@ -265,7 +270,23 @@ def _info(client, identifier, fingerprint):
             "start_time_ms": info.start_time, "end_time_ms": info.end_time}
 
 
+def configure_recipe(cfg, root, prepared, validation, client_config, identifier):
+    """One native VeRL recipe binding shared by Ray and local process owners."""
+    cfg = deepcopy(cfg)
+    cfg['data']['train_files'] = [str(prepared / 'samples.jsonl')]
+    cfg['data']['val_files'] = [str(validation / 'samples.jsonl')]
+    cfg['trainer']['default_local_dir'] = str(root / 'checkpoints')
+    cfg['trainer']['logger'] = ['console','file']
+    cfg['trainer']['experiment_name'] = identifier
+    cfg['uenv'].update(run_spec_path=str(prepared / 'train.yaml'),client_config=str(client_config),
+                       output_dir=str(root / 'runs'),training_id=identifier)
+    _write(root / 'train.yaml',cfg,as_yaml=True)
+    return cfg
+
+
 def create(settings, identifier, fingerprint, body, *, client_factory=_client, prepare=prepare_training):
+    body = {**body, **launch_request(body["run"], body["trainer"], mode=body["mode"],
+                                    validation_run=body.get("validation_run"))}
     cfg = validate_config(settings, body)
     root = _root(settings, identifier)
     with _job_lock(root):
@@ -314,16 +335,7 @@ def create(settings, identifier, fingerprint, body, *, client_factory=_client, p
                     "validation_samples": len(val_ids), "overlap": 0, **provenance})
                 staged.rename(validation)
         _write(root / "client.yaml", {"server": settings["server"], "hub": settings["hub"]}, as_yaml=True)
-        cfg["data"]["train_files"] = [str(prepared / "samples.jsonl")]
-        cfg["data"]["val_files"] = [str(validation / "samples.jsonl")]
-        cfg["trainer"]["default_local_dir"] = str(root / "checkpoints")
-        cfg["trainer"]["logger"] = ["console", "file"]
-        cfg["trainer"]["experiment_name"] = identifier
-        cfg["uenv"]["run_spec_path"] = str(prepared / "train.yaml")
-        cfg["uenv"]["client_config"] = str(root / "client.yaml")
-        cfg["uenv"]["output_dir"] = str(root / "runs")
-        cfg["uenv"]["training_id"] = identifier
-        _write(root / "train.yaml", cfg, as_yaml=True)
+        configure_recipe(cfg,root,prepared,validation,root / 'client.yaml',identifier)
         # The driver handles the same stdout/stderr stream as the Ray job and keeps
         # a bounded-reader-friendly shared log. No arbitrary shell is accepted.
         command = shlex.join([settings["python"], "-m", "uenv.bridge.integrations.verl.jobs",

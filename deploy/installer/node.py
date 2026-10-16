@@ -26,7 +26,7 @@ from deploy.installer.state import read, atomic, write_json, safe_home, deployme
 from deploy.installer.configuration import configuration_changes
 from deploy.installer.release import release_directory, validate_release, main as install_program
 from deploy.installer.release_files import file_digest, payload_files
-from deploy.installer.topology import systemd_slice, registry_auth
+from deploy.installer.topology import systemd_slice, registry_auth, service_auth
 
 ROOT = Path(__file__).resolve().parents[2]
 UNIT_DIRECTORY = Path("/etc/systemd/system")
@@ -92,6 +92,9 @@ def preflight(source, home, settings, state=None, action="install"):
         if result.stdout.strip() != "loaded":
             raise ValueError(f"Configured systemd slice is not installed: {selected_slice}")
     worker_enabled = "worker" in roles_for(settings)
+    for auth in service_auth(settings.get("service_auth",{})).values():
+        path=Path(auth)
+        if not path.is_file() or path.is_symlink() or path.stat().st_mode & 0o077: raise ValueError("Service authentication file must exist and have private permissions")
     if worker_enabled:
         for key, path in registry_auth(settings.get("registry_auth", {})).items():
             if not (Path(path).is_dir() if key == "docker_config" else Path(path).is_file()):
@@ -504,6 +507,9 @@ def render_units(home, release, generation, settings, identities):
         text = text.replace("[Service]", "[Service]\nEnvironment=UENV_INSTALL_ROOT=" + str(home))
         if settings.get("cluster") and (generation / "tls" / role / "ca.crt").is_file():
             text = text.replace("[Service]", "[Service]\nEnvironment=UENV_CA_CERT=" + str(generation / "tls" / role / "ca.crt"))
+        auth=service_auth(settings.get("service_auth",{})).get(role)
+        if auth:
+            text=text.replace("[Service]","[Service]\n"+systemd_environment("UENV_SERVICE_AUTH_FILE",auth))
         units[name] = text
     return units
 
@@ -909,6 +915,9 @@ def role_environment(home, state, role):
     ca = Path(state["active"]["generation"]) / "tls" / role / "ca.crt"
     if ca.exists():
         env["UENV_CA_CERT"] = str(ca)
+    auth=service_auth(state.get("settings",{}).get("service_auth",{})).get(role)
+    if auth: env["UENV_SERVICE_AUTH_FILE"]=auth
+    else: env.pop("UENV_SERVICE_AUTH_FILE",None)
     return env
 
 
@@ -1243,6 +1252,7 @@ def execute(args):
             settings["publish_client_command"] = node_info.get("publish_client_command", True)
             if "systemd_slice" in node_info:
                 settings["systemd_slice"] = systemd_slice(node_info["systemd_slice"])
+            settings["service_auth"]=service_auth(node_info.get("service_auth",{}))
             selected_auth = registry_auth(node_info.get("registry_auth", {}))
             if selected_auth:
                 settings["registry_auth"] = selected_auth
@@ -1426,6 +1436,7 @@ def inspect_installed(home):
               "publish_client_command": state["settings"].get("publish_client_command", True),
               "systemd_slice": state["settings"].get("systemd_slice"),
               "registry_auth": state["settings"].get("registry_auth", {}),
+              "service_auth":state["settings"].get("service_auth",{}),
               "configs": content(release, "configurations", {"directory": str(home / "config"),
                                                            "roles": list(state["units"])})}
     if result["step"] == "complete":

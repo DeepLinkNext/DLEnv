@@ -369,6 +369,48 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         call = next(c for c in self.process.call_args_list if c.args[0][-1] == 'create')
         self.assertEqual(call.args[1]['request']['validation_run'], validation)
 
+    async def test_configuration_validation_without_ray_does_not_submit(self):
+        settings = {k:v for k,v in self.settings.items() if k != 'training'}
+        http = TestClient(TestServer(create_app('http://server', hub=self.hub,
+            client_factory=self.factory, state_dir=self.root/'assistant-state', console_settings=settings)))
+        await http.start_server()
+        self.addAsyncCleanup(http.close)
+        response = await http.get('/api/trainings/templates')
+        self.assertEqual(response.status, 403)
+        response = await http.get('/api/trainings/templates', headers=self.headers)
+        self.assertEqual(response.status, 200, await response.text())
+        cfg = (await response.json())['trainer']
+        cfg['actor_rollout_ref']['model']['path'] = '/user/model'
+        run = {'purpose':'training', 'model':{'model_id':'/user/model'}, 'dataset':{'id':'data','split':'train'}}
+        cfg['uenv']['validation_run'] = {**run, 'dataset':{'id':'data','split':'test'}}
+        with patch('uenv.bridge.web.resolve_hub_run', return_value=({},{})) as resolve:
+            response = await http.post('/api/trainings/validate', json={'run':run,'trainer':cfg,'mode':'sync'}, headers=self.headers)
+        self.assertEqual(response.status, 200, await response.text())
+        self.assertEqual(await response.json(), {'valid':True})
+        self.assertEqual(resolve.call_count, 2)
+        self.process.assert_not_called()
+        self.client.management.register_training.assert_not_called()
+        response = await http.get('/api/operations', headers=self.headers)
+        self.assertEqual((await response.json())['operations'], [])
+        cfg['uenv']['validation_run'] = run
+        response = await http.post('/api/trainings/validate', json={'run':run,'trainer':cfg,'mode':'sync'}, headers=self.headers)
+        self.assertEqual(response.status, 400)
+        self.assertEqual(await response.json(), {'error':'TRAIN_VALIDATION_OVERLAP'})
+
+    async def test_nested_validation_reaches_original_managed_training(self):
+        cfg = template({}, 'sync')
+        cfg['actor_rollout_ref']['model']['path'] = '/shared/model'
+        run = {'purpose':'training', 'model':{'model_id':'/shared/model'}, 'dataset':{'id':'data','split':'train'}}
+        validation = {**run, 'dataset':{'id':'data','split':'test'}}
+        cfg['uenv']['validation_run'] = validation
+        with patch('uenv.bridge.web.resolve_hub_run', return_value=({},{})):
+            response = await self.post('/api/trainings', {'run':run,'trainer':cfg,'mode':'sync'}, key='training-two-yaml')
+            self.assertEqual(response.status, 202, await response.text())
+            await self.finished('training-two-yaml')
+        call = next(c for c in self.process.call_args_list if c.args[0][-1] == 'create')
+        self.assertEqual(call.args[1]['request']['validation_run'], validation)
+        self.assertNotIn('validation_run', call.args[1]['request']['trainer']['uenv'])
+
     async def test_training_missing_validation_exposes_only_stable_code(self):
         cfg = template({'release_directory': str(ROOT)}, 'sync')
         cfg['actor_rollout_ref']['model']['path'] = '/shared/model'

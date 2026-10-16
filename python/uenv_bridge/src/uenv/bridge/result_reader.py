@@ -13,15 +13,23 @@ class ResultReader:
     """
 
     def __init__(self, client, prepared, *, timeout, poll_interval=0.2, stop_event=None, on_idle=None,
-                 deadline=None):
+                 deadline=None, observation_plan=None):
         if (timeout is not None and (
             type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0
         )) or not math.isfinite(poll_interval) or poll_interval <= 0:
             raise ValueError("wait limits must be positive and finite")
         if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)):
             raise ValueError("deadline must be finite")
-        request = deepcopy(prepared)
-        client.registry.validate("BatchRequest", request)
+        if observation_plan is None:
+            request = deepcopy(prepared)
+            client.registry.validate("BatchRequest", request)
+        else:
+            from .management_client import validate_observation_plan
+            plan = deepcopy(observation_plan)
+            validate_observation_plan(client.registry, plan)
+            request = {"run_spec": {"run_id": plan["registration"]["run_id"]},
+                       "episodes": [{"episode_id": e["episode_id"], "task": {
+                           "sample_id": e["sample_id"], "dataset": e["dataset"]}} for e in plan["episodes"]]}
         self.client = client
         self.run_id = request["run_spec"]["run_id"]
         self.pending = {e["episode_id"]: e for e in request["episodes"]}

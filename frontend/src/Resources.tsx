@@ -1,3 +1,5 @@
+import { PublicationGuide } from "./CommandGuide";
+import { HubViewTabs } from "./HubView";
 import { DatasetBrowser } from "./DatasetBrowser";
 import { useEffect, useRef, useState } from "react";
 import { parse, stringify } from "yaml";
@@ -96,6 +98,8 @@ export function ComponentCatalog({ kind }: { kind: "agent" | "tool" }) {
   return <ComponentBrowser role={kind === "tool" ? "tools" : kind} />;
 }
 function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
+  const { identity, capabilities } = useStore();
+  const [view, setView] = useState<api.HubView>("all");
   const [search, setSearch] = useState(
       new URLSearchParams(location.hash.split("?")[1]).get("search") || "",
     ),
@@ -112,7 +116,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
     setPage(undefined);
     setError("");
     api
-      .packageCatalog(role, search, offset, 20, controller.signal)
+      .packageCatalog(role, search, offset, 20, controller.signal, view)
       .then((value) => {
         if (!controller.signal.aborted) setPage(value);
       })
@@ -120,7 +124,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
         if (!controller.signal.aborted) setError(message(e));
       });
     return () => controller.abort();
-  }, [role, search, offset, revision]);
+  }, [role, search, offset, revision, view]);
   return (
     <>
       <PageHead
@@ -129,7 +133,8 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
         actions={
           <>
             <Button onClick={() => refresh((n) => n + 1)}>刷新</Button>
-            <Button onClick={() => setUpload(true)}>上传代码项目</Button>
+            <PublicationGuide />
+            {capabilities?.publication && <Button onClick={() => setUpload(true)}>上传代码项目</Button>}
             <Button
               variant="primary"
               onClick={() =>
@@ -143,6 +148,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
           </>
         }
       />
+      {identity && <HubViewTabs value={view} onChange={value => { setView(value); setOffsets([0]); setPage(undefined); setPackageId(undefined); setSelected(undefined); }} />}
       <Panel>
         <div className="table-toolbar">
           <SearchBox
@@ -218,6 +224,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
       {packageId && (
         <PackageVersions
           id={packageId}
+          view={view}
           onClose={() => setPackageId(undefined)}
           onSelect={(release) => {
             setPackageId(undefined);
@@ -741,10 +748,12 @@ export function PackagePicker({
 
 function PackageVersions({
   id,
+  view,
   onClose,
   onSelect,
 }: {
   id: string;
+  view: api.HubView;
   onClose: () => void;
   onSelect: (release: api.PackageRelease) => void;
 }) {
@@ -757,7 +766,7 @@ function PackageVersions({
     setPage(undefined);
     setError("");
     api
-      .listPackageReleases(id, offset, 20, controller.signal)
+      .listPackageReleases(id, offset, 20, controller.signal, view)
       .then((value) => {
         if (!controller.signal.aborted) setPage(value);
       })
@@ -765,7 +774,7 @@ function PackageVersions({
         if (!controller.signal.aborted) setError(message(e));
       });
     return () => controller.abort();
-  }, [id, offset]);
+  }, [id, offset, view]);
   return (
     <Modal title={id + " · 代码版本"} onClose={onClose}>
       {error && <Notice tone="red">{error}</Notice>}

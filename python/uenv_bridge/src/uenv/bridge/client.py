@@ -182,6 +182,9 @@ class UEnvClient:
                 if parsed.scheme == "https"
                 else grpc.insecure_channel(parsed.netloc)
             )
+        if self._owns_channel:
+            from uenv.sdk.service_auth import authenticated_channel
+            channel = authenticated_channel(channel, endpoint)
         self.channel = channel
         self.stub = services_pb2_grpc.EpisodeServiceStub(channel)
 

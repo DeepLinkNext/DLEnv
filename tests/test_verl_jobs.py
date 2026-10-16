@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 from uenv.bridge.integrations.verl import jobs
-from uenv.bridge.integrations.verl.configuration import export_templates
+from uenv.bridge.integrations.verl.configuration import export_templates, launch_request
 from uenv.bridge.result_export import training_results, training_run_ids
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,7 +56,6 @@ class VeRLJobsTests(unittest.TestCase):
                 jobs.validate_config(self.settings, body)
         self.client.submit_job.assert_not_called()
 
-
     def prepare_files(self, run, destination, *, config):
         self.assertEqual(yaml.safe_load(Path(run).read_text())['purpose'], 'training')
         self.assertEqual(yaml.safe_load(Path(config).read_text()), {'server': 'http://server', 'hub': 'http://hub'})
@@ -83,6 +82,38 @@ class VeRLJobsTests(unittest.TestCase):
             body['trainer']['actor_rollout_ref']['model']['path'] = body['run']['model']['model_id']
             result = jobs.validate_config(self.settings, body)
             self.assertTrue(Path(result['actor_rollout_ref']['rollout']['agent']['agent_loop_config_path']).is_file())
+        self.client.submit_job.assert_not_called()
+
+    def test_two_yaml_validation_uses_existing_held_out_preparation(self):
+        self.body = self.hub_validation_body()
+        validation = self.body.pop("validation_run")
+        self.body["trainer"]["uenv"]["validation_run"] = validation
+        before = deepcopy(self.body)
+        cfg = jobs.validate_config(self.settings, self.body)
+        self.assertNotIn("validation_run", cfg["uenv"])
+        self.assertEqual(self.body, before)
+        def prepare(run, destination, *, config):
+            doc = yaml.safe_load(Path(run).read_text())
+            destination.mkdir()
+            (destination / "samples.jsonl").write_text(json.dumps({
+                "task": {"dataset": doc["dataset"], "sample_id": doc["dataset"]["split"]}}) + "\n")
+            (destination / "train.yaml").write_text(yaml.safe_dump(doc))
+        self.prepare.side_effect = prepare
+        self.create()
+        self.assertEqual(self.prepare.call_count, 2)
+        self.client.submit_job.assert_called_once()
+        request = launch_request(self.body["run"], self.body["trainer"])
+        self.assertEqual(request["validation_run"], validation)
+        self.assertNotIn("validation_run", request["trainer"]["uenv"])
+
+    def test_two_yaml_validation_conflicts_and_overlap_are_rejected(self):
+        body = self.hub_validation_body()
+        body["trainer"]["uenv"]["validation_run"] = deepcopy(body["run"])
+        with self.assertRaisesRegex(ValueError, "VALIDATION_RUN_CONFLICT"):
+            jobs.validate_config(self.settings, body)
+        del body["validation_run"]
+        with self.assertRaisesRegex(ValueError, "TRAIN_VALIDATION_OVERLAP"):
+            jobs.validate_config(self.settings, body)
         self.client.submit_job.assert_not_called()
 
     def test_exported_recipes_use_operator_package_for_both_modes(self):

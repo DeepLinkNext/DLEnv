@@ -8,5 +8,7 @@ pub trait RunManagementRepository: Send {
     fn stop_managed(&mut self, target: &Value, now: u64) -> Result<Value>;
     fn claim_management(&mut self, request: &Value, now: u64) -> Result<Value>;
     fn observe_management(&mut self, observation: &Value, now: u64) -> Result<Value>;
+    fn workspace_quota(&mut self, request: &Value) -> Result<Value>;
+    fn begin_training_attempt(&mut self, request: &Value, now: u64) -> Result<Value>;
     fn run_catalog(&self, query: &Value, now: u64) -> Result<Value>;
 }

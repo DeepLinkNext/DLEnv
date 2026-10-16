@@ -35,6 +35,7 @@ pub fn router(state: AppState) -> Router {
         .route("/packages/resolve", post(package))
         .route("/data/publish", post(publish_data))
         .route("/images/import", post(import_image))
+        .route("/images/storage", post(image_storage))
         .route("/data/resolve", post(data))
         .route("/data/samples", post(samples))
         .route("/files/read", post(file))
@@ -43,6 +44,7 @@ pub fn router(state: AppState) -> Router {
             put(upload).layer(DefaultBodyLimit::disable()),
         )
         .route("/admin/audit-log", get(super::admin_http::audit_log))
+        .layer(axum::middleware::from_fn(service_auth))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -76,6 +78,9 @@ async fn publish_package(
 }
 async fn package(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
     Ok(Json(s.registry.package(&v).await?))
+}
+async fn image_storage(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+    Ok(Json(s.registry.image_storage(&v).await?))
 }
 async fn import_image(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
     Ok(Json(s.registry.import_image(&v, &s.config.images).await?))
@@ -168,4 +173,14 @@ async fn archive_package(
     Json(v): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     Ok(Json(s.registry.archive_package(&v).await?))
+}
+
+async fn service_auth(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let path = request.uri().path();
+    let read = ["/packages/list","/packages/catalog","/releases/list","/data/list","/data/catalog","/data/versions","/packages/resolve","/data/resolve","/data/samples","/files/read"];
+    let scope = if read.contains(&path.trim_start_matches("/api/v1")) { "hub.read" } else { "hub.write" };
+    match uenv_common::service_auth::authorize(request.headers().get("authorization").and_then(|v| v.to_str().ok()), scope, None) {
+        Ok(()) => next.run(request).await,
+        Err(e) => (if e.message()=="SERVICE_SCOPE_DENIED" { axum::http::StatusCode::FORBIDDEN } else { axum::http::StatusCode::UNAUTHORIZED }, Json(serde_json::json!({"error":{"message":e.message()}}))).into_response(),
+    }
 }

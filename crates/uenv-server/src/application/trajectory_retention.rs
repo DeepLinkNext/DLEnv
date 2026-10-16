@@ -18,13 +18,39 @@ pub fn prune(
     now: u64,
     apply: bool,
 ) -> Result<Value> {
+    prune_inner(repository, root, now, apply, false)
+}
+
+pub fn prune_results(
+    repository: &dyn EpisodeRepository,
+    root: &Path,
+    now: u64,
+    apply: bool,
+) -> Result<Value> {
+    prune_inner(repository, root, now, apply, true)
+}
+
+fn prune_inner(
+    repository: &dyn EpisodeRepository,
+    root: &Path,
+    now: u64,
+    apply: bool,
+    all_results: bool,
+) -> Result<Value> {
     let access = StorageAccess::maintenance(root)?;
     crate::infrastructure::storage_binding::bind_server(&access, &repository.storage_identity()?)?;
-    let snapshot = repository.retention_snapshot(now)?;
+    let snapshot = if all_results {
+        repository.result_retention_snapshot(now)?
+    } else {
+        repository.retention_snapshot(now)?
+    };
     let files = access.file_store();
     let schema = ContractSchema::bundled();
     let mut protected = snapshot.protected_digests;
     let mut candidates = BTreeMap::new();
+    for reference in snapshot.files {
+        candidates.insert(string(&reference, "digest")?.to_owned(), reference);
+    }
     let mut manifest_digests = BTreeSet::new();
     let mut expired_count = 0;
     for (identity, expired) in snapshot.trajectories {
@@ -68,8 +94,13 @@ pub fn prune(
         // An interruption can retry discovery from the remaining manifests.
         for roots in [false, true] {
             for (digest, reference) in &candidates {
-                if manifest_digests.contains(digest) == roots && access.remove_object(reference)? {
-                    removed += 1;
+                if manifest_digests.contains(digest) == roots {
+                    if access.remove_object(reference)? {
+                        removed += 1;
+                    }
+                    // Missing objects are a completed earlier unlink, not a reason
+                    // to retain a crashed reservation forever. No refund on error.
+                    repository.record_reclaimed_file(reference)?;
                 }
             }
         }

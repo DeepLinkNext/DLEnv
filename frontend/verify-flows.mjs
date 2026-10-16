@@ -18,7 +18,7 @@ let state = {
 };
 const notices = [];
 const storage = new Map();
-const location = { hash: "#/runs/new?purpose=evaluation" };
+const location = { origin: "https://uenv.example", hash: "#/runs/new?purpose=evaluation" };
 let effectsEnabled = false;
 let effects = [];
 const React = {
@@ -56,6 +56,7 @@ const React = {
 };
 const context = {
   ...state,
+  capabilities: {},
   notify: (m) => notices.push(m),
   operate: (_title, _steps, _detail, done) => {
     done?.();
@@ -183,6 +184,9 @@ function field(tree, label) {
   return n.props.children.props;
 }
 const d = load("domain.ts");
+const downloads = [];
+d.download = (name, body, mime) => downloads.push({name, body, mime});
+const parseYaml = require("yaml").parse;
 const runs = load("Runs.tsx"),
   resources = load("Resources.tsx"),
   training = load("Training.tsx");
@@ -326,7 +330,7 @@ for (let i = 0; i < 2; i++) {
   tree = render(runs.RunWizard);
 }
 assert.equal(
-  button(tree, "创建真实运行").disabled,
+  button(tree, "下载任务 YAML").disabled,
   true,
   "validation is required before submission",
 );
@@ -353,7 +357,7 @@ for (const [patch, expected] of [
   assert.ok(text(tree).includes(expected));
   assert.equal(checkedInputs.length, 0, "invalid model must fail before validation RPC");
   assert.equal(sentInputs.length, 0, "invalid model must not create an episode");
-  assert.equal(button(tree, "创建真实运行").disabled, true);
+  assert.equal(button(tree, "下载任务 YAML").disabled, true);
 }
 button(tree, "配置 YAML").onClick();
 tree = render(runs.RunWizard);
@@ -366,65 +370,33 @@ button(tree, "校验配置与发布版本").onClick();
 await settle();
 tree = render(runs.RunWizard);
 assert.equal(checkedInputs.length, 1);
-assert.equal(button(tree, "创建真实运行").disabled, false);
-const goodRequestId = runApi.createRequestId;
-runApi.createRequestId = () => { throw new Error("request identity unavailable"); };
-button(tree, "创建真实运行").onClick();
-await settle();
-tree = render(runs.RunWizard);
-assert.ok(text(tree).includes("未发送运行请求：request identity unavailable"));
-assert.equal(sentInputs.length, 0, "pre-request failure must not create a job");
-assert.equal(button(tree, "创建真实运行").disabled, false);
-runApi.createRequestId = goodRequestId;
+assert.equal(button(tree, "下载任务 YAML").disabled, false);
 const beforeRuns = state.runs.length;
-const createReal = button(tree, "创建真实运行");
-createReal.onClick();
-createReal.onClick();
+button(tree, "下载任务 YAML").onClick();
+button(tree, "下载任务 YAML").onClick();
 await settle();
-tree = render(runs.RunWizard);
-assert.equal(
-  sentInputs.length,
-  1,
-  "double click does not create another identity",
-);
-assert.equal(sentInputs[0].run.dataset.revision, publishedDataset.revision);
-assert.equal(sentInputs[0].run.agent.implementation.digest, liveAgent.digest);
-assert.equal(sentInputs[0].run.tools[0].implementation.digest, liveTool.digest);
-assert.equal(sentInputs[0].run.model.credential_ref, "registered-credential");
-assert.equal(
-  state.runs.length,
-  beforeRuns,
-  "the run store must not be modified to simulate acceptance",
-);
-finishSubmit();
-await settle();
-tree = render(runs.RunWizard);
-await settle();
-tree = render(runs.RunWizard);
-assert.ok(button(tree, "查看真实运行"));
-const originalKey = sentInputs[0].key;
+assert.equal(sentInputs.length, 0, "configuration download never submits work");
+assert.equal(downloads.length, 2);
+assert.equal(downloads[0].name, "evaluate.yaml");
+const downloadedRun = parseYaml(downloads[0].body);
+assert.equal(downloadedRun.dataset.revision, publishedDataset.revision);
+assert.equal(downloadedRun.agent.implementation.digest, liveAgent.digest);
+assert.equal(downloadedRun.tools[0].implementation.digest, liveTool.digest);
+assert.equal(downloadedRun.model.credential_ref, "registered-credential");
+assert.equal(state.runs.length, beforeRuns, "download cannot fabricate acceptance");
+assert.equal(storage.has("uenv-live-run-submission-v1"), false);
 reset();
 tree = render(runs.RunWizard);
 await settle();
-tree = render(runs.RunWizard);
-assert.equal(
-  sentInputs.length,
-  1,
-  "refresh only queries persisted submission status",
-);
-assert.equal(
-  JSON.parse(storage.get("uenv-live-run-submission-v1")).id,
-  originalKey,
-);
-assert.ok(button(tree, "查看真实运行"));
-button(tree, "开始另一条运行").onClick();
-tree = render(runs.RunWizard);
-assert.equal(storage.has("uenv-live-run-submission-v1"), false);
+assert.equal(sentInputs.length, 0, "reload must not submit a saved draft");
 reset();
 effectsEnabled = false;
 
 // YAML applies a new dataset identity even when it is outside the current page,
 // while shape errors / inline secrets leave the last valid input unchanged.
+storage.set("uenv-live-run-draft-v1", JSON.stringify({
+  ...JSON.parse(storage.get("uenv-live-run-draft-v1")), step: 0,
+}));
 location.hash = "#/runs/new?purpose=evaluation";
 effectsEnabled = true;
 reset();
@@ -474,7 +446,7 @@ for (let i = 0; i < 4; i++) {
 button(tree, "校验配置与发布版本").onClick();
 await settle();
 tree = render(runs.RunWizard);
-assert.equal(button(tree, "创建真实运行").disabled, true);
+assert.equal(button(tree, "下载任务 YAML").disabled, true);
 assert.ok(text(tree).includes("invalid live config"));
 reset();
 effectsEnabled = false;
@@ -589,6 +561,8 @@ assert.ok(button(tree, "核对并重试原操作"));
 reset();
 runApi.getTrainingTemplate = async () => structuredClone(d.sources.verl.sync);
 let trainingInputs = [];
+const trainingChecks = [];
+runApi.validateTraining = async input => { trainingChecks.push(structuredClone(input)); };
 runApi.createTraining = async (input, key) => {
   trainingInputs.push({ input: structuredClone(input), key });
   return {
@@ -604,7 +578,7 @@ location.hash = "#/runs/training/new";
 tree = render(training.TrainingNew);
 await settle();
 tree = render(training.TrainingNew);
-field(tree, "共享模型路径").onChange({ target: { value: "/shared/model" } });
+field(tree, "训练模型路径").onChange({ target: { value: "/shared/model" } });
 tree = render(training.TrainingNew);
 let runEditor = nodes(
   tree,
@@ -654,7 +628,7 @@ tree = render(training.TrainingNew);
 assert.ok(button(tree, "下一步").disabled);
 button(tree, "上一步").onClick();
 tree = render(training.TrainingNew);
-assert.equal(field(tree, "共享模型路径").value, "/shared/model");
+assert.equal(field(tree, "训练模型路径").value, "/shared/model");
 button(tree, "下一步").onClick();
 tree = render(training.TrainingNew);
 assert.ok(
@@ -667,13 +641,13 @@ button(tree, "下一步").onClick();
 tree = render(training.TrainingNew);
 runEditor.props.onDirtyChange(true);
 tree = render(training.TrainingNew);
-assert.ok(button(tree, "启动真实训练").disabled);
-button(tree, "启动真实训练").onClick();
+assert.ok(button(tree, "下载两份 YAML").disabled);
+button(tree, "下载两份 YAML").onClick();
 assert.equal(trainingInputs.length, 0);
 runEditor.props.onDirtyChange(false);
 tree = render(training.TrainingNew);
 // Missing validation fails locally and never creates a training operation.
-button(tree, "启动真实训练").onClick();
+button(tree, "下载两份 YAML").onClick();
 await settle();
 tree = render(training.TrainingNew);
 assert.ok(text(tree).includes("请选择独立验证集"));
@@ -683,51 +657,38 @@ assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("重新读
 const heldoutDataset = { ...publishedDataset, split: "validation" };
 await nodes(tree, n => n.props?.label === "独立验证集")[0].props.onSelect({ dataset: heldoutDataset, sample_count: 5 });
 tree = render(training.TrainingNew);
-const start = button(tree, "启动真实训练");
+const start = button(tree, "下载两份 YAML");
 start.onClick();
 start.onClick();
 await settle();
-assert.equal(trainingInputs.length, 1);
-assert.equal(trainingInputs[0].input.run.limits.total_timeout_ms, 987654);
-assert.equal(trainingInputs[0].input.validation_run.dataset.split, "validation");
-assert.equal(trainingInputs[0].input.validation_run.limits.total_timeout_ms, 987654);
-assert.deepEqual(trainingInputs[0].input.validation_run.model, trainingInputs[0].input.run.model);
-assert.equal(
-  trainingInputs[0].input.trainer.actor_rollout_ref.model.path,
-  "/shared/model",
-);
-assert.ok(location.hash.includes(trainingInputs[0].key));
-reset();
-const pendingTraining = "training-lost-reply";
-storage.set("uenv-pending-training-v1", pendingTraining);
-runApi.getOperation = async (id) => {
-  assert.equal(id, pendingTraining);
-  return {
-    id,
-    kind: "training",
-    state: "unknown",
-    stage: "preparing_and_submitting",
-    created_at_ms: 1,
-    updated_at_ms: 1,
-  };
-};
+assert.equal(trainingInputs.length, 0, "downloads never start a training job");
+assert.equal(trainingChecks.length, 2, "each download validates the actual pair through Web");
+const taskDownload = downloads.findLast(item => item.name === "train.yaml");
+const recipeDownload = downloads.findLast(item => item.name === "trainer.yaml");
+const taskDocument = parseYaml(taskDownload.body), recipeDocument = parseYaml(recipeDownload.body);
+assert.equal(taskDocument.limits.total_timeout_ms, 987654);
+assert.equal(recipeDocument.uenv.validation_run.dataset.split, "validation");
+assert.equal(recipeDocument.uenv.validation_run.limits.total_timeout_ms, 987654);
+assert.deepEqual(recipeDocument.uenv.validation_run.model, taskDocument.model);
+assert.equal(recipeDocument.actor_rollout_ref.model.path, "/shared/model");
+assert.deepEqual(trainingChecks[0].trainer.uenv.validation_run, recipeDocument.uenv.validation_run);
 tree = render(training.TrainingNew);
+const finalRecipe = nodes(tree, n => n.type === "YamlView" && !n.props.editable && n.props.name === "trainer.yaml")[0];
+assert.deepEqual(JSON.parse(JSON.stringify(finalRecipe.props.value)), recipeDocument,
+  "individual download and paired download must contain the same held-out input");
+const downloadedBeforeFailure = downloads.length;
+runApi.validateTraining = async () => { throw new Error("独立验证输入不可用"); };
+await button(tree, "下载两份 YAML").onClick();
 await settle();
 tree = render(training.TrainingNew);
-assert.equal(
-  trainingInputs.length,
-  1,
-  "refresh only reads the original training operation",
-);
-for (let i = 0; i < 4; i++) {
-  button(tree, "下一步").onClick();
-  tree = render(training.TrainingNew);
-}
-assert.ok(button(tree, "启动真实训练").disabled);
-assert.ok(button(tree, "查看原训练"));
-button(tree, "创建另一份训练（保留原任务）").onClick();
-tree = render(training.TrainingNew);
+assert.ok(text(tree).includes("独立验证输入不可用"));
+assert.equal(downloads.length, downloadedBeforeFailure, "failed validation must not download a runnable pair");
+assert.equal(trainingInputs.length, 0);
 assert.equal(storage.has("uenv-pending-training-v1"), false);
+reset();
+tree = render(training.TrainingNew);
+await settle();
+assert.equal(trainingInputs.length, 0, "reloading a configuration must not launch training");
 reset();
 const job = {
   submission_id: "real-training",
@@ -922,14 +883,34 @@ assert.deepEqual(
 );
 button(tree, "创建运行").onClick();
 tree = render(runs.Runs);
-button(tree, "训练").onClick();
-assert.ok(location.hash.endsWith("/runs/new?purpose=training"));
+const guide = load("CommandGuide.tsx");
+assert.equal(nodes(tree, n => n.type === guide.CommandGuide).length, 1);
 reset();
 context.capabilities = { training: false };
 tree = render(runs.Runs);
 button(tree, "创建运行").onClick();
 tree = render(runs.Runs);
-assert.ok(button(tree, "训练").disabled);
+assert.equal(nodes(tree, n => n.type === guide.CommandGuide).length, 1);
+reset();
+tree = render(guide.CommandGuide);
+assert.ok(text(tree).includes("平台账号登录尚未开放"));
+nodes(tree, n => n.type === "Tabs")[0].props.onChange("training");
+tree = render(guide.CommandGuide);
+assert.ok(text(tree).includes("本机训练接入尚未开放"));
+assert.equal(nodes(tree, n => typeof n.props?.command === "string" && n.props.command.includes("--execution local")).length, 0);
+button(tree, "打开配置助手").onClick();
+assert.ok(location.hash.endsWith("/runs/new?purpose=training"));
+reset();
+context.capabilities = {platform:true,local_training:true,submissions:true,environment_publication:true};
+tree = render(guide.CommandGuide, {initialPurpose:"training", trainingId:"launch-001"});
+assert.equal(nodes(tree, n => typeof n.props?.command === "string" && n.props.command.includes("--execution local --id launch-001")).length, 1);
+assert.equal(nodes(tree, n => typeof n.props?.command === "string" && n.props.command.includes("managed-client.yaml")).length, 0);
+reset();
+tree = render(guide.PublicationGuide);
+button(tree, "通过 CLI 发布环境").onClick();
+tree = render(guide.PublicationGuide);
+assert.ok(nodes(tree, n => n.props?.command === "uenv hub namespace").length);
+assert.ok(nodes(tree, n => n.props?.command === "uenv data publish ./prepared-data --prepared --package component.json").length);
 reset();
 
 const listedTraining = {
@@ -1364,7 +1345,7 @@ for (const invalid of ["steps: [", "steps: 0\n"]) {
 }
 reset();
 console.log(
-  "PASS: live task selection, validation, idempotency and refresh; publication waits for Hub; deployment uses fixed identity; training uses real requests, preserves configs and does not fabricate termination or metrics.",
+  "PASS: configuration selection, validation and YAML downloads never submit runs or training; publication and management still use real APIs.",
 );
 
 
@@ -1650,6 +1631,7 @@ tree = render(boundCodeNode.type, boundCodeNode.props);
 assert.equal(nodes(tree, n => n.props?.origin === "当前数据版本绑定的代码").length, 0);
 assert.ok(sourceReads.at(-1).signal.aborted);
 reset(); effectsEnabled = false;
+context.capabilities = { publication: true };
 for (const kind of ["agent", "tool"]) {
   const catalog = resources.ComponentCatalog({ kind });
   assert.equal(catalog.props.role, kind === "tool" ? "tools" : "agent");
@@ -1657,4 +1639,64 @@ for (const kind of ["agent", "tool"]) {
   assert.ok(button(page, "上传代码项目"));
   reset();
 }
+context.capabilities = { platform: true, publication: false };
+context.identity = { workspace_id: "alice-space" };
+for (const kind of ["agent", "tool"]) {
+  const catalog = resources.ComponentCatalog({ kind });
+  const page = render(catalog.type, catalog.props);
+  assert.equal(nodes(page, n => n.type === "Button" && text(n).includes("上传代码项目")).length, 0);
+  const viewTabs = nodes(page, n => n.props?.value === "all" && typeof n.props?.onChange === "function")[0];
+  assert.ok(viewTabs, "platform hub exposes workspace/public selector");
+  viewTabs.props.onChange("mine");
+  const changed = render(catalog.type, catalog.props);
+  assert.ok(nodes(changed, n => n.props?.value === "mine").length);
+  reset();
+}
+context.identity = undefined;
+context.capabilities = {};
 console.log("PASS: bound source is lazy, pinned and retryable; agent/tool catalogs remain available.");
+
+// Exact Hub selections enter the same assistant and are re-resolved through Web.
+effectsEnabled = true;
+const commandSelectionReads = [];
+runApi.getDatasetManifest = async reference => {
+  commandSelectionReads.push(structuredClone(reference));
+  return { dataset: reference, dataset_package: datasetPackage };
+};
+runApi.getTrainingTemplate = async () => structuredClone(d.sources.verl.sync);
+for (const purpose of ["evaluation", "trajectory_collection", "training"]) {
+  reset();
+  tree = render(guide.CommandGuide, { initialPurpose: purpose, dataset: publishedDataset });
+  button(tree, "打开配置助手").onClick();
+  assert.equal(new URLSearchParams(location.hash.split("?")[1]).get("purpose"), purpose);
+  assert.equal(JSON.stringify(d.configurationDataset()), JSON.stringify(publishedDataset));
+  reset();
+  const wizard = purpose === "training" ? training.TrainingNew : runs.RunWizard;
+  render(wizard); await settle();
+  tree = render(wizard);
+  const picker = nodes(tree, n => n.type === datasetViews.DatasetPicker && n.props.label !== "独立验证集")[0];
+  assert.equal(JSON.stringify(picker.props.selected), JSON.stringify(publishedDataset));
+  assert.deepEqual(commandSelectionReads.at(-1), publishedDataset);
+  assert.equal(sentInputs.length, 0);
+  assert.equal(trainingInputs.length, 0);
+}
+reset();
+runApi.getDatasetManifest = async () => { throw Error("selected resource unavailable"); };
+render(runs.RunWizard); await settle();
+tree = render(runs.RunWizard);
+assert.ok(text(tree).includes("selected resource unavailable"));
+assert.equal(nodes(tree, n => n.type === datasetViews.DatasetPicker)[0].props.selected.id, "",
+  "failed explicit Hub selection must not silently reuse a previous draft dataset");
+location.hash = "#/runs/new?dataset=%7B%7D";
+assert.throws(() => d.configurationDataset(), /固定版本/);
+reset(); effectsEnabled = false;
+console.log("PASS: Hub-to-command selection is pinned, revalidated, and never submits a task.");
+
+assert.equal(d.scopedDraftKey("draft", undefined), undefined);
+assert.equal(d.scopedDraftKey("draft", {}), "draft");
+assert.equal(d.scopedDraftKey("draft", {platform:true}), undefined);
+assert.notEqual(d.scopedDraftKey("draft", {platform:true}, {user_id:"alice",workspace_id:"team"}),
+  d.scopedDraftKey("draft", {platform:true}, {user_id:"bob",workspace_id:"team"}));
+assert.notEqual(d.scopedDraftKey("draft", {platform:true}, {user_id:"alice",workspace_id:"personal"}),
+  d.scopedDraftKey("draft", {platform:true}, {user_id:"alice",workspace_id:"team"}));
+console.log("PASS: drafts are separated by verified account/workspace and unavailable during identity checks.");

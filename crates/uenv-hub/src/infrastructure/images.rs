@@ -139,6 +139,115 @@ pub async fn mirror(config: &ImagesConfig, image: &str) -> Result<Value> {
     Ok(json!({"image":image,"registry_image":target,"platform":config.platform}))
 }
 
+/// Account all platforms copied by --all, including index/manifest bytes. Layer
+/// digests shared within this image count once; distinct images are quota units.
+pub async fn content_bytes(image: &str) -> Result<u64> {
+    tokio::time::timeout(Duration::from_secs(600), content_bytes_inner(image))
+        .await
+        .map_err(|_| invalid("IMAGE_INSPECTION_TIMEOUT"))?
+}
+async fn content_bytes_inner(image: &str) -> Result<u64> {
+    contract("HubImageImport", &json!({"image":image}))?;
+    let (repository, root) = image.rsplit_once('@').unwrap();
+    let mut pending = vec![(root.to_owned(), None)];
+    let mut visited = std::collections::BTreeSet::new();
+    let mut sizes = std::collections::BTreeMap::<String, u64>::new();
+    while let Some((digest, declared)) = pending.pop() {
+        if !visited.insert(digest.clone()) {
+            continue;
+        }
+        if visited.len() > 64 {
+            return Err(invalid("IMAGE_MANIFEST_LIMIT"));
+        }
+        let raw = command(
+            &[
+                "inspect",
+                "--raw",
+                &format!("docker://{repository}@{digest}"),
+            ],
+            60,
+        )
+        .await?;
+        if format!("sha256:{:x}", Sha256::digest(&raw)) != digest
+            || declared.is_some_and(|size| size != raw.len() as u64)
+        {
+            return Err(invalid("IMAGE_REGISTRY_DIGEST_MISMATCH"));
+        }
+        sizes.insert(digest, raw.len() as u64);
+        let manifest: Value = serde_json::from_slice(&raw)?;
+        if manifest["schemaVersion"] != 2 {
+            return Err(invalid("IMAGE_SCHEMA_UNSUPPORTED"));
+        }
+        if let Some(children) = manifest["manifests"].as_array() {
+            for child in children {
+                let (digest, size) = descriptor(child)?;
+                pending.push((digest, Some(size)));
+            }
+        } else {
+            let layers = manifest["layers"]
+                .as_array()
+                .ok_or_else(|| invalid("IMAGE_LAYERS_REQUIRED"))?;
+            for item in std::iter::once(&manifest["config"]).chain(layers) {
+                let (digest, size) = descriptor(item)?;
+                if sizes.insert(digest, size).is_some_and(|old| old != size) {
+                    return Err(invalid("IMAGE_SIZE_CONFLICT"));
+                }
+            }
+        }
+        if sizes.len() + pending.len() > 10000 {
+            return Err(invalid("IMAGE_DESCRIPTOR_LIMIT"));
+        }
+    }
+    sizes
+        .values()
+        .try_fold(0u64, |total, size| {
+            total.checked_add(*size).filter(|v| *v <= i64::MAX as u64)
+        })
+        .ok_or_else(|| invalid("IMAGE_SIZE_OVERFLOW"))
+}
+fn descriptor(value: &Value) -> Result<(String, u64)> {
+    let digest = value["digest"]
+        .as_str()
+        .ok_or_else(|| invalid("IMAGE_DESCRIPTOR_DIGEST"))?;
+    if !digest.starts_with("sha256:")
+        || digest.len() != 71
+        || !digest[7..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(invalid("IMAGE_DESCRIPTOR_DIGEST"));
+    }
+    let size = value["size"]
+        .as_u64()
+        .filter(|n| *n <= i64::MAX as u64)
+        .ok_or_else(|| invalid("IMAGE_DESCRIPTOR_SIZE"))?;
+    Ok((digest.to_owned(), size))
+}
+
+pub async fn remove(config: &ImagesConfig, target: &str) -> Result<()> {
+    validate_config(config)?;
+    contract("HubImageImport", &json!({"image":target}))?;
+    let repository = target.rsplit_once('@').unwrap().0;
+    let suffix = repository
+        .strip_prefix(&format!("{}/", config.registry))
+        .ok_or_else(|| invalid("IMAGE_OUTSIDE_MANAGED_REGISTRY"))?;
+    if suffix.len() != 64
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(invalid("IMAGE_OUTSIDE_MANAGED_REGISTRY"));
+    }
+    match command(&["delete",&format!("docker://{target}")],120).await {
+        Ok(_) => Ok(()),
+        // containers/image emits this exact diagnostic only for a Registry
+        // manifest GET returning 404. Other errors (auth, timeout, TLS) retain
+        // the reservation. This permits retry after a successful unlink/crash.
+        Err(error) if error.to_string().contains(&format!("Unable to delete {target}. Image may not exist or is not stored with a v2 Schema in a v2 registry")) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

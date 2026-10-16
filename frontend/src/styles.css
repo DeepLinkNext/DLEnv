@@ -4305,3 +4305,12 @@ dialog.wide:has(.component-source) {
   .run-detail > .tabs { max-width: 100%; }
   .run-detail > .tabs button { padding: 7px 13px; }
 }
+
+.command-guide { display: grid; gap: 16px; }
+.modal-body:has(> .command-guide) { max-height: calc(90vh - 85px); padding: 18px 26px; }
+.command-guide > .tabs { margin: 0; }
+.command-guide h3 { margin: 0 0 8px; font-size: 15px; }
+.command-guide p { margin: 8px 0; overflow-wrap: anywhere; }
+.command-guide section > .btn { margin-bottom: 8px; }
+.command-line { display: flex; align-items: center; gap: 12px; padding: 12px; background: var(--bg, #f5f6f8); border-radius: 8px; flex-wrap: wrap; }
+.command-line code { flex: 1; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }

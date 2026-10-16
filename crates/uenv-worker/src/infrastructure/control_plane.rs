@@ -30,7 +30,7 @@ impl ControlPlaneClient {
     async fn connect(
         &self,
     ) -> Result<
-        pb::control_plane_service_client::ControlPlaneServiceClient<tonic::transport::Channel>,
+        pb::control_plane_service_client::ControlPlaneServiceClient<uenv_common::service_auth::AuthChannel>,
     > {
         let channel = uenv_common::configuration::grpc_endpoint(self.endpoint.clone())
             .map_err(|_| ControlError::new("INVALID_SERVER_ENDPOINT"))?
@@ -39,7 +39,7 @@ impl ControlPlaneClient {
             .connect()
             .await
             .map_err(|_| ControlError::new("SERVER_UNAVAILABLE"))?;
-        Ok(pb::control_plane_service_client::ControlPlaneServiceClient::new(channel))
+        Ok(pb::control_plane_service_client::ControlPlaneServiceClient::with_interceptor(channel, uenv_common::service_auth::Outgoing(self.endpoint.clone())))
     }
 }
 fn transport_error(error: Status) -> ControlError {

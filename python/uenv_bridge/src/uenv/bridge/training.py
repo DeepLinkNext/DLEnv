@@ -137,6 +137,10 @@ async def iter_training_batch(
         nonlocal prepared, submission_started
         if stop.is_set():
             return
+        if callable(getattr(type(client), 'submit_training', None)):
+            submission_started = True
+            prepared = client.submit_training(run,samples,seed=seed,stop_event=stop)
+            return
         prepared = client.prepare(run, samples, seed=seed)
         if prepared["run_spec"]["purpose"] != "training":
             raise ValueError("TRAINING_PURPOSE_REQUIRED")
@@ -185,6 +189,8 @@ async def iter_training_batch(
                 if failure is not None and submission_started:
                     failure.add_note("Submission outcome uncertain: " + type(error).__name__)
             def cancel_batch():
+                if callable(getattr(type(client),'cancel_training_batch',None)):
+                    return client.cancel_training_batch(prepared)
                 errors = []
                 for episode in prepared["episodes"]:
                     try:

@@ -42,6 +42,14 @@ def registry_auth(value):
     return dict(value)
 
 
+def service_auth(value):
+    value=mapping(value,ROLES,'service_auth')
+    for path in value.values():
+        if not isinstance(path,str) or not path.startswith('/') or '..' in PurePosixPath(path).parts or any(ord(c)<32 for c in path):
+            raise ValueError('service_auth requires absolute target-host private file paths')
+    return dict(value)
+
+
 def absolute(base, value):
     return (base / value).resolve(strict=True)
 
@@ -64,6 +72,7 @@ class Node:
     staging_directory: str | None = None
     systemd_slice: str | None = None
     registry_auth: dict = field(default_factory=dict)
+    service_auth: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -146,7 +155,7 @@ def load_cluster(path, release_root):
         identifier(key)
         row = mapping(
             row,
-            ["address", "connection", "ssh", "install_dir", "configs", "publish_client_command", "staging_directory", "systemd_slice", "registry_auth"],
+            ["address", "connection", "ssh", "install_dir", "configs", "publish_client_command", "staging_directory", "systemd_slice", "registry_auth", "service_auth"],
             key,
         )
         selected_slice = systemd_slice(row["systemd_slice"]) if "systemd_slice" in row else None
@@ -250,6 +259,7 @@ def load_cluster(path, release_root):
                 staging_directory,
                 selected_slice,
                 selected_auth,
+                service_auth(row.get("service_auth",{})),
             )
         )
     external = raw.get("external_hub")

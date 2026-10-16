@@ -91,6 +91,8 @@ def node_command(node, stage, cluster, *, phase=None, action="install", plan=Fal
             "UENV_CA_CERT=" + stage + f"/config/tls/{role}/ca.crt",
             *command,
         ]
+    if role in node.service_auth:
+        command=["env","UENV_SERVICE_AUTH_FILE="+node.service_auth[role],*command]
     return command
 
 
@@ -121,7 +123,8 @@ def upload_node(client, node, stage, cluster, archive, folder):
             "client": {role: cluster.endpoint(role) for role in ("server", "hub")},
             "publish_client_command": node.publish_client_command,
             **({"systemd_slice": node.systemd_slice} if node.systemd_slice else {}),
-            **({"registry_auth": node.registry_auth} if node.registry_auth else {})
+            **({"registry_auth": node.registry_auth} if node.registry_auth else {}),
+            "service_auth":node.service_auth
         },
     )
     files["node.json"] = info
@@ -140,6 +143,7 @@ def publication_command(node, cluster):
     ca = node.install_dir + "/config/../tls/hub/ca.crt"
     return [
         "env",
+        *(["UENV_SERVICE_AUTH_FILE="+node.service_auth["hub"]] if "hub" in node.service_auth else []),
         *(["UENV_CA_CERT=" + ca] if cluster.tls["mode"] != "disabled" else []),
         node.install_dir + "/current/venv/bin/python",
         "-I",
@@ -218,6 +222,7 @@ print(json.dumps({"step": state.get("current_step"),
     "publish_client_command": state["settings"].get("publish_client_command", True),
     "systemd_slice": state["settings"].get("systemd_slice"),
     "registry_auth": state["settings"].get("registry_auth", {}),
+    "service_auth": state["settings"].get("service_auth", {}),
     "configs": content(release, "configurations", {"directory": str(home / "config"),
         "roles": list(state["units"])})}))
 '''
@@ -309,7 +314,7 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True, nodes=
             raise ValueError("Removing nodes requires explicit maintenance; retained")
         for node in cluster.nodes:
             saved = previous.get("nodes", {}).get(node.name, {})
-            for key in ("address", "install_dir", "roles", "publish_client_command", "systemd_slice", "registry_auth"):
+            for key in ("address", "install_dir", "roles", "publish_client_command", "systemd_slice", "registry_auth", "service_auth"):
                 if key in saved and saved[key] != getattr(node, key):
                     raise ValueError(
                         f"Changing installed node {node.name}/{key} installation setting requires explicit maintenance"
@@ -437,6 +442,7 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True, nodes=
                         "publish_client_command": node.publish_client_command,
                         "systemd_slice": node.systemd_slice,
                         "registry_auth": node.registry_auth,
+                        "service_auth":node.service_auth,
                         "address": node.address,
                         "install_dir": node.install_dir,
                         "roles": node.roles,
@@ -792,6 +798,7 @@ def main(argv=None):
                 "install_dir": n.install_dir,
                 "systemd_slice": n.systemd_slice,
                 "registry_auth": n.registry_auth,
+                "service_auth":n.service_auth,
             }
             for n in cluster.nodes
         ],

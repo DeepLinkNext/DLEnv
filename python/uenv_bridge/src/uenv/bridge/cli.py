@@ -18,6 +18,7 @@ def main(argv=None):
     parser.add_argument("--direct", action="store_true", help="Explicit legacy caller-owned submission; --wait owns its window")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--run", type=Path)
+    action.add_argument("--retry-submission", metavar="SUBMISSION_ID", help="Retry the saved request without replacing its configuration")
     action.add_argument(
         "--status", metavar="RUN_ID", help="Read current run state counts"
     )
@@ -58,8 +59,16 @@ def main(argv=None):
     parser.add_argument("--wait", action="store_true")
     parser.add_argument("--output", type=Path, help="Write unchanged EpisodeResult JSONL; requires --wait")
     parser.add_argument("--batch-size", type=int, help="Maximum submitted episodes awaiting results")
+    parser.add_argument("--name", default="", help="Display name for a managed run")
+    parser.add_argument("--id", help="Stable idempotency key for a managed Hub run; reuse after a lost HTTP reply")
     args = parser.parse_args(argv)
-    if args.output is not None and not (args.run and args.wait):
+    if args.name and (not args.run or args.direct):
+        parser.error("--name requires a managed --run")
+    if len(args.name) > 200:
+        parser.error("--name must be at most 200 characters")
+    if args.id and (not args.run or args.direct):
+        parser.error("--id requires a managed --run")
+    if args.output is not None and not ((args.run or args.retry_submission) and args.wait):
         parser.error("--output requires --run and --wait")
     if args.batch_size is not None and (not args.run or (args.direct and not args.wait)):
         parser.error("--batch-size requires --run; --direct also requires --wait")
@@ -67,12 +76,28 @@ def main(argv=None):
         parser.error("--batch-size must be positive")
     try:
         connection = load_client_settings(args.config, server=args.endpoint, hub=args.hub_endpoint,
-            require_hub=bool(args.run))
+            require_hub=bool(args.run), allow_platform=bool((args.status or args.cancel_run or args.run) and not args.direct))
     except ValueError as error:
         parser.error(str(error))
     args.endpoint = connection.server
     if args.run and not args.direct and not connection.management:
         parser.error("Managed runs require management in client.yaml; --direct explicitly selects caller-owned submission")
+    def observe_operation(manager, operation, *, stop_event=None):
+        print(json.dumps(operation, ensure_ascii=False), file=sys.stderr if args.wait else sys.stdout, flush=True)
+        if args.wait:
+            from .evaluation import observe_run
+            run_id = manager.wait_submission(operation,stop_event=stop_event)
+            summary = observe_run(manager, run_id, output=args.output,stop_event=stop_event)
+            print(json.dumps(summary, ensure_ascii=False), file=sys.stderr)
+            return summary["exit_code"]
+        return 0
+
+    if args.retry_submission:
+        if args.direct or not connection.management or any((args.samples, args.hub_selection, args.raw_package, args.dataset, args.media_type, args.hub_endpoint)):
+            parser.error("--retry-submission requires management and takes no replacement task or execution parameters")
+        from .management_gateway import ManagementGatewayClient
+        manager = ManagementGatewayClient(connection.management, token_file=connection.management_token_file)
+        return observe_operation(manager, manager.submission(args.retry_submission, retry=True))
     if args.status is not None or args.cancel_run is not None:
         if any(
             (
@@ -88,6 +113,12 @@ def main(argv=None):
             parser.error(
                 "Run management cannot be combined with submission or upload arguments"
             )
+        if connection.management and not args.direct:
+            from .management_gateway import ManagementGatewayClient
+            manager = ManagementGatewayClient(connection.management, token_file=connection.management_token_file)
+            result = manager.run_status(args.status) if args.status is not None else manager.management.stop("run", args.cancel_run)
+            print(json.dumps(result, ensure_ascii=False))
+            return
         with UEnvClient(args.endpoint) as client:
             result = (
                 client.run_status(args.status)
@@ -139,6 +170,41 @@ def main(argv=None):
     embedded_hub = inline_dataset and not args.raw_package
     if embedded_hub and args.samples:
         parser.error("dataset in --run cannot be combined with --samples unless --raw-package is used")
+    if not args.direct and embedded_hub:
+        from uuid import uuid4
+        from .management_gateway import ManagementGatewayClient
+        identifier = args.id or str(uuid4())
+        # Print the retry key before HTTP, including when its acknowledgement is lost.
+        print(json.dumps({"submission_key": identifier}), file=sys.stderr, flush=True)
+        manager = ManagementGatewayClient(connection.management, token_file=connection.management_token_file)
+        if connection.platform:
+            if not args.wait:
+                parser.error("Platform local models require --wait to keep the outbound model session alive")
+            if run.get("model",{}).get("credential_ref"):
+                parser.error("The local model session does not use platform credential references")
+            import asyncio
+            from .model_sessions import OutboundModelSession
+            async def connected():
+                import threading
+                stop = threading.Event()
+                operation = None
+                async with OutboundModelSession(manager,run["model"]["endpoint"]) as session:
+                    try:
+                        operation = await asyncio.to_thread(manager.submit_run,run,identifier=identifier,
+                            name=args.name,batch_size=args.batch_size or 100,model_session_id=session.descriptor["session_id"])
+                        return await session.wait(asyncio.to_thread(observe_operation,manager,operation,stop_event=stop))
+                    except BaseException as error:
+                        stop.set()
+                        if operation is not None:
+                            try:
+                                await asyncio.to_thread(manager.management.stop,'run',operation['run_id'])
+                            except Exception as cancellation:
+                                error.add_note('Run cancellation not confirmed: '+type(cancellation).__name__)
+                        raise
+            return asyncio.run(connected())
+        return observe_operation(manager, manager.submit_run(run, identifier=identifier, name=args.name, batch_size=args.batch_size or 100))
+    if args.id:
+        parser.error("--id requires a managed Hub dataset selection")
     hub_endpoint = connection.hub
     if not hub_endpoint:
         parser.error("Task preparation requires a Hub address")
@@ -208,11 +274,11 @@ def main(argv=None):
         if not args.direct:
             from .management_gateway import ManagementGatewayClient
             from .evaluation import observe_prepared
-            manager = ManagementGatewayClient(connection.management, token_file=connection.management_token_file)
-            operation = manager.submit_prepared(prepared, batch_size=args.batch_size or 100)
+            manager = ManagementGatewayClient(connection.management, token_file=connection.management_token_file, registry=client.registry)
+            operation = manager.submit_prepared(prepared, batch_size=args.batch_size or 100, name=args.name)
             print(json.dumps(operation, ensure_ascii=False), file=sys.stderr if args.wait else sys.stdout, flush=True)
             if args.wait:
-                summary = observe_prepared(client, prepared, output=args.output)
+                summary = observe_prepared(manager, prepared, output=args.output)
                 print(json.dumps(summary, ensure_ascii=False), file=sys.stderr)
                 return summary["exit_code"]
             return 0

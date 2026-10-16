@@ -14,9 +14,14 @@ class ClientSettings:
     hub: str | None
     management: str | None = None
     management_token_file: str | None = None
+    platform: bool = False
 
 
 def default_config_path():
+    from .client_identity import profile_path
+    selected = profile_path()
+    if selected.exists() or selected.is_symlink():
+        return selected
     # The installer binds this interpreter to the active configuration. A separate
     # preparation/training venv can find the same installation through its public
     # command, without reading deployment journals or SSH credentials.
@@ -30,10 +35,10 @@ def default_config_path():
 
 
 def load_client_settings(path=None, *, server=None, hub=None,
-                         require_server=True, require_hub=True):
-    """Choose one source: an explicit file, explicit addresses, or installed file.
+                         require_server=True, require_hub=True, allow_platform=False):
+    """Choose one source: explicit settings, selected user profile, or installed file.
 
-    Files always declare both services. Explicit addresses remain supported for
+    Internal files declare both services; platform profiles declare only Web. Explicit addresses remain supported for
     integrations; they never inherit missing values from another configuration.
     """
     management = token_file = None
@@ -45,6 +50,16 @@ def load_client_settings(path=None, *, server=None, hub=None,
             value = load_yaml(selected)
         except (OSError, yaml.YAMLError) as error:
             raise ValueError(f"Cannot read client configuration: {selected}") from error
+        if isinstance(value, dict) and "platform" in value:
+            from .client_identity import platform_origin
+            origin = platform_origin(value["platform"])
+            if value == {"platform": value["platform"], "logged_out": True}:
+                raise ValueError("PLATFORM_LOGIN_REQUIRED")
+            if set(value) != {"platform", "token_file"} or not isinstance(value["token_file"], str) or not Path(value["token_file"]).is_absolute():
+                raise ValueError("INVALID_PLATFORM_CONNECTION")
+            if not allow_platform:
+                raise ValueError("PLATFORM_COMMAND_NOT_ENABLED")
+            return ClientSettings(None, None, origin, value["token_file"], True)
         if not isinstance(value, dict) or not {"server", "hub"} <= set(value) or set(value) - {"server", "hub", "management", "management_token_file"}:
             raise ValueError("Client YAML requires server and hub; optional management and management_token_file")
         server, hub = value["server"], value["hub"]

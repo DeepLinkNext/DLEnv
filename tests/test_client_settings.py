@@ -43,6 +43,24 @@ class ClientSettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError): load_client_settings(server="http://other")
         self.assertEqual(load_client_settings(server="http://other", require_hub=False).server, "http://other")
 
+    def test_training_two_yaml_command_extracts_validation_without_changing_files(self):
+        import yaml
+        self.config.write_text("server: http://server\nhub: http://hub\nmanagement: https://web.example\n")
+        task = {'purpose':'training', 'dataset':{'id':'data','split':'train'}}
+        validation = {**task, 'dataset':{'id':'data','split':'test'}}
+        recipe = {'uenv':{'validation_run':validation,'timeout':900}, 'trainer':{'n_gpus_per_node':1}}
+        task_path, recipe_path = self.root/'train.yaml', self.root/'trainer.yaml'
+        task_path.write_text(yaml.safe_dump(task)); recipe_path.write_text(yaml.safe_dump(recipe))
+        before = (task_path.read_bytes(), recipe_path.read_bytes())
+        with patch('uenv.bridge.management_gateway.ManagementGatewayClient.request', return_value={'id':'training-example'}) as request, redirect_stdout(io.StringIO()):
+            main(['--config',str(self.config),'training','start','--id','training-example',
+                  '--run',str(task_path),'--trainer',str(recipe_path),'--name','my training'])
+        self.assertEqual(request.call_args.args, ('/trainings', {'run':task, 'trainer':{
+            'uenv':{'timeout':900}, 'trainer':{'n_gpus_per_node':1}}, 'mode':'sync',
+            'validation_run':validation, 'name':'my training'}))
+        self.assertEqual(request.call_args.kwargs, {'identifier':'training-example'})
+        self.assertEqual((task_path.read_bytes(),recipe_path.read_bytes()),before)
+
     def test_installed_interpreter_uses_its_own_configuration(self):
         venv = self.root / "nondefault-install/release/venv"
         venv.mkdir(parents=True)
@@ -270,6 +288,10 @@ class ClientSettingsTests(unittest.TestCase):
              patch("sys.argv", ["evaluate.py", "--directory", str(self.root), "--config", str(self.config)]), \
              patch("uenv.bridge.client.time.monotonic", side_effect=[0, 0, 601]), redirect_stdout(io.StringIO()):
             constructor.return_value.__enter__.return_value = client
+            gateway.return_value.registry = client.registry
+            gateway.return_value.management = client.management
+            gateway.return_value.results = client.results
+            gateway.return_value.run_status = client.run_status
             runpy.run_path(str(ROOT / "examples/scripts/evaluate.py"), run_name="__main__")
         result = json.loads((self.root / "results/evaluation-python.jsonl").read_text())
         self.assertEqual(result["execution_status"], "completed")

@@ -6,6 +6,7 @@ reused. No task samples or model secrets are included in browser projections.
 """
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from uuid import uuid4
 
 
 _PUBLIC_COLUMNS = "id, name, state, created_at_ms, run_id, receipt, error"
@@ -76,6 +78,20 @@ class SubmissionJournal:
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, size INTEGER NOT NULL,
                     digest TEXT NOT NULL, created_at_ms INTEGER NOT NULL
                 )""")
+                upload_columns={row[1] for row in self._db.execute("PRAGMA table_info(uploads)")}
+                if 'workspace_id' not in upload_columns:
+                    self._db.execute('ALTER TABLE uploads ADD COLUMN workspace_id TEXT')
+                columns = {row[1] for row in self._db.execute("PRAGMA table_info(submissions)")}
+                for column in ("workspace_id", "submitted_by"):
+                    if column not in columns:
+                        self._db.execute(f"ALTER TABLE submissions ADD COLUMN {column} TEXT")
+                if "intent" not in columns:
+                    self._db.execute("ALTER TABLE submissions ADD COLUMN intent TEXT")
+                if "training_attempt_id" not in columns:
+                    self._db.execute("ALTER TABLE submissions ADD COLUMN training_attempt_id TEXT")
+                if "training_id" not in columns:
+                    self._db.execute("ALTER TABLE submissions ADD COLUMN training_id TEXT")
+                self._db.execute("CREATE INDEX IF NOT EXISTS submissions_workspace ON submissions(workspace_id,created_at_ms,id)")
                 self._db.execute("CREATE INDEX IF NOT EXISTS submissions_created ON submissions(created_at_ms,id)")
                 self._db.execute("CREATE INDEX IF NOT EXISTS submissions_run ON submissions(run_id)")
                 self._db.execute("""CREATE TABLE IF NOT EXISTS run_windows (
@@ -100,6 +116,22 @@ class SubmissionJournal:
         if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", identifier):
             raise ValueError("Invalid submission identity")
 
+    def scoped_identifier(self, key, operation, ownership=None):
+        """Scope the caller key before looking up or admitting durable work."""
+        self.validate_id(key)
+        if operation not in {"run", "prepared_run"}:
+            raise ValueError("Invalid submission operation")
+        if not ownership:
+            return key  # Preserve existing operator/CLI receipt URLs.
+        # Keep pre-scope receipts idempotent after an upgrade. They retain their
+        # original operation collision boundary; never adopt another workspace.
+        with self._lock:
+            legacy = self._db.execute("SELECT workspace_id FROM submissions WHERE id=?", (key,)).fetchone()
+        if legacy is not None and legacy["workspace_id"] == ownership["workspace_id"]:
+            return key
+        value = json.dumps([ownership["workspace_id"], operation, key], separators=(",", ":"))
+        return "submission_" + hashlib.sha256(value.encode()).hexdigest()
+
     def collect_training(self, identifier):
         self.validate_id(identifier)
         with self._lock, self._db:
@@ -119,12 +151,13 @@ class SubmissionJournal:
         if len(content.encode()) > 64 * 1024 * 1024:
             raise ValueError("PREPARED_REQUEST_TOO_LARGE")
         with self._lock, self._db:
+            self._check_reserved_run(identifier, prepared)
             row = self._db.execute("SELECT prepared,batch_size FROM run_windows WHERE id=?", (identifier,)).fetchone()
             if row and (row["prepared"] != content or row["batch_size"] != batch_size):
                 raise ValueError("MANAGED_WINDOW_CONFLICT")
             self._db.execute("INSERT OR IGNORE INTO run_windows(id,prepared,batch_size) VALUES (?,?,?)",
                              (identifier, content, batch_size))
-            self._db.execute("UPDATE submissions SET state='accepted',run_id=?,error=NULL,prepared=NULL WHERE id=?",
+            self._db.execute("UPDATE submissions SET state='accepted',run_id=?,error=NULL,prepared=NULL,intent=NULL WHERE id=?",
                              (prepared["run_spec"]["run_id"], identifier))
 
     def read_window(self, identifier):
@@ -184,28 +217,79 @@ class SubmissionJournal:
             result["receipt"] = json.loads(row["receipt"])
         return result
 
-    def begin(self, identifier, fingerprint, name):
+    def begin(self, identifier, fingerprint, name, *, ownership=None, intent=None, pending_limit=None):
         """Return (public record, is_new). Reusing a key for another input conflicts."""
         self.validate_id(identifier)
+        ownership = ownership or {}
+        if ownership and (set(ownership) != {"workspace_id", "submitted_by"} or any(
+                not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", v) for v in ownership.values())):
+            raise ValueError("INVALID_SUBMISSION_OWNERSHIP")
         with self._lock, self._db:
             row = self._db.execute(
-                f"SELECT {_PUBLIC_COLUMNS}, fingerprint FROM submissions WHERE id=?", (identifier,),
+                f"SELECT {_PUBLIC_COLUMNS}, workspace_id, submitted_by, fingerprint FROM submissions WHERE id=?", (identifier,),
             ).fetchone()
             if row is not None:
-                if row["fingerprint"] != fingerprint:
+                if row["fingerprint"] != fingerprint or any(row[key] != ownership.get(key) for key in ("workspace_id", "submitted_by")):
                     raise FileExistsError("IDEMPOTENCY_CONFLICT")
                 return self._public(row), False
+            if ownership and pending_limit is not None:
+                count=self._db.execute("SELECT count(*) FROM submissions WHERE workspace_id=? AND state IN ('preparing','submitting','unknown')",(ownership['workspace_id'],)).fetchone()[0]
+                if count>=pending_limit:
+                    from .platform_identity import IdentityError
+                    raise IdentityError('WORKSPACE_PENDING_QUOTA',429)
+            content = run_id = None
+            if intent is not None:
+                # The original authored request is private journal state, never
+                # a browser projection. Fix the run identity before preparation.
+                intent = json.loads(json.dumps(intent, allow_nan=False))
+                if set(intent) - {"run", "samples", "batch_size", "model_session_id", "training_id", "training_attempt_id"} or not isinstance(intent.get("run"), dict):
+                    raise ValueError("INVALID_SUBMISSION_INTENT")
+                run_id = intent["run"].get("run_id") or str(uuid4())
+                if not isinstance(run_id, str) or not 1 <= len(run_id) <= 256:
+                    raise ValueError("INVALID_RUN_ID")
+                intent["run"]["run_id"] = run_id
+                content = json.dumps(intent, ensure_ascii=False, allow_nan=False)
+                if len(content.encode()) > 64 * 1024 * 1024:
+                    raise ValueError("SUBMISSION_INTENT_TOO_LARGE")
             self._db.execute(
-                "INSERT INTO submissions(id,fingerprint,name,state,created_at_ms) VALUES (?,?,?,'preparing',?)",
-                (identifier, fingerprint, name, time.time_ns() // 1_000_000),
+                "INSERT INTO submissions(id,fingerprint,name,state,created_at_ms,workspace_id,submitted_by,run_id,intent) VALUES (?,?,?,'preparing',?,?,?,?,?)",
+                (identifier, fingerprint, name, time.time_ns() // 1_000_000, ownership.get("workspace_id"), ownership.get("submitted_by"), run_id, content),
             )
             return self._public(self._row(identifier)), True
+
+    def preparation(self, identifier):
+        self.validate_id(identifier)
+        with self._lock:
+            row = self._db.execute("SELECT intent FROM submissions WHERE id=?", (identifier,)).fetchone()
+            if row is None or row["intent"] is None:
+                raise KeyError(identifier)
+            return json.loads(row["intent"])
+
+    def observation_plan(self, run_id):
+        from .management_client import observation_plan
+        with self._lock:
+            rows = self._db.execute("""SELECT s.id,s.name,w.prepared FROM submissions s
+                JOIN run_windows w ON s.id=w.id WHERE s.run_id=? LIMIT 2""", (run_id,)).fetchall()
+            if not rows:
+                raise KeyError(run_id)
+            if len(rows) != 1:
+                raise ValueError("AMBIGUOUS_RUN_OBSERVATION")
+            row = rows[0]
+            return observation_plan(json.loads(row["prepared"]), name=row["name"], ownership=self.ownership(row["id"]))
+
+    def _check_reserved_run(self, identifier, prepared):
+        row = self._db.execute("SELECT run_id FROM submissions WHERE id=?", (identifier,)).fetchone()
+        if row is None:
+            raise KeyError(identifier)
+        if row["run_id"] is not None and row["run_id"] != prepared["run_spec"]["run_id"]:
+            raise ValueError("SUBMISSION_RUN_ID_CONFLICT")
 
     def save_prepared(self, identifier, prepared):
         content = json.dumps(prepared, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         if len(content.encode("utf-8")) > 64 * 1024 * 1024:
             raise ValueError("PREPARED_REQUEST_TOO_LARGE")
         with self._lock, self._db:
+            self._check_reserved_run(identifier, prepared)
             changed = self._db.execute(
                 "UPDATE submissions SET state='submitting',prepared=?,run_id=? WHERE id=? AND state='preparing'",
                 (content, prepared["run_spec"]["run_id"], identifier),
@@ -228,23 +312,55 @@ class SubmissionJournal:
             )
 
     def retry(self, identifier):
-        """Claim a saved uncertain request once; never prepare it a second time."""
+        """Claim one retry; after preparation always reuse the exact saved batch."""
         with self._lock, self._db:
+            # A local model session is deliberately not replayable after loss of
+            # its caller. Never fall back to an authored localhost endpoint.
+            intent_row = self._db.execute("SELECT intent FROM submissions WHERE id=?", (identifier,)).fetchone()
+            if intent_row and intent_row[0] and json.loads(intent_row[0]).get("model_session_id"):
+                raise ValueError("MODEL_SESSION_RETRY_NOT_ALLOWED")
             row = self._row(identifier, with_prepared=True)
+            if row["state"] == "failed":
+                try:
+                    work = self.preparation(identifier)
+                except KeyError:
+                    return self._public(row), None  # Old journal has no authored intent.
+                self._db.execute("UPDATE submissions SET state='preparing',error=NULL WHERE id=?", (identifier,))
+                return self._public(self._row(identifier)), work
             if row["state"] != "unknown":
                 return self._public(row), None
             prepared = json.loads(row["prepared"])
             self._db.execute("UPDATE submissions SET state='submitting',error=NULL WHERE id=?", (identifier,))
-            return self._public(self._row(identifier)), prepared
+            intent = self._db.execute("SELECT intent FROM submissions WHERE id=?", (identifier,)).fetchone()[0]
+            batch_size = json.loads(intent).get("batch_size", 100) if intent else 100
+            return self._public(self._row(identifier)), {"prepared": prepared, "batch_size": batch_size}
 
     def get(self, identifier):
         with self._lock:
             return self._public(self._row(identifier))
 
-    def list(self, limit=20, offset=0):
+    def ownership(self, identifier):
+        self.validate_id(identifier)
+        with self._lock:
+            row = self._db.execute("SELECT workspace_id,submitted_by FROM submissions WHERE id=?", (identifier,)).fetchone()
+            if row is None:
+                raise KeyError(identifier)
+            return {key: row[key] for key in ("workspace_id", "submitted_by") if row[key] is not None}
+
+    def training_link(self, identifier, training_id=None, training_attempt_id=None):
+        with self._lock, self._db:
+            row=self._db.execute('SELECT training_id,training_attempt_id FROM submissions WHERE id=?',(identifier,)).fetchone()
+            if row is None: raise KeyError(identifier)
+            if training_id is not None:
+                if row[0] is not None and (row[0],row[1]) != (training_id,training_attempt_id): raise ValueError('TRAINING_LINK_CHANGED')
+                self._db.execute('UPDATE submissions SET training_id=?,training_attempt_id=? WHERE id=?',(training_id,training_attempt_id,identifier))
+                row=(training_id,training_attempt_id)
+            return {k:v for k,v in zip(('training_id','training_attempt_id'),row) if v is not None}
+
+    def list(self, limit=20, offset=0, *, workspace_id=None):
         with self._lock:
             rows = self._db.execute(
-                f"SELECT {_PUBLIC_COLUMNS} FROM submissions ORDER BY created_at_ms DESC,id DESC LIMIT ? OFFSET ?", (limit + 1, offset),
+                f"SELECT {_PUBLIC_COLUMNS} FROM submissions WHERE (? IS NULL OR workspace_id=?) ORDER BY created_at_ms DESC,id DESC LIMIT ? OFFSET ?", (workspace_id, workspace_id, limit + 1, offset),
             ).fetchall()
             result = {"submissions": [self._public(row) for row in rows[:limit]]}
             if len(rows) > limit:
@@ -323,7 +439,7 @@ class SubmissionJournal:
 
     def begin_operation(self, identifier, kind, fingerprint, request):
         self.validate_id(identifier)
-        if kind not in {"package_validate", "package_publish", "dataset_publish", "resource_enable", "credential_register", "training"}:
+        if kind not in {"package_validate", "package_publish", "dataset_publish", "resource_enable", "credential_register", "training", "local_training", "image_import"}:
             raise ValueError("Unsupported operation kind")
         encoded = json.dumps(request, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         if len(encoded.encode()) > 16 * 1024 * 1024:
@@ -400,15 +516,24 @@ class SubmissionJournal:
             raise ValueError("Web storage directory must be private")
         return directory
 
-    def register_upload(self, identifier, name, size, digest):
+    def register_upload(self, identifier, name, size, digest, *, workspace_id=None, max_stored_bytes=None):
         self.validate_id(identifier)
         with self._lock, self._db:
-            total = self._db.execute("SELECT COALESCE(SUM(size),0) FROM uploads").fetchone()[0]
-            if total + size > 1024 * 1024 * 1024:
-                raise ValueError("UPLOAD_QUOTA_EXCEEDED")
-            self._db.execute("INSERT INTO uploads VALUES (?,?,?,?,?)",
-                (identifier, name, size, digest, time.time_ns() // 1_000_000))
-        return {"id": identifier, "name": name, "size_bytes": size, "digest": digest}
+            previous=self._db.execute('SELECT name,size,digest,workspace_id FROM uploads WHERE id=?',(identifier,)).fetchone()
+            if previous is not None:
+                if tuple(previous)!=(name,size,digest,workspace_id): raise ValueError('UPLOAD_IDEMPOTENCY_CONFLICT')
+            else:
+                total=self._db.execute('SELECT COALESCE(SUM(size),0) FROM uploads WHERE workspace_id IS ?',(workspace_id,)).fetchone()[0]
+                if total+size > (max_stored_bytes or 1024*1024*1024): raise ValueError('UPLOAD_QUOTA_EXCEEDED')
+                self._db.execute('INSERT INTO uploads(id,name,size,digest,created_at_ms,workspace_id) VALUES(?,?,?,?,?,?)',
+                    (identifier,name,size,digest,time.time_ns()//1_000_000,workspace_id))
+        return {'id':identifier,'name':name,'size_bytes':size,'digest':digest}
+
+    def verified_upload(self, identifier, reference):
+        """Workspace-scoped receipt proves bytes were supplied, not guessed by digest."""
+        row = self.upload(identifier)
+        if row['digest'] != reference['digest'] or row['size'] != reference['size_bytes'] or row['name'] != reference['media_type']:
+            raise ValueError('PUBLICATION_UPLOAD_REQUIRED')
 
     def upload(self, identifier):
         self.validate_id(identifier)

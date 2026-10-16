@@ -196,7 +196,8 @@ class WebCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.hub.list_datasets.side_effect = slow_read
         handler = next(route.handler for route in self.http.server.app.router.routes()
                        if route.method == "GET" and route.resource.canonical == "/api/datasets")
-        request = SimpleNamespace(query=MultiDict())
+        from aiohttp.test_utils import make_mocked_request
+        request = make_mocked_request('GET', '/api/datasets')
         pending = [asyncio.create_task(handler(request)) for _ in range(8)]
         ninth = None
         try:

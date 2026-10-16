@@ -24,7 +24,7 @@ pub async fn deliver(
         .connect()
         .await
         .map_err(|_| Status::unavailable("WORKER_UNAVAILABLE"))?;
-    let mut client = pb::worker_service_client::WorkerServiceClient::new(channel);
+    let mut client = pb::worker_service_client::WorkerServiceClient::with_interceptor(channel, uenv_common::service_auth::Outgoing(endpoint.to_owned()));
     for (dispatch, cancelled) in commands {
         let expired = dispatch["lease"]["expires_at_ms"].as_u64().unwrap_or(0) <= now;
         if cancelled || expired {

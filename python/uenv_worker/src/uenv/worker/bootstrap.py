@@ -106,9 +106,10 @@ def create_model():
         name: SimpleNamespace(**value)
         for name, value in config.get("tool_schemas", {}).items()
     }
-    credentials = json.loads(os.environ.get("UENV_MODEL_CREDENTIALS", "{}"))
+    credentials = json.loads(os.environ.pop("UENV_MODEL_CREDENTIALS", "{}"))
     return ModelHost(
         registry(config),
         tools,
-        lambda reference: credentials[reference] if reference else "",
+        lambda reference: credentials.get(reference, "") if reference else "",
+        authorized_model=config["model"],
     )

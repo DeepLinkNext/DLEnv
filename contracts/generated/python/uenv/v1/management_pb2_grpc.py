@@ -64,6 +64,16 @@ class RunManagementServiceStub(object):
                 request_serializer=uenv_dot_v1_dot_management__pb2.ManagementObservation.SerializeToString,
                 response_deserializer=uenv_dot_v1_dot_management__pb2.ManagedRecord.FromString,
                 _registered_method=True)
+        self.BeginTrainingAttempt = channel.unary_unary(
+                '/uenv.v1.RunManagementService/BeginTrainingAttempt',
+                request_serializer=uenv_dot_v1_dot_management__pb2.TrainingAttemptRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_management__pb2.ManagedRecord.FromString,
+                _registered_method=True)
+        self.WorkspaceQuota = channel.unary_unary(
+                '/uenv.v1.RunManagementService/WorkspaceQuota',
+                request_serializer=uenv_dot_v1_dot_management__pb2.WorkspaceQuotaRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_management__pb2.WorkspaceQuotaSnapshot.FromString,
+                _registered_method=True)
         self.ListCatalog = channel.unary_unary(
                 '/uenv.v1.RunManagementService/ListCatalog',
                 request_serializer=uenv_dot_v1_dot_management__pb2.RunCatalogQuery.SerializeToString,
@@ -110,6 +120,18 @@ class RunManagementServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def BeginTrainingAttempt(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def WorkspaceQuota(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def ListCatalog(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -148,6 +170,16 @@ def add_RunManagementServiceServicer_to_server(servicer, server):
                     servicer.Observe,
                     request_deserializer=uenv_dot_v1_dot_management__pb2.ManagementObservation.FromString,
                     response_serializer=uenv_dot_v1_dot_management__pb2.ManagedRecord.SerializeToString,
+            ),
+            'BeginTrainingAttempt': grpc.unary_unary_rpc_method_handler(
+                    servicer.BeginTrainingAttempt,
+                    request_deserializer=uenv_dot_v1_dot_management__pb2.TrainingAttemptRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_management__pb2.ManagedRecord.SerializeToString,
+            ),
+            'WorkspaceQuota': grpc.unary_unary_rpc_method_handler(
+                    servicer.WorkspaceQuota,
+                    request_deserializer=uenv_dot_v1_dot_management__pb2.WorkspaceQuotaRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_management__pb2.WorkspaceQuotaSnapshot.SerializeToString,
             ),
             'ListCatalog': grpc.unary_unary_rpc_method_handler(
                     servicer.ListCatalog,
@@ -317,6 +349,60 @@ class RunManagementService(object):
             '/uenv.v1.RunManagementService/Observe',
             uenv_dot_v1_dot_management__pb2.ManagementObservation.SerializeToString,
             uenv_dot_v1_dot_management__pb2.ManagedRecord.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def BeginTrainingAttempt(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.RunManagementService/BeginTrainingAttempt',
+            uenv_dot_v1_dot_management__pb2.TrainingAttemptRequest.SerializeToString,
+            uenv_dot_v1_dot_management__pb2.ManagedRecord.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def WorkspaceQuota(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.RunManagementService/WorkspaceQuota',
+            uenv_dot_v1_dot_management__pb2.WorkspaceQuotaRequest.SerializeToString,
+            uenv_dot_v1_dot_management__pb2.WorkspaceQuotaSnapshot.FromString,
             options,
             channel_credentials,
             insecure,

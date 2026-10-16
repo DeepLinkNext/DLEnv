@@ -1,4 +1,7 @@
-import React, { useEffect, useRef, useState } from "react";
+import { scopedDraftKey } from "./domain";
+import { stringify } from "yaml";
+import { CommandGuide, taskFiles } from "./CommandGuide";
+import React, { useEffect, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -8,7 +11,7 @@ import {
   Plus,
   Square,
 } from "lucide-react";
-import { configShapeErrors, makeConfig, go } from "./domain";
+import { configShapeErrors, makeConfig, go, download, Purpose, configurationDataset } from "./domain";
 import { RunList } from "./RunList";
 import { useStore } from "./store";
 import { CredentialRegistration } from "./ResourceDelivery";
@@ -111,7 +114,7 @@ function SubmissionRow({
 
 export function Runs() {
   const { capabilities, tokenPresent, tokenRevision } = useStore();
-  const trainingEnabled = Boolean(capabilities?.training && tokenPresent);
+  const trainingEnabled = Boolean((capabilities?.training || capabilities?.local_training) && tokenPresent);
   const [creating, setCreating] = useState(false);
   const parameters = new URLSearchParams(location.hash.split("?")[1]);
   const [tab, setTab] = useState(
@@ -205,7 +208,7 @@ export function Runs() {
                 </table>
               </div>
               {!submissions.submissions.length && (
-                <Empty title="暂无网页提交记录" />
+                <Empty title="暂无提交记录" />
               )}
               <div className="wizard-footer">
                 <Button
@@ -226,50 +229,21 @@ export function Runs() {
         </>
       )}
       {creating && (
-        <Modal title="创建运行" onClose={() => setCreating(false)}>
-          <p>选择这次运行要完成的任务。</p>
-          <div className="actions">
-            <Button onClick={() => go("/runs/new?purpose=evaluation")}>
-              评测
-            </Button>
-            <Button
-              onClick={() => go("/runs/new?purpose=trajectory_collection")}
-            >
-              轨迹采集
-            </Button>
-            <Button
-              disabled={!trainingEnabled}
-              onClick={() => go("/runs/new?purpose=training")}
-            >
-              训练
-            </Button>
-          </div>
-          {capabilities && !capabilities.training && (
-            <Notice>
-              网页训练尚未配置。配置训练环境后，可在这里创建训练运行。
-            </Notice>
-          )}
-          {capabilities?.training && !tokenPresent && (
-            <Notice>创建训练需要工作空间管理权限。</Notice>
-          )}
+        <Modal wide title="创建运行" onClose={() => setCreating(false)}>
+          <CommandGuide />
         </Modal>
       )}
     </>
   );
 }
 
-const draftKey = "uenv-live-run-draft-v1",
-  pendingKey = "uenv-live-run-submission-v1";
+const draftKey = "uenv-live-run-draft-v1";
 interface Draft {
   name: string;
   config: JsonObject;
   step: number;
 }
-interface Pending {
-  id: string;
-  name: string;
-  run: JsonObject;
-}
+
 function checkedConfig(value: unknown, executable = false): JsonObject {
   const errors = configShapeErrors(value);
   if (errors.length) throw new Error(errors.join("；"));
@@ -302,18 +276,16 @@ function checkedConfig(value: unknown, executable = false): JsonObject {
   JSON.stringify(config); // The editor only produces JSON values; server owns schema validation.
   return config;
 }
-function initialDraft(): Draft {
-  const pending = initialPending();
-  if (pending) return { name: pending.name, config: pending.run, step: 4 };
+function initialDraft(key?: string): Draft {
   const purpose =
     new URLSearchParams(location.hash.split("?")[1]).get("purpose") ===
     "trajectory_collection"
       ? "trajectory_collection"
       : "evaluation";
   try {
-    const saved = JSON.parse(localStorage.getItem(draftKey) || "null");
+    const saved = JSON.parse((key ? localStorage.getItem(key) : null) || "null");
     const config = checkedConfig(saved.config);
-    if (typeof saved.name === "string" && config.purpose === purpose)
+    if (!new URLSearchParams(location.hash.split("?")[1]).has("dataset") && typeof saved.name === "string" && config.purpose === purpose)
       return {
         name: saved.name,
         config,
@@ -331,42 +303,22 @@ function initialDraft(): Draft {
   objectPart(config.model).model_id = "";
   return { name: "", config, step: 0 };
 }
-function initialPending(): Pending | undefined {
-  try {
-    const saved = JSON.parse(localStorage.getItem(pendingKey) || "null");
-    if (
-      typeof saved?.id !== "string" ||
-      !/^[A-Za-z0-9_-]{8,128}$/.test(saved.id) ||
-      typeof saved.name !== "string"
-    )
-      return undefined;
-    return { id: saved.id, name: saved.name, run: checkedConfig(saved.run) };
-  } catch {
-    return undefined;
-  }
-}
-
 export function RunWizard() {
-  const [draft, setDraft] = useState(initialDraft),
-    [pending, setPending] = useState(initialPending),
-    [record, setRecord] = useState<Submission>();
-  const [error, setError] = useState(""),
-    [pendingError, setPendingError] = useState(""),
-    [notFound, setNotFound] = useState(false);
+  const { capabilities, identity } = useStore();
+  const key = scopedDraftKey(draftKey, capabilities, identity);
+  const [draft, setDraft] = useState(() => initialDraft(key));
+  const [error, setError] = useState("");
   const [yaml, setYaml] = useState(false),
     [validating, setValidating] = useState(false),
-    [validated, setValidated] = useState(""),
-    [sending, setSending] = useState(false);
-  const [revision, refresh] = useState(0),
-    [toolPackage, setToolPackage] = useState<api.ResolvedComponent>(),
+    [validated, setValidated] = useState("");
+  const [toolPackage, setToolPackage] = useState<api.ResolvedComponent>(),
     [providedTools, setProvidedTools] = useState<JsonObject[]>([]),
     [toolName, setToolName] = useState("");
-  const sendingRef = useRef(false);
   const config = draft.config,
     dataset = objectPart(config.dataset),
     agent = objectPart(config.agent),
     model = objectPart(config.model);
-  const frozen = Boolean(pending) || sending || validating;
+  const frozen = validating;
   const selectedDataset = {
     id: textPart(dataset.id),
     revision: textPart(dataset.revision),
@@ -379,45 +331,15 @@ export function RunWizard() {
       "智能体与工具",
       "模型与评分",
       "执行预算",
-      "检查并提交",
+      "检查并下载",
     ];
   useEffect(() => {
     try {
-      localStorage.setItem(draftKey, JSON.stringify(draft));
+      if (key) localStorage.setItem(key, JSON.stringify(draft));
     } catch {
       setError("草稿保存失败；请检查浏览器存储设置。");
     }
-  }, [draft]);
-  useEffect(() => {
-    if (!pending) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function load() {
-      try {
-        const item = await api.getSubmission(pending!.id, controller.signal);
-        if (controller.signal.aborted) return;
-        setRecord((previous) =>
-          previous?.id === item.id && previous.state === "accepted"
-            ? previous
-            : item,
-        );
-        setPendingError("");
-        setNotFound(false);
-        if (["preparing", "submitting"].includes(item.state))
-          timer = setTimeout(load, 1500);
-      } catch (e) {
-        if (!cancelled(e)) {
-          setPendingError(message(e));
-          setNotFound(e instanceof api.ApiError && e.status === 404);
-        }
-      }
-    }
-    void load();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [pending, revision]);
+  }, [draft, key]);
   function apply(value: unknown) {
     if (frozen) return;
     try {
@@ -432,11 +354,20 @@ export function RunWizard() {
   function setPart(key: string, value: Json) {
     apply({ ...config, [key]: value });
   }
-  async function selectDataset(item: DatasetSummary) {
+  useEffect(() => {
+    const controller = new AbortController();
+    try {
+      const selected = configurationDataset();
+      if (selected) void selectDataset({ dataset: selected }, controller.signal);
+    } catch (e) { setError(message(e)); }
+    return () => controller.abort();
+  }, []);
+  async function selectDataset(item: Pick<DatasetSummary, "dataset">, signal?: AbortSignal) {
     setError("");
     setValidating(true);
     try {
-      const manifest = await api.getDatasetManifest(item.dataset);
+      const manifest = await api.getDatasetManifest(item.dataset, signal);
+      if (signal?.aborted) return;
       const next = {
         ...config,
         dataset: { ...item.dataset },
@@ -445,9 +376,9 @@ export function RunWizard() {
       setDraft((d) => ({ ...d, config: checkedConfig(next) }));
       setValidated("");
     } catch (e) {
-      setError(message(e));
+      if (!signal?.aborted) setError(message(e));
     } finally {
-      setValidating(false);
+      if (!signal?.aborted) setValidating(false);
     }
   }
   async function check() {
@@ -464,38 +395,6 @@ export function RunWizard() {
       setValidating(false);
     }
   }
-  async function send(original?: Pending) {
-    if (
-      sendingRef.current ||
-      (!original && (pending || validated !== signature || !draft.name.trim()))
-    )
-      return;
-    sendingRef.current = true;
-    setSending(true);
-    setPendingError("");
-    setError("");
-    try {
-      // New requests must remain executable even if a previous server check
-      // accepted incomplete model fields. Preserve existing same-ID recovery.
-      if (!original) checkedConfig(config, true);
-      const request = original || {
-        id: api.createRequestId(),
-        run: structuredClone(config),
-        name: draft.name.trim(),
-      };
-      // Persist an immutable, secret-free request BEFORE sending. A lost response
-      // can then be retried with the same identity, even after a browser reload.
-      localStorage.setItem(pendingKey, JSON.stringify(request));
-      setPending(request);
-      setRecord(await api.submitRun(request.run, request.name, request.id));
-      refresh((x) => x + 1);
-    } catch (e) {
-      setPendingError(message(e));
-    } finally {
-      sendingRef.current = false;
-      setSending(false);
-    }
-  }
   return (
     <div className="run-create">
       <button className="back" onClick={() => go("/runs")}>
@@ -504,7 +403,7 @@ export function RunWizard() {
       </button>
       <PageHead
         title="创建运行"
-        description="选择数据集、智能体和模型，检查配置后提交。"
+        description="选择数据集、智能体和模型，下载配置后在自己的终端执行。"
         actions={
           <Button disabled={frozen} onClick={() => setYaml(true)}>
             <Code2 size={15} />
@@ -513,77 +412,6 @@ export function RunWizard() {
         }
       />
       {error && <Notice tone="red">{error}</Notice>}
-      {!pending && pendingError && (
-        <Notice tone="red">未发送运行请求：{pendingError}</Notice>
-      )}
-      {pending && (
-        <Panel title="本次提交">
-          <code>{pending.id}</code>
-          <p>{record ? submissionNames[record.state] : "正在核对提交记录…"}</p>
-          {pendingError && (
-            <Notice tone="red">
-              {pendingError} 提交结果暂未确认，请刷新提交状态。
-            </Notice>
-          )}
-          {record?.error && <Notice tone="orange">{record.error}</Notice>}
-          <Button onClick={() => refresh((x) => x + 1)}>刷新提交状态</Button>
-          {notFound && (
-            <Button disabled={sending} onClick={() => void send(pending)}>
-              按同一身份重新发送
-            </Button>
-          )}
-          {record?.state === "unknown" && (
-            <Button
-              disabled={sending}
-              onClick={async () => {
-                if (sendingRef.current) return;
-                sendingRef.current = true;
-                setSending(true);
-                setPendingError("");
-                try {
-                  setRecord(await api.retrySubmission(pending.id));
-                  refresh((x) => x + 1);
-                } catch (e) {
-                  setPendingError(message(e));
-                } finally {
-                  sendingRef.current = false;
-                  setSending(false);
-                }
-              }}
-            >
-              按原批次核对并重试
-            </Button>
-          )}
-          {record?.state === "accepted" && record.run_id && (
-            <Button
-              variant="primary"
-              onClick={() => go(runPath(record.run_id!))}
-            >
-              查看真实运行
-            </Button>
-          )}
-          {record && ["accepted", "failed"].includes(record.state) && (
-            <Button
-              onClick={() => {
-                localStorage.removeItem(pendingKey);
-                setPending(undefined);
-                setRecord(undefined);
-                setValidated("");
-                setPendingError("");
-                if (record.state === "accepted")
-                  setDraft((d) => {
-                    const { run_id: _previousId, ...config } = d.config;
-                    return { ...d, config, step: 0 };
-                  });
-              }}
-            >
-              {record.state === "failed"
-                ? "修改配置重新准备"
-                : "开始另一条运行"}
-            </Button>
-          )}
-        </Panel>
-      )}
       <RunCreationLayout
         steps={steps}
         current={draft.step}
@@ -635,12 +463,12 @@ export function RunWizard() {
               <Button
                 variant="primary"
                 disabled={
-                  frozen || validated !== signature || !draft.name.trim()
+                  frozen || validated !== signature
                 }
-                onClick={() => void send()}
+                onClick={() => download(taskFiles[config.purpose as Purpose], stringify(config), "application/yaml")}
               >
-                <Play size={15} />
-                {sending ? "提交中…" : "创建真实运行"}
+                <Download size={15} />
+                下载任务 YAML
               </Button>
             )}
           </>
@@ -845,8 +673,9 @@ export function RunWizard() {
           )}
           {draft.step === 4 && (
             <>
-              <YamlView value={config} name="run.yaml" />
-              <Notice>校验通过后，点击下方创建按钮提交任务。</Notice>
+              <YamlView value={config} name={taskFiles[config.purpose as Purpose]} />
+              <CommandGuide initialPurpose={config.purpose as Purpose} name={draft.name} assistant={false} />
+              <Notice>校验通过后下载任务 YAML，在自己的终端执行命令。</Notice>
               <Button disabled={validating} onClick={() => void check()}>
                 {validating ? "校验中…" : "校验配置与发布版本"}
               </Button>
@@ -861,7 +690,7 @@ export function RunWizard() {
         <Modal wide title="运行配置" onClose={() => setYaml(false)}>
           <YamlView
             value={config}
-            name="run.yaml"
+            name={taskFiles[config.purpose as Purpose]}
             editable
             disabled={frozen}
             applyLabel="确认并返回"
@@ -932,9 +761,11 @@ export function RunProgressOverview({ status }: { status: RunStatus }) {
 }
 
 export function RunDetail({ id }: { id: string }) {
+  const { capabilities, identity } = useStore();
   const [status, setStatus] = useState<RunStatus>(),
     [configuration, setConfiguration] = useState<api.RunConfiguration>(),
     [configError, setConfigError] = useState("");
+  const canCancel = !capabilities?.platform || (identity !== undefined && configuration?.can_cancel === true);
   const [error, setError] = useState(""),
     [events, setEvents] = useState<ResultEvent[]>([]),
     [cursor, setCursor] = useState(0),
@@ -947,6 +778,7 @@ export function RunDetail({ id }: { id: string }) {
     [notice, setNotice] = useState(""),
     [attachments, setAttachments] = useState(false);
   useEffect(() => {
+    setConfiguration(undefined);
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function load() {
@@ -1025,6 +857,7 @@ export function RunDetail({ id }: { id: string }) {
             <Button
               disabled={
                 busy ||
+                !canCancel ||
                 !progress ||
                 progress.active === 0 ||
                 status?.cancellation_requested ||
@@ -1093,7 +926,7 @@ export function RunDetail({ id }: { id: string }) {
                 </tr>
               </thead>
               <tbody>
-                {events.map(({ sequence, result }) => (
+                {events.map(({ sequence, result, files_expires_at_ms }) => (
                   <tr key={sequence}>
                     <td className="run-sample-cell">
                       <span>{result.sample_id}</span>
@@ -1138,6 +971,7 @@ export function RunDetail({ id }: { id: string }) {
                       >
                         结果与轨迹
                       </a>
+                      {files_expires_at_ms !== undefined && <small>{Date.now() >= files_expires_at_ms ? "附件已到期" : `附件保留至 ${new Date(files_expires_at_ms).toLocaleString("zh-CN")}`}</small>}
                     </td>
                   </tr>
                 ))}
@@ -1259,6 +1093,7 @@ export function Episode({ runId, id }: { runId: string; id: string }) {
     [trajectory, setTrajectory] = useState<api.Trajectory>(),
     [error, setError] = useState(""),
     [traceError, setTraceError] = useState(""),
+    [expires, setExpires] = useState<number>(),
     [page, setPage] = useState(0),
     [revision, refresh] = useState(0);
   useEffect(() => {
@@ -1267,6 +1102,7 @@ export function Episode({ runId, id }: { runId: string; id: string }) {
     setTrajectory(undefined);
     setError("");
     setTraceError("");
+    setExpires(undefined);
     async function load() {
       try {
         const attempt = new URLSearchParams(location.hash.split("?")[1]).get(
@@ -1280,13 +1116,15 @@ export function Episode({ runId, id }: { runId: string; id: string }) {
           id,
         );
         if (controller.signal.aborted) return;
-        const item = entries.find(
+        const entry = entries.find(
           (event) =>
             attempt === null || String(event.result.attempt_id) === attempt,
-        )?.result;
+        );
+        const item = entry?.result;
+        setExpires(entry?.files_expires_at_ms);
         if (!item) throw new Error("未找到这个 Episode 的已保存结果。");
         setResult(item);
-        if (item.trajectory_ref) {
+        if (item.trajectory_ref && (entry?.files_expires_at_ms === undefined || Date.now() < entry.files_expires_at_ms)) {
           try {
             const value = await api.getTrajectory(item, controller.signal);
             if (!controller.signal.aborted) setTrajectory(value);
@@ -1321,6 +1159,7 @@ export function Episode({ runId, id }: { runId: string; id: string }) {
           <pre className="mono">{JSON.stringify(result.document, null, 2)}</pre>
         </Panel>
       )}
+      {expires !== undefined && <Notice>{Date.now() >= expires ? "附件已到期，不能继续下载；任务记录和评分仍保留。" : `附件保留至 ${new Date(expires).toLocaleString("zh-CN")}，请及时导出。`}</Notice>}
       {result && !result.trajectory_ref && (
         <Notice>此结果没有轨迹文件。</Notice>
       )}

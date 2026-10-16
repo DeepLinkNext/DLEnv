@@ -437,6 +437,8 @@ async fn serve(
             }
         }
     });
+    uenv_common::service_auth::validate()?;
+    if std::env::var_os("UENV_SERVICE_AUTH_FILE").is_some() && config.tls.is_none() && !config.listen.ip().is_loopback() { return Err("SERVICE_AUTH_REQUIRES_TLS".into()); }
     let mut server = Server::builder();
     if let Some(tls) = config.tls {
         server = server.tls_config(ServerTlsConfig::new().identity(Identity::from_pem(
@@ -475,7 +477,7 @@ async fn serve(
         let mut serving = Box::pin(
             server
                 .add_service(health_service)
-                .add_service(pb::worker_service_server::WorkerServiceServer::new(rpc))
+                .add_service(pb::worker_service_server::WorkerServiceServer::with_interceptor(rpc, uenv_common::service_auth::Incoming("worker.dispatch")))
                 .serve_with_shutdown(config.listen, async {
                     termination.await;
                     drain.begin_drain();

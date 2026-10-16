@@ -23,19 +23,21 @@ impl EpisodeGrpc {
 
     /// Negotiate lossless outbound compression with clients that accept gzip.
     /// File authorization and uncompressed size/digest validation stay unchanged.
-    pub fn into_service(self) -> pb::episode_service_server::EpisodeServiceServer<Self> {
-        pb::episode_service_server::EpisodeServiceServer::new(self)
-            .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+    pub fn into_service(self) -> tonic::service::interceptor::InterceptedService<pb::episode_service_server::EpisodeServiceServer<Self>, uenv_common::service_auth::Incoming> {
+        tonic::service::interceptor::InterceptedService::new(pb::episode_service_server::EpisodeServiceServer::new(self)
+            .send_compressed(tonic::codec::CompressionEncoding::Gzip), uenv_common::service_auth::Incoming("server.episode"))
     }
 }
 fn status(e: ControlError) -> Status {
     if matches!(e.code.as_str(), "RESULT_FILE_ACCESS_DENIED") {
         Status::permission_denied(e.code)
+    } else if e.code == "WORKSPACE_QUEUE_QUOTA" {
+        Status::resource_exhausted(e.code)
     } else if e.code == "RUN_CANCELLED" {
         Status::failed_precondition(e.code)
     } else if matches!(
         e.code.as_str(),
-        "TRAJECTORY_EXPIRED" | "RUN_NOT_FOUND" | "ATTEMPT_RESULT_UNAVAILABLE"
+        "TRAJECTORY_EXPIRED" | "RESULT_FILES_EXPIRED" | "RUN_NOT_FOUND" | "ATTEMPT_RESULT_UNAVAILABLE"
     ) {
         Status::not_found(e.code)
     } else if e.code.starts_with("DATABASE_") {

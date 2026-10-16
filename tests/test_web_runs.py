@@ -69,7 +69,7 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
             await self.http.close()
         self.addAsyncCleanup(close_http)
         self.key = 'request-id-0001'
-        self.input = {'name': 'A real request', 'run': {'purpose': 'evaluation', 'dataset': self.batch['episodes'][0]['task']['dataset']}}
+        self.input = {'name': 'A real request', 'run': {'run_id': self.run_id, 'purpose': 'evaluation', 'dataset': self.batch['episodes'][0]['task']['dataset']}}
 
     async def open_http(self):
         http = TestClient(TestServer(create_app('http://server:19100', hub=self.hub, state_dir=self.temp.name, client_factory=self.factory)))
@@ -172,9 +172,10 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         item = await self.terminal('failed')
         self.client.submit_prepared.assert_not_called()
         self.assertNotIn('secret', json.dumps(item))
-        self.assertNotIn('run_id', item)
+        self.assertEqual(item['run_id'], self.run_id)
         await self.http.post('/api/submissions/' + self.key + '/retry', json={})
-        self.client.prepare_hub.assert_called_once()
+        await self.terminal('failed')
+        self.assertEqual(self.client.prepare_hub.call_count, 2)
         self.client.submit_prepared.assert_not_called()
 
     async def test_receipt_identity_mismatch_is_not_reported_as_accepted(self):
@@ -185,11 +186,38 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(Path(self.temp.name) / 'submissions.sqlite3')) as db:
             self.assertEqual(db.execute('SELECT next_index FROM run_windows').fetchone()[0], 0)
 
+    async def test_generated_run_identity_and_window_survive_failed_preparation_and_restart(self):
+        body = deepcopy(self.input)
+        del body["run"]["run_id"]
+        body["batch_size"] = 3
+        self.client.prepare_hub.side_effect = ValueError("temporarily unavailable")
+        response = await self.post(body)
+        first = await response.json()
+        self.assertIn("run_id",first)
+        failed = await self.terminal("failed")
+        self.assertEqual(failed["run_id"],first["run_id"])
+        await self.http.close()
+        self.http = await self.open_http()
+        def prepare(run, **kwargs):
+            value = deepcopy(self.batch)
+            value["run_spec"]["run_id"] = run["run_id"]
+            return value
+        self.client.prepare_hub.side_effect = prepare
+        response = await self.http.post("/api/submissions/"+self.key+"/retry",json={})
+        self.assertEqual(response.status,202)
+        accepted = await self.terminal("accepted")
+        self.assertEqual(accepted["run_id"],first["run_id"])
+        calls = self.client.prepare_hub.call_args_list
+        self.assertEqual(calls[0],calls[1])
+        with closing(sqlite3.connect(Path(self.temp.name)/"submissions.sqlite3")) as db:
+            self.assertEqual(db.execute("SELECT batch_size FROM run_windows").fetchone()[0],3)
+            self.assertIsNone(db.execute("SELECT intent FROM submissions").fetchone()[0])
+
     async def test_standardized_samples_reuse_prepare_not_hub_preparation(self):
         samples = [{'task': {'input': {'question': '2+3?'}}}]
-        await self.post({'run': {'purpose': 'evaluation'}, 'samples': samples})
+        await self.post({'run': {'run_id':self.run_id, 'purpose': 'evaluation'}, 'samples': samples})
         await self.terminal('accepted')
-        self.client.prepare.assert_called_once_with({'purpose': 'evaluation'}, samples)
+        self.client.prepare.assert_called_once_with({'run_id':self.run_id, 'purpose': 'evaluation'}, samples)
         self.client.prepare_hub.assert_not_called()
 
     async def test_configuration_query_reads_server_and_optional_web_name(self):
@@ -294,7 +322,7 @@ class SubmissionJournalTests(unittest.TestCase):
             self.assertEqual(state.get('submission-id')['state'], 'unknown')
             public, prepared = state.retry('submission-id')
             self.assertEqual(public['state'], 'submitting')
-            self.assertEqual(prepared, batch)
+            self.assertEqual(prepared, {"prepared":batch, "batch_size":100})
             self.assertNotIn('private_data', json.dumps(public))
             self.assertIsNone(state.retry('submission-id')[1])
             state.close()
