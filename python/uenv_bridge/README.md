@@ -12,7 +12,7 @@ CLI、Python 客户端和浏览器共用 UEnvClient；不存在任务专用启�
 
 源码安装：`python -m pip install -e python/uenv_bridge`。
 
-客户端统一使用基础包，评测、轨迹采集、环境发布和训练接入不需要额外安装选项。正式在线安装命令为 `python -m pip install -U uenv-bridge`；须先将依赖的 `uenv-sdk` 和本包发布到 PyPI，目前使用[发行包安装](../../docs/user/02-安装部署与环境准备/2.1-安装与运行环境准备.md#只安装任务客户端)。本机训练在已有 PyTorch、VeRL、vLLM 的 Python 环境中安装，UEnv 不安装这些训练组件。
+客户端统一使用基础包，评测、轨迹采集、环境发布和训练接入不需要额外安装选项。正式在线安装命令为 `python -m pip install -U uenv-bridge`，会自动安装 SDK。详见[客户端安装说明](../../docs/user/02-安装部署与环境准备/2.1-安装与运行环境准备.md#只安装任务客户端)。本机训练在已有 PyTorch、VeRL、vLLM 的 Python 环境中安装，UEnv 不安装这些训练组件。
 
 `training`、`web` extras 仅为空的兼容名称，供旧发行安装器使用；所有依赖由基础包统一声明。后续停止支持引用这些名称的旧安装器时再移除。
 浏览器：`uenv-web --endpoint http://127.0.0.1:SERVER_PORT --hub http://127.0.0.1:HUB_PORT`。

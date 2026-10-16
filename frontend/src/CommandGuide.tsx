@@ -51,9 +51,9 @@ export function CommandGuide({ initialPurpose = "evaluation", trainingId, mode =
     {dataset && <p className="muted">使用：{dataset.id} / {dataset.split}{dataset.subset ? " / " + dataset.subset : ""} · {dataset.revision}</p>}
     <section>
       <h3>1. 安装客户端</h3>
-      <p>在 Python 3.12 环境中，进入与平台版本匹配的发行包目录执行：</p>
-        <CopyCommand command={'python -m pip install -U --no-index --find-links ./wheels uenv-bridge'} />
-        {purpose === "training" && <p className="muted">训练还需按手册准备 GPU 驱动、PyTorch、VeRL、vLLM 和模型权重。</p>}
+      <p>在 Python 3.11 或更高版本的环境中执行：</p>
+        <CopyCommand command={'python -m pip install -U uenv-bridge'} />
+        {purpose === "training" && <p className="muted">训练请在已准备好 PyTorch、VeRL 和 vLLM 的 Python 环境中安装；GPU 驱动和模型权重按训练手册准备。</p>}
     </section>
     <section>
       <h3>2. 连接平台</h3>
