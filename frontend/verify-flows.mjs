@@ -580,7 +580,7 @@ for (const [role, label, directory, chapter] of [
   button(tree, `通过 CLI 发布${label}`).onClick();
   tree = render(guide.PublicationGuide, { role });
   assert.equal(nodes(tree, n => n.type === "Modal")[0].props.title, `发布自定义${label}`);
-  assert.ok(nodes(tree, n => n.props?.command === "uenv hub namespace").length);
+  assert.equal(nodes(tree, n => n.props?.command === "uenv hub namespace").length, 0);
   assert.ok(nodes(tree, n => n.props?.command === `uenv package publish ./${directory} --output component.json`).length);
   assert.ok(nodes(tree, n => n.type === "a" && n.props.href.endsWith(`?page=${chapter}`)).length);
   const dataCommands = nodes(tree, n => n.props?.command?.startsWith("uenv data "));

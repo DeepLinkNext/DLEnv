@@ -128,10 +128,12 @@ def package_role(declaration):
     return "tools"
 
 
-def load_package(package_dir: Path) -> dict:
+def load_package(package_dir: Path, *, package_id=None) -> dict:
     package_dir = Path(package_dir).resolve()
     path = declaration_path(package_dir)
     declaration = load_yaml(path)
+    if package_id is not None:
+        declaration["id"] = package_id
     validate_declaration(declaration)
     role = package_role(declaration)
     if path.name != ("package.yaml" if role == "dataset" else role + ".yaml"):

@@ -12,6 +12,16 @@ from uenv.sdk.hub import HubClient
 
 
 class GatewayHubClient(HubClient):
+    def publication_id(self, identity):
+        """Resolve author shorthand using the logged-in workspace, before sealing bytes."""
+        namespace = self.gateway.request('/hub/namespace')['namespace']
+        if identity.startswith(namespace):
+            return identity
+        # Explicit workspace IDs are never rebound to the current account.
+        if identity.startswith(namespace.split('/', 1)[0] + '/'):
+            raise ValueError('HUB_NAMESPACE_REQUIRED: ID belongs to another workspace')
+        return namespace + identity
+
     def __init__(self, gateway, *, view='all'):
         if view not in {'all', 'public', 'mine'}:
             raise ValueError('INVALID_HUB_VIEW')

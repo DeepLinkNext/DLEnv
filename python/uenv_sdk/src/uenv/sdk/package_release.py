@@ -127,7 +127,7 @@ def publication_python(requirements, *, environment=None):
         yield python, env
 
 
-def build_source_release(directory, destination, *, environment=None):
+def build_source_release(directory, destination, *, environment=None, package_id=None):
     """Build author source with its declared dependencies in a temporary environment."""
     import tomllib
     source = Path(directory).resolve()
@@ -140,8 +140,8 @@ def build_source_release(directory, destination, *, environment=None):
             result = Path(temporary) / "component.json"
             subprocess.run([str(python), "-c",
                 "import json,sys; from pathlib import Path; from uenv.sdk.package_release import build_release; "
-                "Path(sys.argv[3]).write_text(json.dumps(build_release(sys.argv[1],sys.argv[2])))",
-                str(source), str(Path(destination).resolve()), str(result)], env=env, check=True, stdout=sys.stderr)
+                "Path(sys.argv[3]).write_text(json.dumps(build_release(sys.argv[1],sys.argv[2],package_id=json.loads(sys.argv[4]))))",
+                str(source), str(Path(destination).resolve()), str(result), json.dumps(package_id)], env=env, check=True, stdout=sys.stderr)
             return json.loads(result.read_bytes())
 
 
@@ -285,7 +285,7 @@ def _add_model_bindings(wheel, models):
             archive.writestr(entry, data)
 
 
-def build_release(package_directory, output):
+def build_release(package_directory, output, *, package_id=None):
     """Build one new local publication bundle; never overwrite a version."""
     source, output = Path(package_directory).resolve(), Path(output).absolute()
     if output.exists():
@@ -303,8 +303,8 @@ def build_release(package_directory, output):
             archive.extractall(frozen)
         result = subprocess.run(
             [sys.executable, "-c",
-             "import sys; from uenv.sdk.package_release import _build_frozen_release; "
-             "_build_frozen_release(*sys.argv[1:])", frozen, str(stage)],
+             "import json,sys; from uenv.sdk.package_release import _build_frozen_release; "
+             "_build_frozen_release(sys.argv[1],sys.argv[2],package_id=json.loads(sys.argv[3]))", frozen, str(stage), json.dumps(package_id)],
             capture_output=True, text=True, timeout=180,
         )
         if result.returncode:
@@ -323,11 +323,11 @@ def build_release(package_directory, output):
 
 
 
-def _build_frozen_release(source, stage):
+def _build_frozen_release(source, stage, *, package_id=None):
     """Inspect frozen author modules in a fresh process, preserving loader checks."""
     source, stage = Path(source), Path(stage)
     source_archive = stage / "source.zip"
-    package = load_package(source)  # Explicitly trusted author-side operation.
+    package = load_package(source, package_id=package_id)  # Trusted author-side operation.
     code = stage / "code"
     code.mkdir()
     result = subprocess.run(

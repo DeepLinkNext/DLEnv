@@ -50,6 +50,12 @@ jobs:
           /tmp/uenv-client-check/bin/uenv training start --help
           /tmp/uenv-client-check/bin/uenv data publish --help
           /tmp/uenv-client-check/bin/uenv login --help
+          /tmp/uenv-client-check/bin/uenv init dataset /tmp/uenv-starter-dataset
+          /tmp/uenv-client-check/bin/uenv init agent /tmp/uenv-starter-agent
+          /tmp/uenv-client-check/bin/uenv init tools /tmp/uenv-starter-tools
+          /tmp/uenv-client-check/bin/uenv package validate /tmp/uenv-starter-dataset/code
+          /tmp/uenv-client-check/bin/uenv package validate /tmp/uenv-starter-agent
+          /tmp/uenv-client-check/bin/uenv package validate /tmp/uenv-starter-tools
       - uses: actions/upload-artifact@v4
         with:
           name: pypi-packages

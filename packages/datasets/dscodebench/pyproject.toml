@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "uenv-dataset-dscodebench"
 version = "1.0.13"
 requires-python = ">=3.11"
-dependencies = ["uenv-sdk==0.1.0"]
+dependencies = ["uenv-sdk>=0.1.0,<0.2"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

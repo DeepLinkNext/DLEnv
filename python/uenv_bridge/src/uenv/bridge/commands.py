@@ -22,6 +22,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="uenv")
     parser.add_argument("--config", type=Path, help="Client connection YAML; defaults to the installed configuration")
     commands = parser.add_subparsers(dest="command", required=True)
+    initialize = commands.add_parser("init", help="Create a local SDK starter project; no login required")
+    initialize.add_argument("kind", choices=["dataset", "agent", "tools"])
+    initialize.add_argument("directory", nargs="?", type=Path, default=Path("."))
     login = commands.add_parser("login", help="Connect using a personal token; save a user-owned platform profile")
     login.add_argument("--url", required=True)
     commands.add_parser("quota", help="Read current workspace policy and live Server usage")
@@ -192,6 +195,10 @@ def main(argv=None):
         )
     args = parser.parse_args(argv)
     args.config = selected.config
+    if args.command == "init":
+        from uenv.sdk.scaffolding import initialize_project
+        print(json.dumps(initialize_project(args.kind, args.directory), ensure_ascii=False))
+        return 0
     if args.command in {"login", "whoami", "logout"}:
         from . import client_identity
         if args.command != "whoami" and args.config is not None:
@@ -449,7 +456,9 @@ def main(argv=None):
                 from uenv.sdk.package_release import build_source_release
                 with tempfile.TemporaryDirectory(prefix="uenv-code-") as temporary:
                     release = Path(temporary) / "release"
-                    component = build_source_release(args.directory, release)
+                    from uenv.sdk.package_loader import declaration_path, load_yaml
+                    identity = load_yaml(declaration_path(args.directory))["id"]
+                    component = build_source_release(args.directory, release, package_id=hub.publication_id(identity))
                     result = hub.publish_package(release, component)
             if args.output is not None:
                 with args.output.open("x", encoding="utf-8") as stream:

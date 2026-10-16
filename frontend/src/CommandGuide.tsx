@@ -96,10 +96,9 @@ export function PublicationGuide({ role }: { role: PackageRole }) {
     {open && <Modal title={`发布自定义${publication.label}`} onClose={() => setOpen(false)} wide>
       <section className="command-guide">
         <div><a className="btn" href={`${DOCS_URL}?page=${publication.chapter}`} target="_blank" rel="noopener noreferrer"><ExternalLink size={16} />查看{publication.label}{dataset ? "接入" : "开发"}与发布手册</a></div>
-        <h3>1. 登录并查看当前空间命名空间</h3>
+        <h3>1. 登录</h3>
         <CopyCommand command={`uenv login --url ${location.origin}`} />
-        <CopyCommand command="uenv hub namespace" />
-        <p>将返回的前缀用于 {publication.declaration} 中的实际 ID，然后按手册准备{publication.label}{dataset ? "代码与数据" : "代码"}。</p>
+        <p>在 {publication.declaration} 中填写名称即可，发布时自动归入你的空间。按手册准备{publication.label}{dataset ? "代码与数据" : "代码"}。</p>
         <h3>2. 在本机构建并发布代码包</h3>
         <CopyCommand command={`uenv package publish ./${publication.directory} --output component.json`} />
         {dataset && <>

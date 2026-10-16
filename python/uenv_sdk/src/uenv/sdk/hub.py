@@ -46,6 +46,10 @@ class _SampleResponseTooLarge(ValueError):
 
 
 class HubClient:
+    def publication_id(self, identity):
+        """Standalone Hub names are already complete; platform clients may qualify author IDs."""
+        return identity
+
     def __init__(self, endpoint, *, timeout=60, publication_timeout=600, cache=None):
         parsed = urlsplit(endpoint)
         if (

@@ -91,11 +91,29 @@ class CustomerPublicationTests(PlatformHTTPTests):
 
     async def test_cli_publish_fetch_private_default_public_visibility_and_restart(self):
         author = await self.setup_client()
+        declaration = yaml.safe_load((author/'package.yaml').read_text())
+        declaration['id'] = 'gsm8k'
+        (author/'package.yaml').write_text(yaml.safe_dump(declaration))
+        original = (author/'package.yaml').read_bytes()
         output = self.root/'component.json'
         with redirect_stdout(io.StringIO()):
             await asyncio.to_thread(main, ['--config',str(self.profile),'package','publish',str(author),'--output',str(output)])
         component = json.loads(output.read_text())
         self.assertEqual(component['id'], self.prefix+'gsm8k')
+        self.assertEqual((author/'package.yaml').read_bytes(), original)
+        # Same CLI path prepares and publishes a short data ID, using the existing Adapter.
+        data = self.root/'raw-data'; data.mkdir()
+        shutil.copyfile(ROOT/'tests/fixtures/manual_examples/datasets/gsm8k/source.jsonl', data/'rows.jsonl')
+        (data/'dataset.yaml').write_text(yaml.safe_dump({'id':'problems', 'splits':[
+            {'split':'test', 'files':['rows.jsonl']}]}))
+        original_data = (data/'dataset.yaml').read_bytes()
+        captured = io.StringIO()
+        with redirect_stdout(captured):
+            await asyncio.to_thread(main, ['--config',str(self.profile),'data','publish',str(data),'--package',str(output)])
+        published = json.loads(captured.getvalue())
+        self.assertEqual(published[0]['data']['dataset']['id'], self.prefix+'problems')
+        self.assertEqual((data/'dataset.yaml').read_bytes(), original_data)
+        self.assertEqual(published[0]['data']['dataset_package'], component)
         response = await self.http.get('/api/packages/catalog?view=mine', headers=self.headers)
         self.assertEqual(response.status, 200, await response.text())
         self.assertEqual((await response.json())['packages'][0]['id'], component['id'])
