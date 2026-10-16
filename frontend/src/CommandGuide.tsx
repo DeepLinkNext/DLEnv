@@ -60,7 +60,6 @@ export function CommandGuide({ initialPurpose = "evaluation", trainingId, mode =
       {platform
         ? <><p>在“账户设置 → API 令牌”创建令牌，执行以下命令并按提示粘贴。</p><CopyCommand command={`uenv login --url ${location.origin}`} /></>
         : <p>使用管理员提供的 managed-client.yaml 连接集群。</p>}
-      {platform && <><p>开始前可查看当前空间配额与占用：</p><CopyCommand command="uenv quota" /></>}
       <p className="muted">首次使用时完成安装与连接，之后可直接运行任务。</p>
     </section>
     <section>
