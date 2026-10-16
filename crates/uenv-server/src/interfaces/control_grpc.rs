@@ -96,6 +96,48 @@ impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
             .map_err(status)?;
         Ok(ack())
     }
+    async fn acquire_model_permit(
+        &self,
+        request: Request<pb::ModelPermitRequest>,
+    ) -> Result<Response<pb::ModelPermitResponse>, Status> {
+        let id = self.0.worker_id(request.metadata())?;
+        let value = wire::to_json(
+            "ModelPermitRequest",
+            request.get_ref(),
+            &self.0.application.schema,
+        )
+        .map_err(status)?;
+        let app = self.0.application.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            app.acquire_model_permit(&id, &value, SystemClock.unix_time_ms())
+        })
+        .await
+        .map_err(|_| Status::internal("MODEL_PERMIT_TASK_FAILED"))?
+        .map_err(status)?;
+        let response = wire::from_json("ModelPermitResponse", &result, &self.0.application.schema)
+            .map_err(status)?;
+        Ok(Response::new(response))
+    }
+    async fn release_model_permit(
+        &self,
+        request: Request<pb::ModelPermitRelease>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let id = self.0.worker_id(request.metadata())?;
+        let value = wire::to_json(
+            "ModelPermitRelease",
+            request.get_ref(),
+            &self.0.application.schema,
+        )
+        .map_err(status)?;
+        let app = self.0.application.clone();
+        tokio::task::spawn_blocking(move || {
+            app.release_model_permit(&id, &value, SystemClock.unix_time_ms())
+        })
+        .await
+        .map_err(|_| Status::internal("MODEL_PERMIT_TASK_FAILED"))?
+        .map_err(status)?;
+        Ok(ack())
+    }
     async fn report_result(
         &self,
         request: Request<pb::ResultReport>,

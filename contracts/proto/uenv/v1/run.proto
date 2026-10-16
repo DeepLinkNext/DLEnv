@@ -68,6 +68,7 @@ message ModelSpec {
   optional string source = 5 [json_name = "source", (required) = true, (field_rule) = "{\"description\":\"【功能：模型服务调用】模型来源，模拟必须显式声明\",\"enum\":[\"real\",\"simulated\"]}"];
   optional int64 max_transport_retries = 6 [json_name = "max_transport_retries", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型服务调用】仅确认请求未被服务接纳，或服务支持同一请求幂等时的传输重试上限；是否接纳不明时禁止盲目重试\",\"default\":0}"];
   optional ModelTokenizationSpec tokenization = 7 [json_name = "tokenization", (field_rule) = "{\"description\":\"【功能：模型输入准入】可选真实输入准入；省略保持现有单次生成调用，不猜测服务的 tokenizer 路由\"}"];
+  optional string model_service_id = 8 [json_name = "model_service_id", (field_rule) = "{\"description\":\"【功能：模型服务容量准入】显式引用 Server 静态登记的共享模型服务池；仅该池登记过的 endpoint/model 组合可使用请求级并发 permit；省略表示不在 D4 容量控制范围\",\"minLength\":1,\"maxLength\":256}"];
 }
 
 message Limits {
@@ -119,4 +120,5 @@ message RunSpec {
   optional int64 trajectory_retention_days = 13 [json_name = "trajectory_retention_days", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：整批运行配置提交】Server 从本次结果首次接纳起保存权威轨迹的天数；不改变记录内容或续期重传\",\"default\":7}"];
   optional TrainingSpec training = 14 [json_name = "training", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】仅 purpose=training 时必填；评测和轨迹采集时禁止出现\"}"];
   optional RuntimeSpec runtime = 15 [json_name = "runtime", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户显式固定镜像覆盖；Worker 优先于 task 和 package 使用，Server 原样转发\"}"];
+  optional Resources scheduling_resources = 16 [json_name = "scheduling_resources", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】可选的调度装箱估值覆盖；Server 用于 Worker 选择，不改变 backend.resources 执行硬限制；省略时使用 OnlineProfile 或平台默认\"}"];
 }

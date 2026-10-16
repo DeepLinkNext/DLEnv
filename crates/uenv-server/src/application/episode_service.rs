@@ -26,6 +26,7 @@ pub struct EpisodeApplication {
     datasets: uenv_common::dataset_catalog::DatasetCatalog,
     metadata_cache: MetadataCache,
     profiles: BTreeMap<(String, String), AgentToolProfile>,
+    model_services: crate::domain::model_service::ModelServiceCatalog,
     pub(crate) repository: SharedEpisodeRepository,
     pub changed: Arc<tokio::sync::Notify>,
     pub(crate) files: PathBuf,
@@ -57,6 +58,7 @@ impl EpisodeApplication {
             catalog,
             datasets,
             profiles: indexed,
+            model_services: Default::default(),
             repository: Arc::new(Mutex::new(Box::new(repository))),
             changed: Arc::new(tokio::sync::Notify::new()),
             files,
@@ -66,6 +68,44 @@ impl EpisodeApplication {
         self.metadata = Some(source);
         self.metadata_cache = MetadataCache::default();
         self
+    }
+    pub fn with_model_services(
+        mut self,
+        pools: Vec<crate::domain::model_service::ModelServicePool>,
+    ) -> Result<Self> {
+        self.model_services = crate::domain::model_service::ModelServiceCatalog::new(pools)?;
+        Ok(self)
+    }
+    pub fn acquire_model_permit(
+        &self,
+        worker_id: &str,
+        request: &Value,
+        now: u64,
+    ) -> Result<Value> {
+        self.schema.validate("ModelPermitRequest", request)?;
+        let service_id = string(request, "service_id")?;
+        let hard_limit = self
+            .model_services
+            .get(service_id)
+            .and_then(crate::domain::model_service::ModelServicePool::hard_limit)
+            .ok_or_else(|| ControlError::new("MODEL_SERVICE_POOL_UNKNOWN"))?;
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .acquire_model_permit(worker_id, request, hard_limit, now)
+    }
+    pub fn release_model_permit(&self, worker_id: &str, request: &Value, now: u64) -> Result<()> {
+        self.schema.validate("ModelPermitRelease", request)?;
+        let hard_limit = self
+            .model_services
+            .get(string(request, "service_id")?)
+            .and_then(crate::domain::model_service::ModelServicePool::hard_limit)
+            .ok_or_else(|| ControlError::new("MODEL_SERVICE_POOL_UNKNOWN"))?;
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .release_model_permit(worker_id, request, hard_limit, now)?;
+        Ok(())
     }
     pub fn dispatch_schema(&self, commands: &[(Value, bool)]) -> Result<ContractSchema> {
         let Some(source) = &self.metadata else {
@@ -155,6 +195,8 @@ impl EpisodeApplication {
     pub fn submit(&self, batch: &Value, now: u64) -> Result<Value> {
         self.schema.validate_shape("BatchRequest", batch)?;
         self.schema.validate_shape("RunSpec", &batch["run_spec"])?;
+        self.model_services
+            .validate_model(&batch["run_spec"]["model"])?;
         let selected = if let Some(source) = &self.metadata {
             let mut datasets = BTreeMap::new();
             for episode in batch["episodes"]

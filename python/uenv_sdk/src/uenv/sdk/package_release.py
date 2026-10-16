@@ -622,6 +622,8 @@ def manifest_catalog(manifest, component, schemas):
                 else [],
                 requires_internet_access=manifest["internet_access"],
             )
+            if "resource_prior" in manifest:
+                metadata["resource_prior"] = deepcopy(manifest["resource_prior"])
         if "scoring_internet_access" in manifest:
             metadata["requires_scoring_internet_access"] = manifest["scoring_internet_access"]
         components.append(metadata)

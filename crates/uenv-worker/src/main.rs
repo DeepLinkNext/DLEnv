@@ -314,6 +314,7 @@ async fn serve(
         schema: schema.clone(),
         capabilities: config.capabilities,
         files: config.files.clone(),
+        model_admission: Arc::new(std::sync::RwLock::new(None)),
     });
     for dispatch in ledger.unfinished()? {
         executor.recover(&dispatch["plan"])?;
@@ -359,6 +360,10 @@ async fn serve(
         config.worker_id.clone(),
         schema.clone(),
     ));
+    *executor
+        .model_admission
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(control_plane.clone());
     let coordinator = Arc::new(WorkerCoordinator::new(
         service,
         executor.clone(),

@@ -3516,6 +3516,7 @@ dependencies = [
  "axum 0.8.9",
  "futures",
  "getrandom 0.3.4",
+ "libc",
  "reqwest",
  "rusqlite",
  "serde",

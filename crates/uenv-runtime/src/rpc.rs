@@ -372,6 +372,7 @@ impl RpcModelProvider {
         &mut self,
         request: &Value,
         files: Rc<RefCell<dyn FileStore>>,
+        admission: &mut dyn FnMut(&str, &Value) -> Result<Value>,
     ) -> Result<Value> {
         let mut allowed = std::collections::BTreeSet::new();
         uenv_common::references::collect_references(&request["messages"], &mut allowed);
@@ -388,6 +389,7 @@ impl RpcModelProvider {
                     }
                     files.borrow().open_reader(reference)
                 }),
+                "model.acquire_permit" | "model.release_permit" => admission(method, params),
                 _ => Err(ControlError::new("RPC_METHOD_NOT_ALLOWED")),
             },
         )

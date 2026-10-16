@@ -70,6 +70,7 @@ fn application(db: &Path) -> Arc<EpisodeApplication> {
 
                 requires_scoring_internet_access: false,
                 supports_internet_access: false,
+                resource_prior: None,
             })
             .unwrap();
     }
@@ -398,7 +399,8 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
             Ok(request)
         },
     );
-    let plane = ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded).unwrap();
+    let plane =
+        ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded, false, false).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, wait) = tokio::sync::oneshot::channel();
@@ -625,8 +627,9 @@ async fn worker_registers_without_preprovisioned_credentials() {
     use uenv_server::interfaces::control_grpc::ControlGrpc;
     let dir = tempfile::tempdir().unwrap();
     let app = application(&dir.path().join("server.db"));
-    let plane =
-        Arc::new(ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded).unwrap());
+    let plane = Arc::new(
+        ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded, false, false).unwrap(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let rpc = ControlGrpc(plane.clone());
@@ -668,4 +671,191 @@ async fn worker_registers_without_preprovisioned_credentials() {
         "新节点-worker"
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn model_permit_grpc_uses_worker_identity_locked_plan_and_shared_capacity() {
+    use uenv_common::ports::Clock;
+    use uenv_server::application::control_plane::ControlPlane;
+    use uenv_server::domain::model_service::{ModelEndpoint, ModelServicePool};
+    use uenv_server::domain::placement_policy::PlacementStrategy;
+    use uenv_server::interfaces::control_grpc::ControlGrpc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = fixture("batch_request")["run_spec"]["model"].clone();
+    let service_id = "grpc-shared-models";
+    let mut batch = fixture("batch_request");
+    batch["run_spec"]["model"]["model_service_id"] = json!(service_id);
+    let app = Arc::new(
+        Arc::try_unwrap(application(&dir.path().join("server.db")))
+            .ok()
+            .unwrap()
+            .with_model_services(vec![ModelServicePool {
+                service_id: service_id.into(),
+                endpoints: vec![ModelEndpoint {
+                    endpoint: model["endpoint"].as_str().unwrap().into(),
+                    model_id: model["model_id"].as_str().unwrap().into(),
+                }],
+                max_concurrent_requests: Some(2),
+                exploration_safety_limit: Some(1),
+            }])
+            .unwrap(),
+    );
+    let now = uenv_common::ports::SystemClock.unix_time_ms();
+    app.submit(&batch, now).unwrap();
+    let plan = fixture("execution_plan");
+    let worker = json!({"worker_id":"worker-a","endpoint":"http://127.0.0.1:19110","capacity":1,
+        "capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],
+        "components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],
+        "resource_capacity":plan["backend"]["resources"]});
+    let episode_id = batch["episodes"][0]["episode_id"].as_str().unwrap();
+    let dispatch = app.dispatch(episode_id, &worker, 1, now, 120_000).unwrap();
+
+    let plane = Arc::new(
+        ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded, false, false).unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = ControlGrpc(plane);
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(service.into_service())
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let mut client = pb::control_plane_service_client::ControlPlaneServiceClient::connect(format!(
+        "http://{address}"
+    ))
+    .await
+    .unwrap();
+    let make_request = |request_id: &str| {
+        json!({
+            "service_id":service_id,
+            "episode_id":episode_id,
+            "attempt_id":1,
+            "lease":dispatch["lease"],
+            "request_id":request_id,
+            "request_timeout_ms":30_000
+        })
+    };
+    let call = |value: &Value| {
+        let message = wire::from_json("ModelPermitRequest", value, &app.schema).unwrap();
+        let mut request = Request::new(message);
+        request.metadata_mut().insert_bin(
+            "x-uenv-worker-id-bin",
+            tonic::metadata::MetadataValue::from_bytes(b"worker-a"),
+        );
+        request
+    };
+    let granted_request = make_request("generation-a");
+    let granted = client
+        .acquire_model_permit(call(&granted_request))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(granted.granted, Some(true));
+    let permit_id = granted.permit_id.unwrap();
+    assert!(!permit_id.is_empty());
+
+    let denied = client
+        .acquire_model_permit(call(&make_request("generation-b")))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(denied.granted, Some(false));
+
+    let release = json!({
+        "service_id":service_id,
+        "episode_id":episode_id,
+        "attempt_id":1,
+        "lease":dispatch["lease"],
+        "request_id":"generation-a",
+        "permit_id":permit_id,
+        "outcome":"completed"
+    });
+    let message = wire::from_json("ModelPermitRelease", &release, &app.schema).unwrap();
+    let mut request = Request::new(message);
+    request.metadata_mut().insert_bin(
+        "x-uenv-worker-id-bin",
+        tonic::metadata::MetadataValue::from_bytes(b"worker-a"),
+    );
+    assert_eq!(
+        client
+            .release_model_permit(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .accepted,
+        Some(true)
+    );
+    server.abort();
+}
+
+#[test]
+fn episode_result_remains_readable_after_trajectory_retention_expires() {
+    use uenv_common::ports::FileStore;
+    use uenv_common::storage::LocalFileStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("retention.db");
+    let app = application(&db_path);
+    let mut batch = fixture("batch_request");
+    batch["run_spec"]["trajectory_retention_days"] = json!(1);
+    app.submit(&batch, 1_000).unwrap();
+    let plan = fixture("execution_plan");
+    let episode_id = batch["episodes"][0]["episode_id"].as_str().unwrap();
+    let worker = json!({"worker_id":"worker-a","endpoint":"http://127.0.0.1:19100","capacity":1,
+        "capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],
+        "components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],
+        "resource_capacity":plan["backend"]["resources"]});
+    let dispatch = app.dispatch(episode_id, &worker, 1, 1_000, 10_000).unwrap();
+    let identity = &dispatch["plan"];
+    let mut files = LocalFileStore::open(&db_path.with_extension("files")).unwrap();
+    let manifest = json!({
+        "schema_version":"vnext.3",
+        "run_id":identity["run_id"],
+        "episode_id":identity["episode_id"],
+        "attempt_id":1,
+        "sample_id":identity["task"]["sample_id"],
+        "dataset":identity["task"]["dataset"],
+        "event_segments":[],
+        "event_count":0,
+        "trajectory_status":"final_partial",
+        "created_at_ms":1_001
+    });
+    app.schema.validate("TrajectoryManifest", &manifest).unwrap();
+    let trajectory_ref = files.put_json(&manifest).unwrap();
+    let file_query = json!({"episode_id":episode_id,"attempt_id":1,"lease":dispatch["lease"],"artifact_ref":trajectory_ref});
+    let mut upload = app.begin_attempt_upload("worker-a", &file_query).unwrap();
+    let mut reader = files.open_reader(&trajectory_ref).unwrap();
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
+    for chunk in bytes.chunks(256 * 1024) {
+        upload.write_chunk(chunk).unwrap();
+    }
+    app.finish_attempt_upload("worker-a", &file_query, upload).unwrap();
+
+    let result = json!({
+        "run_id":identity["run_id"],"episode_id":episode_id,"attempt_id":1,
+        "dataset":identity["task"]["dataset"],"sample_id":identity["task"]["sample_id"],
+        "execution_status":"failed","cleanup_status":"completed",
+        "usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0},
+        "trajectory_ref":trajectory_ref,
+        "started_at_ms":1_000,"finished_at_ms":1_002,
+        "error":{"code":"TEST_FAILURE","phase":"agent","message":"retention fixture","retryable":false}
+    });
+    app.accept_worker_result("worker-a", &json!({"lease":dispatch["lease"],"result":result}), 1_003).unwrap();
+
+    let file_query = json!({"episode_id":episode_id,"attempt_id":1,"artifact_ref":trajectory_ref});
+    let expiry = 1_003 + 86_400_000;
+    assert!(app.open_result_file_at(&file_query, expiry - 1).is_ok());
+    let expired = app.open_result_file_at(&file_query, expiry).err().unwrap();
+    assert_eq!(expired.code, "TRAJECTORY_EXPIRED");
+
+    let rows = app.read_results(&json!({"run_id":identity["run_id"],"episode_id":episode_id,"limit":10})).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["result"]["execution_status"], "failed");
+    assert_eq!(rows[0]["result"]["trajectory_ref"], trajectory_ref);
+    assert_eq!(rows[0]["result"]["error"]["code"], "TEST_FAILURE");
 }

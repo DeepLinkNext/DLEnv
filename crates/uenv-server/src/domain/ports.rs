@@ -9,6 +9,15 @@ pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagement
     fn storage_identity(&self) -> Result<String>;
     fn retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot>;
     fn scheduling_metrics(&self) -> Result<crate::domain::monitoring::SchedulingMetrics>;
+    fn shadow_gate_status(&self) -> Result<crate::domain::monitoring::ShadowGateStatus>;
+    /// Audited, operator-reviewed recovery from an automatically frozen resource profile.
+    fn thaw_resource_profile(
+        &mut self,
+        profile_key: &str,
+        actor: &str,
+        reason: &str,
+        now: u64,
+    ) -> Result<u64>;
     fn record_input_file(&mut self, reference: &Value) -> Result<()>;
     fn has_input_file(&self, reference: &Value) -> Result<bool>;
     /// Read-only preflight. The final submission transaction repeats validation.
@@ -70,10 +79,26 @@ pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagement
     fn reserve_waiting(
         &mut self,
         strategy: crate::domain::placement_policy::PlacementStrategy,
+        resource_estimate: bool,
+        resource_shadow: bool,
         epoch: u64,
         now: u64,
         lease_ms: u64,
     ) -> Result<()>;
     fn next_scheduling_wakeup(&self, now: u64) -> Result<Option<u64>>;
     fn confirm_cleanup(&mut self, worker_id: &str, confirmation: &Value, now: u64) -> Result<bool>;
+    fn acquire_model_permit(
+        &mut self,
+        worker_id: &str,
+        request: &Value,
+        hard_limit: u64,
+        now: u64,
+    ) -> Result<Value>;
+    fn release_model_permit(
+        &mut self,
+        worker_id: &str,
+        request: &Value,
+        hard_limit: u64,
+        now: u64,
+    ) -> Result<bool>;
 }

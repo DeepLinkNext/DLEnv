@@ -63,14 +63,25 @@ message ExecutionPlan {
   optional ResolvedDataset resolved_dataset = 23 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】resolved_dataset\"}"];
 
   optional bool scoring_internet_access = 24 [json_name = "scoring_internet_access", (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】从已锁定数据集包读取的独立评分联网策略；缺失为 false，不由任务联网或 RunSpec 授予\"}"];
+  optional Resources scheduling_resources = 25 [json_name = "scheduling_resources", (field_rule) = "{\"description\":\"【功能：调度资源估值】RunSpec 提供的可选装箱覆盖；Worker 忽略此字段，执行限制仍以 backend.resources 为准\"}"];
+  optional Resources scheduling_prior = 26 [json_name = "scheduling_prior", (field_rule) = "{\"description\":\"【功能：Hub 资源估值先验】Server 从已锁定 dataset_package 版本的 PackageManifest 派生，仅作为调度冷启动估值；不替代 backend.resources 执行限制\"}"];
 }
 
 message DispatchRequest {
-  option (message_rule) = "{\"description\":\"【功能：Server 向 Worker 派发任务】Server -> Worker；派生预算字段只能收紧 ExecutionPlan 中的限制\",\"additionalProperties\":false}";
+  option (message_rule) = "{\"description\":\"【功能：Server 向 Worker 派发任务】Server -> Worker；派生预算字段只能收紧 ExecutionPlan 限制，调度估值仅作 reservation 审计且不得覆盖执行资源限制\",\"additionalProperties\":false}";
   optional ExecutionPlan plan = 1 [json_name = "plan", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 向 Worker 派发任务】Server 填写已校验且已锁定的执行计划；Worker 不再从其他来源补充执行配置\"}"];
   optional Lease lease = 2 [json_name = "lease", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 向 Worker 派发任务】Server 为本次 attempt 颁发租约；Worker 在接纳、上报结果和清理时原样携带以防过期写入\"}"];
   optional int64 remaining_timeout_ms = 3 [json_name = "remaining_timeout_ms", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Server 向 Worker 派发任务】派发时距离 plan.deadline_at_ms 的剩余上限；Worker 转为本机单调时钟\"}"];
   optional Usage consumed_usage = 4 [json_name = "consumed_usage", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 向 Worker 派发任务】此前 attempt 已计入预算的 episode 累计用量，包含响应未确认调用的预留；首次派发全为 0\"}"];
+  optional SchedulingEstimate scheduling_estimate = 5 [json_name = "scheduling_estimate", (field_rule) = "{\"description\":\"【功能：内部调度观测】Server 记录本次 attempt 的装箱输入与来源；Worker 仍只使用 ExecutionPlan.backend.resources 执行，不得用估值替代硬限制\"}"];
+  optional SchedulingEstimate shadow_estimate = 6 [json_name = "shadow_estimate", (field_rule) = "{\"description\":\"【功能：内部调度观测】静态放置期间记录的预测值；不参与本次实际装箱和执行限制\"}"];
+}
+
+message SchedulingEstimate {
+  option (message_rule) = "{\"description\":\"【功能：调度资源估值】Server reservation 的资源估值审计信息；不是 episode 执行限制\",\"additionalProperties\":false}";
+  optional Resources resources = 1 [json_name = "resources", (required) = true, (field_rule) = "{\"description\":\"【功能：调度资源估值】使用契约 Resources 单位的调度装箱输入\"}"];
+  optional string source = 2 [json_name = "source", (required) = true, (field_rule) = "{\"enum\":[\"execution_resources\",\"request_spec\",\"hub_prior\",\"online_profile\",\"platform_default\"],\"description\":\"【功能：调度资源估值】动态内存估值来源；未采样的 CPU、磁盘和进程维度保留执行资源申请值\"}"];
+  optional int64 profile_version = 3 [json_name = "profile_version", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：调度资源估值】画像版本；非画像来源为 0\"}"];
 }
 
 message EpisodeResult {
@@ -92,6 +103,20 @@ message EpisodeResult {
   optional int64 finished_at_ms = 12 [json_name = "finished_at_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 返回 episode 结果】UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟\"}"];
   optional ErrorRecord error = 13 [json_name = "error", (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】Worker 在执行失败时填写结构化错误；Server 据其分类决定是否允许基础设施重试\"}"];
   optional string cleanup_status = 14 [json_name = "cleanup_status", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】清理可独立重试，不改变任务评分\",\"enum\":[\"completed\",\"pending\",\"failed\"]}"];
+  optional ResourceSample resource_sample = 17 [json_name = "resource_sample", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】本 attempt 后端 cgroup 的可选资源样本；缺失时不更新动态画像，Server 由锁定 Plan 派生画像身份\"}"];
+}
+
+message ResourceSample {
+  option (message_rule) = "{\"description\":\"【功能：Worker 资源遥测】由 attempt 隔离 cgroup 采集的可归因结果样本；Server 仍须验证与锁定执行限制一致\",\"additionalProperties\":false}";
+  optional int64 duration_ms = 1 [json_name = "duration_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】从 attempt 启动到终结的毫秒数\"}"];
+  optional int64 memory_peak_bytes = 2 [json_name = "memory_peak_bytes", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 memory.peak 字节数\"}"];
+  optional bool oom_killed = 3 [json_name = "oom_killed", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 memory.events 的 oom_kill 是否增加；只用于资源归因的失败下界，不代表可恢复\"}"];
+  optional int64 cpu_usage_usec = 4 [json_name = "cpu_usage_usec", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 cpu.stat usage_usec；缺少该文件或字段时省略\"}"];
+  optional int64 pids_peak = 5 [json_name = "pids_peak", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 pids.peak；内核不支持时省略\"}"];
+  optional bool pids_limit_hit = 6 [json_name = "pids_limit_hit", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 pids.events 的 max 是否增加；仅作为进程上限失败归因证据\"}"];
+  optional int64 disk_used_bytes = 7 [json_name = "disk_used_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt 已挂载 workspace 与可选 scoring tmpfs 的 statvfs 已分配字节数之和；不含宿主目录和容器镜像\"}"];
+  optional int64 disk_quota_bytes = 8 [json_name = "disk_quota_bytes", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt 已挂载 workspace 与可选 scoring tmpfs 的 statvfs 容量之和\"}"];
+  optional bool disk_quota_hit = 9 [json_name = "disk_quota_hit", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】statvfs 显示 attempt 的 workspace 或 scoring tmpfs 已无可分配块；仅作为磁盘配额失败归因证据\"}"];
 }
 
 message WorkerRegistration {
@@ -106,6 +131,12 @@ message WorkerRegistration {
 
 }
 
+message AvailableResources {
+  option (message_rule) = "{\"description\":\"【功能：Worker 负载与健康状态上报】Worker 可信可用资源信号；只填已能按注册容量范围测量的维度，缺省维度表示未知\",\"additionalProperties\":false}";
+  optional int64 memory_bytes = 1 [json_name = "memory_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 负载与健康状态上报】任务 cgroup memory.max 减 memory.current；仅在 memory.max 与注册容量一致时上报\"}"];
+  optional int64 disk_bytes = 2 [json_name = "disk_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 负载与健康状态上报】当前可用 workspace 磁盘预算；仅在能够覆盖全部活动 attempt 挂载并与注册容量对齐时上报\"}"];
+}
+
 message Heartbeat {
   option (message_rule) = "{\"description\":\"【功能：Worker 负载与健康状态上报】控制面健康与容量快照\",\"additionalProperties\":false}";
   optional string worker_id = 1 [json_name = "worker_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 负载与健康状态上报】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
@@ -117,6 +148,7 @@ message Heartbeat {
   reserved "ready_images";
   optional bytes ready_preparations = 7 [(json_value) = true, json_name = "ready_preparations", (field_rule) = "{\"description\":\"【功能：Worker 负载与健康状态上报】Worker 填写当前已准备运行资源的不透明标识；Server 只与 preparation_key 比较用于同负载排序；未知或过期不会免除执行前检查\",\"type\":\"array\",\"maxItems\":512,\"uniqueItems\":true,\"items\":{\"type\":\"string\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}}"];
   optional bool preparation_ready = 8 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】preparation_ready\"}"];
+  optional AvailableResources available_resources = 9 [json_name = "available_resources", (field_rule) = "{\"description\":\"【功能：Worker 负载与健康状态上报】Worker 按注册资源容量范围上报可核验的资源余量；每个维度独立可选，未知时省略，Server 仅对可信 memory/disk 信号执行 clamp\"}"];
 
 }
 

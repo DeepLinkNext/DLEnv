@@ -112,7 +112,14 @@ impl PlanResolver<'_> {
         {
             plan.insert("private_data".to_owned(), value.clone());
         }
-        for field in ["purpose", "model", "limits", "training", "scoring"] {
+        for field in [
+            "purpose",
+            "model",
+            "limits",
+            "training",
+            "scoring",
+            "scheduling_resources",
+        ] {
             if let Some(value) = run.get(field) {
                 plan.insert(field.to_owned(), value.clone());
             }
@@ -168,6 +175,10 @@ impl PlanResolver<'_> {
         }
 
         let environment_metadata = self.catalog.get(&plan["dataset_package"])?;
+        if let Some(prior) = &environment_metadata.resource_prior {
+            self.schema.validate_shape("Resources", prior)?;
+            plan.insert("scheduling_prior".to_owned(), prior.clone());
+        }
         if !environment_metadata.task_schemas.contains(task_schema) {
             return Err(ControlError::new("COMPONENT_TASK_SCHEMA_MISMATCH"));
         }

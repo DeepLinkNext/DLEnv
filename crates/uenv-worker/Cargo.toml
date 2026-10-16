@@ -15,7 +15,7 @@ uenv-common = { path = "../uenv-common" }
 uenv-contracts = { path = "../uenv-contracts" }
 uenv-runtime = { path = "../uenv-runtime" }
 tokio = { version = "1", features = ["full"] }
-tonic = { version = "0.14", features = ["tls-ring", "tls-native-roots"] }
+tonic = { version = "0.14", features = ["tls-ring", "tls-native-roots", "gzip"] }
 tonic-health = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

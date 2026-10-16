@@ -87,6 +87,13 @@ fn reserve(repo: &mut EpisodeRepository, id: &str, now: u64) -> Option<Value> {
         .unwrap()
 }
 
+fn pass_shadow_gate(path: &Path) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    for index in 0..100 {
+        db.execute("INSERT INTO placement_shadow_observations(episode_id,attempt_id,worker_id,profile_key,static_fit,estimate_fit,selected,static_resources,estimate_resources,actual_memory_peak_bytes,actual_disposition,scheduling_us,created_at_ms) VALUES(?,1,?,'profile',1,1,1,'{}','{\"memory_bytes\":200}',100,'trusted',100,?)", rusqlite::params![format!("gate-{index}"),format!("gate-worker-{index}"),index]).unwrap();
+    }
+}
+
 #[test]
 fn dispatch_budget_is_bounded_when_submission_follows_the_scheduling_timestamp() {
     // ControlPlane captures a tick time before locking the repository. A new
@@ -101,7 +108,7 @@ fn dispatch_budget_is_bounded_when_submission_follows_the_scheduling_timestamp()
             let now = accepted.checked_add_signed(elapsed).unwrap();
             register(&mut repo, &plans[0], "w1", 1, now);
             let dispatch = if batched {
-                repo.reserve_waiting(Strategy::LeastLoaded, 1, now, 1000).unwrap();
+                repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000).unwrap();
                 repo.assigned("w1").unwrap()[0].0.clone()
             } else {
                 reserve(&mut repo, "e-0", now).unwrap()
@@ -126,18 +133,159 @@ fn scheduling_pass_skips_incompatible_head_and_preserves_resource_reservations()
     let mut unsupported = plans[0].clone();
     unsupported["required_capabilities"] = json!(["unsupported-capability"]);
     db.execute("UPDATE episodes SET plan=? WHERE episode_id='e-0'", [unsupported.to_string()]).unwrap();
-    repo.reserve_waiting(Strategy::LeastLoaded, 1, now, 1000).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000).unwrap();
     // The supported task behind an incompatible head runs. The third does not
     // fit remaining memory, despite the Worker advertising four slots.
     let commands = repo.assigned("w1").unwrap();
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].0["plan"]["episode_id"], "e-1");
-    repo.reserve_waiting(Strategy::LeastLoaded, 1, now, 1000).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000).unwrap();
     assert_eq!(repo.assigned("w1").unwrap().len(), 1);
     drop(repo);
     let mut repo = EpisodeRepository::open(&path, 10).unwrap();
-    repo.reserve_waiting(Strategy::LeastLoaded, 1, now, 1000).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000).unwrap();
     assert_eq!(repo.assigned("w1").unwrap().len(), 1);
+}
+
+#[test]
+fn dynamic_estimate_is_reserved_without_changing_worker_execution_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("estimate.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plans = enqueue(&mut repo, 1);
+    let mut plan = plans[0].clone();
+    plan["scheduling_resources"] = resources(1.0, 1_500_000_000);
+    plan.as_object_mut().unwrap().remove("plan_digest");
+    plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
+    rusqlite::Connection::open(&path).unwrap().execute(
+        "UPDATE episodes SET plan=? WHERE episode_id=?",
+        rusqlite::params![serde_json::to_string(&plan).unwrap(), plan["episode_id"].as_str().unwrap()],
+    ).unwrap();
+    pass_shadow_gate(&path);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let mut w = worker(&plans[0], "w1", 1);
+    w["resource_capacity"] = resources(4.0, 2_000_000_000);
+    repo.register_worker(&w).unwrap();
+    repo.heartbeat_worker(&hb("w1", 1), now).unwrap();
+
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+        .unwrap();
+    let dispatch = repo.assigned("w1").unwrap().remove(0).0;
+    assert_eq!(dispatch["scheduling_estimate"]["resources"]["memory_bytes"], 1_500_000_000u64);
+    assert_eq!(dispatch["scheduling_estimate"]["source"], "request_spec");
+    assert_eq!(dispatch["plan"]["backend"]["resources"]["memory_bytes"], 12);
+    assert_eq!(dispatch["scheduling_estimate"]["profile_version"], 0);
+    schema().validate("DispatchRequest", &dispatch).unwrap();
+}
+
+#[test]
+fn dynamic_placement_reselects_worker_using_available_memory_clamp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("available-clamp.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plans = enqueue(&mut repo, 1);
+    let mut plan = plans[0].clone();
+    plan["scheduling_resources"] = resources(1.0, 1_500_000_000);
+    plan.as_object_mut().unwrap().remove("plan_digest");
+    plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
+    rusqlite::Connection::open(&path).unwrap().execute(
+        "UPDATE episodes SET plan=? WHERE episode_id=?",
+        rusqlite::params![serde_json::to_string(&plan).unwrap(), plan["episode_id"].as_str().unwrap()],
+    ).unwrap();
+    pass_shadow_gate(&path);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    for (id, memory) in [("w1", 4_000_000_000u64), ("w2", 2_000_000_000u64)] {
+        let mut registration = worker(&plans[0], id, 1);
+        registration["resource_capacity"] = resources(4.0, memory);
+        repo.register_worker(&registration).unwrap();
+        let mut heartbeat = hb(id, 1);
+        heartbeat["available_resources"] = json!({"memory_bytes": if id == "w1" { 1_000_000_000u64 } else { memory }});
+        schema().validate("Heartbeat", &heartbeat).unwrap();
+        repo.heartbeat_worker(&heartbeat, now).unwrap();
+    }
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+        .unwrap();
+    let assigned = repo.assigned("w1").unwrap();
+    assert!(assigned.is_empty());
+    let assigned = repo.assigned("w2").unwrap();
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(
+        assigned[0].0["scheduling_estimate"]["resources"]["memory_bytes"],
+        1_500_000_000u64
+    );
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let observations: Vec<(String, bool, bool)> = db
+        .prepare(
+            "SELECT worker_id,static_fit,estimate_fit FROM placement_shadow_observations \
+             WHERE worker_id IN ('w1','w2') ORDER BY worker_id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        observations,
+        vec![("w1".into(), true, false), ("w2".into(), true, true)]
+    );
+}
+
+#[test]
+fn degraded_shadow_gate_falls_back_to_static_reservation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("closed-shadow-gate.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plans = enqueue(&mut repo, 1);
+    let mut plan = plans[0].clone();
+    plan["scheduling_resources"] = resources(1.0, 1_500_000_000);
+    plan.as_object_mut().unwrap().remove("plan_digest");
+    plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
+    rusqlite::Connection::open(&path).unwrap().execute(
+        "UPDATE episodes SET plan=? WHERE episode_id=?",
+        rusqlite::params![serde_json::to_string(&plan).unwrap(), plan["episode_id"].as_str().unwrap()],
+    ).unwrap();
+    pass_shadow_gate(&path);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for index in 0..6 {
+        db.execute("INSERT INTO placement_shadow_observations(episode_id,attempt_id,worker_id,profile_key,static_fit,estimate_fit,selected,static_resources,estimate_resources,scheduling_us,created_at_ms) VALUES(?,1,?,'profile',1,0,0,'{}','{\"memory_bytes\":200}',100,?)", rusqlite::params![format!("false-{index}"),format!("false-worker-{index}"),200 + index]).unwrap();
+    }
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let mut registration = worker(&plans[0], "w1", 1);
+    registration["resource_capacity"] = resources(4.0, 4_000_000_000);
+    repo.register_worker(&registration).unwrap();
+    let mut heartbeat = hb("w1", 1);
+    heartbeat["available_resources"] = json!({"memory_bytes":100});
+    repo.heartbeat_worker(&heartbeat, now).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000).unwrap();
+    let dispatch = repo.assigned("w1").unwrap().remove(0).0;
+    assert_eq!(dispatch["scheduling_estimate"]["source"], "execution_resources");
+    assert_eq!(dispatch["scheduling_estimate"]["resources"]["memory_bytes"], 12);
+}
+
+#[test]
+fn reservation_uses_persisted_online_profile_after_trust_threshold() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("online-profile.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plans = enqueue(&mut repo, 1);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let key = uenv_server::domain::resource_estimate::profile_key(&plans[0]).unwrap();
+    rusqlite::Connection::open(&path).unwrap().execute(
+        "INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms) VALUES(?,10,2147483648,2147483648,4,1)",
+        [key],
+    ).unwrap();
+    let mut w = worker(&plans[0], "w1", 1);
+    w["resource_capacity"] = resources(4.0, 3_000_000_000);
+    repo.register_worker(&w).unwrap();
+    repo.heartbeat_worker(&hb("w1", 1), now).unwrap();
+    pass_shadow_gate(&path);
+
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000).unwrap();
+    let dispatch = repo.assigned("w1").unwrap().remove(0).0;
+    assert_eq!(dispatch["scheduling_estimate"]["source"], "online_profile");
+    assert_eq!(dispatch["scheduling_estimate"]["resources"]["memory_bytes"], 2147483648u64);
+    assert_eq!(dispatch["scheduling_estimate"]["profile_version"], 4);
+    assert_eq!(dispatch["plan"]["backend"]["resources"]["memory_bytes"], 12);
 }
 
 #[test]
@@ -155,7 +303,7 @@ fn concurrent_scheduling_passes_do_not_overreserve_resources() {
         let barrier = barrier.clone();
         std::thread::spawn(move || {
             barrier.wait();
-            db.reserve_waiting(Strategy::LeastLoaded, 1, now, 1000).unwrap();
+            db.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000).unwrap();
         })
     }).collect::<Vec<_>>();
     for thread in threads { thread.join().unwrap(); }
@@ -306,6 +454,15 @@ fn ineligible_workers_are_filtered_and_unchanged_heartbeats_do_not_wake() {
     let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
     register(&mut repo, &plans[0], "w1", 4, now);
     assert!(!repo.heartbeat_worker(&hb("w1", 4), now + 1).unwrap());
+    let mut resource_signal = hb("w1", 4);
+    resource_signal["available_resources"] = json!({"memory_bytes":8});
+    let mut overreported = resource_signal.clone();
+    overreported["available_resources"]["memory_bytes"] = json!(17);
+    assert_eq!(repo.heartbeat_worker(&overreported, now + 1).unwrap_err().code, "INVALID_REPORTED_RESOURCE_CAPACITY");
+    overreported["available_resources"] = json!({"disk_bytes":10_000_000_001u64});
+    assert_eq!(repo.heartbeat_worker(&overreported, now + 1).unwrap_err().code, "INVALID_REPORTED_RESOURCE_CAPACITY");
+    assert!(repo.heartbeat_worker(&resource_signal, now + 1).unwrap());
+    assert!(!repo.heartbeat_worker(&resource_signal, now + 2).unwrap());
     let mut draining = hb("w1", 4);
     draining["draining"] = json!(true);
     assert!(repo.heartbeat_worker(&draining, now + 1).unwrap());
@@ -351,6 +508,12 @@ async fn registry_notification_preserves_change_before_wait() {
             .await
             .is_err()
     );
+    let mut resources_changed = hb("w1", 4);
+    resources_changed["available_resources"] = json!({"memory_bytes":8});
+    registry.heartbeat(&resources_changed, now + 2).unwrap();
+    tokio::time::timeout(std::time::Duration::from_millis(100), notify.notified())
+        .await
+        .unwrap();
 }
 
 #[test]

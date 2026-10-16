@@ -504,6 +504,16 @@ class ControlPlaneServiceStub(object):
                 request_serializer=uenv_dot_v1_dot_services__pb2.CleanupConfirmation.SerializeToString,
                 response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
                 _registered_method=True)
+        self.AcquireModelPermit = channel.unary_unary(
+                '/uenv.v1.ControlPlaneService/AcquireModelPermit',
+                request_serializer=uenv_dot_v1_dot_services__pb2.ModelPermitRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_services__pb2.ModelPermitResponse.FromString,
+                _registered_method=True)
+        self.ReleaseModelPermit = channel.unary_unary(
+                '/uenv.v1.ControlPlaneService/ReleaseModelPermit',
+                request_serializer=uenv_dot_v1_dot_services__pb2.ModelPermitRelease.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
+                _registered_method=True)
 
 
 class ControlPlaneServiceServicer(object):
@@ -554,6 +564,20 @@ class ControlPlaneServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def AcquireModelPermit(self, request, context):
+        """Worker 在每次模型生成 HTTP 请求前申请共享服务池 permit。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ReleaseModelPermit(self, request, context):
+        """已确认结束的请求归还 permit；结果未知时省略 release，由租约到期回收。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ControlPlaneServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -585,6 +609,16 @@ def add_ControlPlaneServiceServicer_to_server(servicer, server):
             'ConfirmCleanup': grpc.unary_unary_rpc_method_handler(
                     servicer.ConfirmCleanup,
                     request_deserializer=uenv_dot_v1_dot_services__pb2.CleanupConfirmation.FromString,
+                    response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
+            ),
+            'AcquireModelPermit': grpc.unary_unary_rpc_method_handler(
+                    servicer.AcquireModelPermit,
+                    request_deserializer=uenv_dot_v1_dot_services__pb2.ModelPermitRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_services__pb2.ModelPermitResponse.SerializeToString,
+            ),
+            'ReleaseModelPermit': grpc.unary_unary_rpc_method_handler(
+                    servicer.ReleaseModelPermit,
+                    request_deserializer=uenv_dot_v1_dot_services__pb2.ModelPermitRelease.FromString,
                     response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
             ),
     }
@@ -752,6 +786,60 @@ class ControlPlaneService(object):
             target,
             '/uenv.v1.ControlPlaneService/ConfirmCleanup',
             uenv_dot_v1_dot_services__pb2.CleanupConfirmation.SerializeToString,
+            uenv_dot_v1_dot_common__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def AcquireModelPermit(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.ControlPlaneService/AcquireModelPermit',
+            uenv_dot_v1_dot_services__pb2.ModelPermitRequest.SerializeToString,
+            uenv_dot_v1_dot_services__pb2.ModelPermitResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ReleaseModelPermit(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.ControlPlaneService/ReleaseModelPermit',
+            uenv_dot_v1_dot_services__pb2.ModelPermitRelease.SerializeToString,
             uenv_dot_v1_dot_common__pb2.Ack.FromString,
             options,
             channel_credentials,

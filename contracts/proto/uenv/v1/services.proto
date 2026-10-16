@@ -45,6 +45,10 @@ service ControlPlaneService {
   rpc WorkerHeartbeat(Heartbeat) returns (Ack);
   // Worker 完成后端和会话清理后通知 Server 释放对应预占资源。
   rpc ConfirmCleanup(CleanupConfirmation) returns (Ack);
+  // Worker 在每次模型生成 HTTP 请求前申请共享服务池 permit。
+  rpc AcquireModelPermit(ModelPermitRequest) returns (ModelPermitResponse);
+  // 已确认结束的请求归还 permit；结果未知时省略 release，由租约到期回收。
+  rpc ReleaseModelPermit(ModelPermitRelease) returns (Ack);
 }
 
 // Server 调用的 Worker 控制面。任务派发、撤回、取消和缩容排空都经过这里。
@@ -81,6 +85,37 @@ message CleanupConfirmation {
 message WorkerDrainRequest {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Worker 缩容前排空】Server 请求已有 Worker 停止接受新任务；不取消已运行任务\"}";
   optional string worker_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：Worker 缩容前排空】Server 指定目标 Worker；Worker 校验后排空，ACK 表示无活动任务、未确认结果或待确认清理\"}"];
+}
+
+message ModelPermitRequest {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：模型服务容量准入】Worker 在发送一次模型生成请求前申请 permit；Server 用 attempt 租约核对已锁定服务池身份\"}";
+  optional string service_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：模型服务容量准入】从锁定 ModelSpec.model_service_id 复制；Server 校验此 attempt 的 Plan 与静态服务池目录\"}"];
+  optional string episode_id = 2 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：模型服务容量准入】Worker 从当前派发读取；Server 校验其仍为活动 attempt\"}"];
+  optional int64 attempt_id = 3 [(required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：模型服务容量准入】当前派发 attempt；Server 用于拒绝迟到或重试前的旧请求\"}"];
+  optional Lease lease = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：模型服务容量准入】原派发租约；Server 精确匹配 Worker、attempt 和 lease，普通 Worker ID 不能单独获得许可\"}"];
+  optional string request_id = 5 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：模型服务容量准入】本次生成的稳定 generation_id；重复申请幂等，不得为一次不确定请求换 ID 重发\"}"];
+  optional int64 request_timeout_ms = 6 [(required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：模型服务容量准入】Worker 本次模型请求剩余超时；Server 验证不超过 Plan 截止时间并据此设 permit TTL\"}"];
+}
+
+message ModelPermitResponse {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：模型服务容量准入】Server 原子准入结果；未获准时 Worker 不得发起模型请求\"}";
+  optional bool granted = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：模型服务容量准入】是否获得许可；false 时只返回有界重试建议\"}"];
+  optional string permit_id = 2 [(field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：模型服务容量准入】获准后由 Server 生成；release 必须原样携带\"}"];
+  optional int64 expires_at_ms = 3 [(field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型服务容量准入】Server 侧 UTC 租约到期；到期自动回收占用\"}"];
+  optional int64 retry_after_ms = 4 [(field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型服务容量准入】未获准时的有界建议等待；Worker 仍须服从 episode deadline\"}"];
+}
+
+message ModelPermitRelease {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：模型服务容量准入】Worker 仅在可确认请求生命周期结束时释放 permit；未知结果由租约回收\"}";
+  optional string service_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：模型服务容量准入】与申请时相同的服务池身份\"}"];
+  optional string episode_id = 2 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：模型服务容量准入】当前 episode 身份\"}"];
+  optional int64 attempt_id = 3 [(required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：模型服务容量准入】当前 attempt 身份\"}"];
+  optional Lease lease = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：模型服务容量准入】申请时使用的派发租约\"}"];
+  optional string request_id = 5 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：模型服务容量准入】申请时使用的 generation_id\"}"];
+  optional string permit_id = 6 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：模型服务容量准入】Server 返回的 permit 身份\"}"];
+  optional string outcome = 7 [(required) = true, (field_rule) = "{\"enum\":[\"completed\",\"known_rejected\"],\"description\":\"【功能：模型服务容量准入】仅表示客户端已收到完整模型响应或完整 HTTP 错误响应；请求结果未知不得调用 release\"}"];
+  optional string capacity_signal = 8 [(field_rule) = "{\"enum\":[\"rate_limited\"],\"description\":\"【功能：模型服务容量准入】只对完整 HTTP 429 响应填写；认证、格式和未知网络错误不填写，不将 RPM/TPM 信号误认为并发容量\"}"];
+  optional int64 retry_after_ms = 9 [(field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型服务容量准入】从完整 HTTP 429 的 Retry-After 解析；Server 持久化同池冷却，episode deadline 仍限制 Worker 等待\"}"];
 }
 
 // First message: artifact_ref only. Remaining messages: data only.

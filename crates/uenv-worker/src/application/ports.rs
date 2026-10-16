@@ -6,6 +6,9 @@ use uenv_contracts::{ControlError, Result};
 use uenv_runtime::rpc::RpcCancellation;
 
 pub trait AttemptExecutor: Send + Sync + 'static {
+    fn available_resources(&self, _registration: &Value) -> Option<Value> {
+        None
+    }
     fn recover(&self, _plan: &Value) -> Result<()> {
         Err(ControlError::new("CLEANUP_NOT_CONFIRMED"))
     }
@@ -23,4 +26,10 @@ pub trait WorkerServer: Send + Sync + 'static {
     async fn heartbeat(&self, registration: &Value, heartbeat: &Value) -> Result<()>;
     async fn confirm_cleanup(&self, confirmation: &Value) -> Result<bool>;
     async fn report_result(&self, report: &Value, files: &Path) -> Result<bool>;
+    async fn acquire_model_permit(&self, _request: &Value) -> Result<Value> {
+        Err(ControlError::new("MODEL_ADMISSION_UNAVAILABLE"))
+    }
+    async fn release_model_permit(&self, _request: &Value) -> Result<()> {
+        Err(ControlError::new("MODEL_ADMISSION_UNAVAILABLE"))
+    }
 }

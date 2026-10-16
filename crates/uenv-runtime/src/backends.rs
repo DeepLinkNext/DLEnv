@@ -21,6 +21,92 @@ use std::time::Instant;
 use uenv_contracts::u64_field;
 
 const OUTPUT_LIMIT: usize = 1024 * 1024;
+
+fn cgroup_counter(contents: &str, name: &str) -> Option<u64> {
+    contents.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next()? == name).then(|| fields.next()?.parse().ok())?
+    })
+}
+
+fn read_cgroup_resource_sample(group: &Path) -> Option<Value> {
+    let peak = fs::read_to_string(group.join("memory.peak"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let memory_events = fs::read_to_string(group.join("memory.events")).ok()?;
+    let oom_killed = cgroup_counter(&memory_events, "oom_kill")? > 0;
+    let mut sample = json!({"memory_peak_bytes":peak,"oom_killed":oom_killed});
+    if let Ok(cpu_stat) = fs::read_to_string(group.join("cpu.stat"))
+        && let Some(usage) = cgroup_counter(&cpu_stat, "usage_usec")
+    {
+        sample["cpu_usage_usec"] = json!(usage);
+    }
+    if let Ok(pids_peak) = fs::read_to_string(group.join("pids.peak"))
+        && let Ok(pids_peak) = pids_peak.trim().parse::<u64>()
+        && pids_peak > 0
+    {
+        sample["pids_peak"] = json!(pids_peak);
+    }
+    if let Ok(pids_events) = fs::read_to_string(group.join("pids.events"))
+        && let Some(max_events) = cgroup_counter(&pids_events, "max")
+    {
+        sample["pids_limit_hit"] = json!(max_events > 0);
+    }
+    Some(sample)
+}
+
+fn statvfs_tmpfs(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: both structures are plain C outputs and path is NUL terminated.
+    unsafe {
+        let mut fs_info: libc::statfs = std::mem::zeroed();
+        if libc::statfs(path.as_ptr(), &mut fs_info) != 0
+            || fs_info.f_type as libc::c_long != 0x0102_1994
+        {
+            return None;
+        }
+        let mut info: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(path.as_ptr(), &mut info) != 0 {
+            return None;
+        }
+        let block_size = if info.f_frsize == 0 {
+            info.f_bsize as u64
+        } else {
+            info.f_frsize as u64
+        };
+        let total = (info.f_blocks as u64).checked_mul(block_size)?;
+        let free = (info.f_bfree as u64).checked_mul(block_size)?;
+        Some((total.saturating_sub(free.min(total)), total))
+    }
+}
+
+fn combine_tmpfs_usage(
+    workspace: Option<(u64, u64)>,
+    scoring: Option<(u64, u64)>,
+) -> Option<Value> {
+    let (workspace_used, workspace_quota) = workspace?;
+    let (used, quota, hit) = match scoring {
+        Some((scoring_used, scoring_quota)) => (
+            workspace_used.saturating_add(scoring_used),
+            workspace_quota.saturating_add(scoring_quota),
+            workspace_used >= workspace_quota || scoring_used >= scoring_quota,
+        ),
+        None => (
+            workspace_used,
+            workspace_quota,
+            workspace_used >= workspace_quota,
+        ),
+    };
+    (quota > 0).then(|| json!({
+        "disk_used_bytes": used,
+        "disk_quota_bytes": quota,
+        "disk_quota_hit": hit,
+    }))
+}
+
 // Isolated programs share writable task-local home/cache locations, never host ones.
 const WORKSPACE_ENV: [(&str, &str); 3] = [
     ("HOME", "/workspace/.uenv-home"),
@@ -1088,7 +1174,8 @@ impl LinuxBackend {
         for name in [".uenv-tmp", ".uenv-home", ".uenv-cache"] {
             let directory = path.join(name);
             fs::create_dir(&directory).map_err(io_error)?;
-            fs::set_permissions(&directory, fs::Permissions::from_mode(0o1777)).map_err(io_error)?;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o1777))
+                .map_err(io_error)?;
         }
         Ok(path)
     }
@@ -1565,6 +1652,35 @@ impl Backend for LinuxBackend {
         Err(ControlError::new("SCORING_HOST_UNAVAILABLE"))
     }
 
+    fn resource_sample(&self) -> Option<Value> {
+        let group = self.cgroup.as_ref()?;
+        let mut sample = read_cgroup_resource_sample(group)?;
+        let workspace = self.root.join("workspace");
+        if !self.mounted.iter().any(|path| path == &workspace) {
+            return Some(sample);
+        }
+        let workspace_usage = statvfs_tmpfs(&workspace);
+        let scoring = self.root.join("scoring");
+        let scoring_mounted = self.mounted.iter().any(|path| path == &scoring);
+        let scoring_usage = if scoring_mounted {
+            let Some(usage) = statvfs_tmpfs(&scoring) else {
+                return Some(sample);
+            };
+            Some(usage)
+        } else {
+            None
+        };
+        if let Some(disk) = combine_tmpfs_usage(workspace_usage, scoring_usage)
+            && let (Some(fields), Some(sample_fields)) =
+                (disk.as_object(), sample.as_object_mut())
+        {
+            for (key, value) in fields {
+                sample_fields.insert(key.clone(), value.clone());
+            }
+        }
+        Some(sample)
+    }
+
     fn close(&mut self) -> Result<()> {
         self.cleanup_containers()?;
         if let Some(group) = &self.cgroup {
@@ -1714,6 +1830,57 @@ impl Engine {
 }
 
 #[cfg(test)]
+mod resource_sample_tests {
+    use super::*;
+
+    #[test]
+    fn disk_sample_aggregates_only_workspace_and_optional_scoring_mounts() {
+        let no_scoring = combine_tmpfs_usage(Some((1024, 4096)), None).unwrap();
+        assert_eq!(no_scoring["disk_used_bytes"], 1024);
+        assert_eq!(no_scoring["disk_quota_bytes"], 4096);
+        assert_eq!(no_scoring["disk_quota_hit"], false);
+        let full_workspace = combine_tmpfs_usage(Some((4096, 4096)), None).unwrap();
+        assert_eq!(full_workspace["disk_quota_hit"], true);
+
+        let with_scoring = combine_tmpfs_usage(Some((4095, 4096)), Some((2048, 2048))).unwrap();
+        assert_eq!(with_scoring["disk_used_bytes"], 6143);
+        assert_eq!(with_scoring["disk_quota_bytes"], 6144);
+        assert_eq!(with_scoring["disk_quota_hit"], false);
+
+        let full = combine_tmpfs_usage(Some((4096, 4096)), Some((2048, 2048))).unwrap();
+        assert_eq!(full["disk_quota_hit"], true);
+        assert!(combine_tmpfs_usage(None, None).is_none());
+    }
+
+    #[test]
+    fn statvfs_sampler_rejects_host_filesystems() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(statvfs_tmpfs(root.path()).is_none());
+    }
+
+    #[test]
+    fn cgroup_sample_reads_cpu_and_pids_when_available_and_omits_missing_files() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("memory.peak"), "4096\n").unwrap();
+        fs::write(root.path().join("memory.events"), "low 0\nhigh 0\noom 0\noom_kill 0\n").unwrap();
+        fs::write(root.path().join("cpu.stat"), "usage_usec 12345\nuser_usec 10000\nsystem_usec 2345\n").unwrap();
+        fs::write(root.path().join("pids.peak"), "7\n").unwrap();
+        fs::write(root.path().join("pids.events"), "max 2\n").unwrap();
+
+        let sample = read_cgroup_resource_sample(root.path()).unwrap();
+        assert_eq!(sample["memory_peak_bytes"], 4096);
+        assert_eq!(sample["cpu_usage_usec"], 12345);
+        assert_eq!(sample["pids_peak"], 7);
+        assert_eq!(sample["pids_limit_hit"], true);
+
+        fs::remove_file(root.path().join("pids.peak")).unwrap();
+        let sample = read_cgroup_resource_sample(root.path()).unwrap();
+        assert!(sample.get("pids_peak").is_none());
+        assert_eq!(sample["cpu_usage_usec"], 12345);
+    }
+}
+
+#[cfg(test)]
 mod role_mount_tests {
     use super::*;
     #[test]
@@ -1804,7 +1971,10 @@ mod role_mount_tests {
                     assert_eq!(container_env.get(name), Some(&expected));
                 }
                 assert_eq!(container_env.get("HOME"), Some(&"/workspace/.uenv-home"));
-                assert_eq!(container_env.get("XDG_CACHE_HOME"), Some(&"/workspace/.uenv-cache"));
+                assert_eq!(
+                    container_env.get("XDG_CACHE_HOME"),
+                    Some(&"/workspace/.uenv-cache")
+                );
                 assert_eq!(container_env.get("TMPDIR"), Some(&"/workspace/.uenv-tmp"));
                 assert!(
                     args.windows(2)

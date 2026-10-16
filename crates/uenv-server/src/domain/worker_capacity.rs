@@ -69,7 +69,11 @@ pub fn current_capacity(snapshot: &Value, now: u64) -> Result<Option<WorkerCapac
         effective_load: (reservations.len() as u64).max(reported),
         allocations: reservations
             .iter()
-            .map(|d| d["plan"]["backend"]["resources"].clone())
+            .map(|d| {
+                d.pointer("/scheduling_estimate/resources")
+                    .cloned()
+                    .unwrap_or_else(|| d["plan"]["backend"]["resources"].clone())
+            })
             .collect(),
     }))
 }
@@ -130,6 +134,9 @@ mod tests {
         s["heartbeat"]["preparation_ready"] = json!(false);
         assert_eq!(current_state(&s, 15_101).unwrap(), WorkerState::Unready);
         s["heartbeat"] = Value::Null;
-        assert_eq!(current_state(&s, 15_101).unwrap(), WorkerState::MissingHeartbeat);
+        assert_eq!(
+            current_state(&s, 15_101).unwrap(),
+            WorkerState::MissingHeartbeat
+        );
     }
 }

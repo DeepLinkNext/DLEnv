@@ -627,6 +627,12 @@
         "tokenization": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ModelTokenizationSpec",
           "description": "【功能：模型输入准入】可选真实输入准入；省略保持现有单次生成调用，不猜测服务的 tokenizer 路由"
+        },
+        "model_service_id": {
+          "type": "string",
+          "description": "【功能：模型服务容量准入】显式引用 Server 静态登记的共享模型服务池；仅该池登记过的 endpoint/model 组合可使用请求级并发 permit；省略表示不在 D4 容量控制范围",
+          "minLength": 1,
+          "maxLength": 256
         }
       },
       "required": [
@@ -854,6 +860,10 @@
         "runtime": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/RuntimeSpec",
           "description": "【功能：整批运行配置提交】用户显式固定镜像覆盖；Worker 优先于 task 和 package 使用，Server 原样转发"
+        },
+        "scheduling_resources": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
+          "description": "【功能：整批运行配置提交】可选的调度装箱估值覆盖；Server 用于 Worker 选择，不改变 backend.resources 执行硬限制；省略时使用 OnlineProfile 或平台默认"
         }
       },
       "required": [
@@ -1963,6 +1973,14 @@
         "scoring_internet_access": {
           "type": "boolean",
           "description": "【功能：Server 生成唯一执行计划】从已锁定数据集包读取的独立评分联网策略；缺失为 false，不由任务联网或 RunSpec 授予"
+        },
+        "scheduling_resources": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
+          "description": "【功能：调度资源估值】RunSpec 提供的可选装箱覆盖；Worker 忽略此字段，执行限制仍以 backend.resources 为准"
+        },
+        "scheduling_prior": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
+          "description": "【功能：Hub 资源估值先验】Server 从已锁定 dataset_package 版本的 PackageManifest 派生，仅作为调度冷启动估值；不替代 backend.resources 执行限制"
         }
       },
       "required": [
@@ -1988,7 +2006,7 @@
     },
     "DispatchRequest": {
       "type": "object",
-      "description": "【功能：Server 向 Worker 派发任务】Server -> Worker；派生预算字段只能收紧 ExecutionPlan 中的限制",
+      "description": "【功能：Server 向 Worker 派发任务】Server -> Worker；派生预算字段只能收紧 ExecutionPlan 限制，调度估值仅作 reservation 审计且不得覆盖执行资源限制",
       "additionalProperties": false,
       "properties": {
         "plan": {
@@ -2007,6 +2025,14 @@
         "consumed_usage": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/Usage",
           "description": "【功能：Server 向 Worker 派发任务】此前 attempt 已计入预算的 episode 累计用量，包含响应未确认调用的预留；首次派发全为 0"
+        },
+        "scheduling_estimate": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/SchedulingEstimate",
+          "description": "【功能：内部调度观测】Server 记录本次 attempt 的装箱输入与来源；Worker 仍只使用 ExecutionPlan.backend.resources 执行，不得用估值替代硬限制"
+        },
+        "shadow_estimate": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/SchedulingEstimate",
+          "description": "【功能：内部调度观测】静态放置期间记录的预测值；不参与本次实际装箱和执行限制"
         }
       },
       "required": [
@@ -2014,6 +2040,38 @@
         "lease",
         "remaining_timeout_ms",
         "consumed_usage"
+      ]
+    },
+    "SchedulingEstimate": {
+      "type": "object",
+      "description": "【功能：调度资源估值】Server reservation 的资源估值审计信息；不是 episode 执行限制",
+      "additionalProperties": false,
+      "properties": {
+        "resources": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
+          "description": "【功能：调度资源估值】使用契约 Resources 单位的调度装箱输入"
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "execution_resources",
+            "request_spec",
+            "hub_prior",
+            "online_profile",
+            "platform_default"
+          ],
+          "description": "【功能：调度资源估值】动态内存估值来源；未采样的 CPU、磁盘和进程维度保留执行资源申请值"
+        },
+        "profile_version": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：调度资源估值】画像版本；非画像来源为 0"
+        }
+      },
+      "required": [
+        "resources",
+        "source",
+        "profile_version"
       ]
     },
     "EpisodeResult": {
@@ -2127,6 +2185,10 @@
             "pending",
             "failed"
           ]
+        },
+        "resource_sample": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResourceSample",
+          "description": "【功能：Worker 资源遥测】本 attempt 后端 cgroup 的可选资源样本；缺失时不更新动态画像，Server 由锁定 Plan 派生画像身份"
         }
       },
       "required": [
@@ -2139,6 +2201,60 @@
         "usage",
         "finished_at_ms",
         "cleanup_status"
+      ]
+    },
+    "ResourceSample": {
+      "type": "object",
+      "description": "【功能：Worker 资源遥测】由 attempt 隔离 cgroup 采集的可归因结果样本；Server 仍须验证与锁定执行限制一致",
+      "additionalProperties": false,
+      "properties": {
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 资源遥测】从 attempt 启动到终结的毫秒数"
+        },
+        "memory_peak_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：Worker 资源遥测】attempt cgroup v2 memory.peak 字节数"
+        },
+        "oom_killed": {
+          "type": "boolean",
+          "description": "【功能：Worker 资源遥测】attempt cgroup v2 memory.events 的 oom_kill 是否增加；只用于资源归因的失败下界，不代表可恢复"
+        },
+        "cpu_usage_usec": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 资源遥测】attempt cgroup v2 cpu.stat usage_usec；缺少该文件或字段时省略"
+        },
+        "pids_peak": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：Worker 资源遥测】attempt cgroup v2 pids.peak；内核不支持时省略"
+        },
+        "pids_limit_hit": {
+          "type": "boolean",
+          "description": "【功能：Worker 资源遥测】attempt cgroup v2 pids.events 的 max 是否增加；仅作为进程上限失败归因证据"
+        },
+        "disk_used_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 资源遥测】attempt 已挂载 workspace 与可选 scoring tmpfs 的 statvfs 已分配字节数之和；不含宿主目录和容器镜像"
+        },
+        "disk_quota_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：Worker 资源遥测】attempt 已挂载 workspace 与可选 scoring tmpfs 的 statvfs 容量之和"
+        },
+        "disk_quota_hit": {
+          "type": "boolean",
+          "description": "【功能：Worker 资源遥测】statvfs 显示 attempt 的 workspace 或 scoring tmpfs 已无可分配块；仅作为磁盘配额失败归因证据"
+        }
+      },
+      "required": [
+        "duration_ms",
+        "memory_peak_bytes",
+        "oom_killed"
       ]
     },
     "WorkerRegistration": {
@@ -2198,6 +2314,24 @@
         "datasets"
       ]
     },
+    "AvailableResources": {
+      "type": "object",
+      "description": "【功能：Worker 负载与健康状态上报】Worker 可信可用资源信号；只填已能按注册容量范围测量的维度，缺省维度表示未知",
+      "additionalProperties": false,
+      "properties": {
+        "memory_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 负载与健康状态上报】任务 cgroup memory.max 减 memory.current；仅在 memory.max 与注册容量一致时上报"
+        },
+        "disk_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 负载与健康状态上报】当前可用 workspace 磁盘预算；仅在能够覆盖全部活动 attempt 挂载并与注册容量对齐时上报"
+        }
+      },
+      "required": []
+    },
     "Heartbeat": {
       "type": "object",
       "description": "【功能：Worker 负载与健康状态上报】控制面健康与容量快照",
@@ -2246,6 +2380,10 @@
         "preparation_ready": {
           "type": "boolean",
           "description": "【功能：固定数据发布与预热】preparation_ready"
+        },
+        "available_resources": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/AvailableResources",
+          "description": "【功能：Worker 负载与健康状态上报】Worker 按注册资源容量范围上报可核验的资源余量；每个维度独立可选，未知时省略，Server 仅对可信 memory/disk 信号执行 clamp"
         }
       },
       "required": [
@@ -4111,6 +4249,11 @@
                 "required": [
                   "runtime"
                 ]
+              },
+              {
+                "required": [
+                  "resource_prior"
+                ]
               }
             ]
           }
@@ -4170,6 +4313,11 @@
               {
                 "required": [
                   "required_tool_names"
+                ]
+              },
+              {
+                "required": [
+                  "resource_prior"
                 ]
               }
             ]
@@ -4257,6 +4405,10 @@
         "scoring_internet_access": {
           "type": "boolean",
           "description": "【功能：组件包发布与安装】独立评分联网声明；缺失为 false，仅数据集包可声明；不授予任务联网，数据行与 RunSpec 不得覆盖"
+        },
+        "resource_prior": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
+          "description": "【功能：Hub 资源估值先验】数据集包作者可选填写与 BackendSpec.resources 同单位的保守调度起点；固定包版本和 digest 锁定此值。它只影响 Server 装箱估值，不改变 Worker 执行限制；不表示实测或保证。仅数据集包可声明"
         }
       },
       "required": [
@@ -4351,6 +4503,152 @@
       },
       "required": [
         "worker_id"
+      ]
+    },
+    "ModelPermitRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：模型服务容量准入】Worker 在发送一次模型生成请求前申请 permit；Server 用 attempt 租约核对已锁定服务池身份",
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "【功能：模型服务容量准入】从锁定 ModelSpec.model_service_id 复制；Server 校验此 attempt 的 Plan 与静态服务池目录"
+        },
+        "episode_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "【功能：模型服务容量准入】Worker 从当前派发读取；Server 校验其仍为活动 attempt"
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：模型服务容量准入】当前派发 attempt；Server 用于拒绝迟到或重试前的旧请求"
+        },
+        "lease": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Lease",
+          "description": "【功能：模型服务容量准入】原派发租约；Server 精确匹配 Worker、attempt 和 lease，普通 Worker ID 不能单独获得许可"
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "【功能：模型服务容量准入】本次生成的稳定 generation_id；重复申请幂等，不得为一次不确定请求换 ID 重发"
+        },
+        "request_timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：模型服务容量准入】Worker 本次模型请求剩余超时；Server 验证不超过 Plan 截止时间并据此设 permit TTL"
+        }
+      },
+      "required": [
+        "service_id",
+        "episode_id",
+        "attempt_id",
+        "lease",
+        "request_id",
+        "request_timeout_ms"
+      ]
+    },
+    "ModelPermitResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：模型服务容量准入】Server 原子准入结果；未获准时 Worker 不得发起模型请求",
+      "properties": {
+        "granted": {
+          "type": "boolean",
+          "description": "【功能：模型服务容量准入】是否获得许可；false 时只返回有界重试建议"
+        },
+        "permit_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "【功能：模型服务容量准入】获准后由 Server 生成；release 必须原样携带"
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：模型服务容量准入】Server 侧 UTC 租约到期；到期自动回收占用"
+        },
+        "retry_after_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：模型服务容量准入】未获准时的有界建议等待；Worker 仍须服从 episode deadline"
+        }
+      },
+      "required": [
+        "granted"
+      ]
+    },
+    "ModelPermitRelease": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：模型服务容量准入】Worker 仅在可确认请求生命周期结束时释放 permit；未知结果由租约回收",
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "【功能：模型服务容量准入】与申请时相同的服务池身份"
+        },
+        "episode_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "【功能：模型服务容量准入】当前 episode 身份"
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：模型服务容量准入】当前 attempt 身份"
+        },
+        "lease": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Lease",
+          "description": "【功能：模型服务容量准入】申请时使用的派发租约"
+        },
+        "request_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "【功能：模型服务容量准入】申请时使用的 generation_id"
+        },
+        "permit_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "【功能：模型服务容量准入】Server 返回的 permit 身份"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "known_rejected"
+          ],
+          "description": "【功能：模型服务容量准入】仅表示客户端已收到完整模型响应或完整 HTTP 错误响应；请求结果未知不得调用 release"
+        },
+        "capacity_signal": {
+          "type": "string",
+          "enum": [
+            "rate_limited"
+          ],
+          "description": "【功能：模型服务容量准入】只对完整 HTTP 429 响应填写；认证、格式和未知网络错误不填写，不将 RPM/TPM 信号误认为并发容量"
+        },
+        "retry_after_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：模型服务容量准入】从完整 HTTP 429 的 Retry-After 解析；Server 持久化同池冷却，episode deadline 仍限制 Worker 等待"
+        }
+      },
+      "required": [
+        "service_id",
+        "episode_id",
+        "attempt_id",
+        "lease",
+        "request_id",
+        "permit_id",
+        "outcome"
       ]
     },
     "InputFileChunk": {

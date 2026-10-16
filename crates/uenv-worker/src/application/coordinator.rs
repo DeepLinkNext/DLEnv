@@ -138,6 +138,12 @@ impl WorkerCoordinator {
             .await
             .map_err(|_| ControlError::new("CLEANUP_RETRY_TASK_FAILED"))??;
         let mut heartbeat = self.service.heartbeat()?;
+        if let Some(available) = self
+            .executor
+            .available_resources(self.service.registration())
+        {
+            heartbeat["available_resources"] = available;
+        }
         heartbeat["ready_preparations"] = serde_json::json!(self.preparation.advisory_keys());
         heartbeat["preparation_ready"] = Value::Bool(self.preparation.is_ready());
         heartbeat["draining"] = Value::Bool(
