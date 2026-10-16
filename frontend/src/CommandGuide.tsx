@@ -99,7 +99,7 @@ export function PublicationGuide() {
         <CopyCommand command="uenv data prepare ./my-data --package component.json --output ./prepared-data" />
         <CopyCommand command="uenv data publish ./prepared-data --prepared --package component.json" />
         <Notice>在本机构建并发布，发布后默认仅当前空间可见。使用容器镜像时需指定镜像摘要，并确认当前空间已有镜像仓库访问权限。</Notice>
-        <p>发布结果可在“当前空间”查看；需要重试时，复用已保存的 component.json 和 prepared-data。使用 uenv hub visibility --help 查看公开版本的命令。</p>
+        <p>发布结果可在“我的环境”查看；需要重试时，复用已保存的 component.json 和 prepared-data。使用 uenv hub visibility --help 查看公开版本的命令。</p>
       </section>
     </Modal>}
   </>;

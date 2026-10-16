@@ -1310,15 +1310,24 @@ for (const kind of ["agent", "tool"]) {
 }
 context.capabilities = { platform: true, publication: false };
 context.identity = { workspace_id: "alice-space" };
+effectsEnabled = true;
+const hubCatalogViews = [];
+runApi.packageCatalog = async (...args) => {
+  hubCatalogViews.push(args.at(-1));
+  return { packages: [] };
+};
 for (const kind of ["agent", "tool"]) {
   const catalog = resources.ComponentCatalog({ kind });
   const page = render(catalog.type, catalog.props);
   assert.equal(nodes(page, n => n.type === "Button" && text(n).includes("上传代码项目")).length, 0);
-  const viewTabs = nodes(page, n => n.props?.value === "all" && typeof n.props?.onChange === "function")[0];
+  const viewTabs = nodes(page, n => n.props?.value === "public" && typeof n.props?.onChange === "function")[0];
+  assert.equal(hubCatalogViews.at(-1), "public");
   assert.ok(viewTabs, "platform hub exposes workspace/public selector");
   viewTabs.props.onChange("mine");
   const changed = render(catalog.type, catalog.props);
   assert.ok(nodes(changed, n => n.props?.value === "mine").length);
+  assert.equal(hubCatalogViews.at(-1), "mine");
+  await settle();
   reset();
 }
 context.identity = undefined;

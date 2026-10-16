@@ -183,7 +183,7 @@ training_gateways:
 
 本地提交记录优先；本地没有记录时，通过各管理端现有的操作查询接口确认训练归属，再转发详情、输出、导出以及停止/重试请求。创建训练仍由当前管理端处理，列表仍查询 Server；不复制提交数据库，不转交训练进程。多个管理端同时声明同一训练返回 409；管理端不可用返回 502，未找到返回 404。停止和重试请求不会自动重发。更换代理配置不会改变已有任务的执行配置绑定。启用后删除按任务 ID 编写的反向代理规则，让 /api/ 统一进入 Console 管理端。
 
-平台 Hub 目录支持“可用资源 / 公共 Hub / 当前空间”，沿用既有目录和固定版本接口，并由 Web 身份生成权限范围。个人用户通过 CLI 自助发布；网页运维上传按钮仅按原 publication 能力展示。详细权限、CLI 查询和内部服务边界见 `docs/development/platform_access.md`。
+平台 Hub 目录提供“公共 Hub / 我的环境”两个标签，默认展示公共 Hub，沿用既有目录和固定版本接口，并由 Web 身份生成权限范围。个人用户通过 CLI 自助发布；网页运维上传按钮仅按原 publication 能力展示。详细权限、CLI 查询和内部服务边界见 `docs/development/platform_access.md`。
 
 
 个人平台能力由 Web capabilities 驱动：submissions 展示评测／采集命令，local_training 展示本机 VeRL 命令，environment_publication 展示原 CLI 发布指引。页面只展示执行命令，不远程启动客户 GPU。个人训练复用 TrainingDetail，展示最新观测与关联采样；完整日志、检查点保留本机，隐藏相应远端读取与整训练导出按钮。依赖、模型会话和发布配置见 docs/development/platform_access.md。

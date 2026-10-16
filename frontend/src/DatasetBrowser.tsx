@@ -170,7 +170,8 @@ export function DatasetBrowser({
   onImportData: () => void;
 }) {
   const { identity, capabilities } = useStore();
-  const [view, setView] = useState<api.HubView>("all");
+  const [view, setView] = useState<api.HubView>("public");
+  const catalogView = identity ? view : "all";
   const [search, setSearch] = useState(initialSearch);
   const [offset, setOffset] = useState(0);
   const [catalog, setCatalog] = useState<api.DatasetCatalogPage>();
@@ -184,7 +185,7 @@ export function DatasetBrowser({
     setError("");
     const timer = setTimeout(() => {
       api
-        .listDatasetCatalog(search, offset, controller.signal, view)
+        .listDatasetCatalog(search, offset, controller.signal, catalogView)
         .then((page) => {
           if (!controller.signal.aborted) setCatalog(page);
         })
@@ -199,7 +200,7 @@ export function DatasetBrowser({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [search, offset, attempt, revision, view]);
+  }, [search, offset, attempt, revision, catalogView]);
   const changePage = (value: number) => {
     setCatalog(undefined);
     setOffset(value);
@@ -304,7 +305,7 @@ export function DatasetBrowser({
         <DatasetVersions
           key={selected}
           id={selected}
-          view={view}
+          view={catalogView}
           onClose={() => setSelected(undefined)}
         />
       )}
