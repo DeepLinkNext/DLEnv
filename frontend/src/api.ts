@@ -104,7 +104,7 @@ export class ApiError extends Error {
   }
 }
 const invalid = (): never => {
-  throw new ApiError("后端响应不符合已知协议，请检查服务版本。", 502);
+  throw new ApiError("返回的数据暂时无法读取，请刷新重试；若持续出现，请联系平台管理员。", 502);
 };
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value))
@@ -221,7 +221,7 @@ async function request(
       (await response.text()) === "PUBLISHED_SOURCE_NOT_AVAILABLE"
     ) {
       throw new ApiError(
-        "此版本未发布源码归档，无法查看固定版本源码。运行包仍可按发布清单在 Worker 启用。",
+        "此版本未提供源码文件，仍可在任务中使用已发布版本。",
         404,
       );
     }
@@ -255,7 +255,7 @@ async function request(
         ? "请重新登录；凭据可能已过期或被撤销。"
         : response.status === 403
         ? "当前账号无权执行此操作，或此功能尚未向该工作空间开放。"
-        : `后端请求失败（HTTP ${response.status}）。请检查连接与服务配置。`,
+        : `请求未完成（HTTP ${response.status}），请稍后重试；若持续出现，请联系平台管理员。`,
       response.status,
     );
   }
@@ -1123,7 +1123,7 @@ export async function cancelRun(id: string): Promise<void> {
     await request("/runs/" + encodeURIComponent(id) + "/cancel", undefined, {}),
   );
   if (!boolean(ack.accepted))
-    throw new ApiError("后端未接纳取消请求，请刷新状态后重试。", 409);
+    throw new ApiError("取消请求未被接受，请刷新任务状态后重试。", 409);
 }
 export async function getResults(
   id: string,
@@ -1394,7 +1394,7 @@ export const operationLabels: Record<Operation["kind"], string> = {
   package_validate: "代码构建校验",
   package_publish: "代码发布",
   dataset_publish: "数据发布",
-  resource_enable: "Worker 资源启用",
+  resource_enable: "节点资源准备",
   credential_register: "模型凭据交付",
   training: "训练提交",
 };

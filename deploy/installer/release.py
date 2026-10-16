@@ -197,7 +197,7 @@ def platform_wheels(directory):
     if selected.keys() != {"uenv-sdk", "uenv-worker-python", "uenv-bridge"}:
         raise ValueError("Missing unified platform wheel")
     return [
-        f"{name + '[grpc,build]' if name == 'uenv-sdk' else name + '[training,web]' if name == 'uenv-bridge' else name}=={version}"
+        f"{name + '[grpc,build]' if name == 'uenv-sdk' else name}=={version}"
         for name, version in sorted(selected.items())
     ]
 

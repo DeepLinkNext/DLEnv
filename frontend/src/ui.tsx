@@ -1,9 +1,7 @@
 import {
   AlertCircle,
   ArrowUpRight,
-  Check,
   CheckCircle2,
-  ChevronRight,
   Download,
   Info,
   Plus,
@@ -296,67 +294,6 @@ export function Modal({
     </dialog>
   );
 }
-export function RunCreationLayout({
-  steps,
-  current,
-  children,
-  summary,
-  footer,
-}: {
-  steps: string[];
-  current: number;
-  children: React.ReactNode;
-  summary: React.ReactNode;
-  footer: React.ReactNode;
-}) {
-  useEffect(() => {
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }, [current]);
-  return (
-    <>
-      <Steps labels={steps} current={current} />
-      <div className="wizard-layout">
-        <Panel className="wizard-body">
-          {children}
-          <div className="wizard-footer">{footer}</div>
-        </Panel>
-        <aside className="wizard-summary">
-          <h3>本次运行</h3>
-          {summary}
-        </aside>
-      </div>
-    </>
-  );
-}
-export function Steps({
-  labels,
-  current,
-}: {
-  labels: string[];
-  current: number;
-}) {
-  return (
-    <div className="steps">
-      {labels.map((s, i) => (
-        <React.Fragment key={s}>
-          <div
-            className={i === current ? "current" : i < current ? "done" : ""}
-          >
-            <span>
-              {i < current ? (
-                <Check size={14} />
-              ) : (
-                String(i + 1).padStart(2, "0")
-              )}
-            </span>
-            {s}
-          </div>
-          {i < labels.length - 1 && <ChevronRight size={15} />}
-        </React.Fragment>
-      ))}
-    </div>
-  );
-}
 const labels: Record<string, string> = {
   temperature: "温度",
   top_p: "Top P",
@@ -387,7 +324,7 @@ const labels: Record<string, string> = {
   limits: "执行预算",
   retry: "基础设施重试",
   training: "训练记录",
-  require_token_trace: "要求真实 token 记录",
+  require_token_trace: "要求逐 token 记录",
   schema_version: "契约版本",
   trajectory_retention_days: "轨迹保留天数",
   max_transport_retries: "模型传输重试（固定为 0）",
@@ -410,7 +347,7 @@ const labels: Record<string, string> = {
   partial_rollout: "允许部分 rollout",
   output_dir: "输出目录",
   listen_host: "网关监听地址",
-  advertise_host: "Worker 可达地址",
+  advertise_host: "执行节点可访问的地址",
   timeout: "等待时间（秒）",
 };
 export function ConfigEditor({

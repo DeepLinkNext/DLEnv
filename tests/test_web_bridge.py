@@ -10,7 +10,7 @@ except ImportError:
     create_app = None
 
 
-@unittest.skipIf(create_app is None, "Install uenv-bridge[web]")
+@unittest.skipIf(create_app is None, "Install uenv-bridge")
 class WebBridgeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.client = Mock()

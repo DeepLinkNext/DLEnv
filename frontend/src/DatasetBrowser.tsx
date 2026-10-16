@@ -149,7 +149,7 @@ export function DatasetPicker({ label, selected, exclude, disabled = false, hint
       </Field>
     </div>
     {!directoryLoading && !directoryError && !options.length && <p className="muted">没有匹配的数据集。</p>}
-    {version?.publication_status === "legacy_unknown" && <Notice>此历史版本的发布完整性未知，提交前将由 Hub 校验。</Notice>}
+    {version?.publication_status === "legacy_unknown" && <Notice>此历史版本的发布状态尚未确认，运行前会再次检查。</Notice>}
     {selected?.id && <p role="status" aria-live="polite" title={selected.revision}>
       已选择：<strong>{selected.id} / {selected.split}{selected.subset ? " / " + selected.subset : ""}</strong> · {shortRevision(selected.revision)}
     </p>}
@@ -251,7 +251,7 @@ export function DatasetBrowser({
         {catalog && (
           <>
             <div className="table-wrap">
-              <table aria-label="Hub 数据集">
+              <table aria-label="数据集">
                 <thead>
                   <tr>
                     <th>数据名称 / ID</th>
@@ -445,7 +445,7 @@ function DatasetVersions({ id, view, onClose }: { id: string; view: api.HubView;
           </p>
           {version.publication_status === "publishing" && (
             <Notice>
-              部分划分尚未发布。发布者可重试原发布操作；全部完成后才能读取和启用。
+              部分划分尚未发布。发布者可重试原发布操作；全部完成后才能使用。
             </Notice>
           )}
           {version.publication_status === "legacy_unknown" && (
@@ -474,7 +474,7 @@ function DatasetVersions({ id, view, onClose }: { id: string; view: api.HubView;
                         disabled={version.publication_status === "publishing"}
                         onClick={() => setSelected(row)}
                       >
-                        查看样本与启用
+                        查看样本
                       </Button>
                     </td>
                   </tr>
@@ -544,6 +544,7 @@ function DatasetSheet({
   row: api.DatasetSummary;
   onClose: () => void;
 }) {
+  const { capabilities } = useStore();
   const [commands, setCommands] = useState(false);
   const [manifest, setManifest] = useState<api.JsonObject>(),
     [samples, setSamples] = useState<api.PublicSample[]>(),
@@ -597,7 +598,7 @@ function DatasetSheet({
         <>
           <Button onClick={onClose}>返回版本与划分</Button>
           <Button disabled={!manifest} onClick={() => setCommands(true)}>用于运行</Button>
-          <Button
+          {capabilities?.deployment && <Button
             disabled={!manifest}
             onClick={async () => {
               try {
@@ -609,21 +610,21 @@ function DatasetSheet({
                   typeof ref.id !== "string" ||
                   typeof ref.version !== "string"
                 )
-                  throw Error("发布清单缺少代码身份。");
+                  throw Error("此版本缺少配套代码信息，请联系发布者。");
                 const resolved = await api.getPackage({
                   id: ref.id,
                   version: ref.version,
                 });
                 if (resolved.component.digest !== ref.digest)
-                  throw Error("代码摘要与数据发布绑定不一致。");
+                  throw Error("配套代码与数据版本不匹配，请联系发布者检查。");
                 setDelivery(resolved.component);
               } catch (e) {
                 setError(message(e));
               }
             }}
           >
-            在 Worker 启用
-          </Button>
+            部署到节点
+          </Button>}
         </>
       }
     >
@@ -652,8 +653,7 @@ function DatasetSheet({
       {tab === "manifest" && manifest && (
         <>
           <p>
-            Hub 保存的发布信息，包含代码绑定和存储引用；不是作者目录中的
-            dataset.yaml。
+            此版本的代码、数据划分和文件信息。
           </p>
           <pre className="code-view">{JSON.stringify(manifest, null, 2)}</pre>
         </>

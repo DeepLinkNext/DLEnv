@@ -1,44 +1,28 @@
-import { scopedDraftKey } from "./domain";
-import { stringify } from "yaml";
-import { CommandGuide, taskFiles } from "./CommandGuide";
+import { CommandGuide } from "./CommandGuide";
 import React, { useEffect, useState } from "react";
 import {
   ArrowLeft,
-  ArrowRight,
-  Code2,
   Download,
-  Play,
   Plus,
   Square,
 } from "lucide-react";
-import { configShapeErrors, makeConfig, go, download, Purpose, configurationDataset } from "./domain";
+import { go, download } from "./domain";
 import { RunList } from "./RunList";
 import { useStore } from "./store";
-import { CredentialRegistration } from "./ResourceDelivery";
-import { PackagePicker } from "./Resources";
-import { DatasetPicker } from "./DatasetBrowser";
 import {
   Badge,
   Button,
-  ConfigEditor,
   Empty,
-  Field,
-  Metric,
   Modal,
   Notice,
   PageHead,
   Panel,
-  Progress,
-  RunCreationLayout,
   Tabs,
   YamlView,
 } from "./ui";
 import * as api from "./api";
 import type {
-  DatasetSummary,
   Json,
-  JsonObject,
-  PackageRelease,
   ResultEvent,
   RunStatus,
   Submission,
@@ -49,16 +33,12 @@ const message = (error: unknown) =>
   error instanceof Error ? error.message : "请求失败，请重试。";
 const cancelled = (error: unknown) =>
   error instanceof Error && error.name === "AbortError";
-const objectPart = (value: Json | undefined): JsonObject =>
-  value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value
-    : {};
 const textPart = (value: Json | undefined) =>
   typeof value === "string" ? value : "";
 
 const submissionNames: Record<Submission["state"], string> = {
   preparing: "准备样本",
-  submitting: "等待 Server 回执",
+  submitting: "正在确认提交",
   accepted: "已接纳",
   failed: "准备失败（未提交）",
   unknown: "接纳结果待核对",
@@ -85,7 +65,7 @@ function SubmissionRow({
       </td>
       <td>
         {item.state === "accepted" && item.run_id && (
-          <a href={"#" + runPath(item.run_id)}>查看真实运行</a>
+          <a href={"#" + runPath(item.run_id)}>查看运行</a>
         )}
         {item.state === "unknown" && (
           <Button
@@ -237,480 +217,6 @@ export function Runs() {
   );
 }
 
-const draftKey = "uenv-live-run-draft-v1";
-interface Draft {
-  name: string;
-  config: JsonObject;
-  step: number;
-}
-
-function checkedConfig(value: unknown, executable = false): JsonObject {
-  const errors = configShapeErrors(value);
-  if (errors.length) throw new Error(errors.join("；"));
-  const config = value as JsonObject,
-    model = objectPart(config.model);
-  if (["api_key", "headers", "password", "token"].some((key) => key in model))
-    throw new Error("使用 credential_ref；配置中不保存 API Key。");
-  const endpoint = textPart(model.endpoint);
-  let url: URL | undefined;
-  try {
-    url = new URL(endpoint);
-  } catch {
-    /* Allow incomplete typing; submission validates the full endpoint. */
-  }
-  if (executable) {
-    if (!endpoint.trim()) throw new Error("请填写模型服务地址后再校验和创建运行。");
-    if (
-      !url || !["http:", "https:"].includes(url.protocol) || !url.hostname ||
-      /\s/.test(endpoint) || url.search || url.hash
-    ) throw new Error("模型服务地址必须是完整的 HTTP 或 HTTPS 地址。");
-    if (!textPart(model.model_id).trim())
-      throw new Error("请填写模型名称后再校验和创建运行。");
-  }
-  if (url?.username || url?.password || /^[^/]+:\/\/[^/]*@/.test(endpoint))
-    throw new Error("模型地址中不能包含用户名或密钥。");
-  if (
-    !["evaluation", "trajectory_collection"].includes(textPart(config.purpose))
-  )
-    throw new Error("此入口用于评测或轨迹采集；训练请使用训练入口。");
-  JSON.stringify(config); // The editor only produces JSON values; server owns schema validation.
-  return config;
-}
-function initialDraft(key?: string): Draft {
-  const purpose =
-    new URLSearchParams(location.hash.split("?")[1]).get("purpose") ===
-    "trajectory_collection"
-      ? "trajectory_collection"
-      : "evaluation";
-  try {
-    const saved = JSON.parse((key ? localStorage.getItem(key) : null) || "null");
-    const config = checkedConfig(saved.config);
-    if (!new URLSearchParams(location.hash.split("?")[1]).has("dataset") && typeof saved.name === "string" && config.purpose === purpose)
-      return {
-        name: saved.name,
-        config,
-        step: Math.min(4, Math.max(0, Number(saved.step) || 0)),
-      };
-  } catch {
-    /* A malformed or retired demonstration draft is not executable input. */
-  }
-  const config: JsonObject = makeConfig("gsm8k", purpose);
-  config.dataset = { id: "", revision: "", split: "", subset: "" };
-  config.tools = [];
-  objectPart(objectPart(config.agent).config).system_prompt = "";
-  objectPart(config.model).credential_ref = "";
-  objectPart(config.model).endpoint = "";
-  objectPart(config.model).model_id = "";
-  return { name: "", config, step: 0 };
-}
-export function RunWizard() {
-  const { capabilities, identity } = useStore();
-  const key = scopedDraftKey(draftKey, capabilities, identity);
-  const [draft, setDraft] = useState(() => initialDraft(key));
-  const [error, setError] = useState("");
-  const [yaml, setYaml] = useState(false),
-    [validating, setValidating] = useState(false),
-    [validated, setValidated] = useState("");
-  const [toolPackage, setToolPackage] = useState<api.ResolvedComponent>(),
-    [providedTools, setProvidedTools] = useState<JsonObject[]>([]),
-    [toolName, setToolName] = useState("");
-  const config = draft.config,
-    dataset = objectPart(config.dataset),
-    agent = objectPart(config.agent),
-    model = objectPart(config.model);
-  const frozen = validating;
-  const selectedDataset = {
-    id: textPart(dataset.id),
-    revision: textPart(dataset.revision),
-    split: textPart(dataset.split),
-    subset: textPart(dataset.subset),
-  };
-  const signature = JSON.stringify(config),
-    steps = [
-      "选择数据",
-      "智能体与工具",
-      "模型与评分",
-      "执行预算",
-      "检查并下载",
-    ];
-  useEffect(() => {
-    try {
-      if (key) localStorage.setItem(key, JSON.stringify(draft));
-    } catch {
-      setError("草稿保存失败；请检查浏览器存储设置。");
-    }
-  }, [draft, key]);
-  function apply(value: unknown) {
-    if (frozen) return;
-    try {
-      const next = checkedConfig(value);
-      setDraft((d) => ({ ...d, config: next }));
-      setValidated("");
-      setError("");
-    } catch (e) {
-      setError(message(e));
-    }
-  }
-  function setPart(key: string, value: Json) {
-    apply({ ...config, [key]: value });
-  }
-  useEffect(() => {
-    const controller = new AbortController();
-    try {
-      const selected = configurationDataset();
-      if (selected) void selectDataset({ dataset: selected }, controller.signal);
-    } catch (e) { setError(message(e)); }
-    return () => controller.abort();
-  }, []);
-  async function selectDataset(item: Pick<DatasetSummary, "dataset">, signal?: AbortSignal) {
-    setError("");
-    setValidating(true);
-    try {
-      const manifest = await api.getDatasetManifest(item.dataset, signal);
-      if (signal?.aborted) return;
-      const next = {
-        ...config,
-        dataset: { ...item.dataset },
-        dataset_package: manifest.dataset_package,
-      };
-      setDraft((d) => ({ ...d, config: checkedConfig(next) }));
-      setValidated("");
-    } catch (e) {
-      if (!signal?.aborted) setError(message(e));
-    } finally {
-      if (!signal?.aborted) setValidating(false);
-    }
-  }
-  async function check() {
-    if (frozen) return;
-    setValidating(true);
-    setError("");
-    try {
-      await api.validateRun(checkedConfig(config, true));
-      setValidated(signature);
-    } catch (e) {
-      setError(message(e));
-      setValidated("");
-    } finally {
-      setValidating(false);
-    }
-  }
-  return (
-    <div className="run-create">
-      <button className="back" onClick={() => go("/runs")}>
-        <ArrowLeft size={15} />
-        返回运行
-      </button>
-      <PageHead
-        title="创建运行"
-        description="选择数据集、智能体和模型，下载配置后在自己的终端执行。"
-        actions={
-          <Button disabled={frozen} onClick={() => setYaml(true)}>
-            <Code2 size={15} />
-            配置 YAML
-          </Button>
-        }
-      />
-      {error && <Notice tone="red">{error}</Notice>}
-      <RunCreationLayout
-        steps={steps}
-        current={draft.step}
-        summary={
-          <>
-            <dl>
-              <dt>用途</dt>
-              <dd>
-                {textPart(config.purpose) === "evaluation"
-                  ? "评测"
-                  : "轨迹采集"}
-              </dd>
-              <dt>数据</dt>
-              <dd>{textPart(dataset.id) || "未选择"}</dd>
-              <dt>模型</dt>
-              <dd>{textPart(model.model_id) || "未配置"}</dd>
-              <dt>智能体</dt>
-              <dd>
-                {textPart(objectPart(agent.implementation).id)
-                  ? textPart(objectPart(agent.implementation).id) +
-                    (textPart(objectPart(agent.implementation).version)
-                      ? " @ " + textPart(objectPart(agent.implementation).version)
-                      : "")
-                  : "未选择"}
-              </dd>
-            </dl>
-          </>
-        }
-        footer={
-          <>
-            <Button
-              disabled={draft.step === 0 || frozen}
-              onClick={() => setDraft((d) => ({ ...d, step: d.step - 1 }))}
-            >
-              <ArrowLeft size={15} />
-              上一步
-            </Button>
-            <span>草稿自动保存</span>
-            {draft.step < 4 ? (
-              <Button
-                disabled={frozen}
-                variant="primary"
-                onClick={() => setDraft((d) => ({ ...d, step: d.step + 1 }))}
-              >
-                下一步
-                <ArrowRight size={15} />
-              </Button>
-            ) : (
-              <Button
-                variant="primary"
-                disabled={
-                  frozen || validated !== signature
-                }
-                onClick={() => download(taskFiles[config.purpose as Purpose], stringify(config), "application/yaml")}
-              >
-                <Download size={15} />
-                下载任务 YAML
-              </Button>
-            )}
-          </>
-        }
-      >
-        <fieldset
-          disabled={frozen}
-          style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}
-        >
-          <h2>{steps[draft.step]}</h2>
-          {draft.step === 0 && (
-            <>
-              <div className="form-grid">
-                <Field label="运行名称">
-                  <input
-                    value={draft.name}
-                    maxLength={200}
-                    onChange={(e) =>
-                      setDraft((d) => ({ ...d, name: e.target.value }))
-                    }
-                  />
-                </Field>
-                <Field label="用途">
-                  <select
-                    value={textPart(config.purpose)}
-                    onChange={(e) => {
-                      const purpose = e.target.value;
-                      apply({
-                        ...config,
-                        purpose,
-                        scoring: { enabled: purpose === "evaluation" },
-                      });
-                    }}
-                  >
-                    <option value="evaluation">评测</option>
-                    <option value="trajectory_collection">轨迹采集</option>
-                  </select>
-                </Field>
-              </div>
-              <DatasetPicker label="评测与采集数据" selected={selectedDataset} disabled={frozen} onSelect={selectDataset} />
-              <Field
-                label="样本 ID（每行一个）"
-                hint="留空读取完整划分；填写时按固定版本中的真实 sample_id 选择。"
-              >
-                <textarea
-                  value={
-                    Array.isArray(dataset.sample_ids)
-                      ? dataset.sample_ids.join("\n")
-                      : ""
-                  }
-                  onChange={(e) => {
-                    const next = { ...dataset };
-                    const ids = e.target.value
-                      .split("\n")
-                      .map((s) => s.trim())
-                      .filter(Boolean);
-                    if (ids.length) next.sample_ids = ids;
-                    else delete next.sample_ids;
-                    setPart("dataset", next);
-                  }}
-                />
-              </Field>
-            </>
-          )}
-          {draft.step === 1 && (
-            <>
-              <PackagePicker
-                label="选择智能体发布"
-                selected={{
-                  id: textPart(objectPart(agent.implementation).id),
-                  version: textPart(objectPart(agent.implementation).version),
-                }}
-                defaultId={textPart(objectPart(agent.implementation).id)}
-                disabled={frozen}
-                onSelect={(component, manifest) => {
-                  if (!textPart(objectPart(manifest.entrypoints).agent))
-                    throw new Error("该发布未声明 agent 角色。");
-                  setPart("agent", {
-                    implementation: { ...component },
-                    config: {},
-                  });
-                }}
-              />
-              <ConfigEditor
-                value={agent}
-                path="agent"
-                onChange={(value: Json) => setPart("agent", value)}
-              />
-              <PackagePicker
-                label="选择工具包发布"
-                selected={toolPackage}
-                role="tools"
-                defaultId="tools/"
-                disabled={frozen}
-                onSelect={(component, manifest) => {
-                  if (
-                    !Array.isArray(manifest.provided_tools) ||
-                    !manifest.provided_tools.length
-                  )
-                    throw new Error("该发布未提供工具。");
-                  setToolPackage(component);
-                  setProvidedTools(manifest.provided_tools.map(objectPart));
-                }}
-              />
-              <Field
-                label="包内工具名称"
-                hint={
-                  toolPackage
-                    ? `${toolPackage.id} @ ${toolPackage.version}`
-                    : "先选择真实工具包，再输入其中的工具名称。"
-                }
-              >
-                <input
-                  value={toolName}
-                  onChange={(e) => setToolName(e.target.value)}
-                />
-              </Field>
-              <Button
-                disabled={
-                  !toolPackage || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(toolName)
-                }
-                onClick={() => {
-                  if (!toolPackage) return;
-                  const tools = Array.isArray(config.tools) ? config.tools : [];
-                  if (
-                    tools.some((tool) => objectPart(tool).name === toolName)
-                  ) {
-                    setError("工具名称重复。");
-                    return;
-                  }
-                  const tool = providedTools.find(
-                    (item) =>
-                      objectPart(item.implementation).id ===
-                      `${toolPackage.id}/tools/${toolName}`,
-                  );
-                  if (!tool) {
-                    setError("该发布没有声明这个工具名称。");
-                    return;
-                  }
-                  setPart("tools", [
-                    ...tools,
-                    {
-                      name: toolName,
-                      implementation: {
-                        ...objectPart(tool.implementation),
-                        digest: toolPackage.digest,
-                      },
-                      config: {},
-                    },
-                  ]);
-                  setToolName("");
-                }}
-              >
-                <Plus size={15} />
-                添加工具
-              </Button>
-              <ConfigEditor
-                value={config.tools}
-                path="tools"
-                onChange={(value: Json) => setPart("tools", value)}
-              />
-            </>
-          )}
-          {draft.step === 2 && (
-            <>
-              <Notice>请填写模型服务地址和模型名称；数据集和智能体不会自动选择模型。</Notice>
-              <CredentialRegistration
-                onRegistered={(reference) =>
-                  setPart("model", { ...model, credential_ref: reference })
-                }
-              />
-              <ConfigEditor
-                value={model}
-                path="model"
-                onChange={(value: Json) => setPart("model", value)}
-              />
-              <ConfigEditor
-                value={config.scoring}
-                path="scoring"
-                onChange={(value: Json) => setPart("scoring", value)}
-              />
-            </>
-          )}
-          {draft.step === 3 && (
-            <>
-              {["backend", "limits", "retry"].map((key) => (
-                <ConfigEditor
-                  key={key}
-                  value={config[key]}
-                  path={key}
-                  onChange={(value: Json) => setPart(key, value)}
-                />
-              ))}
-              <ConfigEditor
-                value={config.trajectory_retention_days}
-                path="trajectory_retention_days"
-                onChange={(value: Json) =>
-                  setPart("trajectory_retention_days", value)
-                }
-              />
-            </>
-          )}
-          {draft.step === 4 && (
-            <>
-              <YamlView value={config} name={taskFiles[config.purpose as Purpose]} />
-              <CommandGuide initialPurpose={config.purpose as Purpose} name={draft.name} assistant={false} />
-              <Notice>校验通过后下载任务 YAML，在自己的终端执行命令。</Notice>
-              <Button disabled={validating} onClick={() => void check()}>
-                {validating ? "校验中…" : "校验配置与发布版本"}
-              </Button>
-              {validated === signature && (
-                <Notice tone="green">配置已通过后端校验。</Notice>
-              )}
-            </>
-          )}
-        </fieldset>
-      </RunCreationLayout>
-      {yaml && (
-        <Modal wide title="运行配置" onClose={() => setYaml(false)}>
-          <YamlView
-            value={config}
-            name={taskFiles[config.purpose as Purpose]}
-            editable
-            disabled={frozen}
-            applyLabel="确认并返回"
-            onApply={(value) => {
-              try {
-                checkedConfig(value);
-                apply(value);
-                setYaml(false);
-              } catch (e) {
-                setError(message(e));
-                return false;
-              }
-            }}
-          />
-        </Modal>
-      )}
-    </div>
-  );
-}
-
 export function RunProgressOverview({ status }: { status: RunStatus }) {
   const progress = api.runProgress(status),
     counts = new Map(
@@ -734,12 +240,12 @@ export function RunProgressOverview({ status }: { status: RunStatus }) {
         <div className={`run-stage ${count("queued") > 0 ? "has-active" : ""}`}>
           <div className="run-stage-top"><span className="run-stage-number">01</span><strong>{count("queued")}</strong></div>
           <h3>排队</h3>
-          <p>等待分配 Worker</p>
+          <p>等待分配执行节点</p>
         </div>
         <div className={`run-stage ${count("dispatched") + cancelling > 0 ? "has-active" : ""}`}>
           <div className="run-stage-top"><span className="run-stage-number">02</span><strong>{count("dispatched") + cancelling}</strong></div>
           <h3>已派发</h3>
-          <p>已分配 Worker{cancelling > 0 && <span className="run-cancelling">其中取消中 {cancelling}</span>}</p>
+          <p>已分配执行节点{cancelling > 0 && <span className="run-cancelling">其中取消中 {cancelling}</span>}</p>
         </div>
         <div className="run-stage">
           <div className="run-stage-top"><span className="run-stage-number">03</span><strong>{progress.ended}</strong></div>
@@ -882,7 +388,7 @@ export function RunDetail({ id }: { id: string }) {
         value={tab}
         onChange={setTab}
         items={[
-          { id: "results", label: "真实结果" },
+          { id: "results", label: "结果" },
           { id: "config", label: "运行配置" },
           { id: "export", label: "结果导出" },
         ]}
@@ -1071,7 +577,7 @@ export function RunDetail({ id }: { id: string }) {
               try {
                 await api.cancelRun(id);
                 setConfirm(false);
-                setNotice("取消请求已接纳，等待 Server 更新实际状态。");
+                setNotice("已提交取消请求，正在等待任务停止。");
                 refresh((x) => x + 1);
               } catch (e) {
                 setNotice(message(e));
@@ -1169,7 +675,7 @@ export function Episode({ runId, id }: { runId: string; id: string }) {
         </Notice>
       )}
       {trajectory && (
-        <Panel title="真实轨迹事件">
+        <Panel title="轨迹记录">
           <Notice>
             清单状态：{textPart(trajectory.manifest.trajectory_status)} ·{" "}
             {trajectory.events.length} 个事件

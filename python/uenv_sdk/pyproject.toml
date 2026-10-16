@@ -5,8 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "uenv-sdk"
 version = "0.1.0"
+description = "Python SDK for UEnv environments and task execution"
 requires-python = ">=3.11"
 dependencies = ["jsonschema>=4.23,<5", "PyYAML>=6,<7"]
+
+readme = { text = "UEnv Python SDK for environment packages, task configuration, results and trajectories. Installed automatically by the UEnv client. Documentation: https://uenv.io", content-type = "text/markdown" }
+
+[project.urls]
+Documentation = "https://uenv.io"
+Repository = "https://github.com/DeepLinkNext/DLEnv"
 
 [project.optional-dependencies]
 parquet = ["pyarrow==24.0.0"]
