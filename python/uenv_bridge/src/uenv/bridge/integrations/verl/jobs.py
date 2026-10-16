@@ -345,6 +345,9 @@ def create(settings, identifier, fingerprint, body, *, client_factory=_client, p
                           metadata={"uenv_fingerprint": fingerprint},
                           runtime_env={"py_executable": shlex.quote(settings["python"]),
                                        "env_vars": {"VERL_FILE_LOGGER_PATH": str(root / "metrics.jsonl"),
+                                           # The selected interpreter owns its packages. A Ray
+                                           # node's inherited path can shadow them with old SDKs.
+                                           "PYTHONPATH": "",
                                            **{key: os.environ[key] for key in
                                               ("UENV_SERVICE_AUTH_FILE", "UENV_CA_CERT", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE")
                                               if key in os.environ}}})
