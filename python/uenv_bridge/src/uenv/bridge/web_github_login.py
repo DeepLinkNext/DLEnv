@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import hmac
+import logging
 from pathlib import Path
 import re
 import secrets
@@ -19,10 +20,24 @@ STATE_COOKIE = '__Host-uenv_oauth'
 class GitHubLogin:
     def __init__(self, settings, get_store):
         self.settings, self.get_store, self.pending = settings, get_store, {}
+        self.proxy_url = None
         if settings is None:
             return
-        if not isinstance(settings, dict) or set(settings) != {'origin', 'client_id', 'client_secret_file'}:
+        required = {'origin', 'client_id', 'client_secret_file'}
+        if (not isinstance(settings, dict) or not required <= set(settings)
+                or set(settings) - required - {'proxy_url'}):
             raise ValueError('INVALID_GITHUB_LOGIN_SETTINGS')
+        if 'proxy_url' in settings:
+            value = settings['proxy_url']
+            if not isinstance(value, str):
+                raise ValueError('INVALID_GITHUB_PROXY_URL')
+            proxy = urlsplit(value)
+            if (proxy.scheme not in {'http', 'https'} or not proxy.hostname
+                    or proxy.username is not None or proxy.password is not None
+                    or proxy.path not in {'', '/'} or proxy.query or proxy.fragment
+                    or proxy.port == 0 or any(c.isspace() for c in value)):
+                raise ValueError('INVALID_GITHUB_PROXY_URL')
+            self.proxy_url = value
         origin = urlsplit(settings['origin'])
         if (origin.scheme != 'https' or not origin.hostname or origin.username or origin.password
                 or origin.path not in {'', '/'} or origin.query or origin.fragment):
@@ -63,10 +78,11 @@ class GitHubLogin:
         return response
 
     async def exchange(self, code, verifier):
-        # Fixed provider endpoints, no ambient proxy or redirects carrying secrets.
+        # Only an explicit operator-selected proxy; never inherit ambient proxies.
+        # HTTPS still verifies GitHub end-to-end, including through CONNECT.
         async with ClientSession(timeout=ClientTimeout(total=20), trust_env=False) as session:
             async with session.post('https://github.com/login/oauth/access_token',
-                    headers={'Accept': 'application/json'}, allow_redirects=False,
+                    headers={'Accept': 'application/json'}, allow_redirects=False, proxy=self.proxy_url,
                     data={'client_id': self.settings['client_id'], 'client_secret': self.secret,
                           'code': code, 'code_verifier': verifier, 'redirect_uri': self.callback}) as r:
                 if r.status != 200:
@@ -77,7 +93,7 @@ class GitHubLogin:
             token = payload.get('access_token')
             if not isinstance(token, str) or not 1 <= len(token) <= 1024 or str(payload.get('token_type', '')).lower() != 'bearer':
                 raise IdentityError('GITHUB_LOGIN_FAILED', 502)
-            async with session.get('https://api.github.com/user', allow_redirects=False,
+            async with session.get('https://api.github.com/user', allow_redirects=False, proxy=self.proxy_url,
                     headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
                              'User-Agent': 'UEnv-Login'}) as r:
                 if r.status != 200:
@@ -102,14 +118,18 @@ class GitHubLogin:
         codes = request.query.getall('code', [])
         if len(codes) != 1 or not 1 <= len(codes[0]) <= 512:
             raise IdentityError('INVALID_LOGIN_CODE')
+        stage = 'provider_exchange'
         try:
             profile = await self.exchange(codes[0], pending[1])
+            stage = 'platform_identity'
             if not isinstance(profile, dict) or profile.get('type') != 'User':
                 raise IdentityError('INVALID_GITHUB_IDENTITY')
             store = self.get_store()
             account = store.github_account(profile.get('id'), profile.get('login'))
             issued = store.issue_token(account['user_id'], account['workspace_id'])
-        except (IdentityError, ClientError, TimeoutError, ValueError, KeyError):
+        except (IdentityError, ClientError, TimeoutError, ValueError, KeyError) as error:
+            # Exception messages/provider bodies may contain credentials or codes.
+            logging.getLogger(__name__).warning('GitHub login failed: stage=%s category=%s', stage, type(error).__name__)
             response.headers['Location'] = '/?login_error=failed'
             return response
         # GitHub credentials are never persisted or sent to the browser. The

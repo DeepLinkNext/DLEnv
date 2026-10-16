@@ -3,7 +3,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, MagicMock, patch
 from aiohttp.test_utils import TestClient, TestServer
 from uenv.bridge.web import create_app
 from uenv.bridge.web_github_login import GitHubLogin, STATE_COOKIE
@@ -86,6 +86,44 @@ class GitHubTests(unittest.IsolatedAsyncioTestCase):
             store.set_active(a['user_id'],False)
             with self.assertRaises(IdentityError):store.github_account(123,'alice')
         finally:store.close()
+
+    async def test_explicit_proxy_used_for_both_provider_requests_without_ambient_proxy(self):
+        for proxy in (None, 'http://127.0.0.1:7890'):
+            settings=dict(self.settings['github_login'])
+            if proxy is not None: settings['proxy_url']=proxy
+            login=GitHubLogin(settings,lambda:None)
+            session=MagicMock();session.__aenter__.return_value=session
+            token=MagicMock();token.__aenter__.return_value=token;token.status=200
+            token.json=AsyncMock(return_value={'access_token':'provider-secret','token_type':'bearer'})
+            profile=MagicMock();profile.__aenter__.return_value=profile;profile.status=200
+            profile.json=AsyncMock(return_value={'id':123,'login':'Alice','type':'User'})
+            session.post.return_value=token;session.get.return_value=profile
+            with patch('uenv.bridge.web_github_login.ClientSession',return_value=session) as factory:
+                self.assertEqual((await login.exchange('one-use-code','verifier'))['id'],123)
+            self.assertFalse(factory.call_args.kwargs['trust_env'])
+            self.assertEqual(session.post.call_args.args[0],'https://github.com/login/oauth/access_token')
+            self.assertEqual(session.get.call_args.args[0],'https://api.github.com/user')
+            for call in (session.post.call_args,session.get.call_args):
+                self.assertEqual(call.kwargs['proxy'],proxy)
+                self.assertFalse(call.kwargs['allow_redirects'])
+                self.assertNotIn('ssl',call.kwargs)  # Keep normal certificate verification.
+
+    async def test_proxy_configuration_rejects_embedded_credentials_and_unsafe_urls(self):
+        for value in ('socks5://localhost:1080','http://user:secret@localhost:7890',
+                      'http://localhost:7890/path','http://localhost:7890?token=x',
+                      'http://localhost:7890#fragment','http://localhost:0','http://local host:7890',None):
+            with self.subTest(proxy=value), self.assertRaises(ValueError):
+                GitHubLogin({**self.settings['github_login'],'proxy_url':value},lambda:None)
+
+    async def test_provider_timeout_diagnostic_does_not_log_exception_message_or_code(self):
+        state=await self.start()
+        with patch.object(GitHubLogin,'exchange',new=AsyncMock(side_effect=TimeoutError('private-provider-secret'))):
+            with self.assertLogs('uenv.bridge.web_github_login',level='WARNING') as logged:
+                response=await self.finish(state)
+        self.assertEqual(response.headers['Location'],'/?login_error=failed')
+        self.assertIn('stage=provider_exchange category=TimeoutError',logged.output[0])
+        self.assertNotIn('private-provider-secret',''.join(logged.output))
+        self.assertNotIn(state,''.join(logged.output))
 
 
 if __name__=='__main__':unittest.main()
