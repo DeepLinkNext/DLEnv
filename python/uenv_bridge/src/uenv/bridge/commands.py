@@ -274,7 +274,7 @@ def main(argv=None):
     if args.command == "export" or needs_hub:
         try:
             connection = load_client_settings(args.config, server=getattr(args, "endpoint", None),
-                hub=getattr(args, "hub", None), require_server=args.command == "export", require_hub=needs_hub, allow_platform=args.command == "export" or (args.command == "data" and args.operation in {"list", "info", "prepare", "publish"}) or (args.command == "package" and args.operation in {"publish", "fetch"}))
+                hub=getattr(args, "hub", None), require_server=args.command == "export", require_hub=needs_hub, allow_platform=args.command == "export" or (args.command == "data" and args.operation in {"list", "info", "preview", "prepare", "publish"}) or (args.command == "package" and args.operation in {"publish", "fetch"}))
         except ValueError as error:
             parser.error(str(error))
         if args.command == "export": args.endpoint = connection.server
@@ -366,10 +366,13 @@ def main(argv=None):
         if args.operation == "preview":
             from .data_output import format_sample
 
+            if connection.platform and args.include_private:
+                parser.error("平台样本预览不提供评分材料，请去掉 --include-private")
             dataset = dict(
                 id=args.id, revision=args.revision, split=args.split, subset=args.subset
             )
-            rows = hub.samples(dataset, offset=args.offset, limit=args.limit)
+            preview = hub.preview_samples if connection.platform else hub.samples
+            rows = preview(dataset, offset=args.offset, limit=args.limit)
             for row in rows:
                 if not args.include_private:
                     row = {
@@ -388,7 +391,7 @@ def main(argv=None):
                     print(
                         f"可用 --offset {args.offset + len(rows)} 继续读取（下一页可能为空）。"
                     )
-                if not args.include_private:
+                if not args.include_private and not connection.platform:
                     print("评分材料默认隐藏；需要时使用 --include-private。")
             return
         if args.operation == "resolve":

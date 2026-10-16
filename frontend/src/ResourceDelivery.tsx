@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { ComponentSource } from "./ComponentSource";
 import type { ResourcePublication } from "./domain";
 import { useStore } from "./store";
 import * as api from "./api";
@@ -289,21 +288,17 @@ export function ResourceDelivery({
         {!released && (
           <Panel title="代码来源" className="delivery-section">
             <div className="padded">
-              {resource.files ? (
-                <ComponentSource id={resource.id} files={resource.files} />
-              ) : (
-                <Field
-                  label="代码项目 ZIP"
-                  hint="项目应包含 pyproject.toml 及 package.yaml、agent.yaml 或 tools.yaml。"
-                >
-                  <input
-                    type="file"
-                    accept=".zip"
-                    disabled={blocked}
-                    onChange={(e) => void upload(e.target.files?.[0], false)}
-                  />
-                </Field>
-              )}
+              <Field
+                label="代码项目 ZIP"
+                hint="项目应包含 pyproject.toml 及 package.yaml、agent.yaml 或 tools.yaml。"
+              >
+                <input
+                  type="file"
+                  accept=".zip"
+                  disabled={blocked}
+                  onChange={(e) => void upload(e.target.files?.[0], false)}
+                />
+              </Field>
               {codeUpload && (
                 <p>
                   已上传：{codeUpload.name} · {codeUpload.size_bytes} 字节
@@ -324,11 +319,9 @@ export function ResourceDelivery({
               )}
               <Button
                 variant="primary"
-                disabled={blocked || (!resource.files && !codeUpload)}
+                disabled={blocked || !codeUpload}
                 onClick={() => {
-                  const input: api.AuthorInput = resource.files
-                    ? { role, files: resource.files }
-                    : { role, upload_id: codeUpload!.id };
+                  const input: api.AuthorInput = { role, upload_id: codeUpload!.id };
                   void perform(input, (key) => api.publishPackage(input, key));
                 }}
               >

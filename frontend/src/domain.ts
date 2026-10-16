@@ -6,7 +6,6 @@ export type Config = Record<string, any>;
 export const sources = source as unknown as {
   examples: Record<string, Config>;
   configs: Record<string, Config>;
-  templates: Record<string, string>;
   verl: Record<string, Config>;
   plainSchema: Config;
   agents: Record<string, Config>;
@@ -140,7 +139,6 @@ export interface ResourcePublication {
     split: string;
     subset: string;
   };
-  files?: Record<string, string>;
 }
 export function configShapeErrors(c: unknown): string[] {
   const object = (v: any): v is Config =>

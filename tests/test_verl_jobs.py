@@ -247,6 +247,21 @@ class VeRLJobsTests(unittest.TestCase):
         self.assertEqual(env['UENV_CA_CERT'], '/private/ca.crt')
         self.assertNotIn('MODEL_API_KEY', env)
 
+    def test_ray_worker_does_not_inherit_node_pythonpath(self):
+        shadow = self.root / 'old-node-packages'
+        shadow.mkdir()
+        (shadow / 'json.py').write_text("raise RuntimeError('stale node package')\n")
+        inherited = dict(os.environ, PYTHONPATH=str(shadow))
+        with patch.dict(os.environ, inherited, clear=True):
+            self.create()
+        kwargs = self.client.submit_job.call_args.kwargs
+        command = [self.settings['python'], '-c', 'import json; print(json.dumps(True))']
+        stale = subprocess.run(command, env=inherited, cwd=self.root, capture_output=True, text=True)
+        self.assertNotEqual(stale.returncode, 0)
+        actual = subprocess.run(command, env={**inherited, **kwargs['runtime_env']['env_vars']},
+                                cwd=self.root, capture_output=True, text=True, check=True)
+        self.assertEqual(actual.stdout.strip(), 'true')
+
     def test_ray_worker_uses_operator_python_with_spaces_and_shell_characters(self):
         interpreter = self.root / "operator python's environment" / 'python'
         interpreter.parent.mkdir()
