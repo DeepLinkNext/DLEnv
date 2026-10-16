@@ -84,6 +84,17 @@ class IdentityStore:
                 PRIMARY KEY(provider,subject), UNIQUE(provider,user_id));
         """)
 
+        # Additive metadata migration; existing credentials and account IDs stay valid.
+        with self._db:
+            for table, column, definition in (
+                ('tokens', 'name', "TEXT NOT NULL DEFAULT ''"),
+                ('tokens', 'purpose', "TEXT NOT NULL DEFAULT 'legacy'"),
+                ('external_identities', 'login', "TEXT NOT NULL DEFAULT ''"),
+            ):
+                columns = {row[1] for row in self._db.execute(f'PRAGMA table_info({table})')}
+                if column not in columns:
+                    self._db.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')
+
         from .platform_resources import ResourcePolicy
         self.resources = ResourcePolicy(self)
         from .platform_quota import QuotaPolicy
@@ -121,10 +132,11 @@ class IdentityStore:
             if row is not None:
                 if not row['active']:
                     raise IdentityError('ACCOUNT_DISABLED', 403)
+                self._db.execute("UPDATE external_identities SET login=? WHERE provider='github' AND subject=?", (login, str(subject)))
                 return {'user_id': row['id'], 'name': row['name'], 'workspace_id': row['workspace_id']}
             # Never merge by mutable login/email: only the verified GitHub ID.
             account = self._create_user('gh-' + login.lower()[:28] + '-' + str(subject) + '-' + secrets.token_hex(4))
-            self._db.execute('INSERT INTO external_identities VALUES (?,?,?)', ('github', str(subject), account['user_id']))
+            self._db.execute('INSERT INTO external_identities(provider,subject,user_id,login) VALUES (?,?,?,?)', ('github', str(subject), account['user_id'], login))
             return account
 
     def create_workspace(self, name):
@@ -180,10 +192,14 @@ class IdentityStore:
                 self._db.execute("UPDATE tokens SET revoked=1 WHERE user_id=?", (user_id,))
         return {"user_id": user_id, "active": active}
 
-    def issue_token(self, user_id, workspace_id, ttl_seconds=86400):
+    def issue_token(self, user_id, workspace_id, ttl_seconds=86400, *, name="", purpose="api"):
         _identifier(user_id, workspace_id)
         if type(ttl_seconds) is not int or not 60 <= ttl_seconds <= 90 * 86400:
             raise IdentityError("INVALID_TOKEN_LIFETIME")
+        if (not isinstance(name, str) or len(name.strip()) > 64
+                or any(ord(c) < 32 for c in name) or purpose not in {'api', 'browser'}):
+            raise IdentityError('INVALID_TOKEN_METADATA')
+        name = name.strip()
         secret = "uenv_" + secrets.token_urlsafe(48)
         identifier, now = str(uuid4()), int(time.time())
         with self._lock, self._db:
@@ -191,8 +207,8 @@ class IdentityStore:
                 WHERE m.workspace_id=? AND m.user_id=? AND u.active=1""", (workspace_id, user_id)).fetchone()
             if member is None:
                 raise IdentityError("ACTIVE_MEMBERSHIP_REQUIRED", 403)
-            self._db.execute("INSERT INTO tokens VALUES (?,?,?,?,?,?,0)",
-                (identifier, hashlib.sha256(secret.encode()).hexdigest(), user_id, workspace_id, now, now + ttl_seconds))
+            self._db.execute("INSERT INTO tokens(id,digest,user_id,workspace_id,created_at,expires_at,revoked,name,purpose) VALUES (?,?,?,?,?,?,0,?,?)",
+                (identifier, hashlib.sha256(secret.encode()).hexdigest(), user_id, workspace_id, now, now + ttl_seconds, name, purpose))
         return {"token_id": identifier, "token": secret, "expires_at": now + ttl_seconds,
                 "user_id": user_id, "workspace_id": workspace_id}
 
@@ -214,10 +230,39 @@ class IdentityStore:
             row = self._db.execute("""SELECT u.name AS user_name,w.name AS workspace_name,w.personal_owner,t.expires_at
                 FROM users u JOIN workspaces w ON w.id=? JOIN tokens t ON t.id=? WHERE u.id=?""",
                 (principal.workspace_id, principal.token_id, principal.user_id)).fetchone()
-        return {"user_id": principal.user_id, "user_name": row["user_name"],
+            external = self._db.execute("SELECT subject,login FROM external_identities WHERE provider='github' AND user_id=?", (principal.user_id,)).fetchone()
+        profile = None
+        if external is not None:
+            login = external['login']
+            # Old generated names retained only the first 28 login characters.
+            # Recover only an untruncated value; a later OAuth login refreshes it.
+            if not login:
+                old = re.fullmatch(r'gh-([a-z0-9-]{1,27})-' + re.escape(external['subject']) + r'-[0-9a-f]{8}', row['user_name'])
+                login = old[1] if old else ''
+            profile = {'login': login, 'avatar_url': 'https://avatars.githubusercontent.com/u/' + external['subject'] + '?s=96'}
+        return {"user_id": principal.user_id, "user_name": row["user_name"], "github": profile,
                 "workspace_id": principal.workspace_id, "workspace_name": row["workspace_name"],
                 "personal": row["personal_owner"] is not None, "role": principal.role,
                 "token_id": principal.token_id, "expires_at": row["expires_at"]}
+
+    def personal_tokens(self, principal, *, offset=0, limit=20):
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+            raise IdentityError('INVALID_PAGE')
+        with self._lock:
+            where = "user_id=? AND workspace_id=? AND purpose!='browser' AND id!=? AND revoked=0"
+            args = (principal.user_id, principal.workspace_id, principal.token_id)
+            rows = self._db.execute(f"SELECT id,name,purpose,created_at,expires_at FROM tokens WHERE {where} ORDER BY created_at DESC,id LIMIT ? OFFSET ?", (*args, limit, offset)).fetchall()
+            total = self._db.execute(f"SELECT count(*) FROM tokens WHERE {where}", args).fetchone()[0]
+        return {'items': [dict(row) for row in rows], 'total': total}
+
+    def revoke_personal_token(self, principal, identifier):
+        _identifier(identifier)
+        with self._lock, self._db:
+            row = self._db.execute("SELECT 1 FROM tokens WHERE id=? AND user_id=? AND workspace_id=? AND purpose!='browser' AND id!=?",
+                (identifier, principal.user_id, principal.workspace_id, principal.token_id)).fetchone()
+            if row is None:
+                raise IdentityError('TOKEN_NOT_FOUND', 404)
+            return self.revoke_token(identifier, user_id=principal.user_id)
 
     def revoke_token(self, identifier, *, user_id=None):
         _identifier(identifier, *([user_id] if user_id is not None else []))

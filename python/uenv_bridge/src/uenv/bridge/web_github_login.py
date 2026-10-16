@@ -126,7 +126,7 @@ class GitHubLogin:
                 raise IdentityError('INVALID_GITHUB_IDENTITY')
             store = self.get_store()
             account = store.github_account(profile.get('id'), profile.get('login'))
-            issued = store.issue_token(account['user_id'], account['workspace_id'])
+            issued = store.issue_token(account['user_id'], account['workspace_id'], purpose='browser')
         except (IdentityError, ClientError, TimeoutError, ValueError, KeyError) as error:
             # Exception messages/provider bodies may contain credentials or codes.
             logging.getLogger(__name__).warning('GitHub login failed: stage=%s category=%s', stage, type(error).__name__)

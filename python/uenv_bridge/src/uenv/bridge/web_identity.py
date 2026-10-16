@@ -3,6 +3,7 @@ from aiohttp import web
 from .platform_identity import IdentityError
 
 SESSION_COOKIE = '__Host-uenv_session'
+IDENTITY_PATHS = frozenset({'/api/identity', '/api/session/revoke', '/api/session/token', '/api/session/tokens', '/api/session/tokens/revoke'})
 
 
 def bearer(request):
@@ -44,10 +45,24 @@ def install_identity_routes(app, get_store, require_operator):
         return response
 
     async def personal_token(request):
-        await body(request, ())
+        value = await body(request, (), ('name',))
         current = store()
         principal = current.authenticate(bearer(request))
-        return web.json_response(current.issue_token(principal.user_id, principal.workspace_id, 30 * 86400), status=201)
+        return web.json_response(current.issue_token(principal.user_id, principal.workspace_id, 30 * 86400, name=value.get("name", "CLI")), status=201)
+
+    async def personal_tokens(request):
+        if set(request.query) - {'offset', 'limit'} or len(request.query) != len(set(request.query)):
+            raise IdentityError('INVALID_PAGE')
+        current = store()
+        principal = current.authenticate(bearer(request))
+        return web.json_response(current.personal_tokens(principal,
+            offset=int(request.query.get('offset', 0)), limit=int(request.query.get('limit', 20))))
+
+    async def revoke_personal_token(request):
+        value = await body(request, ('token_id',))
+        current = store()
+        principal = current.authenticate(bearer(request))
+        return web.json_response(current.revoke_personal_token(principal, value['token_id']))
 
     async def users(request):
         require_operator(request)
@@ -89,6 +104,8 @@ def install_identity_routes(app, get_store, require_operator):
     app.router.add_get("/api/identity", identity)
     app.router.add_post("/api/session/revoke", revoke_session)
     app.router.add_post("/api/session/token", personal_token)
+    app.router.add_get("/api/session/tokens", personal_tokens)
+    app.router.add_post("/api/session/tokens/revoke", revoke_personal_token)
     app.router.add_post("/api/platform/users", users)
     app.router.add_post("/api/platform/workspaces", workspaces)
     app.router.add_post("/api/platform/members", members)

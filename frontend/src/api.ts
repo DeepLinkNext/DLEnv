@@ -252,7 +252,7 @@ async function request(
     // Do not echo an arbitrary upstream response (HTML, server paths or secrets).
     throw new ApiError(
       response.status === 401
-        ? "请在工作空间设置中登录；凭据可能已过期或被撤销。"
+        ? "请重新登录；凭据可能已过期或被撤销。"
         : response.status === 403
         ? "当前账号无权执行此操作，或此功能尚未向该工作空间开放。"
         : `后端请求失败（HTTP ${response.status}）。请检查连接与服务配置。`,
@@ -1247,6 +1247,7 @@ export interface Capabilities {
   authorization_required: boolean;
 }
 export interface PlatformIdentity {
+  github?: { login: string; avatar_url: string } | null;
   user_id: string;
   user_name: string;
   workspace_id: string;
@@ -1260,7 +1261,10 @@ export async function getIdentity(signal?: AbortSignal): Promise<PlatformIdentit
   const v = object(await request("/identity", signal));
   const role = text(v.role);
   if (!["reader", "member", "admin"].includes(role)) return invalid();
-  return { user_id: text(v.user_id), user_name: text(v.user_name),
+  const github = v.github ? object(v.github) : null;
+  const avatar = github ? text(github.avatar_url) : "";
+  if (github && !/^https:\/\/avatars\.githubusercontent\.com\/u\/[0-9]+\?s=96$/.test(avatar)) return invalid();
+  return { github: github ? {login: text(github.login, true), avatar_url: avatar} : null, user_id: text(v.user_id), user_name: text(v.user_name),
     workspace_id: text(v.workspace_id), workspace_name: text(v.workspace_name),
     role: role as PlatformIdentity["role"], personal: boolean(v.personal),
     token_id: text(v.token_id), expires_at: integer(v.expires_at) };
@@ -1269,9 +1273,24 @@ export async function revokeSession(): Promise<void> {
   const v = object(await request("/session/revoke", undefined, {}));
   if (v.revoked !== true) invalid();
 }
-export async function createPersonalToken(): Promise<{token: string; expires_at: number}> {
-  const v = object(await request('/session/token', undefined, {}));
-  return {token: text(v.token), expires_at: integer(v.expires_at)};
+export interface PersonalToken {
+  id: string; name: string; purpose: string; created_at: number; expires_at: number;
+}
+export async function createPersonalToken(name = "CLI"): Promise<{token_id: string; token: string; expires_at: number}> {
+  const v = object(await request('/session/token', undefined, {name}));
+  return {token_id: text(v.token_id), token: text(v.token), expires_at: integer(v.expires_at)};
+}
+export async function listPersonalTokens(offset = 0, signal?: AbortSignal): Promise<{items: PersonalToken[]; total: number}> {
+  const v = object(await request(`/session/tokens?offset=${offset}&limit=20`, signal));
+  if (!Array.isArray(v.items)) return invalid();
+  return {total: integer(v.total), items: v.items.map(raw => {
+    const item = object(raw);
+    return {id: text(item.id), name: text(item.name, true), purpose: text(item.purpose), created_at: integer(item.created_at), expires_at: integer(item.expires_at)};
+  })};
+}
+export async function revokePersonalToken(token_id: string): Promise<void> {
+  const v = object(await request('/session/tokens/revoke', undefined, {token_id}));
+  if (v.revoked !== true) invalid();
 }
 export interface UploadedFile {
   id: string;

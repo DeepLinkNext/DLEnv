@@ -33,6 +33,7 @@ from .platform_identity import IdentityError, IdentityStore
 from .web_access import PRINCIPAL, authorize_route, owned_run, stored_result, can_manage_run
 from .web_identity import bearer, install_identity_routes, SESSION_COOKIE
 from .web_github_login import GitHubLogin, AUTH_PATHS
+from .web_identity import IDENTITY_PATHS
 from .web_hub_access import scope_query, require_resource, install_resource_routes
 
 
@@ -253,7 +254,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             if worker_model_request:
                 model_sessions.authorize_worker(request)
             if platform_mode and request.path.startswith("/api/") and not worker_model_request and not public_login:
-                identity_paths = {"/api/identity", "/api/session/revoke", "/api/session/token"}
+                identity_paths = IDENTITY_PATHS
                 if request.path not in identity_paths and not (request.path == "/api/capabilities" and not request.headers.getall("Authorization", []) and not cookie_auth):
                     supplied = request.headers.getall("Authorization", [])
                     operator = len(supplied) == 1 and hmac.compare_digest(supplied[0], "Bearer " + _management_token(console_settings))
@@ -267,7 +268,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                             request[PRINCIPAL] = principal
                             authorize_route(request, principal)
             query_posts = {"/api/datasets/resolve", "/api/datasets/samples", "/api/packages/resolve", "/api/packages/source", "/api/runs/validate", "/api/trajectory"}
-            if not worker_model_request and PRINCIPAL not in request and console_settings is not None and request.method not in {"GET", "HEAD", "OPTIONS"} and request.path.startswith("/api/") and request.path not in query_posts and request.path not in {"/api/identity", "/api/session/revoke", "/api/session/token"}:
+            if not worker_model_request and PRINCIPAL not in request and console_settings is not None and request.method not in {"GET", "HEAD", "OPTIONS"} and request.path.startswith("/api/") and request.path not in query_posts and request.path not in IDENTITY_PATHS:
                 require_management(request)
             response = await handler(request)
         except IdentityError as error:

@@ -11,7 +11,7 @@ export const taskFiles: Record<Purpose, string> = {
   training: "train.yaml",
 };
 
-function CopyCommand({ command }: { command: string }) {
+export function CopyCommand({ command }: { command: string }) {
   const [copiedCommand, setCopiedCommand] = useState("");
   const copied = copiedCommand === command;
   const [error, setError] = useState("");
