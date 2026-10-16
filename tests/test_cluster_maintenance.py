@@ -34,7 +34,7 @@ class MaintenanceTests(unittest.TestCase):
         from contextlib import ExitStack
         result_release=kwargs.pop('result_release',None);previous_release=kwargs.pop('previous_release','previous')
         with ExitStack() as stack:
-            for name,value in [('connection',lambda n,*a,**k:nullcontext(clients[n.name])),('installed_configuration',lambda c,n:deepcopy(observed[n.name])),('host_inventory',lambda *a:{}),('installed_maintenance_identity',lambda c,n:{'roles':sorted(n.roles),'previous_release':previous_release,'tls':{r:{name:owner.file_digest(state/'certificates'/n.name/r/name) for name in ('ca.crt','certificate.pem')} for r in n.roles}}),('check_hosts',lambda *a:None),('stage_path',lambda *a:'/owned/stage'),('pack_release',lambda *a:None),('upload_node',lambda *a:None),('prepared_program_access',lambda *a,**k:{'apply':k['apply']}),('prepared_maintenance_phases',lambda *a:['worker','complete']),('maintenance_auth_check',lambda *a:{'verified':True}),('report_workers',lambda *a:{'ready':['worker-1']}),('installed_node',lambda *a:{'step':'complete','release':(result_release or owner.file_digest(source/'SHA256SUMS')),'configs':effective_configs(cluster,owner.selected_maintenance_node(cluster,['worker-1'])),'report':{'verified_worker':{'worker_id':effective_configs(cluster,owner.selected_maintenance_node(cluster,['worker-1']))['worker']['worker_id'],'endpoint':effective_configs(cluster,owner.selected_maintenance_node(cluster,['worker-1']))['worker']['endpoint']}}})]:
+            for name,value in [('connection',lambda n,*a,**k:nullcontext(clients[n.name])),('installed_configuration',lambda c,n:deepcopy(observed[n.name])),('host_inventory',lambda *a:{}),('installed_maintenance_identity',lambda c,n:{'roles':sorted(n.roles),'previous_release':previous_release,'tls':{r:{name:owner.file_digest(state/'certificates'/n.name/r/name) for name in ('ca.crt','certificate.pem')} for r in n.roles}}),('check_hosts',lambda *a:None),('stage_path',lambda *a:'/owned/stage'),('pack_release',lambda *a:None),('upload_node',lambda *a:None),('prepared_program_access',lambda *a,**k:{'apply':k['apply'],'phase':k.get('phase')}),('prepared_maintenance_phases',lambda *a:['worker','complete']),('maintenance_auth_check',lambda *a:{'verified':True}),('report_workers',lambda *a:{'ready':['worker-1']}),('installed_node',lambda *a:{'step':'complete','release':(result_release or owner.file_digest(source/'SHA256SUMS')),'configs':effective_configs(cluster,owner.selected_maintenance_node(cluster,['worker-1'])),'report':{'verified_worker':{'worker_id':effective_configs(cluster,owner.selected_maintenance_node(cluster,['worker-1']))['worker']['worker_id'],'endpoint':effective_configs(cluster,owner.selected_maintenance_node(cluster,['worker-1']))['worker']['endpoint']}}})]:
                 stack.enter_context(patch.object(owner,name,side_effect=value))
             return owner.maintain_cluster_node(cluster,source,state,action=kwargs.pop('action','upgrade'),nodes=['worker-1'],**kwargs)
 
@@ -50,8 +50,50 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(result['program_access_check']['apply'])
         self.assertTrue(result['program_access']['apply'])
         commands=[x.args[0] for x in clients['worker-1'].run.call_args_list]
-        self.assertEqual([x[x.index('--phase')+1] for x in commands],['worker','complete'])
+        self.assertEqual(commands,[])
+        self.assertEqual(result['pending_phases'],['worker','complete'])
         self.assertEqual(result['previous_release'],'previous')
+
+    def test_management_phase_transports_current_owner_and_calls_node_execute(self):
+        import json
+        c,s,d,clients,observed=self.fixture()
+        target=owner.selected_maintenance_node(c,['worker-1'])
+        client=Mock();client.run.return_value='{}'
+        owner.prepared_program_access(client,target,'a'*64,apply=True,phase='worker')
+        call=client.run.call_args
+        request=json.loads(call.kwargs['input'])
+        self.assertEqual(request['phase'],'worker')
+        self.assertTrue(request['apply'])
+        for name,value in request['owners'].items():
+            self.assertEqual(value['source'],(owner.ROOT/'deploy/installer'/ (name+'.py')).read_text())
+        script=call.args[0][4]
+        self.assertIn('node.execute(args)',script)
+        self.assertIn("action='install'",script)
+        self.assertTrue(call.kwargs['root'])
+        with self.assertRaises(ValueError):owner.prepared_program_access(client,target,'a'*64,phase='worker')
+
+    def test_complete_transport_emits_one_receipt_and_preserves_node_report(self):
+        import json,hashlib,subprocess,sys
+        from types import SimpleNamespace
+        home=self.folder/'transport-home';release=home/'releases'/'candidate'
+        release.mkdir(parents=True);(home/'current').symlink_to(release,target_is_directory=True)
+        state={'home':str(home),'format':1,'current_step':'prepared','active':{'release':str(release)},'settings':{'name':'test','roles':['server']}}
+        (home/'deployment-state.json').write_text(json.dumps(state))
+        client=Mock();client.run.return_value='{}'
+        target=SimpleNamespace(install_dir=str(home))
+        owner.prepared_program_access(client,target,'a'*64,apply=True,phase='complete')
+        call=client.run.call_args;request=json.loads(call.kwargs['input'])
+        sources={
+            'release':"def file_digest(path):return 'a'*64\n",
+            'node':"from pathlib import Path\nimport json\ndef safe_home(path):return path\ndef read(path):return json.loads(path.read_text())\ndef check_units(state):pass\ndef check_configuration(state):pass\ndef roles_for(settings):return settings['roles']\ndef execute(args):\n assert args.phase=='complete' and args.cluster_node\n print(json.dumps({'services':'passed','roles':['server']}))\n",
+        }
+        request['owners']={name:{'source':source,'sha256':hashlib.sha256(source.encode()).hexdigest()} for name,source in sources.items()}
+        result=subprocess.run([sys.executable,'-c',call.args[0][4],str(home)],input=json.dumps(request),text=True,capture_output=True,check=True)
+        receipt=json.loads(result.stdout)
+        self.assertEqual(receipt['report'],{'services':'passed','roles':['server']})
+        self.assertEqual(receipt['phase'],'complete')
+        self.assertEqual(receipt['owner_sha256'],{name:value['sha256'] for name,value in request['owners'].items()})
+        self.assertEqual(len(result.stdout.splitlines()),1)
 
     def test_prepared_resume_plan_does_not_apply_program_access(self):
         import json

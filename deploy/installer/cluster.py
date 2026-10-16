@@ -627,8 +627,10 @@ print(json.dumps(result))
                                  input=json.dumps(request), root=True))
 
 
-def prepared_program_access(client, target, candidate, *, apply=False):
+def prepared_program_access(client, target, candidate, *, apply=False, phase=None):
     """Run the management source's verified access owners without changing the release."""
+    if phase is not None and (phase not in {'server','worker','complete'} or not apply):
+        raise ValueError('Invalid prepared maintenance phase')
     owners={}
     for name in ('release','node'):
         data=(ROOT/'deploy/installer'/f'{name}.py').read_bytes()
@@ -651,12 +653,25 @@ if state.get('home')!=str(home) or state.get('format')!=1 or state.get('current_
 node.check_units(state);node.check_configuration(state)
 active=state['active']
 if (home/'current').resolve()!=Path(active['release']):raise ValueError('Prepared access current identity differs')
+if release.file_digest(Path(active['release'])/'SHA256SUMS')!=request['candidate']:raise ValueError('Prepared phase candidate differs')
+if request['phase'] is not None:
+ from types import SimpleNamespace
+ args=SimpleNamespace(mode=None,bundle=Path(active['release']),prefix=home,name=state['settings']['name'],
+  roles=','.join(node.roles_for(state['settings'])),cluster_node=True,phase=request['phase'],
+  action='install',plan=False,yes=True,hub_endpoint='',json=False)
+ import io
+ from contextlib import redirect_stdout
+ output=io.StringIO()
+ with redirect_stdout(output):node.execute(args)
+ report=json.loads(output.getvalue()) if output.getvalue().strip() else None
+ print(json.dumps({'phase':request['phase'],'report':report,'owner_sha256':{k:v['sha256'] for k,v in request['owners'].items()}}))
+ sys.exit(0)
 program=release.prepare_program_access(Path(active['release']),request['candidate'],apply=request['apply'])
 generation=node.prepare_generation_access(home,Path(active['generation']),state['configuration_hashes'],apply=request['apply'])
 print(json.dumps({'program':program,'generation':generation,'owner_sha256':{k:v['sha256'] for k,v in request['owners'].items()}}))
 """
     return json.loads(client.run([target.install_dir+'/current/venv/bin/python','-I','-B','-c',script,target.install_dir],
-        input=json.dumps({'owners':owners,'candidate':candidate,'apply':apply}),root=True))
+        input=json.dumps({'owners':owners,'candidate':candidate,'apply':apply,'phase':phase}),root=True,timeout=None))
 
 
 def prepared_maintenance_phases(client, target, stage, candidate):
@@ -784,7 +799,10 @@ def maintain_cluster_node(cluster, source, state_dir, *, action, nodes, interact
             if action=='upgrade':
                 for role in (phases if resuming else ('server','worker','complete')):
                     if role!='complete' and role not in target.roles:continue
-                    clients[target.name].run(node_command(target,stage,cluster,phase=role),root=True,timeout=None)
+                    if resuming:
+                        prepared_program_access(clients[target.name],target,candidate,apply=True,phase=role)
+                    else:
+                        clients[target.name].run(node_command(target,stage,cluster,phase=role),root=True,timeout=None)
             current=installed_node(clients[target.name],target)
             if current.get('step')!='complete' or current.get('health_error'):
                 raise ValueError('Maintained node failed its installed health checks')

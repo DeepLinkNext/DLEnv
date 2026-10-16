@@ -733,7 +733,9 @@ def prepare_worker(home, release, generation, settings):
     slice_arguments = []
     if settings.get("systemd_slice") is not None:
         slice_arguments = ["--slice", systemd_slice(settings["systemd_slice"])]
-    auth_arguments = ["--setenv=" + key + "=" + value for key, value in registry_environment(settings).items()]
+    role_env = role_environment(home, {"settings": settings, "active": {"generation": str(generation)}}, "worker")
+    probe_names = {*registry_environment(settings), "UENV_CA_CERT", "UENV_SERVICE_AUTH_FILE"}
+    auth_arguments = ["--setenv=" + key + "=" + role_env[key] for key in sorted(probe_names) if key in role_env]
     try:
         probe = run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit", probe_unit,
             *slice_arguments, *auth_arguments,
