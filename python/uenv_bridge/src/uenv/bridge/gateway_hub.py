@@ -18,6 +18,12 @@ class GatewayHubClient(HubClient):
         super().__init__(gateway.origin)
         self.gateway, self.view = gateway, view
 
+    def preview_samples(self, dataset, *, offset=0, limit=20):
+        """Read Web's task-only projection, not private execution samples."""
+        query = {'dataset': dataset, 'offset': offset, 'limit': limit}
+        self._registry.validate('HubSampleQuery', query)
+        return self.gateway.request('/datasets/samples', query)
+
     def _open(self, method, path, body=None, headers=None, *, timeout=None):
         if (method == 'PUT' and path.startswith('/files/')) or (method == 'POST' and path == '/files/read'):
             response = self.gateway._open('/hub' + path, body, raw=True, method=method,

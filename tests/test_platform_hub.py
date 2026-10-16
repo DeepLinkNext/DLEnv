@@ -138,3 +138,31 @@ class HubHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status,400)
         response = await self.http.get('/api/datasets/catalog',headers={})
         self.assertEqual(response.status,401)
+
+    async def test_cli_preview_uses_web_projection_and_public_input_permission(self):
+        import asyncio, json, io
+        from contextlib import redirect_stdout, redirect_stderr
+        from unittest.mock import patch
+        from uenv.bridge.commands import main
+        from uenv.bridge.management_gateway import GatewayError
+        await self.assign(visibility='public')
+        await self.assign('data', visibility='public')
+        profile = self.root/'preview-client.yaml'; token = self.root/'preview.token'
+        token.write_text(self.token); token.chmod(0o600)
+        profile.write_text(json.dumps({'platform':str(self.http.make_url('/')).rstrip('/'),'token_file':str(token)}))
+        args = ['--config', str(profile), 'data', 'preview', self.dataset['id'],
+                '--revision', self.dataset['revision'], '--split', 'test', '--limit', '1', '--json']
+        with patch('uenv.sdk.hub.HubClient._open', side_effect=AssertionError('direct Hub forbidden')):
+            with self.assertRaises(GatewayError) as denied:
+                await asyncio.to_thread(main, args)
+            self.assertEqual(denied.exception.status, 404)
+            self.hub.samples.assert_not_called()
+            await self.assign('data', visibility='public', public_inputs=True)
+            with redirect_stdout(io.StringIO()) as out:
+                await asyncio.to_thread(main, args)
+            self.assertEqual(json.loads(out.getvalue()), {'task':{'sample_id':'one'}})
+            self.assertNotIn('hidden', out.getvalue())
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as invalid:
+                await asyncio.to_thread(main, args + ['--include-private'])
+            self.assertEqual(invalid.exception.code, 2)
+            self.assertEqual(self.hub.samples.call_count, 1)
