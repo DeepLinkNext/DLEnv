@@ -211,7 +211,7 @@ export function DatasetBrowser({
         description="按数据名称浏览；每个发布版本固定样本内容和代码包。"
         actions={
           <>
-            <PublicationGuide />
+            <PublicationGuide role="dataset" />
             {capabilities?.publication && <Button onClick={onImportCode}>导入代码包</Button>}
             {capabilities?.publication && <Button variant="primary" onClick={onImportData}>导入数据文件</Button>}
             <Button disabled={loading} onClick={() => refresh((v) => v + 1)}>

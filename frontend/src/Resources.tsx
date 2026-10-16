@@ -124,7 +124,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
         actions={
           <>
             <Button onClick={() => refresh((n) => n + 1)}>刷新</Button>
-            <PublicationGuide />
+            <PublicationGuide role={role} />
             {capabilities?.publication && <Button onClick={() => setUpload(true)}>上传代码项目</Button>}
           </>
         }

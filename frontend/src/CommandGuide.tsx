@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Check, Copy, ExternalLink } from "lucide-react";
-import { createRequestId, type DatasetRef } from "./api";
+import { createRequestId, type DatasetRef, type PackageRole } from "./api";
 import { Purpose, DOCS_URL } from "./domain";
 import { Button, Modal, Notice, Tabs, PageHead, Panel } from "./ui";
 import { useStore } from "./store";
@@ -81,26 +81,36 @@ export function CommandGuide({ initialPurpose = "evaluation", dataset }: {
   </div>;
 }
 
-export function PublicationGuide() {
+export function PublicationGuide({ role }: { role: PackageRole }) {
   const [open, setOpen] = useState(false);
   const { capabilities } = useStore();
   if (!capabilities?.environment_publication) return null;
+  const publication = {
+    dataset: { label: "环境", directory: "my-environment", declaration: "package.yaml 和 dataset.yaml", chapter: "custom-dataset" },
+    agent: { label: "智能体", directory: "my-agent", declaration: "agent.yaml", chapter: "custom-agent" },
+    tools: { label: "工具", directory: "my-tools", declaration: "tools.yaml", chapter: "custom-tool" },
+  }[role];
+  const dataset = role === "dataset";
   return <>
-    <Button onClick={() => setOpen(true)}>通过 CLI 发布环境</Button>
-    {open && <Modal title="发布自定义环境" onClose={() => setOpen(false)} wide>
+    <Button onClick={() => setOpen(true)}>通过 CLI 发布{publication.label}</Button>
+    {open && <Modal title={`发布自定义${publication.label}`} onClose={() => setOpen(false)} wide>
       <section className="command-guide">
-        <div><a className="btn" href={`${DOCS_URL}?page=custom-dataset`} target="_blank" rel="noopener noreferrer"><ExternalLink size={16} />查看环境接入与发布手册</a></div>
+        <div><a className="btn" href={`${DOCS_URL}?page=${publication.chapter}`} target="_blank" rel="noopener noreferrer"><ExternalLink size={16} />查看{publication.label}{dataset ? "接入" : "开发"}与发布手册</a></div>
         <h3>1. 登录并查看当前空间命名空间</h3>
         <CopyCommand command={`uenv login --url ${location.origin}`} />
         <CopyCommand command="uenv hub namespace" />
-        <p>将返回的前缀用于代码包声明和 dataset.yaml 中的实际 ID，然后按手册准备环境代码与数据。</p>
+        <p>将返回的前缀用于 {publication.declaration} 中的实际 ID，然后按手册准备{publication.label}{dataset ? "代码与数据" : "代码"}。</p>
         <h3>2. 在本机构建并发布代码包</h3>
-        <CopyCommand command="uenv package publish ./my-environment --output component.json" />
-        <h3>3. 准备固定数据，再发布</h3>
-        <CopyCommand command="uenv data prepare ./my-data --package component.json --output ./prepared-data" />
-        <CopyCommand command="uenv data publish ./prepared-data --prepared --package component.json" />
-        <Notice>在本机构建并发布，发布后默认仅当前空间可见。使用容器镜像时需指定镜像摘要，并确认当前空间已有镜像仓库访问权限。</Notice>
-        <p>发布结果可在“我的环境”查看；需要重试时，复用已保存的 component.json 和 prepared-data。使用 uenv hub visibility --help 查看公开版本的命令。</p>
+        <CopyCommand command={`uenv package publish ./${publication.directory} --output component.json`} />
+        {dataset && <>
+          <h3>3. 准备固定数据，再发布</h3>
+          <CopyCommand command="uenv data prepare ./my-data --package component.json --output ./prepared-data" />
+          <CopyCommand command="uenv data publish ./prepared-data --prepared --package component.json" />
+        </>}
+        <Notice>在本机构建并发布，发布后默认仅当前空间可见。{dataset && "使用容器镜像时需指定镜像摘要，并确认当前空间已有镜像仓库访问权限。"}</Notice>
+        {dataset
+          ? <p>发布结果可在“我的环境”查看；需要重试时，复用已保存的 component.json 和 prepared-data。使用 uenv hub visibility --help 查看公开版本的命令。</p>
+          : <p>发布结果可在当前页面查看；在任务 YAML 的 {role === "agent" ? "agent" : "tools"} 中选择已发布的{publication.label}。使用 uenv hub visibility --help 查看公开版本的命令。</p>}
       </section>
     </Modal>}
   </>;
