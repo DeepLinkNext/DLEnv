@@ -24,7 +24,6 @@ import { createRoot } from "react-dom/client";
 import { Cluster } from "./Cluster";
 import { go, DOCS_URL } from "./domain";
 import {
-  ComponentEditor,
   ComponentCatalog,
   DatasetDetail,
   Datasets,
@@ -98,6 +97,10 @@ function App() {
     return () => window.removeEventListener("keydown", handler);
   }, []);
   useEffect(() => {
+    if (["/datasets/new", "/agents/new", "/tools/new"].includes(route.split("?")[0])) {
+      location.replace(`#/${route.split("/")[1]}`);
+      return;
+    }
     if (route.split("?")[0] === "/help") {
       location.replace(DOCS_URL);
       return;
@@ -108,7 +111,7 @@ function App() {
     ) {
       const kind = new URLSearchParams(route.split("?")[1]).get("kind");
       location.replace(
-        `#/${kind === "tool" ? "tools" : "agents"}${route.split("?")[0].endsWith("/new") ? "/new" : ""}`,
+        `#/${kind === "tool" ? "tools" : "agents"}`,
       );
     }
     if (route.split("?")[0] === "/overview" || route === "/")
@@ -173,27 +176,13 @@ function App() {
         <Runs key={route} />
       );
   else if (page === "datasets")
-    view =
-      parts[1] === "new" ? (
-        <ComponentEditor key={route} scope="dataset" />
-      ) : parts[1] ? (
-        <DatasetDetail key={route} id={parts[1]} />
-      ) : (
-        <Datasets key={route} />
-      );
+    view = parts[1] && parts[1] !== "new" ? (
+      <DatasetDetail key={route} id={parts[1]} />
+    ) : (
+      <Datasets key={route} />
+    );
   else if (page === "agents" || page === "tools")
-    view =
-      parts[1] === "new" ? (
-        <ComponentEditor
-          key={route}
-          scope={page === "agents" ? "agent" : "tool"}
-        />
-      ) : (
-        <ComponentCatalog
-          key={route}
-          kind={page === "agents" ? "agent" : "tool"}
-        />
-      );
+    view = <ComponentCatalog key={route} kind={page === "agents" ? "agent" : "tool"} />;
   else if (page === "training" || page === "components" || page === "overview")
     view = null;
   else if (page === "cluster") view = canViewCluster ? <Cluster key={route} /> : (

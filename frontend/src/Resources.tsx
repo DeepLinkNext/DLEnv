@@ -1,16 +1,7 @@
 import { PublicationGuide } from "./CommandGuide";
 import { HubViewTabs } from "./HubView";
 import { DatasetBrowser } from "./DatasetBrowser";
-import { useEffect, useRef, useState } from "react";
-import { parse, stringify } from "yaml";
-import {
-  ArrowLeft,
-  Download,
-  FileText,
-  Plus,
-  Save,
-  Upload,
-} from "lucide-react";
+import { useEffect, useState } from "react";
 import * as api from "./api";
 import { ComponentSource } from "./ComponentSource";
 import {
@@ -18,12 +9,11 @@ import {
   OperationStatus,
   useOperation,
 } from "./ResourceDelivery";
-import { download, go, number, sources, DOCS_URL } from "./domain";
+import { number } from "./domain";
 import type { ResourcePublication } from "./domain";
 import { useStore } from "./store";
 import {
   Button,
-  ConfigEditor,
   Empty,
   Field,
   Modal,
@@ -136,16 +126,6 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
             <Button onClick={() => refresh((n) => n + 1)}>刷新</Button>
             <PublicationGuide />
             {capabilities?.publication && <Button onClick={() => setUpload(true)}>上传代码项目</Button>}
-            <Button
-              variant="primary"
-              onClick={() =>
-                go(
-                  role === "agent" ? "/agents/new" : "/tools/new",
-                )
-              }
-            >
-              从 SDK 模板开发
-            </Button>
           </>
         }
       />
@@ -339,283 +319,6 @@ function PackageSheet({
         />
       )}
     </Modal>
-  );
-}
-
-function templateFiles(
-  scope: ResourcePublication["kind"],
-): Record<string, string> {
-  const name =
-    scope === "dataset"
-      ? "tutorial_qa/code_package"
-      : scope === "agent"
-        ? "tutorial_agent"
-        : "tutorial_tools";
-  const prefix = "examples/" + name + "/";
-  const result: Record<string, string> = {};
-  for (const [path, content] of Object.entries(sources.templates))
-    if (path.startsWith(prefix) && typeof content === "string")
-      result[path.slice(prefix.length)] = content;
-  return result;
-}
-export function ComponentEditor({
-  scope,
-}: {
-  scope: "dataset" | "agent" | "tool";
-}) {
-  const { notify, capabilities } = useStore();
-  const key = "uenv-author-draft-" + scope;
-  const [files, setFiles] = useState<Record<string, string>>(() => {
-    try {
-      const saved: unknown = JSON.parse(localStorage.getItem(key) || "null");
-      if (
-        saved &&
-        typeof saved === "object" &&
-        !Array.isArray(saved) &&
-        Object.values(saved).every((v) => typeof v === "string")
-      )
-        return saved as Record<string, string>;
-    } catch {
-      /* Retain the SDK template when a local draft is malformed. */
-    }
-    return templateFiles(scope);
-  });
-  const [file, setFile] = useState(""),
-    [view, setView] = useState("code"),
-    [error, setError] = useState(""),
-    [delivery, setDelivery] = useState<ResourcePublication>(),
-    [validationId, setValidationId] = useState(""),
-    [busy, setBusy] = useState(false),
-    [newFile, setNewFile] = useState("");
-  const { operation, error: opError, refresh } = useOperation(validationId);
-  const pending = useRef<{ input: string; id: string }>();
-  const current =
-    files[file] !== undefined ? file : Object.keys(files)[0] || "";
-  const blocked = busy || operation?.state === "running";
-  const role: api.PackageRole = scope === "tool" ? "tools" : scope;
-  const save = () => {
-    localStorage.setItem(key, JSON.stringify(files));
-    notify("代码草稿已保存到当前浏览器。");
-  };
-  let declaration: api.JsonObject | undefined;
-  try {
-    const value = parse(files[current] || "");
-    if (value && typeof value === "object" && !Array.isArray(value))
-      declaration = value;
-  } catch {
-    /* Raw editing is allowed; backend validation is final. */
-  }
-  return (
-    <>
-      <button
-        className="back"
-        onClick={() =>
-          go(
-            scope === "dataset"
-              ? "/datasets"
-              : scope === "agent"
-                ? "/agents"
-                : "/tools",
-          )
-        }
-      >
-        <ArrowLeft size={15} />
-        返回资源目录
-      </button>
-      <PageHead
-        title={`${roleName[role]}开发`}
-        description="从示例模板创建组件，编辑代码并发布供任务使用。"
-        actions={
-          <>
-            <Button onClick={save}>
-              <Save size={15} />
-              保存草稿
-            </Button>
-            {capabilities?.publication && <Button
-              disabled={blocked}
-              onClick={async () => {
-                if (blocked) return;
-                setBusy(true);
-                setError("");
-                const input = { role, files },
-                  encoded = JSON.stringify(input);
-                if (pending.current?.input !== encoded)
-                  pending.current = { input: encoded, id: api.createRequestId() };
-                const id = pending.current.id;
-                try {
-                  await api.publishPackage(input, id, true);
-                  setValidationId(id);
-                  refresh();
-                } catch (e) {
-                  setError(message(e));
-                  setValidationId(id);
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
-              构建与校验声明
-            </Button>}
-            {capabilities?.publication && <Button
-              variant="primary"
-              disabled={blocked}
-              onClick={() => {
-                try {
-                  const name =
-                    scope === "dataset"
-                      ? "package.yaml"
-                      : scope === "agent"
-                        ? "agent.yaml"
-                        : "tools.yaml";
-                  const value = parse(files[name] || "");
-                  if (
-                    typeof value?.id !== "string" ||
-                    typeof value?.version !== "string"
-                  )
-                    throw Error("声明中需要有效的 id 和 version。");
-                  save();
-                  setDelivery({
-                    kind: scope,
-                    id: value.id,
-                    version: value.version,
-                    files: structuredClone(files),
-                  });
-                } catch (e) {
-                  setError(message(e));
-                }
-              }}
-            >
-              <Upload size={15} />
-              发布组件
-            </Button>}
-            {!capabilities?.publication && <PublicationGuide />}
-          </>
-        }
-      />
-      <Notice>
-        {capabilities?.publication ? "发布后可在运行页配置任务，检查组件效果。" : "代码草稿保存在当前浏览器。将项目文件保存到本机后，可按 CLI 发布指引构建和发布。"}
-      </Notice>
-      {error && <Notice tone="red">{error}</Notice>}
-      <div className="editor-layout">
-        <Panel className="file-tree" title="项目文件">
-          {Object.keys(files)
-            .sort()
-            .map((path) => (
-              <button
-                className={path === current ? "active" : ""}
-                key={path}
-                onClick={() => setFile(path)}
-              >
-                <FileText size={14} />
-                {path}
-              </button>
-            ))}
-          <div className="padded">
-            <input
-              aria-label="新增相对文件路径"
-              value={newFile}
-              onChange={(e) => setNewFile(e.target.value)}
-              placeholder="src/package/helper.py"
-            />
-            <Button
-              disabled={blocked}
-              onClick={() => {
-                const name = newFile.trim();
-                if (
-                  !name ||
-                  name.startsWith("/") ||
-                  name.includes("\\") ||
-                  name.split("/").some((v) => !v || v === "." || v === "..") ||
-                  name in files
-                ) {
-                  setError("请输入尚不存在的项目相对路径。");
-                  return;
-                }
-                setFiles((values) => ({ ...values, [name]: "" }));
-                setFile(name);
-                setNewFile("");
-              }}
-            >
-              添加文件
-            </Button>
-          </div>
-        </Panel>
-        <Panel className="editor-main">
-          <div className="code-head">
-            <span>{current}</span>
-            <div className="actions">
-              {current.endsWith(".yaml") && (
-                <Button
-                  onClick={() =>
-                    setView((v) => (v === "code" ? "form" : "code"))
-                  }
-                >
-                  {view === "code" ? "声明表单" : "代码视图"}
-                </Button>
-              )}
-              <Button
-                onClick={() =>
-                  download(
-                    current.split("/").pop() || "source.txt",
-                    files[current] || "",
-                  )
-                }
-              >
-                <Download size={14} />
-              </Button>
-            </div>
-          </div>
-          {view === "form" && declaration && current.endsWith(".yaml") ? (
-            <div className="padded">
-              <ConfigEditor
-                value={declaration}
-                onChange={(value) =>
-                  setFiles({ ...files, [current]: stringify(value) })
-                }
-              />
-            </div>
-          ) : (
-            <textarea
-              aria-label="组件代码编辑器"
-              className="code-editor full"
-              spellCheck={false}
-              value={files[current] || ""}
-              disabled={blocked}
-              onChange={(e) =>
-                setFiles({ ...files, [current]: e.target.value })
-              }
-            />
-          )}
-        </Panel>
-        <Panel title="职责">
-          <div className="padded">
-            <p>
-              {scope === "dataset"
-                ? "Adapter 转换数据，Environment 初始化环境，Scorer 评估结果。数据版本独立发布并绑定固定代码。"
-                : scope === "agent"
-                  ? "通过 SDK 调用模型和工具，支持预算限制、任务取消与轨迹记录。"
-                  : "工具声明参数与配置约束，通过 SDK 上下文执行。"}
-            </p>
-            <a href={DOCS_URL} target="_blank" rel="noopener noreferrer">查看 SDK 手册</a>
-          </div>
-        </Panel>
-      </div>
-      {opError && (
-        <Notice tone="red">
-          {opError}
-          <Button onClick={refresh}>查询校验记录</Button>
-        </Notice>
-      )}
-      {operation && (
-        <OperationStatus operation={operation} onRefresh={refresh} />
-      )}
-      {delivery && (
-        <ResourceDelivery
-          resource={delivery}
-          onClose={() => setDelivery(undefined)}
-        />
-      )}
-    </>
   );
 }
 

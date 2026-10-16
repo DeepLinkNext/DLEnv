@@ -104,41 +104,9 @@ for (const name of fs
   .readdirSync(path.join(source, "deploy/config"))
   .filter((n) => n.endsWith(".yaml")))
   configs[name] = yaml(`deploy/config/${name}`);
-const templates = {};
-for (const p of [
-  "examples/tutorial_qa/code_package/package.yaml",
-  "examples/tutorial_qa/code_package/src/tutorial_qa/dataset_adapter.py",
-  "examples/tutorial_qa/code_package/src/tutorial_qa/environment.py",
-  "examples/tutorial_qa/code_package/src/tutorial_qa/scorer.py",
-  "examples/tutorial_agent/agent.yaml",
-  "examples/tutorial_agent/src/tutorial_agent/agent.py",
-  "examples/tutorial_agent/src/tutorial_agent/models.py",
-  "examples/tutorial_tools/tools.yaml",
-  "examples/tutorial_tools/src/tutorial_tools/tools.py",
-  "examples/framework/adapter.py",
-])
-  templates[p] = read(p);
-for (const base of [
-  "examples/tutorial_qa",
-  "examples/tutorial_agent",
-  "examples/tutorial_tools",
-  "examples/framework",
-]) {
-  function projectWalk(dir) {
-    for (const item of fs.readdirSync(path.join(source, dir), {
-      withFileTypes: true,
-    })) {
-      const p = dir + "/" + item.name;
-      if (item.isDirectory()) projectWalk(p);
-      else if (/\.(py|yaml|toml)$/.test(item.name)) templates[p] = read(p);
-    }
-  }
-  projectWalk(base);
-}
 const result = {
   examples,
   configs,
-  templates,
   verl: {
     sync: yaml("python/uenv_bridge/src/uenv/bridge/integrations/verl/recipes/verl_sync.yaml"),
     async: yaml("python/uenv_bridge/src/uenv/bridge/integrations/verl/recipes/verl_async.yaml"),

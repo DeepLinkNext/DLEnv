@@ -19,6 +19,7 @@ const context = {
 };
 vm.runInNewContext(compiled, context);
 const d = context.exports;
+assert.equal(d.sources.templates, undefined, "web editor projects are no longer bundled");
 for (const name of [
   "initialWorkers",
   "initialRuns",
@@ -74,5 +75,5 @@ for (const file of files) {
 assert.ok(!fs.existsSync("src/Workflows.tsx"));
 assert.ok(!fs.existsSync("src/Workers.tsx"));
 console.log(
-  "PASS: editing templates are not published inventories; draft copies and schema guards remain; fake task, publication, training and Worker mutation paths are removed.",
+  "PASS: configuration examples are separate from published inventories; web editor projects are not bundled; fake task, publication, training and Worker mutation paths are removed.",
 );

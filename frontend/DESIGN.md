@@ -22,11 +22,11 @@
 
 ## 前端职责
 
-`Runs.tsx` 保留任务表单、YAML、结果和轨迹；`Resources.tsx` 管真实目录和开发，数据集、智能体和工具仍各有页面；`ResourceDelivery.tsx` 共用当前确有调用者的发布／启用、凭据和操作状态展示；`Training.tsx` 管训练页面。共享 `PackagePicker` 放在资源模块，供任务和训练选择包。
+`Runs.tsx` 保留任务表单、YAML、结果和轨迹；`Resources.tsx` 管真实目录、固定版本和源码查看，数据集、智能体和工具仍各有页面；`ResourceDelivery.tsx` 共用当前确有调用者的发布／启用、凭据和操作状态展示；`Training.tsx` 管训练页面。共享 `PackagePicker` 放在资源模块，供任务和训练选择包。
 
 `api.ts` 只处理传输、请求取消、身份／游标校验与页面消费类型。操作结果按 kind 使用明确联合类型。已有 schema 扩展区域保留 JSON，最终业务约束以 SDK／contracts 为准，不将所有返回值断言成 any。
 
-`store.tsx` 仅保存界面状态、内存令牌和服务端操作查询结果；不自行推进业务状态。`domain.ts` 只保留配置模板、界面辅助和必要的编辑类型。已删除 `Workflows.tsx`、`Workers.tsx` 及依赖旧模拟状态的一万节点演示页；相关行为改用真实请求与分页回归验证。
+`store.tsx` 仅保存界面状态、内存令牌和服务端操作查询结果；不自行推进业务状态。`domain.ts` 只保留配置模板、界面辅助和必要的发布类型。已删除 `Workflows.tsx`、`Workers.tsx` 及依赖旧模拟状态的一万节点演示页；相关行为改用真实请求与分页回归验证。
 
 ## 重试与生命周期
 

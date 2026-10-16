@@ -230,7 +230,6 @@ const authored = {
   kind: "agent",
   id: "agents/custom",
   version: "1.0.0",
-  files: { "agent.py": "original source" },
 };
 let remoteOperation,
   publishInputs = [],
@@ -274,6 +273,11 @@ assert.equal(targetReads, 1);
 context.capabilities = { management: true, deployment: true };
 reset();
 tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
+assert.ok(button(tree, "构建并发布代码").disabled, "publication requires an uploaded project");
+runApi.uploadArchive = async file => ({ id: "agent-upload", name: file.name, size_bytes: 10 });
+field(tree, "代码项目 ZIP").onChange({ target: { files: [{ name: "agent.zip" }] } });
+await settle();
+tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
 const publishButton = button(tree, "构建并发布代码");
 publishButton.onClick();
 publishButton.onClick();
@@ -282,7 +286,8 @@ tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
 await settle();
 tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
 assert.equal(publishInputs.length, 1);
-assert.equal(publishInputs[0].input.files["agent.py"], "original source");
+assert.equal(publishInputs[0].input.upload_id, "agent-upload");
+assert.equal(publishInputs[0].input.files, undefined);
 assert.equal(
   nodes(
     tree,
@@ -1291,13 +1296,20 @@ tree = render(boundCodeNode.type, boundCodeNode.props);
 assert.equal(nodes(tree, n => n.props?.origin === "当前数据版本绑定的代码").length, 0);
 assert.ok(sourceReads.at(-1).signal.aborted);
 reset(); effectsEnabled = false;
-// The editor stays usable locally, but privileged builds use the existing capability.
+// Resource browsing retains publication and source access without a web editor.
+assert.equal(resources.ComponentEditor, undefined);
 for (const allowed of [false, true]) {
   context.capabilities = { platform: true, publication: allowed, environment_publication: true };
-  tree = render(resources.ComponentEditor, { scope: "agent" });
-  assert.ok(button(tree, "保存草稿"));
-  assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("构建与校验声明")).length, allowed ? 1 : 0);
-  assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("发布组件")).length, allowed ? 1 : 0);
+  const datasetPage = render(datasetViews.DatasetBrowser, { onImportCode() {}, onImportData() {} });
+  assert.equal(nodes(datasetPage, n => n.type === "Button" && text(n).includes("开发数据集代码")).length, 0);
+  for (const kind of ["agent", "tool"]) {
+    reset();
+    const catalog = resources.ComponentCatalog({ kind });
+    const page = render(catalog.type, catalog.props);
+    assert.equal(nodes(page, n => n.type === "Button" && text(n).includes("从 SDK 模板开发")).length, 0);
+    assert.ok(nodes(page, n => n.type === guide.PublicationGuide).length);
+    assert.equal(nodes(page, n => n.type === "Button" && text(n).includes("上传代码项目")).length, allowed ? 1 : 0);
+  }
   reset();
 }
 context.capabilities = { publication: true };

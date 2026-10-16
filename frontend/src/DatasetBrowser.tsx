@@ -1,7 +1,6 @@
 import { HubViewTabs } from "./HubView";
 import { useStore } from "./store";
 import { useEffect, useState } from "react";
-import { Plus } from "lucide-react";
 import * as api from "./api";
 import { go, number } from "./domain";
 import { ResourceDelivery } from "./ResourceDelivery";
@@ -215,10 +214,6 @@ export function DatasetBrowser({
             <PublicationGuide />
             {capabilities?.publication && <Button onClick={onImportCode}>导入代码包</Button>}
             {capabilities?.publication && <Button variant="primary" onClick={onImportData}>导入数据文件</Button>}
-            <Button onClick={() => go("/datasets/new")}>
-              <Plus size={15} />
-              开发数据集代码
-            </Button>
             <Button disabled={loading} onClick={() => refresh((v) => v + 1)}>
               刷新
             </Button>
