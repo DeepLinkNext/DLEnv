@@ -7,7 +7,6 @@ import {
   Bot,
   Wrench,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   CircleHelp,
   Clock,
@@ -299,17 +298,6 @@ function App() {
           </span>
           <span className="version">v2</span>
         </a>
-        <button
-          className="workspace-switch"
-          onClick={() => setConnection(true)}
-        >
-          <span className="workspace-icon">研</span>
-          <span>
-            <b>{identity ? identity.personal ? "个人空间" : identity.workspace_name : capabilities?.platform ? "待登录" : "研究工作空间"}</b>
-            <small>{identity ? accountName(identity) : "工作空间"}</small>
-          </span>
-          <ChevronDown size={14} />
-        </button>
         <nav>
           {visibleNav.map((n, i) => (
             <React.Fragment key={n.id}>

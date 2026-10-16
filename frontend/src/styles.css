@@ -19,8 +19,7 @@
   width: 208px;
   padding: 0 12px;
 }
-.brand,
-.workspace-switch {
+.brand {
   flex-shrink: 0;
 }
 .array-detail {
@@ -269,43 +268,6 @@ button {
   color: #86909c;
   border-radius: 4px;
   margin: 0;
-}
-.workspace-switch {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  text-align: left;
-  width: 100%;
-  padding: 8px;
-  background: #fff;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  margin-bottom: 20px;
-}
-.workspace-icon {
-  height: 28px;
-  width: 28px;
-  display: grid;
-  place-items: center;
-  border: 0;
-  background: #f2f3f5;
-  border-radius: 4px;
-  color: #4e5969;
-  font-size: 14px;
-}
-.workspace-switch > span:nth-child(2) {
-  flex: 1;
-}
-.workspace-switch b {
-  display: block;
-  font-size: 13px;
-  font-weight: 500;
-}
-.workspace-switch small {
-  display: block;
-  font-size: 12px;
-  color: var(--muted);
-  margin-top: 4px;
 }
 .nav-label {
   font-size: 12px;
