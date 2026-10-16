@@ -583,7 +583,8 @@ for (const [role, label, directory, chapter] of [
   assert.ok(nodes(tree, n => n.props?.command === "uenv hub namespace").length);
   assert.ok(nodes(tree, n => n.props?.command === `uenv package publish ./${directory} --output component.json`).length);
   assert.ok(nodes(tree, n => n.type === "a" && n.props.href.endsWith(`?page=${chapter}`)).length);
-  assert.equal(nodes(tree, n => n.props?.command?.startsWith("uenv data ")).length, role === "dataset" ? 2 : 0);
+  const dataCommands = nodes(tree, n => n.props?.command?.startsWith("uenv data "));
+  assert.deepEqual(Array.from(dataCommands, n => n.props.command), role === "dataset" ? ["uenv data publish ./my-data --package component.json"] : []);
   if (role !== "dataset") assert.ok(!text(tree).includes("dataset.yaml"));
   reset();
 }

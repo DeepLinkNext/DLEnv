@@ -103,13 +103,12 @@ export function PublicationGuide({ role }: { role: PackageRole }) {
         <h3>2. 在本机构建并发布代码包</h3>
         <CopyCommand command={`uenv package publish ./${publication.directory} --output component.json`} />
         {dataset && <>
-          <h3>3. 准备固定数据，再发布</h3>
-          <CopyCommand command="uenv data prepare ./my-data --package component.json --output ./prepared-data" />
-          <CopyCommand command="uenv data publish ./prepared-data --prepared --package component.json" />
+          <h3>3. 发布数据</h3>
+          <CopyCommand command="uenv data publish ./my-data --package component.json" />
         </>}
         <Notice>在本机构建并发布，发布后默认仅当前空间可见。{dataset && "使用容器镜像时需指定镜像摘要，并确认当前空间已有镜像仓库访问权限。"}</Notice>
         {dataset
-          ? <p>发布结果可在“我的环境”查看；需要重试时，复用已保存的 component.json 和 prepared-data。使用 uenv hub visibility --help 查看公开版本的命令。</p>
+          ? <p>发布结果可在“我的环境”查看。使用 uenv hub visibility --help 查看公开版本的命令。</p>
           : <p>发布结果可在当前页面查看；在任务 YAML 的 {role === "agent" ? "agent" : "tools"} 中选择已发布的{publication.label}。使用 uenv hub visibility --help 查看公开版本的命令。</p>}
       </section>
     </Modal>}
