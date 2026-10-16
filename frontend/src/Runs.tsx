@@ -58,7 +58,7 @@ const textPart = (value: Json | undefined) =>
 
 const submissionNames: Record<Submission["state"], string> = {
   preparing: "准备样本",
-  submitting: "等待 Server 回执",
+  submitting: "正在确认提交",
   accepted: "已接纳",
   failed: "准备失败（未提交）",
   unknown: "接纳结果待核对",
@@ -85,7 +85,7 @@ function SubmissionRow({
       </td>
       <td>
         {item.state === "accepted" && item.run_id && (
-          <a href={"#" + runPath(item.run_id)}>查看真实运行</a>
+          <a href={"#" + runPath(item.run_id)}>查看运行</a>
         )}
         {item.state === "unknown" && (
           <Button
@@ -511,7 +511,7 @@ export function RunWizard() {
               <DatasetPicker label="评测与采集数据" selected={selectedDataset} disabled={frozen} onSelect={selectDataset} />
               <Field
                 label="样本 ID（每行一个）"
-                hint="留空读取完整划分；填写时按固定版本中的真实 sample_id 选择。"
+                hint="留空读取完整划分；填写时使用此版本中的 sample_id。"
               >
                 <textarea
                   value={
@@ -578,7 +578,7 @@ export function RunWizard() {
                 hint={
                   toolPackage
                     ? `${toolPackage.id} @ ${toolPackage.version}`
-                    : "先选择真实工具包，再输入其中的工具名称。"
+                    : "先选择工具包，再输入其中的工具名称。"
                 }
               >
                 <input
@@ -635,11 +635,12 @@ export function RunWizard() {
           {draft.step === 2 && (
             <>
               <Notice>请填写模型服务地址和模型名称；数据集和智能体不会自动选择模型。</Notice>
-              <CredentialRegistration
+              {capabilities?.deployment && <CredentialRegistration
                 onRegistered={(reference) =>
                   setPart("model", { ...model, credential_ref: reference })
                 }
-              />
+              />}
+              {capabilities?.platform && !capabilities.deployment && <p className="muted">模型需要密钥时，请按使用指南在运行 CLI 的机器上配置。</p>}
               <ConfigEditor
                 value={model}
                 path="model"
@@ -680,7 +681,7 @@ export function RunWizard() {
                 {validating ? "校验中…" : "校验配置与发布版本"}
               </Button>
               {validated === signature && (
-                <Notice tone="green">配置已通过后端校验。</Notice>
+                <Notice tone="green">配置检查通过。</Notice>
               )}
             </>
           )}
@@ -734,12 +735,12 @@ export function RunProgressOverview({ status }: { status: RunStatus }) {
         <div className={`run-stage ${count("queued") > 0 ? "has-active" : ""}`}>
           <div className="run-stage-top"><span className="run-stage-number">01</span><strong>{count("queued")}</strong></div>
           <h3>排队</h3>
-          <p>等待分配 Worker</p>
+          <p>等待分配执行节点</p>
         </div>
         <div className={`run-stage ${count("dispatched") + cancelling > 0 ? "has-active" : ""}`}>
           <div className="run-stage-top"><span className="run-stage-number">02</span><strong>{count("dispatched") + cancelling}</strong></div>
           <h3>已派发</h3>
-          <p>已分配 Worker{cancelling > 0 && <span className="run-cancelling">其中取消中 {cancelling}</span>}</p>
+          <p>已分配执行节点{cancelling > 0 && <span className="run-cancelling">其中取消中 {cancelling}</span>}</p>
         </div>
         <div className="run-stage">
           <div className="run-stage-top"><span className="run-stage-number">03</span><strong>{progress.ended}</strong></div>
@@ -882,7 +883,7 @@ export function RunDetail({ id }: { id: string }) {
         value={tab}
         onChange={setTab}
         items={[
-          { id: "results", label: "真实结果" },
+          { id: "results", label: "结果" },
           { id: "config", label: "运行配置" },
           { id: "export", label: "结果导出" },
         ]}
@@ -1071,7 +1072,7 @@ export function RunDetail({ id }: { id: string }) {
               try {
                 await api.cancelRun(id);
                 setConfirm(false);
-                setNotice("取消请求已接纳，等待 Server 更新实际状态。");
+                setNotice("已提交取消请求，正在等待任务停止。");
                 refresh((x) => x + 1);
               } catch (e) {
                 setNotice(message(e));
@@ -1169,7 +1170,7 @@ export function Episode({ runId, id }: { runId: string; id: string }) {
         </Notice>
       )}
       {trajectory && (
-        <Panel title="真实轨迹事件">
+        <Panel title="轨迹记录">
           <Notice>
             清单状态：{textPart(trajectory.manifest.trajectory_status)} ·{" "}
             {trajectory.events.length} 个事件

@@ -111,6 +111,8 @@ export function makeConfig(
 }
 
 export const stateNames: Record<string, string> = {
+  preparing: "准备中",
+  unknown: "待确认",
   queued: "排队中",
   dispatched: "已派发",
   completed: "已完成",

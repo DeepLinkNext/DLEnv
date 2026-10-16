@@ -129,7 +129,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
     <>
       <PageHead
         title={roleName[role]}
-        description="按实际包声明查询 Hub 发布目录，保留固定身份与版本。"
+        description="浏览已发布的组件，查看版本、使用说明与源码。"
         actions={
           <>
             <Button onClick={() => refresh((n) => n + 1)}>刷新</Button>
@@ -197,7 +197,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
                 </tbody>
               </table>
             </div>
-            {!page.packages.length && <Empty title="Hub 尚未发布匹配组件" />}
+            {!page.packages.length && <Empty title="暂无匹配的组件" />}
             <div className="table-footer">
               <span>第 {offsets.length} 页</span>
               <div>
@@ -260,6 +260,7 @@ function PackageSheet({
   role: "agent" | "tools";
   onClose: () => void;
 }) {
+  const { capabilities } = useStore();
   const [resolved, setResolved] = useState<api.ResolvedComponent>(),
     [files, setFiles] = useState<Record<string, string>>(),
     [tab, setTab] = useState("manifest"),
@@ -306,13 +307,13 @@ function PackageSheet({
       footer={
         <>
           <Button onClick={onClose}>关闭</Button>
-          <Button
+          {capabilities?.deployment && <Button
             variant="primary"
             disabled={!resolved}
             onClick={() => setDelivery(true)}
           >
-            在 Worker 启用
-          </Button>
+            部署到节点
+          </Button>}
         </>
       }
     >
@@ -322,7 +323,7 @@ function PackageSheet({
         onChange={setTab}
         items={[
           { id: "manifest", label: "发布清单" },
-          { id: "source", label: "固定版本源码" },
+          { id: "source", label: "版本源码" },
         ]}
       />
       {error && <Notice tone="red">{error}</Notice>}
@@ -333,7 +334,7 @@ function PackageSheet({
         <ComponentSource
           id={release.id}
           files={files}
-          origin="Hub 固定版本源码"
+          origin="已发布版本源码"
         />
       )}
     </Modal>
@@ -361,7 +362,7 @@ export function ComponentEditor({
 }: {
   scope: "dataset" | "agent" | "tool";
 }) {
-  const { notify } = useStore();
+  const { notify, capabilities } = useStore();
   const key = "uenv-author-draft-" + scope;
   const [files, setFiles] = useState<Record<string, string>>(() => {
     try {
@@ -422,14 +423,14 @@ export function ComponentEditor({
       </button>
       <PageHead
         title={`${roleName[role]}开发`}
-        description="从仓库真实 SDK 模板编辑；构建、校验与发布使用同一后端实现。"
+        description="从示例模板创建组件，编辑代码并发布供任务使用。"
         actions={
           <>
             <Button onClick={save}>
               <Save size={15} />
               保存草稿
             </Button>
-            <Button
+            {capabilities?.publication && <Button
               disabled={blocked}
               onClick={async () => {
                 if (blocked) return;
@@ -453,8 +454,8 @@ export function ComponentEditor({
               }}
             >
               构建与校验声明
-            </Button>
-            <Button
+            </Button>}
+            {capabilities?.publication && <Button
               variant="primary"
               disabled={blocked}
               onClick={() => {
@@ -484,13 +485,14 @@ export function ComponentEditor({
               }}
             >
               <Upload size={15} />
-              发布与启用
-            </Button>
+              发布组件
+            </Button>}
+            {!capabilities?.publication && <PublicationGuide />}
           </>
         }
       />
       <Notice>
-        构建校验不执行任务。发布并启用后，可在运行页创建任务验证。
+        {capabilities?.publication ? "发布后可在运行页配置任务，检查组件效果。" : "代码草稿保存在当前浏览器。将项目文件保存到本机后，可按 CLI 发布指引构建和发布。"}
       </Notice>
       {error && <Notice tone="red">{error}</Notice>}
       <div className="editor-layout">
@@ -590,7 +592,7 @@ export function ComponentEditor({
               {scope === "dataset"
                 ? "Adapter 转换数据，Environment 初始化环境，Scorer 评估结果。数据版本独立发布并绑定固定代码。"
                 : scope === "agent"
-                  ? "智能体通过 SDK 使用受管理的模型和工具接口，保留预算、取消与轨迹记录。"
+                  ? "通过 SDK 调用模型和工具，支持预算限制、任务取消与轨迹记录。"
                   : "工具声明参数与配置约束，通过 SDK 上下文执行。"}
             </p>
             <a href="#/help">查看 SDK 手册</a>
@@ -782,13 +784,13 @@ function PackageVersions({
       {page && (
         <>
           <Notice>
-            选择明确版本后查看源码、清单或启用。版本号不代表验收状态。
+            选择版本，查看对应的发布信息与源码。
           </Notice>
           {page.releases.map((release) => (
             <div key={release.version} className="table-toolbar">
               <span>{release.version}</span>
               <Button onClick={() => onSelect(release)}>
-                源码、清单与启用
+                查看版本详情
               </Button>
             </div>
           ))}

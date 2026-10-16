@@ -47,7 +47,7 @@ export function catalogItem(item: api.CatalogItem): RunListItem {
     progress:training ? metrics ? {value:metrics.step,total:training.total_steps,unit:"步"} : undefined
       : {value:item.ended,total:"run" in r ? r.run.planned_episodes : undefined,unit:"条任务"},
     outcome, outcomeDetail:results.score_errors ? `评分错误 ${results.score_errors}` : undefined,
-    attention:item.stale ? "观测已过期，保留上次确认的状态。" : undefined,
+    attention:item.stale ? "状态暂未更新，当前显示上次确认的结果。" : undefined,
     time:observation?.finished_at_ms || observation?.started_at_ms || r.created_at_ms,
     timeLabel:observation?.finished_at_ms ? "结束" : observation?.started_at_ms ? "启动" : "登记",
     samplingCount:item.sampling_runs, datasetCount:metadata.datasets.length };

@@ -387,7 +387,7 @@ const labels: Record<string, string> = {
   limits: "执行预算",
   retry: "基础设施重试",
   training: "训练记录",
-  require_token_trace: "要求真实 token 记录",
+  require_token_trace: "要求逐 token 记录",
   schema_version: "契约版本",
   trajectory_retention_days: "轨迹保留天数",
   max_transport_retries: "模型传输重试（固定为 0）",
@@ -410,7 +410,7 @@ const labels: Record<string, string> = {
   partial_rollout: "允许部分 rollout",
   output_dir: "输出目录",
   listen_host: "网关监听地址",
-  advertise_host: "Worker 可达地址",
+  advertise_host: "执行节点可访问的地址",
   timeout: "等待时间（秒）",
 };
 export function ConfigEditor({

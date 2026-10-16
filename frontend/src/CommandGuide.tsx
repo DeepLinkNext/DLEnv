@@ -51,17 +51,17 @@ export function CommandGuide({ initialPurpose = "evaluation", trainingId, mode =
     {dataset && <p className="muted">使用：{dataset.id} / {dataset.split}{dataset.subset ? " / " + dataset.subset : ""} · {dataset.revision}</p>}
     <section>
       <h3>1. 安装客户端</h3>
-      <p>在 Python 3.12 环境中，进入匹配服务端版本的发行包目录执行：</p>
+      <p>在 Python 3.12 环境中，进入与平台版本匹配的发行包目录执行：</p>
         <CopyCommand command={'python -m pip install --no-index --find-links ./wheels --force-reinstall "uenv-bridge[training]"'} />
         {purpose === "training" && <p className="muted">训练还需按手册准备 GPU 驱动、PyTorch、VeRL、vLLM 和模型权重。</p>}
     </section>
     <section>
       <h3>2. 连接平台</h3>
       {platform
-        ? <CopyCommand command={`uenv login --url ${location.origin}`} />
-        : <p>按部署说明准备 managed-client.yaml；平台账号登录尚未开放。</p>}
+        ? <><p>在“账户设置 → API 令牌”创建令牌，执行以下命令并按提示粘贴。</p><CopyCommand command={`uenv login --url ${location.origin}`} /></>
+        : <p>使用管理员提供的 managed-client.yaml 连接集群。</p>}
       {platform && <><p>开始前可查看当前空间配额与占用：</p><CopyCommand command="uenv quota" /></>}
-      <p className="muted">安装和连接只需准备一次。网页登录状态不能替代 CLI 的连接配置。</p>
+      <p className="muted">首次使用时完成安装与连接，之后可直接运行任务。</p>
     </section>
     <section>
       <h3>3. 配置并执行命令</h3>
@@ -73,7 +73,7 @@ export function CommandGuide({ initialPurpose = "evaluation", trainingId, mode =
           : <Notice>{purpose !== "training" ? "当前账号的任务提交尚未开放。" : localTraining ? "先用配置助手生成两份 YAML 和本次训练命令。" : "本机训练接入尚未开放；可以先准备配置。开放后由一条 CLI 命令完成启动。"}</Notice>}
         <p className="muted">复制和下载不会提交任务；在终端执行命令后，可回到运行页查看进度。</p>
         {purpose === "training" && (localTraining || internalTraining) && <Notice>{internalTraining
-          ? "当前为内部受管 Ray 训练：命令提交到已配置的训练集群，模型路径必须从训练节点可达；不是在运行 CLI 的本机启动训练。"
+          ? "训练将在已连接的集群上运行，请填写训练节点可访问的模型路径。"
           : "训练期间保持本地进程和网络在线，可以关闭网页。模型权重与检查点保存在本机。"}</Notice>}
     </section>
     <div><Button onClick={() => go("/help")}>安装与使用说明</Button></div>
@@ -97,7 +97,7 @@ export function PublicationGuide() {
         <h3>3. 准备固定数据，再发布</h3>
         <CopyCommand command="uenv data prepare ./my-data --package component.json --output ./prepared-data" />
         <CopyCommand command="uenv data publish ./prepared-data --prepared --package component.json" />
-        <Notice>构建和数据适配在本机执行；文件与清单通过 Web 上传，默认仅当前空间可见。容器镜像需固定摘要，并由维护者授权当前空间使用对应镜像仓库。</Notice>
+        <Notice>在本机构建并发布，发布后默认仅当前空间可见。使用容器镜像时需指定镜像摘要，并确认当前空间已有镜像仓库访问权限。</Notice>
         <p>发布结果可在“当前空间”查看；需要重试时，复用已保存的 component.json 和 prepared-data。使用 uenv hub visibility --help 查看公开版本的命令。</p>
       </section>
     </Modal>}

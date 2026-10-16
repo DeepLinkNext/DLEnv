@@ -74,13 +74,13 @@ function Help() {
     (p) =>
       !p.startsWith("维护者") && p.toLowerCase().includes(query.toLowerCase()),
   );
-  const text = manual[selected] || error || "正在读取本地手册…";
+  const text = manual[selected] || error || "正在读取手册…";
   const pieces = text.split(/```/);
   return (
     <>
       <PageHead
         title="使用指南"
-        description="当前源码随附的用户手册，结合页面操作阅读。"
+        description="查看安装、配置与运行指南。"
       />
       <div className="help-layout">
         <Panel className="help-nav">
@@ -104,8 +104,8 @@ function Help() {
         </Panel>
         <Panel className="manual-article">
           <div className="manual-origin">
-            <span>源码用户手册</span>
-            <span>{selected}</span>
+            <span>用户手册</span>
+            <span>{selected.split("/").pop()?.replace(".md", "")}</span>
           </div>
           {pieces.map((part, i) =>
             i % 2 ? (
@@ -218,6 +218,8 @@ function App() {
       return "";
     }
   };
+  const canViewCluster = Boolean(capabilities && (!capabilities.platform || capabilities.management));
+  const visibleNav = nav.filter((item) => item.id !== "cluster" || canViewCluster);
   let view: React.ReactNode;
   if (page === "runs")
     view =
@@ -273,7 +275,10 @@ function App() {
       );
   else if (page === "training" || page === "components" || page === "overview")
     view = null;
-  else if (page === "cluster") view = <Cluster key={route} />;
+  else if (page === "cluster") view = canViewCluster ? <Cluster key={route} /> : (
+    <Empty title={capabilities ? "此页面仅对平台管理员开放" : "正在确认访问权限…"}
+      action={<Button onClick={() => go("/runs")}>返回运行</Button>} />
+  );
   else if (page === "help") view = <Help />;
   else
     view = (
@@ -305,9 +310,9 @@ function App() {
           <ChevronDown size={14} />
         </button>
         <nav>
-          {nav.map((n, i) => (
+          {visibleNav.map((n, i) => (
             <React.Fragment key={n.id}>
-              {(i === 0 || n.group !== nav[i - 1].group) && (
+              {(i === 0 || n.group !== visibleNav[i - 1].group) && (
                 <div className={`nav-label ${i ? "separator" : ""}`}>
                   {n.group}
                 </div>
@@ -384,25 +389,21 @@ function App() {
               <span>定位任务与资源</span>
               <kbd>Ctrl K</kbd>
             </button>
-            <span className="demo-pill">
-              <span />
-              真实后端
-            </span>
-            <button
+            {capabilities?.management && <button
               className={`operation-button ${drawer ? "active" : ""}`}
               onClick={() => setDrawer((v) => !v)}
               aria-label="操作中心"
             >
               <Clock size={18} />
               {operations.some((o) => o.state === "running") && <i />}
-            </button>
-            <span className="avatar">研</span>
+            </button>}
+            {identity && <AccountAvatar identity={identity} />}
           </div>
         </header>
         <main key={`${page}:${tokenRevision}:${capabilities ? capabilities.platform ? identity?.user_id + ":" + identity?.workspace_id : "internal" : "checking"}`}>{view}</main>
         <footer className="app-footer">
           <span>UEnv Console</span>
-          <span>任务、资源与训练状态来自后端服务</span>
+          <span>训练 · 评测 · 轨迹采集</span>
         </footer>
       </div>
       {toast && (
@@ -412,7 +413,7 @@ function App() {
           <button aria-label="关闭提示" onClick={() => notify("")} />
         </div>
       )}
-      {drawer && (
+      {drawer && capabilities?.management && (
         <>
           <div className="drawer-scrim" onClick={() => setDrawer(false)} />
           <aside className="operations-drawer">
@@ -426,10 +427,10 @@ function App() {
               </Button>
             </div>
             <p className="padded muted small">
-              操作记录保存在服务端。界面刷新不改变任务执行，成功状态由所属模块确认。
+              查看发布、资源准备等操作的进度；刷新页面不会中断操作。
             </p>
             {!tokenPresent && (
-              <Notice>查看管理操作需要使用管理令牌登录。</Notice>
+              <Notice>请先登录以查看操作记录。</Notice>
             )}
             {operationError && <Notice tone="red">{operationError}</Notice>}
             <Button
@@ -478,7 +479,7 @@ function App() {
             placeholder="输入任务或数据集名称"
           />
           <Notice>
-            输入完整运行 ID 可直接查询；资源按关键词打开对应的真实目录。
+            输入完整运行 ID 查询任务，或按关键词搜索资源。
           </Notice>
           <div className="search-results">
             {q.trim() &&

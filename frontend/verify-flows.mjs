@@ -479,11 +479,27 @@ runApi.getOperation = async (id) => {
   assert.equal(id, remoteOperation.id);
   return remoteOperation;
 };
-runApi.getDeploymentTargets = async () => ({
+let targetReads = 0;
+runApi.getDeploymentTargets = async () => { targetReads++; return ({
   workers: [{ worker_id: "worker-1", node: "one", process_profiles: [] }],
   server: "http://server",
   hub: "http://hub",
-});
+}); };
+reset();
+context.capabilities = { platform: true, deployment: false };
+tree = render(delivery.ResourceDelivery, { resource: authored, component: liveAgent, onClose() {} });
+await settle();
+assert.equal(targetReads, 0, "users without deployment permission do not query managed nodes");
+assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("启用所选固定版本")).length, 0);
+context.capabilities = { management: true, deployment: true };
+tree = render(delivery.ResourceDelivery, { resource: authored, component: liveAgent, onClose() {} });
+await settle();
+assert.equal(targetReads, 1, "existing deployment capability enables the original node query");
+context.capabilities = { platform: true, deployment: false };
+tree = render(delivery.ResourceDelivery, { resource: authored, component: liveAgent, onClose() {} });
+assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("启用所选固定版本")).length, 0, "a capability change hides previously loaded deployment controls");
+assert.equal(targetReads, 1);
+context.capabilities = { management: true, deployment: true };
 reset();
 tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
 const publishButton = button(tree, "构建并发布代码");
@@ -893,7 +909,8 @@ tree = render(runs.Runs);
 assert.equal(nodes(tree, n => n.type === guide.CommandGuide).length, 1);
 reset();
 tree = render(guide.CommandGuide);
-assert.ok(text(tree).includes("平台账号登录尚未开放"));
+assert.ok(text(tree).includes("managed-client.yaml"));
+assert.equal(nodes(tree, n => typeof n.props?.command === "string" && n.props.command.startsWith("uenv login")).length, 0, "internal mode uses the existing client config rather than platform login");
 nodes(tree, n => n.type === "Tabs")[0].props.onChange("training");
 tree = render(guide.CommandGuide);
 assert.ok(text(tree).includes("本机训练接入尚未开放"));
@@ -1019,7 +1036,7 @@ assert.ok(actualTraining.outcome.includes("0.4688"));
 assert.equal(actualTraining.timeLabel, "结束");
 const staleTraining = runList.catalogItem({ ...commonCatalog, stale: true });
 assert.equal(staleTraining.status, "completed");
-assert.ok(staleTraining.attention.includes("观测已过期"));
+assert.ok(staleTraining.attention.includes("状态暂未更新"));
 const evalCatalog = {
   ...commonCatalog,
   purpose: "evaluation",
@@ -1399,12 +1416,12 @@ assert.ok(text(tree).includes("7,473"));assert.ok(text(tree).includes("绑定代
 const boundCodeNode = nodes(tree, n => typeof n.type === "function" && n.type.name === "DatasetCodeSource")[0];
 assert.equal(boundCodeNode.props.component, version.dataset_package);
 
-button(tree,"查看样本与启用").onClick();tree=render(vn.type,vn.props);
+button(tree,"查看样本").onClick();tree=render(vn.type,vn.props);
 assert.equal(tree.props.row.dataset.revision,refA.revision);
 reset();
 runApi.listDatasetVersions=async()=>({versions:[{...version,publication_status:"publishing",partitions:[version.partitions[0]]}]});
 render(vn.type,vn.props);await new Promise(r=>setTimeout(r,0));tree=render(vn.type,vn.props);
-assert.equal(button(tree,"查看样本与启用").disabled,true);assert.ok(text(tree).includes("尚未发布"));
+assert.equal(button(tree,"查看样本").disabled,true);assert.ok(text(tree).includes("尚未发布"));
 reset();
 runApi.listDatasetCatalog=async()=>{throw Error("directory unavailable")};
 render(datasetViews.DatasetBrowser,{onImportCode(){},onImportData(){}});await new Promise(r=>setTimeout(r,230));
@@ -1631,6 +1648,15 @@ tree = render(boundCodeNode.type, boundCodeNode.props);
 assert.equal(nodes(tree, n => n.props?.origin === "当前数据版本绑定的代码").length, 0);
 assert.ok(sourceReads.at(-1).signal.aborted);
 reset(); effectsEnabled = false;
+// The editor stays usable locally, but privileged builds use the existing capability.
+for (const allowed of [false, true]) {
+  context.capabilities = { platform: true, publication: allowed, environment_publication: true };
+  tree = render(resources.ComponentEditor, { scope: "agent" });
+  assert.ok(button(tree, "保存草稿"));
+  assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("构建与校验声明")).length, allowed ? 1 : 0);
+  assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("发布组件")).length, allowed ? 1 : 0);
+  reset();
+}
 context.capabilities = { publication: true };
 for (const kind of ["agent", "tool"]) {
   const catalog = resources.ComponentCatalog({ kind });

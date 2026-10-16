@@ -8,7 +8,7 @@ import { makeConfig, go, download, configurationDataset } from "./domain";
 import { PackagePicker } from "./Resources";
 import { DatasetPicker } from "./DatasetBrowser";
 import { OperationStatus } from "./ResourceDelivery";
-import { trainingStatus, summarizeResults } from "./domain";
+import { trainingStatus, summarizeResults, stateNames } from "./domain";
 import { useStore } from "./store";
 import {
   Badge,
@@ -384,7 +384,7 @@ export function TrainingNew() {
         <div hidden={step !== 4} className="creation-step">
           <CommandGuide initialPurpose="training" trainingId={trainingId} mode={mode} name={name} assistant={false} />
           {downloaded && <Notice>已生成 train.yaml 和 trainer.yaml。若浏览器拦截第二个下载，请允许本页下载多个文件。</Notice>}
-          <p>检查并下载两份配置。下载不会启动训练；本机执行命令后查看真实运行。</p>
+          <p>检查并下载两份配置，在终端执行命令启动训练。</p>
           <dl className="training-config-grid">
             <dt>名称</dt>
             <dd>{name || "未填写"}</dd>
@@ -938,11 +938,11 @@ export function TrainingDetail({ id }: { id: string }) {
       {detail?.local_execution && <Notice>训练在你的 GPU 机器上运行。平台显示状态、最近一次指标和采样结果；完整日志与检查点保存在本机输出目录，轨迹可从采样记录逐项导出。</Notice>}
       {detail?.local_execution && !!detail.attempts?.length && <section className="panel">
         <h3>执行尝试</h3>
-        <table><thead><tr><th>尝试</th><th>恢复起点</th><th>最后观测步数</th><th>状态</th></tr></thead>
+        <table><thead><tr><th>尝试</th><th>恢复起点</th><th>最近上报步数</th><th>状态</th></tr></thead>
           <tbody>{detail.attempts.map(a => <tr key={a.request.attempt_id}>
             <td>{a.request.attempt_id}{a.request.attempt_id === detail.current_attempt_id ? "（当前）" : ""}</td>
             <td>{a.request.checkpoint_step === undefined ? "首次启动" : `检查点 ${a.request.checkpoint_step}`}</td>
-            <td>{a.observation?.metrics?.step ?? "尚未上报"}</td><td>{a.observation?.state ?? "准备中"}</td>
+            <td>{a.observation?.metrics?.step ?? "尚未上报"}</td><td>{stateNames[a.observation?.state || "unknown"] || "待确认"}</td>
           </tr>)}</tbody></table>
         <p className="muted">原进程结束后，在 GPU 机器上用原输出目录和检查点恢复；每次恢复使用新的输出目录。</p>
         <code>uenv training resume --from-directory ./results/previous --checkpoint ./results/previous/checkpoints/global_step_10 --output ./results/resumed</code>
@@ -988,7 +988,7 @@ export function TrainingDetail({ id }: { id: string }) {
         <>
           {detail.observation_error && (
             <Notice>
-              后台观测暂不可用，保留上次确认的状态：{detail.observation_error}
+              状态暂未更新，当前显示上次确认的结果：{detail.observation_error}
             </Notice>
           )}
           {detail.status_error && (
@@ -1148,7 +1148,7 @@ export function TrainingDetail({ id }: { id: string }) {
                     </select>
                   </Field>
                   {chosen && <TrainingChart records={metrics} name={chosen} />}
-                  <small>最多显示最近 2000 条记录；缺失值不补零。</small>
+                  <small>显示最近 2000 条记录；暂无数据的时段留空。</small>
                   {latest && (
                     <details>
                       <summary>最新指标原始记录</summary>
@@ -1164,7 +1164,6 @@ export function TrainingDetail({ id }: { id: string }) {
                     operation={detail.operation}
                     onRefresh={() => refresh((n) => n + 1)}
                   />
-                  <p>状态读取：Ray；指标与检查点：VeRL；采样关联：训练索引。</p>
                   {detail.job?.stop_requested && (
                     <p>
                       已请求停止；采样取消
