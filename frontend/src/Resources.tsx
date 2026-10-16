@@ -99,7 +99,8 @@ export function ComponentCatalog({ kind }: { kind: "agent" | "tool" }) {
 }
 function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
   const { identity, capabilities } = useStore();
-  const [view, setView] = useState<api.HubView>("all");
+  const [view, setView] = useState<api.HubView>("public");
+  const catalogView = identity ? view : "all";
   const [search, setSearch] = useState(
       new URLSearchParams(location.hash.split("?")[1]).get("search") || "",
     ),
@@ -116,7 +117,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
     setPage(undefined);
     setError("");
     api
-      .packageCatalog(role, search, offset, 20, controller.signal, view)
+      .packageCatalog(role, search, offset, 20, controller.signal, catalogView)
       .then((value) => {
         if (!controller.signal.aborted) setPage(value);
       })
@@ -124,7 +125,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
         if (!controller.signal.aborted) setError(message(e));
       });
     return () => controller.abort();
-  }, [role, search, offset, revision, view]);
+  }, [role, search, offset, revision, catalogView]);
   return (
     <>
       <PageHead
@@ -224,7 +225,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
       {packageId && (
         <PackageVersions
           id={packageId}
-          view={view}
+          view={catalogView}
           onClose={() => setPackageId(undefined)}
           onSelect={(release) => {
             setPackageId(undefined);
