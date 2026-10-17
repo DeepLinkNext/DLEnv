@@ -68,15 +68,16 @@ message ModelSpec {
   optional string source = 5 [json_name = "source", (required) = true, (field_rule) = "{\"description\":\"【功能：模型服务调用】模型来源，模拟必须显式声明\",\"enum\":[\"real\",\"simulated\"]}"];
   optional int64 max_transport_retries = 6 [json_name = "max_transport_retries", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：模型服务调用】仅确认请求未被服务接纳，或服务支持同一请求幂等时的传输重试上限；是否接纳不明时禁止盲目重试\",\"default\":0}"];
   optional ModelTokenizationSpec tokenization = 7 [json_name = "tokenization", (field_rule) = "{\"description\":\"【功能：模型输入准入】可选真实输入准入；省略保持现有单次生成调用，不猜测服务的 tokenizer 路由\"}"];
+  optional string model_service_id = 8 [json_name = "model_service_id", (field_rule) = "{\"description\":\"【功能：模型服务容量准入】显式引用 Server 静态登记的共享模型服务池；仅该池登记过的 endpoint/model 组合可使用请求级并发 permit；省略表示不在 D4 容量控制范围\",\"minLength\":1,\"maxLength\":256}"];
 }
 
 message Limits {
   option (message_rule) = "{\"description\":\"【功能：episode 执行预算】预算命名不可混用；完整 RunSpec 必须包含所有预算值\",\"additionalProperties\":false}";
   optional int64 total_timeout_ms = 1 [json_name = "total_timeout_ms", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：episode 执行预算】从 Server 接收起的总预算，包含排队及评分\"}"];
   optional int64 finalize_reserve_ms = 2 [json_name = "finalize_reserve_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：episode 执行预算】为提交校验、冻结及可选评分预留时间；无评分也保留，全部共享总截止时间\"}"];
-  optional int64 max_generations = 3 [json_name = "max_generations", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：episode 执行预算】获准发起的模型生成调用预算；调用失败仍消耗一次\"}"];
-  optional int64 max_tool_calls = 4 [json_name = "max_tool_calls", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：episode 执行预算】接受执行的工具调用预算\"}"];
-  optional int64 max_total_output_tokens = 5 [json_name = "max_total_output_tokens", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：episode 执行预算】episode 累计生成 token 上限\"}"];
+  optional int64 max_generations = 3 [json_name = "max_generations", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：episode 执行预算】普通 Agent 获准发起的模型生成调用预算；实例交互省略\"}"];
+  optional int64 max_tool_calls = 4 [json_name = "max_tool_calls", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：episode 执行预算】普通 Agent 接受执行的工具调用预算；实例交互省略\"}"];
+  optional int64 max_total_output_tokens = 5 [json_name = "max_total_output_tokens", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：episode 执行预算】普通 Agent episode 累计生成 token 上限；实例交互省略\"}"];
 }
 
 message TrainingSpec {
@@ -102,21 +103,38 @@ message ScoringSpec {
 }
 
 message RunSpec {
-  option (message_rule) = "{\"description\":\"【功能：整批运行配置提交】用户随批次提交的完整运行配置；同一 run_id 的内容不可修改\",\"additionalProperties\":false,\"allOf\":[{\"if\":{\"properties\":{\"purpose\":{\"const\":\"training\"}}},\"then\":{\"required\":[\"training\"]},\"else\":{\"not\":{\"required\":[\"training\"]}}},{\"if\":{\"properties\":{\"purpose\":{\"enum\":[\"evaluation\",\"training\"]}}},\"then\":{\"properties\":{\"scoring\":{\"properties\":{\"enabled\":{\"const\":true}}}}}}]}";
+  option (message_rule) = "{\"description\":\"【功能：整批运行配置提交】用户随批次提交的完整运行配置；同一 run_id 的内容不可修改\",\"additionalProperties\":false,\"allOf\":[{\"if\":{\"properties\":{\"purpose\":{\"const\":\"training\"}}},\"then\":{\"required\":[\"training\"]},\"else\":{\"not\":{\"required\":[\"training\"]}}},{\"if\":{\"properties\":{\"purpose\":{\"enum\":[\"evaluation\",\"training\"]}}},\"then\":{\"properties\":{\"scoring\":{\"properties\":{\"enabled\":{\"const\":true}}}}}},{\"if\":{\"required\":[\"execution_kind\"],\"properties\":{\"execution_kind\":{\"const\":\"instance_interaction\"}}},\"then\":{\"required\":[\"instance\"],\"properties\":{\"limits\":{\"required\":[\"total_timeout_ms\",\"finalize_reserve_ms\"]}}}},{\"if\":{\"anyOf\":[{\"not\":{\"required\":[\"execution_kind\"]}},{\"properties\":{\"execution_kind\":{\"const\":\"agent_episode\"}}}]},\"then\":{\"not\":{\"required\":[\"instance\"]},\"properties\":{\"limits\":{\"required\":[\"total_timeout_ms\",\"finalize_reserve_ms\",\"max_generations\",\"max_tool_calls\",\"max_total_output_tokens\"]}}}}]}";
   optional bytes schema_version = 1 [(json_value) = true, json_name = "schema_version", (required) = true, (field_rule) = "{\"const\":\"vnext.3\",\"description\":\"【功能：整批运行配置提交】契约版本\"}"];
   optional string run_id = 2 [json_name = "run_id", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string purpose = 3 [json_name = "purpose", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】结果用途；不决定评分算法\",\"enum\":[\"evaluation\",\"training\",\"trajectory_collection\"]}"];
-  optional ComponentRef dataset_package = 4 [json_name = "dataset_package", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户唯一的数据集代码包选择；Adapter、Environment 和 Scorer 来自同一包版本\"}"];
+  optional ComponentRef dataset_package = 4 [json_name = "dataset_package", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户唯一的数据集代码包选择；Adapter、Environment 和 Scorer 来自同一包版本\"}"];
   reserved 5;
   reserved "environment";
-  optional ComponentSpec agent = 6 [json_name = "agent", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】智能体实现与参数；不提供 Agent 池或 placement；按 agent 角色校验接口和配置\"}"];
-  repeated ToolBinding tools = 7 [json_name = "tools", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】完整显式工具绑定；空数组要求实际无模型可见工具，不兼容的 Agent 必须拒绝\"}"];
-  optional ScoringSpec scoring = 8 [json_name = "scoring", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户填写是否评分；Server 校验，Worker 据此决定是否调用包内 Scorer\"}"];
-  optional BackendSpec backend = 9 [json_name = "backend", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户填写后端实现、参数和资源上限；Server 调度后由 Worker 创建该后端\"}"];
-  optional ModelSpec model = 10 [json_name = "model", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户填写模型端点、身份和生成参数；Worker 统一通过 ModelProvider 调用\"}"];
+  optional ComponentSpec agent = 6 [json_name = "agent", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】智能体实现与参数；不提供 Agent 池或 placement；按 agent 角色校验接口和配置\"}"];
+  repeated ToolBinding tools = 7 [json_name = "tools", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】完整显式工具绑定；空数组要求实际无模型可见工具，不兼容的 Agent 必须拒绝\"}"];
+  optional ScoringSpec scoring = 8 [json_name = "scoring", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户填写是否评分；Server 校验，Worker 据此决定是否调用包内 Scorer\"}"];
+  optional BackendSpec backend = 9 [json_name = "backend", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户填写后端实现、参数和资源上限；Server 调度后由 Worker 创建该后端\"}"];
+  optional ModelSpec model = 10 [json_name = "model", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户填写模型端点、身份和生成参数；Worker 统一通过 ModelProvider 调用\"}"];
   optional Limits limits = 11 [json_name = "limits", (required) = true, (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户填写 episode 的时间和次数预算；Server 与 Worker 共同执行这些限制\"}"];
   optional RetryPolicy retry = 12 [json_name = "retry", (required) = true, (field_rule) = "{\"default\":{},\"description\":\"【功能：整批运行配置提交】用户填写基础设施失败重试上限和退避；只有 Server 读取并决定新 attempt\"}"];
   optional int64 trajectory_retention_days = 13 [json_name = "trajectory_retention_days", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：整批运行配置提交】Server 从本次结果首次接纳起保存权威轨迹的天数；不改变记录内容或续期重传\",\"default\":7}"];
   optional TrainingSpec training = 14 [json_name = "training", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】仅 purpose=training 时必填；评测和轨迹采集时禁止出现\"}"];
   optional RuntimeSpec runtime = 15 [json_name = "runtime", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】用户显式固定镜像覆盖；Worker 优先于 task 和 package 使用，Server 原样转发\"}"];
+  optional Resources scheduling_resources = 16 [json_name = "scheduling_resources", (field_rule) = "{\"description\":\"【功能：整批运行配置提交】可选的调度装箱估值覆盖；Server 用于 Worker 选择，不改变 backend.resources 执行硬限制；省略时使用 OnlineProfile 或平台默认\"}"];
+  optional string execution_kind = 17 [json_name = "execution_kind", (field_rule) = "{\"enum\":[\"agent_episode\",\"instance_interaction\"],\"default\":\"agent_episode\",\"description\":\"【功能：执行监督模式】选择普通 Agent 评测闭环或面向环境实例的交互会话；省略保持普通 Agent 语义\"}"];
+  optional InstanceSpec instance = 18 [json_name = "instance", (field_rule) = "{\"description\":\"【功能：环境实例交互】仅 execution_kind=instance_interaction 时提供的 env-gateway 实例参数；生命周期由 Worker 管理\"}"];
+}
+
+message InstanceSpec {
+  option (message_rule) = "{\"description\":\"【功能：环境实例交互】Worker 创建和管理的 env-gateway 实例约束\",\"additionalProperties\":false}";
+  optional string image = 1 [json_name = "image", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：环境实例交互】gateway 镜像\"}"];
+  optional string cluster_name = 2 [json_name = "cluster_name", (required) = true, (field_rule) = "{\"enum\":[\"dbox\",\"pbox\",\"hbox\"],\"description\":\"【功能：环境实例交互】gateway 集群\"}"];
+  optional int64 ttl_seconds = 3 [json_name = "ttl_seconds", (required) = true, (field_rule) = "{\"minimum\":60,\"maximum\":86400,\"description\":\"【功能：环境实例交互】远端实例 TTL\"}"];
+  optional string user = 4 [json_name = "user", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：环境实例交互】经 ACL 约束的 gateway 用户\"}"];
+  optional string project = 5 [json_name = "project", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：环境实例交互】经 ACL 约束的 gateway 项目\"}"];
+  optional string credential_ref = 6 [json_name = "credential_ref", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：环境实例交互】Worker secret 引用\"}"];
+  optional string network_policy = 7 [json_name = "network_policy", (required) = true, (field_rule) = "{\"enum\":[\"restricted\",\"internet\"],\"description\":\"【功能：环境实例交互】远端网络策略\"}"];
+  optional int64 session_timeout_ms = 8 [json_name = "session_timeout_ms", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：环境实例交互】会话时长\"}"];
+  optional Resources resources = 9 [json_name = "resources", (required) = true, (field_rule) = "{\"description\":\"【功能：环境实例交互】远端实例资源，由 gateway provider 校验\"}"];
+  optional bytes extra_params = 10 [json_name = "extra_params", (json_value) = true, (field_rule) = "{\"type\":\"object\",\"description\":\"【功能：环境实例交互】provider 扩展参数\"}"];
 }

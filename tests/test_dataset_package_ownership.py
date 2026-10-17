@@ -177,6 +177,13 @@ class ScoringNetworkContract(unittest.TestCase):
             declaration["scoring_internet_access"] = True
             with self.assertRaisesRegex(ValueError, "belong to the dataset environment"):
                 validate_declaration(declaration)
+            declaration.pop("scoring_internet_access")
+            declaration["resource_prior"] = {
+                "cpu_cores": 1, "memory_bytes": 1024,
+                "disk_bytes": 2048, "process_limit": 4,
+            }
+            with self.assertRaisesRegex(ValueError, "resource prior belong to the dataset environment"):
+                validate_declaration(declaration)
 
     def test_manifest_catalog_keeps_network_policies_independent(self):
         from copy import deepcopy
@@ -200,6 +207,18 @@ class ScoringNetworkContract(unittest.TestCase):
         metadata = manifest_catalog(manifest, component, [])["components"][0]
         self.assertNotIn("requires_scoring_internet_access", metadata)
         self.assertFalse(metadata.get("requires_scoring_internet_access", False))
+        candidate = deepcopy(manifest)
+        candidate["resource_prior"] = {
+            "cpu_cores": 1, "memory_bytes": 1024,
+            "disk_bytes": 2048, "process_limit": 4,
+        }
+        registry.validate("PackageManifest", candidate)
+        prior_metadata = manifest_catalog(candidate, component, [])["components"][0]
+        self.assertEqual(prior_metadata["resource_prior"], candidate["resource_prior"])
+        agent = json.loads((ROOT / "tests/fixtures/contracts/packages/plain_agent/manifest.json").read_bytes())
+        agent["resource_prior"] = candidate["resource_prior"]
+        with self.assertRaises(Exception):
+            registry.validate("PackageManifest", agent)
         self.assertEqual(manifest, original)
         for value in ("true", 1, None):
             candidate = deepcopy(manifest)
@@ -221,3 +240,10 @@ class ScoringNetworkContract(unittest.TestCase):
                 manifest = build_manifest(candidate, Path(directory))
                 self.assertEqual(manifest.pop("scoring_internet_access"), value)
                 self.assertEqual(manifest, baseline)
+            candidate = dict(package, declaration=deepcopy(package["declaration"]))
+            candidate["declaration"]["resource_prior"] = {
+                "cpu_cores": 1, "memory_bytes": 1024,
+                "disk_bytes": 2048, "process_limit": 4,
+            }
+            manifest = build_manifest(candidate, Path(directory))
+            self.assertEqual(manifest["resource_prior"], candidate["declaration"]["resource_prior"])

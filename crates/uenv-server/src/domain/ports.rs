@@ -8,11 +8,23 @@ pub type SharedEpisodeRepository = Arc<Mutex<Box<dyn EpisodeRepository>>>;
 pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagementRepository {
     fn storage_identity(&self) -> Result<String>;
     fn retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot>;
-    fn result_retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot>;
+    fn result_retention_snapshot(
+        &self,
+        now: u64,
+    ) -> Result<crate::domain::retention::RetentionSnapshot>;
     fn result_files_expires_at(&self, episode: &str, attempt: u64) -> Result<Option<u64>>;
     fn record_reclaimed_file(&self, reference: &Value) -> Result<()>;
     fn reserve_attempt_file(&mut self, worker: &str, request: &Value) -> Result<()>;
     fn scheduling_metrics(&self) -> Result<crate::domain::monitoring::SchedulingMetrics>;
+    fn shadow_gate_status(&self) -> Result<crate::domain::monitoring::ShadowGateStatus>;
+    /// Audited, operator-reviewed recovery from an automatically frozen resource profile.
+    fn thaw_resource_profile(
+        &mut self,
+        profile_key: &str,
+        actor: &str,
+        reason: &str,
+        now: u64,
+    ) -> Result<u64>;
     fn record_input_file(&mut self, reference: &Value) -> Result<()>;
     fn has_input_file(&self, reference: &Value) -> Result<bool>;
     /// Read-only preflight. The final submission transaction repeats validation.
@@ -58,6 +70,23 @@ pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagement
     fn run_ids(&self, limit: usize, offset: usize) -> Result<Vec<String>>;
     fn run_status(&self, run_id: &str) -> Result<Value>;
     fn run_spec(&self, run_id: &str) -> Result<Value>;
+    /// Owner identity for application-level ACL. Legacy repositories may
+    /// leave this unset; instance-interaction submissions must require it.
+    fn bind_run_owner(&mut self, _run_id: &str, _principal: &str) -> Result<()> {
+        Ok(())
+    }
+    fn run_owner(&self, _run_id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn episode_run_id(&self, _episode_id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn active_dispatch(&self, _episode_id: &str) -> Result<Option<Value>> {
+        Ok(None)
+    }
+    fn worker_registration(&self, _worker_id: &str) -> Result<Option<Value>> {
+        Ok(None)
+    }
     fn statuses(&self, run_id: &str) -> Result<Vec<(String, String)>>;
     fn results(&self, run_id: &str) -> Result<Vec<Value>>;
     fn reserve(
@@ -74,10 +103,57 @@ pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagement
     fn reserve_waiting(
         &mut self,
         strategy: crate::domain::placement_policy::PlacementStrategy,
+        resource_estimate: bool,
+        resource_shadow: bool,
         epoch: u64,
         now: u64,
         lease_ms: u64,
     ) -> Result<()>;
     fn next_scheduling_wakeup(&self, now: u64) -> Result<Option<u64>>;
     fn confirm_cleanup(&mut self, worker_id: &str, confirmation: &Value, now: u64) -> Result<bool>;
+    /// Persist or project an instance state report after exact dispatch/lease
+    /// validation. Repositories that have not yet enabled the projection keep
+    /// the validation boundary but do not silently accept an unrelated lease.
+    fn report_instance_state(
+        &mut self,
+        worker_id: &str,
+        report: &Value,
+        _now: u64,
+    ) -> Result<()> {
+        let dispatch = self
+            .active_dispatch(report["episode_id"].as_str().unwrap_or_default())?
+            .ok_or_else(|| uenv_contracts::ControlError::new("INSTANCE_DISPATCH_NOT_ACTIVE"))?;
+        if dispatch["worker_id"] != worker_id || dispatch["lease"] != report["lease"] {
+            return Err(uenv_contracts::ControlError::new("INSTANCE_LEASE_MISMATCH"));
+        }
+        Ok(())
+    }
+    fn report_instance_operation(
+        &mut self,
+        worker_id: &str,
+        report: &Value,
+        now: u64,
+    ) -> Result<()> {
+        self.report_instance_state(worker_id, report, now)
+    }
+    fn instance_state_projection(&self, _episode_id: &str, _attempt_id: u64) -> Result<Option<Value>> {
+        Ok(None)
+    }
+    fn instance_operation_projection(&self, _episode_id: &str, _attempt_id: u64, _operation_id: &str) -> Result<Option<Value>> {
+        Ok(None)
+    }
+    fn acquire_model_permit(
+        &mut self,
+        worker_id: &str,
+        request: &Value,
+        hard_limit: u64,
+        now: u64,
+    ) -> Result<Value>;
+    fn release_model_permit(
+        &mut self,
+        worker_id: &str,
+        request: &Value,
+        hard_limit: u64,
+        now: u64,
+    ) -> Result<bool>;
 }

@@ -17,6 +17,11 @@ pub trait Backend {
         request: &ScoringSandboxRequest,
         timeout_ms: u64,
     ) -> Result<Value>;
+    /// Optional per-attempt telemetry while the isolated backend is still alive.
+    /// Missing or unreadable telemetry must not be treated as zero usage.
+    fn resource_sample(&self) -> Option<Value> {
+        None
+    }
     fn close(&mut self) -> Result<()>;
 }
 

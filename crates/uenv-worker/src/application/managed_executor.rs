@@ -74,6 +74,7 @@ pub struct ManagedExecutor {
     pub schema: Arc<ContractSchema>,
     pub capabilities: BTreeSet<String>,
     pub files: PathBuf,
+    pub model_admission: Arc<std::sync::RwLock<Option<Arc<dyn super::ports::WorkerServer>>>>,
 }
 
 fn merge_companion(selected: &mut Option<Value>, service: &Value) -> Result<()> {
@@ -93,6 +94,8 @@ struct RoleProcess {
     readable_artifacts: Rc<RefCell<BTreeSet<Vec<u8>>>>,
     slot: Slot,
     files: Rc<RefCell<dyn FileStore>>,
+    model_admission: Arc<std::sync::RwLock<Option<Arc<dyn super::ports::WorkerServer>>>>,
+    admission_context: Value,
 }
 impl RoleProcess {
     fn get(&self) -> Result<Rc<RpcProcess>> {
@@ -196,7 +199,30 @@ impl ScorerHost for RoleProcess {
 }
 impl ModelProvider for RoleProcess {
     fn generate(&mut self, r: &Value) -> Result<Value> {
-        RpcModelProvider(self.get()?).generate_with_files(r, self.files.clone())
+        let admission_context = self.admission_context.clone();
+        let admission = self.model_admission.clone();
+        let mut callback = move |method: &str, params: &Value| {
+            let server = admission
+                .read()
+                .map_err(|_| ControlError::new("MODEL_ADMISSION_UNAVAILABLE"))?
+                .clone()
+                .ok_or_else(|| ControlError::new("MODEL_ADMISSION_UNAVAILABLE"))?;
+            let mut request = admission_context.clone();
+            for (key, value) in params
+                .as_object()
+                .ok_or_else(|| ControlError::new("INVALID_MODEL_PERMIT_REQUEST"))?
+            {
+                request[key] = value.clone();
+            }
+            let handle = tokio::runtime::Handle::current();
+            if method == "model.acquire_permit" {
+                handle.block_on(server.acquire_model_permit(&request))
+            } else {
+                handle.block_on(server.release_model_permit(&request))?;
+                Ok(serde_json::Value::Null)
+            }
+        };
+        RpcModelProvider(self.get()?).generate_with_files(r, self.files.clone(), &mut callback)
     }
 }
 impl ToolHost for RoleProcess {
@@ -477,6 +503,9 @@ impl Backend for RoleBackend {
         params["remaining_timeout_ms"] = json!(remaining()?);
         process.call(&format!("sandbox.{operation}"), params, remaining()?)
     }
+    fn resource_sample(&self) -> Option<Value> {
+        self.backend.resource_sample()
+    }
     fn close(&mut self) -> Result<()> {
         // The backend owns container/cgroup revocation; reap RPC transports
         // afterwards, including when resource cleanup reports an error.
@@ -493,6 +522,10 @@ impl Backend for RoleBackend {
     }
 }
 impl AttemptExecutor for ManagedExecutor {
+    fn available_resources(&self, registration: &Value) -> Option<Value> {
+        super::available_resources::sample(&self.settings, registration)
+    }
+
     fn recover(&self, plan: &Value) -> Result<()> {
         ManagedExecutor::recover(self, plan)
     }
@@ -609,6 +642,8 @@ impl AttemptExecutor for ManagedExecutor {
                     readable_artifacts: readable_artifacts.clone(),
                     slot: Default::default(),
                     files: shared.clone(),
+                    model_admission: self.model_admission.clone(),
+                    admission_context: json!({"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"lease":dispatch["lease"]}),
                 },
             );
         }

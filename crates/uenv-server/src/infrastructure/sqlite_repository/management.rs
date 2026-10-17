@@ -60,15 +60,17 @@ fn saved(db: &Connection, kind: &str, id: &str) -> Result<Value> {
     if kind == "training" {
         let rows:Vec<(String,u64,Option<String>)>=db.prepare("SELECT request,created_at_ms,observation FROM training_attempts WHERE training_id=? ORDER BY rowid").map_err(db_error)?.query_map([id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(db_error)?.collect::<std::result::Result<_,_>>().map_err(db_error)?;
         if !rows.is_empty() {
-            let mut attempts=Vec::new();
-            for (request,created,observation) in rows {
-                let request=decode(request)?;
-                value["current_attempt_id"]=request["attempt_id"].clone();
-                let mut item=json!({"request":request,"created_at_ms":created});
-                if let Some(raw)=observation { item["observation"]=decode(raw)?; }
+            let mut attempts = Vec::new();
+            for (request, created, observation) in rows {
+                let request = decode(request)?;
+                value["current_attempt_id"] = request["attempt_id"].clone();
+                let mut item = json!({"request":request,"created_at_ms":created});
+                if let Some(raw) = observation {
+                    item["observation"] = decode(raw)?;
+                }
                 attempts.push(item);
             }
-            value["attempts"]=json!(attempts);
+            value["attempts"] = json!(attempts);
         }
     }
     Ok(value)
@@ -135,8 +137,10 @@ pub(super) fn validate_submission(db: &Connection, batch: &Value) -> Result<()> 
             }
         }
         if let Some(parent) = metadata.get("training_id").and_then(Value::as_str) {
-            let training=saved(db,"training",parent)?;
-            if training["current_attempt_id"] != metadata["training_attempt_id"] { return Err(ControlError::new("STALE_TRAINING_ATTEMPT")); }
+            let training = saved(db, "training", parent)?;
+            if training["current_attempt_id"] != metadata["training_attempt_id"] {
+                return Err(ControlError::new("STALE_TRAINING_ATTEMPT"));
+            }
             if training["stop_requested"] == true {
                 return Err(ControlError::new("TRAINING_STOP_REQUESTED"));
             }
@@ -204,7 +208,8 @@ impl RunManagementRepository for SqliteEpisodeRepository {
         if let Some((old, _)) = &previous {
             let old = decode(old.clone())?;
             if old["workspace_id"] != registration["workspace_id"]
-                || old["submitted_by"] != registration["submitted_by"] {
+                || old["submitted_by"] != registration["submitted_by"]
+            {
                 return Err(ControlError::new("MANAGEMENT_OWNERSHIP_CONFLICT"));
             }
         }
@@ -213,9 +218,14 @@ impl RunManagementRepository for SqliteEpisodeRepository {
                 return Err(ControlError::new("MANAGEMENT_IDEMPOTENCY_CONFLICT"));
             }
         } else {
-            if let Some(space)=registration["workspace_id"].as_str() {
-                let snapshot=quota::usage(&tx,space)?;
-                if kind=="run" && u64_field(&snapshot,"pending_runs")? >= u64_field(&snapshot["policy"],"max_pending_runs")? { return Err(ControlError::retryable("WORKSPACE_PENDING_QUOTA")); }
+            if let Some(space) = registration["workspace_id"].as_str() {
+                let snapshot = quota::usage(&tx, space)?;
+                if kind == "run"
+                    && u64_field(&snapshot, "pending_runs")?
+                        >= u64_field(&snapshot["policy"], "max_pending_runs")?
+                {
+                    return Err(ControlError::retryable("WORKSPACE_PENDING_QUOTA"));
+                }
             }
             if kind == "run" {
                 if let Some(parent) = registration.get("training_id").and_then(Value::as_str) {
@@ -283,14 +293,25 @@ impl RunManagementRepository for SqliteEpisodeRepository {
     fn stop_managed(&mut self, target: &Value, now: u64) -> Result<Value> {
         let kind = string(target, "kind")?;
         let id = string(target, "id")?;
-        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
-        let record=saved(&tx,kind,id)?;
-        if let Some(attempt)=target.get("expected_training_attempt_id") {
-            if kind!="training" || record["current_attempt_id"]!=*attempt { return Err(ControlError::new("STALE_TRAINING_ATTEMPT")); }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let record = saved(&tx, kind, id)?;
+        if let Some(attempt) = target.get("expected_training_attempt_id") {
+            if kind != "training" || record["current_attempt_id"] != *attempt {
+                return Err(ControlError::new("STALE_TRAINING_ATTEMPT"));
+            }
         }
-        tx.execute("UPDATE managed_records SET stop_requested=1 WHERE kind=? AND id=?",params![kind,id]).map_err(db_error)?;
-        if kind=="training" && record["training"]["execution"]=="local" { cancel_training_sampling(&tx,id,now)?; }
-        let result=saved(&tx,kind,id)?;
+        tx.execute(
+            "UPDATE managed_records SET stop_requested=1 WHERE kind=? AND id=?",
+            params![kind, id],
+        )
+        .map_err(db_error)?;
+        if kind == "training" && record["training"]["execution"] == "local" {
+            cancel_training_sampling(&tx, id, now)?;
+        }
+        let result = saved(&tx, kind, id)?;
         tx.commit().map_err(db_error)?;
         Ok(result)
     }
@@ -302,7 +323,11 @@ impl RunManagementRepository for SqliteEpisodeRepository {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        if kind=="training" && saved(&tx,kind,id)?["current_attempt_id"] != request["training_attempt_id"] { return Err(ControlError::new("STALE_TRAINING_ATTEMPT")); }
+        if kind == "training"
+            && saved(&tx, kind, id)?["current_attempt_id"] != request["training_attempt_id"]
+        {
+            return Err(ControlError::new("STALE_TRAINING_ATTEMPT"));
+        }
         let prior: Option<(Option<String>, u64, u64)> = tx
             .query_row(
                 "SELECT owner,epoch,expires_at_ms FROM managed_records WHERE kind=? AND id=?",
@@ -330,7 +355,8 @@ impl RunManagementRepository for SqliteEpisodeRepository {
         let target = &lease["target"];
         let kind = string(target, "kind")?;
         let id = string(target, "id")?;
-        let local = kind=="training" && saved(&self.db,kind,id)?["training"]["execution"] == "local";
+        let local =
+            kind == "training" && saved(&self.db, kind, id)?["training"]["execution"] == "local";
         if (kind == "training" && observation["source"] != if local { "bridge" } else { "ray" })
             || (kind == "run" && observation["source"] != "bridge")
         {
@@ -341,7 +367,10 @@ impl RunManagementRepository for SqliteEpisodeRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let current = saved(&tx, kind, id)?;
-        if kind=="training" && current["current_attempt_id"] != observation["training_attempt_id"] { return Err(ControlError::new("STALE_TRAINING_ATTEMPT")); }
+        if kind == "training" && current["current_attempt_id"] != observation["training_attempt_id"]
+        {
+            return Err(ControlError::new("STALE_TRAINING_ATTEMPT"));
+        }
         let mut merged = observation.clone();
         // A failed read preserves confirmed state/metrics, but carries the new read error.
         for key in [
@@ -392,42 +421,82 @@ impl RunManagementRepository for SqliteEpisodeRepository {
         if changed != 1 {
             return Err(ControlError::new("STALE_MANAGEMENT_OBSERVATION"));
         }
-        if let Some(attempt)=observation["training_attempt_id"].as_str() {
-            tx.execute("UPDATE training_attempts SET observation=? WHERE training_id=? AND attempt_id=?",params![encode(&merged)?,id,attempt]).map_err(db_error)?;
+        if let Some(attempt) = observation["training_attempt_id"].as_str() {
+            tx.execute(
+                "UPDATE training_attempts SET observation=? WHERE training_id=? AND attempt_id=?",
+                params![encode(&merged)?, id, attempt],
+            )
+            .map_err(db_error)?;
         }
         let result = saved(&tx, kind, id)?;
         tx.commit().map_err(db_error)?;
         Ok(result)
     }
-    fn workspace_quota(&mut self, request:&Value) -> Result<Value> {
-        let space=string(request,"workspace_id")?;
-        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
-        if let Some(policy)=request.get("policy") { tx.execute("INSERT INTO workspace_quotas VALUES(?,?) ON CONFLICT(workspace_id) DO UPDATE SET policy=excluded.policy",params![space,encode(policy)?]).map_err(db_error)?; }
-        let mut snapshot=quota::usage(&tx,space)?;
-        snapshot["result_charged_bytes"]=json!(super::result_storage::charged(&tx,space)?);
+    fn workspace_quota(&mut self, request: &Value) -> Result<Value> {
+        let space = string(request, "workspace_id")?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        if let Some(policy) = request.get("policy") {
+            tx.execute("INSERT INTO workspace_quotas VALUES(?,?) ON CONFLICT(workspace_id) DO UPDATE SET policy=excluded.policy",params![space,encode(policy)?]).map_err(db_error)?;
+        }
+        let mut snapshot = quota::usage(&tx, space)?;
+        snapshot["result_charged_bytes"] = json!(super::result_storage::charged(&tx, space)?);
         tx.commit().map_err(db_error)?;
         Ok(snapshot)
     }
-    fn begin_training_attempt(&mut self, request:&Value, now:u64) -> Result<Value> {
-        let id=string(request,"training_id")?;
-        let attempt=string(request,"attempt_id")?;
-        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
-        let current=saved(&tx,"training",id)?;
-        if current["training"]["execution"]!="local" || current["training"]["fingerprint"]!=request["fingerprint"] { return Err(ControlError::new("TRAINING_RECOVERY_CONFIG_CONFLICT")); }
-        let prior:Option<String>=tx.query_row("SELECT request FROM training_attempts WHERE training_id=? AND attempt_id=?",params![id,attempt],|r|r.get(0)).optional().map_err(db_error)?;
-        if let Some(prior)=prior {
-            if decode(prior)?!=*request { return Err(ControlError::new("TRAINING_ATTEMPT_CONFLICT")); }
+    fn begin_training_attempt(&mut self, request: &Value, now: u64) -> Result<Value> {
+        let id = string(request, "training_id")?;
+        let attempt = string(request, "attempt_id")?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let current = saved(&tx, "training", id)?;
+        if current["training"]["execution"] != "local"
+            || current["training"]["fingerprint"] != request["fingerprint"]
+        {
+            return Err(ControlError::new("TRAINING_RECOVERY_CONFIG_CONFLICT"));
+        }
+        let prior: Option<String> = tx
+            .query_row(
+                "SELECT request FROM training_attempts WHERE training_id=? AND attempt_id=?",
+                params![id, attempt],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(prior) = prior {
+            if decode(prior)? != *request {
+                return Err(ControlError::new("TRAINING_ATTEMPT_CONFLICT"));
+            }
             return Ok(current);
         }
-        if current["current_attempt_id"] != request["previous_attempt_id"] { return Err(ControlError::new("STALE_TRAINING_ATTEMPT")); }
+        if current["current_attempt_id"] != request["previous_attempt_id"] {
+            return Err(ControlError::new("STALE_TRAINING_ATTEMPT"));
+        }
         if current.get("current_attempt_id").is_some() {
-            if !["completed","failed","cancelled"].contains(&current["observation"]["state"].as_str().unwrap_or("")) { return Err(ControlError::new("PREVIOUS_TRAINER_TERMINATION_UNCONFIRMED")); }
-            if request.get("checkpoint_path").is_none() || request.get("checkpoint_step").is_none() { return Err(ControlError::new("RECOVERY_CHECKPOINT_REQUIRED")); }
-        } else if request.get("checkpoint_path").is_some() || request.get("checkpoint_step").is_some() { return Err(ControlError::new("UNEXPECTED_INITIAL_CHECKPOINT")); }
-        cancel_training_sampling(&tx,id,now)?;
+            if !["completed", "failed", "cancelled"]
+                .contains(&current["observation"]["state"].as_str().unwrap_or(""))
+            {
+                return Err(ControlError::new(
+                    "PREVIOUS_TRAINER_TERMINATION_UNCONFIRMED",
+                ));
+            }
+            if request.get("checkpoint_path").is_none() || request.get("checkpoint_step").is_none()
+            {
+                return Err(ControlError::new("RECOVERY_CHECKPOINT_REQUIRED"));
+            }
+        } else if request.get("checkpoint_path").is_some()
+            || request.get("checkpoint_step").is_some()
+        {
+            return Err(ControlError::new("UNEXPECTED_INITIAL_CHECKPOINT"));
+        }
+        cancel_training_sampling(&tx, id, now)?;
         tx.execute("INSERT INTO training_attempts(training_id,attempt_id,request,created_at_ms) VALUES(?,?,?,?)",params![id,attempt,encode(request)?,now]).map_err(db_error)?;
         tx.execute("UPDATE managed_records SET stop_requested=0,owner=NULL,epoch=epoch+1,expires_at_ms=0,sequence=0,observation=NULL,observed_at_ms=NULL WHERE kind='training' AND id=?",[id]).map_err(db_error)?;
-        let result=saved(&tx,"training",id)?;
+        let result = saved(&tx, "training", id)?;
         tx.commit().map_err(db_error)?;
         Ok(result)
     }
@@ -621,13 +690,23 @@ fn catalog(db: &Connection, query: &Value, now: u64) -> Result<Value> {
     Ok(result)
 }
 
-fn cancel_training_sampling(tx: &rusqlite::Transaction<'_>, id: &str, now:u64) -> Result<()> {
-        let runs:Vec<String>=tx.prepare("SELECT id FROM managed_records WHERE kind='run' AND json_extract(registration,'$.training_id')=?").map_err(db_error)?.query_map([id],|r|r.get(0)).map_err(db_error)?.collect::<std::result::Result<_,_>>().map_err(db_error)?;
-        for run in runs {
-            tx.execute("UPDATE managed_records SET stop_requested=1 WHERE kind='run' AND id=?",[&run]).map_err(db_error)?;
-            tx.execute("UPDATE runs SET cancellation_requested=1 WHERE run_id=?",[&run]).map_err(db_error)?;
-            let rows:Vec<(String,String,String)>=tx.prepare("SELECT episode_id,state,plan FROM episodes WHERE run_id=? AND state IN ('queued','dispatched')").map_err(db_error)?.query_map([&run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(db_error)?.collect::<std::result::Result<_,_>>().map_err(db_error)?;
-            for (episode,state,plan) in rows { cancel_in_transaction(&tx,&episode,&state,plan,now)?; }
+fn cancel_training_sampling(tx: &rusqlite::Transaction<'_>, id: &str, now: u64) -> Result<()> {
+    let runs:Vec<String>=tx.prepare("SELECT id FROM managed_records WHERE kind='run' AND json_extract(registration,'$.training_id')=?").map_err(db_error)?.query_map([id],|r|r.get(0)).map_err(db_error)?.collect::<std::result::Result<_,_>>().map_err(db_error)?;
+    for run in runs {
+        tx.execute(
+            "UPDATE managed_records SET stop_requested=1 WHERE kind='run' AND id=?",
+            [&run],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "UPDATE runs SET cancellation_requested=1 WHERE run_id=?",
+            [&run],
+        )
+        .map_err(db_error)?;
+        let rows:Vec<(String,String,String)>=tx.prepare("SELECT episode_id,state,plan FROM episodes WHERE run_id=? AND state IN ('queued','dispatched')").map_err(db_error)?.query_map([&run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(db_error)?.collect::<std::result::Result<_,_>>().map_err(db_error)?;
+        for (episode, state, plan) in rows {
+            cancel_in_transaction(&tx, &episode, &state, plan, now)?;
         }
+    }
     Ok(())
 }
