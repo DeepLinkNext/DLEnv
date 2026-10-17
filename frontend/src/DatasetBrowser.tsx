@@ -221,7 +221,7 @@ export function DatasetBrowser({
           </>
         }
       />
-      {identity && <HubViewTabs mineLabel="我的数据集" value={view} onChange={value => { setView(value); setOffset(0); setCatalog(undefined); setSelected(undefined); }} />}
+      {identity && <HubViewTabs resourceLabel="数据集" value={view} onChange={value => { setView(value); setOffset(0); setCatalog(undefined); setSelected(undefined); }} />}
       <Panel>
         <div className="table-toolbar">
           <SearchBox

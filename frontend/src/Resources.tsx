@@ -129,7 +129,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
           </>
         }
       />
-      {identity && <HubViewTabs mineLabel={`我的${roleName[role]}`} value={view} onChange={value => { setView(value); setOffsets([0]); setPage(undefined); setPackageId(undefined); setSelected(undefined); }} />}
+      {identity && <HubViewTabs resourceLabel={roleName[role]} value={view} onChange={value => { setView(value); setOffsets([0]); setPage(undefined); setPackageId(undefined); setSelected(undefined); }} />}
       <Panel>
         <div className="table-toolbar">
           <SearchBox
