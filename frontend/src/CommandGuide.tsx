@@ -86,7 +86,7 @@ export function PublicationGuide({ role }: { role: PackageRole }) {
   const { capabilities } = useStore();
   if (!capabilities?.environment_publication) return null;
   const publication = {
-    dataset: { label: "环境", directory: "my-environment/code", declaration: "package.yaml 和 dataset.yaml", chapter: "custom-dataset" },
+    dataset: { label: "环境", directory: "my-environment", declaration: "package.yaml 和 dataset.yaml", chapter: "custom-dataset" },
     agent: { label: "智能体", directory: "my-agent", declaration: "agent.yaml", chapter: "custom-agent" },
     tools: { label: "工具", directory: "my-tools", declaration: "tools.yaml", chapter: "custom-tool" },
   }[role];
@@ -98,12 +98,14 @@ export function PublicationGuide({ role }: { role: PackageRole }) {
         <div><a className="btn" href={`${DOCS_URL}?page=${publication.chapter}`} target="_blank" rel="noopener noreferrer"><ExternalLink size={16} />查看{publication.label}{dataset ? "接入" : "开发"}与发布手册</a></div>
         <h3>1. 登录</h3>
         <CopyCommand command={`uenv login --url ${location.origin}`} />
-        <p>在 {publication.declaration} 中填写名称即可，发布时自动归入你的空间。按手册准备{publication.label}{dataset ? "代码与数据" : "代码"}。</p>
-        <h3>2. 在本机构建并发布代码包</h3>
-        <CopyCommand command={`uenv package publish ./${publication.directory} --output component.json`} />
+        <h3>2. 创建并填写本地模板</h3>
+        <CopyCommand command={`uenv init ${role} ./${publication.directory}`} />
+        <p>按手册填写 {publication.declaration} 中的名称，完成模板中的 TODO{dataset ? "并准备原始数据" : ""}后再发布。发布时自动归入你的空间。</p>
+        <h3>3. 在本机构建并发布代码包</h3>
+        <CopyCommand command={`uenv package publish ./${publication.directory}${dataset ? "/code" : ""} --output component.json`} />
         {dataset && <>
-          <h3>3. 发布数据</h3>
-          <CopyCommand command="uenv data publish ./my-environment/data --package component.json" />
+          <h3>4. 发布数据</h3>
+          <CopyCommand command={`uenv data publish ./${publication.directory}/data --package component.json`} />
         </>}
         <Notice>在本机构建并发布，发布后默认仅当前空间可见。{dataset && "使用容器镜像时需指定镜像摘要，并确认当前空间已有镜像仓库访问权限。"}</Notice>
         {dataset

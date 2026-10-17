@@ -572,7 +572,7 @@ assert.equal(nodes(tree, n => typeof n.props?.command === "string" && /--executi
 assert.equal(nodes(tree, n => typeof n.props?.command === "string" && n.props.command.includes("managed-client.yaml")).length, 0);
 reset();
 for (const [role, label, directory, chapter] of [
-  ["dataset", "环境", "my-environment/code", "custom-dataset"],
+  ["dataset", "环境", "my-environment", "custom-dataset"],
   ["agent", "智能体", "my-agent", "custom-agent"],
   ["tools", "工具", "my-tools", "custom-tool"],
 ]) {
@@ -581,7 +581,13 @@ for (const [role, label, directory, chapter] of [
   tree = render(guide.PublicationGuide, { role });
   assert.equal(nodes(tree, n => n.type === "Modal")[0].props.title, `发布自定义${label}`);
   assert.equal(nodes(tree, n => n.props?.command === "uenv hub namespace").length, 0);
-  assert.ok(nodes(tree, n => n.props?.command === `uenv package publish ./${directory} --output component.json`).length);
+  const publicationCommands = nodes(tree, n => typeof n.props?.command === "string").map(n => n.props.command);
+  const initCommand = `uenv init ${role} ./${directory}`;
+  const publishCommand = `uenv package publish ./${directory}${role === "dataset" ? "/code" : ""} --output component.json`;
+  assert.deepEqual(Array.from(publicationCommands), [
+    `uenv login --url ${location.origin}`, initCommand, publishCommand,
+    ...(role === "dataset" ? [`uenv data publish ./${directory}/data --package component.json`] : []),
+  ]);
   assert.ok(nodes(tree, n => n.type === "a" && n.props.href.endsWith(`?page=${chapter}`)).length);
   const dataCommands = nodes(tree, n => n.props?.command?.startsWith("uenv data "));
   assert.deepEqual(Array.from(dataCommands, n => n.props.command), role === "dataset" ? ["uenv data publish ./my-environment/data --package component.json"] : []);
