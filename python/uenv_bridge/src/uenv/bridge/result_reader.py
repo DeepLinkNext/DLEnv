@@ -32,6 +32,7 @@ class ResultReader:
                            "sample_id": e["sample_id"], "dataset": e["dataset"]}} for e in plan["episodes"]]}
         self.client = client
         self.run_id = request["run_spec"]["run_id"]
+        self.execution_kind = request["run_spec"].get("execution_kind", "agent_episode")
         self.pending = {e["episode_id"]: e for e in request["episodes"]}
         if len(self.pending) != len(request["episodes"]):
             raise ValueError("Duplicate episode identity")
@@ -88,8 +89,7 @@ class ResultReader:
                     continue
                 if result["run_id"] != self.run_id:
                     raise ValueError("Result identity does not match submitted episode")
-                if (request["run_spec"].get("execution_kind", "agent_episode")
-                        != "instance_interaction"
+                if (self.execution_kind != "instance_interaction"
                         and (result["sample_id"] != episode["task"]["sample_id"]
                              or result["dataset"] != episode["task"]["dataset"])):
                     raise ValueError("Result identity does not match submitted episode")

@@ -70,6 +70,23 @@ class ResultReaderReconnectTests(unittest.TestCase):
         self.assertEqual(client.read_calls, 2)
         self.assertEqual(client.cancel_calls, 0)
 
+    def test_instance_interaction_results_do_not_require_dataset_identity(self):
+        prepared = {
+            "batch_id": "batch-instance",
+            "run_spec": {"run_id": "run-instance", "execution_kind": "instance_interaction"},
+            "episodes": [{"episode_id": "episode-instance", "task": {}}],
+        }
+        result = {
+            "run_id": "run-instance", "episode_id": "episode-instance",
+            "execution_kind": "instance_interaction", "execution_status": "completed",
+        }
+        client = _Client({"sequence": 1, "result": result})
+        reader = ResultReader(client, prepared, timeout=1)
+        reader.activate(["episode-instance"])
+
+        self.assertEqual(list(reader), [result])
+        self.assertEqual(client.cancel_calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
