@@ -662,25 +662,22 @@
         "max_generations": {
           "type": "integer",
           "minimum": 1,
-          "description": "【功能：episode 执行预算】获准发起的模型生成调用预算；调用失败仍消耗一次"
+          "description": "【功能：episode 执行预算】普通 Agent 获准发起的模型生成调用预算；实例交互省略"
         },
         "max_tool_calls": {
           "type": "integer",
           "minimum": 0,
-          "description": "【功能：episode 执行预算】接受执行的工具调用预算"
+          "description": "【功能：episode 执行预算】普通 Agent 接受执行的工具调用预算；实例交互省略"
         },
         "max_total_output_tokens": {
           "type": "integer",
           "minimum": 1,
-          "description": "【功能：episode 执行预算】episode 累计生成 token 上限"
+          "description": "【功能：episode 执行预算】普通 Agent episode 累计生成 token 上限；实例交互省略"
         }
       },
       "required": [
         "total_timeout_ms",
-        "finalize_reserve_ms",
-        "max_generations",
-        "max_tool_calls",
-        "max_total_output_tokens"
+        "finalize_reserve_ms"
       ]
     },
     "TrainingSpec": {
@@ -789,6 +786,69 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "required": [
+              "execution_kind"
+            ],
+            "properties": {
+              "execution_kind": {
+                "const": "instance_interaction"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "instance"
+            ],
+            "properties": {
+              "limits": {
+                "required": [
+                  "total_timeout_ms",
+                  "finalize_reserve_ms"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "anyOf": [
+              {
+                "not": {
+                  "required": [
+                    "execution_kind"
+                  ]
+                }
+              },
+              {
+                "properties": {
+                  "execution_kind": {
+                    "const": "agent_episode"
+                  }
+                }
+              }
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "instance"
+              ]
+            },
+            "properties": {
+              "limits": {
+                "required": [
+                  "total_timeout_ms",
+                  "finalize_reserve_ms",
+                  "max_generations",
+                  "max_tool_calls",
+                  "max_total_output_tokens"
+                ]
+              }
+            }
+          }
         }
       ],
       "properties": {
@@ -864,21 +924,102 @@
         "scheduling_resources": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
           "description": "【功能：整批运行配置提交】可选的调度装箱估值覆盖；Server 用于 Worker 选择，不改变 backend.resources 执行硬限制；省略时使用 OnlineProfile 或平台默认"
+        },
+        "execution_kind": {
+          "type": "string",
+          "enum": [
+            "agent_episode",
+            "instance_interaction"
+          ],
+          "default": "agent_episode",
+          "description": "【功能：执行监督模式】选择普通 Agent 评测闭环或面向环境实例的交互会话；省略保持普通 Agent 语义"
+        },
+        "instance": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/InstanceSpec",
+          "description": "【功能：环境实例交互】仅 execution_kind=instance_interaction 时提供的 env-gateway 实例参数；生命周期由 Worker 管理"
         }
       },
       "required": [
         "schema_version",
         "run_id",
         "purpose",
-        "dataset_package",
-        "agent",
-        "tools",
-        "scoring",
-        "backend",
-        "model",
         "limits",
         "retry",
         "trajectory_retention_days"
+      ]
+    },
+    "InstanceSpec": {
+      "type": "object",
+      "description": "【功能：环境实例交互】Worker 创建和管理的 env-gateway 实例约束",
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：环境实例交互】gateway 镜像"
+        },
+        "cluster_name": {
+          "type": "string",
+          "enum": [
+            "dbox",
+            "pbox",
+            "hbox"
+          ],
+          "description": "【功能：环境实例交互】gateway 集群"
+        },
+        "ttl_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400,
+          "description": "【功能：环境实例交互】远端实例 TTL"
+        },
+        "user": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：环境实例交互】经 ACL 约束的 gateway 用户"
+        },
+        "project": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：环境实例交互】经 ACL 约束的 gateway 项目"
+        },
+        "credential_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：环境实例交互】Worker secret 引用"
+        },
+        "network_policy": {
+          "type": "string",
+          "enum": [
+            "restricted",
+            "internet"
+          ],
+          "description": "【功能：环境实例交互】远端网络策略"
+        },
+        "session_timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：环境实例交互】会话时长"
+        },
+        "resources": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
+          "description": "【功能：环境实例交互】远端实例资源，由 gateway provider 校验"
+        },
+        "extra_params": {
+          "type": "object",
+          "description": "【功能：环境实例交互】provider 扩展参数"
+        }
+      },
+      "required": [
+        "image",
+        "cluster_name",
+        "ttl_seconds",
+        "user",
+        "project",
+        "credential_ref",
+        "network_policy",
+        "session_timeout_ms",
+        "resources"
       ]
     },
     "ContentPart": {
@@ -1699,11 +1840,9 @@
       "required": [
         "request_id",
         "episode_id",
-        "task",
         "seed",
         "sample_index",
-        "batch_id",
-        "resolved_dataset"
+        "batch_id"
       ]
     },
     "BatchRequest": {
@@ -1981,27 +2120,32 @@
         "scheduling_prior": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
           "description": "【功能：Hub 资源估值先验】Server 从已锁定 dataset_package 版本的 PackageManifest 派生，仅作为调度冷启动估值；不替代 backend.resources 执行限制"
+        },
+        "execution_kind": {
+          "type": "string",
+          "enum": [
+            "agent_episode",
+            "instance_interaction"
+          ],
+          "description": "【功能：执行监督模式】锁定本次执行路径"
+        },
+        "instance": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/InstanceSpec",
+          "description": "【功能：环境实例交互】锁定的 env-gateway 实例约束"
         }
       },
       "required": [
         "episode_id",
-        "task",
         "seed",
         "run_id",
         "purpose",
-        "model",
         "limits",
-        "scoring",
-        "dataset_package",
-        "agent",
-        "backend",
         "attempt_id",
         "tools",
         "required_capabilities",
         "internet_access",
         "plan_digest",
-        "deadline_at_ms",
-        "resolved_dataset"
+        "deadline_at_ms"
       ]
     },
     "DispatchRequest": {
@@ -2081,18 +2225,35 @@
       "allOf": [
         {
           "if": {
+            "required": [
+              "execution_kind"
+            ],
             "properties": {
-              "execution_status": {
-                "const": "completed"
+              "execution_kind": {
+                "const": "instance_interaction"
               }
             }
           },
           "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "sample_id"
+                  ]
+                },
+                {
+                  "required": [
+                    "dataset"
+                  ]
+                }
+              ]
+            }
+          },
+          "else": {
             "required": [
-              "started_at_ms",
-              "trajectory_ref",
-              "final_answer",
-              "termination_reason"
+              "sample_id",
+              "dataset"
             ]
           }
         }
@@ -2189,14 +2350,20 @@
         "resource_sample": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ResourceSample",
           "description": "【功能：Worker 资源遥测】本 attempt 后端 cgroup 的可选资源样本；缺失时不更新动态画像，Server 由锁定 Plan 派生画像身份"
+        },
+        "execution_kind": {
+          "type": "string",
+          "enum": [
+            "agent_episode",
+            "instance_interaction"
+          ],
+          "description": "【功能：Worker 返回 episode 结果】结果所属监督模式"
         }
       },
       "required": [
         "run_id",
         "episode_id",
         "attempt_id",
-        "sample_id",
-        "dataset",
         "execution_status",
         "usage",
         "finished_at_ms",
@@ -2440,6 +2607,320 @@
       "required": [
         "lease",
         "result"
+      ]
+    },
+    "InstanceRequest": {
+      "type": "object",
+      "description": "【功能：实例交互】按 episode 查询或关闭实例",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例交互】episode 身份"
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：实例交互】attempt 身份"
+        }
+      },
+      "required": [
+        "episode_id",
+        "attempt_id"
+      ]
+    },
+    "InstanceQuery": {
+      "type": "object",
+      "description": "【功能：实例交互】上游按 episode 查询实例",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例交互】episode 身份"
+        }
+      },
+      "required": [
+        "episode_id"
+      ]
+    },
+    "InstanceOperationQuery": {
+      "type": "object",
+      "description": "【功能：实例交互】上游按 episode 查询 operation",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例交互】episode 身份"
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例交互】operation 身份"
+        }
+      },
+      "required": [
+        "episode_id",
+        "operation_id"
+      ]
+    },
+    "InstanceOperationRequest": {
+      "type": "object",
+      "description": "【功能：实例交互】查询一个幂等 operation",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例交互】episode 身份"
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例交互】operation 身份"
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：实例交互】attempt 身份"
+        }
+      },
+      "required": [
+        "episode_id",
+        "operation_id",
+        "attempt_id"
+      ]
+    },
+    "InstanceInteractionRequest": {
+      "type": "object",
+      "description": "【功能：实例交互】Server 按当前 attempt/lease 转发到 owning Worker",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例交互】episode 身份"
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：实例交互】attempt 身份"
+        },
+        "lease": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Lease",
+          "description": "【功能：实例交互】当前派发租约"
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "【功能：实例交互】幂等操作身份"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "health",
+            "exec",
+            "upload",
+            "download",
+            "download_dir"
+          ],
+          "description": "【功能：实例交互】操作类型"
+        },
+        "payload": {
+          "description": "【功能：实例交互】受限操作载荷"
+        }
+      },
+      "required": [
+        "episode_id",
+        "attempt_id",
+        "lease",
+        "operation_id",
+        "kind",
+        "payload"
+      ]
+    },
+    "InstanceInteractionQuery": {
+      "type": "object",
+      "description": "【功能：实例交互】上游请求；Server 内部绑定当前 attempt/lease",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例交互】episode 身份"
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "【功能：实例交互】幂等操作身份"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "health",
+            "exec",
+            "upload",
+            "download",
+            "download_dir"
+          ],
+          "description": "【功能：实例交互】操作类型"
+        },
+        "payload": {
+          "description": "【功能：实例交互】受限操作载荷"
+        }
+      },
+      "required": [
+        "episode_id",
+        "operation_id",
+        "kind",
+        "payload"
+      ]
+    },
+    "InstanceCloseRequest": {
+      "type": "object",
+      "description": "【功能：实例交互】Worker 关闭当前 attempt 的远端实例",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "description": "【功能：实例交互】episode 身份"
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：实例交互】attempt 身份"
+        },
+        "lease": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Lease",
+          "description": "【功能：实例交互】当前派发租约"
+        }
+      },
+      "required": [
+        "episode_id",
+        "attempt_id",
+        "lease"
+      ]
+    },
+    "InstanceCloseQuery": {
+      "type": "object",
+      "description": "【功能：实例交互】上游关闭请求；Server 内部绑定当前 attempt/lease",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "description": "【功能：实例交互】episode 身份"
+        }
+      },
+      "required": [
+        "episode_id"
+      ]
+    },
+    "InstanceInteractionResponse": {
+      "type": "object",
+      "description": "【功能：实例交互】受限交互响应",
+      "additionalProperties": false,
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "description": "【功能：实例交互】幂等操作身份"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "known_error",
+            "unknown"
+          ],
+          "description": "【功能：实例交互】操作状态"
+        },
+        "payload": {
+          "description": "【功能：实例交互】受限操作结果"
+        },
+        "error": {
+          "type": "string",
+          "description": "【功能：实例交互】脱敏错误摘要"
+        }
+      },
+      "required": [
+        "operation_id",
+        "state"
+      ]
+    },
+    "InstanceState": {
+      "type": "object",
+      "description": "【功能：实例交互】Worker 持久化的实例状态投影",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例交互】episode 身份"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "ready",
+            "error",
+            "closing",
+            "closed",
+            "unknown"
+          ],
+          "description": "【功能：实例交互】实例状态"
+        },
+        "error": {
+          "type": "string",
+          "description": "【功能：实例交互】脱敏错误摘要"
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：实例交互】状态更新时间"
+        }
+      },
+      "required": [
+        "episode_id",
+        "state",
+        "updated_at_ms"
+      ]
+    },
+    "InstanceOperation": {
+      "type": "object",
+      "description": "【功能：实例交互】Worker 持久化的 operation 投影",
+      "additionalProperties": false,
+      "properties": {
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例交互】operation 身份"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "in_progress",
+            "completed",
+            "known_error",
+            "unknown"
+          ],
+          "description": "【功能：实例交互】operation 状态"
+        },
+        "response": {
+          "description": "【功能：实例交互】受限响应"
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：实例交互】operation 更新时间"
+        }
+      },
+      "required": [
+        "operation_id",
+        "state",
+        "updated_at_ms"
       ]
     },
     "CursorRequest": {
@@ -5091,12 +5572,131 @@
         "lease": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/Lease",
           "description": "【功能：Worker 确认任务资源清理】Worker 填写原租约；Server 验证原派发身份"
+        },
+        "local_cleanup_completed": {
+          "type": "boolean",
+          "description": "【功能：Worker 确认任务资源清理】本机句柄、临时文件和进程资源是否已清理"
+        },
+        "remote_cleanup_state": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "orphan_pending"
+          ],
+          "description": "【功能：Worker 确认任务资源清理】远端 DELETE 的最终可知状态；orphan_pending 不得释放为 completed"
+        },
+        "orphan_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：Worker 确认任务资源清理】远端 orphan 的 durable 身份"
         }
       },
       "required": [
         "episode_id",
         "attempt_id",
         "lease"
+      ]
+    },
+    "InstanceStateReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：实例状态上报】Worker 按原派发租约上报实例状态；Server 持久化投影",
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例状态上报】Worker 上报的 episode 身份"
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：实例状态上报】原派发 attempt 身份"
+        },
+        "lease": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Lease",
+          "description": "【功能：实例状态上报】原派发租约"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "ready",
+            "error",
+            "closing",
+            "closed",
+            "unknown"
+          ],
+          "description": "【功能：实例状态上报】实例状态"
+        },
+        "error": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例状态上报】脱敏错误摘要"
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：实例状态上报】状态更新时间"
+        }
+      },
+      "required": [
+        "episode_id",
+        "attempt_id",
+        "lease",
+        "state",
+        "updated_at_ms"
+      ]
+    },
+    "InstanceOperationReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：实例操作上报】Worker 按原派发租约上报 operation 投影；Server 持久化并保持幂等",
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例操作上报】Worker 上报的 episode 身份"
+        },
+        "attempt_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：实例操作上报】原派发 attempt 身份"
+        },
+        "lease": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Lease",
+          "description": "【功能：实例操作上报】原派发租约"
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：实例操作上报】operation 身份"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "in_progress",
+            "completed",
+            "known_error",
+            "unknown"
+          ],
+          "description": "【功能：实例操作上报】operation 状态"
+        },
+        "response": {
+          "description": "【功能：实例操作上报】受限响应"
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：实例操作上报】operation 更新时间"
+        }
+      },
+      "required": [
+        "episode_id",
+        "attempt_id",
+        "lease",
+        "operation_id",
+        "state",
+        "updated_at_ms"
       ]
     },
     "WorkerDrainRequest": {

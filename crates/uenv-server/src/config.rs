@@ -10,6 +10,10 @@ pub struct DeploymentSettings {
     pub metadata: uenv_common::catalog_loader::MetadataSource,
     pub epoch: u64,
     pub queue_capacity: usize,
+    /// Instance-interaction admission is opt-in. `None` keeps that execution
+    /// kind disabled instead of silently assigning it a queue budget.
+    #[serde(default)]
+    pub instance_interaction_queue_capacity: Option<usize>,
     pub tls: Option<DeploymentTls>,
     #[serde(default)]
     pub model_services: Vec<crate::domain::model_service::ModelServicePool>,

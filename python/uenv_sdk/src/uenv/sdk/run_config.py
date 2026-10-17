@@ -21,6 +21,8 @@ def prepare_run(run: dict, index=None, registry=None) -> dict:
         if index is None:
             raise ValueError("Public run configuration requires resolved package metadata; full RunSpec requires schema_version")
         run = expand_run(run, index, registry)
+    if run.get("execution_kind", "agent_episode") == "instance_interaction":
+        return run
     if run["model"]["max_transport_retries"] != 0:
         raise ValueError("UNSUPPORTED_MODEL_TRANSPORT_RETRIES: max_transport_retries must be 0")
     return run
@@ -37,6 +39,10 @@ def expand_run(public_run: dict, index: dict, registry=None) -> dict:
     registry = registry or SchemaRegistry.bundled()
     run = registry.apply_defaults("RunSpec", public_run)
     run["schema_version"] = "vnext.3"
+    if run.get("execution_kind", "agent_episode") == "instance_interaction":
+        run["execution_kind"] = "instance_interaction"
+        registry.validate("RunSpec", run)
+        return run
     components = index["components"]
     if not any("backend" in entry["roles"] for entry in components):
         from .component_registry import builtin_backends

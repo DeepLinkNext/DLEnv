@@ -314,7 +314,7 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
             datasets: &datasets,
             schema: &schema,
             catalog: &catalog,
-            agent_profile: &profile,
+            agent_profile: Some(&profile),
         };
         let rebuilt = resolver
             .resolve(episode, run, 1_800_000_000_000)
@@ -389,7 +389,7 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
                 datasets: &datasets,
                 schema: &schema,
                 catalog: &prior_catalog,
-                agent_profile: &profile,
+                agent_profile: Some(&profile),
             };
             let prior_plan = prior_resolver
                 .resolve(episode, run, 1_800_000_000_000)

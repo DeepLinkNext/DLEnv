@@ -25,7 +25,9 @@ impl ControlGrpc {
     pub fn into_service(self) -> tonic::service::interceptor::InterceptedService<pb::control_plane_service_server::ControlPlaneServiceServer<Self>, uenv_common::service_auth::Incoming> {
         tonic::service::interceptor::InterceptedService::new(pb::control_plane_service_server::ControlPlaneServiceServer::new(self)
             .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
-            .send_compressed(tonic::codec::CompressionEncoding::Gzip), uenv_common::service_auth::Incoming("server.control"))
+            .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+            .max_decoding_message_size(2 * 1024 * 1024)
+            .max_encoding_message_size(2 * 1024 * 1024), uenv_common::service_auth::Incoming("server.control"))
     }
 }
 #[tonic::async_trait]
@@ -93,6 +95,32 @@ impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
         self.0
             .application
             .confirm_cleanup(&id, &value, SystemClock.unix_time_ms())
+            .map_err(status)?;
+        Ok(ack())
+    }
+    async fn report_instance_state(
+        &self,
+        request: Request<pb::InstanceStateReport>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let id = self.0.worker_id(request.metadata())?;
+        let value = wire::to_json("InstanceStateReport", request.get_ref(), &self.0.application.schema)
+            .map_err(status)?;
+        self.0
+            .application
+            .report_instance_state(&id, &value, SystemClock.unix_time_ms())
+            .map_err(status)?;
+        Ok(ack())
+    }
+    async fn report_instance_operation(
+        &self,
+        request: Request<pb::InstanceOperationReport>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let id = self.0.worker_id(request.metadata())?;
+        let value = wire::to_json("InstanceOperationReport", request.get_ref(), &self.0.application.schema)
+            .map_err(status)?;
+        self.0
+            .application
+            .report_instance_operation(&id, &value, SystemClock.unix_time_ms())
             .map_err(status)?;
         Ok(ack())
     }

@@ -150,4 +150,26 @@ impl WorkerServer for ControlPlaneClient {
             .accepted
             == Some(true))
     }
+    async fn report_instance_state(&self, report: &Value) -> Result<bool> {
+        let mut client = self.connect().await?;
+        Ok(client
+            .report_instance_state(self.request(wire::from_json(
+                "InstanceStateReport", report, &self.schema,
+            )?))
+            .await
+            .map_err(transport_error)?
+            .into_inner()
+            .accepted == Some(true))
+    }
+    async fn report_instance_operation(&self, report: &Value) -> Result<bool> {
+        let mut client = self.connect().await?;
+        Ok(client
+            .report_instance_operation(self.request(wire::from_json(
+                "InstanceOperationReport", report, &self.schema,
+            )?))
+            .await
+            .map_err(transport_error)?
+            .into_inner()
+            .accepted == Some(true))
+    }
 }

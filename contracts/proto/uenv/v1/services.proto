@@ -27,6 +27,10 @@ service EpisodeService {
   rpc ReadResultFile(ResultFileRequest) returns (stream FileChunk);
   // 取消一个明确的 episode，不影响同一 run 中的其他 episode。
   rpc CancelEpisode(CancelRequest) returns (Ack);
+  rpc GetInstanceState(InstanceQuery) returns (InstanceState);
+  rpc GetInstanceOperation(InstanceOperationQuery) returns (InstanceOperation);
+  rpc InstanceInteraction(InstanceInteractionQuery) returns (InstanceInteractionResponse);
+  rpc CloseInstance(InstanceCloseQuery) returns (Ack);
 }
 
 // Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
@@ -45,6 +49,8 @@ service ControlPlaneService {
   rpc WorkerHeartbeat(Heartbeat) returns (Ack);
   // Worker 完成后端和会话清理后通知 Server 释放对应预占资源。
   rpc ConfirmCleanup(CleanupConfirmation) returns (Ack);
+  rpc ReportInstanceState(InstanceStateReport) returns (Ack);
+  rpc ReportInstanceOperation(InstanceOperationReport) returns (Ack);
   // Worker 在每次模型生成 HTTP 请求前申请共享服务池 permit。
   rpc AcquireModelPermit(ModelPermitRequest) returns (ModelPermitResponse);
   // 已确认结束的请求归还 permit；结果未知时省略 release，由租约到期回收。
@@ -61,6 +67,10 @@ service WorkerService {
   rpc Dispatch(DispatchRequest) returns (Ack);
   // Server 要求 Worker 停止一个已经派发的 episode。
   rpc CancelEpisode(CancelRequest) returns (Ack);
+  rpc GetInstanceState(InstanceRequest) returns (InstanceState);
+  rpc GetInstanceOperation(InstanceOperationRequest) returns (InstanceOperation);
+  rpc ProxyInstanceInteraction(InstanceInteractionRequest) returns (InstanceInteractionResponse);
+  rpc CloseInstance(InstanceCloseRequest) returns (Ack);
 }
 
 // Caller supplies identity from EpisodeResult and an existing ArtifactRef.
@@ -81,6 +91,30 @@ message CleanupConfirmation {
   optional string episode_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：Worker 确认任务资源清理】Worker 从本地执行记录取得；Server 定位派发\",\"minLength\":1}"];
   optional int64 attempt_id = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：Worker 确认任务资源清理】Worker 填写原执行次数；Server 防止释放另一次执行\",\"minimum\":1}"];
   optional Lease lease = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：Worker 确认任务资源清理】Worker 填写原租约；Server 验证原派发身份\"}"];
+  optional bool local_cleanup_completed = 4 [json_name = "local_cleanup_completed", (field_rule) = "{\"description\":\"【功能：Worker 确认任务资源清理】本机句柄、临时文件和进程资源是否已清理\"}"];
+  optional string remote_cleanup_state = 5 [json_name = "remote_cleanup_state", (field_rule) = "{\"enum\":[\"completed\",\"orphan_pending\"],\"description\":\"【功能：Worker 确认任务资源清理】远端 DELETE 的最终可知状态；orphan_pending 不得释放为 completed\"}"];
+  optional string orphan_id = 6 [json_name = "orphan_id", (field_rule) = "{\"minLength\":1,\"description\":\"【功能：Worker 确认任务资源清理】远端 orphan 的 durable 身份\"}"];
+}
+
+message InstanceStateReport {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：实例状态上报】Worker 按原派发租约上报实例状态；Server 持久化投影\"}";
+  optional string episode_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例状态上报】Worker 上报的 episode 身份\"}"];
+  optional int64 attempt_id = 2 [(required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：实例状态上报】原派发 attempt 身份\"}"];
+  optional Lease lease = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：实例状态上报】原派发租约\"}"];
+  optional string state = 4 [(required) = true, (field_rule) = "{\"enum\":[\"pending\",\"ready\",\"error\",\"closing\",\"closed\",\"unknown\"],\"description\":\"【功能：实例状态上报】实例状态\"}"];
+  optional string error = 5 [(field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例状态上报】脱敏错误摘要\"}"];
+  optional int64 updated_at_ms = 6 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：实例状态上报】状态更新时间\"}"];
+}
+
+message InstanceOperationReport {
+  option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：实例操作上报】Worker 按原派发租约上报 operation 投影；Server 持久化并保持幂等\"}";
+  optional string episode_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例操作上报】Worker 上报的 episode 身份\"}"];
+  optional int64 attempt_id = 2 [(required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：实例操作上报】原派发 attempt 身份\"}"];
+  optional Lease lease = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：实例操作上报】原派发租约\"}"];
+  optional string operation_id = 4 [(required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例操作上报】operation 身份\"}"];
+  optional string state = 5 [(required) = true, (field_rule) = "{\"enum\":[\"in_progress\",\"completed\",\"known_error\",\"unknown\"],\"description\":\"【功能：实例操作上报】operation 状态\"}"];
+  optional bytes response = 6 [(json_value) = true, (field_rule) = "{\"description\":\"【功能：实例操作上报】受限响应\"}"];
+  optional int64 updated_at_ms = 7 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：实例操作上报】operation 更新时间\"}"];
 }
 message WorkerDrainRequest {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：Worker 缩容前排空】Server 请求已有 Worker 停止接受新任务；不取消已运行任务\"}";

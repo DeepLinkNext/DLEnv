@@ -61,6 +61,26 @@ impl WorkerCoordinator {
             && !self.draining.load(Ordering::SeqCst)
             && !self.service.has_pending_cleanup()?)
     }
+
+    pub fn instance_state(&self, episode_id: &str, attempt_id: u64) -> Result<Option<Value>> {
+        self.service.instance_state(episode_id, attempt_id)
+    }
+
+    pub fn instance_operation(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+        operation_id: &str,
+    ) -> Result<Option<Value>> {
+        self.service
+            .instance_operation(episode_id, attempt_id, operation_id)
+    }
+    pub fn proxy_instance(&self, request: &Value) -> Result<Value> {
+        self.service.proxy_instance(request)
+    }
+    pub fn close_instance(&self, request: &Value) -> Result<Value> {
+        self.service.close_instance(request)
+    }
     pub fn drain(&self, worker_id: &Value) -> Result<bool> {
         if worker_id != &self.service.registration()["worker_id"] {
             return Err(ControlError::new("WORKER_IDENTITY_MISMATCH"));
@@ -137,6 +157,7 @@ impl WorkerCoordinator {
         tokio::task::spawn_blocking(move || service.retry_cleanup(|plan| executor.recover(plan)))
             .await
             .map_err(|_| ControlError::new("CLEANUP_RETRY_TASK_FAILED"))??;
+        self.service.retry_instance_orphans()?;
         let mut heartbeat = self.service.heartbeat()?;
         if let Some(available) = self
             .executor
@@ -252,6 +273,23 @@ impl WorkerCoordinator {
                 },
                 |plan| this.executor.recover(plan),
             );
+            if dispatch["plan"]["execution_kind"] == "instance_interaction" {
+                if let Ok(Some(state)) = this.service.instance_state(&id, attempt) {
+                    let mut report = serde_json::json!({
+                        "episode_id": id,
+                        "attempt_id": attempt,
+                        "lease": dispatch["lease"].clone(),
+                        "state": state["state"].clone(),
+                        "updated_at_ms": state["updated_at_ms"].clone(),
+                    });
+                    if let Some(error) = state.get("error") {
+                        report["error"] = error.clone();
+                    }
+                    let _ = tokio::runtime::Handle::current().block_on(
+                        this.server.report_instance_state(&report),
+                    );
+                }
+            }
             if matches!(&result, Ok(Some(_))) {
                 this.results_ready.notify_one();
             }

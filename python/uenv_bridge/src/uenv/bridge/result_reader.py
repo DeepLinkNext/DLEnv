@@ -86,9 +86,12 @@ class ResultReader:
                 episode = self.pending.get(episode_id)
                 if episode is None:
                     continue
-                if (result["run_id"] != self.run_id
-                    or result["sample_id"] != episode["task"]["sample_id"]
-                    or result["dataset"] != episode["task"]["dataset"]):
+                if result["run_id"] != self.run_id:
+                    raise ValueError("Result identity does not match submitted episode")
+                if (request["run_spec"].get("execution_kind", "agent_episode")
+                        != "instance_interaction"
+                        and (result["sample_id"] != episode["task"]["sample_id"]
+                             or result["dataset"] != episode["task"]["dataset"])):
                     raise ValueError("Result identity does not match submitted episode")
                 self.ready[episode_id] = result
                 if episode_id in self.active:

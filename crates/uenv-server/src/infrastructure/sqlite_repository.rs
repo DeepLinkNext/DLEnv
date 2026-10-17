@@ -476,12 +476,17 @@ use uenv_common::ports::Clock;
 pub struct SqliteEpisodeRepository {
     db: Connection,
     capacity: usize,
+    instance_capacity: usize,
 }
 impl SqliteEpisodeRepository {
     pub fn open(path: &Path, capacity: usize) -> Result<Self> {
+        Self::open_with_instance_capacity(path, capacity, capacity)
+    }
+    pub fn open_with_instance_capacity(path: &Path, capacity: usize, instance_capacity: usize) -> Result<Self> {
         let db = open(path)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS input_files(reference TEXT PRIMARY KEY NOT NULL);
           CREATE TABLE IF NOT EXISTS runs(run_id TEXT PRIMARY KEY,spec TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS run_owners(run_id TEXT PRIMARY KEY REFERENCES runs(run_id),principal TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS batches(batch_id TEXT PRIMARY KEY,digest TEXT NOT NULL,receipt TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS episodes(episode_id TEXT PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,run_id TEXT NOT NULL REFERENCES runs(run_id),request TEXT NOT NULL,plan TEXT NOT NULL,state TEXT NOT NULL,lease TEXT,worker_id TEXT,result TEXT);
           CREATE TABLE IF NOT EXISTS attempts(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,result TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));
@@ -502,7 +507,10 @@ impl SqliteEpisodeRepository {
           CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY AUTOINCREMENT,episode_id TEXT NOT NULL,payload TEXT NOT NULL,acked INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS retry_delays(episode_id TEXT PRIMARY KEY,not_before_ms INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS dispatches(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,worker_id TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));
-          CREATE TABLE IF NOT EXISTS attempt_leases(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,lease TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));").map_err(db_error)?;
+          CREATE TABLE IF NOT EXISTS attempt_leases(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,lease TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));
+          CREATE TABLE IF NOT EXISTS instance_orphan_projections(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,orphan_id TEXT NOT NULL,remote_cleanup_state TEXT NOT NULL,updated_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id));
+          CREATE TABLE IF NOT EXISTS instance_state_reports(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,state TEXT NOT NULL,error TEXT,updated_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id));
+          CREATE TABLE IF NOT EXISTS instance_operation_reports(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,operation_id TEXT NOT NULL,state TEXT NOT NULL,response TEXT,updated_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id,operation_id));").map_err(db_error)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS attempt_files(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,reference TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id,reference),FOREIGN KEY(episode_id,attempt_id) REFERENCES dispatches(episode_id,attempt_id));").map_err(db_error)?;
         let profile_columns: Vec<String> = db
             .prepare("PRAGMA table_info(online_profiles)")
@@ -647,7 +655,7 @@ impl SqliteEpisodeRepository {
         management::initialize(&db)?;
         quota::initialize(&db)?;
         result_storage::initialize(&db)?;
-        Ok(Self { db, capacity })
+        Ok(Self { db, capacity, instance_capacity })
     }
 }
 impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
@@ -719,16 +727,30 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             )
             .map_err(db_error)
     }
-    fn retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot> { retention::snapshot(&self.db,now,false) }
-    fn result_retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot> { retention::snapshot(&self.db,now,true) }
-    fn result_files_expires_at(&self, episode: &str, attempt: u64) -> Result<Option<u64>> { result_storage::expires(&self.db,episode,attempt) }
+    fn retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot> {
+        retention::snapshot(&self.db, now, false)
+    }
+    fn result_retention_snapshot(
+        &self,
+        now: u64,
+    ) -> Result<crate::domain::retention::RetentionSnapshot> {
+        retention::snapshot(&self.db, now, true)
+    }
+    fn result_files_expires_at(&self, episode: &str, attempt: u64) -> Result<Option<u64>> {
+        result_storage::expires(&self.db, episode, attempt)
+    }
     fn record_reclaimed_file(&self, reference: &Value) -> Result<()> {
-        self.db.execute("UPDATE attempt_files SET reclaimed=1 WHERE json_extract(reference,'$.digest')=?",[string(reference,"digest")?]).map_err(db_error)?;
+        self.db
+            .execute(
+                "UPDATE attempt_files SET reclaimed=1 WHERE json_extract(reference,'$.digest')=?",
+                [string(reference, "digest")?],
+            )
+            .map_err(db_error)?;
         Ok(())
     }
     fn reserve_attempt_file(&mut self, worker: &str, request: &Value) -> Result<()> {
-        self.file_dispatch(worker,request)?;
-        result_storage::reserve(&mut self.db,request)
+        self.file_dispatch(worker, request)?;
+        result_storage::reserve(&mut self.db, request)
     }
 
     fn scheduling_metrics(&self) -> Result<crate::domain::monitoring::SchedulingMetrics> {
@@ -851,6 +873,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         let old_spec = old.map(decode).transpose()?;
         validate_batch_submission(batch, old_spec.as_ref(), schema)?;
         management::validate_submission(&self.db, batch)?;
+        let run = &batch["run_spec"];
         let mut plans = std::collections::BTreeMap::new();
         for episode in uenv_contracts::array(batch, "episodes")? {
             let id = string(episode, "episode_id")?;
@@ -877,7 +900,12 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         let added = uenv_contracts::array(batch, "episodes")?
             .len()
             .saturating_sub(plans.len());
-        if queued.saturating_add(added) > self.capacity {
+        let queue_limit = if run.get("execution_kind").and_then(Value::as_str) == Some("instance_interaction") {
+            self.capacity.min(self.instance_capacity)
+        } else {
+            self.capacity
+        };
+        if queued.saturating_add(added) > queue_limit {
             return Err(ControlError::retryable("QUEUE_CAPACITY_EXCEEDED"));
         }
         Ok((None, plans))
@@ -959,7 +987,12 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
                 }
             } else {
                 added += 1;
-                if queued.saturating_add(added) > self.capacity {
+                let queue_limit = if run.get("execution_kind").and_then(Value::as_str) == Some("instance_interaction") {
+                    self.capacity.min(self.instance_capacity)
+                } else {
+                    self.capacity
+                };
+                if queued.saturating_add(added) > queue_limit {
                     return Err(ControlError::retryable("QUEUE_CAPACITY_EXCEEDED"));
                 }
                 quota::admission(&tx, run_id, 1)?;
@@ -1160,8 +1193,10 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .map_err(db_error)?;
         let ids: Vec<String> = {
             let mut q = tx.prepare("SELECT episode_id FROM (SELECT e.episode_id,e.rowid AS sequence,ROW_NUMBER() OVER(PARTITION BY COALESCE(json_extract(m.registration,'$.workspace_id'),'') ORDER BY e.rowid) AS position,COALESCE(t.turn,0) AS turn FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id LEFT JOIN managed_records m ON m.kind='run' AND m.id=e.run_id LEFT JOIN workspace_turns t ON t.workspace_id=COALESCE(json_extract(m.registration,'$.workspace_id'),'') WHERE e.state='queued' AND COALESCE(r.not_before_ms,0)<=? AND json_extract(e.plan,'$.deadline_at_ms')>?) ORDER BY position,turn,sequence").map_err(db_error)?;
-            q.query_map(params![now, now], |r| r.get(0)).map_err(db_error)?
-                .collect::<std::result::Result<_, _>>().map_err(db_error)?
+            q.query_map(params![now, now], |r| r.get(0))
+                .map_err(db_error)?
+                .collect::<std::result::Result<_, _>>()
+                .map_err(db_error)?
         };
         if ids.is_empty() {
             return Ok(());
@@ -1225,9 +1260,85 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         if result.is_none() {
             return Err(ControlError::new("RESULT_NOT_ACCEPTED"));
         }
+        if c.get("remote_cleanup_state").and_then(Value::as_str) == Some("orphan_pending") {
+            if c.get("local_cleanup_completed").and_then(Value::as_bool) != Some(true) {
+                return Err(ControlError::new("LOCAL_CLEANUP_NOT_COMPLETED"));
+            }
+            let orphan_id = string(c, "orphan_id")?;
+            tx.execute(
+                "INSERT INTO instance_orphan_projections(episode_id,attempt_id,orphan_id,remote_cleanup_state,updated_at_ms) VALUES(?,?,?,?,?) ON CONFLICT(episode_id,attempt_id) DO UPDATE SET orphan_id=excluded.orphan_id,remote_cleanup_state=excluded.remote_cleanup_state,updated_at_ms=excluded.updated_at_ms",
+                params![id, attempt, orphan_id, "orphan_pending", now],
+            ).map_err(db_error)?;
+            tx.commit().map_err(db_error)?;
+            return Ok(true);
+        }
         let changed=tx.execute("UPDATE dispatches SET released_at_ms=? WHERE episode_id=? AND attempt_id=? AND released_at_ms IS NULL",params![now,id,attempt]).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
         Ok(changed > 0)
+    }
+    fn report_instance_state(&mut self, worker_id: &str, r: &Value, now: u64) -> Result<()> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+        let id = string(r, "episode_id")?;
+        let attempt = u64_field(r, "attempt_id")?;
+        let (owner, lease): (String, String) = tx.query_row(
+            "SELECT worker_id, payload FROM dispatches WHERE episode_id=? AND attempt_id=?",
+            params![id, attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(db_error)?.ok_or_else(|| ControlError::new("INSTANCE_DISPATCH_NOT_ACTIVE"))?;
+        if owner != worker_id || decode(lease)?["lease"] != r["lease"] {
+            return Err(ControlError::new("INSTANCE_LEASE_MISMATCH"));
+        }
+        tx.execute(
+            "INSERT INTO instance_state_reports(episode_id,attempt_id,state,error,updated_at_ms) VALUES(?,?,?,?,?) ON CONFLICT(episode_id,attempt_id) DO UPDATE SET state=excluded.state,error=excluded.error,updated_at_ms=excluded.updated_at_ms",
+            params![id, attempt, string(r, "state")?, r.get("error").and_then(Value::as_str), now.max(u64_field(r, "updated_at_ms")?)],
+        ).map_err(db_error)?;
+        tx.commit().map_err(db_error)
+    }
+    fn report_instance_operation(&mut self, worker_id: &str, r: &Value, now: u64) -> Result<()> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+        let id = string(r, "episode_id")?;
+        let attempt = u64_field(r, "attempt_id")?;
+        let (owner, lease): (String, String) = tx.query_row(
+            "SELECT worker_id, payload FROM dispatches WHERE episode_id=? AND attempt_id=?",
+            params![id, attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(db_error)?.ok_or_else(|| ControlError::new("INSTANCE_DISPATCH_NOT_ACTIVE"))?;
+        if owner != worker_id || decode(lease)?["lease"] != r["lease"] {
+            return Err(ControlError::new("INSTANCE_LEASE_MISMATCH"));
+        }
+        let response = r.get("response").map(encode).transpose()?;
+        tx.execute(
+            "INSERT INTO instance_operation_reports(episode_id,attempt_id,operation_id,state,response,updated_at_ms) VALUES(?,?,?,?,?,?) ON CONFLICT(episode_id,attempt_id,operation_id) DO UPDATE SET state=excluded.state,response=excluded.response,updated_at_ms=excluded.updated_at_ms",
+            params![id, attempt, string(r, "operation_id")?, string(r, "state")?, response, now.max(u64_field(r, "updated_at_ms")?)],
+        ).map_err(db_error)?;
+        tx.commit().map_err(db_error)
+    }
+    fn instance_state_projection(&self, episode_id: &str, attempt_id: u64) -> Result<Option<Value>> {
+        self.db.query_row(
+            "SELECT state,error,updated_at_ms FROM instance_state_reports WHERE episode_id=? AND attempt_id=?",
+            params![episode_id, attempt_id],
+            |row| {
+                let state: String = row.get(0)?;
+                let error: Option<String> = row.get(1)?;
+                let updated: u64 = row.get(2)?;
+                let mut value = json!({"episode_id":episode_id,"state":state,"updated_at_ms":updated});
+                if let Some(error) = error { value["error"] = json!(error); }
+                Ok(value)
+            },
+        ).optional().map_err(db_error)
+    }
+    fn instance_operation_projection(&self, episode_id: &str, attempt_id: u64, operation_id: &str) -> Result<Option<Value>> {
+        self.db.query_row(
+            "SELECT state,response,updated_at_ms FROM instance_operation_reports WHERE episode_id=? AND attempt_id=? AND operation_id=?",
+            params![episode_id, attempt_id, operation_id],
+            |row| {
+                let state: String = row.get(0)?;
+                let response: Option<String> = row.get(1)?;
+                let updated: u64 = row.get(2)?;
+                let response = response.map(|v| serde_json::from_str(&v).unwrap_or(Value::Null)).unwrap_or(Value::Null);
+                Ok(json!({"operation_id":operation_id,"state":state,"response":response,"updated_at_ms":updated}))
+            },
+        ).optional().map_err(db_error)
     }
     fn acquire_model_permit(
         &mut self,
@@ -1615,7 +1726,13 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
                     r.get(0)
                 })
                 .map_err(db_error)?;
-            let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now,"usage":usage,"error":{"code":"QUEUE_TIMEOUT","phase":"queue","message":"Deadline reached before dispatch","retryable":false}});
+            let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now,"usage":usage,"error":{"code":"QUEUE_TIMEOUT","phase":"queue","message":"Deadline reached before dispatch","retryable":false}});
+            if plan["execution_kind"] == "instance_interaction" {
+                result["execution_kind"] = json!("instance_interaction");
+            } else {
+                result["dataset"] = plan["task"]["dataset"].clone();
+                result["sample_id"] = plan["task"]["sample_id"].clone();
+            }
             if state != "queued" {
                 let payload: String = tx
                     .query_row(
@@ -1815,10 +1932,16 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         .map_err(db_error)?
         .map(|row| {
             let (sequence, payload) = row.map_err(db_error)?;
-            let result=decode(payload)?;
-            let expires=result_storage::expires(&self.db,string(&result,"episode_id")?,u64_field(&result,"attempt_id")?)?;
-            let mut event=json!({"sequence":sequence,"result":result});
-            if let Some(expires)=expires { event["files_expires_at_ms"]=json!(expires); }
+            let result = decode(payload)?;
+            let expires = result_storage::expires(
+                &self.db,
+                string(&result, "episode_id")?,
+                u64_field(&result, "attempt_id")?,
+            )?;
+            let mut event = json!({"sequence":sequence,"result":result});
+            if let Some(expires) = expires {
+                event["files_expires_at_ms"] = json!(expires);
+            }
             Ok(event)
         })
         .collect()
@@ -1908,6 +2031,88 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         decode(spec)
     }
 
+    fn bind_run_owner(&mut self, run_id: &str, principal: &str) -> Result<()> {
+        if principal.is_empty() {
+            return Err(ControlError::new("INVALID_RUN_OWNER"));
+        }
+        self.db
+            .execute(
+                "INSERT INTO run_owners(run_id,principal) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET principal=excluded.principal WHERE run_owners.principal=excluded.principal",
+                params![run_id, principal],
+            )
+            .map_err(db_error)?;
+        let owner: String = self
+            .db
+            .query_row(
+                "SELECT principal FROM run_owners WHERE run_id=?",
+                [run_id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if owner != principal {
+            return Err(ControlError::new("RUN_OWNER_CONFLICT"));
+        }
+        Ok(())
+    }
+
+    fn run_owner(&self, run_id: &str) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT principal FROM run_owners WHERE run_id=?",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)
+    }
+
+    fn episode_run_id(&self, episode_id: &str) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT run_id FROM episodes WHERE episode_id=?",
+                [episode_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)
+    }
+
+    fn active_dispatch(&self, episode_id: &str) -> Result<Option<Value>> {
+        let dispatch: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT worker_id,payload FROM dispatches WHERE episode_id=? AND released_at_ms IS NULL ORDER BY attempt_id DESC LIMIT 1",
+                [episode_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        dispatch
+            .map(|(worker_id, payload)| {
+                let mut value = decode(payload)?;
+                let registration = self
+                    .worker_registration(&worker_id)?
+                    .ok_or_else(|| ControlError::new("WORKER_NOT_REGISTERED"))?;
+                value["worker"] = registration;
+                value["worker_id"] = Value::String(worker_id);
+                Ok(value)
+            })
+            .transpose()
+    }
+
+    fn worker_registration(&self, worker_id: &str) -> Result<Option<Value>> {
+        let raw: Option<String> = self
+            .db
+            .query_row(
+                "SELECT registration FROM workers WHERE worker_id=?",
+                [worker_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        raw.map(decode).transpose()
+    }
+
     fn run_status(&self, run_id: &str) -> Result<Value> {
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         let record: Option<bool> = tx
@@ -1990,7 +2195,13 @@ fn cancel_in_transaction(
 ) -> Result<()> {
     if state == "queued" {
         let plan = decode(raw)?;
-        let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":now,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+        let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":now,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+        if plan["execution_kind"] == "instance_interaction" {
+            result["execution_kind"] = json!("instance_interaction");
+        } else {
+            result["dataset"] = plan["task"]["dataset"].clone();
+            result["sample_id"] = plan["task"]["sample_id"].clone();
+        }
         let previous: Option<String> = tx.query_row(
             "SELECT result FROM attempts WHERE episode_id=? AND result IS NOT NULL ORDER BY attempt_id DESC LIMIT 1",
             [episode_id], |r| r.get(0),
@@ -2334,7 +2545,15 @@ fn reserve_in(
         if !resource_fit::fits(placement_capacity, &allocations)? {
             continue;
         }
-        if !may_prepare && plan.get("preparation_key").is_some_and(|key| !hb["ready_preparations"].as_array().is_some_and(|items|items.contains(key))) { continue; }
+        if !may_prepare
+            && plan.get("preparation_key").is_some_and(|key| {
+                !hb["ready_preparations"]
+                    .as_array()
+                    .is_some_and(|items| items.contains(key))
+            })
+        {
+            continue;
+        }
         candidates.push(Candidate {
             registration: worker.clone(),
             effective_load: effective,
@@ -2406,7 +2625,7 @@ fn reserve_in(
         )?;
     }
     tx.execute("INSERT INTO placement_cursor VALUES(1,?) ON CONFLICT(id) DO UPDATE SET last_worker=excluded.last_worker",[id]).map_err(db_error)?;
-    quota::scheduled(tx,&run_id)?;
+    quota::scheduled(tx, &run_id)?;
     Ok(Some(dispatch))
 }
 
@@ -2454,6 +2673,31 @@ fn worker_snapshots_in(db: &Connection) -> Result<Vec<Value>> {
 mod monitoring_tests {
     use super::*;
     use crate::domain::ports::EpisodeRepository;
+
+    #[test]
+    fn run_owner_binding_is_idempotent_and_conflict_safe() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repository =
+            SqliteEpisodeRepository::open(&temp.path().join("owners.db"), 1).unwrap();
+        repository
+            .db
+            .execute("INSERT INTO runs(run_id,spec) VALUES('run','{}')", [])
+            .unwrap();
+        repository.bind_run_owner("run", "principal-a").unwrap();
+        repository.bind_run_owner("run", "principal-a").unwrap();
+        assert_eq!(
+            repository.run_owner("run").unwrap().as_deref(),
+            Some("principal-a")
+        );
+        assert_eq!(
+            repository
+                .bind_run_owner("run", "principal-b")
+                .unwrap_err()
+                .code,
+            "RUN_OWNER_CONFLICT"
+        );
+    }
+
     #[test]
     fn result_pages_keep_global_cursors_and_run_scope_after_reopen() {
         let temp = tempfile::tempdir().unwrap();

@@ -457,7 +457,7 @@ class UEnvClient:
         for extension in metadata["schemas"]:
             self.registry.register(extension)
 
-    def prepare(self, run, samples, *, seed=0, batch_id=None):
+    def prepare(self, run, samples=(), *, seed=0, batch_id=None):
         """samples are standardized {task, private_data?} records from prepare.
 
         DatasetAdapter normalizes raw samples before this boundary. No adapter,
@@ -470,6 +470,20 @@ class UEnvClient:
             self._load_metadata(run, list(datasets.values()))
         run = self._prepare_run(run)
         batch_id = batch_id or str(uuid4())
+        if run.get("execution_kind", "agent_episode") == "instance_interaction":
+            samples = list(samples)
+            if samples:
+                raise ValueError("instance_interaction does not accept dataset samples")
+            episode = {
+                "request_id": str(uuid4()),
+                "episode_id": str(uuid4()),
+                "batch_id": batch_id,
+                "sample_index": 0,
+                "seed": seed,
+            }
+            request = {"run_spec": run, "batch_id": batch_id, "episodes": [episode]}
+            self.registry.validate("BatchRequest", request)
+            return request
         from uenv.sdk.schema_registry import canonical_bytes
 
         metadata = self._dataset_contracts.get(canonical_bytes(run["dataset_package"]))
@@ -529,7 +543,7 @@ class UEnvClient:
         self.registry.validate("BatchRequest", request)
         return request
 
-    def submit(self, run, samples, **options):
+    def submit(self, run, samples=(), **options):
         return self.submit_prepared(self.prepare(run, samples, **options))
 
     def evaluate_prepared(self, prepared, **options):
@@ -677,6 +691,67 @@ class UEnvClient:
             self.stub.CancelEpisode(
                 encode(request, pb.CancelRequest, self.registry),
                 timeout=self.rpc_timeout,
+            ),
+            self.registry,
+        )
+
+    def instance_state(self, episode_id, *, timeout=None):
+        """Read the Worker-owned instance state through the authenticated Server."""
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
+        request = encode({"episode_id": episode_id}, pb.InstanceQuery, self.registry)
+        return decode(
+            self.stub.GetInstanceState(
+                request, timeout=_remaining_rpc_timeout(budget, deadline)
+            ),
+            self.registry,
+        )
+
+    def instance_operation(self, episode_id, operation_id, *, timeout=None):
+        """Read a durable instance operation result for replay or diagnosis."""
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
+        request = encode(
+            {"episode_id": episode_id, "operation_id": operation_id},
+            pb.InstanceOperationQuery,
+            self.registry,
+        )
+        return decode(
+            self.stub.GetInstanceOperation(
+                request, timeout=_remaining_rpc_timeout(budget, deadline)
+            ),
+            self.registry,
+        )
+
+    def instance_interaction(self, episode_id, operation_id, kind, payload, *, timeout=None):
+        """Execute one authenticated instance operation via the Server router."""
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
+        request = encode(
+            {
+                "episode_id": episode_id,
+                "operation_id": operation_id,
+                "kind": kind,
+                "payload": payload,
+            },
+            pb.InstanceInteractionQuery,
+            self.registry,
+        )
+        return decode(
+            self.stub.InstanceInteraction(
+                request, timeout=_remaining_rpc_timeout(budget, deadline)
+            ),
+            self.registry,
+        )
+
+    def close_instance(self, episode_id, *, timeout=None):
+        """Request normal session close; cleanup remains Worker-owned and asynchronous."""
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
+        request = encode({"episode_id": episode_id}, pb.InstanceCloseQuery, self.registry)
+        return decode(
+            self.stub.CloseInstance(
+                request, timeout=_remaining_rpc_timeout(budget, deadline)
             ),
             self.registry,
         )

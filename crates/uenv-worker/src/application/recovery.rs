@@ -23,6 +23,33 @@ pub fn recover_interrupted(
 ) -> Result<usize> {
     let interrupted = ledger.unfinished()?;
     for dispatch in &interrupted {
+        if dispatch["plan"]["execution_kind"] == "instance_interaction" {
+            let plan = &dispatch["plan"];
+            ledger.record_instance_orphan(
+                plan["episode_id"].as_str().unwrap_or_default(),
+                plan["attempt_id"].as_u64().unwrap_or(0),
+                None,
+                now,
+            )?;
+            ledger.save_instance_state(
+                plan["episode_id"].as_str().unwrap_or_default(),
+                plan["attempt_id"].as_u64().unwrap_or(0),
+                "unknown",
+                None,
+                now,
+            )?;
+            let result = json!({
+                "run_id": plan["run_id"], "episode_id": plan["episode_id"],
+                "attempt_id": plan["attempt_id"], "execution_kind":"instance_interaction",
+                "execution_status":"failed", "final_answer":[],
+                "termination_reason":"environment_truncated", "cleanup_status":"pending",
+                "finished_at_ms":now,
+                "usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0},
+                "error":{"code":"WORKER_RESTART","phase":"cleanup","message":"WORKER_RESTART","retryable":false}
+            });
+            ledger.finish(&result, schema)?;
+            continue;
+        }
         let result = recover_claimed_attempt(
             schema,
             files,

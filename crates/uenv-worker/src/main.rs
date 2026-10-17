@@ -140,6 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             settings:config.runtime,
             schema:Arc::new(uenv_contracts::ContractSchema::bundled()),
             capabilities:config.capabilities, files:config.files,
+            model_admission: Arc::new(std::sync::RwLock::new(None)),
         };
         let mut ledger = WorkerLedger::open(&config.database)?;
         let receipt = uenv_worker::application::recovery::recover_exhausted_cleanup(
@@ -198,6 +199,12 @@ async fn serve(
     }
     if config.runtime.podman.is_some() {
         names.push("podman");
+    }
+    // EnvGateway is enabled only when the Worker has an explicitly configured
+    // gateway endpoint and credential source; it is a remote execution adapter
+    // and therefore is not included in local image-driver probing.
+    if std::env::var_os("UENV_ENV_GATEWAY_URL").is_some() {
+        names.push("env-gateway");
     }
     for dataset in &config.components.datasets {
         if !dataset
@@ -294,6 +301,11 @@ async fn serve(
                 Some("backends/process") if !config.runtime.process_profiles.is_empty() => {}
                 Some("backends/docker") if config.runtime.docker.is_some() => {}
                 Some("backends/podman") if config.runtime.podman.is_some() => {}
+                // EnvGateway is an execution-plane adapter.  It deliberately
+                // has no local container/cgroup driver; instance sessions are
+                // admitted by the instance supervisor and use the gateway
+                // credential store instead of ManagedExecutor.
+                Some("backends/env-gateway") => {}
                 _ => return Err("Advertised backend has no installed role driver".into()),
             }
         }
@@ -329,6 +341,10 @@ async fn serve(
         .components
         .iter()
         .filter(|c| c.roles.contains("backend"))
+        // Prewarm owns local image backends only.  An EnvGateway component is
+        // registered for PlanResolver/resource-fit matching, but must not be
+        // sent through local image preparation.
+        .filter(|c| c.component["id"] != "backends/env-gateway")
         .map(|c| c.component["id"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
     let preparation = Arc::new(uenv_worker::application::prewarm::PrewarmManager::new(
@@ -345,7 +361,9 @@ async fn serve(
         model_admission: Arc::new(std::sync::RwLock::new(None)),
     });
     for dispatch in ledger.unfinished()? {
-        executor.recover(&dispatch["plan"])?;
+        if dispatch["plan"]["execution_kind"] != "instance_interaction" {
+            executor.recover(&dispatch["plan"])?;
+        }
     }
     let mut files = uenv_common::storage::LocalFileStore::open(&config.files)?;
     use uenv_common::ports::Clock;
@@ -482,7 +500,14 @@ async fn serve(
         let mut serving = Box::pin(
             server
                 .add_service(health_service)
-                .add_service(pb::worker_service_server::WorkerServiceServer::with_interceptor(rpc, uenv_common::service_auth::Incoming("worker.dispatch")))
+                .add_service(
+                    tonic::service::interceptor::InterceptedService::new(
+                        pb::worker_service_server::WorkerServiceServer::new(rpc)
+                            .max_decoding_message_size(2 * 1024 * 1024)
+                            .max_encoding_message_size(2 * 1024 * 1024),
+                        uenv_common::service_auth::Incoming("worker.dispatch"),
+                    ),
+                )
                 .serve_with_shutdown(config.listen, async {
                     termination.await;
                     drain.begin_drain();

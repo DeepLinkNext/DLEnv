@@ -92,7 +92,8 @@ fn combine_tmpfs_usage(
         Some((scoring_used, scoring_quota)) => (
             workspace_used.saturating_add(scoring_used),
             workspace_quota.saturating_add(scoring_quota),
-            workspace_used >= workspace_quota || scoring_used >= scoring_quota,
+            workspace_used.saturating_add(scoring_used)
+                >= workspace_quota.saturating_add(scoring_quota),
         ),
         None => (
             workspace_used,
@@ -100,11 +101,13 @@ fn combine_tmpfs_usage(
             workspace_used >= workspace_quota,
         ),
     };
-    (quota > 0).then(|| json!({
-        "disk_used_bytes": used,
-        "disk_quota_bytes": quota,
-        "disk_quota_hit": hit,
-    }))
+    (quota > 0).then(|| {
+        json!({
+            "disk_used_bytes": used,
+            "disk_quota_bytes": quota,
+            "disk_quota_hit": hit,
+        })
+    })
 }
 
 // Isolated programs share writable task-local home/cache locations, never host ones.
@@ -1058,7 +1061,11 @@ impl LinuxBackend {
         let started = Instant::now();
         let remaining = || {
             let left = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
-            if left == 0 { Err(ControlError::new("PROCESS_TIMEOUT")) } else { Ok(left) }
+            if left == 0 {
+                Err(ControlError::new("PROCESS_TIMEOUT"))
+            } else {
+                Ok(left)
+            }
         };
         let listed = checked(
             self.engine_command()?.args([
@@ -1108,7 +1115,9 @@ impl LinuxBackend {
         let stopped = run(
             self.engine_command()?
                 .args(["kill", "--signal", "KILL", &id]),
-            timeout_ms.saturating_sub(started.elapsed().as_millis() as u64).max(1),
+            timeout_ms
+                .saturating_sub(started.elapsed().as_millis() as u64)
+                .max(1),
             OUTPUT_LIMIT,
         )?;
         if stopped.exit_code != 0 {
@@ -1148,7 +1157,11 @@ impl LinuxBackend {
         if remaining_ms == 0 {
             return Err(ControlError::new("CONTAINER_CLEANUP_FAILED"));
         }
-        let _removal = run(remove.arg(&id), (remaining_ms / 2).clamp(1, 30_000), OUTPUT_LIMIT);
+        let _removal = run(
+            remove.arg(&id),
+            (remaining_ms / 2).clamp(1, 30_000),
+            OUTPUT_LIMIT,
+        );
         loop {
             let remaining_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
             if remaining_ms == 0 {
@@ -1167,8 +1180,8 @@ impl LinuxBackend {
             );
             match remaining {
                 Ok(result) if result.stdout.iter().all(u8::is_ascii_whitespace) => return Ok(true),
-                Ok(_) => {},
-                Err(error) if error.code == "PROCESS_TIMEOUT" => {},
+                Ok(_) => {}
+                Err(error) if error.code == "PROCESS_TIMEOUT" => {}
                 Err(error) => return Err(error),
             }
             std::thread::sleep(std::time::Duration::from_millis(100.min(remaining_ms)));
@@ -1716,8 +1729,7 @@ impl Backend for LinuxBackend {
             None
         };
         if let Some(disk) = combine_tmpfs_usage(workspace_usage, scoring_usage)
-            && let (Some(fields), Some(sample_fields)) =
-                (disk.as_object(), sample.as_object_mut())
+            && let (Some(fields), Some(sample_fields)) = (disk.as_object(), sample.as_object_mut())
         {
             for (key, value) in fields {
                 sample_fields.insert(key.clone(), value.clone());
@@ -1907,8 +1919,16 @@ mod resource_sample_tests {
     fn cgroup_sample_reads_cpu_and_pids_when_available_and_omits_missing_files() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("memory.peak"), "4096\n").unwrap();
-        fs::write(root.path().join("memory.events"), "low 0\nhigh 0\noom 0\noom_kill 0\n").unwrap();
-        fs::write(root.path().join("cpu.stat"), "usage_usec 12345\nuser_usec 10000\nsystem_usec 2345\n").unwrap();
+        fs::write(
+            root.path().join("memory.events"),
+            "low 0\nhigh 0\noom 0\noom_kill 0\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("cpu.stat"),
+            "usage_usec 12345\nuser_usec 10000\nsystem_usec 2345\n",
+        )
+        .unwrap();
         fs::write(root.path().join("pids.peak"), "7\n").unwrap();
         fs::write(root.path().join("pids.events"), "max 2\n").unwrap();
 
@@ -2664,21 +2684,40 @@ mod scoring_binding_tests {
     }
 }
 
-
 #[cfg(test)]
 mod removal_reconciliation_tests {
     use super::*;
     #[test]
     fn removal_reconciles_lost_reply_and_never_releases_a_live_container() {
-        for mode in ["gone", "delayed", "slow-owner", "owner-budget", "lost-reply", "still-present", "foreign"] {
+        for mode in [
+            "gone",
+            "delayed",
+            "slow-owner",
+            "owner-budget",
+            "lost-reply",
+            "still-present",
+            "foreign",
+        ] {
             let root = tempfile::tempdir().unwrap();
             let executable = root.path().join("engine");
-            let backend = LinuxBackend::new(Engine::Docker {
-                executable: executable.clone(), socket: root.path().join("socket"),
-                isolation: HostIsolation { bubblewrap: "/unused".into(), cgroup_parent: root.path().into() },
-            }, root.path()).unwrap();
+            let backend = LinuxBackend::new(
+                Engine::Docker {
+                    executable: executable.clone(),
+                    socket: root.path().join("socket"),
+                    isolation: HostIsolation {
+                        bubblewrap: "/unused".into(),
+                        cgroup_parent: root.path().into(),
+                    },
+                },
+                root.path(),
+            )
+            .unwrap();
             let id = "a".repeat(64);
-            let owner = if mode == "foreign" { "foreign".to_owned() } else { backend.container_owner().unwrap() };
+            let owner = if mode == "foreign" {
+                "foreign".to_owned()
+            } else {
+                backend.container_owner().unwrap()
+            };
             let marker = root.path().join("removed");
             let record = root.path().join("delete-id");
             let remove = match mode {
@@ -2687,8 +2726,15 @@ mod removal_reconciliation_tests {
                 "lost-reply" => format!("touch '{}'; sleep 10", marker.display()),
                 _ => "exit 0".to_owned(),
             };
-            let owner_delay = match mode { "slow-owner" => "sleep 0.08;", "owner-budget" => "sleep 0.3;", _ => "" };
-            fs::write(&executable, format!(r#"#!/bin/sh
+            let owner_delay = match mode {
+                "slow-owner" => "sleep 0.08;",
+                "owner-budget" => "sleep 0.3;",
+                _ => "",
+            };
+            fs::write(
+                &executable,
+                format!(
+                    r#"#!/bin/sh
 case "$*" in
   *"container inspect"*) {owner_delay} printf '%s\n' '{{"uenv.session_digest":"{owner}"}}' ;;
   *"name=^/"*) {owner_delay} printf '%s\n' '{id}' ;;
@@ -2696,29 +2742,34 @@ case "$*" in
   *"rm -f"*) printf '%s\n' "$*" > '{record}'; {remove} ;;
   *) exit 2 ;;
 esac
-"#, marker=marker.display(), record=record.display())).unwrap();
+"#,
+                    marker = marker.display(),
+                    record = record.display()
+                ),
+            )
+            .unwrap();
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-            let started=Instant::now();
-            let result=backend.remove_owned_container("owned-task", 400);
+            let started = Instant::now();
+            let result = backend.remove_owned_container("owned-task", 400);
             if mode == "owner-budget" {
                 assert_eq!(result.unwrap_err().code, "PROCESS_TIMEOUT");
                 assert!(!record.exists());
                 assert!(started.elapsed().as_secs_f64() < 0.7);
             } else if mode == "foreign" {
-                assert_eq!(result.unwrap_err().code,"CONTAINER_OWNER_MISMATCH");
+                assert_eq!(result.unwrap_err().code, "CONTAINER_OWNER_MISMATCH");
                 assert!(!record.exists());
             } else if mode == "still-present" {
-                assert_eq!(result.unwrap_err().code,"CONTAINER_CLEANUP_FAILED");
+                assert_eq!(result.unwrap_err().code, "CONTAINER_CLEANUP_FAILED");
                 assert!(!marker.exists());
             } else {
-                assert_eq!(result.unwrap(),true,"{mode}");
+                assert_eq!(result.unwrap(), true, "{mode}");
             }
             if record.exists() {
-                let args=fs::read_to_string(&record).unwrap();
+                let args = fs::read_to_string(&record).unwrap();
                 assert!(args.trim_end().ends_with(&id));
                 assert!(!args.contains("owned-task"));
             }
-            assert!(started.elapsed().as_secs_f64()<2.0,"{mode}");
+            assert!(started.elapsed().as_secs_f64() < 2.0, "{mode}");
         }
     }
 }

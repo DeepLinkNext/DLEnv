@@ -81,7 +81,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    let mut repository = SqliteEpisodeRepository::open(&config.database, config.queue_capacity)?;
+    let mut repository = SqliteEpisodeRepository::open_with_instance_capacity(
+        &config.database,
+        config.queue_capacity,
+        config.instance_interaction_queue_capacity.unwrap_or(0),
+    )?;
     if let Some(CommandOptions::PruneTrajectories { apply }) = &command {
         use uenv_common::ports::Clock;
         let summary = crate::application::trajectory_retention::prune(
@@ -151,6 +155,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let termination = uenv_common::termination_signal::signal()?;
     if config.queue_capacity == 0 {
         return Err("queue_capacity must be positive".into());
+    }
+    if let Some(instance_capacity) = config.instance_interaction_queue_capacity {
+        if instance_capacity == 0 {
+            return Err("instance_interaction_queue_capacity must be positive".into());
+        }
+        if instance_capacity >= config.queue_capacity {
+            return Err("instance_interaction_queue_capacity must be less than queue_capacity".into());
+        }
     }
     let installed = InstalledCatalog::default();
     let (schema, catalog) = installed.resolve()?;
