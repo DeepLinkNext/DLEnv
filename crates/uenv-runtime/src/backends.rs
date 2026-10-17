@@ -1019,28 +1019,45 @@ impl LinuxBackend {
         };
         // Keep the stopped container record until namespace consumers are removed.
         // Podman rejects removing a container while another container uses its netns.
+        let remaining = || timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+        if remaining() == 0 {
+            return Err(ControlError::new("COMPANION_STOP_FAILED"));
+        }
+        // The engine can accept KILL but lose or delay its exit acknowledgement.
+        // Retain the inspected immutable identity and spend only this call's
+        // existing budget confirming exit, as removal reconciliation does.
         let stopped = run(
-            self.engine_command()?
-                .args(["kill", "--signal", "KILL", &id]),
-            timeout_ms.saturating_sub(started.elapsed().as_millis() as u64).max(1),
+            self.engine_command()?.args(["kill", "--signal", "KILL", &id]),
+            (remaining() / 2).clamp(1, 30_000),
             OUTPUT_LIMIT,
-        )?;
-        if stopped.exit_code != 0 {
-            let state = checked(
-                self.engine_command()?.args([
-                    "container",
-                    "inspect",
-                    &id,
-                    "--format",
-                    "{{.State.Running}}",
-                ]),
-                5000,
-            )?;
-            if std::str::from_utf8(&state.stdout).ok().map(str::trim) != Some("false") {
-                return Err(ControlError::new("COMPANION_STOP_FAILED"));
+        );
+        if let Err(error) = stopped {
+            if error.code != "PROCESS_TIMEOUT" {
+                return Err(error);
             }
         }
-        Ok(())
+        loop {
+            let left = remaining();
+            if left == 0 {
+                return Err(ControlError::new("COMPANION_STOP_FAILED"));
+            }
+            let state = checked(
+                self.engine_command()?.args([
+                    "container", "inspect", &id, "--format", "{{.State.Running}}",
+                ]),
+                left.min(5000),
+            );
+            match state {
+                Ok(output) => match std::str::from_utf8(&output.stdout).ok().map(str::trim) {
+                    Some("false") => return Ok(()),
+                    Some("true") => {},
+                    _ => return Err(ControlError::new("COMPANION_STOP_FAILED")),
+                },
+                Err(error) if error.code == "PROCESS_TIMEOUT" => {},
+                Err(error) => return Err(error),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(remaining().min(100)));
+        }
     }
 
     fn remove_owned_container(&self, name: &str, timeout_ms: u64) -> Result<bool> {
@@ -2553,6 +2570,72 @@ esac
                 assert!(!args.contains("owned-task"));
             }
             assert!(started.elapsed().as_secs_f64()<2.0,"{mode}");
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod stop_reconciliation_tests {
+    use super::*;
+
+    #[test]
+    fn stop_confirms_exit_within_the_original_budget_and_keeps_ownership() {
+        for mode in ["delayed-error", "delayed-success", "lost-reply", "already-stopped", "still-running", "foreign", "invalid-state", "slow-inspect"] {
+            let root = tempfile::tempdir().unwrap();
+            let executable = root.path().join("engine");
+            let backend = LinuxBackend::new(Engine::Docker {
+                executable: executable.clone(), socket: root.path().join("socket"),
+                isolation: HostIsolation { bubblewrap: "/unused".into(), cgroup_parent: root.path().into() },
+            }, root.path()).unwrap();
+            let id = "a".repeat(64);
+            let owner = if mode == "foreign" { "foreign".to_owned() } else { backend.container_owner().unwrap() };
+            let record = root.path().join("kill-id");
+            let observations = root.path().join("observations");
+            let kill = match mode {
+                "delayed-error" | "already-stopped" => "exit 1",
+                "lost-reply" => "sleep 10",
+                _ => "exit 0",
+            };
+            let state = match mode {
+                "still-running" => "printf 'true\\n'",
+                "invalid-state" => "printf 'unknown\\n'",
+                "slow-inspect" => "sleep 10; printf 'false\\n'",
+                "already-stopped" | "lost-reply" => "printf 'false\\n'",
+                _ => "if [ \"$n\" -lt 3 ]; then printf 'true\\n'; else printf 'false\\n'; fi",
+            };
+            fs::write(&executable, format!(r#"#!/bin/sh
+case "$*" in
+  *"name=^/"*) printf '%s\n' '{id}' ;;
+  *".Config.Labels"*) printf '%s\n' '{{"uenv.session_digest":"{owner}"}}' ;;
+  *"kill --signal KILL"*) printf '%s\n' "$*" >> '{record}'; {kill} ;;
+  *".State.Running"*) n=0; [ ! -f '{observations}' ] || n=$(cat '{observations}'); n=$((n+1)); printf '%s' "$n" > '{observations}'; {state} ;;
+  *) exit 2 ;;
+esac
+"#, record=record.display(), observations=observations.display())).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let started = Instant::now();
+            let result = backend.stop_owned_container("owned-task", 700);
+            match mode {
+                "foreign" => {
+                    assert_eq!(result.unwrap_err().code, "CONTAINER_OWNER_MISMATCH");
+                    assert!(!record.exists());
+                }
+                "still-running" | "slow-inspect" | "invalid-state" => {
+                    assert_eq!(result.unwrap_err().code, "COMPANION_STOP_FAILED", "{mode}");
+                }
+                _ => result.unwrap(),
+            }
+            if record.exists() {
+                let args = fs::read_to_string(&record).unwrap();
+                assert_eq!(args.lines().count(), 1, "do not repeatedly issue kill");
+                assert!(args.trim_end().ends_with(&id));
+                assert!(!args.contains("owned-task"));
+            }
+            if mode.starts_with("delayed-") {
+                assert_eq!(fs::read_to_string(&observations).unwrap(), "3");
+            }
+            assert!(started.elapsed().as_secs_f64() < 1.8, "{mode}");
         }
     }
 }
