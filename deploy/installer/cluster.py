@@ -250,10 +250,14 @@ def selected_worker_nodes(cluster, names):
     return set(names)
 
 
-def node_operation(client, node, operation, request=None):
+def node_operation(client, node, operation, request=None, *, management_root=None):
+    root = node.install_dir + "/current" if management_root is None else str(management_root)
+    from pathlib import PurePosixPath
+    if not PurePosixPath(root).is_absolute() or ".." in PurePosixPath(root).parts:
+        raise ValueError("MANAGEMENT_ROOT_MUST_BE_ABSOLUTE")
     return json.loads(client.run([
         node.install_dir + "/current/venv/bin/python", "-I", "-B",
-        node.install_dir + "/current/deploy/installer/operations.py",
+        root + "/deploy/installer/operations.py",
         operation, "--prefix", node.install_dir,
     ], input=json.dumps(request or {}), root=True, timeout=None))
 
@@ -267,6 +271,17 @@ def update_node_configuration(client, node, expected, desired, *, check_only=Fal
         "expected": expected, "desired": desired, "check_only": check_only,
         "worker_paused": worker_paused,
     })
+
+
+def add_node_process_profile(client, node, expected, desired, *, check_only=False, worker_paused=False, management_root=None):
+    """Explicit additive profile operation using the shared node dispatcher.
+
+    Optional management_root is an immutable staged management release whose
+    authority is verified by its publication/stage owner before this call.
+    Call Worker maintenance first; the node rechecks actual inactive/PID0 state.
+    """
+    return node_operation(client,node,'profile-add',{'expected':expected,'desired':desired,
+        'check_only':check_only,'worker_paused':worker_paused},management_root=management_root)
 
 
 def maintain_worker_node(client, node, *, resume=False):

@@ -1024,7 +1024,7 @@ def recover_configuration(home, state):
     return previous
 
 
-def update_configuration(home, expected, desired, *, check_only=False, worker_paused=False):
+def update_configuration(home, expected, desired, *, check_only=False, worker_paused=False, additive_process_profile=False):
     """Apply both component and service settings with one owned-node transaction."""
     from copy import deepcopy
     from deploy.installer.content import yaml
@@ -1040,7 +1040,25 @@ def update_configuration(home, expected, desired, *, check_only=False, worker_pa
         current = content(release, "configurations", {"directory": str(home / "config"), "roles": list(state["units"])})
         if json.dumps(current, sort_keys=True) != json.dumps(expected, sort_keys=True):
             raise ValueError("Installed configuration changed during planning; repeat the command")
-        changed = configuration_changes(current, desired)
+        if additive_process_profile and not worker_paused:
+            raise ValueError("ADDITIVE_PROFILE_REQUIRES_PAUSED_WORKER")
+        if additive_process_profile:
+            # The caller drains through existing Worker maintenance. A claimed
+            # paused flag never substitutes for actual owned unit state.
+            observation=subprocess.run(['systemctl','show',state['units']['worker'],'--property=ActiveState,MainPID'],capture_output=True,text=True,timeout=15,check=True)
+            status=dict(line.split('=',1) for line in observation.stdout.splitlines() if '=' in line)
+            if status.get('ActiveState')!='inactive' or status.get('MainPID')!='0':
+                raise ValueError('ADDITIVE_PROFILE_REQUIRES_INACTIVE_WORKER')
+            old=current['worker']['runtime']['process_profiles'];new=desired['worker']['runtime']['process_profiles']
+            additions=set(new)-set(old)
+            if len(additions)!=1:raise ValueError('EXACTLY_ONE_NEW_PROCESS_PROFILE_REQUIRED')
+            candidate=Path(new[next(iter(additions))]['rootfs']).resolve(strict=True)
+            if not candidate.is_dir():raise ValueError('PROCESS_PROFILE_ROOTFS_DIRECTORY_REQUIRED')
+            for profile in old.values():
+                previous=Path(profile['rootfs']);previous=previous if previous.is_absolute() else home/previous
+                if candidate.samefile(previous.resolve(strict=True)):
+                    raise ValueError('INDEPENDENT_PROFILE_ROOTFS_REQUIRED')
+        changed = configuration_changes(current, desired, additive_process_profile=additive_process_profile)
         if not changed:
             return {"changed": []}
         # Use the same installer checks and the services' own parsers. No DB,

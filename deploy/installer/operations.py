@@ -12,7 +12,7 @@ from deploy.installer import node
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("inspect", "recover", "configure", "worker", "publish", "credentials", "adopt"))
+    parser.add_argument("operation", choices=("inspect", "recover", "configure", "profile-add", "worker", "publish", "credentials", "adopt"))
     parser.add_argument("--prefix", required=True, type=Path)
     parser.add_argument("--endpoint")
     args = parser.parse_args(argv)
@@ -24,7 +24,13 @@ def main(argv=None):
     elif args.operation == "recover":
         result = node.recover_installed_configuration(home)
     elif args.operation == "configure":
-        result = node.update_configuration(home, **json.load(sys.stdin))
+        request=json.load(sys.stdin)
+        if "additive_process_profile" in request:raise ValueError("PROFILE_MODE_REQUIRES_EXPLICIT_OPERATION")
+        result = node.update_configuration(home, **request)
+    elif args.operation == "profile-add":
+        request=json.load(sys.stdin)
+        if "additive_process_profile" in request:raise ValueError("PROFILE_MODE_IS_OPERATION_OWNED")
+        result=node.update_configuration(home, additive_process_profile=True, **request)
     elif args.operation == "credentials":
         result = node.register_model_credential(home, **json.load(sys.stdin))
     elif args.operation == "worker":

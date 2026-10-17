@@ -148,3 +148,90 @@ class ConfigurationUpdateTests(unittest.TestCase):
         self.assertFalse([e for e in self.events if e[0] == "systemctl"])
 
 if __name__ == "__main__": unittest.main()
+
+
+class AdditiveProfileTests(ConfigurationUpdateTests):
+    def setUp(self):
+        import os
+        if os.name=='nt':
+            import deploy.installer.state as state
+            def fixture_atomic(path,data,mode=0o600):
+                path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
+                if isinstance(data,bytes):path.write_bytes(data)
+                else:path.write_text(data,newline="\n")
+            for module in (state,deploy):
+                patcher=patch.object(module,'atomic',fixture_atomic);patcher.start();self.addCleanup(patcher.stop)
+        super().setUp()
+        import contextlib
+        self.stack.enter_context(patch.object(deploy,'deployment_lock',lambda *_:contextlib.nullcontext()))
+        self.stack.enter_context(patch.object(deploy,'own',lambda *a:None))
+        old=self.home/'old-root';old.mkdir();new=self.home/'new-root';new.mkdir()
+        self.before['worker']['runtime']['process_profiles']={'tutorial':{'rootfs':'/fixture-old-root','bubblewrap':'/bin/bwrap','cgroup_parent':'/owned'}}
+        self.before['worker']['runtime']['default_process_profile']='tutorial'
+        self.before['worker']['components']['datasets']=[{'id':'existing','revision':'fixed','split':'test','subset':'','process_profiles':['tutorial']}]
+        for role,value in self.before.items():(self.home/'config'/(role+'.yaml')).write_text(yaml.safe_dump(value))
+        self.state['configuration_hashes']=deploy.configuration_hashes(self.home);deploy.write_json(self.home/'deployment-state.json',self.state)
+        original_path=Path
+        self.stack.enter_context(patch.object(deploy,'Path',lambda value: old if str(value)=='/fixture-old-root' else new if str(value)=='/fixture-new-root' else original_path(value)))
+        self.desired=deepcopy(self.before);self.desired['worker']['runtime']['process_profiles']['science']={'rootfs':'/fixture-new-root','bubblewrap':'/bin/bwrap','cgroup_parent':'/owned'}
+        self.desired['worker']['components']['datasets'][0]['process_profiles']=['science']
+    def call(self,**kw):return self.update(self.desired,additive_process_profile=True,worker_paused=True,**kw)
+    def observed(self,state='inactive',pid='0'):
+        from types import SimpleNamespace
+        return patch.object(deploy.subprocess,'run',return_value=SimpleNamespace(stdout='ActiveState='+state+'\nMainPID='+pid+'\n'))
+    def test_profile_check_only_preserves_files(self):
+        with self.observed():self.assertEqual(self.call(check_only=True),{'changed':['worker']})
+        self.assertEqual(yaml.safe_load((self.home/'config/worker.yaml').read_text()),self.before['worker']);self.assertFalse((self.home/'backups').exists())
+    def test_profile_active_worker_rejected(self):
+        with self.observed('activating','42'),self.assertRaisesRegex(ValueError,'INACTIVE_WORKER'):self.call(check_only=True)
+        self.assertFalse((self.home/'backups').exists())
+    def test_profile_apply_failure_rolls_back_and_stays_paused(self):
+        with self.observed(),patch.object(deploy,'prepare_model_credentials',side_effect=RuntimeError('fixture-write-failure')):
+            with self.assertRaisesRegex(RuntimeError,'fixture-write-failure'):self.call()
+        self.assertEqual(yaml.safe_load((self.home/'config/worker.yaml').read_text()),self.before['worker'])
+        self.assertNotIn('configuration_update',deploy.read(self.home/'deployment-state.json'))
+        self.assertFalse([v for v in self.events if v[:2]==['systemctl','start']])
+
+    def test_profile_reverse_projection_rejects_boolean_integer_change(self):
+        bad=deepcopy(self.desired);bad['worker']['capacity']=True
+        self.before['worker']['capacity']=1
+        with self.assertRaisesRegex(ValueError,'UNRELATED_CONFIGURATION_CHANGED'):
+            deploy.configuration_changes(self.before,bad,additive_process_profile=True)
+    def test_profile_root_string_alias_rejected(self):
+        bad=deepcopy(self.desired);bad['worker']['runtime']['process_profiles']['science']['rootfs']='/fixture-old-root/.'
+        with self.assertRaisesRegex(ValueError,'INDEPENDENT_ABSOLUTE_PROFILE_ROOTFS_REQUIRED'):
+            deploy.configuration_changes(self.before,bad,additive_process_profile=True)
+    def test_profile_physical_alias_rejected(self):
+        original_path=Path
+        with self.observed(),patch.object(deploy,'Path',lambda value:self.home/'old-root' if str(value) in ('/fixture-old-root','/fixture-new-root') else original_path(value)):
+            with self.assertRaisesRegex(ValueError,'INDEPENDENT_PROFILE_ROOTFS_REQUIRED'):self.call(check_only=True)
+
+    def test_profile_success_apply_updates_state_without_starting_worker(self):
+        with self.observed():self.assertEqual(self.call(),{'changed':['worker']})
+        self.assertEqual(yaml.safe_load((self.home/'config/worker.yaml').read_text()),self.desired['worker'])
+        state=deploy.read(self.home/'deployment-state.json');deploy.check_configuration(state)
+        self.assertNotIn('configuration_update',state)
+        self.assertFalse([v for v in self.events if v[:2]==['systemctl','start']])
+    def test_profile_failure_after_write_really_restores_configuration(self):
+        original=deploy.configuration_hashes;calls=[]
+        def fail_first_after_write(generation):
+            calls.append(yaml.safe_load((self.home/'config/worker.yaml').read_text()))
+            if len(calls)==1:raise RuntimeError('fixture-after-config-write')
+            return original(generation)
+        with self.observed(),patch.object(deploy,'configuration_hashes',fail_first_after_write):
+            with self.assertRaisesRegex(RuntimeError,'fixture-after-config-write'):self.call()
+        self.assertEqual(calls[0],self.desired['worker'])
+        self.assertEqual(yaml.safe_load((self.home/'config/worker.yaml').read_text()),self.before['worker'])
+        state=deploy.read(self.home/'deployment-state.json');deploy.check_configuration(state)
+        self.assertNotIn('configuration_update',state)
+        self.assertFalse([v for v in self.events if v[:2]==['systemctl','start']])
+
+    def test_profile_target_identity_rejects_boolean_integer_change(self):
+        before=deepcopy(self.before);after=deepcopy(self.desired)
+        before['worker']['components']['datasets'][0]['subset']=1
+        after['worker']['components']['datasets'][0]['subset']=True
+        with self.assertRaisesRegex(ValueError,'DATASET_IDENTITY_CHANGED'):
+            deploy.configuration_changes(before,after,additive_process_profile=True)
+
+if __name__ == "__main__":
+    unittest.main()
