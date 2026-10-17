@@ -1,4 +1,4 @@
-import { PublicationGuide } from "./CommandGuide";
+import { CopyCommand, PublicationGuide } from "./CommandGuide";
 import { HubViewTabs } from "./HubView";
 import { DatasetBrowser } from "./DatasetBrowser";
 import { useEffect, useState } from "react";
@@ -9,7 +9,7 @@ import {
   OperationStatus,
   useOperation,
 } from "./ResourceDelivery";
-import { number } from "./domain";
+import { number, resourceName } from "./domain";
 import type { ResourcePublication } from "./domain";
 import { useStore } from "./store";
 import {
@@ -138,7 +138,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
               setSearch(value);
               setOffsets([0]);
             }}
-            placeholder="搜索代码包 ID"
+            placeholder="搜索名称或 ID"
           />
         </div>
         {error && (
@@ -158,7 +158,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
               <table>
                 <thead>
                   <tr>
-                    <th>包 ID</th>
+                    <th>名称</th>
                     <th>可选版本数</th>
                     <th>操作</th>
                   </tr>
@@ -166,7 +166,7 @@ function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
                 <tbody>
                   {page.packages.map((item) => (
                     <tr key={item.id}>
-                      <td>{item.id}</td>
+                      <td title={item.id}>{resourceName(item.id, identity?.workspace_id)}</td>
                       <td>{item.version_count}</td>
                       <td>
                         <Button onClick={() => setPackageId(item.id)}>
@@ -241,7 +241,7 @@ function PackageSheet({
   role: "agent" | "tools";
   onClose: () => void;
 }) {
-  const { capabilities } = useStore();
+  const { capabilities, identity } = useStore();
   const [resolved, setResolved] = useState<api.ResolvedComponent>(),
     [files, setFiles] = useState<Record<string, string>>(),
     [tab, setTab] = useState("manifest"),
@@ -283,7 +283,7 @@ function PackageSheet({
   return (
     <Modal
       wide
-      title={`${release.id}@${release.version}`}
+      title={`${resourceName(release.id, identity?.workspace_id)}@${release.version}`}
       onClose={onClose}
       footer={
         <>
@@ -298,6 +298,10 @@ function PackageSheet({
         </>
       }
     >
+      <details>
+        <summary>完整 ID</summary>
+        <CopyCommand command={release.id} label="ID" />
+      </details>
       {resolved && <p className="mono">{resolved.digest}</p>}
       <Tabs
         value={tab}
@@ -340,6 +344,7 @@ export function PackagePicker({
     manifest: api.JsonObject,
   ) => void;
 }) {
+  const { identity } = useStore();
   const [id, setId] = useState(defaultId),
     [releases, setReleases] = useState<api.PackageRelease[]>([]),
     [offset, setOffset] = useState<number | undefined>(0);
@@ -382,7 +387,7 @@ export function PackagePicker({
         </div>
         {selected?.id && selected.version && (
           <p role="status" aria-live="polite">
-            已选择：<strong>{selected.id} @ {selected.version}</strong>
+            已选择：<strong title={selected.id}>{resourceName(selected.id, identity?.workspace_id)} @ {selected.version}</strong>
           </p>
         )}
         {error && <Notice tone="red">{error}</Notice>}
@@ -394,8 +399,8 @@ export function PackagePicker({
             className="package-picker-result"
             key={key}
           >
-            <code>
-              {release.id} @ {release.version}
+            <code title={release.id}>
+              {resourceName(release.id, identity?.workspace_id)} @ {release.version}
             </code>
             <Button
               variant={isSelected ? "primary" : ""}
@@ -463,6 +468,7 @@ function PackageVersions({
   onClose: () => void;
   onSelect: (release: api.PackageRelease) => void;
 }) {
+  const { identity } = useStore();
   const [offsets, setOffsets] = useState([0]);
   const [page, setPage] = useState<api.ReleasePage>();
   const [error, setError] = useState("");
@@ -482,7 +488,11 @@ function PackageVersions({
     return () => controller.abort();
   }, [id, offset, view]);
   return (
-    <Modal title={id + " · 代码版本"} onClose={onClose}>
+    <Modal title={resourceName(id, identity?.workspace_id) + " · 代码版本"} onClose={onClose}>
+      <details>
+        <summary>完整 ID</summary>
+        <CopyCommand command={id} label="ID" />
+      </details>
       {error && <Notice tone="red">{error}</Notice>}
       {!page && !error && <p role="status">正在读取版本…</p>}
       {page && (

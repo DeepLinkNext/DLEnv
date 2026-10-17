@@ -2,10 +2,10 @@ import { HubViewTabs } from "./HubView";
 import { useStore } from "./store";
 import { useEffect, useState } from "react";
 import * as api from "./api";
-import { go, number } from "./domain";
+import { go, number, resourceName } from "./domain";
 import { ResourceDelivery } from "./ResourceDelivery";
 import { ComponentSource } from "./ComponentSource";
-import { CommandGuide, PublicationGuide } from "./CommandGuide";
+import { CommandGuide, CopyCommand, PublicationGuide } from "./CommandGuide";
 import {
   Button,
   Empty,
@@ -59,6 +59,7 @@ export function DatasetPicker({ label, selected, exclude, disabled = false, hint
   hint?: string;
   onSelect: (row: api.DatasetSummary) => Promise<void>;
 }) {
+  const { identity } = useStore();
   const [search, setSearch] = useState("");
   const [directory, setDirectory] = useState<api.DatasetCatalogPage["datasets"]>([]);
   const [id, setId] = useState(selected?.id || "");
@@ -118,8 +119,8 @@ export function DatasetPicker({ label, selected, exclude, disabled = false, hint
         <select aria-label={label + "：数据集"} value={id} disabled={disabled || directoryLoading || !!directoryError}
           onChange={e => { setId(e.target.value); setRevision(""); }}>
           <option value="">{directoryLoading ? "正在读取数据集…" : "请选择数据集"}</option>
-          {id && !options.some(row => row.id === id) && <option value={id}>{id}（当前选择）</option>}
-          {options.map(row => <option key={row.id} value={row.id}>{row.id}</option>)}
+          {id && !options.some(row => row.id === id) && <option value={id}>{resourceName(id, identity?.workspace_id)}（当前选择）</option>}
+          {options.map(row => <option key={row.id} value={row.id} title={row.id}>{resourceName(row.id, identity?.workspace_id)}</option>)}
         </select>
       </Field>
       <Field label="版本">
@@ -150,7 +151,7 @@ export function DatasetPicker({ label, selected, exclude, disabled = false, hint
     {!directoryLoading && !directoryError && !options.length && <p className="muted">没有匹配的数据集。</p>}
     {version?.publication_status === "legacy_unknown" && <Notice>此历史版本的发布状态尚未确认，运行前会再次检查。</Notice>}
     {selected?.id && <p role="status" aria-live="polite" title={selected.revision}>
-      已选择：<strong>{selected.id} / {selected.split}{selected.subset ? " / " + selected.subset : ""}</strong> · {shortRevision(selected.revision)}
+      已选择：<strong title={selected.id}>{resourceName(selected.id, identity?.workspace_id)} / {selected.split}{selected.subset ? " / " + selected.subset : ""}</strong> · {shortRevision(selected.revision)}
     </p>}
   </section>;
 }
@@ -250,7 +251,7 @@ export function DatasetBrowser({
               <table aria-label="数据集">
                 <thead>
                   <tr>
-                    <th>数据名称 / ID</th>
+                    <th>数据名称</th>
                     <th>发布版本数</th>
                     <th>操作</th>
                   </tr>
@@ -259,7 +260,7 @@ export function DatasetBrowser({
                   {catalog.datasets.map((row) => (
                     <tr key={row.id}>
                       <td>
-                        <strong>{row.id}</strong>
+                        <strong title={row.id}>{resourceName(row.id, identity?.workspace_id)}</strong>
                       </td>
                       <td>{row.version_count} 个发布版本</td>
                       <td>
@@ -308,6 +309,7 @@ export function DatasetBrowser({
   );
 }
 function DatasetVersions({ id, view, onClose }: { id: string; view: api.HubView; onClose: () => void }) {
+  const { identity } = useStore();
   const [page, setPage] = useState<api.DatasetVersionPage>();
   const [offset, setOffset] = useState(0);
   const [revision, setRevision] = useState("");
@@ -352,10 +354,14 @@ function DatasetVersions({ id, view, onClose }: { id: string; view: api.HubView;
   return (
     <Modal
       wide
-      title={id}
+      title={resourceName(id, identity?.workspace_id)}
       onClose={onClose}
       footer={<Button onClick={onClose}>关闭</Button>}
     >
+      <details>
+        <summary>完整 ID</summary>
+        <CopyCommand command={id} label="ID" />
+      </details>
       <p>
         先选择数据版本，再查看该版本的划分与子集。版本标识固定内容，不表示发布时间。
       </p>
@@ -379,7 +385,7 @@ function DatasetVersions({ id, view, onClose }: { id: string; view: api.HubView;
               <option value="">请选择版本</option>
               {page.versions.map((v) => (
                 <option key={v.revision} value={v.revision}>
-                  {shortRevision(v.revision)}… · {v.dataset_package.id}@
+                  {shortRevision(v.revision)}… · {resourceName(v.dataset_package.id, identity?.workspace_id)}@
                   {v.dataset_package.version} ·{" "}
                   {statusLabels[v.publication_status]}
                 </option>
@@ -420,7 +426,7 @@ function DatasetVersions({ id, view, onClose }: { id: string; view: api.HubView;
           </div>
           <p>
             <strong>绑定代码包：</strong>
-            {version.dataset_package.id}@{version.dataset_package.version}
+            <span title={version.dataset_package.id}>{resourceName(version.dataset_package.id, identity?.workspace_id)}@{version.dataset_package.version}</span>
           </p>
           <details>
             <summary>代码包摘要</summary>
@@ -540,7 +546,7 @@ function DatasetSheet({
   row: api.DatasetSummary;
   onClose: () => void;
 }) {
-  const { capabilities } = useStore();
+  const { capabilities, identity } = useStore();
   const [commands, setCommands] = useState(false);
   const [manifest, setManifest] = useState<api.JsonObject>(),
     [samples, setSamples] = useState<api.PublicSample[]>(),
@@ -588,7 +594,7 @@ function DatasetSheet({
   return (
     <Modal
       wide
-      title={row.dataset.id}
+      title={resourceName(row.dataset.id, identity?.workspace_id)}
       onClose={onClose}
       footer={
         <>
@@ -624,6 +630,10 @@ function DatasetSheet({
         </>
       }
     >
+      <details>
+        <summary>完整 ID</summary>
+        <CopyCommand command={row.dataset.id} label="ID" />
+      </details>
       <p>
         <strong>数据版本：</strong>
         <code>{row.dataset.revision}</code>

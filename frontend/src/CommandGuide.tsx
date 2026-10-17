@@ -11,17 +11,17 @@ const taskFiles: Record<Purpose, string> = {
   training: "train.yaml",
 };
 
-export function CopyCommand({ command }: { command: string }) {
+export function CopyCommand({ command, label = "命令" }: { command: string; label?: string }) {
   const [copiedCommand, setCopiedCommand] = useState("");
   const copied = copiedCommand === command;
   const [error, setError] = useState("");
   return <div className="command-line">
     <code>{command}</code>
-    <Button aria-label={copied ? "已复制命令" : "复制命令"} onClick={async () => {
+    <Button aria-label={copied ? `已复制${label}` : `复制${label}`} onClick={async () => {
       try {
         await navigator.clipboard.writeText(command);
         setCopiedCommand(command); setError("");
-      } catch { setError("复制失败，请选择命令文本手动复制。"); }
+      } catch { setError(`复制失败，请选择${label}文本手动复制。`); }
     }}>{copied ? <Check size={16} /> : <Copy size={16} />}</Button>
     {error && <Notice tone="red">{error}</Notice>}
   </div>;

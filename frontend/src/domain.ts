@@ -14,6 +14,12 @@ export const sources = source as unknown as {
 };
 export const DOCS_URL = "http://uenv.io/docs/";
 
+// Only simplify names in the signed-in workspace; IDs remain exact references.
+export function resourceName(id: string, workspaceId?: string): string {
+  const prefix = workspaceId ? `workspaces/${workspaceId}/` : "";
+  return prefix && id.startsWith(prefix) ? id.slice(prefix.length) || id : id;
+}
+
 export type Purpose = "evaluation" | "trajectory_collection" | "training";
 
 export function runDisplay(config: JsonObject) {

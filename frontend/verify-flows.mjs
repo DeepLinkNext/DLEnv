@@ -17,6 +17,7 @@ let state = {
   operations: [],
 };
 const notices = [];
+const clipboardWrites = [];
 const storage = new Map();
 const location = { origin: "https://uenv.example", hash: "#/runs/new?purpose=evaluation" };
 let effectsEnabled = false;
@@ -116,6 +117,7 @@ function load(name) {
     Error,
     DOMException,
     location,
+    navigator: { clipboard: { writeText: async value => { clipboardWrites.push(value); } } },
     localStorage: {
       getItem: (k) => storage.get(k) || null,
       setItem: (k, v) => storage.set(k, v),
@@ -1390,3 +1392,113 @@ for (const [purpose, file] of [["evaluation", "evaluate.yaml"], ["trajectory_col
 assert.equal(unexpectedRequests, 0);
 reset(); effectsEnabled = false;
 console.log("PASS: all task types use CLI commands without configuration forms or submission requests.");
+
+// Workspace names are presentation only; navigation, selection and copying use full IDs.
+const nameWorkspace = "00000000-0000-4000-8000-000000000001";
+const namePrefix = `workspaces/${nameWorkspace}/`;
+context.identity = { workspace_id: nameWorkspace };
+context.capabilities = { platform: true };
+assert.equal(d.resourceName(namePrefix + "my-dataset", nameWorkspace), "my-dataset");
+assert.equal(d.resourceName(namePrefix + "nested/my-dataset", nameWorkspace), "nested/my-dataset");
+for (const id of ["datasets/gsm8k", "workspaces/another-space/my-dataset", namePrefix])
+  assert.equal(d.resourceName(id, nameWorkspace), id);
+assert.equal(d.resourceName(namePrefix + "my-dataset"), namePrefix + "my-dataset");
+const fullIdCopy = view => nodes(view, n => n.type === guide.CopyCommand && n.props.label === "ID")[0]?.props;
+const ownRef = { ...refA, id: namePrefix + "my-dataset" };
+const ownVersion = { ...version, id: ownRef.id, dataset_package: { ...version.dataset_package, id: ownRef.id },
+  partitions: [{ dataset: ownRef, sample_count: 2 }] };
+const nameReads = [];
+runApi.listDatasetCatalog = async (_search, _offset, _signal, view) => {
+  nameReads.push(["catalog", view]); return { datasets: [{ id: ownRef.id, version_count: 1 }] };
+};
+runApi.listDatasetVersions = async (id, _offset, _signal, view) => {
+  nameReads.push(["versions", id, view]); return { versions: [ownVersion] };
+};
+reset(); effectsEnabled = true;
+render(datasetViews.DatasetBrowser, { onImportCode() {}, onImportData() {} });
+tree = render(datasetViews.DatasetBrowser, { onImportCode() {}, onImportData() {} });
+nodes(tree, n => n.props.value === "public" && typeof n.props.onChange === "function")[0].props.onChange("mine");
+render(datasetViews.DatasetBrowser, { onImportCode() {}, onImportData() {} });
+await new Promise(resolve => setTimeout(resolve, 230));
+tree = render(datasetViews.DatasetBrowser, { onImportCode() {}, onImportData() {} });
+const ownRow = nodes(tree, n => n.type === "tbody")[0];
+assert.equal(text(nodes(ownRow, n => n.type === "strong")[0]), "my-dataset");
+assert.equal(nodes(ownRow, n => n.type === "strong")[0].props.title, ownRef.id);
+button(tree, "查看版本与划分").onClick();
+tree = render(datasetViews.DatasetBrowser, { onImportCode() {}, onImportData() {} });
+const ownVersions = nodes(tree, n => typeof n.type === "function" && n.type.name === "DatasetVersions")[0];
+assert.equal(ownVersions.props.id, ownRef.id);
+reset(); render(ownVersions.type, ownVersions.props); await settle();
+tree = render(ownVersions.type, ownVersions.props);
+assert.equal(tree.props.title, "my-dataset");
+assert.equal(fullIdCopy(tree).command, ownRef.id);
+assert.deepEqual(nameReads.at(-1), ["versions", ownRef.id, "mine"]);
+button(tree, "查看样本").onClick();
+tree = render(ownVersions.type, ownVersions.props);
+const ownSheet = tree;
+runApi.getDatasetManifest = async ref => {
+  nameReads.push(["manifest", ref.id]); return { dataset_package: ownVersion.dataset_package };
+};
+runApi.getSamples = async ref => { nameReads.push(["samples", ref.id]); return []; };
+reset(); render(ownSheet.type, ownSheet.props); await settle();
+tree = render(ownSheet.type, ownSheet.props);
+assert.equal(tree.props.title, "my-dataset");
+assert.equal(fullIdCopy(tree).command, ownRef.id);
+assert.deepEqual(nameReads.slice(-2), [["manifest", ownRef.id], ["samples", ownRef.id]]);
+button(tree, "用于运行").onClick(); tree = render(ownSheet.type, ownSheet.props);
+assert.equal(nodes(tree, n => n.type === guide.CommandGuide)[0].props.dataset.id, ownRef.id);
+
+reset(); render(datasetViews.DatasetPicker, { label: "训练数据", selected: ownRef, onSelect: async () => {} }); await settle();
+tree = render(datasetViews.DatasetPicker, { label: "训练数据", selected: ownRef, onSelect: async () => {} });
+const ownOption = nodes(tree, n => n.type === "option" && n.props.value === ownRef.id)[0];
+assert.equal(text(ownOption), "my-dataset");
+assert.ok(text(tree).includes("已选择：my-dataset / train"));
+
+for (const kind of ["agent", "tool"]) {
+  const id = namePrefix + (kind === "agent" ? "my-agent" : "my-tools");
+  const name = d.resourceName(id, nameWorkspace);
+  const release = { id, version: "0.1.0", manifest: {} };
+  const packageReads = [];
+  runApi.packageCatalog = async role => { packageReads.push(["catalog", role]); return { packages: [{ id, version_count: 1 }] }; };
+  runApi.listPackageReleases = async value => { packageReads.push(["versions", value]); return { releases: [release] }; };
+  runApi.getPackage = async ref => { packageReads.push(["resolve", ref.id, ref.version]); return { component: { ...ref, digest: refA.revision }, manifest: {} }; };
+  reset();
+  const catalog = resources.ComponentCatalog({ kind });
+  render(catalog.type, catalog.props); await settle();
+  tree = render(catalog.type, catalog.props);
+  assert.equal(text(nodes(tree, n => n.type === "tbody")[0]).startsWith(name), true);
+  button(tree, "查看版本").onClick(); tree = render(catalog.type, catalog.props);
+  const packageVersions = nodes(tree, n => typeof n.type === "function" && n.type.name === "PackageVersions")[0];
+  assert.equal(packageVersions.props.id, id);
+  packageVersions.props.onSelect(release); tree = render(catalog.type, catalog.props);
+  const packageSheet = nodes(tree, n => typeof n.type === "function" && n.type.name === "PackageSheet")[0];
+  reset(); render(packageVersions.type, packageVersions.props); await settle();
+  tree = render(packageVersions.type, packageVersions.props);
+  assert.equal(tree.props.title, name + " · 代码版本");
+  assert.equal(fullIdCopy(tree).command, id);
+  assert.deepEqual(packageReads.at(-1), ["versions", id]);
+  reset(); render(packageSheet.type, packageSheet.props); await settle();
+  tree = render(packageSheet.type, packageSheet.props);
+  assert.equal(tree.props.title, name + "@0.1.0");
+  assert.equal(fullIdCopy(tree).command, id);
+  assert.deepEqual(packageReads.at(-1), ["resolve", id, "0.1.0"]);
+  runApi.listPackages = async () => ({ releases: [release] });
+  let selectedId;
+  const props = { label: "组件", defaultId: "", disabled: false, onSelect: component => { selectedId = component.id; } };
+  reset(); tree = render(resources.PackagePicker, props);
+  await button(tree, "查询发布版本").onClick(); tree = render(resources.PackagePicker, props);
+  assert.equal(text(nodes(tree, n => n.type === "code")[0]), name + " @ 0.1.0");
+  await button(tree, "选择该版本").onClick(); assert.equal(selectedId, id);
+  reset(); tree = render(guide.CopyCommand, { command: id, label: "ID" });
+  await nodes(tree, n => n.type === "Button")[0].props.onClick();
+  tree = render(guide.CopyCommand, { command: id, label: "ID" });
+  assert.equal(nodes(tree, n => n.type === "Button")[0].props["aria-label"], "已复制ID");
+  assert.equal(clipboardWrites.at(-1), id);
+}
+reset(); effectsEnabled = false;
+const sourceBrowser = load("ComponentSource.tsx");
+tree = render(sourceBrowser.ComponentSource, { id: ownRef.id, files: { "adapter.py": "bound source" } });
+assert.equal(text(nodes(tree, n => n.type === "span")[0]), "作者项目文件 · my-dataset");
+assert.equal(nodes(tree, n => n.type === "span")[0].props.title, ownRef.id);
+reset(); context.identity = undefined; context.capabilities = {};
+console.log("PASS: readable personal resource names preserve exact catalog, version, source, YAML and copied identities across datasets, agents and tools.");
