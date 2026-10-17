@@ -109,8 +109,8 @@ export function PublicationGuide({ role }: { role: PackageRole }) {
         </>}
         <Notice>在本机构建并发布，发布后默认仅当前空间可见。{dataset && "使用容器镜像时需指定镜像摘要，并确认当前空间已有镜像仓库访问权限。"}</Notice>
         {dataset
-          ? <p>发布结果可在“我的环境”查看。使用 uenv hub visibility --help 查看公开版本的命令。</p>
-          : <p>发布结果可在当前页面查看；在任务 YAML 的 {role === "agent" ? "agent" : "tools"} 中选择已发布的{publication.label}。使用 uenv hub visibility --help 查看公开版本的命令。</p>}
+          ? <p>发布结果可在“我的数据集”查看。使用 uenv hub visibility --help 查看公开版本的命令。</p>
+          : <p>发布结果可在“我的{publication.label}”查看；在任务 YAML 的 {role === "agent" ? "agent" : "tools"} 中选择已发布的{publication.label}。使用 uenv hub visibility --help 查看公开版本的命令。</p>}
       </section>
     </Modal>}
   </>;
