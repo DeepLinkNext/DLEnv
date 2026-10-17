@@ -88,6 +88,7 @@ fn insert_component(
 
             requires_scoring_internet_access: false,
             supports_internet_access: true,
+            resource_prior: None,
         })
         .unwrap();
 }
@@ -259,6 +260,7 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
                 requires_scoring_internet_access: false,
 
                 supports_internet_access: false,
+                resource_prior: package.get("resource_prior").cloned(),
             })
             .unwrap();
         insert_component(
@@ -312,7 +314,7 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
             datasets: &datasets,
             schema: &schema,
             catalog: &catalog,
-            agent_profile: &profile,
+            agent_profile: Some(&profile),
         };
         let rebuilt = resolver
             .resolve(episode, run, 1_800_000_000_000)
@@ -370,6 +372,31 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
                 expected["agent"]["implementation"].clone(),
                 expected["backend"]["implementation"].clone(),
             ];
+            let mut prior_catalog = ComponentCatalog::default();
+            for identity in identities.iter().chain(
+                expected["tools"].as_array().unwrap().iter().map(|tool| &tool["implementation"]),
+            ) {
+                let mut metadata = catalog.get(identity).unwrap().clone();
+                if identity == &expected["dataset_package"] {
+                    metadata.resource_prior = Some(json!({
+                        "cpu_cores":1,"memory_bytes":4294967296u64,
+                        "disk_bytes":1073741824u64,"process_limit":64
+                    }));
+                }
+                prior_catalog.insert(metadata).unwrap();
+            }
+            let prior_resolver = PlanResolver {
+                datasets: &datasets,
+                schema: &schema,
+                catalog: &prior_catalog,
+                agent_profile: Some(&profile),
+            };
+            let prior_plan = prior_resolver
+                .resolve(episode, run, 1_800_000_000_000)
+                .unwrap();
+            assert_eq!(prior_plan["scheduling_prior"]["memory_bytes"], 4294967296u64);
+            validate_execution_plan(&prior_plan, &schema).unwrap();
+
             for task_network in [false, true] {
                 for scoring_network in [false, true] {
                     let mut policies = ComponentCatalog::default();

@@ -21,6 +21,95 @@ use std::time::Instant;
 use uenv_contracts::u64_field;
 
 const OUTPUT_LIMIT: usize = 1024 * 1024;
+
+fn cgroup_counter(contents: &str, name: &str) -> Option<u64> {
+    contents.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        (fields.next()? == name).then(|| fields.next()?.parse().ok())?
+    })
+}
+
+fn read_cgroup_resource_sample(group: &Path) -> Option<Value> {
+    let peak = fs::read_to_string(group.join("memory.peak"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let memory_events = fs::read_to_string(group.join("memory.events")).ok()?;
+    let oom_killed = cgroup_counter(&memory_events, "oom_kill")? > 0;
+    let mut sample = json!({"memory_peak_bytes":peak,"oom_killed":oom_killed});
+    if let Ok(cpu_stat) = fs::read_to_string(group.join("cpu.stat"))
+        && let Some(usage) = cgroup_counter(&cpu_stat, "usage_usec")
+    {
+        sample["cpu_usage_usec"] = json!(usage);
+    }
+    if let Ok(pids_peak) = fs::read_to_string(group.join("pids.peak"))
+        && let Ok(pids_peak) = pids_peak.trim().parse::<u64>()
+        && pids_peak > 0
+    {
+        sample["pids_peak"] = json!(pids_peak);
+    }
+    if let Ok(pids_events) = fs::read_to_string(group.join("pids.events"))
+        && let Some(max_events) = cgroup_counter(&pids_events, "max")
+    {
+        sample["pids_limit_hit"] = json!(max_events > 0);
+    }
+    Some(sample)
+}
+
+fn statvfs_tmpfs(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: both structures are plain C outputs and path is NUL terminated.
+    unsafe {
+        let mut fs_info: libc::statfs = std::mem::zeroed();
+        if libc::statfs(path.as_ptr(), &mut fs_info) != 0
+            || fs_info.f_type as libc::c_long != 0x0102_1994
+        {
+            return None;
+        }
+        let mut info: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(path.as_ptr(), &mut info) != 0 {
+            return None;
+        }
+        let block_size = if info.f_frsize == 0 {
+            info.f_bsize as u64
+        } else {
+            info.f_frsize as u64
+        };
+        let total = (info.f_blocks as u64).checked_mul(block_size)?;
+        let free = (info.f_bfree as u64).checked_mul(block_size)?;
+        Some((total.saturating_sub(free.min(total)), total))
+    }
+}
+
+fn combine_tmpfs_usage(
+    workspace: Option<(u64, u64)>,
+    scoring: Option<(u64, u64)>,
+) -> Option<Value> {
+    let (workspace_used, workspace_quota) = workspace?;
+    let (used, quota, hit) = match scoring {
+        Some((scoring_used, scoring_quota)) => (
+            workspace_used.saturating_add(scoring_used),
+            workspace_quota.saturating_add(scoring_quota),
+            workspace_used.saturating_add(scoring_used)
+                >= workspace_quota.saturating_add(scoring_quota),
+        ),
+        None => (
+            workspace_used,
+            workspace_quota,
+            workspace_used >= workspace_quota,
+        ),
+    };
+    (quota > 0).then(|| {
+        json!({
+            "disk_used_bytes": used,
+            "disk_quota_bytes": quota,
+            "disk_quota_hit": hit,
+        })
+    })
+}
+
 // Isolated programs share writable task-local home/cache locations, never host ones.
 const WORKSPACE_ENV: [(&str, &str); 3] = [
     ("HOME", "/workspace/.uenv-home"),
@@ -972,7 +1061,11 @@ impl LinuxBackend {
         let started = Instant::now();
         let remaining = || {
             let left = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
-            if left == 0 { Err(ControlError::new("PROCESS_TIMEOUT")) } else { Ok(left) }
+            if left == 0 {
+                Err(ControlError::new("PROCESS_TIMEOUT"))
+            } else {
+                Ok(left)
+            }
         };
         let listed = checked(
             self.engine_command()?.args([
@@ -1079,7 +1172,11 @@ impl LinuxBackend {
         if remaining_ms == 0 {
             return Err(ControlError::new("CONTAINER_CLEANUP_FAILED"));
         }
-        let _removal = run(remove.arg(&id), (remaining_ms / 2).clamp(1, 30_000), OUTPUT_LIMIT);
+        let _removal = run(
+            remove.arg(&id),
+            (remaining_ms / 2).clamp(1, 30_000),
+            OUTPUT_LIMIT,
+        );
         loop {
             let remaining_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
             if remaining_ms == 0 {
@@ -1098,8 +1195,8 @@ impl LinuxBackend {
             );
             match remaining {
                 Ok(result) if result.stdout.iter().all(u8::is_ascii_whitespace) => return Ok(true),
-                Ok(_) => {},
-                Err(error) if error.code == "PROCESS_TIMEOUT" => {},
+                Ok(_) => {}
+                Err(error) if error.code == "PROCESS_TIMEOUT" => {}
                 Err(error) => return Err(error),
             }
             std::thread::sleep(std::time::Duration::from_millis(100.min(remaining_ms)));
@@ -1628,6 +1725,34 @@ impl Backend for LinuxBackend {
         Err(ControlError::new("SCORING_HOST_UNAVAILABLE"))
     }
 
+    fn resource_sample(&self) -> Option<Value> {
+        let group = self.cgroup.as_ref()?;
+        let mut sample = read_cgroup_resource_sample(group)?;
+        let workspace = self.root.join("workspace");
+        if !self.mounted.iter().any(|path| path == &workspace) {
+            return Some(sample);
+        }
+        let workspace_usage = statvfs_tmpfs(&workspace);
+        let scoring = self.root.join("scoring");
+        let scoring_mounted = self.mounted.iter().any(|path| path == &scoring);
+        let scoring_usage = if scoring_mounted {
+            let Some(usage) = statvfs_tmpfs(&scoring) else {
+                return Some(sample);
+            };
+            Some(usage)
+        } else {
+            None
+        };
+        if let Some(disk) = combine_tmpfs_usage(workspace_usage, scoring_usage)
+            && let (Some(fields), Some(sample_fields)) = (disk.as_object(), sample.as_object_mut())
+        {
+            for (key, value) in fields {
+                sample_fields.insert(key.clone(), value.clone());
+            }
+        }
+        Some(sample)
+    }
+
     fn close(&mut self) -> Result<()> {
         self.cleanup_containers()?;
         if let Some(group) = &self.cgroup {
@@ -1773,6 +1898,65 @@ impl Engine {
             cmd.env(auth_variable, value);
         }
         Ok(cmd)
+    }
+}
+
+#[cfg(test)]
+mod resource_sample_tests {
+    use super::*;
+
+    #[test]
+    fn disk_sample_aggregates_only_workspace_and_optional_scoring_mounts() {
+        let no_scoring = combine_tmpfs_usage(Some((1024, 4096)), None).unwrap();
+        assert_eq!(no_scoring["disk_used_bytes"], 1024);
+        assert_eq!(no_scoring["disk_quota_bytes"], 4096);
+        assert_eq!(no_scoring["disk_quota_hit"], false);
+        let full_workspace = combine_tmpfs_usage(Some((4096, 4096)), None).unwrap();
+        assert_eq!(full_workspace["disk_quota_hit"], true);
+
+        let with_scoring = combine_tmpfs_usage(Some((4095, 4096)), Some((2048, 2048))).unwrap();
+        assert_eq!(with_scoring["disk_used_bytes"], 6143);
+        assert_eq!(with_scoring["disk_quota_bytes"], 6144);
+        assert_eq!(with_scoring["disk_quota_hit"], false);
+
+        let full = combine_tmpfs_usage(Some((4096, 4096)), Some((2048, 2048))).unwrap();
+        assert_eq!(full["disk_quota_hit"], true);
+        assert!(combine_tmpfs_usage(None, None).is_none());
+    }
+
+    #[test]
+    fn statvfs_sampler_rejects_host_filesystems() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(statvfs_tmpfs(root.path()).is_none());
+    }
+
+    #[test]
+    fn cgroup_sample_reads_cpu_and_pids_when_available_and_omits_missing_files() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("memory.peak"), "4096\n").unwrap();
+        fs::write(
+            root.path().join("memory.events"),
+            "low 0\nhigh 0\noom 0\noom_kill 0\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("cpu.stat"),
+            "usage_usec 12345\nuser_usec 10000\nsystem_usec 2345\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("pids.peak"), "7\n").unwrap();
+        fs::write(root.path().join("pids.events"), "max 2\n").unwrap();
+
+        let sample = read_cgroup_resource_sample(root.path()).unwrap();
+        assert_eq!(sample["memory_peak_bytes"], 4096);
+        assert_eq!(sample["cpu_usage_usec"], 12345);
+        assert_eq!(sample["pids_peak"], 7);
+        assert_eq!(sample["pids_limit_hit"], true);
+
+        fs::remove_file(root.path().join("pids.peak")).unwrap();
+        let sample = read_cgroup_resource_sample(root.path()).unwrap();
+        assert!(sample.get("pids_peak").is_none());
+        assert_eq!(sample["cpu_usage_usec"], 12345);
     }
 }
 
@@ -2515,21 +2699,40 @@ mod scoring_binding_tests {
     }
 }
 
-
 #[cfg(test)]
 mod removal_reconciliation_tests {
     use super::*;
     #[test]
     fn removal_reconciles_lost_reply_and_never_releases_a_live_container() {
-        for mode in ["gone", "delayed", "slow-owner", "owner-budget", "lost-reply", "still-present", "foreign"] {
+        for mode in [
+            "gone",
+            "delayed",
+            "slow-owner",
+            "owner-budget",
+            "lost-reply",
+            "still-present",
+            "foreign",
+        ] {
             let root = tempfile::tempdir().unwrap();
             let executable = root.path().join("engine");
-            let backend = LinuxBackend::new(Engine::Docker {
-                executable: executable.clone(), socket: root.path().join("socket"),
-                isolation: HostIsolation { bubblewrap: "/unused".into(), cgroup_parent: root.path().into() },
-            }, root.path()).unwrap();
+            let backend = LinuxBackend::new(
+                Engine::Docker {
+                    executable: executable.clone(),
+                    socket: root.path().join("socket"),
+                    isolation: HostIsolation {
+                        bubblewrap: "/unused".into(),
+                        cgroup_parent: root.path().into(),
+                    },
+                },
+                root.path(),
+            )
+            .unwrap();
             let id = "a".repeat(64);
-            let owner = if mode == "foreign" { "foreign".to_owned() } else { backend.container_owner().unwrap() };
+            let owner = if mode == "foreign" {
+                "foreign".to_owned()
+            } else {
+                backend.container_owner().unwrap()
+            };
             let marker = root.path().join("removed");
             let record = root.path().join("delete-id");
             let remove = match mode {
@@ -2538,8 +2741,15 @@ mod removal_reconciliation_tests {
                 "lost-reply" => format!("touch '{}'; sleep 10", marker.display()),
                 _ => "exit 0".to_owned(),
             };
-            let owner_delay = match mode { "slow-owner" => "sleep 0.08;", "owner-budget" => "sleep 0.3;", _ => "" };
-            fs::write(&executable, format!(r#"#!/bin/sh
+            let owner_delay = match mode {
+                "slow-owner" => "sleep 0.08;",
+                "owner-budget" => "sleep 0.3;",
+                _ => "",
+            };
+            fs::write(
+                &executable,
+                format!(
+                    r#"#!/bin/sh
 case "$*" in
   *"container inspect"*) {owner_delay} printf '%s\n' '{{"uenv.session_digest":"{owner}"}}' ;;
   *"name=^/"*) {owner_delay} printf '%s\n' '{id}' ;;
@@ -2547,29 +2757,34 @@ case "$*" in
   *"rm -f"*) printf '%s\n' "$*" > '{record}'; {remove} ;;
   *) exit 2 ;;
 esac
-"#, marker=marker.display(), record=record.display())).unwrap();
+"#,
+                    marker = marker.display(),
+                    record = record.display()
+                ),
+            )
+            .unwrap();
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-            let started=Instant::now();
-            let result=backend.remove_owned_container("owned-task", 400);
+            let started = Instant::now();
+            let result = backend.remove_owned_container("owned-task", 400);
             if mode == "owner-budget" {
                 assert_eq!(result.unwrap_err().code, "PROCESS_TIMEOUT");
                 assert!(!record.exists());
                 assert!(started.elapsed().as_secs_f64() < 0.7);
             } else if mode == "foreign" {
-                assert_eq!(result.unwrap_err().code,"CONTAINER_OWNER_MISMATCH");
+                assert_eq!(result.unwrap_err().code, "CONTAINER_OWNER_MISMATCH");
                 assert!(!record.exists());
             } else if mode == "still-present" {
-                assert_eq!(result.unwrap_err().code,"CONTAINER_CLEANUP_FAILED");
+                assert_eq!(result.unwrap_err().code, "CONTAINER_CLEANUP_FAILED");
                 assert!(!marker.exists());
             } else {
-                assert_eq!(result.unwrap(),true,"{mode}");
+                assert_eq!(result.unwrap(), true, "{mode}");
             }
             if record.exists() {
-                let args=fs::read_to_string(&record).unwrap();
+                let args = fs::read_to_string(&record).unwrap();
                 assert!(args.trim_end().ends_with(&id));
                 assert!(!args.contains("owned-task"));
             }
-            assert!(started.elapsed().as_secs_f64()<2.0,"{mode}");
+            assert!(started.elapsed().as_secs_f64() < 2.0, "{mode}");
         }
     }
 }

@@ -10,8 +10,11 @@ use crate::ports::WORKSPACE_CHUNK_SIZE as CHUNK_SIZE;
 pub const FILE_LIMIT: u64 = 64 * 1024 * 1024;
 fn io_error(error: std::io::Error) -> ControlError {
     if error.kind() != std::io::ErrorKind::NotFound {
-        eprintln!("Scoring workspace file I/O failed: {:?}, os_error={:?}",
-                  error.kind(), error.raw_os_error());
+        eprintln!(
+            "Scoring workspace file I/O failed: {:?}, os_error={:?}",
+            error.kind(),
+            error.raw_os_error()
+        );
     }
     ControlError::new(if error.kind() == std::io::ErrorKind::NotFound {
         "SCORING_FILE_NOT_FOUND"
@@ -92,7 +95,9 @@ pub fn write_chunk(
     let (parent, name) = parent(root, path)?;
     let target = child(&parent, &name);
     let mut options = OpenOptions::new();
-    options.write(true).mode(0o666)
+    options
+        .write(true)
+        .mode(0o666)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     // O_CREAT on an existing container-owned file in a sticky workspace is
     // denied by fs.protected_regular, including for the root service account.
@@ -100,8 +105,9 @@ pub fn write_chunk(
     // Never truncate until the descriptor's regular-file/link checks pass.
     let opened = if offset == 0 {
         match options.create_new(true).open(&target) {
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists =>
-                options.create_new(false).open(&target),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                options.create_new(false).open(&target)
+            }
             result => result,
         }
     } else {
@@ -134,8 +140,14 @@ mod tests {
     fn container_owned_capture_can_be_rewritten_in_sticky_workspace() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(unsafe { libc::geteuid() }, 0);
-        assert!(fs::read_to_string("/proc/sys/fs/protected_regular").unwrap()
-            .trim().parse::<u32>().unwrap() >= 1);
+        assert!(
+            fs::read_to_string("/proc/sys/fs/protected_regular")
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap()
+                >= 1
+        );
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::set_permissions(root, fs::Permissions::from_mode(0o1777)).unwrap();
@@ -143,9 +155,15 @@ mod tests {
         write_chunk(root, "capture", 0, b"first", owner).unwrap();
         // Demonstrate the real kernel precondition that a same-user tempdir
         // unit test misses; retain this protection in production.
-        let denied = OpenOptions::new().write(true).create(true)
-            .custom_flags(libc::O_NOFOLLOW).open(root.join("capture"));
-        assert_eq!(denied.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        let denied = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(root.join("capture"));
+        assert_eq!(
+            denied.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
         write_chunk(root, "capture", 0, b"second", owner).unwrap();
         assert_eq!(read_chunk(root, "capture", 0).unwrap(), b"second");
         write_chunk(root, "capture", 0, b"", owner).unwrap();

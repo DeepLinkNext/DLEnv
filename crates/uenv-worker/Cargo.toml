@@ -10,6 +10,7 @@ name = "uenv-worker"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 rusqlite = { version = "0.32", features = ["bundled"] }
 uenv-common = { path = "../uenv-common" }
 uenv-contracts = { path = "../uenv-contracts" }

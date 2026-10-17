@@ -25,7 +25,9 @@ impl ControlGrpc {
     pub fn into_service(self) -> tonic::service::interceptor::InterceptedService<pb::control_plane_service_server::ControlPlaneServiceServer<Self>, uenv_common::service_auth::Incoming> {
         tonic::service::interceptor::InterceptedService::new(pb::control_plane_service_server::ControlPlaneServiceServer::new(self)
             .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
-            .send_compressed(tonic::codec::CompressionEncoding::Gzip), uenv_common::service_auth::Incoming("server.control"))
+            .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+            .max_decoding_message_size(2 * 1024 * 1024)
+            .max_encoding_message_size(2 * 1024 * 1024), uenv_common::service_auth::Incoming("server.control"))
     }
 }
 #[tonic::async_trait]
@@ -94,6 +96,74 @@ impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
             .application
             .confirm_cleanup(&id, &value, SystemClock.unix_time_ms())
             .map_err(status)?;
+        Ok(ack())
+    }
+    async fn report_instance_state(
+        &self,
+        request: Request<pb::InstanceStateReport>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let id = self.0.worker_id(request.metadata())?;
+        let value = wire::to_json("InstanceStateReport", request.get_ref(), &self.0.application.schema)
+            .map_err(status)?;
+        self.0
+            .application
+            .report_instance_state(&id, &value, SystemClock.unix_time_ms())
+            .map_err(status)?;
+        Ok(ack())
+    }
+    async fn report_instance_operation(
+        &self,
+        request: Request<pb::InstanceOperationReport>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let id = self.0.worker_id(request.metadata())?;
+        let value = wire::to_json("InstanceOperationReport", request.get_ref(), &self.0.application.schema)
+            .map_err(status)?;
+        self.0
+            .application
+            .report_instance_operation(&id, &value, SystemClock.unix_time_ms())
+            .map_err(status)?;
+        Ok(ack())
+    }
+    async fn acquire_model_permit(
+        &self,
+        request: Request<pb::ModelPermitRequest>,
+    ) -> Result<Response<pb::ModelPermitResponse>, Status> {
+        let id = self.0.worker_id(request.metadata())?;
+        let value = wire::to_json(
+            "ModelPermitRequest",
+            request.get_ref(),
+            &self.0.application.schema,
+        )
+        .map_err(status)?;
+        let app = self.0.application.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            app.acquire_model_permit(&id, &value, SystemClock.unix_time_ms())
+        })
+        .await
+        .map_err(|_| Status::internal("MODEL_PERMIT_TASK_FAILED"))?
+        .map_err(status)?;
+        let response = wire::from_json("ModelPermitResponse", &result, &self.0.application.schema)
+            .map_err(status)?;
+        Ok(Response::new(response))
+    }
+    async fn release_model_permit(
+        &self,
+        request: Request<pb::ModelPermitRelease>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let id = self.0.worker_id(request.metadata())?;
+        let value = wire::to_json(
+            "ModelPermitRelease",
+            request.get_ref(),
+            &self.0.application.schema,
+        )
+        .map_err(status)?;
+        let app = self.0.application.clone();
+        tokio::task::spawn_blocking(move || {
+            app.release_model_permit(&id, &value, SystemClock.unix_time_ms())
+        })
+        .await
+        .map_err(|_| Status::internal("MODEL_PERMIT_TASK_FAILED"))?
+        .map_err(status)?;
         Ok(ack())
     }
     async fn report_result(

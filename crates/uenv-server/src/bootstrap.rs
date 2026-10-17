@@ -12,20 +12,60 @@ use tonic::transport::ServerTlsConfig;
 use uenv_common::catalog_loader::InstalledCatalog;
 use uenv_contracts::protocol as pb;
 
+#[derive(Debug, PartialEq)]
+enum CommandOptions<'a> {
+    Serve,
+    CheckConfig,
+    PruneTrajectories {
+        apply: bool,
+    },
+    PruneResults {
+        apply: bool,
+    },
+    ThawResourceProfile {
+        profile_key: &'a str,
+        reason: &'a str,
+    },
+}
+
+fn parse_command_options(options: &[String]) -> Option<CommandOptions<'_>> {
+    match options {
+        [] => Some(CommandOptions::Serve),
+        [flag] if flag == "--check-config" => Some(CommandOptions::CheckConfig),
+        [flag] if flag == "--prune-expired-trajectories" => {
+            Some(CommandOptions::PruneTrajectories { apply: false })
+        }
+        [flag, apply] if flag == "--prune-expired-trajectories" && apply == "--apply" => {
+            Some(CommandOptions::PruneTrajectories { apply: true })
+        }
+        [flag] if flag == "--prune-expired-results" => {
+            Some(CommandOptions::PruneResults { apply: false })
+        }
+        [flag, apply] if flag == "--prune-expired-results" && apply == "--apply" => {
+            Some(CommandOptions::PruneResults { apply: true })
+        }
+        [flag, profile_key, reason_flag, reason]
+            if flag == "--thaw-resource-profile"
+                && !profile_key.trim().is_empty()
+                && reason_flag == "--reason"
+                && !reason.trim().is_empty() =>
+        {
+            Some(CommandOptions::ThawResourceProfile {
+                profile_key,
+                reason,
+            })
+        }
+        _ => None,
+    }
+}
+
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    let maintenance = args
-        .get(3)
-        .is_some_and(|s| matches!(s.as_str(), "--prune-expired-trajectories" | "--prune-expired-results"));
-    let apply = args.get(4).is_some_and(|s| s == "--apply");
-    let check = args.len() == 4 && args[3] == "--check-config";
-    if args.get(1).is_none_or(|s| s != "--config")
-        || !(args.len() == 3
-            || check
-            || (maintenance && (args.len() == 4 || (apply && args.len() == 5))))
-    {
+    let options = args.get(3..).unwrap_or_default();
+    let command = parse_command_options(options);
+    if args.get(1).is_none_or(|s| s != "--config") || command.is_none() {
         eprintln!(
-            "Usage: uenv-server --config <deployment.yaml> [--check-config | --prune-expired-trajectories [--apply] | --prune-expired-results [--apply]]\nThis executable serves only the unified uenv.v1 protocol."
+            "Usage: uenv-server --config <deployment.yaml> [--check-config | --prune-expired-trajectories [--apply] | --prune-expired-results [--apply] | --thaw-resource-profile <profile_key> --reason <review-reason>]\nThis executable serves only the unified uenv.v1 protocol. Profile thaw uses the invoking Unix effective UID as the audited operator."
         );
         std::process::exit(2);
     }
@@ -35,24 +75,76 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         config.resolve_paths(&root);
     }
     config.validate_unified()?;
-    if check {
+    if command == Some(CommandOptions::CheckConfig) {
         println!(
             "Configuration types and deployment constraints valid; files, credentials, runtime and cluster readiness not checked"
         );
         return Ok(());
     }
-    let repository = SqliteEpisodeRepository::open(&config.database, config.queue_capacity)?;
-    if maintenance {
+    let mut repository = SqliteEpisodeRepository::open_with_instance_capacity(
+        &config.database,
+        config.queue_capacity,
+        config.instance_interaction_queue_capacity.unwrap_or(0),
+    )?;
+    if let Some(CommandOptions::PruneTrajectories { apply }) = &command {
         use uenv_common::ports::Clock;
-        let prune = if args[3] == "--prune-expired-results" { crate::application::trajectory_retention::prune_results } else { crate::application::trajectory_retention::prune };
-        let summary = prune(
+        let summary = crate::application::trajectory_retention::prune(
             &repository,
             &config.files,
             uenv_common::ports::SystemClock.unix_time_ms(),
-            apply,
+            *apply,
         )?;
         println!("{summary}");
         return Ok(());
+    }
+    if let Some(CommandOptions::PruneResults { apply }) = &command {
+        use uenv_common::ports::Clock;
+        let summary = crate::application::trajectory_retention::prune_results(
+            &repository,
+            &config.files,
+            uenv_common::ports::SystemClock.unix_time_ms(),
+            *apply,
+        )?;
+        println!("{summary}");
+        return Ok(());
+    }
+    if let Some(CommandOptions::ThawResourceProfile {
+        profile_key,
+        reason,
+    }) = &command
+    {
+        use crate::domain::ports::EpisodeRepository;
+        use uenv_common::ports::Clock;
+        let actor = current_operator_actor()?;
+        let version = repository.thaw_resource_profile(
+            profile_key,
+            &actor,
+            reason,
+            uenv_common::ports::SystemClock.unix_time_ms(),
+        )?;
+        println!(
+            "Thawed resource profile {} as {} (version {}).",
+            profile_key, actor, version
+        );
+        return Ok(());
+    }
+    if config.scheduler.resource_estimate {
+        use crate::domain::ports::EpisodeRepository;
+        let gate = repository.shadow_gate_status()?;
+        if !gate.passed {
+            return Err(format!(
+                "scheduler.resource_estimate is blocked by the shadow rollout gate (selected={}, sampled={}, false_rejects={}, underestimates={}, observations={}, storage_bytes={}, p95_scheduling_us={}, frozen_profiles={})",
+                gate.selected_attempts,
+                gate.sampled_attempts,
+                gate.false_rejects,
+                gate.underestimates,
+                gate.observations,
+                gate.storage_bytes,
+                gate.p95_scheduling_us,
+                gate.frozen_profiles,
+            )
+            .into());
+        }
     }
     let _storage_access = uenv_common::storage::StorageAccess::service(&config.files)?;
     use crate::domain::ports::EpisodeRepository;
@@ -63,6 +155,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let termination = uenv_common::termination_signal::signal()?;
     if config.queue_capacity == 0 {
         return Err("queue_capacity must be positive".into());
+    }
+    if let Some(instance_capacity) = config.instance_interaction_queue_capacity {
+        if instance_capacity == 0 {
+            return Err("instance_interaction_queue_capacity must be positive".into());
+        }
+        if instance_capacity >= config.queue_capacity {
+            return Err("instance_interaction_queue_capacity must be less than queue_capacity".into());
+        }
     }
     let installed = InstalledCatalog::default();
     let (schema, catalog) = installed.resolve()?;
@@ -76,12 +176,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             repository,
             config.files,
         )?
-        .with_metadata(config.metadata.clone()),
+        .with_metadata(config.metadata.clone())
+        .with_model_services(config.model_services.clone())?,
     );
     let control = Arc::new(ControlPlane::new(
         app.clone(),
         config.epoch,
         config.scheduler.strategy,
+        config.scheduler.resource_estimate,
+        config.scheduler.resource_shadow,
     )?);
     let management = Arc::new(
         crate::application::run_management::RunManagementApplication::new(
@@ -160,9 +263,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     ),
                 )
                 .add_service(EpisodeGrpc::new(app).into_service())
-                .add_service(
-                    ControlGrpc(control).into_service(),
-                )
+                .add_service(ControlGrpc(control).into_service())
                 .serve_with_shutdown(config.listen, async {
                     termination.await;
                     for name in [
@@ -202,4 +303,88 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     result?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn current_operator_actor() -> Result<String, std::io::Error> {
+    // SAFETY: geteuid has no preconditions and returns the effective UID of this process.
+    Ok(format!("unix:uid={}", unsafe { libc::geteuid() }))
+}
+
+#[cfg(test)]
+mod command_option_tests {
+    use super::*;
+
+    #[test]
+    fn parser_accepts_existing_maintenance_and_profile_thaw_forms() {
+        let values = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|part| part.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parse_command_options(&values(&[])),
+            Some(CommandOptions::Serve)
+        );
+        assert_eq!(
+            parse_command_options(&values(&["--check-config"])),
+            Some(CommandOptions::CheckConfig)
+        );
+        assert_eq!(
+            parse_command_options(&values(&["--prune-expired-trajectories"])),
+            Some(CommandOptions::PruneTrajectories { apply: false })
+        );
+        assert_eq!(
+            parse_command_options(&values(&["--prune-expired-trajectories", "--apply"])),
+            Some(CommandOptions::PruneTrajectories { apply: true })
+        );
+        assert_eq!(
+            parse_command_options(&values(&[
+                "--thaw-resource-profile",
+                "profile-key",
+                "--reason",
+                "reviewed after incident"
+            ])),
+            Some(CommandOptions::ThawResourceProfile {
+                profile_key: "profile-key",
+                reason: "reviewed after incident"
+            })
+        );
+        assert!(
+            parse_command_options(&values(&[
+                "--thaw-resource-profile",
+                "profile-key",
+                "--reason",
+                " "
+            ]))
+            .is_none()
+        );
+        assert!(
+            parse_command_options(&values(&[
+                "--thaw-resource-profile",
+                "profile-key",
+                "--reason",
+                "review",
+                "--apply"
+            ]))
+            .is_none()
+        );
+        assert!(
+            parse_command_options(&values(&[
+                "--prune-expired-trajectories",
+                "--apply",
+                "--thaw-resource-profile"
+            ]))
+            .is_none()
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn current_operator_actor() -> Result<String, std::io::Error> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "PROFILE_THAW_UNSUPPORTED_PLATFORM",
+    ))
 }

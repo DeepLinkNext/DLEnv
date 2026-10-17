@@ -19,8 +19,11 @@ pub fn router(repository: SharedEpisodeRepository) -> Router {
         .with_state(MetricsState { repository })
 }
 
-fn worker_snapshot(repository: &SharedEpisodeRepository) -> uenv_contracts::Result<Vec<serde_json::Value>> {
-    let repository = repository.lock()
+fn worker_snapshot(
+    repository: &SharedEpisodeRepository,
+) -> uenv_contracts::Result<Vec<serde_json::Value>> {
+    let repository = repository
+        .lock()
         .map_err(|_| uenv_contracts::ControlError::new("DATABASE_LOCK_POISONED"))?;
     use uenv_common::ports::{Clock, SystemClock};
     let now = SystemClock.unix_time_ms();
@@ -45,16 +48,25 @@ fn worker_snapshot(repository: &SharedEpisodeRepository) -> uenv_contracts::Resu
 
 async fn workers(State(state): State<MetricsState>) -> axum::response::Response {
     match tokio::task::spawn_blocking(move || worker_snapshot(&state.repository)).await {
-        Ok(Ok(value)) => ([(axum::http::header::CACHE_CONTROL, "no-store")], axum::Json(value)).into_response(),
+        Ok(Ok(value)) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            axum::Json(value),
+        )
+            .into_response(),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "WORKER_STATUS_UNAVAILABLE").into_response(),
     }
 }
 
-async fn workers_page(State(state): State<MetricsState>, Query(fields): Query<Vec<(String, String)>>) -> axum::response::Response {
+async fn workers_page(
+    State(state): State<MetricsState>,
+    Query(fields): Query<Vec<(String, String)>>,
+) -> axum::response::Response {
     let mut query = serde_json::json!({"search":"", "state":"all", "offset":0, "limit":20});
     let mut seen = std::collections::BTreeSet::new();
     for (key, value) in fields {
-        if !seen.insert(key.clone()) || !["search", "state", "offset", "limit"].contains(&key.as_str()) {
+        if !seen.insert(key.clone())
+            || !["search", "state", "offset", "limit"].contains(&key.as_str())
+        {
             return (StatusCode::BAD_REQUEST, "INVALID_WORKER_QUERY").into_response();
         }
         query[&key] = if ["offset", "limit"].contains(&key.as_str()) {
@@ -62,9 +74,14 @@ async fn workers_page(State(state): State<MetricsState>, Query(fields): Query<Ve
                 Ok(value) => serde_json::json!(value),
                 Err(_) => return (StatusCode::BAD_REQUEST, "INVALID_WORKER_QUERY").into_response(),
             }
-        } else { serde_json::json!(value) };
+        } else {
+            serde_json::json!(value)
+        };
     }
-    if uenv_contracts::ContractSchema::bundled().validate("WorkerPageQuery", &query).is_err() {
+    if uenv_contracts::ContractSchema::bundled()
+        .validate("WorkerPageQuery", &query)
+        .is_err()
+    {
         return (StatusCode::BAD_REQUEST, "INVALID_WORKER_QUERY").into_response();
     }
     let page = tokio::task::spawn_blocking(move || {
@@ -100,8 +117,12 @@ async fn workers_page(State(state): State<MetricsState>, Query(fields): Query<Ve
         Ok::<_, uenv_contracts::ControlError>(page)
     }).await;
     match page {
-        Ok(Ok(page)) => ([(axum::http::header::CACHE_CONTROL,"no-store")], axum::Json(page)).into_response(),
-        _ => (StatusCode::SERVICE_UNAVAILABLE,"WORKER_STATUS_UNAVAILABLE").into_response(),
+        Ok(Ok(page)) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            axum::Json(page),
+        )
+            .into_response(),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "WORKER_STATUS_UNAVAILABLE").into_response(),
     }
 }
 
@@ -162,6 +183,78 @@ fn render(snapshot: SchedulingMetrics) -> String {
             "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
         ));
     }
+    for (name, help, value) in [
+        (
+            "uenv_resource_shadow_observations",
+            "Candidate placement observations retained for the shadow rollout gate.",
+            snapshot.shadow_gate.observations,
+        ),
+        (
+            "uenv_resource_shadow_false_rejects",
+            "Static-fit candidates rejected by the shadow estimate.",
+            snapshot.shadow_gate.false_rejects,
+        ),
+        (
+            "uenv_resource_shadow_selected_attempts",
+            "Shadow-selected attempts.",
+            snapshot.shadow_gate.selected_attempts,
+        ),
+        (
+            "uenv_resource_shadow_sampled_attempts",
+            "Selected attempts with trusted memory telemetry.",
+            snapshot.shadow_gate.sampled_attempts,
+        ),
+        (
+            "uenv_resource_shadow_underestimates",
+            "Trusted attempts whose observed peak exceeded the estimate.",
+            snapshot.shadow_gate.underestimates,
+        ),
+        (
+            "uenv_resource_shadow_storage_bytes",
+            "Encoded candidate resource estimates retained for the gate.",
+            snapshot.shadow_gate.storage_bytes,
+        ),
+        (
+            "uenv_resource_shadow_p95_scheduling_microseconds",
+            "95th percentile shadow scheduling pass latency in microseconds.",
+            snapshot.shadow_gate.p95_scheduling_us,
+        ),
+        (
+            "uenv_resource_shadow_gate_passed",
+            "Whether predeclared shadow rollout conditions pass.",
+            if snapshot.shadow_gate.passed { 1 } else { 0 },
+        ),
+    ] {
+        output.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+        ));
+    }
+    for (name, help, value) in [
+        (
+            "uenv_online_profiles",
+            "Persisted resource profiles.",
+            snapshot.online_profiles,
+        ),
+        (
+            "uenv_frozen_profiles",
+            "Profiles whose downward updates are quarantined.",
+            snapshot.frozen_profiles,
+        ),
+    ] {
+        output.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+        ));
+    }
+    output.push_str("# HELP uenv_dispatch_estimate_sources Persisted dispatches by scheduling estimate source.\n# TYPE uenv_dispatch_estimate_sources gauge\n");
+    for (source, count) in snapshot.estimate_sources {
+        let source = source
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        output.push_str(&format!(
+            "uenv_dispatch_estimate_sources{{source=\"{source}\"}} {count}\n"
+        ));
+    }
     output
 }
 #[cfg(test)]
@@ -193,6 +286,8 @@ mod tests {
         assert!(body.contains("uenv_registered_workers 0"));
         assert!(body.contains("uenv_reserved_attempts 0"));
         assert!(body.contains("uenv_pending_cleanup 0"));
+        assert!(body.contains("uenv_resource_shadow_gate_passed 0"));
+        assert!(body.contains("uenv_resource_shadow_observations 0"));
         let response = client
             .get(format!("http://{address}/workers"))
             .send()
@@ -241,7 +336,11 @@ mod tests {
             assert_eq!(response[0]["state"], observed, "{response}");
         }
         // Historical drain flags must not count as current draining or capacity.
-        for (id, capacity, age) in [("offline-test", 1, Some(20_000)), ("live-test", 2, Some(0)), ("new-test", 1, None)] {
+        for (id, capacity, age) in [
+            ("offline-test", 1, Some(20_000)),
+            ("live-test", 2, Some(0)),
+            ("new-test", 1, None),
+        ] {
             let mut r = registration.clone();
             r["worker_id"] = json!(id);
             r["capacity"] = json!(capacity);
@@ -253,32 +352,76 @@ mod tests {
                     "preparation_ready":true,"active_leases":[],"draining":age > 0,"timestamp_ms":now}),now-age).unwrap();
             }
         }
-        let page: serde_json::Value = client.get(format!("http://{address}/workers/page?state=draining&limit=1"))
-            .send().await.unwrap().json().await.unwrap();
-        assert_eq!(page["workers"].as_array().unwrap().len(),1);
-        assert_eq!(page["total_workers"],4);
-        assert_eq!(page["online_workers"],2);
-        assert_eq!(page["offline_workers"],1);
-        assert_eq!(page["missing_heartbeat"],1);
-        assert_eq!(page["ready_capacity"],2);
-        assert_eq!(page["matched_count"],1);
-        assert_eq!(page["capacity"],5);
+        let page: serde_json::Value = client
+            .get(format!(
+                "http://{address}/workers/page?state=draining&limit=1"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page["workers"].as_array().unwrap().len(), 1);
+        assert_eq!(page["total_workers"], 4);
+        assert_eq!(page["online_workers"], 2);
+        assert_eq!(page["offline_workers"], 1);
+        assert_eq!(page["missing_heartbeat"], 1);
+        assert_eq!(page["ready_capacity"], 2);
+        assert_eq!(page["matched_count"], 1);
+        assert_eq!(page["capacity"], 5);
         assert!(page.get("next_offset").is_none());
-        let empty: serde_json::Value = client.get(format!("http://{address}/workers/page?search=absent"))
-            .send().await.unwrap().json().await.unwrap();
-        assert_eq!(empty["matched_count"],0);
-        assert_eq!(empty["total_workers"],4);
-        assert_eq!(empty["ready_capacity"],2);
-        for (filter, count) in [("offline",1),("online",2),("missing_heartbeat",1),("unready",3)] {
-            let page: serde_json::Value = client.get(format!("http://{address}/workers/page?state={filter}&limit=1"))
-                .send().await.unwrap().json().await.unwrap();
-            assert_eq!(page["matched_count"],count);
-            assert_eq!(page["ready_capacity"],2);
-            assert_eq!(page["workers"].as_array().unwrap().len(),1);
-            if count > 1 { assert_eq!(page["next_offset"],1); }
+        let empty: serde_json::Value = client
+            .get(format!("http://{address}/workers/page?search=absent"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(empty["matched_count"], 0);
+        assert_eq!(empty["total_workers"], 4);
+        assert_eq!(empty["ready_capacity"], 2);
+        for (filter, count) in [
+            ("offline", 1),
+            ("online", 2),
+            ("missing_heartbeat", 1),
+            ("unready", 3),
+        ] {
+            let page: serde_json::Value = client
+                .get(format!(
+                    "http://{address}/workers/page?state={filter}&limit=1"
+                ))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(page["matched_count"], count);
+            assert_eq!(page["ready_capacity"], 2);
+            assert_eq!(page["workers"].as_array().unwrap().len(), 1);
+            if count > 1 {
+                assert_eq!(page["next_offset"], 1);
+            }
         }
-        for query in ["limit=0", "limit=101", "offset=-1", "state=invalid", "limit=1&limit=2", "host=other"] {
-            assert_eq!(client.get(format!("http://{address}/workers/page?{query}")).send().await.unwrap().status(),StatusCode::BAD_REQUEST);
+        for query in [
+            "limit=0",
+            "limit=101",
+            "offset=-1",
+            "state=invalid",
+            "limit=1&limit=2",
+            "host=other",
+        ] {
+            assert_eq!(
+                client
+                    .get(format!("http://{address}/workers/page?{query}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
         }
         server.abort();
         let _ = server.await;
