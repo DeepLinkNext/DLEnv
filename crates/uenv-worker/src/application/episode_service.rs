@@ -139,6 +139,7 @@ impl WorkerEpisodeService {
                     .ok_or_else(|| ControlError::new("INSTANCE_UPLOAD_PATH_MISSING"))?;
                 let encoded = request["payload"]["content"]
                     .as_str()
+                    .or_else(|| request["payload"]["content_b64"].as_str())
                     .ok_or_else(|| ControlError::new("INSTANCE_UPLOAD_CONTENT_MISSING"))?;
                 let content = base64::engine::general_purpose::STANDARD
                     .decode(encoded)
@@ -148,20 +149,26 @@ impl WorkerEpisodeService {
             "download" => {
                 let path = request["payload"]["source_path"]
                     .as_str()
+                    .or_else(|| request["payload"]["path"].as_str())
                     .ok_or_else(|| ControlError::new("INSTANCE_DOWNLOAD_PATH_MISSING"))?;
                 supervisor.download(path).map(|content| {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(content);
                     serde_json::json!({
-                        "content": base64::engine::general_purpose::STANDARD.encode(content)
+                        "content": encoded,
+                        "content_b64": encoded,
                     })
                 })
             }
             "download_dir" => {
                 let path = request["payload"]["path"]
                     .as_str()
+                    .or_else(|| request["payload"]["source_dir"].as_str())
                     .ok_or_else(|| ControlError::new("INSTANCE_DOWNLOAD_DIR_PATH_MISSING"))?;
                 supervisor.download_dir(path).map(|content| {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(content);
                     serde_json::json!({
-                        "content": base64::engine::general_purpose::STANDARD.encode(content)
+                        "content": encoded,
+                        "content_b64": encoded,
                     })
                 })
             }
