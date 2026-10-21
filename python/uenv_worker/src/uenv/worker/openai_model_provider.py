@@ -5,11 +5,12 @@ objects never choose an endpoint, sampling parameters, credentials or retries.
 """
 
 import hashlib
+from email.utils import parsedate_to_datetime
 import json
 import sys
 import time
 from copy import deepcopy
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, ProxyHandler, HTTPSHandler, HTTPRedirectHandler
 from urllib.parse import urlsplit
 from urllib.error import HTTPError, URLError
 from http.client import HTTPException
@@ -21,6 +22,49 @@ from .rpc import RpcError
 from .model_content import model_content, normalize_tool_images
 
 
+# The Server validates that a permit request's entire model timeout fits the
+# dispatch deadline when the RPC arrives. Reserve room for the admission RPC
+# itself so transit/queue time does not turn a valid local deadline into a
+# stale timeout. The same shortened deadline bounds the subsequent HTTP call.
+MODEL_ADMISSION_RPC_MARGIN_MS = 1000
+
+
+def retry_after_ms(headers, now=None):
+    """Return a bounded delay for Retry-After, falling back to one second.
+
+    HTTP permits either delta-seconds or an HTTP date. Invalid and absent
+    values use the same conservative cooldown so a malformed response cannot
+    disable pool cooling entirely.
+    """
+    raw = headers.get("Retry-After") if headers is not None else None
+    if raw is None:
+        return 1000
+    try:
+        seconds = int(raw.strip())
+        if seconds < 0:
+            return 1000
+        return min(seconds * 1000, 2**63 - 1)
+    except (ValueError, AttributeError):
+        try:
+            when = parsedate_to_datetime(raw)
+            if when.tzinfo is None:
+                return 1000
+            current = time.time() if now is None else now
+            return max(0, min(int((when.timestamp() - current) * 1000), 2**63 - 1))
+        except (TypeError, ValueError, OverflowError, IndexError, OSError):
+            return 1000
+
+
+class _NoModelRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_model_request(request, *, timeout, context):
+    """Keep credentials on the selected service; no ambient proxy or redirects."""
+    return build_opener(ProxyHandler({}), HTTPSHandler(context=context), _NoModelRedirect()).open(request, timeout=timeout)
+
+
 class OpenAIModelProvider:
     def __init__(
         self, definitions, resolve_credential=lambda ref: "", read_artifact=None
@@ -28,6 +72,8 @@ class OpenAIModelProvider:
         self.definitions = definitions
         self.read_artifact = read_artifact
         self.resolve_credential = resolve_credential
+        self.acquire_permit = None
+        self.release_permit = None
 
     def _check_input_admission(self, model, body, headers, deadline):
         tokenization = model.get("tokenization")
@@ -58,7 +104,7 @@ class OpenAIModelProvider:
         if timeout <= 0:
             raise RpcError("MODEL_REQUEST_TIMEOUT")
         try:
-            with urlopen(request, timeout=timeout, context=tls_context()) as response:
+            with open_model_request(request, timeout=timeout, context=tls_context()) as response:
                 raw = response.read(8 * 1024 * 1024 + 1)
                 remaining = getattr(response, "length", None)
                 if len(raw) > 8 * 1024 * 1024:
@@ -159,7 +205,14 @@ class OpenAIModelProvider:
             headers=headers,
         )
         started = time.monotonic()
-        deadline = started + command["remaining_timeout_ms"] / 1000
+        service_id = model.get("model_service_id")
+        admission_margin_ms = (
+            MODEL_ADMISSION_RPC_MARGIN_MS if service_id is not None else 0
+        )
+        remaining_timeout_ms = command["remaining_timeout_ms"] - admission_margin_ms
+        if remaining_timeout_ms <= 0:
+            raise RpcError("MODEL_REQUEST_TIMEOUT")
+        deadline = started + remaining_timeout_ms / 1000
         # POST is not retried after an uncertain failure: it could generate twice.
         if model["max_transport_retries"] != 0:
             raise RpcError("MODEL_RETRIES_NOT_SUPPORTED")
@@ -167,8 +220,51 @@ class OpenAIModelProvider:
         remaining_timeout = deadline - time.monotonic()
         if remaining_timeout <= 0:
             raise RpcError("MODEL_REQUEST_TIMEOUT")
+        permit = None
+        if service_id is not None:
+            if not isinstance(service_id, str) or not service_id or not self.acquire_permit or not self.release_permit:
+                raise RpcError("MODEL_ADMISSION_UNAVAILABLE")
+            while True:
+                remaining_timeout = deadline - time.monotonic()
+                if remaining_timeout <= 0:
+                    raise RpcError("MODEL_ADMISSION_DEADLINE")
+                permit = self.acquire_permit({
+                    "service_id": service_id,
+                    "request_id": command["generation_id"],
+                    "request_timeout_ms": max(1, int(remaining_timeout * 1000)),
+                })
+                if permit.get("granted") is True:
+                    if not isinstance(permit.get("permit_id"), str) or not permit["permit_id"]:
+                        raise RpcError("MODEL_ADMISSION_RESPONSE_INVALID")
+                    break
+                if permit.get("granted") is not False:
+                    raise RpcError("MODEL_ADMISSION_RESPONSE_INVALID")
+                retry_ms = permit.get("retry_after_ms", 100)
+                if type(retry_ms) is not int or retry_ms < 0:
+                    raise RpcError("MODEL_ADMISSION_RESPONSE_INVALID")
+                time.sleep(min(retry_ms, max(1, int((deadline - time.monotonic()) * 1000))) / 1000)
+
+        def release_known(outcome, capacity_signal=None, retry_after_ms=None):
+            if permit is not None:
+                release = {
+                    "service_id": service_id,
+                    "request_id": command["generation_id"],
+                    "permit_id": permit["permit_id"],
+                    "outcome": outcome,
+                }
+                if capacity_signal is not None:
+                    release["capacity_signal"] = capacity_signal
+                    release["retry_after_ms"] = retry_after_ms
+                self.release_permit(release)
+
+        remaining_timeout = deadline - time.monotonic()
+        if remaining_timeout <= 0:
+            # The POST has not started, so the permit is safe but unnecessary;
+            # retain it for TTL because the public release outcome vocabulary
+            # describes completed HTTP responses only.
+            raise RpcError("MODEL_REQUEST_TIMEOUT")
         try:
-            with urlopen(
+            with open_model_request(
                 request, timeout=remaining_timeout,
                 context=tls_context(),
             ) as response:
@@ -180,9 +276,13 @@ class OpenAIModelProvider:
                     raise RpcError("MODEL_TRANSPORT_ERROR") from None
         except HTTPError as error:
             status = error.code
+            complete_error = False
             try:
+                error_body = error.read(8 * 1024 * 1024 + 1)
+                remaining = getattr(error, "length", None)
+                complete_error = len(error_body) <= 8 * 1024 * 1024 and not (type(remaining) is int and remaining > 0)
                 if status == 409 and command.get("training", {}).get("require_token_trace") is True:
-                    raw = error.read(4097)
+                    raw = error_body[:4097]
                     denial = json.loads(raw) if len(raw) <= 4096 else None
                     admission = denial.get("error") if isinstance(denial, dict) else None
                     if (isinstance(admission, dict) and set(denial) == {"error"}
@@ -195,6 +295,11 @@ class OpenAIModelProvider:
                 pass
             finally:
                 error.close()
+            if complete_error:
+                if status == 429:
+                    release_known("known_rejected", "rate_limited", retry_after_ms(error.headers))
+                else:
+                    release_known("known_rejected")
             raise RpcError(f"MODEL_HTTP_ERROR_{status}") from None
         except TimeoutError:
             raise RpcError("MODEL_REQUEST_TIMEOUT") from None
@@ -202,6 +307,7 @@ class OpenAIModelProvider:
             raise RpcError("MODEL_TRANSPORT_ERROR") from None
         if len(raw) > 8 * 1024 * 1024:
             raise RpcError("MODEL_RESPONSE_LIMIT")
+        release_known("completed")
         data = json.loads(raw)
         if data.get("model", model["model_id"]) != model["model_id"]:
             raise RpcError("MODEL_IDENTITY_MISMATCH")

@@ -71,7 +71,7 @@ def read_dataset_directory(directory):
     return declaration["id"], partitions
 
 
-def build_dataset_directory(directory, implementation_release, destination, declaration_digest=None):
+def build_dataset_directory(directory, implementation_release, destination, declaration_digest=None, dataset_id=None):
     """Build every declared partition with the same verified implementation."""
     from .package_release import _digest, _file_digest
     root = Path(directory).resolve(strict=True)
@@ -79,6 +79,8 @@ def build_dataset_directory(directory, implementation_release, destination, decl
     if declaration_digest is not None and before != declaration_digest:
         raise ValueError("Data declaration changed during publication")
     identity, partitions = read_dataset_directory(root)
+    if dataset_id is not None:
+        identity = dataset_id
     manifest = json.loads((Path(implementation_release) / "manifest.json").read_bytes())
     # Include attachments and code in the data revision. Hash files incrementally.
     inventory = []
@@ -90,6 +92,9 @@ def build_dataset_directory(directory, implementation_release, destination, decl
     if _file_digest(root / "dataset.yaml")[0] != before:
         raise ValueError("Data declaration changed during publication")
     revision_inputs = {"files": inventory, "implementation": _digest(canonical_bytes(manifest))}
+    # Preserve existing offline revisions; scoped author IDs are part of new revisions.
+    if dataset_id is not None:
+        revision_inputs["id"] = identity
     revision = _digest(canonical_bytes(revision_inputs))
     output = Path(destination)
     output.mkdir(parents=True, exist_ok=False)
@@ -112,7 +117,9 @@ def prepare_dataset_directory(hub, directory, component, destination, *, environ
     SchemaRegistry.bundled().validate("ResolvedComponent", component)
     declaration = Path(directory).resolve() / "dataset.yaml"
     declaration_digest = _file_digest(declaration)[0]
-    _, partitions = read_dataset_directory(directory)
+    identity, partitions = read_dataset_directory(directory)
+    qualified = hub.publication_id(identity)
+    dataset_id = qualified if qualified != identity else None
     if _file_digest(declaration)[0] != declaration_digest:
         raise ValueError("Data declaration changed during publication")
     destination = Path(destination).absolute()
@@ -130,9 +137,9 @@ def prepare_dataset_directory(hub, directory, component, destination, *, environ
             requirements.append("uenv-sdk[parquet]")
         with publication_python(requirements, environment=environment) as (python, env):
             subprocess.run([str(python), "-c",
-                "import sys; from uenv.sdk.data_publication import build_dataset_directory; "
-                "build_dataset_directory(*sys.argv[1:])", str(Path(directory).resolve()),
-                str(implementation), str(root / "data"), declaration_digest],
+                "import json,sys; from uenv.sdk.data_publication import build_dataset_directory; "
+                "build_dataset_directory(*sys.argv[1:5],dataset_id=json.loads(sys.argv[5]))", str(Path(directory).resolve()),
+                str(implementation), str(root / "data"), declaration_digest, json.dumps(dataset_id)],
                 env=env, check=True, stdout=sys.stderr, timeout=3600)
         for i in range(len(partitions)):
             release = dataset_catalog(root / "data" / str(i))["datasets"][0]

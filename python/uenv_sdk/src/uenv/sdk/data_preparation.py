@@ -1,6 +1,7 @@
 """Trusted dataset preparation. Runtime requests always use the same TaskSpec."""
 
 from copy import deepcopy
+from collections.abc import Mapping
 from functools import lru_cache
 import hashlib
 import json
@@ -163,6 +164,41 @@ def _validate_release_bytes(payload):
     _validate_release(json.loads(payload), SchemaRegistry.bundled())
 
 
+class _DatasetReleases(Mapping):
+    """Owned validated snapshots and their derived sample lookup tables.
+
+    Exposed records are copies: caller mutations cannot invalidate an index or
+    change the publication identity used by later sample binding.
+    """
+    def __init__(self, releases):
+        self._releases = deepcopy(releases)
+        self._entries = {
+            key: {entry['sample_id']: entry for entry in release['execution_index']['samples']}
+            for key, release in self._releases.items()
+        }
+        self._identities = {
+            key: {'dataset': release['manifest']['dataset'],
+                  'manifest_digest': _digest(release['manifest'])}
+            for key, release in self._releases.items()
+        }
+
+    def __getitem__(self, key):
+        return deepcopy(self._releases[key])
+
+    def __iter__(self):
+        return iter(self._releases)
+
+    def __len__(self):
+        return len(self._releases)
+
+    def binding(self, dataset, sample_id):
+        key = canonical_bytes(dataset)
+        if key not in self._releases:
+            raise ValueError("DATASET_RELEASE_NOT_INSTALLED: resolve the selected publication metadata first")
+        return deepcopy((self._releases[key]['manifest']['dataset_package'],
+                         self._entries[key].get(sample_id), self._identities[key]))
+
+
 def validate_dataset_releases(releases, registry=None):
     """Verify immutable data identities and consistent shared implementation versions."""
     datasets, packages = {}, {}
@@ -186,21 +222,18 @@ def validate_dataset_releases(releases, registry=None):
         if key in datasets and datasets[key] != release:
             raise ValueError("IMMUTABLE_DATASET_CONFLICT")
         datasets[key], packages[code] = release, component["digest"]
-    return datasets
+    return _DatasetReleases(datasets)
 
 
 def validate_bound_sample(sample, component, releases, runtime=None, *, scoring=True):
-    release = releases.get(canonical_bytes(sample["task"]["dataset"]))
-    if release is None:
-        raise ValueError("DATASET_RELEASE_NOT_INSTALLED: resolve the selected publication metadata first")
-    if any(release["manifest"]["dataset_package"].get(k) != v for k, v in component.items()):
+    package, entry, identity = releases.binding(sample['task']['dataset'], sample['task']['sample_id'])
+    if any(package.get(k) != v for k, v in component.items()):
         raise ValueError("DATASET_PACKAGE_MISMATCH")
     actual = sample_entry(sample)
-    entry = next((s for s in release["execution_index"]["samples"] if s["sample_id"] == actual["sample_id"]), None)
     if entry is None or (scoring and "private_digest" in entry and "private_digest" not in actual) or actual["task_digest"] != entry["task_digest"] or (
         "private_digest" in actual and actual["private_digest"] != entry.get("private_digest")
     ):
         raise ValueError("DATASET_SAMPLE_MISMATCH")
     if runtime is not None and runtime != entry.get("runtime"):
         raise ValueError("DATASET_RUNTIME_MISMATCH")
-    return {"dataset":deepcopy(release["manifest"]["dataset"]), "manifest_digest":_digest(release["manifest"])}
+    return identity

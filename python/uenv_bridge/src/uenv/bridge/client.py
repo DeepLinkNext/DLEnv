@@ -1,7 +1,9 @@
 """One preparation/submission path for YAML and Python callers."""
 
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 import random
+import math
 import time
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -27,6 +29,23 @@ _DATASET_IDENTITY_FIELDS = ("id", "revision", "split", "subset")
 _HUB_PAGE_SIZE = 1000
 _DEFAULT_HUB_LIMIT = object()
 
+
+def _rpc_timeout(configured, override):
+    """A caller may shorten this operation without mutating client settings."""
+    if override is None:
+        return configured
+    if type(override) not in (int, float) or not math.isfinite(override) or override <= 0:
+        raise ValueError("RPC timeout override must be positive and finite")
+    return min(configured, override)
+
+
+def _remaining_rpc_timeout(budget, deadline):
+    if deadline is None:
+        return budget
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("RPC timeout override exhausted before dispatch")
+    return remaining
 
 
 def _retry_capacity(operation, capacity_code, timeout, *, may_retry=None):
@@ -163,6 +182,9 @@ class UEnvClient:
                 if parsed.scheme == "https"
                 else grpc.insecure_channel(parsed.netloc)
             )
+        if self._owns_channel:
+            from uenv.sdk.service_auth import authenticated_channel
+            channel = authenticated_channel(channel, endpoint)
         self.channel = channel
         self.stub = services_pb2_grpc.EpisodeServiceStub(channel)
 
@@ -170,6 +192,31 @@ class UEnvClient:
     def management(self):
         from .management_client import RunManagementClient
         return RunManagementClient(self)
+
+    def _input_file_present(self, reference):
+        """The existing upload stage confirms registered, verified Server bytes."""
+        header = services_pb2.InputFileChunk(
+            artifact_ref=encode(reference, common_pb2.ArtifactRef, self.registry),
+            check_existing=True,
+        )
+        try:
+            result = _retry_capacity(
+                lambda timeout: self.stub.UploadInputFile(iter([header]), timeout=timeout),
+                "INPUT_UPLOAD_CAPACITY", self.rpc_timeout,
+            )
+        except grpc.RpcError as error:
+            if ((error.code() == grpc.StatusCode.NOT_FOUND
+                 and error.details() == "INPUT_FILE_NOT_FOUND")
+                    or (error.code() == grpc.StatusCode.FAILED_PRECONDITION
+                        and error.details() == "ARTIFACT_INTEGRITY_MISMATCH")):
+                # Older Servers ignore the optional check flag and reject the
+                # empty upload. Fall back to their unchanged byte upload path.
+                # Current Server corruption uses INPUT_FILE_INTEGRITY_MISMATCH.
+                return False
+            raise
+        if decode(result, self.registry) != reference:
+            raise ValueError("Input upload identity mismatch")
+        return True
 
     def upload_file(
         self, path, *, media_type="application/octet-stream", reference=None
@@ -197,6 +244,8 @@ class UEnvClient:
         self.registry.validate("ArtifactRef", expected)
         if expected["digest"] != digest or expected["size_bytes"] != size:
             raise ValueError("Input file integrity mismatch")
+        if self._input_file_present(expected):
+            return expected
 
         def chunks():
             yield services_pb2.InputFileChunk(
@@ -207,8 +256,9 @@ class UEnvClient:
                     yield services_pb2.InputFileChunk(data=chunk)
 
         actual = decode(
-            self.stub.UploadInputFile(
-                chunks(), timeout=self.rpc_timeout
+            _retry_capacity(
+                lambda timeout: self.stub.UploadInputFile(chunks(), timeout=timeout),
+                "INPUT_UPLOAD_CAPACITY", self.rpc_timeout,
             ),
             self.registry,
         )
@@ -335,9 +385,24 @@ class UEnvClient:
             for root in (episode["task"]["input"], episode.get("private_data")):
                 for reference in artifact_references(root):
                     references[tuple(sorted(reference.items()))] = reference
-        for reference in references.values():
+        def upload(reference):
+            hub._data_file_query(release["manifest"], reference)
+            if self._input_file_present(reference):
+                return
             with hub.cached_data_file(release["manifest"], reference) as path:
                 self.upload_file(path, reference=reference)
+        # Bound submitted work as well as threads. All dataset attachments use
+        # this same stage; failures are observed before preparation can return.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            pending = []
+            for reference in references.values():
+                pending.append(pool.submit(upload, reference))
+                if len(pending) == 4:
+                    for future in pending:
+                        future.result()
+                    pending.clear()
+            for future in pending:
+                future.result()
         return prepared
 
     def prepare_raw(
@@ -392,7 +457,7 @@ class UEnvClient:
         for extension in metadata["schemas"]:
             self.registry.register(extension)
 
-    def prepare(self, run, samples, *, seed=0, batch_id=None):
+    def prepare(self, run, samples=(), *, seed=0, batch_id=None):
         """samples are standardized {task, private_data?} records from prepare.
 
         DatasetAdapter normalizes raw samples before this boundary. No adapter,
@@ -405,6 +470,20 @@ class UEnvClient:
             self._load_metadata(run, list(datasets.values()))
         run = self._prepare_run(run)
         batch_id = batch_id or str(uuid4())
+        if run.get("execution_kind", "agent_episode") == "instance_interaction":
+            samples = list(samples)
+            if samples:
+                raise ValueError("instance_interaction does not accept dataset samples")
+            episode = {
+                "request_id": str(uuid4()),
+                "episode_id": str(uuid4()),
+                "batch_id": batch_id,
+                "sample_index": 0,
+                "seed": seed,
+            }
+            request = {"run_spec": run, "batch_id": batch_id, "episodes": [episode]}
+            self.registry.validate("BatchRequest", request)
+            return request
         from uenv.sdk.schema_registry import canonical_bytes
 
         metadata = self._dataset_contracts.get(canonical_bytes(run["dataset_package"]))
@@ -464,7 +543,7 @@ class UEnvClient:
         self.registry.validate("BatchRequest", request)
         return request
 
-    def submit(self, run, samples, **options):
+    def submit(self, run, samples=(), **options):
         return self.submit_prepared(self.prepare(run, samples, **options))
 
     def evaluate_prepared(self, prepared, **options):
@@ -473,22 +552,25 @@ class UEnvClient:
 
         return evaluate_prepared(self, prepared, **options)
 
-    def submit_prepared(self, prepared):
+    def submit_prepared(self, prepared, *, timeout=None):
+        """Submit using the existing capacity retry within an optional shorter RPC budget."""
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
         request = encode(deepcopy(prepared), pb.BatchRequest, self.registry)
         receipt = _retry_capacity(
             lambda remaining: self.stub.SubmitBatch(request, timeout=remaining),
-            "SUBMISSION_CAPACITY", self.rpc_timeout,
+            "SUBMISSION_CAPACITY", _remaining_rpc_timeout(budget, deadline),
         )
         return decode(receipt, self.registry)
 
-    def results(self, run_id, *, after_sequence=0, episode_id=None, limit=100):
+    def results(self, run_id, *, after_sequence=0, episode_id=None, limit=100, timeout=None):
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
         query = {"run_id": run_id, "after_sequence": after_sequence, "limit": limit}
         if episode_id is not None:
             query["episode_id"] = episode_id
-        response = self.stub.ReadResults(
-            encode(query, pb.CursorRequest, self.registry),
-            timeout=self.rpc_timeout,
-        )
+        request = encode(query, pb.CursorRequest, self.registry)
+        response = self.stub.ReadResults(request, timeout=_remaining_rpc_timeout(budget, deadline))
         return [decode(event, self.registry) for event in response]
 
     def read_result_file(self, result, reference):
@@ -589,13 +671,13 @@ class UEnvClient:
             self.registry,
         )
 
-    def cancel_run(self, run_id):
+    def cancel_run(self, run_id, *, timeout=None):
         """Record cancellation for the run; active attempts clean up normally."""
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
+        request = encode({"run_id": run_id}, services_pb2.RunQuery, self.registry)
         return decode(
-            self.stub.CancelRun(
-                encode({"run_id": run_id}, services_pb2.RunQuery, self.registry),
-                timeout=self.rpc_timeout,
-            ),
+            self.stub.CancelRun(request, timeout=_remaining_rpc_timeout(budget, deadline)),
             self.registry,
         )
 
@@ -609,6 +691,67 @@ class UEnvClient:
             self.stub.CancelEpisode(
                 encode(request, pb.CancelRequest, self.registry),
                 timeout=self.rpc_timeout,
+            ),
+            self.registry,
+        )
+
+    def instance_state(self, episode_id, *, timeout=None):
+        """Read the Worker-owned instance state through the authenticated Server."""
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
+        request = encode({"episode_id": episode_id}, pb.InstanceQuery, self.registry)
+        return decode(
+            self.stub.GetInstanceState(
+                request, timeout=_remaining_rpc_timeout(budget, deadline)
+            ),
+            self.registry,
+        )
+
+    def instance_operation(self, episode_id, operation_id, *, timeout=None):
+        """Read a durable instance operation result for replay or diagnosis."""
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
+        request = encode(
+            {"episode_id": episode_id, "operation_id": operation_id},
+            pb.InstanceOperationQuery,
+            self.registry,
+        )
+        return decode(
+            self.stub.GetInstanceOperation(
+                request, timeout=_remaining_rpc_timeout(budget, deadline)
+            ),
+            self.registry,
+        )
+
+    def instance_interaction(self, episode_id, operation_id, kind, payload, *, timeout=None):
+        """Execute one authenticated instance operation via the Server router."""
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
+        request = encode(
+            {
+                "episode_id": episode_id,
+                "operation_id": operation_id,
+                "kind": kind,
+                "payload": payload,
+            },
+            pb.InstanceInteractionQuery,
+            self.registry,
+        )
+        return decode(
+            self.stub.InstanceInteraction(
+                request, timeout=_remaining_rpc_timeout(budget, deadline)
+            ),
+            self.registry,
+        )
+
+    def close_instance(self, episode_id, *, timeout=None):
+        """Request normal session close; cleanup remains Worker-owned and asynchronous."""
+        budget = _rpc_timeout(self.rpc_timeout, timeout)
+        deadline = None if timeout is None else time.monotonic() + budget
+        request = encode({"episode_id": episode_id}, pb.InstanceCloseQuery, self.registry)
+        return decode(
+            self.stub.CloseInstance(
+                request, timeout=_remaining_rpc_timeout(budget, deadline)
             ),
             self.registry,
         )

@@ -23,6 +23,33 @@ pub fn recover_interrupted(
 ) -> Result<usize> {
     let interrupted = ledger.unfinished()?;
     for dispatch in &interrupted {
+        if dispatch["plan"]["execution_kind"] == "instance_interaction" {
+            let plan = &dispatch["plan"];
+            ledger.record_instance_orphan(
+                plan["episode_id"].as_str().unwrap_or_default(),
+                plan["attempt_id"].as_u64().unwrap_or(0),
+                None,
+                now,
+            )?;
+            ledger.save_instance_state(
+                plan["episode_id"].as_str().unwrap_or_default(),
+                plan["attempt_id"].as_u64().unwrap_or(0),
+                "unknown",
+                None,
+                now,
+            )?;
+            let result = json!({
+                "run_id": plan["run_id"], "episode_id": plan["episode_id"],
+                "attempt_id": plan["attempt_id"], "execution_kind":"instance_interaction",
+                "execution_status":"failed", "final_answer":[],
+                "termination_reason":"environment_truncated", "cleanup_status":"pending",
+                "finished_at_ms":now,
+                "usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0},
+                "error":{"code":"WORKER_RESTART","phase":"cleanup","message":"WORKER_RESTART","retryable":false}
+            });
+            ledger.finish(&result, schema)?;
+            continue;
+        }
         let result = recover_claimed_attempt(
             schema,
             files,
@@ -83,6 +110,34 @@ pub fn recover_claimed_attempt(
             "dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"execution_status":execution_status,"cleanup_status":cleanup_status,
             "started_at_ms":started,"finished_at_ms":now,"usage":usage,"trajectory_ref":reference,"error":error});
     Ok(result)
+}
+
+/// Explicit operator recovery after automatic cleanup retries are exhausted.
+/// The running coordinator remains responsible for Server cleanup confirmation.
+/// Never rewrite the immutable EpisodeResult or reset the automatic retry cap.
+pub fn recover_exhausted_cleanup(
+    ledger: &mut WorkerLedger,
+    episode_id: &str,
+    mut cleanup: impl FnMut(&Value) -> Result<()>,
+) -> Result<Value> {
+    use uenv_contracts::ControlError;
+    if !ledger.unfinished()?.is_empty() {
+        return Err(ControlError::new("WORKER_RECOVERY_BUSY"));
+    }
+    let mut candidates = ledger.unresolved_cleanup()?.into_iter().filter(|(dispatch, attempts)| {
+        dispatch["plan"]["episode_id"].as_str() == Some(episode_id) && *attempts >= 3
+    });
+    let (dispatch, _) = candidates.next()
+        .ok_or_else(|| ControlError::new("EXHAUSTED_CLEANUP_NOT_FOUND"))?;
+    if candidates.next().is_some() {
+        return Err(ControlError::new("AMBIGUOUS_CLEANUP_ATTEMPT"));
+    }
+    let plan = &dispatch["plan"];
+    cleanup(plan)?;
+    ledger.complete_cleanup(plan)?;
+    Ok(json!({"run_id":plan["run_id"], "episode_id":plan["episode_id"],
+        "attempt_id":plan["attempt_id"], "cleanup_completed":true,
+        "server_confirmation":"pending_coordinator"}))
 }
 
 /// Preserve the existing on-disk journal location; only Worker chooses it.

@@ -106,10 +106,18 @@ class SchemaRegistry:
 
     def bound_schema(self):
         core = deepcopy(self.core)
-        core['$defs']['TypedConfig'] = {'oneOf': [
-            {'type':'object', 'properties':{'schema_ref':{'const':identifier}, 'data':{'$ref':identifier}},
-             'required':['schema_ref','data'], 'additionalProperties':False}
-            for identifier in sorted(self.extensions)]} if self.extensions else False
+        # Schema identities are disjoint. Check each identity condition without
+        # validating a large payload against every unrelated extension.
+        core['$defs']['TypedConfig'] = {
+            'type': 'object',
+            'properties': {'schema_ref': {'enum': sorted(self.extensions)}, 'data': True},
+            'required': ['schema_ref', 'data'], 'additionalProperties': False,
+            'allOf': [
+                {'if': {'properties': {'schema_ref': {'const': identifier}},
+                        'required': ['schema_ref']},
+                 'then': {'properties': {'data': {'$ref': identifier}}}}
+                for identifier in sorted(self.extensions)]
+        } if self.extensions else False
         return core
 
     def apply_defaults(self, name, value):

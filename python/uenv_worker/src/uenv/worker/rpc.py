@@ -97,6 +97,11 @@ class RpcPeer:
                 if isinstance(error, (RpcError, AgentRuntimeError))
                 else None
             )
+            import subprocess
+            if isinstance(error, subprocess.TimeoutExpired):
+                code = "PROCESS_TIMEOUT"
+            elif isinstance(error, TimeoutError):
+                code = "COMPONENT_CALL_TIMEOUT"
             response = {
                 "error": {
                     "code": -32000,
@@ -107,6 +112,8 @@ class RpcPeer:
                     },
                 }
             }
+            if isinstance(error, RpcError) and error.diagnostic_ref is not None:
+                response["error"]["data"]["diagnostic_ref"] = error.diagnostic_ref
         try:
             self._send({"jsonrpc": "2.0", "id": message["id"], **response})
         except (OSError, RpcError):
@@ -152,7 +159,10 @@ class RpcPeer:
                     if future is None:
                         raise RpcError("RPC_UNKNOWN_RESPONSE")
                     if "error" in message:
-                        future.set_exception(RpcError(message["error"]["data"]["code"]))
+                        future.set_exception(RpcError(
+                            message["error"]["data"]["code"],
+                            diagnostic_ref=message["error"]["data"].get("diagnostic_ref"),
+                        ))
                     else:
                         future.set_result(message["result"])
         except (OSError, ValueError, KeyError, RpcError):

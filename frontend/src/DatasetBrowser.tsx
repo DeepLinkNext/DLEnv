@@ -1,8 +1,11 @@
+import { HubViewTabs } from "./HubView";
+import { useStore } from "./store";
 import { useEffect, useState } from "react";
-import { Plus } from "lucide-react";
 import * as api from "./api";
-import { go, number } from "./domain";
+import { go, number, resourceName } from "./domain";
 import { ResourceDelivery } from "./ResourceDelivery";
+import { ComponentSource } from "./ComponentSource";
+import { CommandGuide, CopyCommand, PublicationGuide } from "./CommandGuide";
 import {
   Button,
   Empty,
@@ -22,16 +25,6 @@ const statusLabels = {
   publishing: "发布中",
   legacy_unknown: "历史完整性未知",
 };
-
-export function DatasetDetail({ id }: { id: string }) {
-  return (
-    <DatasetBrowser
-      initialSearch={decodeURIComponent(id)}
-      exactId={decodeURIComponent(id)}
-      onImport={() => go("/datasets")}
-    />
-  );
-}
 
 // Selection uses the directory first; only the chosen dataset's versions are read.
 // Transport pages are collected before showing options, never exposed as form pages.
@@ -66,6 +59,7 @@ export function DatasetPicker({ label, selected, exclude, disabled = false, hint
   hint?: string;
   onSelect: (row: api.DatasetSummary) => Promise<void>;
 }) {
+  const { identity } = useStore();
   const [search, setSearch] = useState("");
   const [directory, setDirectory] = useState<api.DatasetCatalogPage["datasets"]>([]);
   const [id, setId] = useState(selected?.id || "");
@@ -125,8 +119,8 @@ export function DatasetPicker({ label, selected, exclude, disabled = false, hint
         <select aria-label={label + "：数据集"} value={id} disabled={disabled || directoryLoading || !!directoryError}
           onChange={e => { setId(e.target.value); setRevision(""); }}>
           <option value="">{directoryLoading ? "正在读取数据集…" : "请选择数据集"}</option>
-          {id && !options.some(row => row.id === id) && <option value={id}>{id}（当前选择）</option>}
-          {options.map(row => <option key={row.id} value={row.id}>{row.id}</option>)}
+          {id && !options.some(row => row.id === id) && <option value={id}>{resourceName(id, identity?.workspace_id)}（当前选择）</option>}
+          {options.map(row => <option key={row.id} value={row.id} title={row.id}>{resourceName(row.id, identity?.workspace_id)}</option>)}
         </select>
       </Field>
       <Field label="版本">
@@ -155,9 +149,9 @@ export function DatasetPicker({ label, selected, exclude, disabled = false, hint
       </Field>
     </div>
     {!directoryLoading && !directoryError && !options.length && <p className="muted">没有匹配的数据集。</p>}
-    {version?.publication_status === "legacy_unknown" && <Notice>此历史版本的发布完整性未知，提交前将由 Hub 校验。</Notice>}
+    {version?.publication_status === "legacy_unknown" && <Notice>此历史版本的发布状态尚未确认，运行前会再次检查。</Notice>}
     {selected?.id && <p role="status" aria-live="polite" title={selected.revision}>
-      已选择：<strong>{selected.id} / {selected.split}{selected.subset ? " / " + selected.subset : ""}</strong> · {shortRevision(selected.revision)}
+      已选择：<strong title={selected.id}>{resourceName(selected.id, identity?.workspace_id)} / {selected.split}{selected.subset ? " / " + selected.subset : ""}</strong> · {shortRevision(selected.revision)}
     </p>}
   </section>;
 }
@@ -165,12 +159,19 @@ export function DatasetPicker({ label, selected, exclude, disabled = false, hint
 export function DatasetBrowser({
   initialSearch = "",
   exactId,
-  onImport,
+  revision = 0,
+  onImportCode,
+  onImportData,
 }: {
   initialSearch?: string;
   exactId?: string;
-  onImport: () => void;
+  revision?: number;
+  onImportCode: () => void;
+  onImportData: () => void;
 }) {
+  const { identity, capabilities } = useStore();
+  const [view, setView] = useState<api.HubView>("public");
+  const catalogView = identity ? view : "all";
   const [search, setSearch] = useState(initialSearch);
   const [offset, setOffset] = useState(0);
   const [catalog, setCatalog] = useState<api.DatasetCatalogPage>();
@@ -184,7 +185,7 @@ export function DatasetBrowser({
     setError("");
     const timer = setTimeout(() => {
       api
-        .listDatasetCatalog(search, offset, controller.signal)
+        .listDatasetCatalog(search, offset, controller.signal, catalogView)
         .then((page) => {
           if (!controller.signal.aborted) setCatalog(page);
         })
@@ -199,7 +200,7 @@ export function DatasetBrowser({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [search, offset, attempt]);
+  }, [search, offset, attempt, revision, catalogView]);
   const changePage = (value: number) => {
     setCatalog(undefined);
     setOffset(value);
@@ -211,17 +212,16 @@ export function DatasetBrowser({
         description="按数据名称浏览；每个发布版本固定样本内容和代码包。"
         actions={
           <>
-            <Button onClick={onImport}>导入数据</Button>
-            <Button onClick={() => go("/datasets/new")}>
-              <Plus size={15} />
-              开发数据集代码
-            </Button>
+            <PublicationGuide role="dataset" />
+            {capabilities?.publication && <Button onClick={onImportCode}>导入代码包</Button>}
+            {capabilities?.publication && <Button variant="primary" onClick={onImportData}>导入数据文件</Button>}
             <Button disabled={loading} onClick={() => refresh((v) => v + 1)}>
               刷新
             </Button>
           </>
         }
       />
+      {identity && <HubViewTabs resourceLabel="数据集" value={view} onChange={value => { setView(value); setOffset(0); setCatalog(undefined); setSelected(undefined); }} />}
       <Panel>
         <div className="table-toolbar">
           <SearchBox
@@ -248,10 +248,10 @@ export function DatasetBrowser({
         {catalog && (
           <>
             <div className="table-wrap">
-              <table aria-label="Hub 数据集">
+              <table aria-label="数据集">
                 <thead>
                   <tr>
-                    <th>数据名称 / ID</th>
+                    <th>数据名称</th>
                     <th>发布版本数</th>
                     <th>操作</th>
                   </tr>
@@ -260,7 +260,7 @@ export function DatasetBrowser({
                   {catalog.datasets.map((row) => (
                     <tr key={row.id}>
                       <td>
-                        <strong>{row.id}</strong>
+                        <strong title={row.id}>{resourceName(row.id, identity?.workspace_id)}</strong>
                       </td>
                       <td>{row.version_count} 个发布版本</td>
                       <td>
@@ -301,13 +301,15 @@ export function DatasetBrowser({
         <DatasetVersions
           key={selected}
           id={selected}
+          view={catalogView}
           onClose={() => setSelected(undefined)}
         />
       )}
     </>
   );
 }
-function DatasetVersions({ id, onClose }: { id: string; onClose: () => void }) {
+function DatasetVersions({ id, view, onClose }: { id: string; view: api.HubView; onClose: () => void }) {
+  const { identity } = useStore();
   const [page, setPage] = useState<api.DatasetVersionPage>();
   const [offset, setOffset] = useState(0);
   const [revision, setRevision] = useState("");
@@ -320,7 +322,7 @@ function DatasetVersions({ id, onClose }: { id: string; onClose: () => void }) {
     setLoading(true);
     setError("");
     api
-      .listDatasetVersions(id, offset, controller.signal)
+      .listDatasetVersions(id, offset, controller.signal, view)
       .then((value) => {
         if (controller.signal.aborted) return;
         setPage(value);
@@ -339,7 +341,7 @@ function DatasetVersions({ id, onClose }: { id: string; onClose: () => void }) {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [id, offset, attempt]);
+  }, [id, offset, attempt, view]);
   const version = page?.versions.find((v) => v.revision === revision);
   if (selected)
     return (
@@ -352,10 +354,14 @@ function DatasetVersions({ id, onClose }: { id: string; onClose: () => void }) {
   return (
     <Modal
       wide
-      title={id}
+      title={resourceName(id, identity?.workspace_id)}
       onClose={onClose}
       footer={<Button onClick={onClose}>关闭</Button>}
     >
+      <details>
+        <summary>完整 ID</summary>
+        <CopyCommand command={id} label="ID" />
+      </details>
       <p>
         先选择数据版本，再查看该版本的划分与子集。版本标识固定内容，不表示发布时间。
       </p>
@@ -379,7 +385,7 @@ function DatasetVersions({ id, onClose }: { id: string; onClose: () => void }) {
               <option value="">请选择版本</option>
               {page.versions.map((v) => (
                 <option key={v.revision} value={v.revision}>
-                  {shortRevision(v.revision)}… · {v.dataset_package.id}@
+                  {shortRevision(v.revision)}… · {resourceName(v.dataset_package.id, identity?.workspace_id)}@
                   {v.dataset_package.version} ·{" "}
                   {statusLabels[v.publication_status]}
                 </option>
@@ -420,12 +426,16 @@ function DatasetVersions({ id, onClose }: { id: string; onClose: () => void }) {
           </div>
           <p>
             <strong>绑定代码包：</strong>
-            {version.dataset_package.id}@{version.dataset_package.version}
+            <span title={version.dataset_package.id}>{resourceName(version.dataset_package.id, identity?.workspace_id)}@{version.dataset_package.version}</span>
           </p>
           <details>
             <summary>代码包摘要</summary>
             <code>{version.dataset_package.digest}</code>
           </details>
+          <DatasetCodeSource
+            key={version.revision}
+            component={version.dataset_package}
+          />
           <p>
             <strong>发布状态：</strong>
             {statusLabels[version.publication_status]} · 已发布{" "}
@@ -437,7 +447,7 @@ function DatasetVersions({ id, onClose }: { id: string; onClose: () => void }) {
           </p>
           {version.publication_status === "publishing" && (
             <Notice>
-              部分划分尚未发布。发布者可重试原发布操作；全部完成后才能读取和启用。
+              部分划分尚未发布。发布者可重试原发布操作；全部完成后才能使用。
             </Notice>
           )}
           {version.publication_status === "legacy_unknown" && (
@@ -466,7 +476,7 @@ function DatasetVersions({ id, onClose }: { id: string; onClose: () => void }) {
                         disabled={version.publication_status === "publishing"}
                         onClick={() => setSelected(row)}
                       >
-                        查看样本与启用
+                        查看样本
                       </Button>
                     </td>
                   </tr>
@@ -479,6 +489,56 @@ function DatasetVersions({ id, onClose }: { id: string; onClose: () => void }) {
     </Modal>
   );
 }
+function DatasetCodeSource({
+  component,
+}: {
+  component: api.ResolvedComponent;
+}) {
+  const [open, setOpen] = useState(false);
+  const [files, setFiles] = useState<Record<string, string>>();
+  const [error, setError] = useState("");
+  const [attempt, retry] = useState(0);
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setFiles(undefined);
+    setError("");
+    api.getPackageSource(component, controller.signal)
+      .then((value) => {
+        if (!controller.signal.aborted) setFiles(value);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setError(message(e));
+      });
+    return () => controller.abort();
+  }, [open, component, attempt]);
+  return (
+    <div>
+      <Button onClick={() => setOpen((value) => !value)}>
+        {open ? "收起绑定代码" : "查看绑定代码"}
+      </Button>
+      {open && (
+        <>
+          {error && (
+            <Notice tone="red">
+              {error}
+              <Button onClick={() => retry((value) => value + 1)}>重试读取代码</Button>
+            </Notice>
+          )}
+          {!files && !error && <p role="status">正在读取绑定版本的源码…</p>}
+          {files && (
+            <ComponentSource
+              id={component.id}
+              files={files}
+              origin="当前数据版本绑定的代码"
+            />
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 function DatasetSheet({
   row,
   onClose,
@@ -486,6 +546,8 @@ function DatasetSheet({
   row: api.DatasetSummary;
   onClose: () => void;
 }) {
+  const { capabilities, identity } = useStore();
+  const [commands, setCommands] = useState(false);
   const [manifest, setManifest] = useState<api.JsonObject>(),
     [samples, setSamples] = useState<api.PublicSample[]>(),
     [tab, setTab] = useState("samples"),
@@ -513,6 +575,9 @@ function DatasetSheet({
       });
     return () => controller.abort();
   }, [row.dataset, offset, revision]);
+  if (commands) return <Modal wide title="使用此数据集" onClose={() => setCommands(false)}>
+    <CommandGuide dataset={row.dataset} />
+  </Modal>;
   if (delivery)
     return (
       <ResourceDelivery
@@ -529,12 +594,13 @@ function DatasetSheet({
   return (
     <Modal
       wide
-      title={row.dataset.id}
+      title={resourceName(row.dataset.id, identity?.workspace_id)}
       onClose={onClose}
       footer={
         <>
           <Button onClick={onClose}>返回版本与划分</Button>
-          <Button
+          <Button disabled={!manifest} onClick={() => setCommands(true)}>用于运行</Button>
+          {capabilities?.deployment && <Button
             disabled={!manifest}
             onClick={async () => {
               try {
@@ -546,24 +612,28 @@ function DatasetSheet({
                   typeof ref.id !== "string" ||
                   typeof ref.version !== "string"
                 )
-                  throw Error("发布清单缺少代码身份。");
+                  throw Error("此版本缺少配套代码信息，请联系发布者。");
                 const resolved = await api.getPackage({
                   id: ref.id,
                   version: ref.version,
                 });
                 if (resolved.component.digest !== ref.digest)
-                  throw Error("代码摘要与数据发布绑定不一致。");
+                  throw Error("配套代码与数据版本不匹配，请联系发布者检查。");
                 setDelivery(resolved.component);
               } catch (e) {
                 setError(message(e));
               }
             }}
           >
-            在 Worker 启用
-          </Button>
+            部署到节点
+          </Button>}
         </>
       }
     >
+      <details>
+        <summary>完整 ID</summary>
+        <CopyCommand command={row.dataset.id} label="ID" />
+      </details>
       <p>
         <strong>数据版本：</strong>
         <code>{row.dataset.revision}</code>
@@ -589,8 +659,7 @@ function DatasetSheet({
       {tab === "manifest" && manifest && (
         <>
           <p>
-            Hub 保存的发布信息，包含代码绑定和存储引用；不是作者目录中的
-            dataset.yaml。
+            此版本的代码、数据划分和文件信息。
           </p>
           <pre className="code-view">{JSON.stringify(manifest, null, 2)}</pre>
         </>

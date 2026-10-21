@@ -30,7 +30,7 @@ impl ControlPlaneClient {
     async fn connect(
         &self,
     ) -> Result<
-        pb::control_plane_service_client::ControlPlaneServiceClient<tonic::transport::Channel>,
+        pb::control_plane_service_client::ControlPlaneServiceClient<uenv_common::service_auth::AuthChannel>,
     > {
         let channel = uenv_common::configuration::grpc_endpoint(self.endpoint.clone())
             .map_err(|_| ControlError::new("INVALID_SERVER_ENDPOINT"))?
@@ -39,7 +39,7 @@ impl ControlPlaneClient {
             .connect()
             .await
             .map_err(|_| ControlError::new("SERVER_UNAVAILABLE"))?;
-        Ok(pb::control_plane_service_client::ControlPlaneServiceClient::new(channel))
+        Ok(pb::control_plane_service_client::ControlPlaneServiceClient::with_interceptor(channel, uenv_common::service_auth::Outgoing(self.endpoint.clone())))
     }
 }
 fn transport_error(error: Status) -> ControlError {
@@ -52,6 +52,31 @@ fn transport_error(error: Status) -> ControlError {
 }
 #[tonic::async_trait]
 impl WorkerServer for ControlPlaneClient {
+    async fn acquire_model_permit(&self, value: &Value) -> Result<Value> {
+        let mut client = self.connect().await?;
+        let response = client
+            .acquire_model_permit(self.request(wire::from_json(
+                "ModelPermitRequest",
+                value,
+                &self.schema,
+            )?))
+            .await
+            .map_err(transport_error)?
+            .into_inner();
+        wire::to_json("ModelPermitResponse", &response, &self.schema)
+    }
+    async fn release_model_permit(&self, value: &Value) -> Result<()> {
+        let mut client = self.connect().await?;
+        client
+            .release_model_permit(self.request(wire::from_json(
+                "ModelPermitRelease",
+                value,
+                &self.schema,
+            )?))
+            .await
+            .map_err(transport_error)?;
+        Ok(())
+    }
     async fn download_inputs(&self, dispatch: &Value, files: &Path) -> Result<()> {
         file_client::download_inputs(
             &self.endpoint,
@@ -124,5 +149,27 @@ impl WorkerServer for ControlPlaneClient {
             .into_inner()
             .accepted
             == Some(true))
+    }
+    async fn report_instance_state(&self, report: &Value) -> Result<bool> {
+        let mut client = self.connect().await?;
+        Ok(client
+            .report_instance_state(self.request(wire::from_json(
+                "InstanceStateReport", report, &self.schema,
+            )?))
+            .await
+            .map_err(transport_error)?
+            .into_inner()
+            .accepted == Some(true))
+    }
+    async fn report_instance_operation(&self, report: &Value) -> Result<bool> {
+        let mut client = self.connect().await?;
+        Ok(client
+            .report_instance_operation(self.request(wire::from_json(
+                "InstanceOperationReport", report, &self.schema,
+            )?))
+            .await
+            .map_err(transport_error)?
+            .into_inner()
+            .accepted == Some(true))
     }
 }

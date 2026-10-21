@@ -68,7 +68,7 @@ export function Cluster() {
     <>
       <PageHead
         title="集群"
-        description="查看 Worker 在线状态与可调度容量，每 5 秒自动刷新。"
+        description="查看执行节点的在线状态与可用容量，每 5 秒自动刷新。"
         actions={
           <Button disabled={loading} onClick={() => setRefresh((v) => v + 1)}>
             刷新
@@ -82,7 +82,7 @@ export function Cluster() {
             setSearch(value);
             setPage(0);
           }}
-          placeholder="搜索 Worker ID"
+          placeholder="搜索节点 ID"
         />
         <Field label="节点状态">
           <select
@@ -102,7 +102,7 @@ export function Cluster() {
           </select>
         </Field>
       </div>
-      {loading && <p role="status">正在查询 Worker…</p>}
+      {loading && <p role="status">正在查询节点…</p>}
       {error && (
         <Notice>
           {error}
@@ -113,22 +113,22 @@ export function Cluster() {
         <>
           <div className="metrics four">
             <Metric
-              label="已注册 Worker"
+              label="已注册节点"
               value={number(snapshot.total_workers)}
             />
-            <Metric label="在线 Worker" value={number(snapshot.online_workers)} />
+            <Metric label="在线节点" value={number(snapshot.online_workers)} />
             <Metric label="可调度槽位总量" value={number(snapshot.ready_capacity)} />
             <Metric
-              label="离线 Worker"
+              label="离线节点"
               value={number(snapshot.offline_workers)}
             />
           </div>
           <Panel>
             <div className="table-wrap">
-              <table aria-label="真实 Worker 状态">
+              <table aria-label="执行节点状态">
                 <thead>
                   <tr>
-                    <th>Worker / 地址</th>
+                    <th>节点 / 地址</th>
                     <th>状态</th>
                     <th>配置槽位 / 心跳报告空闲</th>
                     <th>未释放预约</th>
@@ -164,7 +164,7 @@ export function Cluster() {
                 </tbody>
               </table>
             </div>
-            {!workers.length && <Empty title="没有符合条件的 Worker" />}
+            {!workers.length && <Empty title="没有符合条件的节点" />}
             <div className="table-footer">
               <span>
                 匹配 {number(snapshot.matched_count)} 个 · 第 {page + 1} 页

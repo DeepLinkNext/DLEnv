@@ -153,6 +153,7 @@ impl ToolHost for ToolHostProbe {
     }
 
     fn close(&mut self) -> Result<()> {
+        if self.closed { return Ok(()); }
         mark(&self.lifecycle, "tools.close");
         self.closed = true;
         Ok(())
@@ -238,6 +239,7 @@ impl AgentHost for AgentProbe {
     }
 
     fn close(&mut self) -> Result<()> {
+        if self.closed { return Ok(()); }
         mark(&self.lifecycle, "agent.close");
         self.closed = true;
         Ok(())
@@ -292,6 +294,7 @@ impl EnvironmentHost for EnvironmentProbe {
     }
 
     fn close(&mut self) -> Result<()> {
+        if self.closed { return Ok(()); }
         mark(&self.lifecycle, "environment.close");
         self.closed = true;
         Ok(())
@@ -496,12 +499,12 @@ fn supervisor_runs_one_uniform_path_and_completes_system_fields() {
             "environment.reset",
             "agent.run",
             "tools.freeze",
-            "backend.freeze",
-            "scorer.score",
-            "scorer.close",
             "agent.close",
             "tools.close",
             "environment.close",
+            "backend.freeze",
+            "scorer.score",
+            "scorer.close",
             "backend.close",
         ]
     );
@@ -3827,4 +3830,33 @@ peer.start();peer.wait()
         assert_eq!(local_tools.executions, 0, "{mode}");
         eprintln!("SHARED_RPC_BOUNDARY_VALIDATED={mode}");
     }
+}
+
+#[test]
+fn scorer_failure_keeps_only_authorized_exported_diagnostics() {
+    struct Diagnostics { references: Vec<Value>, allowed: Value }
+    impl ScoringContext for Diagnostics {
+        fn exported_artifacts(&self) -> Vec<Value> { self.references.clone() }
+        fn can_publish_artifact(&self, r: &Value) -> Result<bool> { Ok(*r == self.allowed) }
+        fn scoring_sandbox(&mut self, _: &uenv_runtime::ports::ScoringSandboxRequest) -> Result<Value> { unreachable!() }
+        fn read_artifact(&self, r: &Value) -> Result<Vec<u8>> {
+            if *r != self.allowed { return Err(ControlError::new("SCORING_ARTIFACT_ACCESS_DENIED")); }
+            Ok(b"diagnostic".to_vec())
+        }
+        fn remaining_timeout_ms(&self) -> Result<u64> { Ok(1000) }
+    }
+    let plan = plan();
+    let own = json!({"uri":"memory://report","digest":format!("sha256:{}", "0".repeat(64)),
+        "size_bytes":10,"media_type":"application/json"});
+    let foreign = json!({"uri":"memory://private","digest":format!("sha256:{}", "1".repeat(64)),
+        "size_bytes":10,"media_type":"application/json"});
+    let request = json!({"task":plan["task"],"final_answer":[],
+        "trajectory_ref":own,"private_data":plan["private_data"]});
+    let mut context = Diagnostics { references: vec![own.clone(),foreign,json!({})],allowed:own.clone() };
+    let score = run_score(&ContractSchema::bundled(), &mut FailingScorer { closed: false },
+        &plan["dataset_package"], &request, &mut context);
+    assert_eq!(score["status"], "error");
+    assert_eq!(score["reward"], Value::Null);
+    assert_eq!(score["error"]["message"], "SCORER_PROCESS_CRASH");
+    assert_eq!(score["evidence"], json!([own]));
 }

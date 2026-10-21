@@ -6,14 +6,20 @@ export type Config = Record<string, any>;
 export const sources = source as unknown as {
   examples: Record<string, Config>;
   configs: Record<string, Config>;
-  templates: Record<string, string>;
-  manual: Record<string, string>;
   verl: Record<string, Config>;
   plainSchema: Config;
   agents: Record<string, Config>;
   tools: Record<string, Config>;
   openhandsNativeTools: string[];
 };
+export const DOCS_URL = "http://uenv.io/docs/";
+
+// Only simplify names in the signed-in workspace; IDs remain exact references.
+export function resourceName(id: string, workspaceId?: string): string {
+  const prefix = workspaceId ? `workspaces/${workspaceId}/` : "";
+  return prefix && id.startsWith(prefix) ? id.slice(prefix.length) || id : id;
+}
+
 export type Purpose = "evaluation" | "trajectory_collection" | "training";
 
 export function runDisplay(config: JsonObject) {
@@ -47,7 +53,7 @@ export function runDisplay(config: JsonObject) {
 }
 
 // These are editing templates, not a catalogue of published data or deployed code.
-// The live wizard replaces identities with Hub selections before SDK validation.
+// Execution resolves published identities through the existing CLI and backend.
 export function makeConfig(
   id = "gsm8k",
   purpose: Purpose = "evaluation",
@@ -86,6 +92,8 @@ export function makeConfig(
 }
 
 export const stateNames: Record<string, string> = {
+  preparing: "准备中",
+  unknown: "待确认",
   queued: "排队中",
   dispatched: "已派发",
   completed: "已完成",
@@ -137,7 +145,6 @@ export interface ResourcePublication {
     split: string;
     subset: string;
   };
-  files?: Record<string, string>;
 }
 export function configShapeErrors(c: unknown): string[] {
   const object = (v: any): v is Config =>

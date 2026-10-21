@@ -104,7 +104,7 @@ export class ApiError extends Error {
   }
 }
 const invalid = (): never => {
-  throw new ApiError("后端响应不符合已知协议，请检查服务版本。", 502);
+  throw new ApiError("返回的数据暂时无法读取，请刷新重试；若持续出现，请联系平台管理员。", 502);
 };
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value))
@@ -187,7 +187,7 @@ function pagination(offset: number, limit: number) {
     throw new ApiError("分页参数无效。", 400);
   }
 }
-// Administrator authorization is tab-memory only, never a draft or localStorage.
+// Personal/operator authorization is tab-memory only, never a draft or localStorage.
 let managementToken = "";
 export function setManagementToken(value: string): void {
   managementToken = value.trim();
@@ -221,20 +221,20 @@ async function request(
       (await response.text()) === "PUBLISHED_SOURCE_NOT_AVAILABLE"
     ) {
       throw new ApiError(
-        "此版本未发布源码归档，无法查看固定版本源码。运行包仍可按发布清单在 Worker 启用。",
+        "此版本未提供源码文件，仍可在任务中使用已发布版本。",
         404,
       );
     }
     // Translate only known contract codes; arbitrary upstream text stays private.
-    if (path === "/trainings" && response.status === 400 &&
+    if (["/trainings", "/trainings/validate"].includes(path) && response.status === 400 &&
         (response.headers.get("Content-Type") || "").includes("application/json")) {
       const reasons: Record<string, string> = {
         HELD_OUT_VALIDATION_INPUT_REQUIRED: "请选择独立验证集，不能使用训练集代替。",
         INVALID_VALIDATION_INPUT: "验证集尚未配置，请在选择数据步骤选择独立验证集。",
         VALIDATION_RUN_MISMATCH: "验证集的模型或执行配置与训练不一致。",
         TRAIN_VALIDATION_OVERLAP: "训练集与验证集存在重叠，请重新选择验证集。",
-        TRAINING_MODEL_REQUIRED: "请填写共享模型目录。",
-        TRAINING_MODEL_MISMATCH: "共享模型目录与任务配置中的模型不一致。",
+        TRAINING_MODEL_REQUIRED: "请填写训练模型目录。",
+        TRAINING_MODEL_MISMATCH: "训练模型目录与任务配置中的模型不一致。",
         UNKNOWN_TRAINING_SETTING: "训练参数包含当前配方不支持的字段。",
         INVALID_TRAINING_SETTING_TYPE: "训练参数的值类型不正确。",
         INVALID_TRAINING_RESOURCES: "训练节点数、GPU 数和训练轮数必须是正整数。",
@@ -251,9 +251,11 @@ async function request(
     }
     // Do not echo an arbitrary upstream response (HTML, server paths or secrets).
     throw new ApiError(
-      response.status === 403
-        ? "需要管理权限，请在工作空间设置中输入管理令牌。"
-        : `后端请求失败（HTTP ${response.status}）。请检查连接与服务配置。`,
+      response.status === 401
+        ? "请重新登录；凭据可能已过期或被撤销。"
+        : response.status === 403
+        ? "当前账号无权执行此操作，或此功能尚未向该工作空间开放。"
+        : `请求未完成（HTTP ${response.status}），请稍后重试；若持续出现，请联系平台管理员。`,
       response.status,
     );
   }
@@ -322,12 +324,13 @@ export async function listDatasetCatalog(
   search = "",
   offset = 0,
   signal?: AbortSignal,
+  view: HubView = "all",
 ): Promise<DatasetCatalogPage> {
   pagination(offset, 20);
   const page = object(
     await request(
       "/datasets/catalog?" +
-        new URLSearchParams({ search, offset: String(offset), limit: "20" }),
+        new URLSearchParams({ ...(view === "all" ? {} : { view }), search, offset: String(offset), limit: "20" }),
       signal,
     ),
   );
@@ -349,12 +352,13 @@ export async function listDatasetVersions(
   id: string,
   offset = 0,
   signal?: AbortSignal,
+  view: HubView = "all",
 ): Promise<DatasetVersionPage> {
   pagination(offset, 20);
   const page = object(
     await request(
       "/datasets/catalog?" +
-        new URLSearchParams({ id, offset: String(offset), limit: "20" }),
+        new URLSearchParams({ ...(view === "all" ? {} : { view }), id, offset: String(offset), limit: "20" }),
       signal,
     ),
   );
@@ -465,9 +469,11 @@ export async function listPackageReleases(
   offset = 0,
   limit = 20,
   signal?: AbortSignal,
+  view: HubView = "all",
 ): Promise<ReleasePage> {
   pagination(offset, limit);
   const query = new URLSearchParams({
+    ...(view === "all" ? {} : { view }),
     kind: "package",
     id,
     offset: String(offset),
@@ -692,6 +698,7 @@ export interface SubmissionPage {
 export interface RunConfiguration {
   run_spec: JsonObject;
   name?: string | null;
+  can_cancel?: boolean;
 }
 export interface EpisodeResult {
   run_id: string;
@@ -707,6 +714,7 @@ export interface EpisodeResult {
   document: JsonObject;
 }
 export interface ResultEvent {
+  files_expires_at_ms?: number;
   sequence: number;
   result: EpisodeResult;
 }
@@ -1041,6 +1049,7 @@ export async function getRunConfiguration(
   return {
     run_spec,
     name: v.name == null ? (v.name as null | undefined) : text(v.name, true),
+    ...(v.can_cancel === undefined ? {} : { can_cancel: boolean(v.can_cancel) }),
   };
 }
 export async function validateRun(
@@ -1114,7 +1123,7 @@ export async function cancelRun(id: string): Promise<void> {
     await request("/runs/" + encodeURIComponent(id) + "/cancel", undefined, {}),
   );
   if (!boolean(ack.accepted))
-    throw new ApiError("后端未接纳取消请求，请刷新状态后重试。", 409);
+    throw new ApiError("取消请求未被接受，请刷新任务状态后重试。", 409);
 }
 export async function getResults(
   id: string,
@@ -1136,6 +1145,7 @@ export async function getResults(
       const v = object(value);
       return {
         sequence: integer(v.sequence, 1),
+        files_expires_at_ms: v.files_expires_at_ms === undefined ? undefined : integer(v.files_expires_at_ms),
         result: resultDocument(v.result, id, episodeId),
       };
     },
@@ -1224,12 +1234,63 @@ export function exportTraining(
 
 export type PackageRole = "dataset" | "agent" | "tools";
 export interface Capabilities {
+  platform?: boolean;
+  github_login?: boolean;
+  session_authenticated?: boolean;
+  local_training?: boolean;
+  environment_publication?: boolean;
   submissions: boolean;
   management: boolean;
   publication: boolean;
   deployment: boolean;
   training: boolean;
   authorization_required: boolean;
+}
+export interface PlatformIdentity {
+  github?: { login: string; avatar_url: string } | null;
+  user_id: string;
+  user_name: string;
+  workspace_id: string;
+  workspace_name: string;
+  role: "reader" | "member" | "admin";
+  personal: boolean;
+  token_id: string;
+  expires_at: number;
+}
+export async function getIdentity(signal?: AbortSignal): Promise<PlatformIdentity> {
+  const v = object(await request("/identity", signal));
+  const role = text(v.role);
+  if (!["reader", "member", "admin"].includes(role)) return invalid();
+  const github = v.github ? object(v.github) : null;
+  const avatar = github ? text(github.avatar_url) : "";
+  if (github && !/^https:\/\/avatars\.githubusercontent\.com\/u\/[0-9]+\?s=96$/.test(avatar)) return invalid();
+  return { github: github ? {login: text(github.login, true), avatar_url: avatar} : null, user_id: text(v.user_id), user_name: text(v.user_name),
+    workspace_id: text(v.workspace_id), workspace_name: text(v.workspace_name),
+    role: role as PlatformIdentity["role"], personal: boolean(v.personal),
+    token_id: text(v.token_id), expires_at: integer(v.expires_at) };
+}
+export async function revokeSession(): Promise<void> {
+  const v = object(await request("/session/revoke", undefined, {}));
+  if (v.revoked !== true) invalid();
+}
+export interface PersonalToken {
+  id: string; name: string; purpose: string; created_at: number; expires_at: number;
+}
+export async function createPersonalToken(name = "CLI"): Promise<{token_id: string; token: string; expires_at: number}> {
+  const v = object(await request('/session/token', undefined, {name}));
+  return {token_id: text(v.token_id), token: text(v.token), expires_at: integer(v.expires_at)};
+}
+export async function listPersonalTokens(offset = 0, signal?: AbortSignal): Promise<{items: PersonalToken[]; total: number}> {
+  const v = object(await request(`/session/tokens?offset=${offset}&limit=20`, signal));
+  if (!Array.isArray(v.items)) return invalid();
+  return {total: integer(v.total), items: v.items.map(raw => {
+    const item = object(raw);
+    return {id: text(item.id), name: text(item.name, true), purpose: text(item.purpose), created_at: integer(item.created_at), expires_at: integer(item.expires_at)};
+  })};
+}
+export async function revokePersonalToken(token_id: string): Promise<void> {
+  const v = object(await request('/session/tokens/revoke', undefined, {token_id}));
+  if (v.revoked !== true) invalid();
 }
 export interface UploadedFile {
   id: string;
@@ -1303,6 +1364,9 @@ export interface TrainingSummary {
   mode: "sync" | "async";
 }
 export interface TrainingDetails extends TrainingSummary {
+  local_execution?: boolean;
+  current_attempt_id?: string;
+  attempts?: { request: { attempt_id: string; checkpoint_path?: string; checkpoint_step?: number }; created_at_ms: number; observation?: { state?: string; metrics?: { step: number } } }[];
   observation_error?: string;
   observed_at_ms?: number;
   execution_config?: { source: "saved_launch_recipe"; trainer: JsonObject };
@@ -1330,7 +1394,7 @@ export const operationLabels: Record<Operation["kind"], string> = {
   package_validate: "代码构建校验",
   package_publish: "代码发布",
   dataset_publish: "数据发布",
-  resource_enable: "Worker 资源启用",
+  resource_enable: "节点资源准备",
   credential_register: "模型凭据交付",
   training: "训练提交",
 };
@@ -1496,6 +1560,11 @@ export async function getCapabilities(
     deployment: boolean(v.deployment),
     training: boolean(v.training),
     authorization_required: boolean(v.authorization_required),
+    platform: v.platform === undefined ? false : boolean(v.platform),
+    github_login: v.github_login === undefined ? false : boolean(v.github_login),
+    session_authenticated: v.session_authenticated === undefined ? false : boolean(v.session_authenticated),
+    local_training: v.local_training === undefined ? false : boolean(v.local_training),
+    environment_publication: v.environment_publication === undefined ? false : boolean(v.environment_publication),
   };
 }
 export async function listPackages(
@@ -1746,6 +1815,12 @@ export async function createTraining(
 ): Promise<Operation> {
   return operationRequest("/trainings", "training", body, key);
 }
+export async function validateTraining(body: {
+  run: JsonObject; trainer: JsonObject; mode: "sync" | "async";
+}): Promise<void> {
+  const value = object(await request("/trainings/validate", undefined, body));
+  if (value.valid !== true) invalid();
+}
 export async function getTraining(
   id: string,
   signal?: AbortSignal,
@@ -1767,6 +1842,13 @@ export async function getTraining(
     mode: mode as "sync" | "async",
     run: jsonObject(v.run),
     trainer: jsonObject(v.trainer),
+    local_execution: v.local_execution === undefined ? false : boolean(v.local_execution),
+    current_attempt_id: v.current_attempt_id == null ? undefined : text(v.current_attempt_id),
+    attempts: v.attempts === undefined ? [] : array(v.attempts, item => {
+      const a = object(item), req = object(a.request), obs = a.observation == null ? undefined : object(a.observation);
+      return { request: { attempt_id: text(req.attempt_id), checkpoint_path: req.checkpoint_path == null ? undefined : text(req.checkpoint_path), checkpoint_step: req.checkpoint_step == null ? undefined : integer(req.checkpoint_step) },
+        created_at_ms: integer(a.created_at_ms), observation: obs ? { state: obs.state == null ? undefined : text(obs.state), metrics: obs.metrics == null ? undefined : { step: integer(object(obs.metrics).step) } } : undefined };
+    }),
     execution_config:
       v.execution_config == null
         ? undefined
@@ -1917,12 +1999,14 @@ export async function packageCatalog(
   offset: number,
   limit: number,
   signal?: AbortSignal,
+  view: HubView = "all",
 ): Promise<PackageCatalogPage> {
   pagination(offset, limit);
   const v = object(
     await request(
       "/packages/catalog?" +
         new URLSearchParams({
+          ...(view === "all" ? {} : { view }),
           role,
           search,
           offset: String(offset),
@@ -1943,5 +2027,17 @@ export async function packageCatalog(
   return {
     packages,
     next_offset: cursor(v.next_offset, offset, packages.length),
+  };
+}
+
+export type HubView = "all" | "public" | "mine";
+
+export async function getStorageQuota(signal?: AbortSignal) {
+  const v = object(await request("/quota", signal)), policy = object(v.policy), images = object(v.image_storage);
+  return {
+    resultBytes: integer(v.result_charged_bytes), resultLimit: integer(policy.max_result_bytes, 1),
+    imageBytes: integer(images.charged_bytes), imageLimit: integer(policy.max_image_bytes, 1),
+    resultDays: integer(policy.result_retention_days, 1), imageDays: integer(policy.image_retention_days, 1),
+    reservedImages: integer(images.reserved_images), expiredImages: integer(images.expired_images),
   };
 }

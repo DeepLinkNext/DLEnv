@@ -9,6 +9,13 @@ use std::path::{Component, Path, PathBuf};
 use crate::ports::WORKSPACE_CHUNK_SIZE as CHUNK_SIZE;
 pub const FILE_LIMIT: u64 = 64 * 1024 * 1024;
 fn io_error(error: std::io::Error) -> ControlError {
+    if error.kind() != std::io::ErrorKind::NotFound {
+        eprintln!(
+            "Scoring workspace file I/O failed: {:?}, os_error={:?}",
+            error.kind(),
+            error.raw_os_error()
+        );
+    }
     ControlError::new(if error.kind() == std::io::ErrorKind::NotFound {
         "SCORING_FILE_NOT_FOUND"
     } else {
@@ -86,13 +93,27 @@ pub fn write_chunk(
         return Err(ControlError::new("WORKSPACE_FILE_LIMIT"));
     }
     let (parent, name) = parent(root, path)?;
-    let mut file = OpenOptions::new()
+    let target = child(&parent, &name);
+    let mut options = OpenOptions::new();
+    options
         .write(true)
-        .create(offset == 0)
         .mode(0o666)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(child(&parent, &name))
-        .map_err(io_error)?;
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    // O_CREAT on an existing container-owned file in a sticky workspace is
+    // denied by fs.protected_regular, including for the root service account.
+    // Create atomically when absent; reopen without O_CREAT when present.
+    // Never truncate until the descriptor's regular-file/link checks pass.
+    let opened = if offset == 0 {
+        match options.create_new(true).open(&target) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                options.create_new(false).open(&target)
+            }
+            result => result,
+        }
+    } else {
+        options.open(&target)
+    };
+    let mut file = opened.map_err(io_error)?;
     let size = regular(&file)?;
     if offset == 0 {
         // Ownership is selected by the backend: Process roles map their user
@@ -114,6 +135,48 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+    #[test]
+    #[ignore = "requires root and Linux fs.protected_regular; run for container workspace changes"]
+    fn container_owned_capture_can_be_rewritten_in_sticky_workspace() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        assert!(
+            fs::read_to_string("/proc/sys/fs/protected_regular")
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap()
+                >= 1
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o1777)).unwrap();
+        let owner = (65534, 65534);
+        write_chunk(root, "capture", 0, b"first", owner).unwrap();
+        // Demonstrate the real kernel precondition that a same-user tempdir
+        // unit test misses; retain this protection in production.
+        let denied = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(root.join("capture"));
+        assert_eq!(
+            denied.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        write_chunk(root, "capture", 0, b"second", owner).unwrap();
+        assert_eq!(read_chunk(root, "capture", 0).unwrap(), b"second");
+        write_chunk(root, "capture", 0, b"", owner).unwrap();
+        write_chunk(root, "capture", 0, b"third", owner).unwrap();
+        let meta = fs::metadata(root.join("capture")).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), owner);
+        fs::hard_link(root.join("capture"), root.join("hard")).unwrap();
+        assert!(write_chunk(root, "hard", 0, b"unsafe", owner).is_err());
+        assert_eq!(fs::read(root.join("capture")).unwrap(), b"third");
+        symlink("capture", root.join("link")).unwrap();
+        assert!(write_chunk(root, "link", 0, b"unsafe", owner).is_err());
+    }
+
     #[test]
     fn chunk_exchange_and_links() {
         let temp = tempfile::tempdir().unwrap();

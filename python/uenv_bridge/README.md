@@ -10,13 +10,17 @@ CLI、Python 客户端和浏览器共用 UEnvClient；不存在任务专用启�
 - training.py / integrations/verl/adapter.py / integrations/verl/agent_loop.py：把统一结果及轨迹交给训练器。
 - model_gateway.py：连接训练器提供的模型服务，保留真实 token 与策略版本信息。
 
-安装：python -m pip install -e 'python/uenv_bridge[training,web]'。
+源码安装：`python -m pip install -e python/uenv_bridge`。
+
+客户端统一使用基础包，评测、轨迹采集、环境发布和训练接入不需要额外安装选项。正式在线安装命令为 `python -m pip install -U uenv-bridge`，会自动安装 SDK。详见[客户端安装说明](../../docs/user/02-安装部署与环境准备/2.1-安装与运行环境准备.md#只安装任务客户端)。本机训练在已有 PyTorch、VeRL、vLLM 的 Python 环境中安装，UEnv 不安装这些训练组件。
+
+`training`、`web` extras 仅为空的兼容名称，供旧发行安装器使用；所有依赖由基础包统一声明。后续停止支持引用这些名称的旧安装器时再移除。
 浏览器：`uenv-web --endpoint http://127.0.0.1:SERVER_PORT --hub http://127.0.0.1:HUB_PORT`。
 默认只监听 127.0.0.1:8090。需要远程访问时使用 TLS 反向代理。
 
 run.yaml 和 SDK 传入的 RunSpec 是同一份配置。标准化样本每行包含 task 和可选 private_data。
 原始样本先由数据集包的 DatasetAdapter 准备；Bridge 不实现数据集评分或特殊调度。
-训练器负责模型服务与权重更新，原生 VeRL 入口和配置在 examples/verl/；VeRL 专用接入实现在 integrations/verl/，公共数据准备由 training_data.py 和 uenv training prepare 提供，使用现有 Bridge 提交、轨迹校验与转换路径。
+训练器负责模型服务与权重更新，可编辑的 VeRL 配置在仓库及发行包根目录 training-config/，原生入口说明在 examples/verl/；VeRL 专用接入实现在 integrations/verl/，公共数据准备由 training_data.py 和 uenv training prepare 提供，使用现有 Bridge 提交、轨迹校验与转换路径。
 
 评测批量输出仍使用同一客户端：
 

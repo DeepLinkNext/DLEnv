@@ -23,8 +23,9 @@ DATASET = {
 }
 
 
-class FakeHub:
+class FakeHub(HubClient):
     def __init__(self, total=0):
+        super().__init__('http://localhost:2')
         self.release = json.loads(
             (
                 ROOT
@@ -70,6 +71,64 @@ class FakeHub:
 
 
 class BridgeDatasetSelectionTests(unittest.TestCase):
+    def test_input_confirmation_falls_back_only_for_absence_or_legacy_server(self):
+        import grpc
+        from uenv.v1 import common_pb2
+
+        class Failure(grpc.RpcError):
+            def __init__(self, code, detail):
+                self.status, self.detail = code, detail
+            def code(self):
+                return self.status
+            def details(self):
+                return self.detail
+
+        client = self.client()
+        reference = {'uri': 'data', 'digest': 'sha256:' + 'a' * 64,
+                     'size_bytes': 1, 'media_type': 'text/plain'}
+        for code, detail in [(grpc.StatusCode.NOT_FOUND, 'INPUT_FILE_NOT_FOUND'),
+                             (grpc.StatusCode.FAILED_PRECONDITION, 'ARTIFACT_INTEGRITY_MISMATCH')]:
+            with self.subTest(detail=detail):
+                client.stub.UploadInputFile = Mock(side_effect=Failure(code, detail))
+                self.assertFalse(UEnvClient._input_file_present(client, reference))
+        for code, detail in [(grpc.StatusCode.FAILED_PRECONDITION, 'INPUT_FILE_INTEGRITY_MISMATCH'),
+                             (grpc.StatusCode.UNAVAILABLE, 'transport failure')]:
+            with self.subTest(detail=detail):
+                client.stub.UploadInputFile = Mock(side_effect=Failure(code, detail))
+                with self.assertRaises(Failure):
+                    UEnvClient._input_file_present(client, reference)
+        client.stub.UploadInputFile = Mock(return_value=common_pb2.ArtifactRef(**reference))
+        self.assertTrue(UEnvClient._input_file_present(client, reference))
+        headers = list(client.stub.UploadInputFile.call_args.args[0])
+        self.assertEqual(len(headers), 1)
+        self.assertTrue(headers[0].check_existing)
+        client.stub.UploadInputFile.return_value.uri = 'another-file'
+        with self.assertRaisesRegex(ValueError, 'identity mismatch'):
+            UEnvClient._input_file_present(client, reference)
+
+    def test_verified_server_input_avoids_download_and_upload(self):
+        hub = FakeHub(total=1)
+        reference = {"uri": "task.txt", "digest": "sha256:" + "a" * 64,
+                     "size_bytes": 1, "media_type": "text/plain"}
+        hub.release["manifest"]["artifacts"] = [reference]
+        client = self.client()
+        client.prepare = lambda *args, **kwargs: {"episodes": [
+            {"task": {"input": {"document": reference}}}]}
+        client._input_file_present = Mock(return_value=True)
+        hub.cached_data_file = Mock(side_effect=AssertionError("unexpected transfer"))
+        client.upload_file = Mock(side_effect=AssertionError("unexpected upload"))
+        client.prepare_hub(self.run_config(), hub=hub)
+        client._input_file_present.assert_called_once_with(reference)
+        hub.cached_data_file.assert_not_called()
+        # An existing Server object must not bypass publication membership.
+        hub.release["manifest"]["artifacts"] = []
+        fresh = self.client()
+        fresh.prepare = client.prepare
+        fresh._input_file_present = Mock(return_value=True)
+        with self.assertRaisesRegex(ValueError, "not declared"):
+            fresh.prepare_hub(self.run_config(), hub=hub)
+        fresh._input_file_present.assert_not_called()
+
     def test_attachment_upload_reuses_selected_release_and_deduplicates(self):
         hub = FakeHub(total=1)
         content = b"public task material"
@@ -107,6 +166,7 @@ class BridgeDatasetSelectionTests(unittest.TestCase):
         client = UEnvClient("http://localhost:1", index={})
         self.addCleanup(client.close)
         client._prepare_run = lambda value: deepcopy(value)
+        client._input_file_present = lambda reference: False
 
         def prepare(run, samples, **options):
             return {
@@ -226,6 +286,7 @@ class BridgeDatasetSelectionTests(unittest.TestCase):
             with redirect_stderr(error), self.assertRaises(SystemExit):
                 main(
                     [
+                        "--direct",
                         "--endpoint",
                         "http://localhost:1",
                         "--hub-endpoint",
@@ -268,6 +329,7 @@ class BridgeDatasetSelectionTests(unittest.TestCase):
             ):
                 main(
                     [
+                        "--direct",
                         "--endpoint",
                         "http://localhost:1",
                         "--hub-endpoint",
@@ -319,6 +381,7 @@ class BridgeDatasetSelectionTests(unittest.TestCase):
             ):
                 main(
                     [
+                        "--direct",
                         "--endpoint",
                         "http://localhost:1",
                         "--hub-endpoint",

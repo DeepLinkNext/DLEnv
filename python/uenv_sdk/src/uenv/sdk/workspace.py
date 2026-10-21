@@ -189,7 +189,8 @@ def export_git_patch(workspace: Workspace, *, cwd: str, base: str = "HEAD",
     def run(args):
         result = workspace.run(git + args, timeout_ms, cwd=cwd)
         if result["exit_code"]:
-            raise RuntimeError("GIT_DIFF_EXPORT_FAILED")
+            from .errors import RpcError
+            raise RpcError("GIT_DIFF_EXPORT_FAILED")
     if include_untracked:
         run(["add", "-A", "--", "."])
     path = ".uenv-patch-" + uuid4().hex
@@ -198,7 +199,13 @@ def export_git_patch(workspace: Workspace, *, cwd: str, base: str = "HEAD",
     try:
         run(["diff", "--no-ext-diff", "--no-textconv", "--binary", "--no-color",
              "--src-prefix=a/", "--dst-prefix=b/", "--output=" + absolute, base, "--"])
-        artifact = workspace.export_file(path, media_type="text/x-diff")
+        try:
+            artifact = workspace.export_file(path, media_type="text/x-diff")
+        except ValueError as error:
+            if error.args == ("WORKSPACE_FILE_LIMIT",):
+                from .errors import RpcError
+                raise RpcError("WORKSPACE_FILE_LIMIT") from error
+            raise
         exported = True
         return artifact
     finally:

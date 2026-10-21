@@ -61,6 +61,26 @@ class DatasetReleaseValidationTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             validate_dataset_releases([self.release], registry=registry)
 
+    def test_binding_index_owns_its_snapshot(self):
+        from uenv.sdk.data_preparation import validate_bound_sample
+        batch = json.loads((ROOT / 'tests/fixtures/contracts/episodes/gsm8k/batch_request.json').read_text())
+        episode = batch['episodes'][0]
+        sample = {key: episode[key] for key in ('task', 'private_data') if key in episode}
+        component = self.release['manifest']['dataset_package']
+        releases = validate_dataset_releases([self.release])
+        expected = validate_bound_sample(sample, component, releases)
+        self.release['execution_index']['samples'].clear()
+        exposed = next(iter(releases.values()))
+        exposed['execution_index']['samples'].clear()
+        actual = validate_bound_sample(sample, component, releases)
+        self.assertEqual(expected, actual)
+        actual['dataset']['id'] = 'changed-return-value'
+        self.assertEqual(expected, validate_bound_sample(sample, component, releases))
+        changed = deepcopy(sample)
+        changed['task']['sample_id'] = 'absent'
+        with self.assertRaisesRegex(ValueError, 'DATASET_SAMPLE_MISMATCH'):
+            validate_bound_sample(changed, component, releases)
+
     def test_cross_release_conflicts_are_checked_after_individual_success(self):
         changed = deepcopy(self.release)
         changed['execution_index']['samples'][0]['task_digest'] = 'sha256:' + 'b' * 64

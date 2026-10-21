@@ -1,15 +1,7 @@
+import { CopyCommand, PublicationGuide } from "./CommandGuide";
+import { HubViewTabs } from "./HubView";
 import { DatasetBrowser } from "./DatasetBrowser";
-export { DatasetDetail } from "./DatasetBrowser";
-import { useEffect, useRef, useState } from "react";
-import { parse, stringify } from "yaml";
-import {
-  ArrowLeft,
-  Download,
-  FileText,
-  Plus,
-  Save,
-  Upload,
-} from "lucide-react";
+import { useEffect, useState } from "react";
 import * as api from "./api";
 import { ComponentSource } from "./ComponentSource";
 import {
@@ -17,12 +9,11 @@ import {
   OperationStatus,
   useOperation,
 } from "./ResourceDelivery";
-import { download, go, number, sources } from "./domain";
+import { number, resourceName } from "./domain";
 import type { ResourcePublication } from "./domain";
 import { useStore } from "./store";
 import {
   Button,
-  ConfigEditor,
   Empty,
   Field,
   Modal,
@@ -43,35 +34,63 @@ const roleName: Record<api.PackageRole, string> = {
 const scopeOf = (role: api.PackageRole): ResourcePublication["kind"] =>
   role === "tools" ? "tool" : role;
 
-export function Datasets() {
-  const [tab, setTab] = useState("data");
+export function DatasetDetail({ id }: { id: string }) {
+  return <Datasets exactId={decodeURIComponent(id)} />;
+}
+
+export function Datasets({ exactId }: { exactId?: string } = {}) {
+  const [importKind, setImportKind] = useState<"code" | "data">();
+  const [component, setComponent] = useState<api.ResolvedComponent>();
+  const [revision, refresh] = useState(0);
+  const closeImport = () => {
+    setImportKind(undefined);
+    setComponent(undefined);
+    refresh((value) => value + 1);
+  };
   return (
     <>
-      <Tabs
-        value={tab}
-        onChange={setTab}
-        items={[
-          { id: "data", label: "数据集" },
-          { id: "code", label: "数据集代码与导入" },
-        ]}
+      <DatasetBrowser
+        initialSearch={exactId || new URLSearchParams(location.hash.split("?")[1]).get("search") || ""}
+        exactId={exactId}
+        revision={revision}
+        onImportCode={() => setImportKind("code")}
+        onImportData={() => setImportKind("data")}
       />
-      {tab === "data" ? (
-        <DatasetBrowser
-          initialSearch={
-            new URLSearchParams(location.hash.split("?")[1]).get("search") || ""
-          }
-          onImport={() => setTab("code")}
+      {importKind === "code" && (
+        <ResourceDelivery
+          resource={{ kind: "dataset", id: "", version: "" }}
+          onClose={closeImport}
         />
-      ) : (
-        <PackageBrowser role="dataset" />
+      )}
+      {importKind === "data" && !component && (
+        <Modal wide title="导入数据文件" onClose={closeImport}>
+          <p>先选择已发布的数据集代码包版本，再上传包含 dataset.yaml 和原始数据文件的 ZIP。数据版本将绑定所选代码版本。</p>
+          <PackagePicker
+            label="选择数据集代码包"
+            role="dataset"
+            defaultId=""
+            disabled={false}
+            onSelect={(selected) => setComponent(selected)}
+          />
+        </Modal>
+      )}
+      {importKind === "data" && component && (
+        <ResourceDelivery
+          resource={{ kind: "dataset", id: component.id, version: component.version }}
+          component={component}
+          onClose={closeImport}
+        />
       )}
     </>
   );
 }
 export function ComponentCatalog({ kind }: { kind: "agent" | "tool" }) {
-  return <PackageBrowser role={kind === "tool" ? "tools" : kind} />;
+  return <ComponentBrowser role={kind === "tool" ? "tools" : kind} />;
 }
-function PackageBrowser({ role }: { role: api.PackageRole }) {
+function ComponentBrowser({ role }: { role: "agent" | "tools" }) {
+  const { identity, capabilities } = useStore();
+  const [view, setView] = useState<api.HubView>("public");
+  const catalogView = identity ? view : "all";
   const [search, setSearch] = useState(
       new URLSearchParams(location.hash.split("?")[1]).get("search") || "",
     ),
@@ -88,7 +107,7 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
     setPage(undefined);
     setError("");
     api
-      .packageCatalog(role, search, offset, 20, controller.signal)
+      .packageCatalog(role, search, offset, 20, controller.signal, catalogView)
       .then((value) => {
         if (!controller.signal.aborted) setPage(value);
       })
@@ -96,39 +115,21 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
         if (!controller.signal.aborted) setError(message(e));
       });
     return () => controller.abort();
-  }, [role, search, offset, revision]);
+  }, [role, search, offset, revision, catalogView]);
   return (
     <>
       <PageHead
         title={roleName[role]}
-        description="按实际包声明查询 Hub 发布目录，保留固定身份与版本。"
+        description="浏览已发布的组件，查看版本、使用说明与源码。"
         actions={
           <>
             <Button onClick={() => refresh((n) => n + 1)}>刷新</Button>
-            <Button onClick={() => setUpload(true)}>上传代码项目</Button>
-            <Button
-              variant="primary"
-              onClick={() =>
-                go(
-                  role === "dataset"
-                    ? "/datasets/new"
-                    : role === "agent"
-                      ? "/agents/new"
-                      : "/tools/new",
-                )
-              }
-            >
-              从 SDK 模板开发
-            </Button>
+            <PublicationGuide role={role} />
+            {capabilities?.publication && <Button onClick={() => setUpload(true)}>上传代码项目</Button>}
           </>
         }
       />
-      {role === "dataset" && (
-        <Notice>
-          导入数据时，先选择已发布的数据集代码版本，再上传包含 dataset.yaml
-          的数据目录。
-        </Notice>
-      )}
+      {identity && <HubViewTabs resourceLabel={roleName[role]} value={view} onChange={value => { setView(value); setOffsets([0]); setPage(undefined); setPackageId(undefined); setSelected(undefined); }} />}
       <Panel>
         <div className="table-toolbar">
           <SearchBox
@@ -137,7 +138,7 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
               setSearch(value);
               setOffsets([0]);
             }}
-            placeholder="搜索代码包 ID"
+            placeholder="搜索名称或 ID"
           />
         </div>
         {error && (
@@ -157,7 +158,7 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
               <table>
                 <thead>
                   <tr>
-                    <th>包 ID</th>
+                    <th>名称</th>
                     <th>可选版本数</th>
                     <th>操作</th>
                   </tr>
@@ -165,7 +166,7 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
                 <tbody>
                   {page.packages.map((item) => (
                     <tr key={item.id}>
-                      <td>{item.id}</td>
+                      <td title={item.id}>{resourceName(item.id, identity?.workspace_id)}</td>
                       <td>{item.version_count}</td>
                       <td>
                         <Button onClick={() => setPackageId(item.id)}>
@@ -177,7 +178,7 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
                 </tbody>
               </table>
             </div>
-            {!page.packages.length && <Empty title="Hub 尚未发布匹配组件" />}
+            {!page.packages.length && <Empty title="暂无匹配的组件" />}
             <div className="table-footer">
               <span>第 {offsets.length} 页</span>
               <div>
@@ -204,6 +205,7 @@ function PackageBrowser({ role }: { role: api.PackageRole }) {
       {packageId && (
         <PackageVersions
           id={packageId}
+          view={catalogView}
           onClose={() => setPackageId(undefined)}
           onSelect={(release) => {
             setPackageId(undefined);
@@ -236,9 +238,10 @@ function PackageSheet({
   onClose,
 }: {
   release: api.PackageRelease;
-  role: api.PackageRole;
+  role: "agent" | "tools";
   onClose: () => void;
 }) {
+  const { capabilities, identity } = useStore();
   const [resolved, setResolved] = useState<api.ResolvedComponent>(),
     [files, setFiles] = useState<Record<string, string>>(),
     [tab, setTab] = useState("manifest"),
@@ -280,28 +283,32 @@ function PackageSheet({
   return (
     <Modal
       wide
-      title={`${release.id}@${release.version}`}
+      title={`${resourceName(release.id, identity?.workspace_id)}@${release.version}`}
       onClose={onClose}
       footer={
         <>
           <Button onClick={onClose}>关闭</Button>
-          <Button
+          {capabilities?.deployment && <Button
             variant="primary"
             disabled={!resolved}
             onClick={() => setDelivery(true)}
           >
-            {role === "dataset" ? "发布数据与启用" : "在 Worker 启用"}
-          </Button>
+            部署到节点
+          </Button>}
         </>
       }
     >
+      <details>
+        <summary>完整 ID</summary>
+        <CopyCommand command={release.id} label="ID" />
+      </details>
       {resolved && <p className="mono">{resolved.digest}</p>}
       <Tabs
         value={tab}
         onChange={setTab}
         items={[
           { id: "manifest", label: "发布清单" },
-          { id: "source", label: "固定版本源码" },
+          { id: "source", label: "版本源码" },
         ]}
       />
       {error && <Notice tone="red">{error}</Notice>}
@@ -312,286 +319,10 @@ function PackageSheet({
         <ComponentSource
           id={release.id}
           files={files}
-          origin="Hub 固定版本源码"
+          origin="已发布版本源码"
         />
       )}
     </Modal>
-  );
-}
-
-function templateFiles(
-  scope: ResourcePublication["kind"],
-): Record<string, string> {
-  const name =
-    scope === "dataset"
-      ? "tutorial_qa/code_package"
-      : scope === "agent"
-        ? "tutorial_agent"
-        : "tutorial_tools";
-  const prefix = "examples/" + name + "/";
-  const result: Record<string, string> = {};
-  for (const [path, content] of Object.entries(sources.templates))
-    if (path.startsWith(prefix) && typeof content === "string")
-      result[path.slice(prefix.length)] = content;
-  return result;
-}
-export function ComponentEditor({
-  scope,
-}: {
-  scope: "dataset" | "agent" | "tool";
-}) {
-  const { notify } = useStore();
-  const key = "uenv-author-draft-" + scope;
-  const [files, setFiles] = useState<Record<string, string>>(() => {
-    try {
-      const saved: unknown = JSON.parse(localStorage.getItem(key) || "null");
-      if (
-        saved &&
-        typeof saved === "object" &&
-        !Array.isArray(saved) &&
-        Object.values(saved).every((v) => typeof v === "string")
-      )
-        return saved as Record<string, string>;
-    } catch {
-      /* Retain the SDK template when a local draft is malformed. */
-    }
-    return templateFiles(scope);
-  });
-  const [file, setFile] = useState(""),
-    [view, setView] = useState("code"),
-    [error, setError] = useState(""),
-    [delivery, setDelivery] = useState<ResourcePublication>(),
-    [validationId, setValidationId] = useState(""),
-    [busy, setBusy] = useState(false),
-    [newFile, setNewFile] = useState("");
-  const { operation, error: opError, refresh } = useOperation(validationId);
-  const pending = useRef<{ input: string; id: string }>();
-  const current =
-    files[file] !== undefined ? file : Object.keys(files)[0] || "";
-  const blocked = busy || operation?.state === "running";
-  const role: api.PackageRole = scope === "tool" ? "tools" : scope;
-  const save = () => {
-    localStorage.setItem(key, JSON.stringify(files));
-    notify("代码草稿已保存到当前浏览器。");
-  };
-  let declaration: api.JsonObject | undefined;
-  try {
-    const value = parse(files[current] || "");
-    if (value && typeof value === "object" && !Array.isArray(value))
-      declaration = value;
-  } catch {
-    /* Raw editing is allowed; backend validation is final. */
-  }
-  return (
-    <>
-      <button
-        className="back"
-        onClick={() =>
-          go(
-            scope === "dataset"
-              ? "/datasets"
-              : scope === "agent"
-                ? "/agents"
-                : "/tools",
-          )
-        }
-      >
-        <ArrowLeft size={15} />
-        返回资源目录
-      </button>
-      <PageHead
-        title={`${roleName[role]}开发`}
-        description="从仓库真实 SDK 模板编辑；构建、校验与发布使用同一后端实现。"
-        actions={
-          <>
-            <Button onClick={save}>
-              <Save size={15} />
-              保存草稿
-            </Button>
-            <Button
-              disabled={blocked}
-              onClick={async () => {
-                if (blocked) return;
-                setBusy(true);
-                setError("");
-                const input = { role, files },
-                  encoded = JSON.stringify(input);
-                if (pending.current?.input !== encoded)
-                  pending.current = { input: encoded, id: api.createRequestId() };
-                const id = pending.current.id;
-                try {
-                  await api.publishPackage(input, id, true);
-                  setValidationId(id);
-                  refresh();
-                } catch (e) {
-                  setError(message(e));
-                  setValidationId(id);
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
-              构建与校验声明
-            </Button>
-            <Button
-              variant="primary"
-              disabled={blocked}
-              onClick={() => {
-                try {
-                  const name =
-                    scope === "dataset"
-                      ? "package.yaml"
-                      : scope === "agent"
-                        ? "agent.yaml"
-                        : "tools.yaml";
-                  const value = parse(files[name] || "");
-                  if (
-                    typeof value?.id !== "string" ||
-                    typeof value?.version !== "string"
-                  )
-                    throw Error("声明中需要有效的 id 和 version。");
-                  save();
-                  setDelivery({
-                    kind: scope,
-                    id: value.id,
-                    version: value.version,
-                    files: structuredClone(files),
-                  });
-                } catch (e) {
-                  setError(message(e));
-                }
-              }}
-            >
-              <Upload size={15} />
-              发布与启用
-            </Button>
-          </>
-        }
-      />
-      <Notice>
-        构建校验不执行任务。发布并启用后，可在运行页创建任务验证。
-      </Notice>
-      {error && <Notice tone="red">{error}</Notice>}
-      <div className="editor-layout">
-        <Panel className="file-tree" title="项目文件">
-          {Object.keys(files)
-            .sort()
-            .map((path) => (
-              <button
-                className={path === current ? "active" : ""}
-                key={path}
-                onClick={() => setFile(path)}
-              >
-                <FileText size={14} />
-                {path}
-              </button>
-            ))}
-          <div className="padded">
-            <input
-              aria-label="新增相对文件路径"
-              value={newFile}
-              onChange={(e) => setNewFile(e.target.value)}
-              placeholder="src/package/helper.py"
-            />
-            <Button
-              disabled={blocked}
-              onClick={() => {
-                const name = newFile.trim();
-                if (
-                  !name ||
-                  name.startsWith("/") ||
-                  name.includes("\\") ||
-                  name.split("/").some((v) => !v || v === "." || v === "..") ||
-                  name in files
-                ) {
-                  setError("请输入尚不存在的项目相对路径。");
-                  return;
-                }
-                setFiles((values) => ({ ...values, [name]: "" }));
-                setFile(name);
-                setNewFile("");
-              }}
-            >
-              添加文件
-            </Button>
-          </div>
-        </Panel>
-        <Panel className="editor-main">
-          <div className="code-head">
-            <span>{current}</span>
-            <div className="actions">
-              {current.endsWith(".yaml") && (
-                <Button
-                  onClick={() =>
-                    setView((v) => (v === "code" ? "form" : "code"))
-                  }
-                >
-                  {view === "code" ? "声明表单" : "代码视图"}
-                </Button>
-              )}
-              <Button
-                onClick={() =>
-                  download(
-                    current.split("/").pop() || "source.txt",
-                    files[current] || "",
-                  )
-                }
-              >
-                <Download size={14} />
-              </Button>
-            </div>
-          </div>
-          {view === "form" && declaration && current.endsWith(".yaml") ? (
-            <div className="padded">
-              <ConfigEditor
-                value={declaration}
-                onChange={(value) =>
-                  setFiles({ ...files, [current]: stringify(value) })
-                }
-              />
-            </div>
-          ) : (
-            <textarea
-              aria-label="组件代码编辑器"
-              className="code-editor full"
-              spellCheck={false}
-              value={files[current] || ""}
-              disabled={blocked}
-              onChange={(e) =>
-                setFiles({ ...files, [current]: e.target.value })
-              }
-            />
-          )}
-        </Panel>
-        <Panel title="职责">
-          <div className="padded">
-            <p>
-              {scope === "dataset"
-                ? "Adapter 转换数据，Environment 初始化环境，Scorer 评估结果。数据版本独立发布并绑定固定代码。"
-                : scope === "agent"
-                  ? "智能体通过 SDK 使用受管理的模型和工具接口，保留预算、取消与轨迹记录。"
-                  : "工具声明参数与配置约束，通过 SDK 上下文执行。"}
-            </p>
-            <a href="#/help">查看 SDK 手册</a>
-          </div>
-        </Panel>
-      </div>
-      {opError && (
-        <Notice tone="red">
-          {opError}
-          <Button onClick={refresh}>查询校验记录</Button>
-        </Notice>
-      )}
-      {operation && (
-        <OperationStatus operation={operation} onRefresh={refresh} />
-      )}
-      {delivery && (
-        <ResourceDelivery
-          resource={delivery}
-          onClose={() => setDelivery(undefined)}
-        />
-      )}
-    </>
   );
 }
 
@@ -613,6 +344,7 @@ export function PackagePicker({
     manifest: api.JsonObject,
   ) => void;
 }) {
+  const { identity } = useStore();
   const [id, setId] = useState(defaultId),
     [releases, setReleases] = useState<api.PackageRelease[]>([]),
     [offset, setOffset] = useState<number | undefined>(0);
@@ -655,7 +387,7 @@ export function PackagePicker({
         </div>
         {selected?.id && selected.version && (
           <p role="status" aria-live="polite">
-            已选择：<strong>{selected.id} @ {selected.version}</strong>
+            已选择：<strong title={selected.id}>{resourceName(selected.id, identity?.workspace_id)} @ {selected.version}</strong>
           </p>
         )}
         {error && <Notice tone="red">{error}</Notice>}
@@ -667,8 +399,8 @@ export function PackagePicker({
             className="package-picker-result"
             key={key}
           >
-            <code>
-              {release.id} @ {release.version}
+            <code title={release.id}>
+              {resourceName(release.id, identity?.workspace_id)} @ {release.version}
             </code>
             <Button
               variant={isSelected ? "primary" : ""}
@@ -727,13 +459,16 @@ export function PackagePicker({
 
 function PackageVersions({
   id,
+  view,
   onClose,
   onSelect,
 }: {
   id: string;
+  view: api.HubView;
   onClose: () => void;
   onSelect: (release: api.PackageRelease) => void;
 }) {
+  const { identity } = useStore();
   const [offsets, setOffsets] = useState([0]);
   const [page, setPage] = useState<api.ReleasePage>();
   const [error, setError] = useState("");
@@ -743,7 +478,7 @@ function PackageVersions({
     setPage(undefined);
     setError("");
     api
-      .listPackageReleases(id, offset, 20, controller.signal)
+      .listPackageReleases(id, offset, 20, controller.signal, view)
       .then((value) => {
         if (!controller.signal.aborted) setPage(value);
       })
@@ -751,21 +486,25 @@ function PackageVersions({
         if (!controller.signal.aborted) setError(message(e));
       });
     return () => controller.abort();
-  }, [id, offset]);
+  }, [id, offset, view]);
   return (
-    <Modal title={id + " · 代码版本"} onClose={onClose}>
+    <Modal title={resourceName(id, identity?.workspace_id) + " · 代码版本"} onClose={onClose}>
+      <details>
+        <summary>完整 ID</summary>
+        <CopyCommand command={id} label="ID" />
+      </details>
       {error && <Notice tone="red">{error}</Notice>}
       {!page && !error && <p role="status">正在读取版本…</p>}
       {page && (
         <>
           <Notice>
-            选择明确版本后查看源码、清单或启用。版本号不代表验收状态。
+            选择版本，查看对应的发布信息与源码。
           </Notice>
           {page.releases.map((release) => (
             <div key={release.version} className="table-toolbar">
               <span>{release.version}</span>
               <Button onClick={() => onSelect(release)}>
-                源码、清单与启用
+                查看版本详情
               </Button>
             </div>
           ))}

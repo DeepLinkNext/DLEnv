@@ -11,7 +11,7 @@ npm test
 npm run build
 ```
 
-`verify-resources.mjs` 检查模板与已发布库存分离、配置复制和已移除演示路径。`verify-flows.mjs` 沿用项目原 React hook／DOM 树测试方式，覆盖真实选择、后端校验、重复点击、刷新恢复、YAML 错误拒绝、发布等待 Hub、固定资源启用，以及训练请求和真实停止状态。`verify-api.mjs` 覆盖分页、身份、权限头、操作 kind、部分失败、结果游标与增量读取。
+`verify-resources.mjs` 检查模板与已发布库存分离、配置复制、已移除演示路径和网页开发模板不再打包。`verify-flows.mjs` 沿用项目原 React hook／DOM 树测试方式，覆盖开发入口移除、CLI 发布指引与源码查看保留、真实选择、后端校验、重复点击、刷新恢复、YAML 错误拒绝、发布等待 Hub、固定资源启用，以及训练请求和真实停止状态。`verify-api.mjs` 覆盖分页、身份、权限头、操作 kind、部分失败、结果游标与增量读取。
 
 这些测试使用可控 HTTP 响应；它们不是生产环境浏览器操作记录。TypeScript 和生产构建单独执行。
 

@@ -18,6 +18,20 @@ pub fn seal_plan(plan: &Value) -> Result<Value> {
 
 pub fn validate_execution_plan(plan: &Value, schema: &ContractSchema) -> Result<()> {
     schema.validate_shape("ExecutionPlan", plan)?;
+    if plan["execution_kind"] == "instance_interaction" {
+        let limits = plan
+            .get("limits")
+            .ok_or_else(|| ControlError::new("MISSING_LIMITS"))?;
+        schema.validate_shape("Limits", limits)?;
+        if u64_field(limits, "finalize_reserve_ms")? > u64_field(limits, "total_timeout_ms")? {
+            return Err(ControlError::new("INVALID_FINALIZE_RESERVE"));
+        }
+        validate_run_purpose(plan)?;
+        if seal_plan(plan)?.get("plan_digest") != plan.get("plan_digest") {
+            return Err(ControlError::new("PLAN_DIGEST_MISMATCH"));
+        }
+        return Ok(());
+    }
     if plan["resolved_dataset"]["dataset"] != plan["task"]["dataset"] {
         return Err(ControlError::new("DATASET_IDENTITY_MISMATCH"));
     }
@@ -91,6 +105,27 @@ pub fn validate_execution_plan(plan: &Value, schema: &ContractSchema) -> Result<
 
 /// Shared semantic check for the submission and resolved plan boundaries.
 pub fn validate_run_purpose(config: &Value) -> Result<()> {
+    if config.get("execution_kind").and_then(Value::as_str) == Some("instance_interaction") {
+        if string(config, "purpose")? != "trajectory_collection" {
+            return Err(ControlError::new("INSTANCE_INTERACTION_PURPOSE_INVALID"));
+        }
+        if config.get("training").is_some()
+            || config.get("dataset_package").is_some()
+            || config.get("agent").is_some()
+            || config.get("model").is_some()
+            || config.get("backend").is_some()
+            || config
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty())
+            || config.get("scoring").is_some()
+        {
+            return Err(ControlError::new(
+                "INSTANCE_INTERACTION_COMPONENTS_FORBIDDEN",
+            ));
+        }
+        return Ok(());
+    }
     if config
         .pointer("/model/max_transport_retries")
         .and_then(Value::as_u64)
@@ -139,12 +174,19 @@ pub fn validate_result_for_plan(
             return Err(ControlError::new("RESULT_IDENTITY_MISMATCH"));
         }
     }
-    if result.get("sample_id") != plan.pointer("/task/sample_id")
+    if plan["execution_kind"] == "instance_interaction" {
+        if result["execution_kind"] != "instance_interaction" {
+            return Err(ControlError::new("RESULT_EXECUTION_KIND_MISMATCH"));
+        }
+    } else if result.get("sample_id") != plan.pointer("/task/sample_id")
         || result.get("dataset") != plan.pointer("/task/dataset")
     {
         return Err(ControlError::new("RESULT_IDENTITY_MISMATCH"));
     }
-    if plan["scoring"]["enabled"] == false && result.get("score").is_some() {
+    if plan["execution_kind"] != "instance_interaction"
+        && plan["scoring"]["enabled"] == false
+        && result.get("score").is_some()
+    {
         return Err(ControlError::new("UNEXPECTED_SCORE"));
     }
     if let Some(score) = result.get("score") {
@@ -153,7 +195,9 @@ pub fn validate_result_for_plan(
             return Err(ControlError::new("RESULT_SCORER_MISMATCH"));
         }
     }
-    if string(result, "execution_status")? == "completed" {
+    if string(result, "execution_status")? == "completed"
+        && plan["execution_kind"] != "instance_interaction"
+    {
         for field in [
             "final_answer",
             "termination_reason",
@@ -164,11 +208,42 @@ pub fn validate_result_for_plan(
                 return Err(ControlError::new("INCOMPLETE_RESULT"));
             }
         }
-        if plan["scoring"]["enabled"] == true
+        if plan["execution_kind"] != "instance_interaction"
+            && plan["scoring"]["enabled"] == true
             && result.pointer("/score/status").and_then(Value::as_str) != Some("ok")
         {
             return Err(ControlError::new("MISSING_SUCCESSFUL_SCORE"));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn interaction_plan_and_result_do_not_require_dataset_identity() {
+        let schema = ContractSchema::bundled();
+        let plan = json!({
+            "episode_id":"episode-1", "run_id":"run-1", "purpose":"trajectory_collection", "seed":0,
+            "execution_kind":"instance_interaction", "attempt_id":1,
+            "limits":{"total_timeout_ms":60000,"finalize_reserve_ms":0,"max_generations":1,"max_tool_calls":0,"max_total_output_tokens":1},
+            "tools":[], "required_capabilities":[], "internet_access":false,
+            "deadline_at_ms":60000,
+            "scheduling_resources":{"cpu_cores":1,"memory_bytes":1,"process_limit":1,"disk_bytes":1},
+            "instance":{"image":"sandbox:latest","cluster_name":"dbox","ttl_seconds":60,"user":"u","project":"p","credential_ref":"c","network_policy":"restricted","session_timeout_ms":1000,"resources":{"cpu_cores":1,"memory_bytes":1,"process_limit":1,"disk_bytes":1}}
+        });
+        let plan = seal_plan(&plan).unwrap();
+        validate_execution_plan(&plan, &schema).unwrap();
+        let result = json!({
+            "run_id":"run-1", "episode_id":"episode-1", "attempt_id":1,
+            "execution_kind":"instance_interaction", "execution_status":"completed",
+            "final_answer":[], "termination_reason":"environment_terminal",
+            "finished_at_ms":10, "usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0},
+            "cleanup_status":"completed"
+        });
+        validate_result_for_plan(&result, &plan, &schema).unwrap();
+    }
 }

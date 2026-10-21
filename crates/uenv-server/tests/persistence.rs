@@ -31,6 +31,182 @@ fn fixture(name: &str) -> Value {
 }
 
 #[test]
+fn result_storage_reserves_before_grant_and_refunds_only_verified_reclamation() {
+    use sha2::Digest;
+    use uenv_common::storage::StorageAccess;
+    use uenv_server::application::trajectory_retention::prune_results;
+    use uenv_server::domain::run_management::RunManagementRepository;
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let db = temp.path().join("server.db");
+    let root = temp.path().join("files");
+    let mut server = EpisodeRepository::open(&db, 10).unwrap();
+    let batch = fixture("batch_request");
+    let plan = fixture("execution_plan");
+    let run = plan["run_id"].as_str().unwrap();
+    let id = plan["episode_id"].as_str().unwrap();
+    let policy = json!({"max_pending_runs":32,"max_queued_episodes":256,"max_running_episodes":8,"max_preparing_episodes":2,"max_upload_bytes":1024,"max_stored_bytes":4096,"max_transfers":2,"max_result_bytes":10,"result_retention_days":1});
+    server
+        .workspace_quota(&json!({"workspace_id":"space","policy":policy}))
+        .unwrap();
+    server.register_managed("run",&json!({"run_id":run,"name":"storage","purpose":"evaluation","planned_episodes":1,"dataset_package":batch["run_spec"]["dataset_package"],"datasets":[plan["task"]["dataset"]],"workspace_id":"space","submitted_by":"user"}),1).unwrap();
+    server
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let dispatch = server.dispatch(id, &worker, 1, now, 5000).unwrap();
+    let digest = format!("sha256:{:x}", sha2::Sha256::digest(b"12345678"));
+    let reference = json!({"uri":format!("uenv-file://{digest}"),"digest":digest,"size_bytes":8,"media_type":"application/octet-stream"});
+    let mut request =
+        json!({"episode_id":id,"attempt_id":1,"lease":dispatch["lease"],"artifact_ref":reference});
+    assert!(
+        server
+            .reserve_attempt_file("other-worker", &request)
+            .is_err()
+    );
+    server.reserve_attempt_file("w1", &request).unwrap();
+    server.reserve_attempt_file("w1", &request).unwrap();
+    assert_eq!(
+        server
+            .workspace_quota(&json!({"workspace_id":"space"}))
+            .unwrap()["result_charged_bytes"],
+        8
+    );
+    assert!(
+        !server
+            .attempt_file_references(id, 1)
+            .unwrap()
+            .contains(&uenv_contracts::canonical_bytes(&reference).unwrap())
+    );
+    let mut files = LocalFileStore::open(&root).unwrap();
+    let mut upload = files.begin_upload(&reference).unwrap();
+    upload.write_chunk(b"12345678").unwrap();
+    upload.finish().unwrap();
+    server.grant_attempt_file("w1", &request).unwrap();
+    let blocked = json!({"uri":"blob","digest":format!("sha256:{}","a".repeat(64)),"size_bytes":3,"media_type":"application/octet-stream"});
+    request["artifact_ref"] = blocked;
+    assert_eq!(
+        server
+            .reserve_attempt_file("w1", &request)
+            .unwrap_err()
+            .code,
+        "WORKSPACE_RESULT_STORAGE_QUOTA"
+    );
+    let protected = files.put_json(&json!(0)).unwrap();
+    request["artifact_ref"] = protected.clone();
+    server.grant_attempt_file("w1", &request).unwrap();
+    server.record_input_file(&protected).unwrap();
+    let orphan_digest = format!("sha256:{:x}", sha2::Sha256::digest(b"z"));
+    request["artifact_ref"] = json!({"uri":format!("uenv-file://{orphan_digest}"),"digest":orphan_digest,"size_bytes":1,"media_type":"application/octet-stream"});
+    server.reserve_attempt_file("w1", &request).unwrap(); // upload interrupted before durable bytes
+    let access = StorageAccess::service(&root).unwrap();
+    uenv_server::infrastructure::storage_binding::bind_server(
+        &access,
+        &server.storage_identity().unwrap(),
+    )
+    .unwrap();
+    assert!(prune_results(&server, &root, now + 90_000_000, false).is_err());
+    drop(access);
+    drop(files);
+    assert_eq!(
+        prune_results(&server, &root, now + 90_000_000, false)
+            .unwrap_err()
+            .code,
+        "UNRELEASED_ATTEMPTS_BLOCK_MAINTENANCE"
+    );
+    let result = json!({"run_id":run,"episode_id":id,"attempt_id":1,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now+10,"final_answer":[{"kind":"artifact","artifact":reference}],"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+    server
+        .accept_result(
+            &json!({"lease":dispatch["lease"],"result":result}),
+            &schema,
+            now + 10,
+        )
+        .unwrap();
+    let expires = server.result_files_expires_at(id, 1).unwrap().unwrap();
+    drop(server);
+    let server = EpisodeRepository::open(&db, 10).unwrap();
+    let app = uenv_server::application::episode_service::EpisodeApplication::new(
+        std::sync::Arc::new(schema),
+        Default::default(),
+        Default::default(),
+        vec![],
+        server,
+        root.clone(),
+    )
+    .unwrap();
+    let query = json!({"episode_id":id,"attempt_id":1,"artifact_ref":reference});
+    let mut bytes = Vec::new();
+    app.open_result_file_at(&query, expires - 1)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"12345678");
+    match app.open_result_file_at(&query, expires) {
+        Err(error) => assert_eq!(error.code, "RESULT_FILES_EXPIRED"),
+        Ok(_) => panic!("expired file was downloadable"),
+    }
+    drop(app);
+    let server = EpisodeRepository::open(&db, 10).unwrap();
+    assert_eq!(
+        prune_results(&server, &root, expires - 1, false).unwrap()["candidate_files"],
+        0
+    );
+    assert_eq!(
+        prune_results(&server, &root, expires, false).unwrap()["candidate_bytes"],
+        9
+    );
+    let hex = reference["digest"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("sha256:")
+        .unwrap();
+    let object = root.join("objects").join(&hex[..2]).join(hex);
+    std::fs::write(&object, b"corrupted").unwrap();
+    assert!(prune_results(&server, &root, expires, true).is_err());
+    let mut server = server;
+    assert!(
+        server
+            .workspace_quota(&json!({"workspace_id":"space"}))
+            .unwrap()["result_charged_bytes"]
+            .as_u64()
+            .unwrap()
+            >= 9
+    );
+    std::fs::write(&object, b"12345678").unwrap();
+    assert_eq!(
+        prune_results(&server, &root, expires, true).unwrap()["removed_files"],
+        1
+    );
+    assert_eq!(
+        prune_results(&server, &root, expires, true).unwrap()["removed_files"],
+        0
+    );
+    assert_eq!(server.attempt_result(id, 1).unwrap(), result);
+    assert_eq!(
+        server
+            .result_events(&json!({"run_id":run,"limit":10}))
+            .unwrap()[0]["files_expires_at_ms"],
+        expires
+    );
+    let mut server = server;
+    assert_eq!(
+        server
+            .workspace_quota(&json!({"workspace_id":"space"}))
+            .unwrap()["result_charged_bytes"],
+        1
+    );
+    request["artifact_ref"] = reference;
+    assert_eq!(
+        server
+            .reserve_attempt_file("w1", &request)
+            .unwrap_err()
+            .code,
+        "RESULT_FILE_RECLAIMED"
+    );
+}
+
+#[test]
 fn full_validation_rejects_nested_wrong_types_and_unknown_business_fields() {
     let schema = schema();
     let batch = fixture("batch_request");
@@ -41,6 +217,26 @@ fn full_validation_rejects_nested_wrong_types_and_unknown_business_fields() {
     invalid = batch;
     invalid["episodes"][0]["task"]["input"]["data"]["hidden_override"] = json!(true);
     assert!(schema.validate("BatchRequest", &invalid).is_err());
+}
+
+#[test]
+fn resource_sample_contract_accepts_only_positive_memory_peaks() {
+    let schema = schema();
+    schema
+        .validate(
+            "ResourceSample",
+            &json!({"duration_ms":20,"memory_peak_bytes":4096,"oom_killed":false}),
+        )
+        .unwrap();
+    assert!(
+        schema
+            .validate(
+                "ResourceSample",
+                &json!({"duration_ms":20,"memory_peak_bytes":0,"oom_killed":false})
+            )
+            .is_err()
+    );
+    assert!(schema.validate("ResourceSample", &json!({"duration_ms":20,"memory_peak_bytes":4096,"oom_killed":false,"profile_key":"untrusted"})).is_err());
 }
 
 #[test]
@@ -60,7 +256,8 @@ fn result_identity_checks_dataset_scope_and_separate_executions() {
         wrong["dataset"][field] = json!("other");
         assert_eq!(
             uenv_common::validation::validate_result_for_plan(&wrong, &plan, &schema)
-                .unwrap_err().code,
+                .unwrap_err()
+                .code,
             "RESULT_IDENTITY_MISMATCH"
         );
     }
@@ -69,7 +266,8 @@ fn result_identity_checks_dataset_scope_and_separate_executions() {
         wrong[field] = json!("other");
         assert_eq!(
             uenv_common::validation::validate_result_for_plan(&wrong, &plan, &schema)
-                .unwrap_err().code,
+                .unwrap_err()
+                .code,
             "RESULT_IDENTITY_MISMATCH"
         );
     }
@@ -132,6 +330,187 @@ fn result_transaction_uses_stored_retry_and_fences_delayed_first_attempt() {
     assert!(server.accept_result(&changed, &schema, now + 9000).is_err());
     assert!(server.is_report_accepted(&changed).is_err());
     assert!(server.results(run).unwrap().is_empty());
+}
+
+#[test]
+fn model_permits_enforce_a_shared_hard_cap_and_survive_repository_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("model-permits.db");
+    let schema = schema();
+    let batch = fixture("batch_request");
+    let mut plan = fixture("execution_plan");
+    plan["model"]["model_service_id"] = json!("shared-models");
+    plan = uenv_common::validation::seal_plan(&plan).unwrap();
+    let episode_id = plan["episode_id"].as_str().unwrap().to_owned();
+    let mut repository = EpisodeRepository::open(&path, 10).unwrap();
+    repository
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 10_000;
+    let dispatch = repository
+        .dispatch(&episode_id, &worker, 1, now, 5_000)
+        .unwrap();
+    let request = |request_id: &str| {
+        json!({
+            "service_id":"shared-models", "episode_id":episode_id, "attempt_id":1,
+            "lease":dispatch["lease"], "request_id":request_id, "request_timeout_ms":1_000
+        })
+    };
+    let mut exceeds_lease = request("too-long");
+    exceeds_lease["request_timeout_ms"] = json!(5_001);
+    assert_eq!(
+        repository
+            .acquire_model_permit("w1", &exceeds_lease, 4, now)
+            .unwrap_err()
+            .code,
+        "MODEL_REQUEST_TIMEOUT_EXCEEDS_LEASE"
+    );
+
+    // Separate SQLite connections race for one slot; the IMMEDIATE transaction
+    // must admit exactly one request across both connections.
+    let requests = [request("generation-a"), request("generation-b")];
+    let results = std::thread::scope(|scope| {
+        requests
+            .iter()
+            .map(|value| {
+                let path = path.clone();
+                let value = value.clone();
+                scope.spawn(move || {
+                    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+                    repo.acquire_model_permit("w1", &value, 4, now).unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|join| join.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| result["granted"] == true)
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| result["granted"] == false)
+            .count(),
+        1
+    );
+    let granted_request = if results[0]["granted"] == true {
+        &requests[0]
+    } else {
+        &requests[1]
+    };
+    let repeated = repository
+        .acquire_model_permit("w1", granted_request, 4, now + 1)
+        .unwrap();
+    assert_eq!(repeated["granted"], true);
+    assert_eq!(
+        repeated["permit_id"],
+        results
+            .iter()
+            .find(|value| value["granted"] == true)
+            .unwrap()["permit_id"]
+    );
+    assert_eq!(
+        repository
+            .acquire_model_permit("other-worker", granted_request, 4, now + 2)
+            .unwrap_err()
+            .code,
+        "MODEL_PERMIT_OWNERSHIP_MISMATCH"
+    );
+    drop(repository);
+
+    let mut reopened = EpisodeRepository::open(&path, 10).unwrap();
+    let denied = reopened
+        .acquire_model_permit("w1", &request("generation-c"), 4, now + 3)
+        .unwrap();
+    assert_eq!(denied["granted"], false);
+    let release = json!({
+        "service_id":"shared-models", "episode_id":episode_id, "attempt_id":1,
+        "lease":dispatch["lease"], "request_id":granted_request["request_id"],
+        "permit_id":repeated["permit_id"], "outcome":"known_rejected",
+        "capacity_signal":"rate_limited", "retry_after_ms":1_000
+    });
+    assert!(
+        reopened
+            .release_model_permit("w1", &release, 4, now + 4)
+            .unwrap()
+    );
+    assert!(
+        !reopened
+            .release_model_permit("w1", &release, 4, now + 5)
+            .unwrap()
+    );
+    let cooling = reopened
+        .acquire_model_permit("w1", &request("generation-c"), 4, now + 6)
+        .unwrap();
+    assert_eq!(cooling["granted"], false);
+    assert!(cooling["retry_after_ms"].as_u64().unwrap() >= 998);
+    let release_for = |value: &Value, permit_id: &Value| {
+        json!({
+            "service_id":"shared-models", "episode_id":episode_id, "attempt_id":1,
+            "lease":dispatch["lease"], "request_id":value["request_id"],
+            "permit_id":permit_id, "outcome":"completed"
+        })
+    };
+    let first_after_cooldown = request("generation-c");
+    let mut granted = reopened
+        .acquire_model_permit("w1", &first_after_cooldown, 4, now + 1_005)
+        .unwrap();
+    assert_eq!(granted["granted"], true);
+    reopened
+        .release_model_permit(
+            "w1",
+            &release_for(&first_after_cooldown, &granted["permit_id"]),
+            4,
+            now + 1_006,
+        )
+        .unwrap();
+    for index in 0..9 {
+        let value = request(&format!("healthy-{index}"));
+        granted = reopened
+            .acquire_model_permit("w1", &value, 4, now + 1_010 + index * 2)
+            .unwrap();
+        assert_eq!(granted["granted"], true);
+        reopened
+            .release_model_permit(
+                "w1",
+                &release_for(&value, &granted["permit_id"]),
+                4,
+                now + 1_011 + index * 2,
+            )
+            .unwrap();
+    }
+    let parallel_a = request("parallel-a");
+    let parallel_b = request("parallel-b");
+    let first_parallel = reopened
+        .acquire_model_permit("w1", &parallel_a, 4, now + 1_100)
+        .unwrap();
+    let second_parallel = reopened
+        .acquire_model_permit("w1", &parallel_b, 4, now + 1_100)
+        .unwrap();
+    assert_eq!(first_parallel["granted"], true);
+    assert_eq!(second_parallel["granted"], true);
+    let reduced = json!({
+        "service_id":"shared-models", "episode_id":episode_id, "attempt_id":1,
+        "lease":dispatch["lease"], "request_id":parallel_a["request_id"],
+        "permit_id":first_parallel["permit_id"], "outcome":"known_rejected",
+        "capacity_signal":"rate_limited", "retry_after_ms":10
+    });
+    reopened
+        .release_model_permit("w1", &reduced, 4, now + 1_101)
+        .unwrap();
+    assert_eq!(
+        reopened
+            .acquire_model_permit("w1", &request("after-reduction"), 4, now + 1_102)
+            .unwrap()["granted"],
+        false
+    );
 }
 
 #[test]
@@ -203,7 +582,10 @@ fn queued_timeout_is_terminal_once_without_fake_execution() {
     assert!(rows[0]["result"].get("trajectory_ref").is_none());
     schema.validate("ResultEvent", &rows[0]).unwrap();
     let status = server.run_status(plan["run_id"].as_str().unwrap()).unwrap();
-    assert_eq!(status["counts"], json!([{"state":"timeout","episode_count":1}]));
+    assert_eq!(
+        status["counts"],
+        json!([{"state":"timeout","episode_count":1}])
+    );
     let wire: uenv_contracts::protocol::RunStatus =
         uenv_contracts::wire::from_json("RunStatus", &status, &schema).unwrap();
     assert_eq!(wire.counts[0].state.as_deref(), Some("timeout"));
@@ -212,13 +594,26 @@ fn queued_timeout_is_terminal_once_without_fake_execution() {
 #[test]
 fn run_status_accepts_every_scheduler_state_and_rejects_unknown_states() {
     let schema = schema();
-    let states = ["queued", "dispatched", "cancel_requested", "completed", "failed", "cancelled", "timeout"];
-    let counts: Vec<Value> = states.iter().map(|state| json!({"state":state,"episode_count":1})).collect();
+    let states = [
+        "queued",
+        "dispatched",
+        "cancel_requested",
+        "completed",
+        "failed",
+        "cancelled",
+        "timeout",
+    ];
+    let counts: Vec<Value> = states
+        .iter()
+        .map(|state| json!({"state":state,"episode_count":1}))
+        .collect();
     let mut status = json!({"run_id":"mixed-run","cancellation_requested":false,"counts":counts});
     let wire: uenv_contracts::protocol::RunStatus =
         uenv_contracts::wire::from_json("RunStatus", &status, &schema).unwrap();
     assert_eq!(wire.counts.len(), 7);
-    schema.validate("RunListResponse", &json!({"runs":[status.clone()]})).unwrap();
+    schema
+        .validate("RunListResponse", &json!({"runs":[status.clone()]}))
+        .unwrap();
     status["counts"][0]["state"] = json!("unknown");
     assert!(schema.validate("RunStatus", &status).is_err());
 }
@@ -418,5 +813,8 @@ fn run_spec_reads_original_configuration_and_survives_reopen() {
     let actual = server.run_spec(run_id).unwrap();
     schema.validate("RunSpec", &actual).unwrap();
     assert_eq!(actual, batch["run_spec"]);
-    assert_eq!(server.run_spec("missing").unwrap_err().code, "RUN_NOT_FOUND");
+    assert_eq!(
+        server.run_spec("missing").unwrap_err().code,
+        "RUN_NOT_FOUND"
+    );
 }

@@ -169,6 +169,43 @@ pub fn fits(capacity: &Value, allocations: &[Value]) -> Result<bool> {
     )
 }
 
+/// Apply a conservative host-availability cap to dimensions with a trustworthy
+/// heartbeat signal. Known reservations are added back because they are also
+/// charged below by `fits`; the cap can therefore reflect external host usage
+/// without double-counting this Server's leases. Missing dimensions retain the
+/// registered capacity. CPU and process capacity intentionally remain static.
+pub fn clamp_to_available(
+    registered: &Value,
+    available: Option<&Value>,
+    reservations: &[Value],
+) -> Result<Value> {
+    let Some(available) = available else {
+        return Ok(registered.clone());
+    };
+    let mut capacity = registered.clone();
+    for field in ["memory_bytes", "disk_bytes"] {
+        let Some(reported) = available.get(field).and_then(Value::as_u64) else {
+            continue;
+        };
+        let reserved = reservations.iter().try_fold(0u64, |total, item| {
+            total
+                .checked_add(
+                    item.get(field)
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| ControlError::new("INVALID_RESOURCE_REQUIREMENT"))?,
+                )
+                .ok_or_else(|| ControlError::new("RESOURCE_OVERFLOW"))
+        })?;
+        let registered_limit = registered
+            .get(field)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ControlError::new("INVALID_RESOURCE_CAPACITY"))?;
+        capacity[field] =
+            serde_json::json!(registered_limit.min(reported.saturating_add(reserved)));
+    }
+    Ok(capacity)
+}
+
 pub fn dominant_utilization(
     capacity: &Value,
     allocations: &[Value],
@@ -312,4 +349,54 @@ pub fn compatible(worker: &Value, plan: &Value) -> bool {
             .map(|t| &t["implementation"]),
     )
     .all(|v| components.contains(v))
+}
+
+#[cfg(test)]
+mod available_capacity_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn clamp_adds_known_reservations_back_and_preserves_untrusted_dimensions() {
+        let registered =
+            json!({"cpu_cores":8,"memory_bytes":1000,"disk_bytes":2000,"process_limit":64});
+        let available = json!({"memory_bytes":100,"disk_bytes":250});
+        let reservations =
+            [json!({"memory_bytes":200,"disk_bytes":300,"cpu_cores":2,"process_limit":8})];
+        let clamped = clamp_to_available(&registered, Some(&available), &reservations).unwrap();
+        assert_eq!(
+            clamped,
+            json!({"cpu_cores":8,"memory_bytes":300,"disk_bytes":550,"process_limit":64})
+        );
+        assert!(
+            fits(
+                &clamped,
+                &[json!({"cpu_cores":7,"memory_bytes":300,"disk_bytes":550,"process_limit":64})]
+            )
+            .unwrap()
+        );
+        assert!(
+            !fits(
+                &clamped,
+                &[json!({"cpu_cores":9,"memory_bytes":300,"disk_bytes":550,"process_limit":64})]
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn clamp_is_bounded_by_registration_and_missing_signal_is_noop() {
+        let registered =
+            json!({"cpu_cores":8,"memory_bytes":1000,"disk_bytes":2000,"process_limit":64});
+        assert_eq!(
+            clamp_to_available(&registered, None, &[]).unwrap(),
+            registered
+        );
+        let available =
+            json!({"memory_bytes":5000,"disk_bytes":5000,"cpu_cores":0.1,"process_limit":1});
+        assert_eq!(
+            clamp_to_available(&registered, Some(&available), &[]).unwrap(),
+            registered
+        );
+    }
 }

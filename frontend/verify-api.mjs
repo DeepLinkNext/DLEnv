@@ -48,6 +48,22 @@ function reply(data, status = 200, type = "application/json; charset=utf-8") {
 const tests = [];
 const test = (name, action) => tests.push({ name, action });
 
+test("training validation is authenticated, read-only and checks its receipt", async () => {
+  api.setManagementToken("personal-test-token");
+  const body = {run:{purpose:"training"},trainer:{uenv:{validation_run:{purpose:"training"}}},mode:"sync"};
+  reply({valid:true});
+  await api.validateTraining(body);
+  assert.equal(calls[0].url, "/api/trainings/validate");
+  assert.equal(calls[0].options.headers.Authorization, "Bearer personal-test-token");
+  assert.equal(calls[0].options.headers["Idempotency-Key"], undefined);
+  assert.deepEqual(JSON.parse(calls[0].options.body), body);
+  reply({valid:false});
+  await assert.rejects(api.validateTraining(body));
+  reply({error:"TRAIN_VALIDATION_OVERLAP"},400);
+  await assert.rejects(api.validateTraining(body), error => error.message.includes("重叠"));
+  api.setManagementToken("");
+});
+
 test("dataset queries encode identifiers and preserve the server cursor", async () => {
   reply({ datasets: [{ dataset, sample_count: 5 }], next_offset: 3 });
   const signal = new AbortController().signal;
@@ -312,6 +328,10 @@ test("run lists and details validate real identities and paginate without guessi
     api.getRunConfiguration(runStatus.run_id),
     (error) => error.status === 502,
   );
+  reply({run_spec:{run_id:runStatus.run_id},can_cancel:false});
+  assert.equal((await api.getRunConfiguration(runStatus.run_id)).can_cancel,false);
+  reply({run_spec:{run_id:runStatus.run_id},can_cancel:"true"});
+  await assert.rejects(api.getRunConfiguration(runStatus.run_id),error=>error.status===502);
 });
 test("submission sends the same idempotency key and full original public configuration once", async () => {
   const run = { purpose: "evaluation", dataset };
@@ -780,6 +800,56 @@ test("training never echoes private or proxy error payloads", async () => {
   await assert.rejects(api.createTraining({},"request-private"), error => error.status===400 && !error.message.includes("PRIVATE_MODEL_PAYLOAD_SECRET"));
   reply("<html>PRIVATE_PROXY_PAYLOAD</html>",400,"text/html");
   await assert.rejects(api.createTraining({},"request-proxy"), error => !error.message.includes("PRIVATE_PROXY_PAYLOAD"));
+});
+
+test("platform identity is validated and credentials stay in the request header", async () => {
+  api.setManagementToken("personal-secret");
+  reply({user_id:"alice",user_name:"Alice",workspace_id:"team",workspace_name:"Research",role:"member",personal:false,token_id:"one",expires_at:123456789});
+  assert.equal((await api.getIdentity()).workspace_id, "team");
+  assert.equal(calls[0].options.headers.Authorization, "Bearer personal-secret");
+  assert.equal(calls[0].options.body, undefined);
+  reply({user_id:"alice",user_name:"Alice",workspace_id:"team",workspace_name:"Research",role:"operator",personal:false,token_id:"one",expires_at:123456789});
+  await assert.rejects(api.getIdentity());
+  api.setManagementToken("");
+});
+test("platform logout requires confirmed revocation", async () => {
+  reply({revoked:true});
+  await api.revokeSession();
+  assert.equal(calls[0].url, "/api/session/revoke");
+  assert.equal(calls[0].options.body, "{}");
+  reply({revoked:false});
+  await assert.rejects(api.revokeSession());
+});
+test("invalid platform credentials are distinguished from insufficient permissions", async () => {
+  reply({}, 401);
+  await assert.rejects(api.getIdentity(), error => error.status === 401 && error.message.includes("登录"));
+  reply({}, 403);
+  await assert.rejects(api.getIdentity(), error => error.status === 403 && error.message.includes("无权"));
+});
+
+test("Hub view is carried to original catalog and version routes", async () => {
+  for (const [call, page] of [
+    [() => api.listDatasetCatalog("", 0, undefined, "public"), {datasets:[]}],
+    [() => api.listDatasetVersions("data", 0, undefined, "mine"), {versions:[]}],
+    [() => api.packageCatalog("agent", "", 0, 20, undefined, "public"), {packages:[]}],
+    [() => api.listPackageReleases("agent", 0, 20, undefined, "mine"), {releases:[]}],
+  ]) {
+    reply(page); await call();
+    assert.match(calls[0].url, /view=(public|mine)/);
+  }
+});
+
+test("storage quota requires measured usage and preserves failures", async () => {
+  const value = {result_charged_bytes:7,policy:{max_result_bytes:100,max_image_bytes:200,result_retention_days:30,image_retention_days:7},image_storage:{charged_bytes:11,reserved_images:1,expired_images:0}};
+  reply(value);
+  assert.equal((await api.getStorageQuota()).imageBytes,11);
+  assert.equal(calls[0].url,"/api/quota");
+  reply({...value,image_storage:{...value.image_storage,charged_bytes:-1}});
+  await assert.rejects(api.getStorageQuota());
+  reply({...value,result_charged_bytes:undefined});
+  await assert.rejects(api.getStorageQuota());
+  reply({},503);
+  await assert.rejects(api.getStorageQuota());
 });
 
 for (const { name, action } of tests) {

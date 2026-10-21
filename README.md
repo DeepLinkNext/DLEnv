@@ -13,6 +13,7 @@
 | tests/ | 现行单元、集成测试和固定测试语料 |
 | docs/ | 现行说明与生成的字段字典 |
 | deploy/ | 部署配置、服务模板、安装器和离线角色环境准备 |
+| training-config/ | 可直接编辑的 VeRL 同步与全异步训练配置，发行包同时提供 |
 | scripts/ | 发行构建、开发环境更新和压测工具 |
 
 ## 构建
@@ -20,7 +21,7 @@
 使用 rust-toolchain.toml 指定的 Rust 和 Python 3.12。先安装 scripts/requirements-runtime.txt 约束下的 SDK、Bridge 与 Worker Python 依赖。
 从源码安装三个 Python 包：
 
-    python -m pip install --no-build-isolation -e 'python/uenv_sdk[build,grpc]' -e python/uenv_worker -e 'python/uenv_bridge[training,web]'
+    python -m pip install --no-build-isolation -e 'python/uenv_sdk[build,grpc]' -e python/uenv_worker -e 'python/uenv_bridge'
     python -m pip install -r contracts/tools/requirements-contracts.txt -r deploy/installer/requirements-deployment.txt
     make contracts
     make build

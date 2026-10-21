@@ -26,10 +26,18 @@ def package():
 
 def registry():
     registry = SchemaRegistry.bundled()
-    for path in (ROOT / "tests/fixtures/contracts/packages/gsm8k/schemas").glob(
+    for path in (ROOT / "tests/fixtures/contracts/packages/gsm8k-current/schemas").glob(
         "*.json"
     ):
         registry.register(json.loads(path.read_text()))
+    registry.register(
+        json.loads(
+            (
+                ROOT
+                / "tests/fixtures/contracts/packages/plain_agent/schemas/PlainAgentConfig.schema.json"
+            ).read_text()
+        )
+    )
     return registry
 
 

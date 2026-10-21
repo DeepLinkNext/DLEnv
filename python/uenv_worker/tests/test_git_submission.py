@@ -5,6 +5,18 @@ from uenv.sdk.workspace import export_git_patch
 from uenv.worker.session import SandboxSession
 
 class GitSubmissionTests(unittest.TestCase):
+    def test_file_limit_crosses_finalization_as_a_typed_failure_without_truncation(self):
+        from unittest.mock import Mock
+        from uenv.sdk.errors import RpcError
+        workspace = Mock(root=Path("/workspace"))
+        workspace.run.return_value = {"exit_code": 0, "stdout": b"", "stderr": b""}
+        workspace.export_file.side_effect = ValueError("WORKSPACE_FILE_LIMIT")
+        with self.assertRaises(RpcError) as failure:
+            export_git_patch(workspace, cwd="repo", include_untracked=True)
+        self.assertEqual(failure.exception.code, "WORKSPACE_FILE_LIMIT")
+        self.assertEqual(workspace.export_file.call_count, 1)
+        self.assertEqual(workspace.run.call_args.args[0][0:3], ["rm", "-f", "--"])
+
     def test_exact_large_patch_new_file_commit_and_binary(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory); repo=root/"repo"; repo.mkdir()

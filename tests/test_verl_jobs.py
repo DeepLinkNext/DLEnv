@@ -1,6 +1,7 @@
 """CPU-only contract tests for Ray submission identity and native VeRL outputs."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 from uenv.bridge.integrations.verl import jobs
+from uenv.bridge.integrations.verl.configuration import export_templates, launch_request
 from uenv.bridge.result_export import training_results, training_run_ids
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +44,19 @@ class VeRLJobsTests(unittest.TestCase):
         self.factory = Mock(return_value=self.client)
         self.prepare = Mock(side_effect=self.prepare_files)
 
+    def test_sync_partial_batch_setting_preserves_boolean_contract(self):
+        self.assertIs(self.body['trainer']['data']['drop_last'], True)
+        for value in (True, False):
+            body = deepcopy(self.body)
+            body['trainer']['data']['drop_last'] = value
+            self.assertIs(jobs.validate_config(self.settings, body)['data']['drop_last'], value)
+        for value in (0, 1, 'false', None, {}, []):
+            body = deepcopy(self.body)
+            body['trainer']['data']['drop_last'] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'INVALID_TRAINING_SETTING_TYPE'):
+                jobs.validate_config(self.settings, body)
+        self.client.submit_job.assert_not_called()
+
     def prepare_files(self, run, destination, *, config):
         self.assertEqual(yaml.safe_load(Path(run).read_text())['purpose'], 'training')
         self.assertEqual(yaml.safe_load(Path(config).read_text()), {'server': 'http://server', 'hub': 'http://hub'})
@@ -59,6 +74,65 @@ class VeRLJobsTests(unittest.TestCase):
         body['validation_run']['dataset']['split'] = 'test'
         body['trainer']['data']['val_files'] = ['./validation-input/samples.jsonl']
         return body
+
+    def test_shipped_trainer_files_are_accepted_without_export(self):
+        for mode in ('sync', 'async'):
+            body = self.hub_validation_body()
+            body['mode'] = mode
+            body['trainer'] = yaml.safe_load((ROOT / 'training-config' / f'verl_{mode}.yaml').read_text())
+            body['trainer']['actor_rollout_ref']['model']['path'] = body['run']['model']['model_id']
+            result = jobs.validate_config(self.settings, body)
+            self.assertTrue(Path(result['actor_rollout_ref']['rollout']['agent']['agent_loop_config_path']).is_file())
+        self.client.submit_job.assert_not_called()
+
+    def test_two_yaml_validation_uses_existing_held_out_preparation(self):
+        self.body = self.hub_validation_body()
+        validation = self.body.pop("validation_run")
+        self.body["trainer"]["uenv"]["validation_run"] = validation
+        before = deepcopy(self.body)
+        cfg = jobs.validate_config(self.settings, self.body)
+        self.assertNotIn("validation_run", cfg["uenv"])
+        self.assertEqual(self.body, before)
+        def prepare(run, destination, *, config):
+            doc = yaml.safe_load(Path(run).read_text())
+            destination.mkdir()
+            (destination / "samples.jsonl").write_text(json.dumps({
+                "task": {"dataset": doc["dataset"], "sample_id": doc["dataset"]["split"]}}) + "\n")
+            (destination / "train.yaml").write_text(yaml.safe_dump(doc))
+        self.prepare.side_effect = prepare
+        self.create()
+        self.assertEqual(self.prepare.call_count, 2)
+        self.client.submit_job.assert_called_once()
+        request = launch_request(self.body["run"], self.body["trainer"])
+        self.assertEqual(request["validation_run"], validation)
+        self.assertNotIn("validation_run", request["trainer"]["uenv"])
+
+    def test_two_yaml_validation_conflicts_and_overlap_are_rejected(self):
+        body = self.hub_validation_body()
+        body["trainer"]["uenv"]["validation_run"] = deepcopy(body["run"])
+        with self.assertRaisesRegex(ValueError, "VALIDATION_RUN_CONFLICT"):
+            jobs.validate_config(self.settings, body)
+        del body["validation_run"]
+        with self.assertRaisesRegex(ValueError, "TRAIN_VALIDATION_OVERLAP"):
+            jobs.validate_config(self.settings, body)
+        self.client.submit_job.assert_not_called()
+
+    def test_exported_recipes_use_operator_package_for_both_modes(self):
+        out = export_templates(self.root / 'export')
+        for mode in ('sync', 'async'):
+            body = self.hub_validation_body()
+            body['mode'] = mode
+            body['trainer'] = yaml.safe_load((out / f'verl_{mode}.yaml').read_text())
+            body['trainer']['actor_rollout_ref']['model']['path'] = body['run']['model']['model_id']
+            agent = body['trainer']['actor_rollout_ref']['rollout']['agent']
+            expected = jobs.template(self.settings, mode)['actor_rollout_ref']['rollout']['agent']['agent_loop_config_path']
+            for submitted in (agent['agent_loop_config_path'], '/other/python/agent-loop.yaml',
+                              './agent-loop.yaml', None, '${oc.env:UNTRUSTED}'):
+                agent['agent_loop_config_path'] = submitted
+                cfg = jobs.validate_config(self.settings, body)
+                self.assertEqual(cfg['actor_rollout_ref']['rollout']['agent']['agent_loop_config_path'], expected)
+                self.assertEqual(agent['agent_loop_config_path'], submitted)
+        self.client.submit_job.assert_not_called()
 
     def test_integral_json_numbers_preserve_floating_recipe_semantics(self):
         body = self.hub_validation_body()
@@ -156,10 +230,37 @@ class VeRLJobsTests(unittest.TestCase):
         self.assertEqual(cfg['data']['val_files'], [str(root / 'validation/samples.jsonl')])
         self.assertEqual(json.loads((root / 'validation/partition-audit.json').read_text())['overlap'], 0)
         self.assertEqual(cfg['trainer']['logger'], ['console', 'file'])
+        loop = Path(cfg['actor_rollout_ref']['rollout']['agent']['agent_loop_config_path'])
+        self.assertTrue(loop.is_file())
+        self.assertFalse((root / 'agent-loop.yaml').exists())
         self.assertEqual(cfg['uenv']['output_dir'], str(root / 'runs'))
         self.assertEqual(kwargs['runtime_env']['env_vars']['VERL_FILE_LOGGER_PATH'], str(root / 'metrics.jsonl'))
         self.assertEqual(shlex.split(kwargs['runtime_env']['py_executable']), [self.settings['python']])
         self.assertEqual(set(kwargs['runtime_env']), {'py_executable', 'env_vars'})
+
+    def test_training_transport_paths_reach_ray_without_unrelated_secrets(self):
+        with patch.dict(os.environ, {'UENV_SERVICE_AUTH_FILE': '/private/services.json',
+                                     'UENV_CA_CERT': '/private/ca.crt', 'MODEL_API_KEY': 'private'}):
+            self.create()
+        env = self.client.submit_job.call_args.kwargs['runtime_env']['env_vars']
+        self.assertEqual(env['UENV_SERVICE_AUTH_FILE'], '/private/services.json')
+        self.assertEqual(env['UENV_CA_CERT'], '/private/ca.crt')
+        self.assertNotIn('MODEL_API_KEY', env)
+
+    def test_ray_worker_does_not_inherit_node_pythonpath(self):
+        shadow = self.root / 'old-node-packages'
+        shadow.mkdir()
+        (shadow / 'json.py').write_text("raise RuntimeError('stale node package')\n")
+        inherited = dict(os.environ, PYTHONPATH=str(shadow))
+        with patch.dict(os.environ, inherited, clear=True):
+            self.create()
+        kwargs = self.client.submit_job.call_args.kwargs
+        command = [self.settings['python'], '-c', 'import json; print(json.dumps(True))']
+        stale = subprocess.run(command, env=inherited, cwd=self.root, capture_output=True, text=True)
+        self.assertNotEqual(stale.returncode, 0)
+        actual = subprocess.run(command, env={**inherited, **kwargs['runtime_env']['env_vars']},
+                                cwd=self.root, capture_output=True, text=True, check=True)
+        self.assertEqual(actual.stdout.strip(), 'true')
 
     def test_ray_worker_uses_operator_python_with_spaces_and_shell_characters(self):
         interpreter = self.root / "operator python's environment" / 'python'

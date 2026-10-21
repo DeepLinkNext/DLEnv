@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -89,6 +90,105 @@ def make_role_runtime_readable(rootfs, runtime, library):
                 path.chmod((mode | 0o444) & ~0o022)
 
 
+def _rooted_library(rootfs, path):
+    """Resolve image symlinks inside the administrator's rootfs, never the host."""
+    pending = list(PurePosixPath(path).parts)
+    resolved = rootfs
+    links = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("/", "."):
+            continue
+        if part == "..":
+            resolved = resolved.parent
+            if not resolved.is_relative_to(rootfs):
+                raise ValueError("System library escapes platform rootfs")
+            continue
+        resolved /= part
+        if resolved.is_symlink():
+            links += 1
+            if links > 40:
+                raise ValueError("System library symlink loop")
+            target = PurePosixPath(os.readlink(resolved))
+            resolved = rootfs if target.is_absolute() else resolved.parent
+            pending = list(target.parts) + pending
+    if not resolved.is_file():
+        raise ValueError("System library missing from platform rootfs: " + str(path))
+    return resolved
+
+
+def bundle_system_runtime(rootfs, runtime, library):
+    """Keep the role interpreter and native dependencies independent of task libc.
+
+    Only administrator-prepared platform libraries are copied. The loader's
+    search path applies to this Python process, not to task shell commands.
+    --argv0 keeps sys.executable on the launcher for nested Python invocations.
+    """
+    python = runtime / "bin/python3"
+    executable = python.resolve(strict=True)
+    headers = subprocess.check_output(["readelf", "-l", str(executable)], text=True)
+    match = re.search(r"Requesting program interpreter: ([^\]]+)\]", headers)
+    if not match:
+        raise ValueError("Role Python requires a supported ELF dynamic interpreter")
+    interpreter = match[1]
+    system = runtime / "lib/uenv-system"
+    system.mkdir()
+    shutil.copy2(_rooted_library(rootfs, interpreter), system / "loader")
+    directories = [rootfs / "lib", rootfs / "lib64", rootfs / "usr/lib", rootfs / "usr/lib64"]
+    directories += [p for d in directories[:1] + directories[2:3] if d.is_dir()
+                    for p in d.glob("*-linux-gnu") if p.is_dir()]
+    # Wheels retain their bundled dependency libraries and RPATHs. Resolve only
+    # missing SONAMEs against the selected platform, including their closure.
+    binaries = [executable, *runtime.glob("lib/**/*.so*"), *library.glob("**/*.so*")]
+    bundled = {p.name for p in binaries if p.is_file()}
+    copied = {}
+    inspected = set()
+    while binaries:
+        binary = binaries.pop()
+        if not binary.is_file() or binary in inspected:
+            continue
+        inspected.add(binary)
+        with binary.open("rb") as source:
+            if source.read(4) != b"\x7fELF":
+                continue
+        dynamic = subprocess.check_output(["readelf", "-d", str(binary)], text=True)
+        for name in re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic):
+            if name.startswith("$ORIGIN/"):
+                dependency = (binary.parent / name[len("$ORIGIN/"):]).resolve(strict=True)
+                if not dependency.is_file() or not any(dependency.is_relative_to(p) for p in (runtime, library)):
+                    raise ValueError("Runtime-relative library escapes its bundle")
+                continue
+            if "/" in name or name in (".", ".."):
+                raise ValueError("Unsupported system library SONAME")
+            if name in bundled or name in copied:
+                continue
+            candidates = [d / name for d in directories if (d / name).exists() or (d / name).is_symlink()]
+            if not candidates:
+                raise ValueError("Platform runtime dependency missing: " + name)
+            relative = "/" + str(candidates[0].relative_to(rootfs))
+            source = _rooted_library(rootfs, relative)
+            target = system / name
+            shutil.copy2(source, target)
+            copied[name] = hashlib.sha256(target.read_bytes()).hexdigest()
+            binaries.append(target)
+    # Validate loader support before publishing any runtime files.
+    subprocess.run([str(system / "loader"), "--argv0", str(python),
+                    "--library-path", str(system) + ":" + str(runtime / "lib"),
+                    str(executable), "-I", "-c", "import sys; assert sys.executable == sys.argv[1]", str(python)],
+                   env=offline_install_env(), check=True, timeout=30)
+    real = executable.with_name(executable.name + ".elf")
+    executable.rename(real)
+    executable.write_text(
+        '#!/bin/sh\nrole_runtime=${0%/*}/..\n'
+        'exec "$role_runtime/lib/uenv-system/loader" --argv0 "$0" '
+        '--library-path "$role_runtime/lib/uenv-system:$role_runtime/lib" '
+        '"$role_runtime/bin/' + real.name + '" "$@"\n'
+    )
+    executable.chmod(0o755)
+    copied["loader"] = hashlib.sha256((system / "loader").read_bytes()).hexdigest()
+    return copied
+
+
 def locked_requirements(path, openhands=False):
     """Accept a complete platform-specific pip lock, never another package source."""
     content = path.read_bytes()
@@ -118,7 +218,8 @@ def locked_requirements(path, openhands=False):
     return content
 
 
-def prepare(rootfs, archive, digest, wheelhouse, openhands=False, *, requirements_lock=None, probe_imports=()):
+def prepare(rootfs, archive, digest, wheelhouse, openhands=False, *, requirements_lock=None,
+            probe_imports=(), prepare_system_libraries=None):
     lock = locked_requirements(requirements_lock, openhands) if requirements_lock else None
     if any(not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", name) for name in probe_imports):
         raise ValueError("Probe imports must be dotted Python module names")
@@ -178,6 +279,11 @@ def prepare(rootfs, archive, digest, wheelhouse, openhands=False, *, requirement
             check=True,
             timeout=300,
         )
+        # The release assembler owns its new rootfs and supplies build-host
+        # libraries after the native wheels exist, before isolation is sealed.
+        # The standalone CLI still requires administrator-prepared libraries.
+        if prepare_system_libraries is not None:
+            prepare_system_libraries(rootfs, runtime, library)
         imports = (
             "from uenv.sdk import SchemaRegistry; SchemaRegistry.bundled(); "
             "import mcp, uvicorn; import uenv.worker.task_host"
@@ -193,6 +299,11 @@ def prepare(rootfs, archive, digest, wheelhouse, openhands=False, *, requirement
             timeout=60,
         )
         compile_runtime_bytecode(runtime)
+        system_libraries = bundle_system_runtime(rootfs, runtime, library)
+        subprocess.run(
+            [str(python), "-I", "-S", "-c", imports, str(library), *probe_imports],
+            env=env, check=True, timeout=60,
+        )
         make_role_runtime_readable(rootfs, runtime, library)
         # Only publish after all offline dependency/import checks pass.
         runtime.rename(base / "runtime")
@@ -206,6 +317,7 @@ def prepare(rootfs, archive, digest, wheelhouse, openhands=False, *, requirement
                     "openhands": openhands,
                     "requirements_sha256": hashlib.sha256(lock).hexdigest() if lock is not None else None,
                     "probe_imports": list(probe_imports),
+                    "system_libraries": system_libraries,
                 },
                 indent=2,
             )

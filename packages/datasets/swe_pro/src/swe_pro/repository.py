@@ -1,6 +1,8 @@
 """Prepare the immutable source repository in an Environment or scoring workspace."""
+import errno
 import json
 from importlib.resources import files
+import os
 import re
 import shutil
 import subprocess
@@ -11,11 +13,14 @@ from uuid import uuid4
 
 
 def prepare_repository(task, workspace, copy_artifact):
+    from uenv.sdk.errors import RpcError
+
     staging = ".uenv-repository-" + uuid4().hex
     def checked(argv):
         result = workspace.run(argv)
         if result["exit_code"]:
-            raise RuntimeError("REPOSITORY_PREPARATION_FAILED: " + result["stderr"].decode(errors="replace"))
+            code = {13: "REPOSITORY_SOURCE_UNREADABLE", 28: "REPOSITORY_WORKSPACE_CAPACITY_EXCEEDED"}
+            raise RpcError(code.get(result["exit_code"], "REPOSITORY_PREPARATION_FAILED"))
         return result
     checked(["mkdir", staging])
     try:
@@ -54,8 +59,72 @@ def prepare_repository(task, workspace, copy_artifact):
         checked([sys.executable, "-c", "import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", staging])
 
 
+class _CopyFailure(RuntimeError):
+    """Stop copytree immediately instead of accumulating thousands of errors."""
+    def __init__(self, error, path):
+        self.exit_code = 28 if error.errno == errno.ENOSPC else 13 if error.errno == errno.EACCES else 1
+        self.code = {13: "REPOSITORY_SOURCE_UNREADABLE", 28: "REPOSITORY_WORKSPACE_CAPACITY_EXCEEDED"}.get(
+            self.exit_code, "REPOSITORY_COPY_FAILED")
+        super().__init__(f"{self.code}: {str(path)[:400]}")
+
+
+def _copy_repository(source, destination, base):
+    source = source.resolve()
+    # Explicit metadata paths also work with older image Git versions whose
+    # ownership check does not accept command-line safe.directory overrides.
+    git = ["git", "--git-dir=" + str(source / ".git"), "--work-tree=" + str(source),
+           "-c", "core.hooksPath=/dev/null"]
+
+    def ignored_untracked(path):
+        relative = path.relative_to(source).as_posix()
+        if relative.split("/")[0] == ".git":
+            return False
+        for arguments in (["ls-files", "-z", "--", ":(literal)" + relative],
+                          ["ls-tree", "-r", "--name-only", "-z", base, "--", ":(literal)" + relative]):
+            result = subprocess.run(git + arguments, cwd=source, stdin=subprocess.DEVNULL,
+                                    capture_output=True)
+            if result.returncode or result.stdout:
+                return False
+        result = subprocess.run(git + ["check-ignore", "--quiet", "--", relative],
+                                cwd=source, stdin=subprocess.DEVNULL, capture_output=True)
+        return result.returncode == 0
+
+    def ignore(directory, names):
+        skipped = []
+        for name in names:
+            path = Path(directory) / name
+            if path.is_symlink():
+                continue
+            mode = os.R_OK | (os.X_OK if path.is_dir() else 0)
+            if not os.access(path, mode):
+                if ignored_untracked(path):
+                    skipped.append(name)
+                else:
+                    raise _CopyFailure(PermissionError(errno.EACCES, "unreadable source"), path)
+        return skipped
+
+    def copy_file(source_file, target_file):
+        try:
+            return shutil.copy2(source_file, target_file, follow_symlinks=False)
+        except OSError as error:
+            raise _CopyFailure(error, source_file) from None
+
+    try:
+        shutil.copytree(source, destination, dirs_exist_ok=True, symlinks=True,
+                        copy_function=copy_file, ignore=ignore)
+    except shutil.Error:
+        # Directory metadata errors can still be collected by copytree. Never
+        # print their unbounded list through the command-output transport.
+        raise _CopyFailure(OSError(errno.EIO, "directory copy failed"), source) from None
+    except OSError as error:
+        raise _CopyFailure(error, source) from None
+
+
 def _prepare(request):
     data = request["input"]
+    base = data["base_commit"]
+    if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base):
+        raise ValueError("REPOSITORY_REQUIRES_EXACT_COMMIT")
     root = Path.cwd().resolve()
     destination = (root / data["workspace_path"]).resolve()
     if not destination.is_relative_to(root):
@@ -69,15 +138,7 @@ def _prepare(request):
         source = Path(data['repo_source_path'])
         if not (source / ".git").exists():
             raise ValueError("REPOSITORY_NOT_PREPARED_IN_RUNTIME")
-        for entry in source.iterdir():
-            target = destination / entry.name
-            if entry.is_dir() and not entry.is_symlink():
-                shutil.copytree(entry, target, dirs_exist_ok=True, symlinks=True)
-            else:
-                shutil.copy2(entry, target, follow_symlinks=False)
-    base = data["base_commit"]
-    if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base):
-        raise ValueError("REPOSITORY_REQUIRES_EXACT_COMMIT")
+        _copy_repository(source, destination, base)
     command = ["git", "-c", "safe.directory=" + str(destination), "-c", "core.hooksPath=/dev/null"]
     def run(argv, *, cwd):
         result = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
@@ -87,7 +148,7 @@ def _prepare(request):
     # The immutable runtime carries ignored build dependencies (for example
     # FreeType/Qhull). Preserve those caches, as the upstream harness does.
     # Tracked candidate state and non-ignored additions are still removed.
-    for arguments in (["reset", "--hard", base], ["clean", "-fd"], ["rev-parse", "HEAD"]):
+    for arguments in (["reset", "--hard", "--quiet", base], ["clean", "-fdq"], ["rev-parse", "HEAD"]):
         result = run(command + arguments, cwd=str(destination))
         if result["exit_code"]:
             raise ValueError("REPOSITORY_PREPARATION_FAILED")
@@ -99,4 +160,8 @@ def _prepare(request):
 
 
 if __name__ == "__main__":
-    _prepare(json.loads(Path(sys.argv[1]).read_text()))
+    try:
+        _prepare(json.loads(Path(sys.argv[1]).read_text()))
+    except _CopyFailure as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(error.exit_code)

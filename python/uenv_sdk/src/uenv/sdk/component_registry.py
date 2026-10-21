@@ -111,12 +111,8 @@ class Publications:
         manifest, component = self.hub.package(selected)
         schemas = []
         # Preserve original published bytes; canonical re-encoding may change a digest.
-        with tempfile.TemporaryDirectory() as temporary:
-            stage = Path(temporary)
-            for ref in manifest["schemas"]:
-                path = stage / _relative(ref["uri"])
-                path.parent.mkdir(parents=True, exist_ok=True)
-                self.hub._download({"package": component, "artifact": ref}, path)
+        for ref in manifest["schemas"]:
+            with self.hub._cached_file({"package": component, "artifact": ref}) as path:
                 schemas.append(_read(path))
                 if directory:
                     target = directory / _relative(ref["uri"])

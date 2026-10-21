@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Download } from "lucide-react";
-import { download } from "./domain";
+import { download, resourceName } from "./domain";
+import { useStore } from "./store";
 import { Button, Empty } from "./ui";
 
 // Callers provide either an explicit author draft or a verified fixed-version
@@ -14,6 +15,7 @@ export function ComponentSource({
   files: Record<string, string>;
   origin?: string;
 }) {
+  const { identity } = useStore();
   const [selected, setSelected] = useState("");
   const names = Object.keys(files).sort(),
     file = selected in files ? selected : names[0];
@@ -21,8 +23,8 @@ export function ComponentSource({
   return (
     <div className="source-browser">
       <div className="code-head">
-        <span>
-          {origin} · {id}
+        <span title={id}>
+          {origin} · {resourceName(id, identity?.workspace_id)}
         </span>
         <Button
           onClick={() =>

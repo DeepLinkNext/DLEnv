@@ -17,6 +17,11 @@ pub trait Backend {
         request: &ScoringSandboxRequest,
         timeout_ms: u64,
     ) -> Result<Value>;
+    /// Optional per-attempt telemetry while the isolated backend is still alive.
+    /// Missing or unreadable telemetry must not be treated as zero usage.
+    fn resource_sample(&self) -> Option<Value> {
+        None
+    }
     fn close(&mut self) -> Result<()>;
 }
 
@@ -96,6 +101,10 @@ pub trait AgentHost {
 }
 
 pub trait ScoringContext {
+    /// Only artifacts explicitly exported by this scoring invocation.
+    fn exported_artifacts(&self) -> Vec<Value> {
+        Vec::new()
+    }
     /// Reading private scoring inputs does not authorize publishing them as evidence.
     fn can_publish_artifact(&self, _reference: &Value) -> Result<bool> {
         Ok(false)

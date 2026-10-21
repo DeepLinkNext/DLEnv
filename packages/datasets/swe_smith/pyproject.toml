@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uenv-dataset-swe-smith"
-version = "1.0.9"
+version = "1.0.28"
 requires-python = ">=3.11"
-dependencies = ["uenv-sdk==0.1.0", "swesmith[validate]==0.0.9", "swebench==4.1.0"]
+dependencies = ["uenv-sdk>=0.1.0,<0.2", "swesmith[validate]==0.0.9", "swebench==4.1.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

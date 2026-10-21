@@ -9,6 +9,7 @@ interface Context {
   setOperationOffset: (offset: number) => void;
   refreshOperations: () => void;
   capabilities?: api.Capabilities;
+  identity?: api.PlatformIdentity;
   capabilityError: string;
   tokenPresent: boolean;
   tokenRevision: number;
@@ -26,25 +27,31 @@ export function Store({ children }: { children: React.ReactNode }) {
     [revision, setRevision] = useState(0);
   const [capabilities, setCapabilities] = useState<api.Capabilities>(),
     [capabilityError, setCapabilityError] = useState("");
+  const [identity, setIdentity] = useState<api.PlatformIdentity>();
   const [enteredToken, setTokenPresent] = useState(false),
     [tokenRevision, setTokenRevision] = useState(0),
     [toast, notify] = useState("");
-  const tokenPresent = enteredToken || Boolean(capabilities?.management && !capabilities.authorization_required);
+  const tokenPresent = enteredToken || Boolean(identity) || Boolean(capabilities?.management && !capabilities.authorization_required);
   useEffect(() => {
     const controller = new AbortController();
     api
       .getCapabilities(controller.signal)
-      .then((value) => {
+      .then(async (value) => {
+        const verified = value.platform && (enteredToken || value.session_authenticated) ? await api.getIdentity(controller.signal) : undefined;
         if (!controller.signal.aborted) {
           setCapabilities(value);
+          setIdentity(verified);
           setCapabilityError("");
         }
       })
       .catch((e) => {
-        if (!controller.signal.aborted)
+        if (!controller.signal.aborted) {
+          setCapabilities(undefined);
+          setIdentity(undefined);
           setCapabilityError(
             e instanceof Error ? e.message : "无法查询控制台配置。",
           );
+        }
       });
     return () => controller.abort();
   }, [tokenRevision, revision]);
@@ -103,11 +110,15 @@ export function Store({ children }: { children: React.ReactNode }) {
         setOperationOffset,
         refreshOperations: () => setRevision((v) => v + 1),
         capabilities,
+        identity,
         capabilityError,
         tokenPresent,
         tokenRevision,
         setToken: (value) => {
           api.setManagementToken(value);
+          setCapabilities(undefined);
+          setIdentity(undefined);
+          setOperations([]);
           setTokenPresent(Boolean(value.trim()));
           setTokenRevision((v) => v + 1);
         },

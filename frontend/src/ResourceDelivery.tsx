@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { ComponentSource } from "./ComponentSource";
 import type { ResourcePublication } from "./domain";
 import { useStore } from "./store";
 import * as api from "./api";
@@ -24,8 +23,8 @@ const stages: Record<string, string> = {
   publishing_data: "发布固定数据版本",
   applying_configuration: "应用节点配置并检查准备状态",
   delivering_credential: "交付模型凭据",
-  preparing_and_submitting: "准备训练输入并提交 Ray",
-  submitted: "Ray 已接纳提交",
+  preparing_and_submitting: "准备并提交训练",
+  submitted: "训练已提交",
   finished: "处理完成",
 };
 
@@ -90,7 +89,8 @@ export function OperationStatus({
     >
       <div className="padded">
         <code>{operation.id}</code>
-        <p>{stages[operation.stage] || operation.stage}</p>
+        <p>{stages[operation.stage] || api.operationStates[operation.state]}</p>
+        {!stages[operation.stage] && operation.stage && <details><summary>处理详情</summary><code>{operation.stage}</code></details>}
         {operation.error && <Notice tone="red">{operation.error}</Notice>}
         {operation.state === "unknown" && (
           <Notice>提交结果暂未确认，请点击下方按钮查询。</Notice>
@@ -103,7 +103,7 @@ export function OperationStatus({
             <table>
               <thead>
                 <tr>
-                  <th>Worker</th>
+                  <th>节点</th>
                   <th>结果</th>
                   <th>说明</th>
                 </tr>
@@ -157,7 +157,7 @@ export function ResourceDelivery({
   component?: api.ResolvedComponent;
   onClose: () => void;
 }) {
-  const { notify } = useStore();
+  const { notify, capabilities } = useStore();
   const role: api.PackageRole =
     resource.kind === "tool" ? "tools" : resource.kind;
   const [released, setReleased] = useState(component);
@@ -198,7 +198,7 @@ export function ResourceDelivery({
       >((values, worker) => (values === undefined ? worker.process_profiles : values.filter((p) => worker.process_profiles.includes(p))), undefined) ||
     [];
   useEffect(() => {
-    if (!released) return;
+    if (!released || !capabilities?.deployment) return;
     const controller = new AbortController();
     setTargetError("");
     api
@@ -208,7 +208,7 @@ export function ResourceDelivery({
         if (!controller.signal.aborted) setTargetError(errorText(e));
       });
     return () => controller.abort();
-  }, [released, targetAttempt]);
+  }, [released, targetAttempt, capabilities?.deployment]);
   useEffect(() => {
     if (operation?.state !== "succeeded") return;
     if (operation.kind === "package_publish" && operation.result)
@@ -235,7 +235,7 @@ export function ResourceDelivery({
       await run(key);
       setOperationId(key);
       refresh();
-      notify("操作已登记，执行结果以服务端记录为准。");
+      notify("操作已提交，可在操作中心查看进度。");
     } catch (e) {
       setError(errorText(e));
       setOperationId(key);
@@ -288,21 +288,17 @@ export function ResourceDelivery({
         {!released && (
           <Panel title="代码来源" className="delivery-section">
             <div className="padded">
-              {resource.files ? (
-                <ComponentSource id={resource.id} files={resource.files} />
-              ) : (
-                <Field
-                  label="代码项目 ZIP"
-                  hint="项目应包含 pyproject.toml 及 package.yaml、agent.yaml 或 tools.yaml。"
-                >
-                  <input
-                    type="file"
-                    accept=".zip"
-                    disabled={blocked}
-                    onChange={(e) => void upload(e.target.files?.[0], false)}
-                  />
-                </Field>
-              )}
+              <Field
+                label="代码项目 ZIP"
+                hint="项目应包含 pyproject.toml 及 package.yaml、agent.yaml 或 tools.yaml。"
+              >
+                <input
+                  type="file"
+                  accept=".zip"
+                  disabled={blocked}
+                  onChange={(e) => void upload(e.target.files?.[0], false)}
+                />
+              </Field>
               {codeUpload && (
                 <p>
                   已上传：{codeUpload.name} · {codeUpload.size_bytes} 字节
@@ -323,11 +319,9 @@ export function ResourceDelivery({
               )}
               <Button
                 variant="primary"
-                disabled={blocked || (!resource.files && !codeUpload)}
+                disabled={blocked || !codeUpload}
                 onClick={() => {
-                  const input: api.AuthorInput = resource.files
-                    ? { role, files: resource.files }
-                    : { role, upload_id: codeUpload!.id };
+                  const input: api.AuthorInput = { role, upload_id: codeUpload!.id };
                   void perform(input, (key) => api.publishPackage(input, key));
                 }}
               >
@@ -402,21 +396,21 @@ export function ResourceDelivery({
             </div>
           </Panel>
         )}
-        {released && (
-          <Panel title="在 Worker 启用" className="delivery-section">
+        {released && capabilities?.deployment && (
+          <Panel title="部署到节点" className="delivery-section">
             <div className="padded">
               {targetError && (
                 <Notice tone="red">
                   {targetError}
                   <Button onClick={() => setTargetAttempt((n) => n + 1)}>
-                    重新读取受管节点
+                    重新读取节点
                   </Button>
                 </Notice>
               )}
               {targets && (
                 <>
                   {!targets.workers.length && (
-                    <Empty title="部署配置中没有受管 Worker" />
+                    <Empty title="暂无可部署的节点" detail="请联系平台管理员添加执行节点。" />
                   )}
                   {targets.workers.map((worker) => (
                     <label className="toggle-row" key={worker.worker_id}>
@@ -440,8 +434,8 @@ export function ResourceDelivery({
                   ))}
                   {role === "dataset" && (
                     <Field
-                      label="已有 process profile（可选）"
-                      hint="只选择所有目标节点已有的 profile；镜像类数据无需在此新增运行环境。"
+                      label="已有运行环境（process profile，可选）"
+                      hint="选择所有目标节点均已准备好的运行环境。使用容器镜像时无需选择。"
                     >
                       <select
                         multiple
@@ -565,7 +559,7 @@ export function CredentialRegistration({
             }
           }}
         >
-          登记到受管 Worker
+          保存到执行节点
         </Button>
         {(error || queryError) && (
           <Notice tone="red">{error || queryError}</Notice>

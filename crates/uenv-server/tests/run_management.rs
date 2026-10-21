@@ -252,3 +252,86 @@ fn catalog_filters_before_pagination_and_validates_contract() {
     q["state"] = json!("completed");
     assert_eq!(repo.run_catalog(&q, 11).unwrap()["total"], 0);
 }
+
+#[test]
+fn workspace_filter_precedes_count_and_pagination_and_owner_is_immutable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = SqliteEpisodeRepository::open(&tmp.path().join("db"), 100).unwrap();
+    for (id, workspace, timestamp) in [("a1", "workspace-a", 1), ("b1", "workspace-b", 2), ("a2", "workspace-a", 3)] {
+        repo.workspace_quota(&json!({"workspace_id":workspace,"policy":quota_policy()})).unwrap();
+        let mut value = training(id);
+        value["workspace_id"] = json!(workspace);
+        value["submitted_by"] = json!("user-1");
+        value["submitted_at_ms"] = json!(timestamp);
+        repo.register_managed("training", &value, timestamp).unwrap();
+    }
+    repo.register_managed("training", &training("legacy"), 4).unwrap();
+    for state in [None, Some("unknown")] {
+        let mut q = query(); q["workspace_id"] = json!("workspace-a"); q["limit"] = json!(1);
+        if let Some(state) = state { q["state"] = json!(state); }
+        let page = repo.run_catalog(&q, 10).unwrap();
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["items"][0]["record"]["target"]["id"], "a2");
+        assert_eq!(page["next_offset"], 1);
+        q["offset"] = json!(1);
+        let page = repo.run_catalog(&q, 10).unwrap();
+        assert_eq!(page["items"][0]["record"]["target"]["id"], "a1");
+        assert!(page.get("next_offset").is_none());
+    }
+    let mut changed = training("legacy"); changed["workspace_id"] = json!("workspace-a"); changed["submitted_by"] = json!("user-1");
+    assert_eq!(repo.register_managed("training", &changed, 10).unwrap_err().code, "MANAGEMENT_OWNERSHIP_CONFLICT");
+    let child = child("run-a", "a1");
+    assert_eq!(repo.register_managed("run", &child, 10).unwrap_err().code, "TRAINING_ASSOCIATION_CONFLICT");
+    let mut child = child; child["workspace_id"] = json!("workspace-a"); child["submitted_by"] = json!("user-1");
+    repo.register_managed("run", &child, 10).unwrap();
+}
+
+fn quota_policy() -> Value {
+    json!({"max_pending_runs":2,"max_queued_episodes":2,"max_running_episodes":1,"max_preparing_episodes":1,"max_upload_bytes":1024,"max_stored_bytes":4096,"max_transfers":2})
+}
+#[test]
+fn local_attempts_fence_old_observations_and_keep_checkpoint_history() {
+    let tmp=tempfile::tempdir().unwrap();
+    let path=tmp.path().join("db");
+    let mut repo=SqliteEpisodeRepository::open(&path,100).unwrap();
+    let mut value=training("local"); value["execution"]=json!("local");
+    repo.register_managed("training",&value,1).unwrap();
+    let first=json!({"training_id":"local","attempt_id":"a1","fingerprint":"a".repeat(64)});
+    repo.begin_training_attempt(&first,2).unwrap();
+    let claim=json!({"target":{"kind":"training","id":"local"},"owner":"web","training_attempt_id":"a1"});
+    let lease=repo.claim_management(&claim,3).unwrap();
+    let mut observation=json!({"lease":lease,"sequence":1,"source":"bridge","state":"completed","metrics":{"step":20},"training_attempt_id":"a1"});
+    repo.observe_management(&observation,4).unwrap();
+    let recovery=json!({"training_id":"local","attempt_id":"a2","previous_attempt_id":"a1","fingerprint":"a".repeat(64),"checkpoint_path":"/private/checkpoints/global_step_10","checkpoint_step":10});
+    let resumed=repo.begin_training_attempt(&recovery,5).unwrap();
+    ContractSchema::bundled().validate("ManagedRecord",&resumed).unwrap();
+    assert_eq!(resumed["attempts"][0]["observation"]["metrics"]["step"],20);
+    assert_eq!(resumed["current_attempt_id"],"a2");
+    assert!(repo.begin_training_attempt(&recovery,6).is_ok());
+    observation["sequence"]=json!(2);
+    assert_eq!(repo.observe_management(&observation,7).unwrap_err().code,"STALE_TRAINING_ATTEMPT");
+    assert!(repo.claim_management(&claim,7).is_err());
+    assert_eq!(repo.stop_managed(&json!({"kind":"training","id":"local","expected_training_attempt_id":"a1"}),7).unwrap_err().code,"STALE_TRAINING_ATTEMPT");
+    assert_eq!(repo.managed_record(&json!({"kind":"training","id":"local"})).unwrap()["stop_requested"],false);
+    let lease=repo.claim_management(&json!({"target":{"kind":"training","id":"local"},"owner":"web","training_attempt_id":"a2"}),8).unwrap();
+    let value=json!({"lease":lease,"sequence":1,"source":"bridge","state":"running","metrics":{"step":10},"training_attempt_id":"a2"});
+    repo.observe_management(&value,9).unwrap();
+    drop(repo);
+    let repo=SqliteEpisodeRepository::open(&path,100).unwrap();
+    assert_eq!(repo.managed_record(&json!({"kind":"training","id":"local"})).unwrap()["observation"]["metrics"]["step"],10);
+}
+#[test]
+fn quota_registration_retries_and_stop_share_the_original_transaction() {
+    let tmp=tempfile::tempdir().unwrap();
+    let mut repo=SqliteEpisodeRepository::open(&tmp.path().join("db"),100).unwrap();
+    repo.workspace_quota(&json!({"workspace_id":"space","policy":quota_policy()})).unwrap();
+    let mut registration=child("run1","parent"); registration.as_object_mut().unwrap().remove("training_id");
+    registration["workspace_id"]=json!("space"); registration["submitted_by"]=json!("user");
+    repo.register_managed("run",&registration,1).unwrap();
+    repo.register_managed("run",&registration,2).unwrap();
+    registration["run_id"]=json!("run2"); repo.register_managed("run",&registration,3).unwrap();
+    registration["run_id"]=json!("run3"); assert_eq!(repo.register_managed("run",&registration,4).unwrap_err().code,"WORKSPACE_PENDING_QUOTA");
+    repo.stop_managed(&json!({"kind":"run","id":"run1"}),5).unwrap();
+    repo.register_managed("run",&registration,6).unwrap();
+    assert_eq!(repo.workspace_quota(&json!({"workspace_id":"space"})).unwrap()["pending_runs"],2);
+}

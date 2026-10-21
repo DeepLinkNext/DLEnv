@@ -56,6 +56,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{control}");
         return Ok(());
     }
+    let cleanup_episode = if args.len() >= 5 && args[args.len() - 2] == "--recover-cleanup" {
+        Some(args.last().unwrap().clone())
+    } else {
+        None
+    };
+    let args = if cleanup_episode.is_some() { &args[..args.len() - 2] } else { &args[..] };
     let check_config = args.last().is_some_and(|arg| arg == "--check-config");
     let probe = args.last().is_some_and(|arg| arg == "--probe-runtime");
     let health_check = args.last().is_some_and(|arg| arg == "--check-health");
@@ -65,12 +71,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &args[..]
     };
     if !matches!(args.len(), 3 | 4 | 5)
-        || ((health_check || check_config) && args.len() != 3)
+        || ((health_check || check_config || cleanup_episode.is_some()) && args.len() != 3)
+        || (cleanup_episode.is_some() && (health_check || probe || check_config))
         || args[1] != "--config"
         || (args.len() >= 4 && args[3] != "--delegate-cgroup")
     {
         eprintln!(
-            "Usage: uenv-worker --config <deployment.yaml|-> [--delegate-cgroup] [--probe-runtime | --check-health | --check-config]"
+            "Usage: uenv-worker --config <deployment.yaml|-> [--delegate-cgroup] [--probe-runtime | --check-health | --check-config | --recover-cleanup <episode-id>]"
         );
         std::process::exit(2);
     }
@@ -119,6 +126,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             resolve(&root, &mut tls.private_key);
         }
         config.runtime.resolve_paths(&root);
+    }
+    if let Some(episode_id) = cleanup_episode {
+        // Administrative cleanup does not serve, install packages or take the
+        // daemon's database ownership lock. Only terminal, exhausted attempts
+        // may be recovered; the live coordinator confirms them to Server.
+        // Serialize operator commands separately from the serving Worker.
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false)
+            .read(true).write(true).open(config.database.with_extension("cleanup.lock"))?;
+        lock.try_lock().map_err(|_| "Worker cleanup recovery is already in progress")?;
+        config.runtime.dataset_selections = config.components.datasets;
+        let executor = ManagedExecutor {
+            settings:config.runtime,
+            schema:Arc::new(uenv_contracts::ContractSchema::bundled()),
+            capabilities:config.capabilities, files:config.files,
+            model_admission: Arc::new(std::sync::RwLock::new(None)),
+        };
+        let mut ledger = WorkerLedger::open(&config.database)?;
+        let receipt = uenv_worker::application::recovery::recover_exhausted_cleanup(
+            &mut ledger, &episode_id, |plan| executor.recover(plan),
+        )?;
+        println!("{receipt}");
+        return Ok(());
     }
     // Build the runtime after cgroup delegation, using the daemon CPU budget
     // instead of creating one Tokio thread per physical host CPU.
@@ -170,6 +199,12 @@ async fn serve(
     }
     if config.runtime.podman.is_some() {
         names.push("podman");
+    }
+    // EnvGateway is enabled only when the Worker has an explicitly configured
+    // gateway endpoint and credential source; it is a remote execution adapter
+    // and therefore is not included in local image-driver probing.
+    if std::env::var_os("UENV_ENV_GATEWAY_URL").is_some() {
+        names.push("env-gateway");
     }
     for dataset in &config.components.datasets {
         if !dataset
@@ -266,6 +301,11 @@ async fn serve(
                 Some("backends/process") if !config.runtime.process_profiles.is_empty() => {}
                 Some("backends/docker") if config.runtime.docker.is_some() => {}
                 Some("backends/podman") if config.runtime.podman.is_some() => {}
+                // EnvGateway is an execution-plane adapter.  It deliberately
+                // has no local container/cgroup driver; instance sessions are
+                // admitted by the instance supervisor and use the gateway
+                // credential store instead of ManagedExecutor.
+                Some("backends/env-gateway") => {}
                 _ => return Err("Advertised backend has no installed role driver".into()),
             }
         }
@@ -301,6 +341,10 @@ async fn serve(
         .components
         .iter()
         .filter(|c| c.roles.contains("backend"))
+        // Prewarm owns local image backends only.  An EnvGateway component is
+        // registered for PlanResolver/resource-fit matching, but must not be
+        // sent through local image preparation.
+        .filter(|c| c.component["id"] != "backends/env-gateway")
         .map(|c| c.component["id"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
     let preparation = Arc::new(uenv_worker::application::prewarm::PrewarmManager::new(
@@ -314,9 +358,12 @@ async fn serve(
         schema: schema.clone(),
         capabilities: config.capabilities,
         files: config.files.clone(),
+        model_admission: Arc::new(std::sync::RwLock::new(None)),
     });
     for dispatch in ledger.unfinished()? {
-        executor.recover(&dispatch["plan"])?;
+        if dispatch["plan"]["execution_kind"] != "instance_interaction" {
+            executor.recover(&dispatch["plan"])?;
+        }
     }
     let mut files = uenv_common::storage::LocalFileStore::open(&config.files)?;
     use uenv_common::ports::Clock;
@@ -359,6 +406,10 @@ async fn serve(
         config.worker_id.clone(),
         schema.clone(),
     ));
+    *executor
+        .model_admission
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(control_plane.clone());
     let coordinator = Arc::new(WorkerCoordinator::new(
         service,
         executor.clone(),
@@ -409,6 +460,8 @@ async fn serve(
             }
         }
     });
+    uenv_common::service_auth::validate()?;
+    if std::env::var_os("UENV_SERVICE_AUTH_FILE").is_some() && config.tls.is_none() && !config.listen.ip().is_loopback() { return Err("SERVICE_AUTH_REQUIRES_TLS".into()); }
     let mut server = Server::builder();
     if let Some(tls) = config.tls {
         server = server.tls_config(ServerTlsConfig::new().identity(Identity::from_pem(
@@ -447,7 +500,14 @@ async fn serve(
         let mut serving = Box::pin(
             server
                 .add_service(health_service)
-                .add_service(pb::worker_service_server::WorkerServiceServer::new(rpc))
+                .add_service(
+                    tonic::service::interceptor::InterceptedService::new(
+                        pb::worker_service_server::WorkerServiceServer::new(rpc)
+                            .max_decoding_message_size(2 * 1024 * 1024)
+                            .max_encoding_message_size(2 * 1024 * 1024),
+                        uenv_common::service_auth::Incoming("worker.dispatch"),
+                    ),
+                )
                 .serve_with_shutdown(config.listen, async {
                     termination.await;
                     drain.begin_drain();

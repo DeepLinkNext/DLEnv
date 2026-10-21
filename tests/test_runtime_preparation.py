@@ -9,10 +9,23 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from deploy.runtime.prepare_runtime import checked_archive
+from deploy.runtime.prepare_runtime import checked_archive, _rooted_library
 
 
 class RuntimePreparationTests(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "image symlink semantics")
+    def test_system_libraries_resolve_absolute_links_inside_platform(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "usr/lib").mkdir(parents=True)
+            library = root / "usr/lib/libc.so.6"
+            library.write_bytes(b"platform library")
+            (root / "lib64").symlink_to("/usr/lib")
+            self.assertEqual(_rooted_library(root, "/lib64/libc.so.6"), library)
+            (root / "escape").symlink_to("../../outside")
+            with self.assertRaisesRegex(ValueError, "escapes"):
+                _rooted_library(root, "/escape")
+
     def archive(self, root, entries):
         path = root / "python.tar.gz"
         with tarfile.open(path, "w:gz") as target:

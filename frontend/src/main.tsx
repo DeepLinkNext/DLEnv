@@ -1,11 +1,12 @@
+import { RunStart } from "./CommandGuide";
+import { Settings, AccountAvatar, accountName } from "./Settings";
+import { Login } from './Login';
 import {
   ArrowRight,
   ArrowUpRight,
-  BookOpen,
   Bot,
   Wrench,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   CircleHelp,
   Clock,
@@ -21,27 +22,23 @@ import {
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Cluster } from "./Cluster";
-import { Config, go, sources } from "./domain";
+import { go, DOCS_URL } from "./domain";
 import {
-  ComponentEditor,
   ComponentCatalog,
   DatasetDetail,
   Datasets,
 } from "./Resources";
-import { Episode, RunDetail, Runs, RunWizard } from "./Runs";
+import { Episode, RunDetail, Runs } from "./Runs";
 import { Store, useStore } from "./store";
 import { OperationStatus } from "./ResourceDelivery";
 import "./styles.css";
-import { TrainingDetail, TrainingNew } from "./Training";
+import { TrainingDetail } from "./Training";
 import {
   Badge,
   Button,
-  ConfigEditor,
   Empty,
   Modal,
   Notice,
-  PageHead,
-  Panel,
   Progress,
   SearchBox,
 } from "./ui";
@@ -52,86 +49,6 @@ const nav = [
   { id: "tools", label: "工具", icon: Wrench, group: "资源" },
   { id: "cluster", label: "集群", icon: Server, group: "系统" },
 ];
-function Help() {
-  const [manual, setManual] = useState<Record<string, string>>({}),
-    [error, setError] = useState("");
-  useEffect(() => {
-    fetch("/manual/content.json")
-      .then((r) => {
-        if (!r.ok) throw Error("手册读取失败");
-        return r.json();
-      })
-      .then(setManual)
-      .catch(() => setError("手册暂时无法读取，请刷新页面重试。"));
-  }, []);
-  const [query, setQuery] = useState(""),
-    [selected, setSelected] = useState(
-      Object.keys(sources.manual).find((k) => k.includes("3.2-")) ||
-        Object.keys(sources.manual)[0],
-    );
-  const entries = Object.keys(sources.manual).filter(
-    (p) =>
-      !p.startsWith("维护者") && p.toLowerCase().includes(query.toLowerCase()),
-  );
-  const text = manual[selected] || error || "正在读取本地手册…";
-  const pieces = text.split(/```/);
-  return (
-    <>
-      <PageHead
-        title="使用指南"
-        description="当前源码随附的用户手册，结合页面操作阅读。"
-      />
-      <div className="help-layout">
-        <Panel className="help-nav">
-          <div className="padded">
-            <SearchBox
-              value={query}
-              onChange={setQuery}
-              placeholder="搜索章节"
-            />
-          </div>
-          {entries.map((p) => (
-            <button
-              className={p === selected ? "active" : ""}
-              key={p}
-              onClick={() => setSelected(p)}
-            >
-              <BookOpen size={14} />
-              <span>{p.split("/").pop()?.replace(".md", "")}</span>
-            </button>
-          ))}
-        </Panel>
-        <Panel className="manual-article">
-          <div className="manual-origin">
-            <span>源码用户手册</span>
-            <span>{selected}</span>
-          </div>
-          {pieces.map((part, i) =>
-            i % 2 ? (
-              <pre key={i}>{part.replace(/^\w*\n/, "")}</pre>
-            ) : (
-              part.split("\n").map((line, j) =>
-                line.startsWith("# ") ? (
-                  <h1 key={`${i}-${j}`}>{line.slice(2)}</h1>
-                ) : line.startsWith("## ") ? (
-                  <h2 key={`${i}-${j}`}>{line.slice(3)}</h2>
-                ) : line.startsWith("### ") ? (
-                  <h3 key={`${i}-${j}`}>{line.slice(4)}</h3>
-                ) : line.startsWith("- ") ? (
-                  <p className="manual-bullet" key={`${i}-${j}`}>
-                    • {line.slice(2)}
-                  </p>
-                ) : line.trim() ? (
-                  <p key={`${i}-${j}`}>{line.replace(/\*\*/g, "")}</p>
-                ) : null,
-              )
-            ),
-          )}
-        </Panel>
-      </div>
-    </>
-  );
-}
 function App() {
   const {
     operations,
@@ -143,9 +60,11 @@ function App() {
     nextOperationOffset,
     setOperationOffset,
     capabilities,
+    identity,
     capabilityError,
     setToken,
     tokenPresent,
+    tokenRevision,
   } = useStore();
   const [tokenInput, setTokenInput] = useState("");
   const [route, setRoute] = useState(location.hash.slice(1) || "/runs"),
@@ -154,9 +73,6 @@ function App() {
     [q, setQ] = useState(""),
     [connection, setConnection] = useState(false),
     [mobile, setMobile] = useState(false);
-  const [connectionConfig, setConnectionConfig] = useState<Config>({
-    name: "研究工作空间",
-  });
   useEffect(() => {
     const fn = () => {
       setRoute(location.hash.slice(1) || "/runs");
@@ -181,13 +97,21 @@ function App() {
     return () => window.removeEventListener("keydown", handler);
   }, []);
   useEffect(() => {
+    if (["/datasets/new", "/agents/new", "/tools/new"].includes(route.split("?")[0])) {
+      location.replace(`#/${route.split("/")[1]}`);
+      return;
+    }
+    if (route.split("?")[0] === "/help") {
+      location.replace(DOCS_URL);
+      return;
+    }
     if (
       route.split("?")[0] === "/components" ||
       route.split("?")[0] === "/components/new"
     ) {
       const kind = new URLSearchParams(route.split("?")[1]).get("kind");
       location.replace(
-        `#/${kind === "tool" ? "tools" : "agents"}${route.split("?")[0].endsWith("/new") ? "/new" : ""}`,
+        `#/${kind === "tool" ? "tools" : "agents"}`,
       );
     }
     if (route.split("?")[0] === "/overview" || route === "/")
@@ -218,12 +142,14 @@ function App() {
       return "";
     }
   };
+  const canViewCluster = Boolean(capabilities && (!capabilities.platform || capabilities.management));
+  const visibleNav = nav.filter((item) => item.id !== "cluster" || canViewCluster);
   let view: React.ReactNode;
   if (page === "runs")
     view =
       parts[1] === "training" ? (
         parts[2] === "new" ? (
-          <TrainingNew key={route} />
+          <RunStart key={route} initialPurpose="training" />
         ) : parts[2] === "integration" ? (
           <Runs key={route} />
         ) : parts[2] ? (
@@ -234,9 +160,9 @@ function App() {
       ) : parts[1] === "new" ? (
         new URLSearchParams(route.split("?")[1]).get("purpose") ===
         "training" ? (
-          <TrainingNew key={route} />
+          <RunStart key={route} initialPurpose="training" />
         ) : (
-          <RunWizard key={route} />
+          <RunStart key={route} initialPurpose={new URLSearchParams(route.split("?")[1]).get("purpose") === "trajectory_collection" ? "trajectory_collection" : "evaluation"} />
         )
       ) : parts[2] === "episodes" ? (
         <Episode
@@ -250,31 +176,21 @@ function App() {
         <Runs key={route} />
       );
   else if (page === "datasets")
-    view =
-      parts[1] === "new" ? (
-        <ComponentEditor key={route} scope="dataset" />
-      ) : parts[1] ? (
-        <DatasetDetail key={route} id={parts[1]} />
-      ) : (
-        <Datasets key={route} />
-      );
+    view = parts[1] && parts[1] !== "new" ? (
+      <DatasetDetail key={route} id={parts[1]} />
+    ) : (
+      <Datasets key={route} />
+    );
   else if (page === "agents" || page === "tools")
-    view =
-      parts[1] === "new" ? (
-        <ComponentEditor
-          key={route}
-          scope={page === "agents" ? "agent" : "tool"}
-        />
-      ) : (
-        <ComponentCatalog
-          key={route}
-          kind={page === "agents" ? "agent" : "tool"}
-        />
-      );
+    view = <ComponentCatalog key={route} kind={page === "agents" ? "agent" : "tool"} />;
   else if (page === "training" || page === "components" || page === "overview")
     view = null;
-  else if (page === "cluster") view = <Cluster key={route} />;
-  else if (page === "help") view = <Help />;
+  else if (page === "cluster") view = canViewCluster ? <Cluster key={route} /> : (
+    <Empty title={capabilities ? "此页面仅对平台管理员开放" : "正在确认访问权限…"}
+      detail="你可以返回运行页面，查看自己的任务与结果。"
+      action={<Button onClick={() => go("/runs")}>返回运行</Button>} />
+  );
+  else if (page === "help") view = null;
   else
     view = (
       <Empty
@@ -282,6 +198,7 @@ function App() {
         action={<Button onClick={() => go("/runs")}>返回运行</Button>}
       />
     );
+  if (capabilities?.platform && !identity && !capabilities.management) return <Login/>;
   return (
     <div className="app-shell">
       <aside className={`sidebar ${mobile ? "mobile-open" : ""}`}>
@@ -292,21 +209,10 @@ function App() {
           </span>
           <span className="version">v2</span>
         </a>
-        <button
-          className="workspace-switch"
-          onClick={() => setConnection(true)}
-        >
-          <span className="workspace-icon">研</span>
-          <span>
-            <b>{connectionConfig.name}</b>
-            <small>管理入口 /api</small>
-          </span>
-          <ChevronDown size={14} />
-        </button>
         <nav>
-          {nav.map((n, i) => (
+          {visibleNav.map((n, i) => (
             <React.Fragment key={n.id}>
-              {(i === 0 || n.group !== nav[i - 1].group) && (
+              {(i === 0 || n.group !== visibleNav[i - 1].group) && (
                 <div className={`nav-label ${i ? "separator" : ""}`}>
                   {n.group}
                 </div>
@@ -321,7 +227,7 @@ function App() {
         <div className="sidebar-bottom">
           <a
             className="help-link"
-            href="https://uenv.io"
+            href={DOCS_URL}
             target="_blank"
             rel="noopener noreferrer"
           >
@@ -330,14 +236,14 @@ function App() {
             <ArrowUpRight size={14} />
           </a>
           <div className="profile">
-            <span>研</span>
+            <>{identity ? <AccountAvatar identity={identity} /> : <span>研</span>}</>
             <div>
-              <b>研究工作空间</b>
+              <b>{identity ? accountName(identity) : (capabilities?.platform ? "待登录" : "研究工作空间")}</b>
               <small>UEnv Console</small>
             </div>
             <button
               onClick={() => setConnection(true)}
-              aria-label="工作空间设置"
+              aria-label="账户设置"
             >
               <Settings2 size={16} />
             </button>
@@ -383,25 +289,21 @@ function App() {
               <span>定位任务与资源</span>
               <kbd>Ctrl K</kbd>
             </button>
-            <span className="demo-pill">
-              <span />
-              真实后端
-            </span>
-            <button
+            {capabilities?.management && <button
               className={`operation-button ${drawer ? "active" : ""}`}
               onClick={() => setDrawer((v) => !v)}
               aria-label="操作中心"
             >
               <Clock size={18} />
               {operations.some((o) => o.state === "running") && <i />}
-            </button>
-            <span className="avatar">研</span>
+            </button>}
+            {identity && <AccountAvatar identity={identity} />}
           </div>
         </header>
-        <main key={page}>{view}</main>
+        <main key={`${page}:${tokenRevision}:${capabilities ? capabilities.platform ? identity?.user_id + ":" + identity?.workspace_id : "internal" : "checking"}`}>{view}</main>
         <footer className="app-footer">
           <span>UEnv Console</span>
-          <span>任务、资源与训练状态来自后端服务</span>
+          <span>训练 · 评测 · 轨迹采集</span>
         </footer>
       </div>
       {toast && (
@@ -411,7 +313,7 @@ function App() {
           <button aria-label="关闭提示" onClick={() => notify("")} />
         </div>
       )}
-      {drawer && (
+      {drawer && capabilities?.management && (
         <>
           <div className="drawer-scrim" onClick={() => setDrawer(false)} />
           <aside className="operations-drawer">
@@ -425,10 +327,10 @@ function App() {
               </Button>
             </div>
             <p className="padded muted small">
-              操作记录保存在服务端。界面刷新不改变任务执行，成功状态由所属模块确认。
+              查看发布、资源准备等操作的进度；刷新页面不会中断操作。
             </p>
             {!tokenPresent && (
-              <Notice>查看管理操作需要在工作空间设置中提供管理令牌。</Notice>
+              <Notice>请先登录以查看操作记录。</Notice>
             )}
             {operationError && <Notice tone="red">{operationError}</Notice>}
             <Button
@@ -477,7 +379,7 @@ function App() {
             placeholder="输入任务或数据集名称"
           />
           <Notice>
-            输入完整运行 ID 可直接查询；资源按关键词打开对应的真实目录。
+            输入完整运行 ID 查询任务，或按关键词搜索资源。
           </Notice>
           <div className="search-results">
             {q.trim() &&
@@ -515,64 +417,16 @@ function App() {
           </div>
         </Modal>
       )}
-      {connection && (
-        <Modal
-          title="工作空间设置"
-          onClose={() => setConnection(false)}
-          footer={<Button onClick={() => setConnection(false)}>关闭</Button>}
-        >
-          <Notice>
-            服务连接与管理目标由后端配置。
-            {capabilities?.authorization_required &&
-              "令牌仅保留在当前标签页内存，不保存到浏览器存储、任务配置或导出文件。"}
-          </Notice>
-          {capabilityError && <Notice tone="red">{capabilityError}</Notice>}
-          {capabilities && (
-            <p>
-              任务提交：{capabilities.submissions ? "已配置" : "未配置"}；发布：
-              {capabilities.publication ? "已配置" : "未启用"}；节点维护：
-              {capabilities.deployment ? "已配置" : "未配置"}；训练：
-              {capabilities.training ? "已配置" : "未配置"}。
-            </p>
-          )}
-          {capabilities?.authorization_required && (
-            <>
-              <label>
-                管理令牌
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={tokenInput}
-                  onChange={(event) => setTokenInput(event.target.value)}
-                />
-              </label>
-              <Button
-                onClick={() => {
-                  setToken(tokenInput);
-                  setTokenInput("");
-                  refreshOperations();
-                }}
-              >
-                应用到当前标签页
-              </Button>
-              <Button
-                disabled={!tokenPresent}
-                onClick={() => {
-                  setToken("");
-                  setTokenInput("");
-                }}
-              >
-                清除令牌
-              </Button>
-              {tokenPresent && <p>已提供令牌，每次请求仍由服务端校验权限。</p>}
-            </>
-          )}
-          <ConfigEditor
-            value={connectionConfig}
-            onChange={setConnectionConfig}
-          />
-        </Modal>
-      )}
+      {connection && identity && <Settings key={`${identity.user_id}:${identity.workspace_id}:${identity.token_id}`} onClose={() => setConnection(false)} />}
+      {connection && !identity && <Modal title="连接设置" onClose={() => setConnection(false)}>
+        {capabilityError && <Notice tone="red">{capabilityError}</Notice>}
+        <div className="settings-section">
+          <label className="operator-token">管理令牌<input type="password" autoComplete="off" value={tokenInput} onChange={event => setTokenInput(event.target.value)} /></label>
+          <div className="actions"><Button disabled={!tokenInput.trim()} onClick={() => { setToken(tokenInput); setTokenInput(""); setConnection(false); }}>连接</Button>
+          <Button disabled={!tokenPresent} onClick={() => { setToken(""); setTokenInput(""); setConnection(false); }}>断开连接</Button></div>
+        </div>
+      </Modal>}
+
     </div>
   );
 }

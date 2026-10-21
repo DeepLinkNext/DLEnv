@@ -22,6 +22,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="uenv")
     parser.add_argument("--config", type=Path, help="Client connection YAML; defaults to the installed configuration")
     commands = parser.add_subparsers(dest="command", required=True)
+    initialize = commands.add_parser("init", help="Create a local SDK starter project; no login required")
+    initialize.add_argument("kind", choices=["dataset", "agent", "tools"])
+    initialize.add_argument("directory", nargs="?", type=Path, default=Path("."))
+    login = commands.add_parser("login", help="Connect using a personal token; save a user-owned platform profile")
+    login.add_argument("--url", required=True)
+    commands.add_parser("quota", help="Read current workspace policy and live Server usage")
+    commands.add_parser("whoami", help="Verify the current platform identity and workspace")
+    commands.add_parser("logout", help="Revoke this token and remove the local credential; no internal fallback")
     commands.add_parser("run", help="Submit using the same Bridge CLI and RunSpec")
     training = commands.add_parser("training", help="Prepare framework-neutral training input")
     training_ops = training.add_subparsers(dest="operation", required=True)
@@ -34,6 +42,14 @@ def main(argv=None):
     start.add_argument("--trainer", required=True, type=Path)
     start.add_argument("--mode", choices=["sync", "async"], default="sync")
     start.add_argument("--name", default="")
+    start.add_argument("--execution",choices=['local','managed'],default=None)
+    start.add_argument("--output",type=Path)
+    start.add_argument('--reconnect-timeout',type=int,default=120,help='Bounded observation reconnect wait in seconds (1..900)')
+    resume=training_ops.add_parser('resume',help='Resume the same local training from a committed native VeRL checkpoint')
+    resume.add_argument('--from-directory',required=True,type=Path)
+    resume.add_argument('--checkpoint',required=True,type=Path)
+    resume.add_argument('--output',required=True,type=Path)
+    resume.add_argument('--reconnect-timeout',type=int,default=120)
     for action in ("status", "stop"):
         command = training_ops.add_parser(action, help="Use the existing managed training API")
         command.add_argument("--id", required=True)
@@ -43,6 +59,17 @@ def main(argv=None):
     migrate = training_ops.add_parser("migrate", help="Verify a completed historical training and its sampling links")
     migrate.add_argument("--id", required=True)
     migrate.add_argument("--apply", action="store_true", help="Apply verified associations; default is read-only preview")
+    hub_access = commands.add_parser("hub", help="Show the workspace namespace or manage published version visibility")
+    hub_ops = hub_access.add_subparsers(dest="operation", required=True)
+    hub_ops.add_parser("namespace")
+    access = hub_ops.add_parser("visibility")
+    access.add_argument("kind", choices=["package", "data"])
+    access.add_argument("id")
+    access.add_argument("--version", required=True, help="Exact package version or data revision")
+    access.add_argument("--visibility", choices=["public", "private"], required=True)
+    access.add_argument("--public-inputs", action="store_true")
+    access.add_argument("--public-source", action="store_true")
+    access.add_argument("--public-execute", action="store_true")
     config = commands.add_parser("config", help="Validate or export public YAML/full RunSpec without submission")
     config_ops = config.add_subparsers(dest="operation", required=True)
     for operation in ("validate", "export"):
@@ -156,6 +183,7 @@ def main(argv=None):
     info.add_argument("--id", dest="legacy_id", help=argparse.SUPPRESS)
     info.add_argument("--package-id", help="按需额外查看指定代码包；不表示绑定或兼容")
     for command in (browse, info):
+        command.add_argument("--view", choices=["all", "public", "mine"], default="all", help="平台 Hub 的可用、公共或当前空间资源")
         command.add_argument("--offset", type=int, default=0)
         command.add_argument("--limit", type=int, default=100)
         command.add_argument("--json", action="store_true", help="输出结构化 JSON")
@@ -167,16 +195,72 @@ def main(argv=None):
         )
     args = parser.parse_args(argv)
     args.config = selected.config
+    if args.command == "init":
+        from uenv.sdk.scaffolding import initialize_project
+        print(json.dumps(initialize_project(args.kind, args.directory), ensure_ascii=False))
+        return 0
+    if args.command in {"login", "whoami", "logout"}:
+        from . import client_identity
+        if args.command != "whoami" and args.config is not None:
+            parser.error("login/logout manage the user profile; do not pass --config")
+        if args.command == "login":
+            from getpass import getpass
+            result = client_identity.login(args.url, getpass("Personal access token (hidden): ").strip())
+        elif args.command == "whoami":
+            result = client_identity.whoami(args.config)
+        else:
+            result = client_identity.logout()
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if args.command == "quota":
+        from .management_gateway import ManagementGatewayClient
+        connection=load_client_settings(args.config,allow_platform=True)
+        if not connection.platform: parser.error("Quota lookup requires a personal platform login")
+        manager=ManagementGatewayClient(connection.management,token_file=connection.management_token_file)
+        print(json.dumps(manager.request("/quota"),ensure_ascii=False))
+        return 0
+    if args.command == "hub":
+        from .management_gateway import ManagementGatewayClient
+        connection = load_client_settings(args.config, allow_platform=True)
+        if not connection.platform:
+            parser.error("Hub ownership operations require a personal platform login")
+        manager = ManagementGatewayClient(connection.management, token_file=connection.management_token_file)
+        result = manager.request("/hub/namespace") if args.operation == "namespace" else manager.request(
+            "/hub/visibility", {"kind":args.kind, "id":args.id, "version":args.version,
+                "visibility":args.visibility, "public_inputs":args.public_inputs, "public_source":args.public_source, "public_execute":args.public_execute})
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     if args.command == "data" and args.operation == "publish" and not 1 <= args.image_concurrency <= 16:
         parser.error("--image-concurrency must be in 1..16")
     if args.command == "training":
-        if args.operation in {"start", "migrate", "status", "stop"}:
+        if args.operation in {"start", "resume", "migrate", "status", "stop"}:
             from .management_gateway import ManagementGatewayClient
             from uenv.sdk.package_loader import load_yaml
-            connection = load_client_settings(args.config)
+            connection = load_client_settings(args.config,allow_platform=True)
             manager = ManagementGatewayClient(connection.management, token_file=connection.management_token_file)
+            if connection.platform:
+                if args.operation == 'migrate':
+                    parser.error('Historical migration is an operator action')
+                if args.operation == 'resume':
+                    from .integrations.verl.local import resume as resume_local
+                    result=resume_local(manager,args.from_directory,args.checkpoint,directory=args.output,config=args.config,reconnect_timeout=args.reconnect_timeout)
+                elif args.operation == 'start':
+                    if args.execution == 'managed': parser.error('Personal training runs on your local GPU')
+                    from .integrations.verl.local import start as start_local
+                    result = start_local(manager,args.id,load_yaml(args.run),load_yaml(args.trainer),
+                        mode=args.mode,name=args.name,directory=args.output,config=args.config,reconnect_timeout=args.reconnect_timeout)
+                else:
+                    from urllib.parse import quote
+                    path = '/local-trainings/'+quote(args.id,safe='')
+                    result = manager.request(path) if args.operation=='status' else manager.request(path+'/stop',{})
+                print(json.dumps(result,ensure_ascii=False))
+                return 0
+            if args.operation=='start' and (args.execution=='local' or args.output is not None):
+                parser.error('Local execution requires a personal platform login')
             if args.operation == "migrate":
                 result = manager.request("/management/migrate-training", {"training_id": args.id, "apply": args.apply})
+            elif args.operation == "resume":
+                parser.error("Local recovery requires a personal platform login")
             elif args.operation == "start":
                 result = manager.create_training(args.id, load_yaml(args.run), load_yaml(args.trainer), mode=args.mode, name=args.name)
             else:
@@ -197,7 +281,7 @@ def main(argv=None):
     if args.command == "export" or needs_hub:
         try:
             connection = load_client_settings(args.config, server=getattr(args, "endpoint", None),
-                hub=getattr(args, "hub", None), require_server=args.command == "export", require_hub=needs_hub)
+                hub=getattr(args, "hub", None), require_server=args.command == "export", require_hub=needs_hub, allow_platform=args.command == "export" or (args.command == "data" and args.operation in {"list", "info", "preview", "prepare", "publish"}) or (args.command == "package" and args.operation in {"publish", "fetch"}))
         except ValueError as error:
             parser.error(str(error))
         if args.command == "export": args.endpoint = connection.server
@@ -224,8 +308,14 @@ def main(argv=None):
         from .client import UEnvClient
         from .result_export import export_results, iter_run_results
         from uenv.sdk.hub import HubClient
-        hub = HubClient(connection.hub) if connection.hub else None
-        with UEnvClient(args.endpoint, hub=hub) as client:
+        from contextlib import nullcontext
+        from .management_gateway import ManagementGatewayClient
+        if connection.management:
+            reader = nullcontext(ManagementGatewayClient(connection.management, token_file=connection.management_token_file))
+        else:
+            hub = HubClient(connection.hub) if connection.hub else None
+            reader = UEnvClient(args.endpoint, hub=hub)
+        with reader as client:
             if args.run_id:
                 report = export_results(client, iter_run_results(client, args.run_id),
                                         args.output, attachments=args.attachments)
@@ -245,11 +335,15 @@ def main(argv=None):
         from uenv.sdk.hub import HubClient
         from uenv.sdk.package_loader import load_yaml
 
-        hub = HubClient(
-            args.hub,
-
-            cache=getattr(args, "cache", None),
-        )
+        if connection.platform:
+            from .gateway_hub import GatewayHubClient
+            from .management_gateway import ManagementGatewayClient
+            hub = GatewayHubClient(ManagementGatewayClient(connection.management,
+                token_file=connection.management_token_file), view=getattr(args, "view", "all"))
+        else:
+            if getattr(args, "view", "all") != "all":
+                parser.error("--view public/mine requires a logged-in platform connection")
+            hub = HubClient(args.hub, cache=getattr(args, "cache", None))
         if args.operation in {"list", "info"}:
             from .data_output import format_dataset_list
 
@@ -279,10 +373,13 @@ def main(argv=None):
         if args.operation == "preview":
             from .data_output import format_sample
 
+            if connection.platform and args.include_private:
+                parser.error("平台样本预览不提供评分材料，请去掉 --include-private")
             dataset = dict(
                 id=args.id, revision=args.revision, split=args.split, subset=args.subset
             )
-            rows = hub.samples(dataset, offset=args.offset, limit=args.limit)
+            preview = hub.preview_samples if connection.platform else hub.samples
+            rows = preview(dataset, offset=args.offset, limit=args.limit)
             for row in rows:
                 if not args.include_private:
                     row = {
@@ -301,7 +398,7 @@ def main(argv=None):
                     print(
                         f"可用 --offset {args.offset + len(rows)} 继续读取（下一页可能为空）。"
                     )
-                if not args.include_private:
+                if not args.include_private and not connection.platform:
                     print("评分材料默认隐藏；需要时使用 --include-private。")
             return
         if args.operation == "resolve":
@@ -342,7 +439,12 @@ def main(argv=None):
         return
     if args.operation in {"publish", "fetch"}:
         from uenv.sdk.hub import HubClient
-        hub = HubClient(args.hub)
+        if connection.platform:
+            from .gateway_hub import GatewayHubClient
+            from .management_gateway import ManagementGatewayClient
+            hub = GatewayHubClient(ManagementGatewayClient(connection.management, token_file=connection.management_token_file))
+        else:
+            hub = HubClient(args.hub)
         if args.operation == "publish":
             if args.output is not None and args.output.exists():
                 parser.error("--output already exists; choose a new code reference file")
@@ -354,7 +456,9 @@ def main(argv=None):
                 from uenv.sdk.package_release import build_source_release
                 with tempfile.TemporaryDirectory(prefix="uenv-code-") as temporary:
                     release = Path(temporary) / "release"
-                    component = build_source_release(args.directory, release)
+                    from uenv.sdk.package_loader import declaration_path, load_yaml
+                    identity = load_yaml(declaration_path(args.directory))["id"]
+                    component = build_source_release(args.directory, release, package_id=hub.publication_id(identity))
                     result = hub.publish_package(release, component)
             if args.output is not None:
                 with args.output.open("x", encoding="utf-8") as stream:

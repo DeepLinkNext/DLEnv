@@ -26,7 +26,7 @@ jobs:
       - name: Focused Web and SDK boundary regression
         run: |
           python -m pip install setuptools wheel
-          python -m pip install -c scripts/requirements-runtime.txt -e python/uenv_sdk -e 'python/uenv_bridge[web]'
+          python -m pip install -c scripts/requirements-runtime.txt -e python/uenv_sdk -e 'python/uenv_bridge'
           python -m pip install -r deploy/installer/requirements-deployment.txt
           python -m unittest tests.test_web_bridge tests.test_web_catalog tests.test_web_runs tests.test_public_config_export tests.test_bridge_dataset_selection tests.test_web_management tests.test_verl_jobs tests.test_console_deployment tests.test_dataset_publication tests.test_component_boundaries tests.test_client_settings tests.test_installer_operations tests.test_configuration_update
           python -m unittest discover -s python/uenv_sdk/tests
@@ -44,7 +44,7 @@ jobs:
       - name: Install unified Python packages and protocol compiler
         run: |
           python -m pip install setuptools wheel
-          python -m pip install -c scripts/requirements-runtime.txt -e python/uenv_sdk -e python/uenv_worker -e 'python/uenv_bridge[training,web]'
+          python -m pip install -c scripts/requirements-runtime.txt -e python/uenv_sdk -e python/uenv_worker -e 'python/uenv_bridge'
           python -m pip install -r contracts/tools/requirements-contracts.txt
           python -m pip install -r deploy/installer/requirements-deployment.txt
       - name: Check generated contracts

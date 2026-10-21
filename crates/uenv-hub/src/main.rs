@@ -22,6 +22,14 @@ struct Cli {
     /// Parse configuration without opening storage or starting a listener.
     #[arg(long)]
     check_config: bool,
+
+    /// Preview expired, unpublished managed images. Requires the Hub stopped.
+    #[arg(long, conflicts_with="check_config")]
+    prune_expired_images: bool,
+
+    /// Apply the preview; Registry blob garbage collection remains Registry-owned.
+    #[arg(long, requires="prune_expired_images")]
+    apply: bool,
 }
 
 #[tokio::main]
@@ -32,6 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
+    uenv_common::service_auth::validate()?;
     let cli = Cli::parse();
     let mut config = Config::load(cli.config.as_deref())?;
     if let Some(bind) = cli.bind
@@ -44,8 +53,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let addr: SocketAddr = config.bind_addr().parse()?;
+    if std::env::var_os("UENV_SERVICE_AUTH_FILE").is_some() && config.tls.is_none() && !addr.ip().is_loopback() { return Err("SERVICE_AUTH_REQUIRES_TLS".into()); }
     if cli.check_config {
         println!("{{\"configuration\":\"valid\"}}");
+        return Ok(());
+    }
+    if cli.prune_expired_images {
+        println!("{}",uenv_hub::application::image_retention::prune(&config,cli.apply).await?);
         return Ok(());
     }
     let _ = rustls::crypto::ring::default_provider().install_default();

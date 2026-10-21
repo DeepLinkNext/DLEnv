@@ -12,6 +12,7 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 from copy import deepcopy
+from uenv.bridge.client_settings import ClientSettings
 
 from uenv.bridge.integrations.verl.sampling import VerlSampler, validate_run, tokenizer_identity
 from uenv.bridge.integrations.verl.setup import configure
@@ -474,7 +475,7 @@ class WorkerPreparationTests(unittest.IsolatedAsyncioTestCase):
         self.dataset = dict(id="data", revision="v1", split="train", subset="")
         self.yaml = self.enterContext(patch.object(self.module, "load_yaml", return_value=self.run))
         self.enterContext(patch.object(self.module, "load_client_settings",
-                                      return_value=SimpleNamespace(hub="http://127.0.0.1:1", server="http://127.0.0.1:2")))
+                                      return_value=ClientSettings(hub="http://127.0.0.1:1", server="http://127.0.0.1:2")))
 
     def loop(self, manager, processor=None):
         return self.module.UEnvAgentLoop(config=self.config, server_manager=manager,

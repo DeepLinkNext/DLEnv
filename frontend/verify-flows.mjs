@@ -17,8 +17,9 @@ let state = {
   operations: [],
 };
 const notices = [];
+const clipboardWrites = [];
 const storage = new Map();
-const location = { hash: "#/runs/new?purpose=evaluation" };
+const location = { origin: "https://uenv.example", hash: "#/runs/new?purpose=evaluation" };
 let effectsEnabled = false;
 let effects = [];
 const React = {
@@ -56,6 +57,7 @@ const React = {
 };
 const context = {
   ...state,
+  capabilities: {},
   notify: (m) => notices.push(m),
   operate: (_title, _steps, _detail, done) => {
     done?.();
@@ -115,6 +117,7 @@ function load(name) {
     Error,
     DOMException,
     location,
+    navigator: { clipboard: { writeText: async value => { clipboardWrites.push(value); } } },
     localStorage: {
       getItem: (k) => storage.get(k) || null,
       setItem: (k, v) => storage.set(k, v),
@@ -183,6 +186,9 @@ function field(tree, label) {
   return n.props.children.props;
 }
 const d = load("domain.ts");
+const downloads = [];
+d.download = (name, body, mime) => downloads.push({name, body, mime});
+const parseYaml = require("yaml").parse;
 const runs = load("Runs.tsx"),
   resources = load("Resources.tsx"),
   training = load("Training.tsx");
@@ -217,268 +223,8 @@ const datasetPackage = {
   version: "0.1.0",
   digest: "sha256:" + "c".repeat(64),
 };
-let checkedInputs = [],
-  sentInputs = [],
-  remoteSubmission,
-  finishSubmit;
-runApi.listDatasets = async () => ({
-  datasets: [{ dataset: publishedDataset, sample_count: 8 }],
-});
-runApi.getDatasetManifest = async (selected) => ({
-  dataset: selected,
-  dataset_package: datasetPackage,
-});
-runApi.validateRun = async (run) => {
-  checkedInputs.push(structuredClone(run));
-  return { ...run, run_id: "resolved-preview-id" };
-};
-runApi.getSubmission = async (key) => {
-  if (!remoteSubmission) throw new runApi.ApiError("not found", 404);
-  assert.equal(key, remoteSubmission.id);
-  return remoteSubmission;
-};
-runApi.submitRun = (run, name, key) => {
-  const persisted = JSON.parse(storage.get("uenv-live-run-submission-v1"));
-  assert.equal(
-    persisted.id,
-    key,
-    "identity must be persisted before network submission",
-  );
-  sentInputs.push({ run: structuredClone(run), name, key });
-  remoteSubmission = { id: key, name, state: "submitting", created_at_ms: 1 };
-  return new Promise((resolve) => {
-    finishSubmit = () => {
-      remoteSubmission = {
-        ...remoteSubmission,
-        state: "accepted",
-        run_id: "real-run",
-        receipt: { batch_id: "real-batch", episode_ids: ["real-episode"] },
-      };
-      resolve(remoteSubmission);
-    };
-  });
-};
+const liveAgent = { id: "agents/custom", version: "0.1.0", digest: "sha256:" + "a".repeat(64) };
 const settle = () => new Promise((resolve) => setImmediate(resolve));
-effectsEnabled = true;
-reset();
-tree = render(runs.RunWizard);
-await settle();
-tree = render(runs.RunWizard);
-field(tree, "运行名称").onChange({ target: { value: "Live test" } });
-await nodes(tree, n => n.props?.label === "评测与采集数据")[0].props.onSelect({ dataset: publishedDataset, sample_count: 8 });
-await settle();
-tree = render(runs.RunWizard);
-assert.equal(
-  runApi.datasetKey(nodes(tree, n => n.props?.label === "评测与采集数据")[0].props.selected),
-  runApi.datasetKey(publishedDataset),
-);
-button(tree, "下一步").onClick();
-tree = render(runs.RunWizard);
-const liveAgent = {
-  id: "agents/custom",
-  version: "0.1.0",
-  digest: "sha256:" + "a".repeat(64),
-};
-const liveTool = {
-  id: "tools/custom",
-  version: "0.2.0",
-  digest: "sha256:" + "b".repeat(64),
-};
-let pickerNode = nodes(tree, (n) => n.props?.label === "选择智能体发布")[0];
-pickerNode.props.onSelect(liveAgent, {
-  entrypoints: { agent: "custom.agent:Runner" },
-});
-tree = render(runs.RunWizard);
-assert.equal(nodes(tree, (n) => n.props?.label === "选择智能体发布")[0].props.selected.version, liveAgent.version);
-pickerNode = nodes(tree, (n) => n.props?.label === "选择工具包发布")[0];
-pickerNode.props.onSelect(liveTool, {
-  provided_tools: [
-    { implementation: { id: "tools/custom/tools/greet", version: "0.2.0" } },
-  ],
-});
-tree = render(runs.RunWizard);
-assert.equal(nodes(tree, (n) => n.props?.label === "选择工具包发布")[0].props.selected.digest, liveTool.digest);
-field(tree, "包内工具名称").onChange({ target: { value: "greet" } });
-tree = render(runs.RunWizard);
-button(tree, "添加工具").onClick();
-tree = render(runs.RunWizard);
-let bindings = nodes(
-  tree,
-  (n) => n.type === "ConfigEditor" && n.props.path === "tools",
-)[0].props.value;
-assert.equal(bindings[0].implementation.id, "tools/custom/tools/greet");
-assert.equal(bindings[0].implementation.digest, liveTool.digest);
-button(tree, "下一步").onClick();
-tree = render(runs.RunWizard);
-let modelEditor = nodes(
-  tree,
-  (n) => n.type === "ConfigEditor" && n.props.path === "model",
-)[0];
-modelEditor.props.onChange({
-  ...modelEditor.props.value,
-  endpoint: "https://model.example/v1",
-  model_id: "test-model",
-  credential_ref: "registered-credential",
-});
-tree = render(runs.RunWizard);
-for (let i = 0; i < 2; i++) {
-  button(tree, "下一步").onClick();
-  tree = render(runs.RunWizard);
-}
-assert.equal(
-  button(tree, "创建真实运行").disabled,
-  true,
-  "validation is required before submission",
-);
-// Incomplete model drafts remain editable, but cannot be marked executable,
-// even when the mocked backend accepts every submitted configuration.
-let modelYaml;
-for (const [patch, expected] of [
-  [{ endpoint: "", model_id: "test-model" }, "请填写模型服务地址"],
-  [{ endpoint: "   ", model_id: "test-model" }, "请填写模型服务地址"],
-  [{ endpoint: "https://model.example/v1", model_id: "" }, "请填写模型名称"],
-  [{ endpoint: "https://model.example/v1", model_id: "  " }, "请填写模型名称"],
-  [{ endpoint: "not-a-url", model_id: "test-model" }, "完整的 HTTP 或 HTTPS"],
-  [{ endpoint: "file:///model", model_id: "test-model" }, "完整的 HTTP 或 HTTPS"],
-]) {
-  button(tree, "配置 YAML").onClick();
-  tree = render(runs.RunWizard);
-  modelYaml = nodes(tree, n => n.type === "YamlView" && n.props.editable)[0];
-  modelYaml.props.onApply({ ...modelYaml.props.value,
-    model: { ...modelYaml.props.value.model, ...patch } });
-  tree = render(runs.RunWizard);
-  button(tree, "校验配置与发布版本").onClick();
-  await settle();
-  tree = render(runs.RunWizard);
-  assert.ok(text(tree).includes(expected));
-  assert.equal(checkedInputs.length, 0, "invalid model must fail before validation RPC");
-  assert.equal(sentInputs.length, 0, "invalid model must not create an episode");
-  assert.equal(button(tree, "创建真实运行").disabled, true);
-}
-button(tree, "配置 YAML").onClick();
-tree = render(runs.RunWizard);
-modelYaml = nodes(tree, n => n.type === "YamlView" && n.props.editable)[0];
-modelYaml.props.onApply({ ...modelYaml.props.value,
-  model: { ...modelYaml.props.value.model,
-    endpoint: "https://model.example/v1", model_id: "test-model" } });
-tree = render(runs.RunWizard);
-button(tree, "校验配置与发布版本").onClick();
-await settle();
-tree = render(runs.RunWizard);
-assert.equal(checkedInputs.length, 1);
-assert.equal(button(tree, "创建真实运行").disabled, false);
-const goodRequestId = runApi.createRequestId;
-runApi.createRequestId = () => { throw new Error("request identity unavailable"); };
-button(tree, "创建真实运行").onClick();
-await settle();
-tree = render(runs.RunWizard);
-assert.ok(text(tree).includes("未发送运行请求：request identity unavailable"));
-assert.equal(sentInputs.length, 0, "pre-request failure must not create a job");
-assert.equal(button(tree, "创建真实运行").disabled, false);
-runApi.createRequestId = goodRequestId;
-const beforeRuns = state.runs.length;
-const createReal = button(tree, "创建真实运行");
-createReal.onClick();
-createReal.onClick();
-await settle();
-tree = render(runs.RunWizard);
-assert.equal(
-  sentInputs.length,
-  1,
-  "double click does not create another identity",
-);
-assert.equal(sentInputs[0].run.dataset.revision, publishedDataset.revision);
-assert.equal(sentInputs[0].run.agent.implementation.digest, liveAgent.digest);
-assert.equal(sentInputs[0].run.tools[0].implementation.digest, liveTool.digest);
-assert.equal(sentInputs[0].run.model.credential_ref, "registered-credential");
-assert.equal(
-  state.runs.length,
-  beforeRuns,
-  "the run store must not be modified to simulate acceptance",
-);
-finishSubmit();
-await settle();
-tree = render(runs.RunWizard);
-await settle();
-tree = render(runs.RunWizard);
-assert.ok(button(tree, "查看真实运行"));
-const originalKey = sentInputs[0].key;
-reset();
-tree = render(runs.RunWizard);
-await settle();
-tree = render(runs.RunWizard);
-assert.equal(
-  sentInputs.length,
-  1,
-  "refresh only queries persisted submission status",
-);
-assert.equal(
-  JSON.parse(storage.get("uenv-live-run-submission-v1")).id,
-  originalKey,
-);
-assert.ok(button(tree, "查看真实运行"));
-button(tree, "开始另一条运行").onClick();
-tree = render(runs.RunWizard);
-assert.equal(storage.has("uenv-live-run-submission-v1"), false);
-reset();
-effectsEnabled = false;
-
-// YAML applies a new dataset identity even when it is outside the current page,
-// while shape errors / inline secrets leave the last valid input unchanged.
-location.hash = "#/runs/new?purpose=evaluation";
-effectsEnabled = true;
-reset();
-tree = render(runs.RunWizard);
-await settle();
-tree = render(runs.RunWizard);
-button(tree, "配置 YAML").onClick();
-tree = render(runs.RunWizard);
-let yaml = nodes(tree, (n) => n.type === "YamlView" && n.props.editable)[0];
-yaml.props.onApply(other);
-tree = render(runs.RunWizard);
-assert.equal(
-  runApi.datasetKey(nodes(tree, n => n.props?.label === "评测与采集数据")[0].props.selected),
-  runApi.datasetKey(other.dataset),
-);
-assert.equal(
-  nodes(tree, (n) => n.type === "YamlView" && n.props.editable).length,
-  0,
-);
-button(tree, "配置 YAML").onClick();
-tree = render(runs.RunWizard);
-yaml = nodes(tree, (n) => n.type === "YamlView" && n.props.editable)[0];
-yaml.props.onApply({ ...other, tools: {} });
-tree = render(runs.RunWizard);
-assert.equal(
-  runApi.datasetKey(nodes(tree, n => n.props?.label === "评测与采集数据")[0].props.selected),
-  runApi.datasetKey(other.dataset),
-);
-assert.ok(text(tree).includes("tools"));
-yaml.props.onApply({
-  ...other,
-  model: { ...other.model, api_key: "never-save-this-secret" },
-});
-tree = render(runs.RunWizard);
-assert.ok(text(tree).includes("credential_ref"));
-assert.ok(
-  !storage.get("uenv-live-run-draft-v1").includes("never-save-this-secret"),
-);
-// Rejected validation must not enable the real submission action.
-runApi.validateRun = async () => {
-  throw new runApi.ApiError("invalid live config", 400);
-};
-for (let i = 0; i < 4; i++) {
-  button(tree, "下一步").onClick();
-  tree = render(runs.RunWizard);
-}
-button(tree, "校验配置与发布版本").onClick();
-await settle();
-tree = render(runs.RunWizard);
-assert.equal(button(tree, "创建真实运行").disabled, true);
-assert.ok(text(tree).includes("invalid live config"));
-reset();
-effectsEnabled = false;
-
 // Publication becomes enableable only after a confirmed Hub result.
 const delivery = load("ResourceDelivery.tsx");
 effectsEnabled = true;
@@ -486,7 +232,6 @@ const authored = {
   kind: "agent",
   id: "agents/custom",
   version: "1.0.0",
-  files: { "agent.py": "original source" },
 };
 let remoteOperation,
   publishInputs = [],
@@ -507,12 +252,33 @@ runApi.getOperation = async (id) => {
   assert.equal(id, remoteOperation.id);
   return remoteOperation;
 };
-runApi.getDeploymentTargets = async () => ({
+let targetReads = 0;
+runApi.getDeploymentTargets = async () => { targetReads++; return ({
   workers: [{ worker_id: "worker-1", node: "one", process_profiles: [] }],
   server: "http://server",
   hub: "http://hub",
-});
+}); };
 reset();
+context.capabilities = { platform: true, deployment: false };
+tree = render(delivery.ResourceDelivery, { resource: authored, component: liveAgent, onClose() {} });
+await settle();
+assert.equal(targetReads, 0, "users without deployment permission do not query managed nodes");
+assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("启用所选固定版本")).length, 0);
+context.capabilities = { management: true, deployment: true };
+tree = render(delivery.ResourceDelivery, { resource: authored, component: liveAgent, onClose() {} });
+await settle();
+assert.equal(targetReads, 1, "existing deployment capability enables the original node query");
+context.capabilities = { platform: true, deployment: false };
+tree = render(delivery.ResourceDelivery, { resource: authored, component: liveAgent, onClose() {} });
+assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("启用所选固定版本")).length, 0, "a capability change hides previously loaded deployment controls");
+assert.equal(targetReads, 1);
+context.capabilities = { management: true, deployment: true };
+reset();
+tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
+assert.ok(button(tree, "构建并发布代码").disabled, "publication requires an uploaded project");
+runApi.uploadArchive = async file => ({ id: "agent-upload", name: file.name, size_bytes: 10 });
+field(tree, "代码项目 ZIP").onChange({ target: { files: [{ name: "agent.zip" }] } });
+await settle();
 tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
 const publishButton = button(tree, "构建并发布代码");
 publishButton.onClick();
@@ -522,7 +288,8 @@ tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
 await settle();
 tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
 assert.equal(publishInputs.length, 1);
-assert.equal(publishInputs[0].input.files["agent.py"], "original source");
+assert.equal(publishInputs[0].input.upload_id, "agent-upload");
+assert.equal(publishInputs[0].input.files, undefined);
 assert.equal(
   nodes(
     tree,
@@ -585,150 +352,11 @@ tree = render(delivery.OperationStatus, { operation: partial, onRefresh() {} });
 assert.ok(text(tree).includes("CONFLICT"));
 assert.ok(button(tree, "核对并重试原操作"));
 
-// Training submits real edited configs once and never declares the Ray job done.
+// Training details continue to use the existing backend after wizard removal.
 reset();
-runApi.getTrainingTemplate = async () => structuredClone(d.sources.verl.sync);
-let trainingInputs = [];
-runApi.createTraining = async (input, key) => {
-  trainingInputs.push({ input: structuredClone(input), key });
-  return {
-    id: key,
-    kind: "training",
-    state: "running",
-    stage: "received",
-    created_at_ms: 1,
-    updated_at_ms: 1,
-  };
-};
-location.hash = "#/runs/training/new";
-tree = render(training.TrainingNew);
-await settle();
-tree = render(training.TrainingNew);
-field(tree, "共享模型路径").onChange({ target: { value: "/shared/model" } });
-tree = render(training.TrainingNew);
-let runEditor = nodes(
-  tree,
-  (n) => n.type === "YamlView" && n.props.value?.purpose === "training",
-)[0];
-const updated = structuredClone(runEditor.props.value);
-updated.limits.total_timeout_ms = 987654;
+const updated = d.makeConfig("gsm8k", "training");
 updated.dataset = publishedDataset;
 updated.agent.implementation = liveAgent;
-runEditor.props.onApply(updated);
-assert.equal(
-  JSON.parse(storage.get("uenv-training-run-draft")).limits.total_timeout_ms,
-  987654,
-);
-tree = render(training.TrainingNew);
-const trainingAgentPicker = nodes(tree, (n) => n.props?.label === "训练智能体")[0];
-assert.equal(trainingAgentPicker.props.selected.version, liveAgent.version);
-assert.ok(text(tree).includes(liveAgent.id + " @ " + liveAgent.version));
-const selectedTrainingAgent = { ...liveAgent, version: "1.0.5", digest: "sha256:" + "f".repeat(64) };
-trainingAgentPicker.props.onSelect(selectedTrainingAgent, {});
-tree = render(training.TrainingNew);
-assert.equal(nodes(tree, (n) => n.props?.label === "训练智能体")[0].props.selected.version, "1.0.5");
-assert.equal(nodes(tree, (n) => n.type === "YamlView" && n.props.value?.purpose === "training")[0].props.value.agent.implementation.digest, selectedTrainingAgent.digest);
-runEditor = nodes(
-  tree,
-  (n) => n.type === "YamlView" && n.props.value?.purpose === "training",
-)[0];
-runEditor.props.onApply({ ...updated, purpose: "evaluation" });
-assert.equal(
-  JSON.parse(storage.get("uenv-training-run-draft")).purpose,
-  "training",
-);
-tree = render(training.TrainingNew);
-assert.equal(
-  nodes(
-    tree,
-    (n) => n.type === "YamlView" && n.props.value?.purpose === "training",
-  )[0].props.value.purpose,
-  "training",
-);
-for (let i = 0; i < 3; i++) {
-  button(tree, "下一步").onClick();
-  tree = render(training.TrainingNew);
-}
-runEditor.props.onDirtyChange(true);
-tree = render(training.TrainingNew);
-assert.ok(button(tree, "下一步").disabled);
-button(tree, "上一步").onClick();
-tree = render(training.TrainingNew);
-assert.equal(field(tree, "共享模型路径").value, "/shared/model");
-button(tree, "下一步").onClick();
-tree = render(training.TrainingNew);
-assert.ok(
-  button(tree, "下一步").disabled,
-  "returning to parameters retains unapplied edits",
-);
-runEditor.props.onDirtyChange(false);
-tree = render(training.TrainingNew);
-button(tree, "下一步").onClick();
-tree = render(training.TrainingNew);
-runEditor.props.onDirtyChange(true);
-tree = render(training.TrainingNew);
-assert.ok(button(tree, "启动真实训练").disabled);
-button(tree, "启动真实训练").onClick();
-assert.equal(trainingInputs.length, 0);
-runEditor.props.onDirtyChange(false);
-tree = render(training.TrainingNew);
-// Missing validation fails locally and never creates a training operation.
-button(tree, "启动真实训练").onClick();
-await settle();
-tree = render(training.TrainingNew);
-assert.ok(text(tree).includes("请选择独立验证集"));
-assert.equal(trainingInputs.length, 0);
-assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("重新读取配方")).length, 0);
-// The real Hub partition selection carries its package and preserves all settings.
-const heldoutDataset = { ...publishedDataset, split: "validation" };
-await nodes(tree, n => n.props?.label === "独立验证集")[0].props.onSelect({ dataset: heldoutDataset, sample_count: 5 });
-tree = render(training.TrainingNew);
-const start = button(tree, "启动真实训练");
-start.onClick();
-start.onClick();
-await settle();
-assert.equal(trainingInputs.length, 1);
-assert.equal(trainingInputs[0].input.run.limits.total_timeout_ms, 987654);
-assert.equal(trainingInputs[0].input.validation_run.dataset.split, "validation");
-assert.equal(trainingInputs[0].input.validation_run.limits.total_timeout_ms, 987654);
-assert.deepEqual(trainingInputs[0].input.validation_run.model, trainingInputs[0].input.run.model);
-assert.equal(
-  trainingInputs[0].input.trainer.actor_rollout_ref.model.path,
-  "/shared/model",
-);
-assert.ok(location.hash.includes(trainingInputs[0].key));
-reset();
-const pendingTraining = "training-lost-reply";
-storage.set("uenv-pending-training-v1", pendingTraining);
-runApi.getOperation = async (id) => {
-  assert.equal(id, pendingTraining);
-  return {
-    id,
-    kind: "training",
-    state: "unknown",
-    stage: "preparing_and_submitting",
-    created_at_ms: 1,
-    updated_at_ms: 1,
-  };
-};
-tree = render(training.TrainingNew);
-await settle();
-tree = render(training.TrainingNew);
-assert.equal(
-  trainingInputs.length,
-  1,
-  "refresh only reads the original training operation",
-);
-for (let i = 0; i < 4; i++) {
-  button(tree, "下一步").onClick();
-  tree = render(training.TrainingNew);
-}
-assert.ok(button(tree, "启动真实训练").disabled);
-assert.ok(button(tree, "查看原训练"));
-button(tree, "创建另一份训练（保留原任务）").onClick();
-tree = render(training.TrainingNew);
-assert.equal(storage.has("uenv-pending-training-v1"), false);
-reset();
 const job = {
   submission_id: "real-training",
   state: "RUNNING",
@@ -922,15 +550,52 @@ assert.deepEqual(
 );
 button(tree, "创建运行").onClick();
 tree = render(runs.Runs);
-button(tree, "训练").onClick();
-assert.ok(location.hash.endsWith("/runs/new?purpose=training"));
+const guide = load("CommandGuide.tsx");
+assert.equal(nodes(tree, n => n.type === guide.CommandGuide).length, 1);
 reset();
 context.capabilities = { training: false };
 tree = render(runs.Runs);
 button(tree, "创建运行").onClick();
 tree = render(runs.Runs);
-assert.ok(button(tree, "训练").disabled);
+assert.equal(nodes(tree, n => n.type === guide.CommandGuide).length, 1);
 reset();
+tree = render(guide.CommandGuide);
+assert.ok(text(tree).includes("managed-client.yaml"));
+assert.equal(nodes(tree, n => typeof n.props?.command === "string" && n.props.command.startsWith("uenv login")).length, 0, "internal mode uses the existing client config rather than platform login");
+nodes(tree, n => n.type === "Tabs")[0].props.onChange("training");
+tree = render(guide.CommandGuide);
+assert.ok(text(tree).includes("本机训练接入尚未开放"));
+assert.equal(nodes(tree, n => typeof n.props?.command === "string" && n.props.command.includes("--execution local")).length, 0);
+assert.ok(!text(tree).includes("配置助手"));
+reset();
+context.capabilities = {platform:true,local_training:true,submissions:true,environment_publication:true};
+tree = render(guide.CommandGuide, {initialPurpose:"training"});
+assert.equal(nodes(tree, n => typeof n.props?.command === "string" && /--execution local --id \S+ --run train.yaml --trainer trainer.yaml --mode sync/.test(n.props.command)).length, 1);
+assert.equal(nodes(tree, n => typeof n.props?.command === "string" && n.props.command.includes("managed-client.yaml")).length, 0);
+reset();
+for (const [role, label, directory, chapter] of [
+  ["dataset", "环境", "my-environment", "custom-dataset"],
+  ["agent", "智能体", "my-agent", "custom-agent"],
+  ["tools", "工具", "my-tools", "custom-tool"],
+]) {
+  tree = render(guide.PublicationGuide, { role });
+  button(tree, `通过 CLI 发布${label}`).onClick();
+  tree = render(guide.PublicationGuide, { role });
+  assert.equal(nodes(tree, n => n.type === "Modal")[0].props.title, `发布自定义${label}`);
+  assert.equal(nodes(tree, n => n.props?.command === "uenv hub namespace").length, 0);
+  const publicationCommands = nodes(tree, n => typeof n.props?.command === "string").map(n => n.props.command);
+  const initCommand = `uenv init ${role} ./${directory}`;
+  const publishCommand = `uenv package publish ./${directory}${role === "dataset" ? "/code" : ""} --output component.json`;
+  assert.deepEqual(Array.from(publicationCommands), [
+    `uenv login --url ${location.origin}`, initCommand, publishCommand,
+    ...(role === "dataset" ? [`uenv data publish ./${directory}/data --package component.json`] : []),
+  ]);
+  assert.ok(nodes(tree, n => n.type === "a" && n.props.href.endsWith(`?page=${chapter}`)).length);
+  const dataCommands = nodes(tree, n => n.props?.command?.startsWith("uenv data "));
+  assert.deepEqual(Array.from(dataCommands, n => n.props.command), role === "dataset" ? ["uenv data publish ./my-environment/data --package component.json"] : []);
+  if (role !== "dataset") assert.ok(!text(tree).includes("dataset.yaml"));
+  reset();
+}
 
 const listedTraining = {
   name: "GSM8K training",
@@ -1038,7 +703,7 @@ assert.ok(actualTraining.outcome.includes("0.4688"));
 assert.equal(actualTraining.timeLabel, "结束");
 const staleTraining = runList.catalogItem({ ...commonCatalog, stale: true });
 assert.equal(staleTraining.status, "completed");
-assert.ok(staleTraining.attention.includes("观测已过期"));
+assert.ok(staleTraining.attention.includes("状态暂未更新"));
 const evalCatalog = {
   ...commonCatalog,
   purpose: "evaluation",
@@ -1152,10 +817,18 @@ const mixedProgress = {
 };
 const phaseValues = (overview) =>
   Object.fromEntries(
-    nodes(overview, (node) => node.type === "Metric").map((node) => [
-      node.props.label,
-      node.props.value,
-    ]),
+    [
+      ...nodes(overview, (node) => node.props?.className?.split(" ").includes("run-stage")).map((node) => [
+        progressText(nodes(node, (child) => child.type === "h3")[0]),
+        Number(progressText(nodes(node, (child) => child.type === "strong")[0])),
+      ]),
+      ...nodes(overview, (node) => node.type === "dl").flatMap((node) =>
+        nodes(node, (child) => child.type === "dt").map((term, index) => [
+          progressText(term),
+          Number(progressText(nodes(node, (child) => child.type === "dd")[index])),
+        ]),
+      ),
+    ],
   );
 tree = render(runs.RunProgressOverview, { status: mixedProgress });
 assert.deepEqual(phaseValues(tree), {
@@ -1167,11 +840,7 @@ assert.deepEqual(phaseValues(tree), {
   超时: 1,
   已取消: 1,
 });
-const dispatchedMetric = nodes(
-  tree,
-  (node) => node.type === "Metric" && node.props.label === "已派发",
-)[0];
-assert.ok(progressText(dispatchedMetric.props.sub).includes("其中取消中 1"));
+assert.ok(progressText(tree).includes("其中取消中 1"));
 assert.ok(
   nodes(
     tree,
@@ -1360,7 +1029,7 @@ for (const invalid of ["steps: [", "steps: 0\n"]) {
 }
 reset();
 console.log(
-  "PASS: live task selection, validation, idempotency and refresh; publication waits for Hub; deployment uses fixed identity; training uses real requests, preserves configs and does not fabricate termination or metrics.",
+  "PASS: run and training details, publication and management continue to use real APIs.",
 );
 
 
@@ -1398,29 +1067,32 @@ const versionCalls=[];
 const version={id:refA.id,revision:refA.revision,dataset_package:{id:"datasets/gsm8k",version:"1.0.0",digest:refA.revision},publication_status:"complete",expected_partitions:2,partitions:[{dataset:refA,sample_count:7473},{dataset:refB,sample_count:1319}]};
 runApi.listDatasetVersions=async(id,offset)=>{versionCalls.push([id,offset]);return {versions:[version]};};
 effectsEnabled=true;reset();
-render(datasetViews.DatasetBrowser,{onImport(){}});
+render(datasetViews.DatasetBrowser,{onImportCode(){},onImportData(){}});
 await new Promise(r=>setTimeout(r,230));
-tree=render(datasetViews.DatasetBrowser,{onImport(){}});
+tree=render(datasetViews.DatasetBrowser,{onImportCode(){},onImportData(){}});
 assert.equal(catalogCalls.length,1);assert.equal(versionCalls.length,0);
 assert.equal(nodes(tree,n=>n.type==="tbody")[0].props.children.length,2);
 assert.ok(text(tree).includes("full-gsm8k-probe"));assert.ok(!text(tree).includes("列表分类"));
 button(tree,"查看版本与划分").onClick();
-tree=render(datasetViews.DatasetBrowser,{onImport(){}});
+tree=render(datasetViews.DatasetBrowser,{onImportCode(){},onImportData(){}});
 const vn=nodes(tree,n=>typeof n.type==="function" && n.type.name==="DatasetVersions")[0];
 reset();render(vn.type,vn.props);await new Promise(r=>setTimeout(r,0));
 tree=render(vn.type,vn.props);assert.deepEqual(versionCalls,[[refA.id,0]]);
 assert.equal(nodes(tree,n=>n.type==="tbody")[0].props.children.length,2);
 assert.ok(text(tree).includes("7,473"));assert.ok(text(tree).includes("绑定代码包"));
-button(tree,"查看样本与启用").onClick();tree=render(vn.type,vn.props);
+const boundCodeNode = nodes(tree, n => typeof n.type === "function" && n.type.name === "DatasetCodeSource")[0];
+assert.equal(boundCodeNode.props.component, version.dataset_package);
+
+button(tree,"查看样本").onClick();tree=render(vn.type,vn.props);
 assert.equal(tree.props.row.dataset.revision,refA.revision);
 reset();
 runApi.listDatasetVersions=async()=>({versions:[{...version,publication_status:"publishing",partitions:[version.partitions[0]]}]});
 render(vn.type,vn.props);await new Promise(r=>setTimeout(r,0));tree=render(vn.type,vn.props);
-assert.equal(button(tree,"查看样本与启用").disabled,true);assert.ok(text(tree).includes("尚未发布"));
+assert.equal(button(tree,"查看样本").disabled,true);assert.ok(text(tree).includes("尚未发布"));
 reset();
 runApi.listDatasetCatalog=async()=>{throw Error("directory unavailable")};
-render(datasetViews.DatasetBrowser,{onImport(){}});await new Promise(r=>setTimeout(r,230));
-tree=render(datasetViews.DatasetBrowser,{onImport(){}});assert.ok(text(tree).includes("directory unavailable"));assert.equal(nodes(tree,n=>n.type==="tbody").length,0);
+render(datasetViews.DatasetBrowser,{onImportCode(){},onImportData(){}});await new Promise(r=>setTimeout(r,230));
+tree=render(datasetViews.DatasetBrowser,{onImportCode(){},onImportData(){}});assert.ok(text(tree).includes("directory unavailable"));assert.equal(nodes(tree,n=>n.type==="tbody").length,0);
 reset();effectsEnabled=false;
 console.log("PASS: bounded dataset directory, lazy versions, exact identity and incomplete/error states.");
 
@@ -1538,3 +1210,295 @@ tree = render(datasetViews.DatasetPicker, { label: "数据", onSelect: async () 
 assert.ok(text(tree).includes("无效的后续位置"));
 reset(); effectsEnabled = false;
 console.log("PASS: no-page dataset selection, lazy versions, exact partitions, retained selection and incomplete-directory failures.");
+
+// Dataset navigation is unified; code and data imports keep different inputs.
+reset(); effectsEnabled = false;
+location.hash = "#/datasets?search=existing";
+tree = render(resources.Datasets);
+assert.equal(nodes(tree, n => n.type === "Tabs").length, 0);
+const browserOf = view => nodes(view, n => n.type === datasetViews.DatasetBrowser)[0];
+assert.equal(browserOf(tree).props.initialSearch, "existing");
+browserOf(tree).props.onImportCode();
+tree = render(resources.Datasets);
+let importNode = nodes(tree, n => n.type === delivery.ResourceDelivery)[0];
+assert.equal(importNode.props.resource.kind, "dataset");
+assert.equal(importNode.props.component, undefined, "code import starts with an uploaded project");
+importNode.props.onClose();
+tree = render(resources.Datasets);
+assert.equal(browserOf(tree).props.revision, 1, "closing import refreshes the existing dataset list");
+browserOf(tree).props.onImportData();
+tree = render(resources.Datasets);
+assert.equal(nodes(tree, n => n.type === delivery.ResourceDelivery).length, 0, "data import requires a code version");
+const codePicker = nodes(tree, n => n.type === resources.PackagePicker)[0];
+assert.equal(codePicker.props.role, "dataset");
+const importComponent = { id: "dataset-code", version: "1.2.3", digest: "sha256:" + "d".repeat(64) };
+codePicker.props.onSelect(importComponent, {});
+tree = render(resources.Datasets);
+importNode = nodes(tree, n => n.type === delivery.ResourceDelivery)[0];
+assert.equal(importNode.props.component, importComponent, "data import retains the resolved code identity");
+const dataImportProps = importNode.props;
+importNode.props.onClose();
+tree = render(resources.Datasets);
+browserOf(tree).props.onImportData();
+tree = render(resources.Datasets);
+assert.ok(nodes(tree, n => n.type === resources.PackagePicker).length, "reopening data import cannot retain an old code selection");
+nodes(tree, n => n.type === "Modal")[0].props.onClose();
+tree = render(resources.Datasets);
+assert.equal(browserOf(tree).props.onManageCode, undefined);
+assert.equal(nodes(tree, n => n.type === "Modal").length, 0, "closing import leaves only the dataset list");
+const detailNode = render(resources.DatasetDetail, { id: "data%2Fone" });
+assert.equal(detailNode.type, resources.Datasets);
+assert.equal(detailNode.props.exactId, "data/one");
+
+// Exercise the existing delivery endpoints through each imported input kind.
+let uploadedFiles = [], datasetInputs = [];
+runApi.uploadArchive = async file => {
+  uploadedFiles.push(file.name);
+  return { id: file.name, name: file.name, size_bytes: 10 };
+};
+runApi.publishDataset = async (uploadId, component, key) => {
+  datasetInputs.push({ uploadId, component });
+  return { id: key };
+};
+reset();
+tree = render(delivery.ResourceDelivery, dataImportProps);
+assert.equal(nodes(tree, n => n.type === "Field" && n.props.label === "代码项目 ZIP").length, 0);
+const dataFileInput = field(tree, "数据目录 ZIP");
+dataFileInput.onChange({ target: { files: [{ name: "data.zip" }] } });
+await settle();
+tree = render(delivery.ResourceDelivery, dataImportProps);
+await button(tree, "准备并发布数据").onClick();
+await settle();
+assert.equal(datasetInputs.length, 1);
+assert.equal(datasetInputs[0].uploadId, "data.zip");
+assert.equal(datasetInputs[0].component, importComponent);
+reset();
+const codeImportProps = { resource: { kind: "dataset", id: "", version: "" }, onClose() {} };
+tree = render(delivery.ResourceDelivery, codeImportProps);
+assert.equal(nodes(tree, n => n.type === "Field" && n.props.label === "数据目录 ZIP").length, 0);
+field(tree, "代码项目 ZIP").onChange({ target: { files: [{ name: "code.zip" }] } });
+await settle();
+tree = render(delivery.ResourceDelivery, codeImportProps);
+const beforeCodeImports = publishInputs.length;
+await button(tree, "构建并发布代码").onClick();
+await settle();
+assert.equal(publishInputs.length, beforeCodeImports + 1);
+assert.equal(publishInputs.at(-1).input.role, "dataset");
+assert.equal(publishInputs.at(-1).input.upload_id, "code.zip");
+assert.deepEqual(uploadedFiles, ["data.zip", "code.zip"]);
+reset();
+console.log("PASS: unified dataset navigation, separate code/data imports, fixed code binding and existing publication endpoints.");
+
+effectsEnabled = true; reset();
+const sourceReads = [];
+let failSource = true;
+runApi.getPackageSource = async (reference, signal) => {
+  sourceReads.push({ reference, signal });
+  if (failSource) throw Error("source unavailable");
+  return { "adapter.py": "bound source" };
+};
+tree = render(boundCodeNode.type, boundCodeNode.props);
+assert.equal(sourceReads.length, 0, "listing versions does not fetch source");
+button(tree, "查看绑定代码").onClick();
+render(boundCodeNode.type, boundCodeNode.props); await settle();
+tree = render(boundCodeNode.type, boundCodeNode.props);
+assert.ok(text(tree).includes("source unavailable"));
+assert.equal(sourceReads[0].reference, version.dataset_package);
+failSource = false;
+button(tree, "重试读取代码").onClick();
+render(boundCodeNode.type, boundCodeNode.props); await settle();
+tree = render(boundCodeNode.type, boundCodeNode.props);
+const boundSource = nodes(tree, n => n.props?.origin === "当前数据版本绑定的代码")[0];
+assert.equal(boundSource.props.files["adapter.py"], "bound source");
+button(tree, "收起绑定代码").onClick();
+tree = render(boundCodeNode.type, boundCodeNode.props);
+assert.equal(nodes(tree, n => n.props?.origin === "当前数据版本绑定的代码").length, 0);
+assert.ok(sourceReads.at(-1).signal.aborted);
+reset(); effectsEnabled = false;
+// Resource browsing retains publication and source access without a web editor.
+assert.equal(resources.ComponentEditor, undefined);
+for (const allowed of [false, true]) {
+  context.capabilities = { platform: true, publication: allowed, environment_publication: true };
+  const datasetPage = render(datasetViews.DatasetBrowser, { onImportCode() {}, onImportData() {} });
+  assert.equal(nodes(datasetPage, n => n.type === guide.PublicationGuide)[0].props.role, "dataset");
+  assert.equal(nodes(datasetPage, n => n.type === "Button" && text(n).includes("开发数据集代码")).length, 0);
+  for (const kind of ["agent", "tool"]) {
+    reset();
+    const catalog = resources.ComponentCatalog({ kind });
+    const page = render(catalog.type, catalog.props);
+    assert.equal(nodes(page, n => n.type === "Button" && text(n).includes("从 SDK 模板开发")).length, 0);
+    const publicationGuide = nodes(page, n => n.type === guide.PublicationGuide)[0];
+    assert.equal(publicationGuide.props.role, kind === "tool" ? "tools" : "agent");
+    assert.equal(nodes(page, n => n.type === "Button" && text(n).includes("上传代码项目")).length, allowed ? 1 : 0);
+  }
+  reset();
+}
+context.capabilities = { publication: true };
+for (const kind of ["agent", "tool"]) {
+  const catalog = resources.ComponentCatalog({ kind });
+  assert.equal(catalog.props.role, kind === "tool" ? "tools" : "agent");
+  const page = render(catalog.type, catalog.props);
+  assert.ok(button(page, "上传代码项目"));
+  reset();
+}
+context.capabilities = { platform: true, publication: false };
+context.identity = { workspace_id: "alice-space" };
+effectsEnabled = true;
+const hubCatalogViews = [];
+runApi.packageCatalog = async (...args) => {
+  hubCatalogViews.push(args.at(-1));
+  return { packages: [] };
+};
+for (const kind of ["agent", "tool"]) {
+  const catalog = resources.ComponentCatalog({ kind });
+  const page = render(catalog.type, catalog.props);
+  assert.equal(nodes(page, n => n.type === "Button" && text(n).includes("上传代码项目")).length, 0);
+  const viewTabs = nodes(page, n => n.props?.value === "public" && typeof n.props?.onChange === "function")[0];
+  assert.equal(hubCatalogViews.at(-1), "public");
+  assert.ok(viewTabs, "platform hub exposes workspace/public selector");
+  viewTabs.props.onChange("mine");
+  const changed = render(catalog.type, catalog.props);
+  assert.ok(nodes(changed, n => n.props?.value === "mine").length);
+  assert.equal(hubCatalogViews.at(-1), "mine");
+  await settle();
+  reset();
+}
+context.identity = undefined;
+context.capabilities = {};
+console.log("PASS: bound source is lazy, pinned and retryable; agent/tool catalogs remain available.");
+
+// All purposes use the same CLI guide; browsing never validates or submits work.
+effectsEnabled = true;
+let unexpectedRequests = 0;
+for (const method of ["validateRun", "submitRun", "validateTraining", "createTraining", "getTrainingTemplate", "getDatasetManifest"])
+  runApi[method] = async () => { unexpectedRequests++; throw Error("Command guide must not prepare work"); };
+context.capabilities = { platform: true, submissions: true, local_training: true };
+for (const [purpose, file] of [["evaluation", "evaluate.yaml"], ["trajectory_collection", "collect.yaml"], ["training", "train.yaml"]]) {
+  reset();
+  tree = render(guide.CommandGuide, { initialPurpose: purpose, dataset: publishedDataset });
+  await settle();
+  assert.ok(text(tree).includes(publishedDataset.revision));
+  assert.ok(!text(tree).includes("配置助手"));
+  assert.equal(nodes(tree, n => ["DatasetPicker", "ConfigEditor", "RunCreationLayout"].includes(n.type)).length, 0);
+  const commands = nodes(tree, n => typeof n.props?.command === "string").map(n => n.props.command);
+  assert.ok(commands.includes("python -m pip install -U uenv-bridge"));
+  assert.ok(commands.some(c => c.includes("--run " + file)));
+  if (purpose === "training") {
+    const command = commands.find(c => c.includes("training start"));
+    tree = render(guide.CommandGuide, { initialPurpose: purpose, dataset: publishedDataset });
+    assert.ok(nodes(tree, n => n.props?.command === command).length, "rerender preserves the training ID");
+  }
+}
+assert.equal(unexpectedRequests, 0);
+reset(); effectsEnabled = false;
+console.log("PASS: all task types use CLI commands without configuration forms or submission requests.");
+
+// Workspace names are presentation only; navigation, selection and copying use full IDs.
+const nameWorkspace = "00000000-0000-4000-8000-000000000001";
+const namePrefix = `workspaces/${nameWorkspace}/`;
+context.identity = { workspace_id: nameWorkspace };
+context.capabilities = { platform: true };
+assert.equal(d.resourceName(namePrefix + "my-dataset", nameWorkspace), "my-dataset");
+assert.equal(d.resourceName(namePrefix + "nested/my-dataset", nameWorkspace), "nested/my-dataset");
+for (const id of ["datasets/gsm8k", "workspaces/another-space/my-dataset", namePrefix])
+  assert.equal(d.resourceName(id, nameWorkspace), id);
+assert.equal(d.resourceName(namePrefix + "my-dataset"), namePrefix + "my-dataset");
+const fullIdCopy = view => nodes(view, n => n.type === guide.CopyCommand && n.props.label === "ID")[0]?.props;
+const ownRef = { ...refA, id: namePrefix + "my-dataset" };
+const ownVersion = { ...version, id: ownRef.id, dataset_package: { ...version.dataset_package, id: ownRef.id },
+  partitions: [{ dataset: ownRef, sample_count: 2 }] };
+const nameReads = [];
+runApi.listDatasetCatalog = async (_search, _offset, _signal, view) => {
+  nameReads.push(["catalog", view]); return { datasets: [{ id: ownRef.id, version_count: 1 }] };
+};
+runApi.listDatasetVersions = async (id, _offset, _signal, view) => {
+  nameReads.push(["versions", id, view]); return { versions: [ownVersion] };
+};
+reset(); effectsEnabled = true;
+render(datasetViews.DatasetBrowser, { onImportCode() {}, onImportData() {} });
+tree = render(datasetViews.DatasetBrowser, { onImportCode() {}, onImportData() {} });
+nodes(tree, n => n.props.value === "public" && typeof n.props.onChange === "function")[0].props.onChange("mine");
+render(datasetViews.DatasetBrowser, { onImportCode() {}, onImportData() {} });
+await new Promise(resolve => setTimeout(resolve, 230));
+tree = render(datasetViews.DatasetBrowser, { onImportCode() {}, onImportData() {} });
+const ownRow = nodes(tree, n => n.type === "tbody")[0];
+assert.equal(text(nodes(ownRow, n => n.type === "strong")[0]), "my-dataset");
+assert.equal(nodes(ownRow, n => n.type === "strong")[0].props.title, ownRef.id);
+button(tree, "查看版本与划分").onClick();
+tree = render(datasetViews.DatasetBrowser, { onImportCode() {}, onImportData() {} });
+const ownVersions = nodes(tree, n => typeof n.type === "function" && n.type.name === "DatasetVersions")[0];
+assert.equal(ownVersions.props.id, ownRef.id);
+reset(); render(ownVersions.type, ownVersions.props); await settle();
+tree = render(ownVersions.type, ownVersions.props);
+assert.equal(tree.props.title, "my-dataset");
+assert.equal(fullIdCopy(tree).command, ownRef.id);
+assert.deepEqual(nameReads.at(-1), ["versions", ownRef.id, "mine"]);
+button(tree, "查看样本").onClick();
+tree = render(ownVersions.type, ownVersions.props);
+const ownSheet = tree;
+runApi.getDatasetManifest = async ref => {
+  nameReads.push(["manifest", ref.id]); return { dataset_package: ownVersion.dataset_package };
+};
+runApi.getSamples = async ref => { nameReads.push(["samples", ref.id]); return []; };
+reset(); render(ownSheet.type, ownSheet.props); await settle();
+tree = render(ownSheet.type, ownSheet.props);
+assert.equal(tree.props.title, "my-dataset");
+assert.equal(fullIdCopy(tree).command, ownRef.id);
+assert.deepEqual(nameReads.slice(-2), [["manifest", ownRef.id], ["samples", ownRef.id]]);
+button(tree, "用于运行").onClick(); tree = render(ownSheet.type, ownSheet.props);
+assert.equal(nodes(tree, n => n.type === guide.CommandGuide)[0].props.dataset.id, ownRef.id);
+
+reset(); render(datasetViews.DatasetPicker, { label: "训练数据", selected: ownRef, onSelect: async () => {} }); await settle();
+tree = render(datasetViews.DatasetPicker, { label: "训练数据", selected: ownRef, onSelect: async () => {} });
+const ownOption = nodes(tree, n => n.type === "option" && n.props.value === ownRef.id)[0];
+assert.equal(text(ownOption), "my-dataset");
+assert.ok(text(tree).includes("已选择：my-dataset / train"));
+
+for (const kind of ["agent", "tool"]) {
+  const id = namePrefix + (kind === "agent" ? "my-agent" : "my-tools");
+  const name = d.resourceName(id, nameWorkspace);
+  const release = { id, version: "0.1.0", manifest: {} };
+  const packageReads = [];
+  runApi.packageCatalog = async role => { packageReads.push(["catalog", role]); return { packages: [{ id, version_count: 1 }] }; };
+  runApi.listPackageReleases = async value => { packageReads.push(["versions", value]); return { releases: [release] }; };
+  runApi.getPackage = async ref => { packageReads.push(["resolve", ref.id, ref.version]); return { component: { ...ref, digest: refA.revision }, manifest: {} }; };
+  reset();
+  const catalog = resources.ComponentCatalog({ kind });
+  render(catalog.type, catalog.props); await settle();
+  tree = render(catalog.type, catalog.props);
+  assert.equal(text(nodes(tree, n => n.type === "tbody")[0]).startsWith(name), true);
+  button(tree, "查看版本").onClick(); tree = render(catalog.type, catalog.props);
+  const packageVersions = nodes(tree, n => typeof n.type === "function" && n.type.name === "PackageVersions")[0];
+  assert.equal(packageVersions.props.id, id);
+  packageVersions.props.onSelect(release); tree = render(catalog.type, catalog.props);
+  const packageSheet = nodes(tree, n => typeof n.type === "function" && n.type.name === "PackageSheet")[0];
+  reset(); render(packageVersions.type, packageVersions.props); await settle();
+  tree = render(packageVersions.type, packageVersions.props);
+  assert.equal(tree.props.title, name + " · 代码版本");
+  assert.equal(fullIdCopy(tree).command, id);
+  assert.deepEqual(packageReads.at(-1), ["versions", id]);
+  reset(); render(packageSheet.type, packageSheet.props); await settle();
+  tree = render(packageSheet.type, packageSheet.props);
+  assert.equal(tree.props.title, name + "@0.1.0");
+  assert.equal(fullIdCopy(tree).command, id);
+  assert.deepEqual(packageReads.at(-1), ["resolve", id, "0.1.0"]);
+  runApi.listPackages = async () => ({ releases: [release] });
+  let selectedId;
+  const props = { label: "组件", defaultId: "", disabled: false, onSelect: component => { selectedId = component.id; } };
+  reset(); tree = render(resources.PackagePicker, props);
+  await button(tree, "查询发布版本").onClick(); tree = render(resources.PackagePicker, props);
+  assert.equal(text(nodes(tree, n => n.type === "code")[0]), name + " @ 0.1.0");
+  await button(tree, "选择该版本").onClick(); assert.equal(selectedId, id);
+  reset(); tree = render(guide.CopyCommand, { command: id, label: "ID" });
+  await nodes(tree, n => n.type === "Button")[0].props.onClick();
+  tree = render(guide.CopyCommand, { command: id, label: "ID" });
+  assert.equal(nodes(tree, n => n.type === "Button")[0].props["aria-label"], "已复制ID");
+  assert.equal(clipboardWrites.at(-1), id);
+}
+reset(); effectsEnabled = false;
+const sourceBrowser = load("ComponentSource.tsx");
+tree = render(sourceBrowser.ComponentSource, { id: ownRef.id, files: { "adapter.py": "bound source" } });
+assert.equal(text(nodes(tree, n => n.type === "span")[0]), "作者项目文件 · my-dataset");
+assert.equal(nodes(tree, n => n.type === "span")[0].props.title, ownRef.id);
+reset(); context.identity = undefined; context.capabilities = {};
+console.log("PASS: readable personal resource names preserve exact catalog, version, source, YAML and copied identities across datasets, agents and tools.");

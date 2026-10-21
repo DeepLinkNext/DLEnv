@@ -69,5 +69,28 @@ class NodeOperationsTests(unittest.TestCase):
                              {'entry': 'new', 'request': {'value': 2}})
 
 
-if __name__ == '__main__':
+
+
+class AdditiveProfileOperationsTests(unittest.TestCase):
+    def setUp(self):
+        p=patch.object(node,"safe_home",lambda value:Path(value));p.start();self.addCleanup(p.stop)
+    def test_profile_cli_forwards_explicit_mode(self):
+        request={'expected':{},'desired':{},'check_only':True,'worker_paused':True}
+        with patch.object(sys,'stdin',io.StringIO(json.dumps(request))),patch.object(node,'update_configuration',return_value={'changed':['worker']}) as update,contextlib.redirect_stdout(io.StringIO()):
+            operations.main(['profile-add','--prefix',str(ROOT/'fixture-home')])
+        update.assert_called_once_with(ROOT/'fixture-home',additive_process_profile=True,**request)
+    def test_ordinary_cli_cannot_smuggle_profile_mode(self):
+        with patch.object(sys,'stdin',io.StringIO(json.dumps({'additive_process_profile':True}))),self.assertRaisesRegex(ValueError,'EXPLICIT_OPERATION'):
+            operations.main(['configure','--prefix',str(ROOT/'fixture-home')])
+    def test_shared_dispatcher_preserves_default_and_selects_new_owner(self):
+        class Connection:
+            def __init__(self):self.calls=[]
+            def run(self,cmd,**kw):self.calls.append((cmd,kw));return '{}'
+        c=Connection();n=SimpleNamespace(install_dir='/owned/home')
+        cluster.node_operation(c,n,'inspect');self.assertEqual(c.calls[-1][0][3],'/owned/home/current/deploy/installer/operations.py')
+        cluster.add_node_process_profile(c,n,{}, {},management_root='/owned/manager-new',check_only=True,worker_paused=True)
+        self.assertEqual(c.calls[-1][0][3],'/owned/manager-new/deploy/installer/operations.py')
+        self.assertEqual(c.calls[-1][0][4],'profile-add')
+
+if __name__ == "__main__":
     unittest.main()

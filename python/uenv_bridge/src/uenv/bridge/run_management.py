@@ -1,5 +1,5 @@
 """Durable bounded submission. Server still owns scheduling, execution and results."""
-from .evaluation import window_batch
+from .evaluation import window_batch, validate_window_receipt
 from .management_client import run_registration
 from uuid import uuid4
 
@@ -15,13 +15,13 @@ class RunController:
         client.registry.validate("BatchRequest", prepared)
         # Exact prepared identities must be durable before any remote side effect.
         self.journal.save_window(identifier, prepared, batch_size)
-        client.management.register_run(run_registration(prepared, name=name))
+        client.management.register_run({**run_registration(prepared, name=name), **self.journal.ownership(identifier), **self.journal.training_link(identifier)})
 
     def advance(self, client, identifier):
         work = self.journal.read_window(identifier)
         prepared = work["prepared"]
         run_id = prepared["run_spec"]["run_id"]
-        registration = run_registration(prepared, name=self.journal.get(identifier)["name"])
+        registration = {**run_registration(prepared, name=self.journal.get(identifier)["name"]), **self.journal.ownership(identifier), **self.journal.training_link(identifier)}
         record = client.management.register_run(registration)
         lease = client.management.claim("run", run_id, self.owner)
         observation = {"lease": lease, "sequence": record.get("observation", {}).get("sequence", 0) + 1, "source": "bridge"}
@@ -61,9 +61,7 @@ class RunController:
             size = min(work["batch_size"], len(prepared["episodes"])) if start == 0 else 1
             chunk = window_batch(prepared, work["batch_size"], start, size)
             receipt = client.submit_prepared(chunk)
-            if (receipt["batch_id"] != chunk["batch_id"]
-                    or receipt["episode_ids"] != [e["episode_id"] for e in chunk["episodes"]]):
-                raise ValueError("SUBMISSION_RECEIPT_MISMATCH")
+            validate_window_receipt(chunk, receipt)
             work["pending"].extend(receipt["episode_ids"])
             work["next_index"] += size
             self.journal.window_checkpoint(identifier, work)

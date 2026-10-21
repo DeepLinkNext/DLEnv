@@ -4,6 +4,7 @@ import json
 
 import time
 from uenv.sdk import Scorer, ScoreInput, ScoreResult
+from uenv.sdk.errors import RpcError
 
 
 def _answer(request, scorer):
@@ -87,10 +88,10 @@ class SweProScorer(Scorer):
         workspace = self.workspace
         prepare_repository(request.task, workspace, self.copy_artifact)
         report = _run_swe(request, self, workspace, "multi_runner")
-        if report["status"] != "ok":
-            raise RuntimeError(report["error"]["code"])
-        workspace.write_file("score-report.json", json.dumps(report["report"]).encode())
+        workspace.write_file("score-report.json", json.dumps(report).encode())
         evidence = workspace.export_file("score-report.json", media_type="application/json")
+        if report["status"] != "ok":
+            raise RpcError(report["error"]["code"])
         passed = report["success"]
         return ScoreResult(passed, [{"name": "resolved", "value": float(passed), "unit": "ratio", "direction": "higher"}],
                            float(passed), evidence=[evidence])

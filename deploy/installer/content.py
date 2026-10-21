@@ -73,13 +73,14 @@ def initialize_hub(release, endpoint, *, publish, components, installation_root=
 def drain(config, timeout):
     import grpc
     from uenv.sdk.tls import grpc_roots
+    from uenv.sdk.service_auth import authenticated_channel
     from urllib.parse import urlsplit
     from uenv.v1 import services_pb2 as pb, services_pb2_grpc as rpc
     endpoint = urlsplit(config["endpoint"])
     if endpoint.scheme not in {"http", "https"} or not endpoint.hostname or endpoint.username or endpoint.password or endpoint.path not in {"", "/"} or endpoint.query or endpoint.fragment:
         raise ValueError("Worker endpoint must be an HTTP(S) origin")
     channel = grpc.secure_channel(endpoint.netloc, grpc.ssl_channel_credentials(root_certificates=grpc_roots())) if endpoint.scheme == "https" else grpc.insecure_channel(endpoint.netloc)
-    with channel:
+    with authenticated_channel(channel, config["endpoint"]) as channel:
         worker = rpc.WorkerServiceStub(channel)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -93,6 +94,7 @@ def drain(config, timeout):
 
 def health(role, config):
     from uenv.sdk.tls import context, grpc_roots
+    from uenv.sdk.service_auth import authenticated_channel
     if role == "hub":
         import urllib.request
         # Match the certificate's advertised name, supplied by the coordinator.
@@ -106,7 +108,7 @@ def health(role, config):
         from urllib.parse import urlsplit
         parsed = urlsplit(endpoint)
         channel = grpc.secure_channel(parsed.netloc, grpc.ssl_channel_credentials(root_certificates=grpc_roots())) if parsed.scheme == "https" else grpc.insecure_channel(parsed.netloc)
-        with channel:
+        with authenticated_channel(channel, endpoint) as channel:
             grpc.channel_ready_future(channel).result(timeout=10)
             rpc.EpisodeServiceStub(channel).ListRuns(pb.RunListRequest(limit=1, offset=0), timeout=10)
         from uenv.sdk.hub import HubClient

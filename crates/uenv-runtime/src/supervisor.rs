@@ -81,7 +81,7 @@ impl<'a> EpisodeSupervisor<'a> {
     }
 
     /// The only per-attempt execution entry. All effective choices come from
-    /// `dispatch.plan`; sibling fields are lease and cumulative transport state.
+    /// `dispatch.plan`; scheduling estimates are audit metadata only, never execution limits.
     /// Injected ports are process dependencies, not configuration.
     #[allow(clippy::too_many_arguments)]
     pub fn execute(
@@ -220,11 +220,14 @@ impl<'a> EpisodeSupervisor<'a> {
             }
         };
 
+        let execution_finished_at_ms = self.clock.unix_time_ms();
         let _ = trajectory.record(
             "state",
             json!({"phase": "cleaning"}),
             self.clock.unix_time_ms(),
         );
+        // Read attempt-scoped telemetry before Backend::close removes its cgroup.
+        let observed_resource_sample = backend.resource_sample();
         let scorer_cleanup = match scorer_host.as_mut() {
             Some(host) => host.close(),
             None => Ok(()),
@@ -249,6 +252,8 @@ impl<'a> EpisodeSupervisor<'a> {
             "failed"
         };
 
+        let finished_at_ms = self.clock.unix_time_ms();
+
         let mut result = Map::from_iter([
             ("run_id".to_owned(), plan["run_id"].clone()),
             ("episode_id".to_owned(), plan["episode_id"].clone()),
@@ -261,15 +266,21 @@ impl<'a> EpisodeSupervisor<'a> {
             ),
             ("usage".to_owned(), budget.usage().to_value()),
             ("started_at_ms".to_owned(), json!(started_at_ms)),
-            (
-                "finished_at_ms".to_owned(),
-                json!(self.clock.unix_time_ms()),
-            ),
+            ("finished_at_ms".to_owned(), json!(finished_at_ms)),
             (
                 "cleanup_status".to_owned(),
                 Value::String(cleanup_status.to_owned()),
             ),
         ]);
+        if let Some(mut sample) = observed_resource_sample
+            && let Some(object) = sample.as_object_mut()
+        {
+            object.insert(
+                "duration_ms".to_owned(),
+                json!(execution_finished_at_ms.saturating_sub(started_at_ms)),
+            );
+            result.insert("resource_sample".to_owned(), sample);
+        }
         if let Some(completed) = completed {
             result.insert("final_answer".to_owned(), completed.final_answer);
             result.insert(
@@ -419,6 +430,16 @@ impl<'a> EpisodeSupervisor<'a> {
                 self.clock.unix_time_ms(),
             )
             .map_err(|error| error.in_phase("persist"))?;
+        // Final submission is now immutable in the artifact store. Release
+        // task role writers before remounting their shared workspace read-only.
+        // The separate scorer role retains its own capability and lifecycle.
+        agent_host
+            .close()
+            .map_err(|error| error.in_phase("environment"))?;
+        tool_host.close().map_err(|error| error.in_phase("tool"))?;
+        environment_host
+            .close()
+            .map_err(|error| error.in_phase("environment"))?;
         let backend_freeze_timeout_ms = budget
             .remaining_finalize_ms(self.clock)
             .map_err(|error| error.in_phase("environment"))?;
@@ -506,6 +527,9 @@ fn error_record(error: &ControlError, phase: &str) -> Value {
             "operation_id".to_owned(),
             Value::String(operation_id.clone()),
         );
+    }
+    if let Some(reference) = &error.diagnostic_ref {
+        record["diagnostic_ref"] = reference.clone();
     }
     record
 }
