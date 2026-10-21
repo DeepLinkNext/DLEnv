@@ -141,6 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             schema:Arc::new(uenv_contracts::ContractSchema::bundled()),
             capabilities:config.capabilities, files:config.files,
             model_admission: Arc::new(std::sync::RwLock::new(None)),
+            checkpoints: None,
         };
         let mut ledger = WorkerLedger::open(&config.database)?;
         let receipt = uenv_worker::application::recovery::recover_exhausted_cleanup(
@@ -353,26 +354,88 @@ async fn serve(
         &packages,
         &backends,
     )?);
+    let checkpoints = uenv_worker::application::checkpoint::CheckpointStore::open(
+        &config.database.with_file_name("checkpoints.db"),
+        &config.files,
+    )?;
     let executor = Arc::new(ManagedExecutor {
         settings: config.runtime,
         schema: schema.clone(),
         capabilities: config.capabilities,
         files: config.files.clone(),
         model_admission: Arc::new(std::sync::RwLock::new(None)),
+        checkpoints: Some(checkpoints.clone()),
     });
+    // Partition interrupted attempts: resumable checkpoints keep their
+    // backend session and are re-executed from the checkpoint after the
+    // coordinator is up; unknown-operation attempts are closed out with an
+    // explicit non-retryable code instead of blindly re-running side effects;
+    // everything else keeps the existing restart recovery.
+    let mut resumable: Vec<(Value, Value)> = Vec::new();
+    let mut blocked: Vec<Value> = Vec::new();
+    let mut remaining: Vec<Value> = Vec::new();
     for dispatch in ledger.unfinished()? {
-        if dispatch["plan"]["execution_kind"] != "instance_interaction" {
-            executor.recover(&dispatch["plan"])?;
+        if dispatch["plan"]["execution_kind"] == "instance_interaction" {
+            remaining.push(dispatch);
+            continue;
         }
+        let episode_id = dispatch["plan"]["episode_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        match checkpoints.resume_candidate(&episode_id) {
+            Ok(Some(candidate))
+                if checkpoints
+                    .unknown_operations(&episode_id, &candidate.epoch)?
+                    .is_empty() =>
+            {
+                resumable.push((
+                    dispatch,
+                    json!({"manifest": candidate.manifest, "state": candidate.state}),
+                ));
+            }
+            Ok(Some(_)) => blocked.push(dispatch),
+            _ => remaining.push(dispatch),
+        }
+    }
+    for dispatch in &remaining {
+        executor.recover(&dispatch["plan"])?;
     }
     let mut files = uenv_common::storage::LocalFileStore::open(&config.files)?;
     use uenv_common::ports::Clock;
+    let now = uenv_common::ports::SystemClock.unix_time_ms();
+    for dispatch in &blocked {
+        let result = uenv_worker::application::recovery::recover_claimed_attempt(
+            &schema,
+            &mut files,
+            &uenv_worker::application::recovery::spool_directory(&config.files)?,
+            dispatch,
+            now,
+            uenv_contracts::ControlError::new("CHECKPOINT_OPERATION_UNKNOWN"),
+            |plan| executor.recover(plan),
+        )?;
+        ledger.finish(&result, &schema)?;
+        eprintln!(
+            "Checkpoint resume blocked for {}: unknown operation state",
+            dispatch["plan"]["episode_id"]
+        );
+    }
+    let skip_episodes: std::collections::BTreeSet<String> = resumable
+        .iter()
+        .map(|(dispatch, _)| {
+            dispatch["plan"]["episode_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
     let recovered = uenv_worker::application::recovery::recover_interrupted(
         &mut ledger,
         &schema,
         &mut files,
         &uenv_worker::application::recovery::spool_directory(&config.files)?,
-        uenv_common::ports::SystemClock.unix_time_ms(),
+        now,
+        &skip_episodes,
         |_| Ok(()),
     )?;
     if recovered > 0 {
@@ -392,13 +455,16 @@ async fn serve(
             return Ok(());
         }
     }
-    let service = Arc::new(WorkerEpisodeService::new(
-        schema.clone(),
-        registration,
-        config.epoch,
-        ledger,
-        config.files.clone(),
-    )?);
+    let service = Arc::new(
+        WorkerEpisodeService::new(
+            schema.clone(),
+            registration,
+            config.epoch,
+            ledger,
+            config.files.clone(),
+        )?
+        .with_checkpoint_store(checkpoints.clone()),
+    );
 
     let (health, health_service) = tonic_health::server::health_reporter();
     let control_plane = Arc::new(ControlPlaneClient::new(
@@ -416,6 +482,16 @@ async fn serve(
         control_plane,
         preparation.clone(),
     ));
+    // Resume checkpointed attempts interrupted by the previous process. The
+    // Server still holds their original lease; results are fenced by it.
+    for (dispatch, resume) in resumable {
+        let coordinator = coordinator.clone();
+        tokio::spawn(async move {
+            if let Err(error) = coordinator.dispatch_resume(dispatch, resume).await {
+                eprintln!("Checkpoint resume failed: {} {}", error.code, error);
+            }
+        });
+    }
     let rpc = WorkerGrpc::new(coordinator.clone(), schema).with_health(health.clone());
     health
         .set_service_status(

@@ -317,6 +317,18 @@ fn decimal_sum_fits(limit: &Value, values: &[&Value]) -> Result<bool> {
 }
 
 pub fn compatible(worker: &Value, plan: &Value) -> bool {
+    // Instance plans carry no dataset or catalog components; only the
+    // plan's explicit capabilities constrain placement. The env-gateway
+    // backend is a Worker runtime capability, not a catalog item.
+    if plan["execution_kind"] == "instance_interaction" {
+        let Some(capabilities) = worker["capabilities"].as_array() else {
+            return false;
+        };
+        let Some(required) = plan["required_capabilities"].as_array() else {
+            return false;
+        };
+        return required.iter().all(|value| capabilities.contains(value));
+    }
     if !worker["datasets"]
         .as_array()
         .is_some_and(|values| values.contains(&plan["resolved_dataset"]))

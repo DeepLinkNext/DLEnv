@@ -418,6 +418,23 @@ pub fn retry_execution_plan(
     seal_plan(&Value::Object(next))
 }
 
+/// Build the plan for a checkpoint-resume attempt. This is not a failure
+/// retry: the attempt counter still advances for fencing, but the resume is
+/// not charged against `max_attempts`, and the locked configuration is
+/// carried over unchanged apart from `checkpoint_resume`.
+pub fn resume_execution_plan(
+    plan: &Value,
+    resume: &Value,
+    schema: &ContractSchema,
+) -> Result<Value> {
+    validate_execution_plan(plan, schema)?;
+    let attempt_id = u64_field(plan, "attempt_id")?;
+    let mut next = object(plan, "ExecutionPlan")?.clone();
+    next.insert("attempt_id".to_owned(), json!(attempt_id + 1));
+    next.insert("checkpoint_resume".to_owned(), resume.clone());
+    seal_plan(&Value::Object(next))
+}
+
 fn matches_ref(requested: &Value, resolved: &Value) -> Result<bool> {
     Ok(string(requested, "id")? == string(resolved, "id")?
         && string(requested, "version")? == string(resolved, "version")?

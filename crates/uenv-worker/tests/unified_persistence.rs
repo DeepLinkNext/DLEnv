@@ -155,6 +155,7 @@ fn restart_recovers_partial_evidence_then_replays_outbox_without_model_calls() {
             &uenv_worker::application::recovery::spool_directory(&temp.path().join("files"))
                 .unwrap(),
             now + 10,
+            &std::collections::BTreeSet::new(),
             |saved| {
                 assert_eq!(saved, &plan);
                 cleanups += 1;
@@ -315,6 +316,7 @@ fn prepared_completion_survives_crash_on_either_side_of_terminal_write() {
             &uenv_worker::application::recovery::spool_directory(&temp.path().join("files"))
                 .unwrap(),
             now + 20,
+            &std::collections::BTreeSet::new(),
             |_| Ok(()),
         )
         .unwrap();
@@ -352,6 +354,7 @@ fn cleanup_retry_is_durable_bounded_and_never_rewrites_result() {
         &mut files,
         &uenv_worker::application::recovery::spool_directory(&temp.path().join("files")).unwrap(),
         now + 10,
+        &std::collections::BTreeSet::new(),
         |_| Err(ControlError::new("TEST_CLEANUP_FAILED")),
     )
     .unwrap();

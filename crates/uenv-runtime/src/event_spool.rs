@@ -96,6 +96,52 @@ impl EventSpool {
         sync_directory(root)
     }
 
+    /// Rotate a crashed attempt's journal out of its canonical directory
+    /// before a fenced checkpoint resume starts a fresh trajectory under
+    /// the same attempt identity. The archived journal stays on disk as
+    /// local evidence only; no automatic reader consumes it. A journal
+    /// without events needs no rotation.
+    pub fn archive_existing(root: &Path, plan: &Value) -> Result<()> {
+        let identity = canonical_bytes(&json!([
+            plan["run_id"],
+            plan["episode_id"],
+            plan["attempt_id"]
+        ]))?;
+        let directory = root.join(digest_bytes(&identity).replace(':', "-"));
+        if !directory.try_exists().map_err(io_error)? {
+            return Ok(());
+        }
+        let has_events = fs::read_dir(&directory)
+            .map_err(io_error)?
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                let path = entry.path();
+                path.extension().is_some_and(|e| e == "json")
+                    && path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|stem| {
+                            stem.len() == 20 && stem.bytes().all(|b| b.is_ascii_digit())
+                        })
+            });
+        if !has_events {
+            return Ok(());
+        }
+        let name = directory
+            .file_name()
+            .ok_or_else(|| ControlError::new("INVALID_SPOOL_CLEANUP_PATH"))?
+            .to_string_lossy()
+            .into_owned();
+        let mut target = root.join(format!("{name}.pre-resume"));
+        let mut counter = 2;
+        while target.try_exists().map_err(io_error)? {
+            target = root.join(format!("{name}.pre-resume-{counter}"));
+            counter += 1;
+        }
+        fs::rename(&directory, &target).map_err(io_error)?;
+        sync_directory(root)
+    }
+
     pub fn open(root: &Path, plan: &Value) -> Result<Self> {
         let identity = canonical_bytes(&json!([
             plan["run_id"],
@@ -270,5 +316,36 @@ mod spool_cleanup_tests {
         EventSpool::clear_acknowledged(&root, &plan).unwrap();
         assert!(!spool.root.exists());
         assert_eq!(files.read(&answer).unwrap(), b"answer");
+    }
+
+    #[test]
+    fn archive_existing_rotates_a_journal_with_events_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let plan = json!({"run_id":"r","episode_id":"e","attempt_id":1,
+            "plan_digest":"sealed","task":{"sample_id":"t","dataset":{"id":"example","revision":"v1","split":"test","subset":""}}});
+        let root = temp.path().canonicalize().unwrap().join("spool");
+        // No journal yet: no-op.
+        EventSpool::archive_existing(&root, &plan).unwrap();
+        let mut spool = EventSpool::open(&root, &plan).unwrap();
+        let canonical = spool.root.clone();
+        // Identity/plan records alone do not rotate.
+        EventSpool::archive_existing(&root, &plan).unwrap();
+        assert!(canonical.exists());
+        spool.reserve(0).unwrap();
+        spool
+            .append(
+                &json!({"run_id":"r","episode_id":"e","attempt_id":1,"sample_id":"t","dataset":{"id":"example","revision":"v1","split":"test","subset":""},"sequence":0}),
+            )
+            .unwrap();
+        EventSpool::archive_existing(&root, &plan).unwrap();
+        assert!(!canonical.exists());
+        let archived = root.join(format!(
+            "{}.pre-resume",
+            canonical.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(archived.join("00000000000000000000.json").exists());
+        // A fresh journal can open at the canonical directory afterwards.
+        let _fresh = EventSpool::open(&root, &plan).unwrap();
+        assert!(canonical.exists());
     }
 }

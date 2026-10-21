@@ -488,7 +488,7 @@ impl SqliteEpisodeRepository {
           CREATE TABLE IF NOT EXISTS runs(run_id TEXT PRIMARY KEY,spec TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS run_owners(run_id TEXT PRIMARY KEY REFERENCES runs(run_id),principal TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS batches(batch_id TEXT PRIMARY KEY,digest TEXT NOT NULL,receipt TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS episodes(episode_id TEXT PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,run_id TEXT NOT NULL REFERENCES runs(run_id),request TEXT NOT NULL,plan TEXT NOT NULL,state TEXT NOT NULL,lease TEXT,worker_id TEXT,result TEXT);
+          CREATE TABLE IF NOT EXISTS episodes(episode_id TEXT PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,run_id TEXT NOT NULL REFERENCES runs(run_id),request TEXT NOT NULL,plan TEXT NOT NULL,state TEXT NOT NULL,lease TEXT,worker_id TEXT,result TEXT,checkpoint TEXT);
           CREATE TABLE IF NOT EXISTS attempts(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,result TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));
           CREATE TABLE IF NOT EXISTS resource_samples(profile_key TEXT NOT NULL,episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,memory_peak_bytes INTEGER NOT NULL,duration_ms INTEGER NOT NULL,cpu_usage_usec INTEGER,pids_peak INTEGER,disk_used_bytes INTEGER,disk_quota_bytes INTEGER,created_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id));
           CREATE INDEX IF NOT EXISTS resource_samples_profile ON resource_samples(profile_key,created_at_ms DESC);
@@ -575,6 +575,17 @@ impl SqliteEpisodeRepository {
             .any(|column| column == "scheduling_us")
         {
             db.execute_batch("ALTER TABLE placement_shadow_observations ADD COLUMN scheduling_us INTEGER NOT NULL DEFAULT 0;")
+                .map_err(db_error)?;
+        }
+        let episode_columns: Vec<String> = db
+            .prepare("PRAGMA table_info(episodes)")
+            .map_err(db_error)?
+            .query_map([], |row| row.get(1))
+            .map_err(db_error)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(db_error)?;
+        if !episode_columns.iter().any(|column| column == "checkpoint") {
+            db.execute_batch("ALTER TABLE episodes ADD COLUMN checkpoint TEXT;")
                 .map_err(db_error)?;
         }
         db.execute_batch("CREATE TABLE IF NOT EXISTS workers(worker_id TEXT PRIMARY KEY,registration TEXT NOT NULL,heartbeat TEXT,seen_at_ms INTEGER NOT NULL DEFAULT 0);
@@ -894,7 +905,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             }
         }
         let queued: usize = self.db.query_row(
-            "SELECT count(*) FROM episodes WHERE state IN ('queued','dispatched','cancel_requested')",
+            "SELECT count(*) FROM episodes WHERE state IN ('queued','dispatched','cancel_requested','pause_requested','resuming')",
             [], |r| r.get(0),
         ).map_err(db_error)?;
         let added = uenv_contracts::array(batch, "episodes")?
@@ -959,7 +970,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         }
         validate_batch_submission(batch, old_spec.as_ref(), schema)?;
         management::validate_submission(&tx, batch)?;
-        let queued:usize=tx.query_row("SELECT count(*) FROM episodes WHERE state IN ('queued','dispatched','cancel_requested')",[],|r|r.get(0)).map_err(db_error)?;
+        let queued:usize=tx.query_row("SELECT count(*) FROM episodes WHERE state IN ('queued','dispatched','cancel_requested','pause_requested','resuming')",[],|r|r.get(0)).map_err(db_error)?;
         let episodes = uenv_contracts::array(batch, "episodes")?;
         let mut added = 0;
         if old.is_none() {
@@ -1174,7 +1185,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         worker_snapshots_in(&self.db)
     }
     fn next_scheduling_wakeup(&self, now: u64) -> Result<Option<u64>> {
-        self.db.query_row("SELECT MIN(CASE WHEN r.not_before_ms>? THEN MIN(r.not_before_ms,json_extract(e.plan,'$.deadline_at_ms')) ELSE json_extract(e.plan,'$.deadline_at_ms') END) FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE e.state IN ('queued','dispatched','cancel_requested')",[now],|r|r.get(0)).map_err(db_error)
+        self.db.query_row("SELECT MIN(CASE WHEN r.not_before_ms>? THEN MIN(r.not_before_ms,json_extract(e.plan,'$.deadline_at_ms')) ELSE json_extract(e.plan,'$.deadline_at_ms') END) FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE e.state IN ('queued','dispatched','cancel_requested','pause_requested','resuming')",[now],|r|r.get(0)).map_err(db_error)
     }
     fn reserve_waiting(
         &mut self,
@@ -1192,7 +1203,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let ids: Vec<String> = {
-            let mut q = tx.prepare("SELECT episode_id FROM (SELECT e.episode_id,e.rowid AS sequence,ROW_NUMBER() OVER(PARTITION BY COALESCE(json_extract(m.registration,'$.workspace_id'),'') ORDER BY e.rowid) AS position,COALESCE(t.turn,0) AS turn FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id LEFT JOIN managed_records m ON m.kind='run' AND m.id=e.run_id LEFT JOIN workspace_turns t ON t.workspace_id=COALESCE(json_extract(m.registration,'$.workspace_id'),'') WHERE e.state='queued' AND COALESCE(r.not_before_ms,0)<=? AND json_extract(e.plan,'$.deadline_at_ms')>?) ORDER BY position,turn,sequence").map_err(db_error)?;
+            let mut q = tx.prepare("SELECT episode_id FROM (SELECT e.episode_id,e.rowid AS sequence,ROW_NUMBER() OVER(PARTITION BY COALESCE(json_extract(m.registration,'$.workspace_id'),'') ORDER BY e.rowid) AS position,COALESCE(t.turn,0) AS turn FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id LEFT JOIN managed_records m ON m.kind='run' AND m.id=e.run_id LEFT JOIN workspace_turns t ON t.workspace_id=COALESCE(json_extract(m.registration,'$.workspace_id'),'') WHERE e.state IN ('queued','resuming') AND COALESCE(r.not_before_ms,0)<=? AND json_extract(e.plan,'$.deadline_at_ms')>?) ORDER BY position,turn,sequence").map_err(db_error)?;
             q.query_map(params![now, now], |r| r.get(0))
                 .map_err(db_error)?
                 .collect::<std::result::Result<_, _>>()
@@ -1615,7 +1626,11 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         // Exact saved lease fences result ownership. Expiry prevents new
         // admission; it must not discard an already running attempt's cleanup
         // report merely because the network or cleanup finished after expiry.
-        if state != "dispatched" && state != "cancel_requested" && !server_closed {
+        if state != "dispatched"
+            && state != "cancel_requested"
+            && state != "pause_requested"
+            && !server_closed
+        {
             return Err(ControlError::new("INVALID_EPISODE_STATE"));
         }
         validate_result_for_plan(result, &plan, schema)?;
@@ -1644,6 +1659,22 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             return tx.commit().map_err(db_error);
         }
         record_memory_sample(&tx, &plan, result, now, invalid_telemetry)?;
+        if result["execution_status"] == "paused" && state != "cancel_requested" {
+            // Not a terminal state: persist the committed checkpoint and park
+            // the episode. No notification is published; ResumeEpisode (or a
+            // cancel) decides what happens next. A racing cancel wins and the
+            // result falls through to the cancelled conversion below.
+            let checkpoint = result
+                .get("checkpoint")
+                .cloned()
+                .ok_or_else(|| ControlError::new("PAUSED_RESULT_MISSING_CHECKPOINT"))?;
+            tx.execute(
+                "UPDATE episodes SET state='paused',checkpoint=?,lease=NULL,worker_id=NULL,result=NULL WHERE episode_id=?",
+                params![encode(&checkpoint)?, episode_id],
+            )
+            .map_err(db_error)?;
+            return tx.commit().map_err(db_error);
+        }
         let run: String = tx
             .query_row(
                 "SELECT spec FROM runs WHERE run_id=?",
@@ -1707,7 +1738,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let plans: Vec<String> = {
-            let mut q=tx.prepare("SELECT plan FROM episodes WHERE state IN ('queued','dispatched','cancel_requested') AND json_extract(plan,'$.deadline_at_ms')<=?").map_err(db_error)?;
+            let mut q=tx.prepare("SELECT plan FROM episodes WHERE state IN ('queued','dispatched','cancel_requested','pause_requested','resuming') AND json_extract(plan,'$.deadline_at_ms')<=?").map_err(db_error)?;
             q.query_map([now], |r| r.get(0))
                 .map_err(db_error)?
                 .collect::<std::result::Result<_, _>>()
@@ -1767,21 +1798,29 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         Ok(plans.len())
     }
     fn queued(&self, now: u64, limit: usize) -> Result<Vec<String>> {
-        let mut q=self.db.prepare("SELECT e.episode_id FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE e.state='queued' AND COALESCE(r.not_before_ms,0)<=? ORDER BY e.rowid LIMIT ?").map_err(db_error)?;
+        let mut q=self.db.prepare("SELECT e.episode_id FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE e.state IN ('queued','resuming') AND COALESCE(r.not_before_ms,0)<=? ORDER BY e.rowid LIMIT ?").map_err(db_error)?;
         q.query_map(params![now, limit as u64], |r| r.get(0))
             .map_err(db_error)?
             .collect::<std::result::Result<_, _>>()
             .map_err(db_error)
     }
-    fn assigned(&self, worker_id: &str) -> Result<Vec<(Value, bool)>> {
-        let mut q=self.db.prepare("SELECT d.payload,e.state FROM dispatches d JOIN episodes e ON e.episode_id=d.episode_id WHERE d.worker_id=? AND d.released_at_ms IS NULL AND (e.state IN ('dispatched','cancel_requested') OR json_extract(e.result,'$.error.code')='WORKER_RESULT_TIMEOUT') AND d.attempt_id=json_extract(e.plan,'$.attempt_id')").map_err(db_error)?;
+    fn assigned(&self, worker_id: &str) -> Result<Vec<(Value, bool, bool)>> {
+        let mut q=self.db.prepare("SELECT d.payload,e.state FROM dispatches d JOIN episodes e ON e.episode_id=d.episode_id WHERE d.worker_id=? AND d.released_at_ms IS NULL AND (e.state IN ('dispatched','cancel_requested','pause_requested') OR json_extract(e.result,'$.error.code')='WORKER_RESULT_TIMEOUT') AND d.attempt_id=json_extract(e.plan,'$.attempt_id')").map_err(db_error)?;
         q.query_map([worker_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })
         .map_err(db_error)?
         .map(|row| {
             let (raw, state) = row.map_err(db_error)?;
-            Ok((decode(raw)?, state != "dispatched"))
+            Ok((
+                decode(raw)?,
+                // Abort semantics: anything no longer normally dispatched
+                // (cancel requested, or a terminal row kept for late
+                // evidence) must never execute again. A pause request is
+                // delivered separately and is not an abort.
+                state != "dispatched" && state != "pause_requested",
+                state == "pause_requested",
+            ))
         })
         .collect()
     }
@@ -1963,6 +2002,85 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             )
             .map_err(db_error)?;
         cancel_in_transaction(&tx, episode_id, &state, raw, now)?;
+        tx.commit().map_err(db_error)
+    }
+    fn pause_episode(&mut self, request: &Value, _now: u64) -> Result<()> {
+        let episode_id = string(request, "episode_id")?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let state: Option<String> = tx
+            .query_row(
+                "SELECT state FROM episodes WHERE episode_id=?",
+                [episode_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        match state.as_deref() {
+            Some("dispatched") => {
+                tx.execute(
+                    "UPDATE episodes SET state='pause_requested' WHERE episode_id=?",
+                    [episode_id],
+                )
+                .map_err(db_error)?;
+            }
+            // Repeating a pause request is a no-op, mirroring cancel.
+            Some("pause_requested") | Some("paused") => {}
+            Some(_) => return Err(ControlError::new("EPISODE_NOT_RUNNING")),
+            None => return Err(ControlError::new("EPISODE_NOT_FOUND")),
+        }
+        tx.commit().map_err(db_error)
+    }
+    fn paused_checkpoint(&self, episode_id: &str) -> Result<Value> {
+        let raw: Option<String> = self
+            .db
+            .query_row(
+                "SELECT checkpoint FROM episodes WHERE episode_id=? AND state='paused'",
+                [episode_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .flatten();
+        raw.map(decode)
+            .transpose()?
+            .ok_or_else(|| ControlError::new("EPISODE_NOT_PAUSED"))
+    }
+    fn resume_episode(
+        &mut self,
+        episode_id: &str,
+        state: &Value,
+        schema: &ContractSchema,
+        _now: u64,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let (plan_raw, checkpoint_raw, state_db): (String, Option<String>, String) = tx
+            .query_row(
+                "SELECT plan,checkpoint,state FROM episodes WHERE episode_id=?",
+                [episode_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(db_error)?;
+        if state_db != "paused" {
+            return Err(ControlError::new("EPISODE_NOT_PAUSED"));
+        }
+        let manifest = checkpoint_raw
+            .map(decode)
+            .transpose()?
+            .ok_or_else(|| ControlError::new("EPISODE_NOT_PAUSED"))?;
+        let plan = decode(plan_raw)?;
+        let resume = json!({"manifest": manifest, "state": state});
+        let next = crate::application::plan::resume_execution_plan(&plan, &resume, schema)?;
+        tx.execute(
+            "UPDATE episodes SET plan=?,state='resuming',checkpoint=NULL,lease=NULL,worker_id=NULL,result=NULL WHERE episode_id=?",
+            params![encode(&next)?, episode_id],
+        )
+        .map_err(db_error)?;
         tx.commit().map_err(db_error)
     }
     fn cancel_run(&mut self, run_id: &str, now: u64) -> Result<()> {
@@ -2193,7 +2311,7 @@ fn cancel_in_transaction(
     raw: String,
     now: u64,
 ) -> Result<()> {
-    if state == "queued" {
+    if state == "queued" || state == "paused" {
         let plan = decode(raw)?;
         let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":now,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
         if plan["execution_kind"] == "instance_interaction" {
@@ -2211,7 +2329,7 @@ fn cancel_in_transaction(
         }
         let encoded = encode(&result)?;
         tx.execute(
-            "UPDATE episodes SET state='cancelled',result=? WHERE episode_id=?",
+            "UPDATE episodes SET state='cancelled',result=?,checkpoint=NULL WHERE episode_id=?",
             params![encoded, episode_id],
         )
         .map_err(db_error)?;
@@ -2220,7 +2338,7 @@ fn cancel_in_transaction(
             params![episode_id, encoded],
         )
         .map_err(db_error)?;
-    } else if state == "dispatched" {
+    } else if state == "dispatched" || state == "pause_requested" {
         tx.execute(
             "UPDATE episodes SET state='cancel_requested' WHERE episode_id=?",
             [episode_id],
@@ -2249,7 +2367,7 @@ fn dispatch_in(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(db_error)?;
-    if state != "queued" {
+    if state != "queued" && state != "resuming" {
         return Err(ControlError::new("EPISODE_NOT_QUEUED"));
     }
     let not_before: Option<u64> = tx
@@ -2270,19 +2388,22 @@ fn dispatch_in(
         return Err(ControlError::new("WORKER_CAPABILITY_MISMATCH"));
     }
     let components = uenv_contracts::array(worker, "components")?;
-    for selected in [
-        &plan["dataset_package"],
-        &plan["agent"]["implementation"],
-        &plan["backend"]["implementation"],
-    ]
-    .into_iter()
-    .chain(
-        uenv_contracts::array(&plan, "tools")?
-            .iter()
-            .map(|v| &v["implementation"]),
-    ) {
-        if !components.contains(selected) {
-            return Err(ControlError::new("WORKER_COMPONENT_UNAVAILABLE"));
+    // Instance plans select no catalog components (see resource_fit::compatible).
+    if plan["execution_kind"] != "instance_interaction" {
+        for selected in [
+            &plan["dataset_package"],
+            &plan["agent"]["implementation"],
+            &plan["backend"]["implementation"],
+        ]
+        .into_iter()
+        .chain(
+            uenv_contracts::array(&plan, "tools")?
+                .iter()
+                .map(|v| &v["implementation"]),
+        ) {
+            if !components.contains(selected) {
+                return Err(ControlError::new("WORKER_COMPONENT_UNAVAILABLE"));
+            }
         }
     }
     let worker_id = string(worker, "worker_id")?;
@@ -2464,7 +2585,7 @@ fn reserve_in(
     use crate::domain::resource_fit;
     let raw: Option<String> = tx
         .query_row(
-            "SELECT plan FROM episodes WHERE episode_id=? AND state='queued'",
+            "SELECT plan FROM episodes WHERE episode_id=? AND state IN ('queued','resuming')",
             [episode_id],
             |r| r.get(0),
         )
@@ -2479,20 +2600,42 @@ fn reserve_in(
     // Dynamic placement is closed until the same transactional shadow-gate
     // projection used by monitoring passes. A degraded gate immediately falls
     // back to static resources while shadow observations continue.
-    let use_resource_estimate = resource_estimate && shadow_gate_status_in(tx)?.passed;
-    let estimate = estimate_in(tx, &plan, use_resource_estimate)?;
-    let shadow = resource_shadow
-        .then(|| estimate_in(tx, &plan, true))
-        .transpose()?;
+    // Instance plans sit outside the estimate/shadow system: they have no
+    // backend or dataset to profile, and their reservation is exactly the
+    // requested instance resources recorded as `scheduling_resources`.
+    let instance = plan["execution_kind"] == "instance_interaction";
+    let use_resource_estimate =
+        !instance && resource_estimate && shadow_gate_status_in(tx)?.passed;
+    let estimate = if instance {
+        crate::domain::resource_estimate::ResourceEstimate {
+            resources: plan["scheduling_resources"].clone(),
+            source: "request_spec",
+            profile_version: 0,
+        }
+    } else {
+        estimate_in(tx, &plan, use_resource_estimate)?
+    };
+    let shadow = if instance {
+        None
+    } else {
+        resource_shadow
+            .then(|| estimate_in(tx, &plan, true))
+            .transpose()?
+    };
     if u64_field(&plan, "deadline_at_ms")? <= now {
         return Ok(None);
     }
     let may_prepare = quota::preparation_available(tx, &run_id, snapshots)?;
     let mut candidates = Vec::new();
-    let profile_key = if resource_shadow {
+    let profile_key = if resource_shadow && !instance {
         Some(crate::domain::resource_estimate::profile_key(&plan)?)
     } else {
         None
+    };
+    let plan_resources = if instance {
+        plan["scheduling_resources"].clone()
+    } else {
+        plan["backend"]["resources"].clone()
     };
     for snapshot in snapshots {
         let Some(current) = crate::domain::worker_capacity::current_capacity(snapshot, now)? else {
@@ -2524,7 +2667,7 @@ fn reserve_in(
             &worker["resource_capacity"]
         };
         let mut static_allocations = base_allocations.clone();
-        static_allocations.push(plan["backend"]["resources"].clone());
+        static_allocations.push(plan_resources.clone());
         let static_fit = resource_fit::fits(&worker["resource_capacity"], &static_allocations)?;
         let estimate_resources = shadow
             .as_ref()
@@ -2534,13 +2677,13 @@ fn reserve_in(
         estimate_allocations.push(estimate_resources.clone());
         let estimate_fit = resource_fit::fits(&estimate_capacity, &estimate_allocations)?;
         if let Some(key) = &profile_key {
-            tx.execute("INSERT INTO placement_shadow_observations(episode_id,attempt_id,worker_id,profile_key,static_fit,estimate_fit,static_resources,estimate_resources,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(episode_id,attempt_id,worker_id) DO UPDATE SET profile_key=excluded.profile_key,static_fit=excluded.static_fit,estimate_fit=excluded.estimate_fit,static_resources=excluded.static_resources,estimate_resources=excluded.estimate_resources,selected=0,actual_memory_peak_bytes=NULL,actual_disposition=NULL,created_at_ms=excluded.created_at_ms", params![episode_id,u64_field(&plan,"attempt_id")?,string(worker,"worker_id")?,key,static_fit,estimate_fit,encode(&plan["backend"]["resources"])?,encode(&estimate_resources)?,now]).map_err(db_error)?;
+            tx.execute("INSERT INTO placement_shadow_observations(episode_id,attempt_id,worker_id,profile_key,static_fit,estimate_fit,static_resources,estimate_resources,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(episode_id,attempt_id,worker_id) DO UPDATE SET profile_key=excluded.profile_key,static_fit=excluded.static_fit,estimate_fit=excluded.estimate_fit,static_resources=excluded.static_resources,estimate_resources=excluded.estimate_resources,selected=0,actual_memory_peak_bytes=NULL,actual_disposition=NULL,created_at_ms=excluded.created_at_ms", params![episode_id,u64_field(&plan,"attempt_id")?,string(worker,"worker_id")?,key,static_fit,estimate_fit,encode(&plan_resources)?,encode(&estimate_resources)?,now]).map_err(db_error)?;
         }
         let mut allocations = base_allocations;
         allocations.push(if use_resource_estimate {
             estimate.resources.clone()
         } else {
-            plan["backend"]["resources"].clone()
+            plan_resources.clone()
         });
         if !resource_fit::fits(placement_capacity, &allocations)? {
             continue;
@@ -2596,7 +2739,7 @@ fn reserve_in(
     let scheduling_resources = if use_resource_estimate {
         estimate.resources.clone()
     } else {
-        plan["backend"]["resources"].clone()
+        plan_resources.clone()
     };
     let source = if use_resource_estimate {
         estimate.source

@@ -95,6 +95,71 @@ fn pass_shadow_gate(path: &Path) {
 }
 
 #[test]
+fn instance_plan_reserves_without_dataset_or_backend() {
+    // Regression: instance-interaction plans have no resolved_dataset,
+    // dataset_package, agent or backend, and their reservation resources
+    // live in scheduling_resources. Placement used to reject (or error on)
+    // every worker for such plans, which also wedged the scheduling tick.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = EpisodeRepository::open(&tmp.path().join("instance.db"), 10).unwrap();
+    let run_id = "instance-run";
+    let episode_id = "instance-episode";
+    let instance = json!({
+        "image": "img:1", "cluster_name": "dbox", "ttl_seconds": 600,
+        "user": "alice", "project": "p", "credential_ref": "c",
+        "network_policy": "restricted", "session_timeout_ms": 600000,
+        "resources": {"cpu_cores": 1, "memory_bytes": 1073741824, "process_limit": 64, "disk_bytes": 1073741824}
+    });
+    let batch = json!({
+        "run_spec": {
+            "schema_version": "vnext.3", "run_id": run_id,
+            "purpose": "trajectory_collection", "execution_kind": "instance_interaction",
+            "instance": instance,
+            "limits": {"total_timeout_ms": 600000, "finalize_reserve_ms": 30000},
+            "retry": {"max_attempts": 1, "initial_backoff_ms": 500, "max_backoff_ms": 5000},
+            "trajectory_retention_days": 7
+        },
+        "batch_id": "instance-batch",
+        "episodes": [{
+            "request_id": "instance-request", "episode_id": episode_id,
+            "batch_id": "instance-batch", "sample_index": 0, "seed": 0
+        }]
+    });
+    // The plan shape PlanResolver seals for instance_interaction runs.
+    let mut plan = json!({
+        "episode_id": episode_id, "run_id": run_id,
+        "purpose": "trajectory_collection", "execution_kind": "instance_interaction",
+        "seed": 0, "instance": batch["run_spec"]["instance"],
+        "limits": batch["run_spec"]["limits"], "tools": [],
+        "required_capabilities": [], "internet_access": false,
+        "attempt_id": 1, "deadline_at_ms": 1_600_000,
+        "scheduling_resources": batch["run_spec"]["instance"]["resources"]
+    });
+    plan.as_object_mut().unwrap().remove("plan_digest");
+    plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
+    let plan_for_resolve = plan.clone();
+    repo.submit(&batch, &schema(), &|_, _| Ok(plan_for_resolve.clone()))
+        .unwrap();
+    // A worker with no datasets and no components must still be eligible.
+    let worker = json!({
+        "worker_id": "w1", "endpoint": "http://127.0.0.1:19100", "capacity": 1,
+        "capabilities": ["exec.v1"], "datasets": [], "components": [],
+        "resource_capacity": resources(16.0, 17179869184u64)
+    });
+    repo.register_worker(&worker).unwrap();
+    repo.heartbeat_worker(&hb("w1", 1), 1_000_000).unwrap();
+    // Shadow mode stays on, as in production; instance plans skip profiling.
+    repo.reserve_waiting(Strategy::LeastLoaded, false, true, 1, 1_000_000, 1000)
+        .unwrap();
+    let assigned = repo.assigned("w1").unwrap();
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(assigned[0].0["plan"]["episode_id"], episode_id);
+    // A later tick must keep succeeding instead of wedging on the instance.
+    repo.reserve_waiting(Strategy::LeastLoaded, false, true, 1, 1_000_001, 1000)
+        .unwrap();
+}
+
+#[test]
 fn dispatch_budget_is_bounded_when_submission_follows_the_scheduling_timestamp() {
     // ControlPlane captures a tick time before locking the repository. A new
     // submission may commit in between and must still produce a valid dispatch.

@@ -201,6 +201,34 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let rest = if let Some(settings) = &config.rest {
+        if std::env::var_os("UENV_SERVICE_AUTH_FILE").is_some()
+            && !settings.tls
+            && !settings.listen.ip().is_loopback()
+        {
+            return Err("SERVICE_AUTH_REQUIRES_TLS".into());
+        }
+        let tls_config = if settings.tls {
+            let tls = config
+                .tls
+                .as_ref()
+                .ok_or_else(|| "rest.tls requires the deployment tls certificate".to_string())?;
+            Some(crate::interfaces::rest_facade::tls_server_config(
+                &tls.certificate,
+                &tls.private_key,
+            )?)
+        } else {
+            None
+        };
+        let auth_required = std::env::var_os("UENV_SERVICE_AUTH_FILE").is_some();
+        Some((
+            tokio::net::TcpListener::bind(settings.listen).await?,
+            crate::interfaces::rest_facade::router(app.clone(), settings, auth_required),
+            tls_config,
+        ))
+    } else {
+        None
+    };
     let (shutdown, signal) = tokio::sync::watch::channel(false);
     let mut metrics_stop = signal.clone();
     let mut metrics_task = tokio::spawn(async move {
@@ -210,6 +238,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = metrics_stop.changed().await;
                 })
                 .await
+        } else {
+            Ok(())
+        }
+    });
+    let rest_stop = signal.clone();
+    let mut rest_task = tokio::spawn(async move {
+        if let Some((listener, router, tls_config)) = rest {
+            crate::interfaces::rest_facade::serve(listener, router, tls_config, rest_stop).await
         } else {
             Ok(())
         }
@@ -299,6 +335,13 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => {
             metrics_task.abort();
             let _ = metrics_task.await;
+        }
+    }
+    match tokio::time::timeout(Duration::from_secs(5), &mut rest_task).await {
+        Ok(result) => result??,
+        Err(_) => {
+            rest_task.abort();
+            let _ = rest_task.await;
         }
     }
     result?;

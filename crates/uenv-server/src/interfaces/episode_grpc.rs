@@ -378,6 +378,58 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         .map_err(|_| Status::internal("CANCELLATION_TASK_FAILED"))?
     }
 
+    async fn pause_episode(
+        &self,
+        request: Request<pb::CancelRequest>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let application = self.application.clone();
+        let caller = principal(&request)?;
+        let message = request.into_inner();
+        tokio::task::spawn_blocking(move || {
+            let request =
+                wire::to_json("CancelRequest", &message, &application.schema).map_err(status)?;
+            application
+                .authorize_episode_owner(request["episode_id"].as_str().unwrap(), &caller)
+                .map_err(status)?;
+            application
+                .pause(&request, SystemClock.unix_time_ms())
+                .map_err(status)?;
+            Ok(Response::new(pb::Ack {
+                accepted: Some(true),
+                code: Some("OK".into()),
+                message: Some("Pause recorded; the episode stops at the next safe boundary".into()),
+            }))
+        })
+        .await
+        .map_err(|_| Status::internal("PAUSE_TASK_FAILED"))?
+    }
+
+    async fn resume_episode(
+        &self,
+        request: Request<pb::CancelRequest>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let application = self.application.clone();
+        let caller = principal(&request)?;
+        let message = request.into_inner();
+        tokio::task::spawn_blocking(move || {
+            let request =
+                wire::to_json("CancelRequest", &message, &application.schema).map_err(status)?;
+            application
+                .authorize_episode_owner(request["episode_id"].as_str().unwrap(), &caller)
+                .map_err(status)?;
+            application
+                .resume(&request, SystemClock.unix_time_ms())
+                .map_err(status)?;
+            Ok(Response::new(pb::Ack {
+                accepted: Some(true),
+                code: Some("OK".into()),
+                message: Some("Resume queued from the committed checkpoint".into()),
+            }))
+        })
+        .await
+        .map_err(|_| Status::internal("RESUME_TASK_FAILED"))?
+    }
+
     async fn get_instance_state(
         &self,
         request: Request<pb::InstanceQuery>,

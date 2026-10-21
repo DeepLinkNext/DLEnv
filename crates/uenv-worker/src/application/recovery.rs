@@ -19,9 +19,16 @@ pub fn recover_interrupted(
     files: &mut dyn FileStore,
     spool_root: &Path,
     now: u64,
+    skip_episodes: &std::collections::BTreeSet<String>,
     mut cleanup: impl FnMut(&Value) -> Result<()>,
 ) -> Result<usize> {
-    let interrupted = ledger.unfinished()?;
+    let interrupted: Vec<Value> = ledger
+        .unfinished()?
+        .into_iter()
+        .filter(|dispatch| {
+            !skip_episodes.contains(dispatch["plan"]["episode_id"].as_str().unwrap_or_default())
+        })
+        .collect();
     for dispatch in &interrupted {
         if dispatch["plan"]["execution_kind"] == "instance_interaction" {
             let plan = &dispatch["plan"];

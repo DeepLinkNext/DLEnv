@@ -50,7 +50,8 @@ pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagement
     fn accept_result(&mut self, report: &Value, schema: &ContractSchema, now: u64) -> Result<()>;
     fn expire_deadlines(&mut self, now: u64) -> Result<usize>;
     fn queued(&self, now: u64, limit: usize) -> Result<Vec<String>>;
-    fn assigned(&self, worker_id: &str) -> Result<Vec<(Value, bool)>>;
+    /// In-flight dispatches for a worker: (dispatch, cancelled, pause_requested).
+    fn assigned(&self, worker_id: &str) -> Result<Vec<(Value, bool, bool)>>;
     fn file_dispatch(&self, worker_id: &str, request: &Value) -> Result<Value>;
     fn grant_attempt_file(&mut self, worker_id: &str, request: &Value) -> Result<()>;
     fn attempt_file_references(
@@ -66,6 +67,16 @@ pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagement
     fn is_report_accepted(&self, report: &Value) -> Result<bool>;
     fn result_events(&self, query: &Value) -> Result<Vec<Value>>;
     fn cancel_episode(&mut self, request: &Value, now: u64) -> Result<()>;
+    fn pause_episode(&mut self, request: &Value, now: u64) -> Result<()>;
+    /// Latest committed checkpoint manifest of a paused episode.
+    fn paused_checkpoint(&self, episode_id: &str) -> Result<Value>;
+    fn resume_episode(
+        &mut self,
+        episode_id: &str,
+        state: &Value,
+        schema: &ContractSchema,
+        now: u64,
+    ) -> Result<()>;
     fn cancel_run(&mut self, run_id: &str, now: u64) -> Result<()>;
     fn run_ids(&self, limit: usize, offset: usize) -> Result<Vec<String>>;
     fn run_status(&self, run_id: &str) -> Result<Value>;

@@ -8,7 +8,7 @@ use uenv_contracts::protocol as pb;
 use uenv_contracts::wire;
 pub async fn deliver(
     endpoint: &str,
-    commands: Vec<(Value, bool)>,
+    commands: Vec<(Value, bool, bool)>,
     schema: &ContractSchema,
     now: u64,
 ) -> Result<(), Status> {
@@ -28,8 +28,24 @@ pub async fn deliver(
         channel,
         uenv_common::service_auth::Outgoing(endpoint.to_owned()),
     );
-    for (dispatch, cancelled) in commands {
+    for (dispatch, cancelled, pause) in commands {
         let expired = dispatch["lease"]["expires_at_ms"].as_u64().unwrap_or(0) <= now;
+        if pause && !cancelled && !expired {
+            // Advisory: asks the Worker to stop at the next safe boundary
+            // and commit a checkpoint. Repeated delivery is idempotent.
+            let pause_request = serde_json::json!({
+                "request_id": format!(
+                    "pause:{}",
+                    dispatch["plan"]["episode_id"].as_str().unwrap_or_default()
+                ),
+                "episode_id": dispatch["plan"]["episode_id"],
+                "reason": "paused by user request",
+            });
+            let value = wire::from_json("CancelRequest", &pause_request, schema)
+                .map_err(|e| Status::failed_precondition(e.code))?;
+            client.pause_episode(Request::new(value)).await?;
+            continue;
+        }
         if cancelled || expired {
             let value = wire::from_json("DispatchRequest", &dispatch, schema)
                 .map_err(|e| Status::failed_precondition(e.code))?;

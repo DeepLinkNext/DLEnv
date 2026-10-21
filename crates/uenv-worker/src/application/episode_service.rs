@@ -27,6 +27,7 @@ pub struct WorkerEpisodeService {
     ledger: Mutex<WorkerLedger>,
     files: PathBuf,
     cleanup_gate: Mutex<()>,
+    checkpoints: Option<Arc<crate::application::checkpoint::CheckpointStore>>,
     instance_supervisors: Mutex<BTreeMap<(String, u64), Arc<InstanceInteractionSupervisor>>>,
 }
 impl WorkerEpisodeService {
@@ -47,8 +48,32 @@ impl WorkerEpisodeService {
             ledger: Mutex::new(ledger),
             files,
             cleanup_gate: Mutex::new(()),
+            checkpoints: None,
             instance_supervisors: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub fn with_checkpoint_store(
+        mut self,
+        store: Arc<crate::application::checkpoint::CheckpointStore>,
+    ) -> Self {
+        self.checkpoints = Some(store);
+        self
+    }
+
+    pub fn checkpoint_store(
+        &self,
+    ) -> Option<&Arc<crate::application::checkpoint::CheckpointStore>> {
+        self.checkpoints.as_ref()
+    }
+
+    /// Record a pause request; the running attempt observes it at its next
+    /// safe checkpoint boundary and finishes with a `paused` result.
+    pub fn request_pause(&self, episode_id: &str) -> Result<()> {
+        match &self.checkpoints {
+            Some(store) => store.request_pause(episode_id, SystemClock.unix_time_ms()),
+            None => Err(ControlError::new("CHECKPOINT_NOT_CONFIGURED")),
+        }
     }
 
     pub fn proxy_instance(&self, request: &Value) -> Result<Value> {
@@ -413,6 +438,71 @@ impl WorkerEpisodeService {
             .lock()
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
             .finish(&result, &self.schema)?;
+        self.after_finish(&result);
+        Ok(Some(result))
+    }
+
+    /// Checkpoint bookkeeping after a durable result: a paused episode keeps
+    /// its ledger and consumes the pause request; a terminal episode releases
+    /// all checkpoint state for the rollout.
+    fn after_finish(&self, result: &Value) {
+        let Some(store) = &self.checkpoints else {
+            return;
+        };
+        let episode_id = result["episode_id"].as_str().unwrap_or_default();
+        if result["execution_status"] == "paused" {
+            let _ = store.clear_pause(episode_id);
+        } else {
+            let _ = store.forget_episode(episode_id);
+        }
+    }
+
+    /// Re-execute an interrupted attempt from its committed checkpoint after
+    /// a Worker restart. The original ledger claim is still open, so this
+    /// bypasses claim; the caller supplies execution with a dispatch whose
+    /// Plan carries `checkpoint_resume`. Failure falls back to the existing
+    /// claimed-attempt recovery against the original dispatch.
+    pub fn execute_resumed(
+        &self,
+        dispatch: &Value,
+        run: impl FnOnce(&mut LocalFileStore) -> Result<Value>,
+        cleanup: impl FnMut(&Value) -> Result<()>,
+    ) -> Result<Option<Value>> {
+        let plan = &dispatch["plan"];
+        let episode_id = string(plan, "episode_id")?;
+        let attempt_id = u64_field(plan, "attempt_id")?;
+        {
+            let ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
+            let still_open = ledger
+                .unfinished()?
+                .iter()
+                .any(|open| open == dispatch);
+            if !still_open {
+                return Ok(None);
+            }
+            let _ = (episode_id, attempt_id);
+        }
+        let mut files = LocalFileStore::open(&self.files)?;
+        let result = match run(&mut files) {
+            Ok(result) => result,
+            Err(error) => recover_claimed_attempt(
+                &self.schema,
+                &mut files,
+                &spool_directory(&self.files)?,
+                dispatch,
+                SystemClock.unix_time_ms(),
+                error,
+                cleanup,
+            )?,
+        };
+        self.ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+            .finish(&result, &self.schema)?;
+        self.after_finish(&result);
         Ok(Some(result))
     }
 

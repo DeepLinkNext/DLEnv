@@ -125,6 +125,10 @@ pub fn result_references(
         &result["final_answer"],
         &result["score"]["evidence"],
         &result["trajectory_ref"],
+        // Checkpoint objects travel with a paused result so the Server can
+        // hand them to whichever Worker runs the resumed attempt.
+        &result["checkpoint"]["state_ref"],
+        &result["checkpoint"]["workspace_snapshot_ref"],
     ] {
         crate::references::collect_references(value, &mut references);
     }

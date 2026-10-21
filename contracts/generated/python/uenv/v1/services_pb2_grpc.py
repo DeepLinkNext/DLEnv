@@ -85,6 +85,16 @@ class EpisodeServiceStub(object):
                 request_serializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
                 response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
                 _registered_method=True)
+        self.PauseEpisode = channel.unary_unary(
+                '/uenv.v1.EpisodeService/PauseEpisode',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
+                _registered_method=True)
+        self.ResumeEpisode = channel.unary_unary(
+                '/uenv.v1.EpisodeService/ResumeEpisode',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
+                _registered_method=True)
         self.GetInstanceState = channel.unary_unary(
                 '/uenv.v1.EpisodeService/GetInstanceState',
                 request_serializer=uenv_dot_v1_dot_execution__pb2.InstanceQuery.SerializeToString,
@@ -176,6 +186,20 @@ class EpisodeServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def PauseEpisode(self, request, context):
+        """请求一个已派发 episode 在下一个安全边界提交检查点并暂停；不等同于取消，暂停后可续跑。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ResumeEpisode(self, request, context):
+        """把一个已暂停 episode 重新排队，由 Server 生成携带检查点的续跑 attempt；从未暂停的 episode 不得调用。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def GetInstanceState(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -245,6 +269,16 @@ def add_EpisodeServiceServicer_to_server(servicer, server):
             ),
             'CancelEpisode': grpc.unary_unary_rpc_method_handler(
                     servicer.CancelEpisode,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
+            ),
+            'PauseEpisode': grpc.unary_unary_rpc_method_handler(
+                    servicer.PauseEpisode,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
+            ),
+            'ResumeEpisode': grpc.unary_unary_rpc_method_handler(
+                    servicer.ResumeEpisode,
                     request_deserializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.FromString,
                     response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
             ),
@@ -513,6 +547,60 @@ class EpisodeService(object):
             request,
             target,
             '/uenv.v1.EpisodeService/CancelEpisode',
+            uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+            uenv_dot_v1_dot_common__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PauseEpisode(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.EpisodeService/PauseEpisode',
+            uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+            uenv_dot_v1_dot_common__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ResumeEpisode(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.EpisodeService/ResumeEpisode',
             uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
             uenv_dot_v1_dot_common__pb2.Ack.FromString,
             options,
@@ -1140,6 +1228,11 @@ class WorkerServiceStub(object):
                 request_serializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
                 response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
                 _registered_method=True)
+        self.PauseEpisode = channel.unary_unary(
+                '/uenv.v1.WorkerService/PauseEpisode',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
+                _registered_method=True)
         self.GetInstanceState = channel.unary_unary(
                 '/uenv.v1.WorkerService/GetInstanceState',
                 request_serializer=uenv_dot_v1_dot_execution__pb2.InstanceRequest.SerializeToString,
@@ -1194,6 +1287,13 @@ class WorkerServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def PauseEpisode(self, request, context):
+        """Server 要求 Worker 在下一个安全边界为该 episode 提交检查点并暂停；Worker 以 paused 结果上报后才确认。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def GetInstanceState(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -1238,6 +1338,11 @@ def add_WorkerServiceServicer_to_server(servicer, server):
             ),
             'CancelEpisode': grpc.unary_unary_rpc_method_handler(
                     servicer.CancelEpisode,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
+            ),
+            'PauseEpisode': grpc.unary_unary_rpc_method_handler(
+                    servicer.PauseEpisode,
                     request_deserializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.FromString,
                     response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
             ),
@@ -1369,6 +1474,33 @@ class WorkerService(object):
             request,
             target,
             '/uenv.v1.WorkerService/CancelEpisode',
+            uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+            uenv_dot_v1_dot_common__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PauseEpisode(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.WorkerService/PauseEpisode',
             uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
             uenv_dot_v1_dot_common__pb2.Ack.FromString,
             options,

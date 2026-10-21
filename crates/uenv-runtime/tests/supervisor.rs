@@ -3860,3 +3860,453 @@ fn scorer_failure_keeps_only_authorized_exported_diagnostics() {
     assert_eq!(score["error"]["message"], "SCORER_PROCESS_CRASH");
     assert_eq!(score["evidence"], json!([own]));
 }
+
+// ---------- R2 durable checkpoint: pause at a safe boundary, then resume ----------
+
+#[derive(Default)]
+struct MemoryCheckpointInner {
+    operations: std::collections::BTreeMap<String, (String, String, Option<Value>)>,
+    states: std::collections::BTreeMap<String, Value>,
+    generation: u64,
+    last_manifest: Option<Value>,
+    pause: bool,
+    pause_after_generation: u64,
+}
+
+struct MemoryLedger(Rc<RefCell<MemoryCheckpointInner>>);
+
+impl uenv_runtime::ports::OperationLedger for MemoryLedger {
+    fn admit(
+        &mut self,
+        operation_id: &str,
+        _kind: &str,
+        request_digest: &str,
+    ) -> Result<uenv_runtime::ports::OperationAdmission> {
+        let mut inner = self.0.borrow_mut();
+        match inner.operations.get(operation_id) {
+            None => {
+                inner.operations.insert(
+                    operation_id.to_owned(),
+                    (request_digest.to_owned(), "accepted".to_owned(), None),
+                );
+                Ok(uenv_runtime::ports::OperationAdmission::Execute)
+            }
+            Some((digest, state, result)) => {
+                if digest != request_digest {
+                    return Err(ControlError::new(uenv_runtime::checkpoint::CHECKPOINT_DIVERGED));
+                }
+                match state.as_str() {
+                    "completed" => Ok(uenv_runtime::ports::OperationAdmission::Replay(
+                        result.clone().unwrap(),
+                    )),
+                    _ => Err(ControlError::new(
+                        uenv_runtime::checkpoint::CHECKPOINT_OPERATION_UNKNOWN,
+                    )),
+                }
+            }
+        }
+    }
+
+    fn complete(&mut self, operation_id: &str, result: &Value) -> Result<()> {
+        let mut inner = self.0.borrow_mut();
+        let entry = inner
+            .operations
+            .get_mut(operation_id)
+            .ok_or_else(|| ControlError::new(uenv_runtime::checkpoint::CHECKPOINT_STATE_INVALID))?;
+        entry.1 = "completed".to_owned();
+        entry.2 = Some(result.clone());
+        Ok(())
+    }
+}
+
+struct MemorySink(Rc<RefCell<MemoryCheckpointInner>>);
+
+impl uenv_runtime::ports::CheckpointSink for MemorySink {
+    fn commit_checkpoint(&mut self, state: &Value) -> Result<Value> {
+        let bytes = uenv_contracts::canonical_bytes(state)?;
+        let digest = uenv_runtime::checkpoint::sha256_hex(&bytes);
+        let mut inner = self.0.borrow_mut();
+        inner.states.insert(digest.clone(), state.clone());
+        inner.generation += 1;
+        let manifest = json!({
+            "checkpoint_id": format!("test:g{}", inner.generation),
+            "episode_id": state["episode_id"],
+            "epoch": state["epoch"],
+            "generation": inner.generation,
+            "attempt_id": state["attempt_id"],
+            "state_ref": {"digest": digest},
+            "plan_digest": state["plan_digest"],
+            "next_operation_seq": state["next_operation_seq"],
+            "created_at_ms": 0,
+        });
+        inner.last_manifest = Some(manifest.clone());
+        Ok(manifest)
+    }
+
+    fn pause_requested(&mut self) -> bool {
+        let inner = self.0.borrow();
+        inner.pause && inner.generation >= inner.pause_after_generation.max(1)
+    }
+
+    fn last_manifest(&self) -> Option<Value> {
+        self.0.borrow().last_manifest.clone()
+    }
+}
+
+/// Two generations with fixed prompts; the agent re-drives the same script
+/// after a resume, so the first generation must be replayed from the ledger.
+struct TwoStepAgent;
+
+impl AgentHost for TwoStepAgent {
+    fn prepare(&mut self, _: &Value, tools: &[Value], _: &str, _: u64) -> Result<Vec<Value>> {
+        Ok(tools.to_vec())
+    }
+
+    fn run_agent(
+        &mut self,
+        _: &Value,
+        _: &Value,
+        runtime: &mut AgentRuntime<'_>,
+        _: u64,
+    ) -> Result<Value> {
+        let first = runtime.generate(&json!([{"role": "user", "content": [{"kind": "text", "text": "step one"}]}]))?;
+        let second = runtime.generate(&json!([
+            {"role": "user", "content": [{"kind": "text", "text": "step two"}]},
+            {"role": "assistant", "content": first["response"]},
+        ]))?;
+        Ok(second["response"].clone())
+    }
+
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn paused_episode_resumes_without_repeating_completed_operations() {
+    let schema = ContractSchema::bundled();
+    let mut base_plan = plan();
+    base_plan["limits"]["max_generations"] = json!(2);
+    let base_plan = seal_plan(&base_plan).unwrap();
+    let episode_id = base_plan["episode_id"].as_str().unwrap().to_owned();
+    let epoch = format!("{episode_id}:a1");
+    let inner = Rc::new(RefCell::new(MemoryCheckpointInner::default()));
+    inner.borrow_mut().pause = true;
+
+    // Attempt 1: the pause takes effect after the first committed checkpoint.
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let supervisor = EpisodeSupervisor::new(&schema, &clock, capabilities(&base_plan))
+        .with_checkpointing(
+            Box::new(MemoryLedger(inner.clone())),
+            Box::new(MemorySink(inner.clone())),
+            epoch.clone(),
+        );
+    let mut agent = TwoStepAgent;
+    let mut environment = EnvironmentProbe::default();
+    let mut scorer = ScorerProbe::default();
+    let mut backend = BackendProbe::default();
+    let mut tools = ToolHostProbe::default();
+    let mut model = ModelProbe::default();
+    let mut artifacts = MemoryFileStore::default();
+    let paused = supervisor
+        .execute(
+            &dispatch(&base_plan),
+            &mut agent,
+            &mut environment,
+            Some(&mut scorer),
+            &mut backend,
+            &mut tools,
+            &mut model,
+            &mut artifacts,
+        )
+        .unwrap();
+    assert_eq!(paused["execution_status"], "paused", "{paused}");
+    assert_eq!(model.requests.len(), 1, "only the first generation executed");
+    // Every recorded trajectory event, including the paused terminal event,
+    // must satisfy the bundled contract.
+    let manifest: Value =
+        serde_json::from_slice(&artifacts.read(&paused["trajectory_ref"]).unwrap()).unwrap();
+    let events_bytes = artifacts.read(&manifest["event_segments"][0]).unwrap();
+    for line in std::str::from_utf8(&events_bytes).unwrap().lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        schema.validate("TrajectoryEvent", &event).unwrap();
+    }
+    let manifest = paused["checkpoint"].clone();
+    assert_eq!(manifest["generation"], 1);
+    let state = inner.borrow().states[manifest["state_ref"]["digest"].as_str().unwrap()].clone();
+    assert_eq!(state["next_operation_seq"], 1);
+
+    // Attempt 2: resume. The completed generation replays from the ledger,
+    // the environment is not reset, and usage continues from the checkpoint.
+    inner.borrow_mut().pause = false;
+    let mut resumed_plan = base_plan.clone();
+    resumed_plan["attempt_id"] = json!(base_plan["attempt_id"].as_u64().unwrap() + 1);
+    resumed_plan["checkpoint_resume"] = json!({"manifest": manifest, "state": state});
+    let resumed_plan = seal_plan(&resumed_plan).unwrap();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let supervisor = EpisodeSupervisor::new(&schema, &clock, capabilities(&resumed_plan))
+        .with_checkpointing(
+            Box::new(MemoryLedger(inner.clone())),
+            Box::new(MemorySink(inner.clone())),
+            epoch,
+        );
+    let lifecycle = Rc::new(RefCell::new(Vec::new()));
+    let mut agent = TwoStepAgent;
+    let mut environment = EnvironmentProbe {
+        lifecycle: Some(lifecycle.clone()),
+        ..Default::default()
+    };
+    let mut scorer = ScorerProbe::default();
+    let mut backend = BackendProbe::default();
+    let mut tools = ToolHostProbe::default();
+    let mut model = ModelProbe::default();
+    let mut artifacts = MemoryFileStore::default();
+    let result = supervisor
+        .execute(
+            &dispatch(&resumed_plan),
+            &mut agent,
+            &mut environment,
+            Some(&mut scorer),
+            &mut backend,
+            &mut tools,
+            &mut model,
+            &mut artifacts,
+        )
+        .unwrap();
+    assert_eq!(result["execution_status"], "completed", "{result}");
+    assert_eq!(
+        model.requests.len(),
+        1,
+        "the completed generation must replay, not re-execute"
+    );
+    assert_eq!(result["usage"]["generation_count"], 2);
+    assert_eq!(
+        lifecycle
+            .borrow()
+            .iter()
+            .filter(|event| **event == "environment.reset")
+            .count(),
+        1,
+        "resume re-initializes environment state via reset exactly once"
+    );
+}
+
+/// Model that asks for one tool call until the conversation contains a
+/// tool result, then answers. Deciding from the messages (not a call
+/// counter) keeps its behavior identical across an original attempt and
+/// a re-driven resume.
+#[derive(Default)]
+struct ToolThenAnswerModel {
+    requests: Vec<Value>,
+}
+
+impl ModelProvider for ToolThenAnswerModel {
+    fn generate(&mut self, request: &Value) -> Result<Value> {
+        self.requests.push(request.clone());
+        let mut event = json!({
+            "generation_id": request["generation_id"], "model_id": request["model"]["model_id"],
+            "source": request["model"]["source"], "messages": request["messages"],
+            "response": [], "output_token_count": 1, "finish_reason": "tool_calls", "duration_ms": 1,
+        });
+        let saw_tool_result = request["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|m| m["role"] == "tool"));
+        if saw_tool_result {
+            event["response"] = json!([{"kind": "text", "text": "done"}]);
+            event["finish_reason"] = json!("stop");
+        } else {
+            let tool = &request["tools"][0];
+            event["tool_calls"] = json!([{
+                "tool_call_id": "model-call-1", "generation_id": request["generation_id"],
+                "name": tool["name"].clone(),
+                "implementation": tool["implementation"],
+                "arguments": {},
+                "timeout_ms": 1000,
+            }]);
+        }
+        Ok(event)
+    }
+}
+
+/// PlainAgent-shaped driver: builds every request from the observation it
+/// was handed, so a resume that hands it anything but the initial
+/// observation re-drives a different script and must diverge.
+struct ObservationToolAgent;
+
+impl AgentHost for ObservationToolAgent {
+    fn prepare(&mut self, _: &Value, tools: &[Value], _: &str, _: u64) -> Result<Vec<Value>> {
+        Ok(tools.to_vec())
+    }
+
+    fn run_agent(
+        &mut self,
+        _: &Value,
+        observation: &Value,
+        runtime: &mut AgentRuntime<'_>,
+        _: u64,
+    ) -> Result<Value> {
+        let mut messages = json!([{"role": "user", "content": observation["content"]}]);
+        let first = runtime.generate(&messages)?;
+        if first["finish_reason"] != "tool_calls" {
+            return Ok(first["response"].clone());
+        }
+        let call = first["tool_calls"][0].clone();
+        let result = runtime.step(&call)?;
+        messages.as_array_mut().unwrap().extend([
+            json!({"role": "assistant", "content": first["response"], "tool_calls": first["tool_calls"]}),
+            json!({"role": "tool", "tool_call_id": result["tool_call_id"], "content": result["observation"]["content"]}),
+        ]);
+        let second = runtime.generate(&messages)?;
+        Ok(second["response"].clone())
+    }
+
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn resume_after_tool_checkpoint_replays_prefix_and_continues() {
+    let schema = ContractSchema::bundled();
+    let mut base_plan = plan_with_test_tool();
+    base_plan["limits"]["max_generations"] = json!(2);
+    let base_plan = seal_plan(&base_plan).unwrap();
+    let episode_id = base_plan["episode_id"].as_str().unwrap().to_owned();
+    let epoch = format!("{episode_id}:a1");
+    let inner = Rc::new(RefCell::new(MemoryCheckpointInner::default()));
+    inner.borrow_mut().pause = true;
+    // Pause only once the tool call has also committed, so the checkpoint
+    // observation has advanced past the initial one.
+    inner.borrow_mut().pause_after_generation = 2;
+
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let supervisor = EpisodeSupervisor::new(&schema, &clock, capabilities(&base_plan))
+        .with_checkpointing(
+            Box::new(MemoryLedger(inner.clone())),
+            Box::new(MemorySink(inner.clone())),
+            epoch.clone(),
+        );
+    let mut agent = ObservationToolAgent;
+    let mut environment = EnvironmentProbe::default();
+    let mut scorer = ScorerProbe::default();
+    let mut backend = BackendProbe::default();
+    let mut tools = ToolHostProbe::default();
+    let mut model = ToolThenAnswerModel::default();
+    let mut artifacts = MemoryFileStore::default();
+    let paused = supervisor
+        .execute(
+            &dispatch(&base_plan),
+            &mut agent,
+            &mut environment,
+            Some(&mut scorer),
+            &mut backend,
+            &mut tools,
+            &mut model,
+            &mut artifacts,
+        )
+        .unwrap();
+    assert_eq!(paused["execution_status"], "paused", "{paused}");
+    assert_eq!(model.requests.len(), 1);
+    assert_eq!(tools.executions, 1);
+    let manifest = paused["checkpoint"].clone();
+    assert_eq!(manifest["generation"], 2);
+    let state = inner.borrow().states[manifest["state_ref"]["digest"].as_str().unwrap()].clone();
+    assert_eq!(state["next_operation_seq"], 2);
+    // The checkpoint's latest observation is the tool result, not the
+    // initial observation the agent must re-drive from.
+    assert_ne!(
+        state["current_observation"]["content"],
+        json!([{"kind": "text", "text": "2+3?"}])
+    );
+
+    inner.borrow_mut().pause = false;
+    let mut resumed_plan = base_plan.clone();
+    resumed_plan["attempt_id"] = json!(base_plan["attempt_id"].as_u64().unwrap() + 1);
+    resumed_plan["checkpoint_resume"] = json!({"manifest": manifest, "state": state});
+    let resumed_plan = seal_plan(&resumed_plan).unwrap();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let supervisor = EpisodeSupervisor::new(&schema, &clock, capabilities(&resumed_plan))
+        .with_checkpointing(
+            Box::new(MemoryLedger(inner.clone())),
+            Box::new(MemorySink(inner)),
+            epoch,
+        );
+    let mut agent = ObservationToolAgent;
+    let mut environment = EnvironmentProbe::default();
+    let mut scorer = ScorerProbe::default();
+    let mut backend = BackendProbe::default();
+    let mut tools = ToolHostProbe::default();
+    let mut model = ToolThenAnswerModel::default();
+    let mut artifacts = MemoryFileStore::default();
+    let result = supervisor
+        .execute(
+            &dispatch(&resumed_plan),
+            &mut agent,
+            &mut environment,
+            Some(&mut scorer),
+            &mut backend,
+            &mut tools,
+            &mut model,
+            &mut artifacts,
+        )
+        .unwrap();
+    assert_eq!(result["execution_status"], "completed", "{result}");
+    assert_eq!(
+        model.requests.len(),
+        1,
+        "the first generation must replay, not re-execute"
+    );
+    assert_eq!(tools.executions, 0, "the completed tool call must replay");
+    assert_eq!(result["usage"]["generation_count"], 2);
+    assert_eq!(result["usage"]["tool_call_count"], 1);
+}
+
+#[test]
+fn resume_with_tampered_checkpoint_state_is_rejected() {
+    let schema = ContractSchema::bundled();
+    let base_plan = plan();
+    let mut resumed_plan = base_plan.clone();
+    resumed_plan["attempt_id"] = json!(base_plan["attempt_id"].as_u64().unwrap() + 1);
+    resumed_plan["checkpoint_resume"] = json!({
+        "manifest": {
+            "episode_id": base_plan["episode_id"],
+            "epoch": "e:a1",
+            "generation": 1,
+            "attempt_id": 1,
+            "state_ref": {"digest": format!("sha256:{}", "0".repeat(64))},
+            "plan_digest": "sha256:deadbeef",
+            "next_operation_seq": 1,
+        },
+        "state": {
+            "version": 1,
+            "episode_id": base_plan["episode_id"],
+            "epoch": "e:a1",
+            "plan_digest": "sha256:deadbeef",
+            "next_operation_seq": 1,
+        },
+    });
+    let resumed_plan = seal_plan(&resumed_plan).unwrap();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let supervisor = EpisodeSupervisor::new(&schema, &clock, capabilities(&resumed_plan));
+    let mut agent = TwoStepAgent;
+    let mut environment = EnvironmentProbe::default();
+    let mut scorer = ScorerProbe::default();
+    let mut backend = BackendProbe::default();
+    let mut tools = ToolHostProbe::default();
+    let mut model = ModelProbe::default();
+    let mut artifacts = MemoryFileStore::default();
+    let error = supervisor
+        .execute(
+            &dispatch(&resumed_plan),
+            &mut agent,
+            &mut environment,
+            Some(&mut scorer),
+            &mut backend,
+            &mut tools,
+            &mut model,
+            &mut artifacts,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "CHECKPOINT_PLAN_MISMATCH");
+}

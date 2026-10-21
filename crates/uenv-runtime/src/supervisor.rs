@@ -36,6 +36,15 @@ pub struct EpisodeSupervisor<'a> {
     cancellation: &'a dyn Cancellation,
     host_capabilities: BTreeSet<String>,
     spool_directory: Option<PathBuf>,
+    checkpoint: std::cell::RefCell<Option<CheckpointWiring>>,
+    last_checkpoint_manifest: std::cell::RefCell<Option<Value>>,
+}
+
+/// Worker-supplied durable checkpoint plumbing for one attempt.
+pub struct CheckpointWiring {
+    pub ledger: Box<dyn crate::ports::OperationLedger>,
+    pub sink: Box<dyn crate::ports::CheckpointSink>,
+    pub epoch: String,
 }
 
 struct CompletedAttempt {
@@ -56,6 +65,8 @@ impl<'a> EpisodeSupervisor<'a> {
             cancellation: &NEVER_CANCELLED,
             host_capabilities,
             spool_directory: None,
+            checkpoint: std::cell::RefCell::new(None),
+            last_checkpoint_manifest: std::cell::RefCell::new(None),
         }
     }
 
@@ -71,12 +82,30 @@ impl<'a> EpisodeSupervisor<'a> {
             cancellation,
             host_capabilities,
             spool_directory: None,
+            checkpoint: std::cell::RefCell::new(None),
+            last_checkpoint_manifest: std::cell::RefCell::new(None),
         }
     }
 
     /// Worker supplies the durable journal directory independently of file storage.
     pub fn with_spool(mut self, directory: &Path) -> Self {
         self.spool_directory = Some(directory.to_path_buf());
+        self
+    }
+
+    /// Worker supplies the durable operation ledger and checkpoint sink.
+    /// Without this, execution is unchanged and no checkpoint is written.
+    pub fn with_checkpointing(
+        self,
+        ledger: Box<dyn crate::ports::OperationLedger>,
+        sink: Box<dyn crate::ports::CheckpointSink>,
+        epoch: String,
+    ) -> Self {
+        *self.checkpoint.borrow_mut() = Some(CheckpointWiring {
+            ledger,
+            sink,
+            epoch,
+        });
         self
     }
 
@@ -100,6 +129,14 @@ impl<'a> EpisodeSupervisor<'a> {
             .get("plan")
             .ok_or_else(|| ControlError::new("MISSING_EXECUTION_PLAN"))?;
         validate_execution_plan(plan, self.schema)?;
+        // A resume request is validated against the locked Plan before any
+        // component starts; a mismatched or unverifiable checkpoint fails
+        // here instead of degrading into a silent fresh run.
+        let resume_state = if plan.get("checkpoint_resume").is_some() {
+            Some(crate::checkpoint::validate_resume(plan)?)
+        } else {
+            None
+        };
         if (plan["scoring"]["enabled"] == true) != scorer_host.is_some() {
             return Err(ControlError::new("SCORER_HOST_MISMATCH"));
         }
@@ -132,6 +169,9 @@ impl<'a> EpisodeSupervisor<'a> {
                 .map_err(|error| error.in_phase("prepare"))?;
             let session = ensure_plan_backend_started(plan, backend, open_timeout_ms)
                 .map_err(|error| error.in_phase("prepare"))?;
+            // On resume the workspace snapshot is restored inside
+            // run_components, after the environment reset has re-initialized
+            // component state, so the reset cannot clobber restored files.
             trajectory
                 .record(
                     "state",
@@ -185,10 +225,21 @@ impl<'a> EpisodeSupervisor<'a> {
                 artifacts,
                 &mut budget,
                 &mut trajectory,
+                resume_state.as_ref(),
             )
         })();
 
+        // A pause that committed its checkpoint is a successful outcome, not
+        // an execution failure: the result carries the manifest and the
+        // Server keeps the episode resumable instead of terminal.
+        let paused_manifest = match &attempt {
+            Err(failure) if failure.code == crate::checkpoint::EPISODE_PAUSED => {
+                self.last_checkpoint_manifest.borrow().clone()
+            }
+            _ => None,
+        };
         let (execution_status, error, completed) = match attempt {
+            Err(_) if paused_manifest.is_some() => ("paused", None, None),
             Ok(completed)
                 if completed.score.as_ref().is_none_or(|score| {
                     score.get("status").and_then(Value::as_str) == Some("ok")
@@ -226,6 +277,19 @@ impl<'a> EpisodeSupervisor<'a> {
             json!({"phase": "cleaning"}),
             self.clock.unix_time_ms(),
         );
+        // Snapshot the workspace before Backend::close can remove it; the
+        // snapshot reference joins the checkpoint manifest in the result.
+        let workspace_snapshot_ref = if paused_manifest.is_some() {
+            match backend.workspace_dir() {
+                Some(directory) => {
+                    let archive = crate::checkpoint::archive_directory(&directory)?;
+                    Some(artifacts.put_bytes(&archive, "application/x-tar")?)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         // Read attempt-scoped telemetry before Backend::close removes its cgroup.
         let observed_resource_sample = backend.resource_sample();
         let scorer_cleanup = match scorer_host.as_mut() {
@@ -294,6 +358,12 @@ impl<'a> EpisodeSupervisor<'a> {
         if let Some(error) = error {
             result.insert("error".to_owned(), error);
         }
+        if let Some(mut manifest) = paused_manifest.clone() {
+            if let Some(reference) = &workspace_snapshot_ref {
+                manifest["workspace_snapshot_ref"] = reference.clone();
+            }
+            result.insert("checkpoint".to_owned(), manifest);
+        }
         let mut result = Value::Object(result);
         // Publish completion intent before its terminal event. Restart can finish
         // this transaction without fabricating another model/scorer invocation.
@@ -323,7 +393,93 @@ impl<'a> EpisodeSupervisor<'a> {
         artifacts: &mut dyn FileStore,
         budget: &mut BudgetEnforcer,
         trajectory: &mut TrajectoryWriter,
+        resume_state: Option<&Value>,
     ) -> Result<CompletedAttempt> {
+        if let Some(state) = resume_state {
+            // The environment component is a fresh process: reset with the
+            // locked task and seed re-initializes its internal state (the
+            // component contract makes reset deterministic in task+seed).
+            // The agent re-drives its deterministic operation script from
+            // the initial observation; the operation ledger replays the
+            // committed prefix and live execution resumes at the first
+            // uncommitted operation, so the checkpoint's latest observation
+            // must not be substituted for the initial one. The workspace
+            // snapshot is restored after reset so reset cannot clobber it.
+            let reset_timeout_ms = budget
+                .remaining_interaction_ms(self.clock)
+                .map_err(|error| error.in_phase("environment"))?;
+            let previous_complete = trajectory.begin_operation();
+            let observation = match environment_host.reset(
+                &plan["task"],
+                u64_field(plan, "seed")?,
+                reset_timeout_ms,
+            ) {
+                Ok(observation) => {
+                    trajectory.finish_operation(previous_complete);
+                    observation
+                }
+                Err(error) => {
+                    if !error.code.starts_with("RPC_")
+                        && !error.code.ends_with("TIMEOUT")
+                        && error.code != "EPISODE_CANCELLED"
+                    {
+                        trajectory.finish_operation(previous_complete);
+                    }
+                    return Err(error.in_phase("environment"));
+                }
+            };
+            self.schema
+                .validate_shape("Observation", &observation)
+                .map_err(|error| error.in_phase("environment"))?;
+            self.check_cancelled()?;
+            validate_public_artifact_references(
+                &observation,
+                &plan["task"],
+                environment_host,
+                artifacts,
+            )
+            .map_err(|error| error.in_phase("environment"))?;
+            if let Some(reference) =
+                plan.pointer("/checkpoint_resume/manifest/workspace_snapshot_ref")
+            {
+                // The snapshot object was delivered with the dispatch and is
+                // digest-verified by the file store on read.
+                let bytes = artifacts
+                    .read(reference)
+                    .map_err(|error| error.in_phase("prepare"))?;
+                backend
+                    .restore_workspace(&bytes)
+                    .map_err(|error| error.in_phase("prepare"))?;
+            }
+            trajectory
+                .record(
+                    "observation",
+                    observation.clone(),
+                    self.clock.unix_time_ms(),
+                )
+                .map_err(|error| error.in_phase("persist"))?;
+            trajectory
+                .record(
+                    "state",
+                    json!({"phase": "running", "resumed": true}),
+                    self.clock.unix_time_ms(),
+                )
+                .map_err(|error| error.in_phase("persist"))?;
+            return self.run_agent_loop(
+                plan,
+                agent_host,
+                environment_host,
+                scorer_host,
+                backend,
+                tool_host,
+                model_provider,
+                artifacts,
+                budget,
+                trajectory,
+                &observation,
+                Some(state),
+            );
+        }
         let reset_timeout_ms = budget
             .remaining_interaction_ms(self.clock)
             .map_err(|error| error.in_phase("environment"))?;
@@ -371,6 +527,38 @@ impl<'a> EpisodeSupervisor<'a> {
             )
             .map_err(|error| error.in_phase("persist"))?;
 
+        self.run_agent_loop(
+            plan,
+            agent_host,
+            environment_host,
+            scorer_host,
+            backend,
+            tool_host,
+            model_provider,
+            artifacts,
+            budget,
+            trajectory,
+            &observation,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_agent_loop(
+        &self,
+        plan: &Value,
+        agent_host: &mut dyn AgentHost,
+        environment_host: &mut dyn EnvironmentHost,
+        scorer_host: &mut Option<&mut dyn ScorerHost>,
+        backend: &mut dyn Backend,
+        tool_host: &mut dyn ToolHost,
+        model_provider: &mut dyn ModelProvider,
+        artifacts: &mut dyn FileStore,
+        budget: &mut BudgetEnforcer,
+        trajectory: &mut TrajectoryWriter,
+        observation: &Value,
+        resume_state: Option<&Value>,
+    ) -> Result<CompletedAttempt> {
         // Runtime admits new work only before the interaction cutoff. The
         // control RPC may await an already admitted, validated completion using
         // the existing finalization reserve, never beyond the original total.
@@ -387,18 +575,41 @@ impl<'a> EpisodeSupervisor<'a> {
                 model_provider,
                 budget,
                 trajectory,
-                &observation,
+                observation,
             )?;
+            if let Some(wiring) = self.checkpoint.borrow_mut().take() {
+                let digest = match resume_state {
+                    Some(state) => state["plan_digest"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            ControlError::new(crate::checkpoint::CHECKPOINT_STATE_INVALID)
+                        })?,
+                    None => crate::checkpoint::plan_digest(plan)?,
+                };
+                runtime.enable_checkpointing(
+                    wiring.ledger,
+                    wiring.sink,
+                    wiring.epoch,
+                    digest,
+                    resume_state,
+                )?;
+            }
             let submitted = match agent_host.run_agent(
                 &plan["task"],
-                &observation,
+                observation,
                 &mut runtime,
                 agent_timeout_ms,
             ) {
                 Ok(answer) => answer,
                 Err(error) if error.code == "FINALIZE_RESERVE_REACHED" => json!([]),
-                Err(error) => return Err(error.in_phase("agent")),
+                Err(error) => {
+                    *self.last_checkpoint_manifest.borrow_mut() =
+                        runtime.last_checkpoint_manifest();
+                    return Err(error.in_phase("agent"));
+                }
             };
+            *self.last_checkpoint_manifest.borrow_mut() = runtime.last_checkpoint_manifest();
             runtime.require_no_pending_tool()?;
             (submitted, runtime.termination_reason().to_owned())
         };

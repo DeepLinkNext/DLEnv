@@ -1725,6 +1725,21 @@ impl Backend for LinuxBackend {
         Err(ControlError::new("SCORING_HOST_UNAVAILABLE"))
     }
 
+    fn workspace_dir(&self) -> Option<PathBuf> {
+        // Every engine binds this host directory as /workspace; snapshotting
+        // it before close() preserves agent work across a pause or crash.
+        let workspace = self.root.join("workspace");
+        if workspace.is_dir() {
+            Some(workspace)
+        } else {
+            None
+        }
+    }
+
+    fn restore_workspace(&mut self, archive: &[u8]) -> Result<()> {
+        crate::checkpoint::extract_archive(archive, &self.root.join("workspace"))
+    }
+
     fn resource_sample(&self) -> Option<Value> {
         let group = self.cgroup.as_ref()?;
         let mut sample = read_cgroup_resource_sample(group)?;

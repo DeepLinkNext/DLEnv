@@ -67,6 +67,27 @@ message ExecutionPlan {
   optional Resources scheduling_prior = 26 [json_name = "scheduling_prior", (field_rule) = "{\"description\":\"【功能：Hub 资源估值先验】Server 从已锁定 dataset_package 版本的 PackageManifest 派生，仅作为调度冷启动估值；不替代 backend.resources 执行限制\"}"];
   optional string execution_kind = 27 [json_name = "execution_kind", (field_rule) = "{\"enum\":[\"agent_episode\",\"instance_interaction\"],\"description\":\"【功能：执行监督模式】锁定本次执行路径\"}"];
   optional InstanceSpec instance = 28 [json_name = "instance", (field_rule) = "{\"description\":\"【功能：环境实例交互】锁定的 env-gateway 实例约束\"}"];
+  optional CheckpointResume checkpoint_resume = 29 [json_name = "checkpoint_resume", (field_rule) = "{\"description\":\"【功能：断点续跑】Server 仅为同一 rollout 的续跑 attempt 填写；Worker 据此恢复已提交检查点并回放已完成操作，从头重跑的新 attempt 禁止填写\"}"];
+}
+
+message CheckpointManifest {
+  option (message_rule) = "{\"description\":\"【功能：断点续跑】Worker 在安全边界提交的检查点清单；对象先写入内容寻址存储并校验摘要，清单提交后才可被恢复引用\",\"additionalProperties\":false}";
+  optional string checkpoint_id = 1 [json_name = "checkpoint_id", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点稳定身份，由 episode、账本 epoch 与 generation 组成\",\"minLength\":1,\"maxLength\":512}"];
+  optional string episode_id = 2 [json_name = "episode_id", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点所属 episode\",\"minLength\":1,\"maxLength\":256}"];
+  optional string epoch = 3 [json_name = "epoch", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】操作账本作用域；同一 rollout 的续跑沿用，从头重跑使用新 epoch\",\"minLength\":1,\"maxLength\":512}"];
+  optional int64 generation = 4 [json_name = "generation", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点代次，从 1 递增；恢复必须先原子认领该 generation，防止双执行者\",\"minimum\":1}"];
+  optional int64 attempt_id = 5 [json_name = "attempt_id", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】写出该检查点的 attempt\",\"minimum\":1}"];
+  optional ArtifactRef state_ref = 6 [json_name = "state_ref", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】内容寻址的状态对象引用；恢复前必须按摘要校验完整字节\"}"];
+  optional string plan_digest = 7 [json_name = "plan_digest", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】写出检查点时锁定 Plan 的摘要（不含 checkpoint_resume 本身）；恢复时必须一致\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}"];
+  optional int64 next_operation_seq = 8 [json_name = "next_operation_seq", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】下一个待执行操作的账本序号；小于该序号的操作均已完成并可回放\",\"minimum\":0}"];
+  optional int64 created_at_ms = 9 [json_name = "created_at_ms", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点提交时间 UTC 毫秒\",\"minimum\":0}"];
+  optional ArtifactRef workspace_snapshot_ref = 10 [json_name = "workspace_snapshot_ref", (field_rule) = "{\"description\":\"【功能：断点续跑】可选的工作区快照对象引用；后端不支持快照时省略，恢复同节点工作区或按后端契约处理\"}"];
+}
+
+message CheckpointResume {
+  option (message_rule) = "{\"description\":\"【功能：断点续跑】Server 在续跑 attempt 的 Plan 中携带的已提交检查点；state 为 Worker 写出的状态对象原文，Worker 必须先校验其摘要与 manifest 一致再恢复\",\"additionalProperties\":false}";
+  optional CheckpointManifest manifest = 1 [json_name = "manifest", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】待恢复的已提交检查点清单\"}"];
+  optional bytes state = 2 [(json_value) = true, json_name = "state", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点状态对象原文（JSON）；至少包含版本、操作游标、用量、当前 observation 与轨迹确认序号，凭据禁止写入\"}"];
 }
 
 message DispatchRequest {
@@ -95,7 +116,7 @@ message EpisodeResult {
   reserved "task_id";
   optional string sample_id = 15 [json_name = "sample_id", (field_rule) = "{\"description\": \"【功能：样本身份关联】数据集内的原始样本编号，与 dataset 共同确定样本\", \"minLength\": 1}"];
   optional DatasetRef dataset = 16 [json_name = "dataset", (field_rule) = "{\"description\": \"【功能：样本身份关联】样本所属数据集、固定版本、划分及子集\"}"];
-  optional string execution_status = 5 [json_name = "execution_status", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】执行是否完成\",\"enum\":[\"completed\",\"failed\",\"timeout\",\"cancelled\"]}"];
+  optional string execution_status = 5 [json_name = "execution_status", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】执行是否完成；paused 表示已在安全边界提交检查点并可续跑，不是终态\",\"enum\":[\"completed\",\"failed\",\"timeout\",\"cancelled\",\"paused\"]}"];
   optional ScoreResult score = 6 [json_name = "score", (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】仅实际评分时产生；无评分省略，Server 结合 ExecutionPlan 校验应有评分，不能伪造零分\"}"];
   optional bytes final_answer = 7 [(json_value) = true, json_name = "final_answer", (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空，例如仅按交互轨迹评分，不自动提取最后一次模型响应或工作区修改\",\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/ContentPart\"}}"];
   optional string termination_reason = 8 [json_name = "termination_reason", (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】Worker 根据实际停止事实填写；失败和取消使用 execution_status 与 error\",\"enum\":[\"final_answer\",\"environment_terminal\",\"environment_truncated\",\"budget_exhausted\"]}"];
@@ -107,6 +128,7 @@ message EpisodeResult {
   optional string cleanup_status = 14 [json_name = "cleanup_status", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】清理可独立重试，不改变任务评分\",\"enum\":[\"completed\",\"pending\",\"failed\"]}"];
   optional ResourceSample resource_sample = 17 [json_name = "resource_sample", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】本 attempt 后端 cgroup 的可选资源样本；缺失时不更新动态画像，Server 由锁定 Plan 派生画像身份\"}"];
   optional string execution_kind = 18 [json_name = "execution_kind", (field_rule) = "{\"enum\":[\"agent_episode\",\"instance_interaction\"],\"description\":\"【功能：Worker 返回 episode 结果】结果所属监督模式\"}"];
+  optional CheckpointManifest checkpoint = 19 [json_name = "checkpoint", (field_rule) = "{\"description\":\"【功能：断点续跑】execution_status=paused 时必填，指向已提交的最近检查点；Server 保存后用于生成续跑 attempt\"}"];
 }
 
 message ResourceSample {

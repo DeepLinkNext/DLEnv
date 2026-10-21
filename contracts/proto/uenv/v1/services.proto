@@ -27,6 +27,10 @@ service EpisodeService {
   rpc ReadResultFile(ResultFileRequest) returns (stream FileChunk);
   // 取消一个明确的 episode，不影响同一 run 中的其他 episode。
   rpc CancelEpisode(CancelRequest) returns (Ack);
+  // 请求一个已派发 episode 在下一个安全边界提交检查点并暂停；不等同于取消，暂停后可续跑。
+  rpc PauseEpisode(CancelRequest) returns (Ack);
+  // 把一个已暂停 episode 重新排队，由 Server 生成携带检查点的续跑 attempt；从未暂停的 episode 不得调用。
+  rpc ResumeEpisode(CancelRequest) returns (Ack);
   rpc GetInstanceState(InstanceQuery) returns (InstanceState);
   rpc GetInstanceOperation(InstanceOperationQuery) returns (InstanceOperation);
   rpc InstanceInteraction(InstanceInteractionQuery) returns (InstanceInteractionResponse);
@@ -67,6 +71,8 @@ service WorkerService {
   rpc Dispatch(DispatchRequest) returns (Ack);
   // Server 要求 Worker 停止一个已经派发的 episode。
   rpc CancelEpisode(CancelRequest) returns (Ack);
+  // Server 要求 Worker 在下一个安全边界为该 episode 提交检查点并暂停；Worker 以 paused 结果上报后才确认。
+  rpc PauseEpisode(CancelRequest) returns (Ack);
   rpc GetInstanceState(InstanceRequest) returns (InstanceState);
   rpc GetInstanceOperation(InstanceOperationRequest) returns (InstanceOperation);
   rpc ProxyInstanceInteraction(InstanceInteractionRequest) returns (InstanceInteractionResponse);
@@ -169,14 +175,14 @@ message RunQuery {
 }
 message RunStateCount {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：运行进度统计】Server 从同一任务表按调度状态统计，不另存一套计数账\"}";
-  optional string state = 1 [(required) = true, (field_rule) = "{\"enum\":[\"queued\",\"dispatched\",\"cancel_requested\",\"completed\",\"failed\",\"cancelled\",\"timeout\"],\"description\":\"【功能：运行进度统计】Server 读取任务表 state；表示排队、已派发、取消中或终态，不表示 Environment 的业务状态\"}"];
+  optional string state = 1 [(required) = true, (field_rule) = "{\"enum\":[\"queued\",\"dispatched\",\"cancel_requested\",\"pause_requested\",\"paused\",\"resuming\",\"completed\",\"failed\",\"cancelled\",\"timeout\"],\"description\":\"【功能：运行进度统计】Server 读取任务表 state；表示排队、已派发、取消中、暂停中、已暂停、续跑中或终态，不表示 Environment 的业务状态\"}"];
   optional int64 episode_count = 2 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行进度统计】Server 按 state 计算任务数；客户端用于显示当前运行进度\"}"];
 }
 message RunStatus {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：运行状态查询结果】同一数据库读取事务中的运行状态快照；不是轨迹，也不是模型可见内容\"}";
   optional string run_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：运行状态查询结果】Server 返回被查询的运行标识，供客户端关联\"}"];
   optional bool cancellation_requested = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行状态查询结果】Server 读取持久化的整批取消标志；true 时拒绝该 run 的新批次，已接受批次仍可重传回执\"}"];
-  repeated RunStateCount counts = 3 [(required) = true, (field_rule) = "{\"maxItems\":7,\"description\":\"【功能：运行状态查询结果】Server 返回各已存在状态的任务数量；缺少某状态表示其任务数为零\"}"];
+  repeated RunStateCount counts = 3 [(required) = true, (field_rule) = "{\"maxItems\":10,\"description\":\"【功能：运行状态查询结果】Server 返回各已存在状态的任务数量；缺少某状态表示其任务数为零\"}"];
 }
 
 message RunListRequest {

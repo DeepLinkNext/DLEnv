@@ -200,9 +200,10 @@ class TypedConfig(TypedDict):
 
 
 class StateEvent(TypedDict):
-    "基础生命周期事件\n\nFields (values are ordinary dictionaries):\nphase: Literal['preparing', 'running', 'scoring', 'finalizing', 'cleaning'] (required) — 执行阶段\nsession: SessionRef (optional) — Worker 在获得运行资源后填写会话身份；后续状态事件和清理据此关联同一资源会话"
+    "基础生命周期事件\n\nFields (values are ordinary dictionaries):\nphase: Literal['preparing', 'running', 'scoring', 'finalizing', 'cleaning'] (required) — 执行阶段\nsession: SessionRef (optional) — Worker 在获得运行资源后填写会话身份；后续状态事件和清理据此关联同一资源会话\nresumed: bool (optional) — 本次 attempt 由已提交检查点续跑时为 true；从头执行时缺省"
     phase: "Literal['preparing', 'running', 'scoring', 'finalizing', 'cleaning']"
     session: NotRequired['SessionRef']
+    resumed: NotRequired['bool']
 
 
 class Observation(TypedDict):
@@ -268,8 +269,8 @@ class ErrorRecord(TypedDict):
 
 
 class TerminalEvent(TypedDict):
-    "轨迹内终态摘要，避免与 EpisodeResult.trajectory_ref 形成 digest 环\n\nFields (values are ordinary dictionaries):\nexecution_status: Literal['completed', 'failed', 'timeout', 'cancelled'] (required) — 终态\nusage: Usage (required) — Worker 填写本 episode 最终预算用量与调用次数；响应未确认调用按预留计入，实际训练 token 读取 generation 事件\nerror: ErrorRecord (optional) — Worker 在失败、超时或取消时填写终态错误；结果读取端用它解释结束原因"
-    execution_status: "Literal['completed', 'failed', 'timeout', 'cancelled']"
+    "轨迹内终态摘要，避免与 EpisodeResult.trajectory_ref 形成 digest 环\n\nFields (values are ordinary dictionaries):\nexecution_status: Literal['completed', 'failed', 'timeout', 'cancelled', 'paused'] (required) — 终态；paused 表示本 attempt 已提交检查点暂停，episode 可由后续 attempt 续跑\nusage: Usage (required) — Worker 填写本 episode 最终预算用量与调用次数；响应未确认调用按预留计入，实际训练 token 读取 generation 事件\nerror: ErrorRecord (optional) — Worker 在失败、超时或取消时填写终态错误；结果读取端用它解释结束原因"
+    execution_status: "Literal['completed', 'failed', 'timeout', 'cancelled', 'paused']"
     usage: 'Usage'
     error: NotRequired['ErrorRecord']
 

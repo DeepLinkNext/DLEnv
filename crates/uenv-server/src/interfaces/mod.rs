@@ -5,4 +5,6 @@ pub mod control_grpc;
 
 pub mod metrics_http;
 
+pub mod rest_facade;
+
 mod file_grpc;

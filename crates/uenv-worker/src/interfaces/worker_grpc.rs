@@ -101,6 +101,17 @@ impl pb::worker_service_server::WorkerService for WorkerGrpc {
             .map_err(status)?;
         Ok(ack())
     }
+    async fn pause_episode(
+        &self,
+        request: Request<pb::CancelRequest>,
+    ) -> std::result::Result<Response<pb::Ack>, Status> {
+        let value =
+            wire::to_json("CancelRequest", request.get_ref(), &self.schema).map_err(status)?;
+        self.coordinator
+            .pause_episode(value["episode_id"].as_str().unwrap())
+            .map_err(status)?;
+        Ok(ack())
+    }
     async fn get_instance_state(
         &self,
         request: Request<pb::InstanceRequest>,

@@ -818,3 +818,113 @@ fn run_spec_reads_original_configuration_and_survives_reopen() {
         "RUN_NOT_FOUND"
     );
 }
+
+#[test]
+fn paused_result_parks_episode_and_resume_requeues_with_checkpoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let batch = fixture("batch_request");
+    let plan = fixture("execution_plan");
+    let id = plan["episode_id"].as_str().unwrap();
+    let run = plan["run_id"].as_str().unwrap();
+    let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
+    server
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
+
+    // Pause is only meaningful for a running episode.
+    assert_eq!(
+        server
+            .pause_episode(&json!({"request_id":"p0","episode_id":id}), now)
+            .unwrap_err()
+            .code,
+        "EPISODE_NOT_RUNNING"
+    );
+
+    let first = server.dispatch(id, &worker, 1, now, 5000).unwrap();
+    server
+        .pause_episode(&json!({"request_id":"p1","episode_id":id}), now)
+        .unwrap();
+    // Repeating the request is a no-op.
+    server
+        .pause_episode(&json!({"request_id":"p2","episode_id":id}), now)
+        .unwrap();
+
+    let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
+    let trace = files.put_json(&json!({"fixture":"paused"})).unwrap();
+    let state = json!({"version":1,"episode_id":id,"epoch":"e:a1","plan_digest":format!("sha256:{}", "a".repeat(64)),"next_operation_seq":1});
+    let state_ref = files.put_json(&state).unwrap();
+    let manifest = json!({
+        "checkpoint_id": "c1", "episode_id": id, "epoch": "e:a1", "generation": 1,
+        "attempt_id": 1, "state_ref": state_ref, "plan_digest": format!("sha256:{}", "a".repeat(64)),
+        "next_operation_seq": 1, "created_at_ms": now,
+    });
+    let result = json!({"run_id":run,"episode_id":id,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"attempt_id":1,"execution_status":"paused","cleanup_status":"completed","trajectory_ref":trace,"started_at_ms":now,"finished_at_ms":now+1,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":1},"checkpoint":manifest});
+    let report = json!({"lease":first["lease"],"result":result});
+    server.accept_result(&report, &schema, now + 2).unwrap();
+
+    // Paused is not terminal: no result is published, the episode parks.
+    assert_eq!(
+        server.statuses(run).unwrap(),
+        vec![(id.to_string(), "paused".to_string())]
+    );
+    assert!(server.results(run).unwrap().is_empty());
+    assert_eq!(server.paused_checkpoint(id).unwrap(), manifest);
+
+    // Resume requeues with the checkpoint embedded in the next plan; it is
+    // not charged as a failure retry and keeps the original deadline.
+    server.resume_episode(id, &state, &schema, now + 3).unwrap();
+    assert_eq!(
+        server.statuses(run).unwrap(),
+        vec![(id.to_string(), "resuming".to_string())]
+    );
+    assert!(server.queued(now + 3, 10).unwrap().contains(&id.to_string()));
+    let second = server.dispatch(id, &worker, 1, now + 4, 5000).unwrap();
+    assert_eq!(second["plan"]["attempt_id"], 2);
+    assert_eq!(second["plan"]["deadline_at_ms"], plan["deadline_at_ms"]);
+    assert_eq!(second["plan"]["checkpoint_resume"]["manifest"], manifest);
+    assert_eq!(second["plan"]["checkpoint_resume"]["state"], state);
+}
+
+#[test]
+fn cancelling_a_paused_episode_is_terminal_and_drops_the_checkpoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let batch = fixture("batch_request");
+    let plan = fixture("execution_plan");
+    let id = plan["episode_id"].as_str().unwrap();
+    let run = plan["run_id"].as_str().unwrap();
+    let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
+    server
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let first = server.dispatch(id, &worker, 1, now, 5000).unwrap();
+    let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
+    let trace = files.put_json(&json!({"fixture":"paused"})).unwrap();
+    let state_ref = files
+        .put_json(&json!({"version":1,"episode_id":id}))
+        .unwrap();
+    let manifest = json!({
+        "checkpoint_id": "c1", "episode_id": id, "epoch": "e:a1", "generation": 1,
+        "attempt_id": 1, "state_ref": state_ref, "plan_digest": format!("sha256:{}", "a".repeat(64)),
+        "next_operation_seq": 1, "created_at_ms": now,
+    });
+    let result = json!({"run_id":run,"episode_id":id,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"attempt_id":1,"execution_status":"paused","cleanup_status":"completed","trajectory_ref":trace,"started_at_ms":now,"finished_at_ms":now+1,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":1},"checkpoint":manifest});
+    server
+        .accept_result(&json!({"lease":first["lease"],"result":result}), &schema, now + 2)
+        .unwrap();
+    server
+        .cancel_episode(&json!({"request_id":"c1","episode_id":id}), now + 3)
+        .unwrap();
+    assert_eq!(
+        server.statuses(run).unwrap(),
+        vec![(id.to_string(), "cancelled".to_string())]
+    );
+    assert_eq!(server.results(run).unwrap().len(), 1);
+    // The checkpoint is gone: resume is no longer possible.
+    assert_eq!(server.paused_checkpoint(id).unwrap_err().code, "EPISODE_NOT_PAUSED");
+}

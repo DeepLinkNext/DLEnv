@@ -4,6 +4,10 @@
 #[serde(deny_unknown_fields)]
 pub struct DeploymentSettings {
     pub metrics: Option<MetricsSettings>,
+    /// Optional REST façade for instance-interaction sessions; `None` keeps
+    /// the gRPC-only surface. See `interfaces::rest_facade`.
+    #[serde(default)]
+    pub rest: Option<RestSettings>,
     pub listen: std::net::SocketAddr,
     pub database: std::path::PathBuf,
     pub files: std::path::PathBuf,
@@ -74,6 +78,21 @@ impl DeploymentSettings {
         {
             return Err("metrics.listen must be a separate loopback listener".into());
         }
+        if let Some(rest) = &self.rest {
+            if rest.listen == self.listen
+                || self.metrics.as_ref().is_some_and(|m| m.listen == rest.listen)
+            {
+                return Err("rest.listen must be a separate listener".into());
+            }
+            if rest.tls && self.tls.is_none() {
+                return Err("rest.tls requires the deployment tls certificate".into());
+            }
+            if let Some(base) = &rest.public_base_url
+                && !(base.starts_with("https://") || base.starts_with("http://"))
+            {
+                return Err("rest.public_base_url must be an http(s) URL".into());
+            }
+        }
         if self.scheduler.schedule_retry_interval_ms == 0 {
             return Err("scheduler.schedule_retry_interval_ms must be positive".into());
         }
@@ -91,6 +110,77 @@ impl DeploymentSettings {
 #[serde(deny_unknown_fields)]
 pub struct MetricsSettings {
     pub listen: std::net::SocketAddr,
+}
+
+/// REST façade listener. A separate listener from the gRPC endpoint so the
+/// HTTP surface can be enabled, TLS-terminated and firewalled independently.
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestSettings {
+    pub listen: std::net::SocketAddr,
+    /// Serve HTTPS with the deployment-level `tls` certificate. Required
+    /// when service credentials are configured and the listener is not
+    /// loopback (enforced at startup, mirroring the gRPC rule).
+    #[serde(default)]
+    pub tls: bool,
+    /// Public base URL used to build the `url` field of environment bodies
+    /// (for example `https://server.example:8778`). Without it, relative
+    /// instance paths are returned.
+    #[serde(default)]
+    pub public_base_url: Option<String>,
+    /// Defaults applied to gateway-shaped create requests that omit fields.
+    #[serde(default)]
+    pub defaults: RestDefaults,
+}
+
+/// Defaults for gateway-shaped REST creates. Fields stay unset when the
+/// deployment does not serve that shape; a create that needs a missing
+/// default is rejected with the field name instead of inventing a value.
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestDefaults {
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub credential_ref: Option<String>,
+    #[serde(default)]
+    pub network_policy: Option<String>,
+    #[serde(default)]
+    pub resources: RestInstanceResources,
+    #[serde(default)]
+    pub finalize_reserve_ms: Option<u64>,
+    #[serde(default)]
+    pub purpose: Option<String>,
+}
+
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestInstanceResources {
+    #[serde(default)]
+    pub cpu_cores: Option<u64>,
+    #[serde(default)]
+    pub memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub process_limit: Option<u64>,
+    #[serde(default)]
+    pub disk_bytes: Option<u64>,
+}
+
+impl RestInstanceResources {
+    pub fn to_json(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut map = serde_json::Map::new();
+        for (key, value) in [
+            ("cpu_cores", self.cpu_cores),
+            ("memory_bytes", self.memory_bytes),
+            ("process_limit", self.process_limit),
+            ("disk_bytes", self.disk_bytes),
+        ] {
+            if let Some(value) = value {
+                map.insert(key.to_owned(), serde_json::json!(value));
+            }
+        }
+        map
+    }
 }
 
 #[cfg(test)]
