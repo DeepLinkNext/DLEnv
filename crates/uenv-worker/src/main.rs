@@ -336,7 +336,14 @@ async fn serve(
             return Err("Agent package missing".into());
         }
     }
-    let registration = json!({"worker_id":config.worker_id,"endpoint":config.endpoint,"capacity":config.capacity,"capabilities":config.capabilities,"components":installation.components.iter().map(|c|c.component.clone()).collect::<Vec<_>>(),"resource_capacity":config.resource_capacity,"datasets":datasets.identities()?});
+    // The env-gateway capability is derived from the actual adapter
+    // configuration, never from the free-form deployment capability list:
+    // Server instance placement requires `env_gateway.v1`.
+    let mut advertised_capabilities = config.capabilities.clone();
+    if std::env::var_os("UENV_ENV_GATEWAY_URL").is_some() {
+        advertised_capabilities.insert("env_gateway.v1".to_owned());
+    }
+    let registration = json!({"worker_id":config.worker_id,"endpoint":config.endpoint,"capacity":config.capacity,"capabilities":advertised_capabilities,"components":installation.components.iter().map(|c|c.component.clone()).collect::<Vec<_>>(),"resource_capacity":config.resource_capacity,"datasets":datasets.identities()?});
     let mut ledger = WorkerLedger::open(&config.database)?;
     let backends = installation
         .components

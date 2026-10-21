@@ -132,16 +132,23 @@ message EpisodeResult {
 }
 
 message ResourceSample {
-  option (message_rule) = "{\"description\":\"【功能：Worker 资源遥测】由 attempt 隔离 cgroup 采集的可归因结果样本；Server 仍须验证与锁定执行限制一致\",\"additionalProperties\":false}";
-  optional int64 duration_ms = 1 [json_name = "duration_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】从 attempt 启动到终结的毫秒数\"}"];
-  optional int64 memory_peak_bytes = 2 [json_name = "memory_peak_bytes", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 memory.peak 字节数\"}"];
-  optional bool oom_killed = 3 [json_name = "oom_killed", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 memory.events 的 oom_kill 是否增加；只用于资源归因的失败下界，不代表可恢复\"}"];
+  option (message_rule) = "{\"description\":\"【功能：Worker 资源遥测】由 attempt 隔离 cgroup 采集的可归因结果样本；每个维度独立可选，缺失不解释为 0，Server 逐维验证并仍须与锁定执行限制一致\",\"additionalProperties\":false}";
+  optional int64 duration_ms = 1 [json_name = "duration_ms", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】从 attempt 启动到终结的毫秒数；缺失时 CPU 平均值不可计算\"}"];
+  optional int64 memory_peak_bytes = 2 [json_name = "memory_peak_bytes", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 memory.peak 字节数；内存维度不可读时省略，只隔离内存维度\"}"];
+  optional bool oom_killed = 3 [json_name = "oom_killed", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 memory.events 的 oom_kill 是否增加；只用于资源归因的失败下界，不代表可恢复\"}"];
   optional int64 cpu_usage_usec = 4 [json_name = "cpu_usage_usec", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 cpu.stat usage_usec；缺少该文件或字段时省略\"}"];
-  optional int64 pids_peak = 5 [json_name = "pids_peak", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 pids.peak；内核不支持时省略\"}"];
-  optional bool pids_limit_hit = 6 [json_name = "pids_limit_hit", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 pids.events 的 max 是否增加；仅作为进程上限失败归因证据\"}"];
-  optional int64 disk_used_bytes = 7 [json_name = "disk_used_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt 已挂载 workspace 与可选 scoring tmpfs 的 statvfs 已分配字节数之和；不含宿主目录和容器镜像\"}"];
-  optional int64 disk_quota_bytes = 8 [json_name = "disk_quota_bytes", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt 已挂载 workspace 与可选 scoring tmpfs 的 statvfs 容量之和\"}"];
-  optional bool disk_quota_hit = 9 [json_name = "disk_quota_hit", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】statvfs 显示 attempt 的 workspace 或 scoring tmpfs 已无可分配块；仅作为磁盘配额失败归因证据\"}"];
+  optional int64 pids_peak = 5 [json_name = "pids_peak", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 pids.peak（kernel task/thread 单位）；内核不支持时省略\"}"];
+  optional bool pids_limit_hit = 6 [json_name = "pids_limit_hit", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】attempt cgroup 根或其子树任一后代 pids.events 的 max 是否大于 0；覆盖 pids_localevents 时后代事件不向父级传播的语义，仅作为进程上限失败归因证据\"}"];
+  optional int64 disk_used_bytes = 7 [json_name = "disk_used_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt workspace 与 scoring tmpfs 在生命周期边界（workspace 冻结、scoring 卸载前）记录的已分配字节数之和；不含宿主目录和容器镜像\"}"];
+  optional int64 disk_quota_bytes = 8 [json_name = "disk_quota_bytes", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt 的单一总磁盘预算（workspace tmpfs 容量）；scoring 只使用该预算的剩余部分，不再相加为第二份 quota\"}"];
+  optional bool disk_quota_hit = 9 [json_name = "disk_quota_hit", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】workspace 或 scoring tmpfs 已无可分配块，或两者已用之和达到总预算；仅作为磁盘配额失败归因证据\"}"];
+  optional int64 cpu_nr_throttled = 10 [json_name = "cpu_nr_throttled", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 cpu.stat nr_throttled 累计次数；内核未提供时省略，累计值只证明发生过节流\"}"];
+  optional int64 cpu_throttled_usec = 11 [json_name = "cpu_throttled_usec", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 cpu.stat throttled_usec 累计节流时长；内核未提供时省略\"}"];
+  optional bool cpu_throttled = 12 [json_name = "cpu_throttled", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】nr_throttled 或 throttled_usec 大于 0；作为 CPU 删失/压力证据，不直接换算峰值需求\"}"];
+  optional string memory_status = 13 [json_name = "memory_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】内存维度采样状态；非 observed 时内存数值缺失且不按 0 处理\"}"];
+  optional string cpu_status = 14 [json_name = "cpu_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】CPU 维度采样状态；与内存维度独立\"}"];
+  optional string process_status = 15 [json_name = "process_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】进程维度采样状态；与内存维度独立\"}"];
+  optional string disk_status = 16 [json_name = "disk_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】磁盘维度采样状态；与内存维度独立\"}"];
 }
 
 message WorkerRegistration {
