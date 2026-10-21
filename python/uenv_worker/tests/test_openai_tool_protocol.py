@@ -14,13 +14,43 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 from uenv.sdk import SchemaRegistry
-from uenv.worker.openai_model_provider import OpenAIModelProvider
+from uenv.worker.openai_model_provider import OpenAIModelProvider, retry_after_ms
 from uenv.worker.rpc import RpcError
 
 
 ROOT = Path(__file__).resolve().parents[3]
+
+
+class RetryAfterTests(unittest.TestCase):
+    def test_delta_seconds_and_http_date_are_supported(self):
+        self.assertEqual(retry_after_ms({"Retry-After": "3"}, now=0), 3000)
+        self.assertEqual(
+            retry_after_ms(
+                {"Retry-After": "Thu, 01 Jan 1970 00:00:03 GMT"}, now=0
+            ),
+            3000,
+        )
+
+    def test_expired_dates_clamp_to_zero_and_invalid_values_fall_back(self):
+        self.assertEqual(
+            retry_after_ms(
+                {"Retry-After": "Wed, 31 Dec 1969 23:59:59 GMT"}, now=0
+            ),
+            0,
+        )
+        for headers in (
+            None,
+            {},
+            {"Retry-After": ""},
+            {"Retry-After": "soon"},
+            {"Retry-After": "-1"},
+            {"Retry-After": "Thu, 01 Jan 1970 00:00:03"},
+        ):
+            with self.subTest(headers=headers):
+                self.assertEqual(retry_after_ms(headers, now=0), 1000)
 
 
 class OpenAIToolProtocolTests(unittest.TestCase):
@@ -35,7 +65,7 @@ class OpenAIToolProtocolTests(unittest.TestCase):
         self.provider = OpenAIModelProvider({"add": SimpleNamespace(
             description="Add two integers", input_schema=self.parameters)})
         self.command = dict(model=model, generation_id="generation-1", seed=1,
-            tools=[self.binding], remaining_timeout_ms=1000,
+            tools=[self.binding], remaining_timeout_ms=5000,
             messages=[dict(role="user", content=[dict(kind="text", text="Use add for 137 + 29")])])
 
     def invoke(self, message, reason="stop"):
@@ -52,6 +82,57 @@ class OpenAIToolProtocolTests(unittest.TestCase):
         self.command["model"]["endpoint"] = "https://model.example/v1"
         self.command["model"]["generation"]["max_output_tokens"] = 10
         self.command["model"]["tokenization"] = {"provider":"vllm","endpoint":"https://model.example/tokenize"}
+
+    def test_registered_model_requests_permit_and_releases_only_after_complete_response(self):
+        self.command["model"]["model_service_id"] = "shared-models"
+        self.provider.acquire_permit = lambda request: {"granted": True, "permit_id": "permit-1"}
+        released = []
+        self.provider.release_permit = released.append
+        generated = {"model":self.command["model"]["model_id"],"choices":[{"message":{"content":"answer"},"finish_reason":"stop"}],"usage":{"completion_tokens":1}}
+        with patch("uenv.worker.openai_model_provider.open_model_request", return_value=io.BytesIO(json.dumps(generated).encode())) as send:
+            self.provider.generate(self.command)
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(released, [{"service_id":"shared-models","request_id":"generation-1","permit_id":"permit-1","outcome":"completed"}])
+
+    def test_registered_model_does_not_post_without_permit(self):
+        self.command["model"]["model_service_id"] = "shared-models"
+        self.command["remaining_timeout_ms"] = 1050
+        self.provider.acquire_permit = lambda request: {"granted": False, "retry_after_ms": 1000}
+        self.provider.release_permit = lambda request: self.fail("unknown outcome must retain permit until TTL")
+        with patch("uenv.worker.openai_model_provider.open_model_request") as send:
+            with self.assertRaisesRegex(RpcError, "^MODEL_ADMISSION_DEADLINE$"):
+                self.provider.generate(self.command)
+            send.assert_not_called()
+
+    def test_unknown_transport_result_keeps_permit_for_ttl_recovery(self):
+        self.command["model"]["model_service_id"] = "shared-models"
+        self.provider.acquire_permit = lambda request: {"granted": True, "permit_id": "permit-1"}
+        self.provider.release_permit = lambda request: self.fail("unknown result must retain permit")
+        with patch("uenv.worker.openai_model_provider.open_model_request", side_effect=URLError("connection reset")):
+            with self.assertRaisesRegex(RpcError, "^MODEL_TRANSPORT_ERROR$"):
+                self.provider.generate(self.command)
+
+    def test_model_http_timeout_keeps_permit_for_ttl_recovery(self):
+        self.command["model"]["model_service_id"] = "shared-models"
+        self.provider.acquire_permit = lambda request: {"granted": True, "permit_id": "permit-1"}
+        self.provider.release_permit = lambda request: self.fail("timed out response has unknown outcome")
+        with patch("uenv.worker.openai_model_provider.open_model_request", side_effect=TimeoutError()) as send:
+            with self.assertRaisesRegex(RpcError, "^MODEL_REQUEST_TIMEOUT$"):
+                self.provider.generate(self.command)
+        timeout = send.call_args.kwargs["timeout"]
+        self.assertGreater(timeout, 0)
+        self.assertLessEqual(timeout, 4.0)
+
+    def test_complete_rate_limit_response_releases_permit_and_reports_cooldown(self):
+        self.command["model"]["model_service_id"] = "shared-models"
+        self.provider.acquire_permit = lambda request: {"granted": True, "permit_id": "permit-1"}
+        released = []
+        self.provider.release_permit = released.append
+        response = HTTPError("https://model.example/v1/chat/completions", 429, "Too Many Requests", {"Retry-After":"3"}, io.BytesIO(b'{"error":"busy"}'))
+        with patch("uenv.worker.openai_model_provider.open_model_request", side_effect=response):
+            with self.assertRaisesRegex(RpcError, "^MODEL_HTTP_ERROR_429$"):
+                self.provider.generate(self.command)
+        self.assertEqual(released, [{"service_id":"shared-models","request_id":"generation-1","permit_id":"permit-1","outcome":"known_rejected","capacity_signal":"rate_limited","retry_after_ms":3000}])
 
     def test_real_tokenizer_body_shares_normalized_input_and_model_credentials(self):
         self.tokenize_command()
@@ -105,6 +186,15 @@ class OpenAIToolProtocolTests(unittest.TestCase):
             with self.subTest(config=config),patch("uenv.worker.openai_model_provider.open_model_request") as send:
                 with self.assertRaisesRegex(RpcError,"^MODEL_TOKENIZATION_CONFIG_INVALID$"):self.provider.generate(self.command)
                 send.assert_not_called()
+
+    def test_registered_model_deadline_shorter_than_admission_margin_never_acquires_or_posts(self):
+        self.command["model"]["model_service_id"] = "shared-models"
+        self.command["remaining_timeout_ms"] = 1000
+        self.provider.acquire_permit = lambda request: self.fail("deadline must be checked before permit RPC")
+        with patch("uenv.worker.openai_model_provider.open_model_request") as send:
+            with self.assertRaisesRegex(RpcError, "^MODEL_REQUEST_TIMEOUT$"):
+                self.provider.generate(self.command)
+            send.assert_not_called()
 
     def test_summary_preflight_omits_tools_and_legacy_does_not_guess_tokenizer_endpoint(self):
         self.tokenize_command();self.command["tools"]=[];self.command["enable_tools"]=False

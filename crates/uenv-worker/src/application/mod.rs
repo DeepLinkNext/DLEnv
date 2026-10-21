@@ -1,4 +1,6 @@
+pub mod checkpoint;
 pub mod episode_service;
+pub mod available_resources;
 
 pub mod managed_executor;
 

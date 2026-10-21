@@ -18,6 +18,7 @@ use uenv_contracts::ContractSchema;
 use uenv_contracts::ControlError;
 use uenv_contracts::Result;
 use uenv_contracts::string;
+use uenv_contracts::u64_field;
 use uenv_runtime::backends::LinuxBackend;
 use uenv_runtime::ports::*;
 use uenv_runtime::rpc::*;
@@ -74,6 +75,8 @@ pub struct ManagedExecutor {
     pub schema: Arc<ContractSchema>,
     pub capabilities: BTreeSet<String>,
     pub files: PathBuf,
+    pub model_admission: Arc<std::sync::RwLock<Option<Arc<dyn super::ports::WorkerServer>>>>,
+    pub checkpoints: Option<Arc<super::checkpoint::CheckpointStore>>,
 }
 
 fn merge_companion(selected: &mut Option<Value>, service: &Value) -> Result<()> {
@@ -93,6 +96,8 @@ struct RoleProcess {
     readable_artifacts: Rc<RefCell<BTreeSet<Vec<u8>>>>,
     slot: Slot,
     files: Rc<RefCell<dyn FileStore>>,
+    model_admission: Arc<std::sync::RwLock<Option<Arc<dyn super::ports::WorkerServer>>>>,
+    admission_context: Value,
 }
 impl RoleProcess {
     fn get(&self) -> Result<Rc<RpcProcess>> {
@@ -196,7 +201,30 @@ impl ScorerHost for RoleProcess {
 }
 impl ModelProvider for RoleProcess {
     fn generate(&mut self, r: &Value) -> Result<Value> {
-        RpcModelProvider(self.get()?).generate_with_files(r, self.files.clone())
+        let admission_context = self.admission_context.clone();
+        let admission = self.model_admission.clone();
+        let mut callback = move |method: &str, params: &Value| {
+            let server = admission
+                .read()
+                .map_err(|_| ControlError::new("MODEL_ADMISSION_UNAVAILABLE"))?
+                .clone()
+                .ok_or_else(|| ControlError::new("MODEL_ADMISSION_UNAVAILABLE"))?;
+            let mut request = admission_context.clone();
+            for (key, value) in params
+                .as_object()
+                .ok_or_else(|| ControlError::new("INVALID_MODEL_PERMIT_REQUEST"))?
+            {
+                request[key] = value.clone();
+            }
+            let handle = tokio::runtime::Handle::current();
+            if method == "model.acquire_permit" {
+                handle.block_on(server.acquire_model_permit(&request))
+            } else {
+                handle.block_on(server.release_model_permit(&request))?;
+                Ok(serde_json::Value::Null)
+            }
+        };
+        RpcModelProvider(self.get()?).generate_with_files(r, self.files.clone(), &mut callback)
     }
 }
 impl ToolHost for RoleProcess {
@@ -477,6 +505,15 @@ impl Backend for RoleBackend {
         params["remaining_timeout_ms"] = json!(remaining()?);
         process.call(&format!("sandbox.{operation}"), params, remaining()?)
     }
+    fn resource_sample(&self) -> Option<Value> {
+        self.backend.resource_sample()
+    }
+    fn workspace_dir(&self) -> Option<std::path::PathBuf> {
+        self.backend.workspace_dir()
+    }
+    fn restore_workspace(&mut self, archive: &[u8]) -> Result<()> {
+        self.backend.restore_workspace(archive)
+    }
     fn close(&mut self) -> Result<()> {
         // The backend owns container/cgroup revocation; reap RPC transports
         // afterwards, including when resource cleanup reports an error.
@@ -493,6 +530,10 @@ impl Backend for RoleBackend {
     }
 }
 impl AttemptExecutor for ManagedExecutor {
+    fn available_resources(&self, registration: &Value) -> Option<Value> {
+        super::available_resources::sample(&self.settings, registration)
+    }
+
     fn recover(&self, plan: &Value) -> Result<()> {
         ManagedExecutor::recover(self, plan)
     }
@@ -609,6 +650,8 @@ impl AttemptExecutor for ManagedExecutor {
                     readable_artifacts: readable_artifacts.clone(),
                     slot: Default::default(),
                     files: shared.clone(),
+                    model_admission: self.model_admission.clone(),
+                    admission_context: json!({"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"lease":dispatch["lease"]}),
                 },
             );
         }
@@ -644,14 +687,50 @@ impl AttemptExecutor for ManagedExecutor {
         let mut model = roles["model"].clone();
         let mut scorer = roles.get("scorer").cloned();
         let mut tools = agent.clone();
-        EpisodeSupervisor::with_cancellation(
+        let spool_root = super::recovery::spool_directory(&self.files)?;
+        if plan.get("checkpoint_resume").is_some() {
+            // A fenced resume starts a fresh trajectory; under a
+            // same-attempt (Worker-local) resume the crashed attempt's
+            // journal occupies the canonical directory and must rotate
+            // aside first. New-attempt resumes have no journal there yet.
+            uenv_runtime::event_spool::EventSpool::archive_existing(&spool_root, plan)?;
+        }
+        let supervisor = EpisodeSupervisor::with_cancellation(
             &self.schema,
             &SystemClock,
             cancel,
             self.capabilities.clone(),
         )
-        .with_spool(&super::recovery::spool_directory(&self.files)?)
-        .execute(
+        .with_spool(&spool_root);
+        let supervisor = match &self.checkpoints {
+            Some(store) => {
+                let episode_id = string(plan, "episode_id")?;
+                let epoch = super::checkpoint::ledger_epoch(plan)?;
+                if let Some(resume) = plan.get("checkpoint_resume") {
+                    // Fencing: exactly one attempt may resume this
+                    // generation, and a consumed pause request must not
+                    // immediately pause the resumed attempt again.
+                    let generation = u64_field(&resume["manifest"], "generation")?;
+                    if !store.claim_resume(
+                        episode_id,
+                        &epoch,
+                        generation,
+                        u64_field(plan, "attempt_id")?,
+                        SystemClock.unix_time_ms(),
+                    )? {
+                        return Err(ControlError::new("CHECKPOINT_GENERATION_CLAIMED"));
+                    }
+                    store.clear_pause(episode_id)?;
+                }
+                supervisor.with_checkpointing(
+                    store.ledger(episode_id, &epoch),
+                    store.sink(episode_id, &epoch),
+                    epoch,
+                )
+            }
+            None => supervisor,
+        };
+        supervisor.execute(
             dispatch,
             &mut agent,
             &mut environment,

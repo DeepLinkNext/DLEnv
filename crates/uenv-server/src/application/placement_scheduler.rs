@@ -6,6 +6,8 @@ use uenv_contracts::Result;
 pub struct PlacementScheduler {
     repository: SharedEpisodeRepository,
     strategy: PlacementStrategy,
+    resource_estimate: bool,
+    resource_shadow: bool,
 
     epoch: u64,
 }
@@ -13,12 +15,16 @@ impl PlacementScheduler {
     pub fn new(
         repository: SharedEpisodeRepository,
         strategy: PlacementStrategy,
+        resource_estimate: bool,
+        resource_shadow: bool,
 
         epoch: u64,
     ) -> Self {
         Self {
             repository,
             strategy,
+            resource_estimate,
+            resource_shadow,
 
             epoch,
         }
@@ -27,6 +33,6 @@ impl PlacementScheduler {
         self.repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .reserve_waiting(self.strategy, self.epoch, now, u64::MAX)
+            .reserve_waiting(self.strategy, self.resource_estimate, self.resource_shadow, self.epoch, now, u64::MAX)
     }
 }

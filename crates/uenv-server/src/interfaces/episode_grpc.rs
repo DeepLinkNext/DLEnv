@@ -23,13 +23,26 @@ impl EpisodeGrpc {
 
     /// Negotiate lossless outbound compression with clients that accept gzip.
     /// File authorization and uncompressed size/digest validation stay unchanged.
-    pub fn into_service(self) -> tonic::service::interceptor::InterceptedService<pb::episode_service_server::EpisodeServiceServer<Self>, uenv_common::service_auth::Incoming> {
-        tonic::service::interceptor::InterceptedService::new(pb::episode_service_server::EpisodeServiceServer::new(self)
-            .send_compressed(tonic::codec::CompressionEncoding::Gzip), uenv_common::service_auth::Incoming("server.episode"))
+    pub fn into_service(
+        self,
+    ) -> tonic::service::interceptor::InterceptedService<
+        pb::episode_service_server::EpisodeServiceServer<Self>,
+        uenv_common::service_auth::Incoming,
+    > {
+        tonic::service::interceptor::InterceptedService::new(
+            pb::episode_service_server::EpisodeServiceServer::new(self)
+                .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+                .max_decoding_message_size(2 * 1024 * 1024)
+                .max_encoding_message_size(2 * 1024 * 1024),
+            uenv_common::service_auth::Incoming("server.episode"),
+        )
     }
 }
 fn status(e: ControlError) -> Status {
-    if matches!(e.code.as_str(), "RESULT_FILE_ACCESS_DENIED") {
+    if matches!(
+        e.code.as_str(),
+        "RESULT_FILE_ACCESS_DENIED" | "RUN_ACCESS_DENIED"
+    ) {
         Status::permission_denied(e.code)
     } else if e.code == "WORKSPACE_QUEUE_QUOTA" {
         Status::resource_exhausted(e.code)
@@ -37,7 +50,12 @@ fn status(e: ControlError) -> Status {
         Status::failed_precondition(e.code)
     } else if matches!(
         e.code.as_str(),
-        "TRAJECTORY_EXPIRED" | "RESULT_FILES_EXPIRED" | "RUN_NOT_FOUND" | "ATTEMPT_RESULT_UNAVAILABLE"
+        "TRAJECTORY_EXPIRED"
+            | "RESULT_FILES_EXPIRED"
+            | "RUN_NOT_FOUND"
+            | "ATTEMPT_RESULT_UNAVAILABLE"
+            | "ATTEMPT_DISPATCH_UNAVAILABLE"
+            | "INVALID_ATTEMPT_DISPATCH"
     ) {
         Status::not_found(e.code)
     } else if e.code.starts_with("DATABASE_") {
@@ -46,6 +64,21 @@ fn status(e: ControlError) -> Status {
         Status::invalid_argument(e.code)
     }
 }
+fn principal<T>(request: &Request<T>) -> Result<String, Status> {
+    request
+        .extensions()
+        .get::<String>()
+        .cloned()
+        .ok_or_else(|| Status::unauthenticated("CALLER_PRINCIPAL_MISSING"))
+}
+
+fn authenticated_principal<T>(request: &Request<T>) -> Result<String, Status> {
+    let caller = principal(request)?;
+    if caller == "anonymous" {
+        return Err(Status::unauthenticated("INSTANCE_AUTH_REQUIRED"));
+    }
+    Ok(caller)
+}
 #[tonic::async_trait]
 impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
     async fn list_runs(
@@ -53,11 +86,12 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         request: Request<pb::RunListRequest>,
     ) -> Result<Response<pb::RunListResponse>, Status> {
         let application = self.application.clone();
+        let caller = principal(&request)?;
         let message = request.into_inner();
         tokio::task::spawn_blocking(move || {
             let query =
                 wire::to_json("RunListRequest", &message, &application.schema).map_err(status)?;
-            let response = application.list_runs(&query).map_err(status)?;
+            let response = application.list_runs_for(&query, &caller).map_err(status)?;
             wire::from_json("RunListResponse", &response, &application.schema)
                 .map(Response::new)
                 .map_err(status)
@@ -71,9 +105,13 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         request: Request<pb::RunQuery>,
     ) -> Result<Response<pb::RunSpec>, Status> {
         let application = self.application.clone();
+        let caller = principal(&request)?;
         let message = request.into_inner();
         tokio::task::spawn_blocking(move || {
             let query = wire::to_json("RunQuery", &message, &application.schema).map_err(status)?;
+            application
+                .authorize_run_principal(query["run_id"].as_str().unwrap(), &caller)
+                .map_err(status)?;
             let (result, schema) = application.run_spec(&query).map_err(status)?;
             wire::from_json("RunSpec", &result, &schema)
                 .map(Response::new)
@@ -88,10 +126,14 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         request: Request<pb::RunQuery>,
     ) -> Result<Response<pb::RunStatus>, Status> {
         let application = self.application.clone();
+        let caller = principal(&request)?;
         let message = request.into_inner();
         tokio::task::spawn_blocking(move || {
             let request =
                 wire::to_json("RunQuery", &message, &application.schema).map_err(status)?;
+            application
+                .authorize_run_principal(request["run_id"].as_str().unwrap(), &caller)
+                .map_err(status)?;
             let result = application.run_status(&request).map_err(status)?;
             wire::from_json("RunStatus", &result, &application.schema)
                 .map(Response::new)
@@ -105,10 +147,14 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         request: Request<pb::RunQuery>,
     ) -> Result<Response<pb::Ack>, Status> {
         let application = self.application.clone();
+        let caller = principal(&request)?;
         let message = request.into_inner();
         tokio::task::spawn_blocking(move || {
             let request =
                 wire::to_json("RunQuery", &message, &application.schema).map_err(status)?;
+            application
+                .authorize_run_principal(request["run_id"].as_str().unwrap(), &caller)
+                .map_err(status)?;
             application
                 .cancel_run(&request, SystemClock.unix_time_ms())
                 .map_err(status)?;
@@ -206,12 +252,17 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("SUBMISSION_CAPACITY"))?;
         let application = self.application.clone();
+        let principal = request
+            .extensions()
+            .get::<String>()
+            .cloned()
+            .ok_or_else(|| Status::unauthenticated("CALLER_PRINCIPAL_MISSING"))?;
         let message = request.into_inner();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let batch = wire::decode_json("BatchRequest", &message).map_err(status)?;
             let receipt = application
-                .submit(&batch, SystemClock.unix_time_ms())
+                .submit_as(&batch, SystemClock.unix_time_ms(), &principal)
                 .map_err(status)?;
             wire::from_json("BatchReceipt", &receipt, &application.schema)
                 .map(Response::new)
@@ -226,10 +277,14 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         request: Request<pb::CursorRequest>,
     ) -> Result<Response<Self::ReadResultsStream>, Status> {
         let application = self.application.clone();
+        let caller = principal(&request)?;
         let message = request.into_inner();
         let records = tokio::task::spawn_blocking(move || {
             let query =
                 wire::to_json("CursorRequest", &message, &application.schema).map_err(status)?;
+            application
+                .authorize_run_principal(query["run_id"].as_str().unwrap(), &caller)
+                .map_err(status)?;
             application
                 .read_results(&query)
                 .map_err(status)?
@@ -249,6 +304,7 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         request: Request<pb::ResultFileRequest>,
     ) -> Result<Response<Self::ReadResultFileStream>, Status> {
         let app = self.application.clone();
+        let caller = principal(&request)?;
         let message = request.into_inner();
         static DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
         let permit = DOWNLOADS
@@ -261,6 +317,12 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
             let output = (|| -> Result<(), Status> {
                 let query =
                     wire::to_json("ResultFileRequest", &message, &app.schema).map_err(status)?;
+                app.authorize_episode_principal(
+                    query["episode_id"].as_str().unwrap(),
+                    query["attempt_id"].as_u64().unwrap(),
+                    &caller,
+                )
+                .map_err(status)?;
                 let mut reader = app.open_result_file(&query).map_err(status)?;
                 let mut buffer = vec![0u8; 256 * 1024];
                 while !sender.is_closed() {
@@ -295,10 +357,14 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         request: Request<pb::CancelRequest>,
     ) -> Result<Response<pb::Ack>, Status> {
         let application = self.application.clone();
+        let caller = principal(&request)?;
         let message = request.into_inner();
         tokio::task::spawn_blocking(move || {
             let request =
                 wire::to_json("CancelRequest", &message, &application.schema).map_err(status)?;
+            application
+                .authorize_episode_owner(request["episode_id"].as_str().unwrap(), &caller)
+                .map_err(status)?;
             application
                 .cancel(&request, SystemClock.unix_time_ms())
                 .map_err(status)?;
@@ -310,5 +376,194 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         })
         .await
         .map_err(|_| Status::internal("CANCELLATION_TASK_FAILED"))?
+    }
+
+    async fn pause_episode(
+        &self,
+        request: Request<pb::CancelRequest>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let application = self.application.clone();
+        let caller = principal(&request)?;
+        let message = request.into_inner();
+        tokio::task::spawn_blocking(move || {
+            let request =
+                wire::to_json("CancelRequest", &message, &application.schema).map_err(status)?;
+            application
+                .authorize_episode_owner(request["episode_id"].as_str().unwrap(), &caller)
+                .map_err(status)?;
+            application
+                .pause(&request, SystemClock.unix_time_ms())
+                .map_err(status)?;
+            Ok(Response::new(pb::Ack {
+                accepted: Some(true),
+                code: Some("OK".into()),
+                message: Some("Pause recorded; the episode stops at the next safe boundary".into()),
+            }))
+        })
+        .await
+        .map_err(|_| Status::internal("PAUSE_TASK_FAILED"))?
+    }
+
+    async fn resume_episode(
+        &self,
+        request: Request<pb::CancelRequest>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let application = self.application.clone();
+        let caller = principal(&request)?;
+        let message = request.into_inner();
+        tokio::task::spawn_blocking(move || {
+            let request =
+                wire::to_json("CancelRequest", &message, &application.schema).map_err(status)?;
+            application
+                .authorize_episode_owner(request["episode_id"].as_str().unwrap(), &caller)
+                .map_err(status)?;
+            application
+                .resume(&request, SystemClock.unix_time_ms())
+                .map_err(status)?;
+            Ok(Response::new(pb::Ack {
+                accepted: Some(true),
+                code: Some("OK".into()),
+                message: Some("Resume queued from the committed checkpoint".into()),
+            }))
+        })
+        .await
+        .map_err(|_| Status::internal("RESUME_TASK_FAILED"))?
+    }
+
+    async fn get_instance_state(
+        &self,
+        request: Request<pb::InstanceQuery>,
+    ) -> Result<Response<pb::InstanceState>, Status> {
+        let app = self.application.clone();
+        let caller = authenticated_principal(&request)?;
+        let message = request.into_inner();
+        let query = wire::to_json("InstanceQuery", &message, &app.schema).map_err(status)?;
+        let episode_id = query["episode_id"].as_str().unwrap().to_owned();
+        let dispatch = app
+            .instance_dispatch(&episode_id, &caller)
+            .map_err(status)?;
+        let endpoint = dispatch["worker"]["endpoint"]
+            .as_str()
+            .or_else(|| dispatch["worker_endpoint"].as_str())
+            .ok_or_else(|| Status::failed_precondition("WORKER_ENDPOINT_MISSING"))?
+            .to_owned();
+        let request = serde_json::json!({
+            "episode_id": episode_id,
+            "attempt_id": dispatch["plan"]["attempt_id"],
+        });
+        if let Some(state) = app
+            .instance_state_projection(&episode_id, dispatch["plan"]["attempt_id"].as_u64().unwrap())
+            .map_err(status)?
+        {
+            return wire::from_json("InstanceState", &state, &app.schema)
+                .map(Response::new)
+                .map_err(status);
+        }
+        let state =
+            crate::infrastructure::worker_client::instance_state(&endpoint, &request, &app.schema)
+                .await?;
+        wire::from_json("InstanceState", &state, &app.schema)
+            .map(Response::new)
+            .map_err(status)
+    }
+
+    async fn get_instance_operation(
+        &self,
+        request: Request<pb::InstanceOperationQuery>,
+    ) -> Result<Response<pb::InstanceOperation>, Status> {
+        let app = self.application.clone();
+        let caller = authenticated_principal(&request)?;
+        let message = request.into_inner();
+        let query =
+            wire::to_json("InstanceOperationQuery", &message, &app.schema).map_err(status)?;
+        let episode_id = query["episode_id"].as_str().unwrap().to_owned();
+        let dispatch = app
+            .instance_dispatch(&episode_id, &caller)
+            .map_err(status)?;
+        let endpoint = dispatch["worker"]["endpoint"]
+            .as_str()
+            .or_else(|| dispatch["worker_endpoint"].as_str())
+            .ok_or_else(|| Status::failed_precondition("WORKER_ENDPOINT_MISSING"))?
+            .to_owned();
+        let request = serde_json::json!({
+            "episode_id": episode_id,
+            "attempt_id": dispatch["plan"]["attempt_id"],
+            "operation_id": query["operation_id"],
+        });
+        if let Some(operation) = app
+            .instance_operation_projection(
+                &episode_id,
+                dispatch["plan"]["attempt_id"].as_u64().unwrap(),
+                query["operation_id"].as_str().unwrap(),
+            )
+            .map_err(status)?
+        {
+            return wire::from_json("InstanceOperation", &operation, &app.schema)
+                .map(Response::new)
+                .map_err(status);
+        }
+        let operation = crate::infrastructure::worker_client::instance_operation(
+            &endpoint,
+            &request,
+            &app.schema,
+        )
+        .await?;
+        wire::from_json("InstanceOperation", &operation, &app.schema)
+            .map(Response::new)
+            .map_err(status)
+    }
+
+    async fn instance_interaction(
+        &self,
+        request: Request<pb::InstanceInteractionQuery>,
+    ) -> Result<Response<pb::InstanceInteractionResponse>, Status> {
+        let app = self.application.clone();
+        let caller = authenticated_principal(&request)?;
+        let message = request.into_inner();
+        let query =
+            wire::to_json("InstanceInteractionQuery", &message, &app.schema).map_err(status)?;
+        let episode_id = query["episode_id"].as_str().unwrap().to_owned();
+        let dispatch = app
+            .instance_dispatch(&episode_id, &caller)
+            .map_err(status)?;
+        let endpoint = dispatch["worker"]["endpoint"]
+            .as_str()
+            .ok_or_else(|| Status::failed_precondition("WORKER_ENDPOINT_MISSING"))?;
+        let mut forwarded = query;
+        forwarded["attempt_id"] = dispatch["plan"]["attempt_id"].clone();
+        forwarded["lease"] = dispatch["lease"].clone();
+        let response =
+            crate::infrastructure::worker_client::proxy_instance(endpoint, &forwarded, &app.schema)
+                .await?;
+        wire::from_json("InstanceInteractionResponse", &response, &app.schema)
+            .map(Response::new)
+            .map_err(status)
+    }
+
+    async fn close_instance(
+        &self,
+        request: Request<pb::InstanceCloseQuery>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let app = self.application.clone();
+        let caller = authenticated_principal(&request)?;
+        let message = request.into_inner();
+        let query = wire::to_json("InstanceCloseQuery", &message, &app.schema).map_err(status)?;
+        let episode_id = query["episode_id"].as_str().unwrap().to_owned();
+        let dispatch = app
+            .instance_dispatch(&episode_id, &caller)
+            .map_err(status)?;
+        let endpoint = dispatch["worker"]["endpoint"]
+            .as_str()
+            .ok_or_else(|| Status::failed_precondition("WORKER_ENDPOINT_MISSING"))?;
+        let mut forwarded = query;
+        forwarded["attempt_id"] = dispatch["plan"]["attempt_id"].clone();
+        forwarded["lease"] = dispatch["lease"].clone();
+        crate::infrastructure::worker_client::close_instance(endpoint, &forwarded, &app.schema)
+            .await?;
+        Ok(Response::new(pb::Ack {
+            accepted: Some(true),
+            code: Some("ACCEPTED".into()),
+            message: Some("Instance close accepted".into()),
+        }))
     }
 }

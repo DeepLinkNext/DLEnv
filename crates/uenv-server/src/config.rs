@@ -4,13 +4,23 @@
 #[serde(deny_unknown_fields)]
 pub struct DeploymentSettings {
     pub metrics: Option<MetricsSettings>,
+    /// Optional REST façade for instance-interaction sessions; `None` keeps
+    /// the gRPC-only surface. See `interfaces::rest_facade`.
+    #[serde(default)]
+    pub rest: Option<RestSettings>,
     pub listen: std::net::SocketAddr,
     pub database: std::path::PathBuf,
     pub files: std::path::PathBuf,
     pub metadata: uenv_common::catalog_loader::MetadataSource,
     pub epoch: u64,
     pub queue_capacity: usize,
+    /// Instance-interaction admission is opt-in. `None` keeps that execution
+    /// kind disabled instead of silently assigning it a queue budget.
+    #[serde(default)]
+    pub instance_interaction_queue_capacity: Option<usize>,
     pub tls: Option<DeploymentTls>,
+    #[serde(default)]
+    pub model_services: Vec<crate::domain::model_service::ModelServicePool>,
     #[serde(default)]
     pub scheduler: PlacementSettings,
 }
@@ -28,6 +38,13 @@ pub struct PlacementSettings {
     pub strategy: crate::domain::placement_policy::PlacementStrategy,
     #[serde(default = "default_schedule_retry_interval")]
     pub schedule_retry_interval_ms: u64,
+    /// Use Server-owned scheduling estimates for reservation only. Worker execution
+    /// continues to use the RunSpec backend.resources limit.
+    #[serde(default)]
+    pub resource_estimate: bool,
+    /// Compute and persist a shadow estimate while static resources still control fit.
+    #[serde(default)]
+    pub resource_shadow: bool,
 }
 fn default_schedule_retry_interval() -> u64 {
     500
@@ -37,6 +54,8 @@ impl Default for PlacementSettings {
         Self {
             strategy: Default::default(),
             schedule_retry_interval_ms: 500,
+            resource_estimate: false,
+            resource_shadow: false,
         }
     }
 }
@@ -59,9 +78,29 @@ impl DeploymentSettings {
         {
             return Err("metrics.listen must be a separate loopback listener".into());
         }
+        if let Some(rest) = &self.rest {
+            if rest.listen == self.listen
+                || self.metrics.as_ref().is_some_and(|m| m.listen == rest.listen)
+            {
+                return Err("rest.listen must be a separate listener".into());
+            }
+            if rest.tls && self.tls.is_none() {
+                return Err("rest.tls requires the deployment tls certificate".into());
+            }
+            if let Some(base) = &rest.public_base_url
+                && !(base.starts_with("https://") || base.starts_with("http://"))
+            {
+                return Err("rest.public_base_url must be an http(s) URL".into());
+            }
+        }
         if self.scheduler.schedule_retry_interval_ms == 0 {
             return Err("scheduler.schedule_retry_interval_ms must be positive".into());
         }
+        if self.scheduler.resource_estimate && !self.scheduler.resource_shadow {
+            return Err("scheduler.resource_estimate requires scheduler.resource_shadow so gate observations continue".into());
+        }
+        crate::domain::model_service::ModelServiceCatalog::new(self.model_services.clone())
+            .map_err(|error| error.code.to_owned())?;
         Ok(())
     }
 }
@@ -71,6 +110,77 @@ impl DeploymentSettings {
 #[serde(deny_unknown_fields)]
 pub struct MetricsSettings {
     pub listen: std::net::SocketAddr,
+}
+
+/// REST façade listener. A separate listener from the gRPC endpoint so the
+/// HTTP surface can be enabled, TLS-terminated and firewalled independently.
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestSettings {
+    pub listen: std::net::SocketAddr,
+    /// Serve HTTPS with the deployment-level `tls` certificate. Required
+    /// when service credentials are configured and the listener is not
+    /// loopback (enforced at startup, mirroring the gRPC rule).
+    #[serde(default)]
+    pub tls: bool,
+    /// Public base URL used to build the `url` field of environment bodies
+    /// (for example `https://server.example:8778`). Without it, relative
+    /// instance paths are returned.
+    #[serde(default)]
+    pub public_base_url: Option<String>,
+    /// Defaults applied to gateway-shaped create requests that omit fields.
+    #[serde(default)]
+    pub defaults: RestDefaults,
+}
+
+/// Defaults for gateway-shaped REST creates. Fields stay unset when the
+/// deployment does not serve that shape; a create that needs a missing
+/// default is rejected with the field name instead of inventing a value.
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestDefaults {
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub credential_ref: Option<String>,
+    #[serde(default)]
+    pub network_policy: Option<String>,
+    #[serde(default)]
+    pub resources: RestInstanceResources,
+    #[serde(default)]
+    pub finalize_reserve_ms: Option<u64>,
+    #[serde(default)]
+    pub purpose: Option<String>,
+}
+
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestInstanceResources {
+    #[serde(default)]
+    pub cpu_cores: Option<u64>,
+    #[serde(default)]
+    pub memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub process_limit: Option<u64>,
+    #[serde(default)]
+    pub disk_bytes: Option<u64>,
+}
+
+impl RestInstanceResources {
+    pub fn to_json(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut map = serde_json::Map::new();
+        for (key, value) in [
+            ("cpu_cores", self.cpu_cores),
+            ("memory_bytes", self.memory_bytes),
+            ("process_limit", self.process_limit),
+            ("disk_bytes", self.disk_bytes),
+        ] {
+            if let Some(value) = value {
+                map.insert(key.to_owned(), serde_json::json!(value));
+            }
+        }
+        map
+    }
 }
 
 #[cfg(test)]
@@ -101,5 +211,27 @@ mod tests {
         let config: DeploymentSettings =
             serde_yaml::from_str(&YAML.replace("interval_ms: 250", "interval_ms: 0")).unwrap();
         assert!(config.validate_unified().is_err());
+        let estimate = serde_yaml::from_str::<DeploymentSettings>(&YAML.replace(
+            "schedule_retry_interval_ms: 250",
+            "schedule_retry_interval_ms: 250\n  resource_estimate: true",
+        ))
+        .unwrap();
+        assert!(estimate.validate_unified().is_err());
+    }
+
+    #[test]
+    fn static_model_service_catalog_requires_unique_mappings_and_a_hard_bound() {
+        let valid_yaml = format!(
+            "{YAML}model_services:\n  - service_id: shared-vllm\n    endpoints:\n      - endpoint: https://models.example/v1\n        model_id: model-a\n    max_concurrent_requests: 16\n    exploration_safety_limit: 8\n"
+        );
+        let valid = serde_yaml::from_str::<DeploymentSettings>(&valid_yaml).unwrap();
+        valid.validate_unified().unwrap();
+
+        let missing_bound_yaml = valid_yaml
+            .replace("    max_concurrent_requests: 16\n", "")
+            .replace("    exploration_safety_limit: 8\n", "");
+        let missing_bound =
+            serde_yaml::from_str::<DeploymentSettings>(&missing_bound_yaml).unwrap();
+        assert!(missing_bound.validate_unified().is_err());
     }
 }

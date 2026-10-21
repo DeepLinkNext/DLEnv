@@ -10,6 +10,8 @@
 # Local credentials: ignore everything under secrets/ except the public README.
 secrets/*
 !secrets/README.md
+# Local-only gateway HTTP → UEnvClient compatibility shell (not for git).
+local/gateway-http-uenv-compat/
 # secrets/A100测试机联调指南.md and SSH keys/scripts are covered by secrets/*
 .env
 *.env

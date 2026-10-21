@@ -61,6 +61,26 @@ impl WorkerCoordinator {
             && !self.draining.load(Ordering::SeqCst)
             && !self.service.has_pending_cleanup()?)
     }
+
+    pub fn instance_state(&self, episode_id: &str, attempt_id: u64) -> Result<Option<Value>> {
+        self.service.instance_state(episode_id, attempt_id)
+    }
+
+    pub fn instance_operation(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+        operation_id: &str,
+    ) -> Result<Option<Value>> {
+        self.service
+            .instance_operation(episode_id, attempt_id, operation_id)
+    }
+    pub fn proxy_instance(&self, request: &Value) -> Result<Value> {
+        self.service.proxy_instance(request)
+    }
+    pub fn close_instance(&self, request: &Value) -> Result<Value> {
+        self.service.close_instance(request)
+    }
     pub fn drain(&self, worker_id: &Value) -> Result<bool> {
         if worker_id != &self.service.registration()["worker_id"] {
             return Err(ControlError::new("WORKER_IDENTITY_MISMATCH"));
@@ -137,7 +157,14 @@ impl WorkerCoordinator {
         tokio::task::spawn_blocking(move || service.retry_cleanup(|plan| executor.recover(plan)))
             .await
             .map_err(|_| ControlError::new("CLEANUP_RETRY_TASK_FAILED"))??;
+        self.service.retry_instance_orphans()?;
         let mut heartbeat = self.service.heartbeat()?;
+        if let Some(available) = self
+            .executor
+            .available_resources(self.service.registration())
+        {
+            heartbeat["available_resources"] = available;
+        }
         heartbeat["ready_preparations"] = serde_json::json!(self.preparation.advisory_keys());
         heartbeat["preparation_ready"] = Value::Bool(self.preparation.is_ready());
         heartbeat["draining"] = Value::Bool(
@@ -246,6 +273,23 @@ impl WorkerCoordinator {
                 },
                 |plan| this.executor.recover(plan),
             );
+            if dispatch["plan"]["execution_kind"] == "instance_interaction" {
+                if let Ok(Some(state)) = this.service.instance_state(&id, attempt) {
+                    let mut report = serde_json::json!({
+                        "episode_id": id,
+                        "attempt_id": attempt,
+                        "lease": dispatch["lease"].clone(),
+                        "state": state["state"].clone(),
+                        "updated_at_ms": state["updated_at_ms"].clone(),
+                    });
+                    if let Some(error) = state.get("error") {
+                        report["error"] = error.clone();
+                    }
+                    let _ = tokio::runtime::Handle::current().block_on(
+                        this.server.report_instance_state(&report),
+                    );
+                }
+            }
             if matches!(&result, Ok(Some(_))) {
                 this.results_ready.notify_one();
             }
@@ -259,6 +303,104 @@ impl WorkerCoordinator {
             .map_err(|_| ControlError::new("WORKER_ADMISSION_TASK_FAILED"))??;
         Ok(())
     }
+    /// Record a pause request; the running attempt finishes its current
+    /// operation, commits a checkpoint, and reports a `paused` result.
+    pub fn pause_episode(&self, id: &str) -> Result<()> {
+        self.service.request_pause(id)
+    }
+
+    /// Re-execute an interrupted attempt from its committed checkpoint after
+    /// a Worker restart. Mirrors `dispatch` admission, but the durable claim
+    /// already exists, so the service resumes instead of claiming.
+    pub async fn dispatch_resume(&self, dispatch: Value, resume: Value) -> Result<()> {
+        let inflight = {
+            let _gate = self
+                .admission
+                .lock()
+                .map_err(|_| ControlError::new("WORKER_ADMISSION_LOCK_POISONED"))?;
+            if self.draining.load(Ordering::SeqCst) {
+                return Err(ControlError::new("WORKER_DRAINING"));
+            }
+            if !self.preparation.is_ready() {
+                return Err(ControlError::new("WORKER_NOT_PREPARED"));
+            }
+            self.preparation.admit(&dispatch["plan"])?;
+            self.inflight.fetch_add(1, Ordering::SeqCst);
+            Inflight(self.inflight.clone())
+        };
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _inflight = inflight;
+            let id = dispatch["plan"]["episode_id"].as_str().unwrap().to_owned();
+            let attempt = dispatch["plan"]["attempt_id"].as_u64().unwrap();
+            let mut resumed = dispatch.clone();
+            // plan_digest intentionally excludes checkpoint_resume (see
+            // seal_plan), so the original seal stays valid for this
+            // same-attempt resume; no re-sealing here.
+            resumed["plan"]["checkpoint_resume"] = resume;
+            let result = this.service.execute_resumed(
+                &dispatch,
+                |files| {
+                    let cancel = RpcCancellation::default();
+                    if this.draining.load(Ordering::SeqCst)
+                        || this.service.is_attempt_cancelled(&id, attempt)?
+                    {
+                        cancel.cancel();
+                    }
+                    this.active
+                        .lock()
+                        .map_err(|_| ControlError::new("WORKER_ACTIVE_LOCK_POISONED"))?
+                        .insert(
+                            id.clone(),
+                            Active {
+                                attempt,
+                                cancel: cancel.clone(),
+                            },
+                        );
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        use uenv_common::ports::{Cancellation, Clock, SystemClock};
+                        let started = std::time::Instant::now();
+                        let remaining = resumed["remaining_timeout_ms"].as_u64().unwrap().min(
+                            resumed["plan"]["deadline_at_ms"].as_u64().unwrap().saturating_sub(SystemClock.unix_time_ms())
+                        );
+                        tokio::runtime::Handle::current().block_on(async {
+                            let transfer = this.server.download_inputs(&resumed, this.service.files_directory());
+                            tokio::select! {
+                                result = tokio::time::timeout(Duration::from_millis(remaining), transfer) => {
+                                    result.map_err(|_| ControlError::new("INPUT_TRANSFER_TIMEOUT").in_phase("prepare"))?
+                                        ?;
+                                    Ok::<_, ControlError>(())
+                                },
+                                _ = async { while !cancel.is_cancelled() { tokio::time::sleep(Duration::from_millis(25)).await; } } => Err(ControlError::new("EPISODE_CANCELLED").in_phase("prepare")),
+                            }
+                        })?;
+                        let remaining = remaining.saturating_sub(started.elapsed().as_millis() as u64);
+                        if remaining == 0 { return Err(ControlError::new("INPUT_TRANSFER_TIMEOUT").in_phase("prepare")); }
+                        let mut prepared = resumed.clone();
+                        prepared["remaining_timeout_ms"] = serde_json::json!(remaining);
+                        this.executor.execute(&prepared, files, &cancel)
+                    }))
+                    .unwrap_or_else(|_| Err(ControlError::new("EXECUTOR_PANICKED")));
+                    if let Ok(mut active) = this.active.lock()
+                        && active.get(&id).is_some_and(|v| v.attempt == attempt)
+                    {
+                        active.remove(&id);
+                    }
+                    result
+                },
+                |plan| this.executor.recover(plan),
+            );
+            if matches!(&result, Ok(Some(_))) {
+                this.results_ready.notify_one();
+            } else if let Err(error) = result {
+                eprintln!("Worker resume completion failed: {} {}", error.code, error);
+            }
+        })
+        .await
+        .map_err(|_| ControlError::new("WORKER_RESUME_TASK_FAILED"))?;
+        Ok(())
+    }
+
     pub fn cancel_episode(&self, id: &str) -> Result<()> {
         self.service.request_cancel(id)?;
         if let Some(active) = self

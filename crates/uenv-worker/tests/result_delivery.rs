@@ -66,6 +66,7 @@ fn application(db: &Path) -> Arc<EpisodeApplication> {
                 requires_internet_access: false,
                 requires_scoring_internet_access: false,
                 supports_internet_access: false,
+                resource_prior: None,
             })
             .unwrap();
     }
@@ -231,6 +232,8 @@ async fn missing_result_file_does_not_block_other_reports() {
         app.clone(),
         1,
         uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
+        false,
+        false,
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -376,6 +379,8 @@ async fn compressed_parallel_result_files_preserve_large_and_empty_content() {
         app.clone(),
         1,
         uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
+        false,
+        false,
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

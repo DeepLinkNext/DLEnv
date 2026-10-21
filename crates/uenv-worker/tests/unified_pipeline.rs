@@ -74,6 +74,17 @@ fn run_episode(with_tools: bool, scope: &str) {
             .unwrap(),
     )
     .unwrap();
+    // This direct Worker fixture bypasses Server-side schema defaulting.
+    // Keep it aligned with the current PlainAgentConfig default.
+    plan["agent"]["config"]["data"]["final_answer_tool"] = json!("");
+    plan["agent"]["implementation"]["version"] = json!("1.0.3");
+    plan["agent"]["config"]["schema_ref"] =
+        json!("uenv://packages/agents/plain/1.0.3/PlainAgentConfig");
+    plan["dataset_package"]["version"] = json!("1.0.7");
+    plan["task"]["input"]["schema_ref"] = json!("uenv://packages/datasets/gsm8k/1.0.7/Gsm8kInput");
+    plan["private_data"]["schema_ref"] =
+        json!("uenv://packages/datasets/gsm8k/1.0.7/Gsm8kPrivateData");
+    plan["task"]["input_digest"] = json!(uenv_contracts::digest(&plan["task"]["input"]).unwrap());
     let mut python_paths = vec![
         root.join("python/uenv_sdk/src"),
         root.join("python/uenv_worker/src"),
@@ -122,7 +133,8 @@ fn run_episode(with_tools: bool, scope: &str) {
     plan = seal_plan(&plan).unwrap();
     let mut schema = ContractSchema::bundled();
     for entry in
-        std::fs::read_dir(root.join("tests/fixtures/contracts/packages/gsm8k/schemas")).unwrap()
+        std::fs::read_dir(root.join("tests/fixtures/contracts/packages/gsm8k-current/schemas"))
+            .unwrap()
     {
         schema
             .register_extension(
@@ -130,6 +142,13 @@ fn run_episode(with_tools: bool, scope: &str) {
             )
             .unwrap();
     }
+    schema
+        .register_extension(
+            serde_json::from_slice(&std::fs::read(
+                root.join("tests/fixtures/contracts/packages/plain_agent/schemas/PlainAgentConfig.schema.json"),
+            ).unwrap()).unwrap(),
+        )
+        .unwrap();
     let mut dispatch = json!({"plan":plan,"lease":{"lease_id":"test","epoch":1,"expires_at_ms":plan["deadline_at_ms"],"worker_id":"w1"},
         "remaining_timeout_ms":60000,"consumed_usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
 

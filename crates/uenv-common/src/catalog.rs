@@ -27,6 +27,9 @@ pub struct ComponentMetadata {
     #[serde(default, skip_serializing_if = "scoring_network_disabled")]
     pub requires_scoring_internet_access: bool,
     pub supports_internet_access: bool,
+    /// Optional immutable dataset package prior, used only by Server scheduling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_prior: Option<Value>,
 }
 
 fn scoring_network_disabled(value: &bool) -> bool {
@@ -70,6 +73,9 @@ impl ComponentCatalog {
         }
         if metadata.roles.contains("tool") != metadata.tool.is_some() {
             return Err(ControlError::new("TOOL_METADATA_MISMATCH"));
+        }
+        if metadata.resource_prior.is_some() && !metadata.roles.contains("environment") {
+            return Err(ControlError::new("RESOURCE_PRIOR_ROLE_MISMATCH"));
         }
         let key = component_key(&metadata.component)?;
         if let Some(existing) = self.entries.get(&key) {

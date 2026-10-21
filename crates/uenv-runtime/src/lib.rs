@@ -14,7 +14,9 @@ pub use uenv_contracts::protocol;
 
 pub mod images;
 
+pub mod checkpoint;
 pub mod event_spool;
+pub mod env_gateway;
 
 #[cfg(target_os = "linux")]
 pub mod process;

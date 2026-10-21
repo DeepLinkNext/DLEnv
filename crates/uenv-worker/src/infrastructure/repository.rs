@@ -34,23 +34,127 @@ mod index_upgrade_tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("ledger.db");
         let ledger = WorkerLedger::open(&path).unwrap();
-        ledger.db.execute_batch("DROP INDEX execution_unfinished; DROP INDEX execution_cleanup_failed;").unwrap();
-        for (id, result) in [("active", None), ("done", Some("completed")), ("failed", Some("failed")), ("recovered", Some("failed"))] {
+        ledger
+            .db
+            .execute_batch("DROP INDEX execution_unfinished; DROP INDEX execution_cleanup_failed;")
+            .unwrap();
+        for (id, result) in [
+            ("active", None),
+            ("done", Some("completed")),
+            ("failed", Some("failed")),
+            ("recovered", Some("failed")),
+        ] {
             let dispatch = json!({"plan":{"episode_id":id,"attempt_id":1},"lease":{"lease_id":id}});
             let result = result.map(|status| json!({"cleanup_status":status}).to_string());
             ledger.db.execute("INSERT INTO executions(episode_id,attempt_id,dispatch,result) VALUES(?1,1,?2,?3)", params![id, dispatch.to_string(), result]).unwrap();
         }
-        ledger.db.execute("INSERT INTO resource_cleanup VALUES('recovered',1,1,1,0)", []).unwrap();
+        ledger
+            .db
+            .execute(
+                "INSERT INTO resource_cleanup VALUES('recovered',1,1,1,0)",
+                [],
+            )
+            .unwrap();
         drop(ledger);
         let ledger = WorkerLedger::open(&path).unwrap();
-        assert_eq!(ledger.unfinished().unwrap().iter().map(|d| d["plan"]["episode_id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["active"]);
+        assert_eq!(
+            ledger
+                .unfinished()
+                .unwrap()
+                .iter()
+                .map(|d| d["plan"]["episode_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["active"]
+        );
         let failed = ledger.unresolved_cleanup().unwrap();
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].0["plan"]["episode_id"], "failed");
         assert_eq!(ledger.pending_reports().unwrap().len(), 3);
         // Finishing a formerly active row updates the partial index atomically.
-        ledger.db.execute("UPDATE executions SET result=? WHERE episode_id='active'", [json!({"cleanup_status":"completed"}).to_string()]).unwrap();
+        ledger
+            .db
+            .execute(
+                "UPDATE executions SET result=? WHERE episode_id='active'",
+                [json!({"cleanup_status":"completed"}).to_string()],
+            )
+            .unwrap();
         assert!(ledger.unfinished().unwrap().is_empty());
+    }
+
+    #[test]
+    fn instance_state_and_operation_ledger_survive_reopen_and_reject_conflicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.db");
+        {
+            let ledger = WorkerLedger::open(&path).unwrap();
+            ledger
+                .save_instance_state(
+                    "episode",
+                    1,
+                    "ready",
+                    Some(&json!({"env_id":"env-1","url":"https://gateway.example/env?token=redacted"})),
+                    10,
+                )
+                .unwrap();
+            ledger
+                .record_instance_operation(
+                    "episode",
+                    1,
+                    "operation-1",
+                    "sha256:payload-a",
+                    "completed",
+                    Some(&json!({"ok":true})),
+                    11,
+                )
+                .unwrap();
+        }
+        let ledger = WorkerLedger::open(&path).unwrap();
+        assert_eq!(
+            ledger.instance_state("episode", 1).unwrap().unwrap()["state"],
+            "ready"
+        );
+        assert_eq!(
+            ledger
+                .instance_operation("episode", 1, "operation-1")
+                .unwrap()
+                .unwrap()["response"],
+            json!({"ok":true})
+        );
+        ledger
+            .record_instance_operation(
+                "episode",
+                1,
+                "operation-1",
+                "sha256:payload-b",
+                "completed",
+                Some(&json!({"ok":false})),
+                12,
+            )
+            .expect_err("operation identity must include the payload digest");
+    }
+
+    #[test]
+    fn instance_orphan_handle_is_durable_and_bounded_retry_changes_cleanup_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("orphan.db");
+        let ledger = WorkerLedger::open(&path).unwrap();
+        let dispatch = json!({
+            "plan": {"episode_id":"episode", "attempt_id":1, "run_id":"run"},
+            "lease": {"lease_id":"lease"}
+        });
+        ledger.db.execute(
+            "INSERT INTO executions(episode_id,attempt_id,dispatch,result,acked) VALUES(?,1,?,?,1)",
+            params!["episode", dispatch.to_string(), json!({"cleanup_status":"pending"}).to_string()],
+        ).unwrap();
+        let handle = json!({"env_id":"env-1","url":"http://127.0.0.1:28097/env/env-1"});
+        ledger.record_instance_orphan("episode", 1, Some(&handle), 10).unwrap();
+        drop(ledger);
+        let ledger = WorkerLedger::open(&path).unwrap();
+        let retries = ledger.instance_orphan_retries().unwrap();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].1, handle);
+        ledger.mark_instance_orphan_completed("episode", 1, 20).unwrap();
+        assert_eq!(ledger.pending_cleanups().unwrap()[0]["remote_cleanup_state"], "completed");
     }
 }
 fn open(path: &Path) -> Result<Connection> {
@@ -80,6 +184,10 @@ impl WorkerLedger {
         db.execute_batch("CREATE TABLE IF NOT EXISTS cancellations(episode_id TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS attempt_cancellations(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id));")
             .map_err(db_error)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS executions(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,dispatch TEXT NOT NULL,result TEXT,acked INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(episode_id,attempt_id));").map_err(db_error)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS instance_sessions(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,state TEXT NOT NULL,handle TEXT,updated_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id)); CREATE TABLE IF NOT EXISTS instance_operations(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,operation_id TEXT NOT NULL,payload_digest TEXT NOT NULL,state TEXT NOT NULL,response TEXT,updated_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id,operation_id)); CREATE TABLE IF NOT EXISTS instance_orphans(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,orphan_id TEXT NOT NULL,handle TEXT,attempts INTEGER NOT NULL DEFAULT 0,remote_cleanup_state TEXT NOT NULL DEFAULT 'orphan_pending',updated_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id));").map_err(db_error)?;
+        let orphan_columns: Vec<String> = db.prepare("PRAGMA table_info(instance_orphans)").map_err(db_error)?.query_map([], |r| r.get(1)).map_err(db_error)?.collect::<std::result::Result<_, _>>().map_err(db_error)?;
+        if !orphan_columns.iter().any(|c| c == "handle") { db.execute_batch("ALTER TABLE instance_orphans ADD COLUMN handle TEXT;").map_err(db_error)?; }
+        if !orphan_columns.iter().any(|c| c == "remote_cleanup_state") { db.execute_batch("ALTER TABLE instance_orphans ADD COLUMN remote_cleanup_state TEXT NOT NULL DEFAULT 'orphan_pending';").map_err(db_error)?; }
         let columns: Vec<String> = db
             .prepare("PRAGMA table_info(resource_cleanup)")
             .map_err(db_error)?
@@ -114,6 +222,123 @@ impl WorkerLedger {
             CREATE INDEX IF NOT EXISTS execution_cleanup_failed ON executions(json_extract(result,'$.cleanup_status')) WHERE json_extract(result,'$.cleanup_status')='failed';")
             .map_err(db_error)?;
         Ok(Self { db })
+    }
+
+    /// Instance state and operation records share the attempt identity and
+    /// therefore survive Worker restart without creating a second authority.
+    pub fn save_instance_state(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+        state: &str,
+        handle: Option<&Value>,
+        updated_at_ms: u64,
+    ) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO instance_sessions(episode_id,attempt_id,state,handle,updated_at_ms) VALUES(?,?,?,?,?) ON CONFLICT(episode_id,attempt_id) DO UPDATE SET state=excluded.state,handle=excluded.handle,updated_at_ms=excluded.updated_at_ms",
+            params![episode_id, attempt_id, state, handle.map(encode).transpose()?, updated_at_ms],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub fn instance_state(&self, episode_id: &str, attempt_id: u64) -> Result<Option<Value>> {
+        self.db.query_row(
+            "SELECT state,handle,updated_at_ms FROM instance_sessions WHERE episode_id=? AND attempt_id=?",
+            params![episode_id, attempt_id],
+            |row| {
+                let state: String = row.get(0)?;
+                let handle: Option<String> = row.get(1)?;
+                let updated: u64 = row.get(2)?;
+                Ok(json!({"state":state,"handle":handle.map(decode).transpose().map_err(|_| rusqlite::Error::InvalidQuery)?,"updated_at_ms":updated}))
+            },
+        ).optional().map_err(db_error)
+    }
+
+    pub fn record_instance_orphan(&self, episode_id: &str, attempt_id: u64, handle: Option<&Value>, now: u64) -> Result<String> {
+        let orphan_id = format!("instance-orphan-{episode_id}-{attempt_id}");
+        self.db.execute(
+            "INSERT INTO instance_orphans(episode_id,attempt_id,orphan_id,handle,attempts,remote_cleanup_state,updated_at_ms) VALUES(?,?,?, ?,1,'orphan_pending',?) ON CONFLICT(episode_id,attempt_id) DO UPDATE SET handle=COALESCE(excluded.handle,instance_orphans.handle),attempts=attempts+1,updated_at_ms=excluded.updated_at_ms",
+            params![episode_id, attempt_id, orphan_id, handle.map(encode).transpose()?, now],
+        ).map_err(db_error)?;
+        Ok(orphan_id)
+    }
+
+    pub fn instance_orphan_retries(&self) -> Result<Vec<(Value, Value, u64)>> {
+        let mut query = self.db.prepare("SELECT e.dispatch,o.handle,o.attempts FROM instance_orphans o JOIN executions e ON e.episode_id=o.episode_id AND e.attempt_id=o.attempt_id WHERE o.remote_cleanup_state='orphan_pending' AND o.handle IS NOT NULL AND o.attempts < 3") .map_err(db_error)?;
+        query.query_map([], |row| {
+            let dispatch: String = row.get(0)?;
+            let handle: String = row.get(1)?;
+            let attempts: u64 = row.get(2)?;
+            Ok((dispatch, handle, attempts))
+        }).map_err(db_error)?.map(|row| {
+            let (dispatch, handle, attempts) = row.map_err(db_error)?;
+            Ok((decode(dispatch)?, decode(handle)?, attempts))
+        }).collect()
+    }
+
+    pub fn mark_instance_orphan_completed(&self, episode_id: &str, attempt_id: u64, now: u64) -> Result<()> {
+        let changed = self.db.execute("UPDATE instance_orphans SET remote_cleanup_state='completed',updated_at_ms=? WHERE episode_id=? AND attempt_id=? AND remote_cleanup_state='orphan_pending'", params![now,episode_id,attempt_id]).map_err(db_error)?;
+        if changed != 1 { return Err(ControlError::new("INSTANCE_ORPHAN_NOT_FOUND")); }
+        Ok(())
+    }
+
+    pub fn record_instance_operation(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+        operation_id: &str,
+        payload_digest: &str,
+        state: &str,
+        response: Option<&Value>,
+        updated_at_ms: u64,
+    ) -> Result<()> {
+        let existing: Option<String> = self
+            .db
+            .query_row(
+                "SELECT payload_digest FROM instance_operations WHERE episode_id=? AND attempt_id=? AND operation_id=?",
+                params![episode_id, attempt_id, operation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if existing
+            .as_deref()
+            .is_some_and(|digest| digest != payload_digest)
+        {
+            return Err(ControlError::new("INSTANCE_OPERATION_ID_CONFLICT"));
+        }
+        self.db.execute(
+            "INSERT INTO instance_operations(episode_id,attempt_id,operation_id,payload_digest,state,response,updated_at_ms) VALUES(?,?,?,?,?,?,?) ON CONFLICT(episode_id,attempt_id,operation_id) DO UPDATE SET state=excluded.state,response=excluded.response,updated_at_ms=excluded.updated_at_ms",
+            params![episode_id, attempt_id, operation_id, payload_digest, state, response.map(encode).transpose()?, updated_at_ms],
+        ).map_err(db_error)?;
+        Ok(())
+    }
+
+    pub fn instance_operation(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+        operation_id: &str,
+    ) -> Result<Option<Value>> {
+        self.db
+            .query_row(
+                "SELECT payload_digest,state,response,updated_at_ms FROM instance_operations WHERE episode_id=? AND attempt_id=? AND operation_id=?",
+                params![episode_id, attempt_id, operation_id],
+                |row| {
+                    let digest: String = row.get(0)?;
+                    let state: String = row.get(1)?;
+                    let response: Option<String> = row.get(2)?;
+                    let updated: u64 = row.get(3)?;
+                    Ok(json!({
+                        "payload_digest": digest,
+                        "state": state,
+                        "response": response.map(decode).transpose().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        "updated_at_ms": updated,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(db_error)
     }
 
     pub fn ready_to_stop(&self) -> Result<bool> {
@@ -300,10 +525,25 @@ impl WorkerLedger {
 
     pub fn pending_cleanups(&self) -> Result<Vec<Value>> {
         let mut q=self.db.prepare("SELECT e.dispatch FROM resource_cleanup c JOIN executions e ON e.episode_id=c.episode_id AND e.attempt_id=c.attempt_id WHERE c.completed=1 AND c.reported=0 AND e.result IS NOT NULL AND e.acked=1").map_err(db_error)?;
-        q.query_map([],|r|r.get::<_,String>(0)).map_err(db_error)?.map(|row|{
+        let mut pending: Vec<Value> = q.query_map([],|r|r.get::<_,String>(0)).map_err(db_error)?.map(|row|{
             let d=decode(row.map_err(db_error)?)?;
             Ok(json!({"episode_id":d["plan"]["episode_id"],"attempt_id":d["plan"]["attempt_id"],"lease":d["lease"]}))
-        }).collect()
+        }).collect::<Result<Vec<_>>>()?;
+        let mut orphan_query = self.db.prepare("SELECT e.dispatch,o.orphan_id,o.remote_cleanup_state FROM instance_orphans o JOIN executions e ON e.episode_id=o.episode_id AND e.attempt_id=o.attempt_id WHERE e.result IS NOT NULL AND e.acked=1").map_err(db_error)?;
+        let orphans = orphan_query.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?))).map_err(db_error)?;
+        for row in orphans {
+            let (dispatch, orphan_id, remote_state) = row.map_err(db_error)?;
+            let d = decode(dispatch)?;
+            pending.push(json!({
+                "episode_id": d["plan"]["episode_id"],
+                "attempt_id": d["plan"]["attempt_id"],
+                "lease": d["lease"],
+                "local_cleanup_completed": true,
+                "remote_cleanup_state": remote_state,
+                "orphan_id": orphan_id,
+            }));
+        }
+        Ok(pending)
     }
     pub fn acknowledge_cleanup(&mut self, c: &Value) -> Result<()> {
         let id = string(c, "episode_id")?;
@@ -318,6 +558,12 @@ impl WorkerLedger {
             .map_err(db_error)?;
         if decode(raw)?["lease"] != c["lease"] {
             return Err(ControlError::new("CLEANUP_OWNERSHIP_MISMATCH"));
+        }
+        if c.get("orphan_id").is_some() {
+            if c.get("remote_cleanup_state").and_then(Value::as_str) == Some("completed") {
+                self.db.execute("DELETE FROM instance_orphans WHERE episode_id=? AND attempt_id=?", params![id,attempt]) .map_err(db_error)?;
+            }
+            return Ok(());
         }
         self.db.execute("UPDATE resource_cleanup SET reported=1 WHERE episode_id=? AND attempt_id=? AND completed=1",params![id,attempt]).map_err(db_error)?;
         Ok(())

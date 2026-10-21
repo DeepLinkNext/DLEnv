@@ -1,6 +1,22 @@
 [
   {
     "component": {
+      "id": "backends/env-gateway",
+      "version": "1.0.0"
+    },
+    "roles": [
+      "backend"
+    ],
+    "role_config_schemas": {},
+    "required_capabilities": [],
+    "task_schemas": [],
+    "private_schemas": [],
+    "tool": null,
+    "requires_internet_access": false,
+    "supports_internet_access": true
+  },
+  {
+    "component": {
       "id": "backends/process",
       "version": "1.0.0"
     },

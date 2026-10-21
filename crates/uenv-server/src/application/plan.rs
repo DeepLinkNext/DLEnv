@@ -64,7 +64,7 @@ pub struct PlanResolver<'a> {
     pub schema: &'a ContractSchema,
     pub catalog: &'a ComponentCatalog,
     pub datasets: &'a uenv_common::dataset_catalog::DatasetCatalog,
-    pub agent_profile: &'a AgentToolProfile,
+    pub agent_profile: Option<&'a AgentToolProfile>,
 }
 
 impl PlanResolver<'_> {
@@ -74,6 +74,34 @@ impl PlanResolver<'_> {
         self.schema.validate_shape("EpisodeRequest", episode)?;
         self.schema.validate_shape("RunSpec", run)?;
         validate_run_purpose(run)?;
+
+        if run["execution_kind"] == "instance_interaction" {
+            let instance = run
+                .get("instance")
+                .ok_or_else(|| ControlError::new("MISSING_INSTANCE_SPEC"))?;
+            let episode_id = string(episode, "episode_id")?.to_owned();
+            let seed = episode.get("seed").cloned().unwrap_or_else(|| json!(0));
+            let limits = run
+                .get("limits")
+                .ok_or_else(|| ControlError::new("MISSING_LIMITS"))?;
+            let plan = json!({
+                "episode_id": episode_id,
+                "run_id": run["run_id"],
+                "purpose": "trajectory_collection",
+                "execution_kind": "instance_interaction",
+                "seed": seed,
+                "instance": instance,
+                "limits": limits,
+                "tools": [],
+                "required_capabilities": [],
+                "internet_access": instance["network_policy"] == "internet",
+                "attempt_id": 1,
+                "deadline_at_ms": accepted_at_ms + limits["total_timeout_ms"].as_u64().ok_or_else(|| ControlError::new("INVALID_TOTAL_TIMEOUT"))?,
+                "scheduling_resources": instance["resources"]
+            });
+            let plan = seal_plan(&plan)?;
+            return Ok(plan);
+        }
 
         let task = episode
             .get("task")
@@ -112,7 +140,16 @@ impl PlanResolver<'_> {
         {
             plan.insert("private_data".to_owned(), value.clone());
         }
-        for field in ["purpose", "model", "limits", "training", "scoring"] {
+        for field in [
+            "purpose",
+            "execution_kind",
+            "instance",
+            "model",
+            "limits",
+            "training",
+            "scoring",
+            "scheduling_resources",
+        ] {
             if let Some(value) = run.get(field) {
                 plan.insert(field.to_owned(), value.clone());
             }
@@ -168,6 +205,10 @@ impl PlanResolver<'_> {
         }
 
         let environment_metadata = self.catalog.get(&plan["dataset_package"])?;
+        if let Some(prior) = &environment_metadata.resource_prior {
+            self.schema.validate_shape("Resources", prior)?;
+            plan.insert("scheduling_prior".to_owned(), prior.clone());
+        }
         if !environment_metadata.task_schemas.contains(task_schema) {
             return Err(ControlError::new("COMPONENT_TASK_SCHEMA_MISMATCH"));
         }
@@ -294,7 +335,10 @@ impl PlanResolver<'_> {
         selected: &mut BTreeMap<String, Value>,
         required: &mut BTreeSet<String>,
     ) -> Result<Vec<Value>> {
-        if !matches_ref(agent, &self.agent_profile.agent)? {
+        let agent_profile = self
+            .agent_profile
+            .ok_or_else(|| ControlError::new("AGENT_PROFILE_NOT_INSTALLED"))?;
+        if !matches_ref(agent, &agent_profile.agent)? {
             return Err(ControlError::new("AGENT_PROFILE_MISMATCH"));
         }
         let names: Vec<&str> = bindings
@@ -305,7 +349,7 @@ impl PlanResolver<'_> {
             return Err(ControlError::new("DUPLICATE_TOOL_NAME"));
         }
         let provided: BTreeSet<String> = names.iter().map(|name| (*name).to_owned()).collect();
-        if !self.agent_profile.required_names.is_subset(&provided) {
+        if !agent_profile.required_names.is_subset(&provided) {
             return Err(ControlError::new("MISSING_REQUIRED_TOOLS"));
         }
         let mut resolved = Vec::with_capacity(bindings.len());
@@ -371,6 +415,23 @@ pub fn retry_execution_plan(
     }
     let mut next = object(plan, "ExecutionPlan")?.clone();
     next.insert("attempt_id".to_owned(), json!(attempt_id + 1));
+    seal_plan(&Value::Object(next))
+}
+
+/// Build the plan for a checkpoint-resume attempt. This is not a failure
+/// retry: the attempt counter still advances for fencing, but the resume is
+/// not charged against `max_attempts`, and the locked configuration is
+/// carried over unchanged apart from `checkpoint_resume`.
+pub fn resume_execution_plan(
+    plan: &Value,
+    resume: &Value,
+    schema: &ContractSchema,
+) -> Result<Value> {
+    validate_execution_plan(plan, schema)?;
+    let attempt_id = u64_field(plan, "attempt_id")?;
+    let mut next = object(plan, "ExecutionPlan")?.clone();
+    next.insert("attempt_id".to_owned(), json!(attempt_id + 1));
+    next.insert("checkpoint_resume".to_owned(), resume.clone());
     seal_plan(&Value::Object(next))
 }
 

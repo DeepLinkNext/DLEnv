@@ -20,6 +20,8 @@ impl ControlPlane {
         application: Arc<EpisodeApplication>,
         epoch: u64,
         strategy: PlacementStrategy,
+        resource_estimate: bool,
+        resource_shadow: bool,
     ) -> Result<Self, Status> {
         if epoch == 0 {
             return Err(Status::invalid_argument("INVALID_SERVER_EPOCH"));
@@ -29,7 +31,7 @@ impl ControlPlane {
             application.schema.clone(),
             application.changed.clone(),
         );
-        let placement = PlacementScheduler::new(application.repository.clone(), strategy, epoch);
+        let placement = PlacementScheduler::new(application.repository.clone(), strategy, resource_estimate, resource_shadow, epoch);
         Ok(Self {
             application,
             registry,

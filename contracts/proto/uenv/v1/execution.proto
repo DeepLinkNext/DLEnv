@@ -12,13 +12,13 @@ message EpisodeRequest {
   option (message_rule) = "{\"description\":\"【功能：Bridge 提交单条任务】Bridge -> Server；不接受客户端指定 attempt 或 lease\",\"additionalProperties\":false}";
   optional string request_id = 1 [json_name = "request_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Bridge 提交单条任务】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string episode_id = 2 [json_name = "episode_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Bridge 提交单条任务】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
-  optional TaskSpec task = 3 [json_name = "task", (required) = true, (field_rule) = "{\"description\":\"【功能：Bridge 提交单条任务】Bridge 填写 DatasetAdapter 生成的公开任务；Server 校验后交给 Worker、Environment 和 Agent\"}"];
+  optional TaskSpec task = 3 [json_name = "task", (field_rule) = "{\"description\":\"【功能：Bridge 提交单条任务】Bridge 填写 DatasetAdapter 生成的公开任务；Server 校验后交给 Worker、Environment 和 Agent\"}"];
   optional TypedConfig private_data = 4 [json_name = "private_data", (field_rule) = "{\"description\":\"【功能：Bridge 提交单条任务】可选评分依据，随受控请求配对提交；大型测试使用内部 ArtifactRef；不得交给 Agent/Environment 或公开轨迹\"}"];
   optional int64 seed = 5 [json_name = "seed", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Bridge 提交单条任务】本次 episode 种子\"}"];
   optional int64 sample_index = 6 [json_name = "sample_index", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Bridge 提交单条任务】批次内位置，从 0 开始\"}"];
   optional string batch_id = 7 [json_name = "batch_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Bridge 提交单条任务】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string preparation_key = 8 [json_name = "preparation_key", (field_rule) = "{\"description\":\"【功能：Bridge 提交单条任务】Bridge 自动产生的可选资源就绪提示；Server 原样转发并与 Worker 就绪标识比较；不选择或覆盖运行配置，缺失只关闭就绪偏好\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}"];
-  optional ResolvedDataset resolved_dataset = 9 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布】提交者锁定数据发布摘要；Server 与安装目录核对\"}"];
+  optional ResolvedDataset resolved_dataset = 9 [(field_rule) = "{\"description\":\"【功能：固定数据发布】提交者锁定数据发布摘要；Server 与安装目录核对\"}"];
 
 }
 
@@ -38,20 +38,20 @@ message BatchReceipt {
 message ExecutionPlan {
   option (message_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】由请求与配置转换而来，不嵌套 EpisodeRequest/RunSpec；每项执行配置仅一处生效\",\"additionalProperties\":false,\"allOf\":[{\"if\":{\"properties\":{\"purpose\":{\"const\":\"training\"}}},\"then\":{\"required\":[\"training\"]},\"else\":{\"not\":{\"required\":[\"training\"]}}},{\"if\":{\"properties\":{\"purpose\":{\"enum\":[\"evaluation\",\"training\"]}}},\"then\":{\"properties\":{\"scoring\":{\"properties\":{\"enabled\":{\"const\":true}}}}}},{\"if\":{\"properties\":{\"scoring\":{\"properties\":{\"enabled\":{\"const\":false}}}}},\"then\":{\"not\":{\"required\":[\"private_data\"]}}}]}";
   optional string episode_id = 1 [json_name = "episode_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
-  optional TaskSpec task = 2 [json_name = "task", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】Server 从 EpisodeRequest 原样锁定公开任务；Worker 将它交给 Environment 和 Agent\"}"];
+  optional TaskSpec task = 2 [json_name = "task", (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】Server 从 EpisodeRequest 原样锁定公开任务；Worker 将它交给 Environment 和 Agent\"}"];
   optional TypedConfig private_data = 3 [json_name = "private_data", (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】可选评分依据，随受控请求配对提交；大型测试使用内部 ArtifactRef；不得交给 Agent/Environment 或公开轨迹\"}"];
   optional int64 seed = 4 [json_name = "seed", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Server 生成唯一执行计划】本次 episode 种子\"}"];
   optional string run_id = 5 [json_name = "run_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string purpose = 6 [json_name = "purpose", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】结果用途；不决定评分算法\",\"enum\":[\"evaluation\",\"training\",\"trajectory_collection\"]}"];
-  optional ModelSpec model = 7 [json_name = "model", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】Server 从 RunSpec 锁定模型端点和生成参数；Worker 的 ModelProvider 只读取此处调用模型\"}"];
+  optional ModelSpec model = 7 [json_name = "model", (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】Server 从 RunSpec 锁定模型端点和生成参数；Worker 的 ModelProvider 只读取此处调用模型\"}"];
   optional Limits limits = 8 [json_name = "limits", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】Server 从 RunSpec 锁定执行预算；Worker 用它限制模型生成、工具调用、token 和总时间\"}"];
   optional TrainingSpec training = 9 [json_name = "training", (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】仅 purpose=training 时必填；评测和轨迹采集时禁止出现\"}"];
   reserved 10;
   reserved "environment";
-  optional ScoringSpec scoring = 11 [json_name = "scoring", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】Server 从 RunSpec 锁定评分开关与配置；Worker 据此决定是否创建并调用数据集包内 Scorer\"}"];
-  optional ResolvedComponent dataset_package = 12 [json_name = "dataset_package", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】唯一锁定的数据集包；各角色按本包 manifest 加载，禁止跨包覆盖\"}"];
-  optional bytes agent = 13 [(json_value) = true, json_name = "agent", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】选择一个实现及其 schema 验证后的参数\",\"properties\":{\"implementation\":{\"$ref\":\"#/$defs/ResolvedComponent\"},\"config\":{\"$ref\":\"#/$defs/TypedConfig\"}},\"required\":[\"implementation\",\"config\"],\"additionalProperties\":false,\"type\":\"object\"}"];
-  optional bytes backend = 14 [(json_value) = true, json_name = "backend", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】由用户明确选择的任务后端；不读取数据集名称做选择\",\"properties\":{\"implementation\":{\"$ref\":\"#/$defs/ResolvedComponent\"},\"resources\":{\"$ref\":\"#/$defs/Resources\",\"default\":{}}},\"required\":[\"implementation\",\"resources\"],\"additionalProperties\":false,\"type\":\"object\"}"];
+  optional ScoringSpec scoring = 11 [json_name = "scoring", (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】Server 从 RunSpec 锁定评分开关与配置；Worker 据此决定是否创建并调用数据集包内 Scorer\"}"];
+  optional ResolvedComponent dataset_package = 12 [json_name = "dataset_package", (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】唯一锁定的数据集包；各角色按本包 manifest 加载，禁止跨包覆盖\"}"];
+  optional bytes agent = 13 [(json_value) = true, json_name = "agent", (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】选择一个实现及其 schema 验证后的参数\",\"properties\":{\"implementation\":{\"$ref\":\"#/$defs/ResolvedComponent\"},\"config\":{\"$ref\":\"#/$defs/TypedConfig\"}},\"required\":[\"implementation\",\"config\"],\"additionalProperties\":false,\"type\":\"object\"}"];
+  optional bytes backend = 14 [(json_value) = true, json_name = "backend", (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】由用户明确选择的任务后端；不读取数据集名称做选择\",\"properties\":{\"implementation\":{\"$ref\":\"#/$defs/ResolvedComponent\"},\"resources\":{\"$ref\":\"#/$defs/Resources\",\"default\":{}}},\"required\":[\"implementation\",\"resources\"],\"additionalProperties\":false,\"type\":\"object\"}"];
   optional int64 attempt_id = 15 [json_name = "attempt_id", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Server 生成唯一执行计划】Server 生成；正常首次执行为 1，只有基础设施重试才递增，且不重选配置\"}"];
   repeated ResolvedToolBinding tools = 16 [json_name = "tools", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】唯一生效工具表；保留 RunSpec.tools 的字段名，锁定版本和执行路由\"}"];
   repeated string required_capabilities = 17 [json_name = "required_capabilities", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】完整运行能力需求，仅供 Worker 调度与兼容性核验；不是访问授权\",\"items\":{\"description\":\"版本化运行能力标识\"}}"];
@@ -60,29 +60,63 @@ message ExecutionPlan {
   optional string plan_digest = 20 [json_name = "plan_digest", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】内容 SHA-256；必须对应实际字节\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}"];
   optional int64 deadline_at_ms = 21 [json_name = "deadline_at_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Server 生成唯一执行计划】首次接纳时间加 limits.total_timeout_ms，重试不续期；Worker 唯一总截止时间\"}"];
   optional string preparation_key = 22 [json_name = "preparation_key", (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】Bridge 自动产生的可选资源就绪提示；Server 原样转发并与 Worker 就绪标识比较；不选择或覆盖运行配置，缺失只关闭就绪偏好\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}"];
-  optional ResolvedDataset resolved_dataset = 23 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】resolved_dataset\"}"];
+  optional ResolvedDataset resolved_dataset = 23 [(field_rule) = "{\"description\":\"【功能：固定数据发布与预热】resolved_dataset\"}"];
 
   optional bool scoring_internet_access = 24 [json_name = "scoring_internet_access", (field_rule) = "{\"description\":\"【功能：Server 生成唯一执行计划】从已锁定数据集包读取的独立评分联网策略；缺失为 false，不由任务联网或 RunSpec 授予\"}"];
+  optional Resources scheduling_resources = 25 [json_name = "scheduling_resources", (field_rule) = "{\"description\":\"【功能：调度资源估值】RunSpec 提供的可选装箱覆盖；Worker 忽略此字段，执行限制仍以 backend.resources 为准\"}"];
+  optional Resources scheduling_prior = 26 [json_name = "scheduling_prior", (field_rule) = "{\"description\":\"【功能：Hub 资源估值先验】Server 从已锁定 dataset_package 版本的 PackageManifest 派生，仅作为调度冷启动估值；不替代 backend.resources 执行限制\"}"];
+  optional string execution_kind = 27 [json_name = "execution_kind", (field_rule) = "{\"enum\":[\"agent_episode\",\"instance_interaction\"],\"description\":\"【功能：执行监督模式】锁定本次执行路径\"}"];
+  optional InstanceSpec instance = 28 [json_name = "instance", (field_rule) = "{\"description\":\"【功能：环境实例交互】锁定的 env-gateway 实例约束\"}"];
+  optional CheckpointResume checkpoint_resume = 29 [json_name = "checkpoint_resume", (field_rule) = "{\"description\":\"【功能：断点续跑】Server 仅为同一 rollout 的续跑 attempt 填写；Worker 据此恢复已提交检查点并回放已完成操作，从头重跑的新 attempt 禁止填写\"}"];
+}
+
+message CheckpointManifest {
+  option (message_rule) = "{\"description\":\"【功能：断点续跑】Worker 在安全边界提交的检查点清单；对象先写入内容寻址存储并校验摘要，清单提交后才可被恢复引用\",\"additionalProperties\":false}";
+  optional string checkpoint_id = 1 [json_name = "checkpoint_id", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点稳定身份，由 episode、账本 epoch 与 generation 组成\",\"minLength\":1,\"maxLength\":512}"];
+  optional string episode_id = 2 [json_name = "episode_id", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点所属 episode\",\"minLength\":1,\"maxLength\":256}"];
+  optional string epoch = 3 [json_name = "epoch", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】操作账本作用域；同一 rollout 的续跑沿用，从头重跑使用新 epoch\",\"minLength\":1,\"maxLength\":512}"];
+  optional int64 generation = 4 [json_name = "generation", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点代次，从 1 递增；恢复必须先原子认领该 generation，防止双执行者\",\"minimum\":1}"];
+  optional int64 attempt_id = 5 [json_name = "attempt_id", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】写出该检查点的 attempt\",\"minimum\":1}"];
+  optional ArtifactRef state_ref = 6 [json_name = "state_ref", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】内容寻址的状态对象引用；恢复前必须按摘要校验完整字节\"}"];
+  optional string plan_digest = 7 [json_name = "plan_digest", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】写出检查点时锁定 Plan 的摘要（不含 checkpoint_resume 本身）；恢复时必须一致\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}"];
+  optional int64 next_operation_seq = 8 [json_name = "next_operation_seq", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】下一个待执行操作的账本序号；小于该序号的操作均已完成并可回放\",\"minimum\":0}"];
+  optional int64 created_at_ms = 9 [json_name = "created_at_ms", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点提交时间 UTC 毫秒\",\"minimum\":0}"];
+  optional ArtifactRef workspace_snapshot_ref = 10 [json_name = "workspace_snapshot_ref", (field_rule) = "{\"description\":\"【功能：断点续跑】可选的工作区快照对象引用；后端不支持快照时省略，恢复同节点工作区或按后端契约处理\"}"];
+}
+
+message CheckpointResume {
+  option (message_rule) = "{\"description\":\"【功能：断点续跑】Server 在续跑 attempt 的 Plan 中携带的已提交检查点；state 为 Worker 写出的状态对象原文，Worker 必须先校验其摘要与 manifest 一致再恢复\",\"additionalProperties\":false}";
+  optional CheckpointManifest manifest = 1 [json_name = "manifest", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】待恢复的已提交检查点清单\"}"];
+  optional bytes state = 2 [(json_value) = true, json_name = "state", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点状态对象原文（JSON）；至少包含版本、操作游标、用量、当前 observation 与轨迹确认序号，凭据禁止写入\"}"];
 }
 
 message DispatchRequest {
-  option (message_rule) = "{\"description\":\"【功能：Server 向 Worker 派发任务】Server -> Worker；派生预算字段只能收紧 ExecutionPlan 中的限制\",\"additionalProperties\":false}";
+  option (message_rule) = "{\"description\":\"【功能：Server 向 Worker 派发任务】Server -> Worker；派生预算字段只能收紧 ExecutionPlan 限制，调度估值仅作 reservation 审计且不得覆盖执行资源限制\",\"additionalProperties\":false}";
   optional ExecutionPlan plan = 1 [json_name = "plan", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 向 Worker 派发任务】Server 填写已校验且已锁定的执行计划；Worker 不再从其他来源补充执行配置\"}"];
   optional Lease lease = 2 [json_name = "lease", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 向 Worker 派发任务】Server 为本次 attempt 颁发租约；Worker 在接纳、上报结果和清理时原样携带以防过期写入\"}"];
   optional int64 remaining_timeout_ms = 3 [json_name = "remaining_timeout_ms", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Server 向 Worker 派发任务】派发时距离 plan.deadline_at_ms 的剩余上限；Worker 转为本机单调时钟\"}"];
   optional Usage consumed_usage = 4 [json_name = "consumed_usage", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 向 Worker 派发任务】此前 attempt 已计入预算的 episode 累计用量，包含响应未确认调用的预留；首次派发全为 0\"}"];
+  optional SchedulingEstimate scheduling_estimate = 5 [json_name = "scheduling_estimate", (field_rule) = "{\"description\":\"【功能：内部调度观测】Server 记录本次 attempt 的装箱输入与来源；Worker 仍只使用 ExecutionPlan.backend.resources 执行，不得用估值替代硬限制\"}"];
+  optional SchedulingEstimate shadow_estimate = 6 [json_name = "shadow_estimate", (field_rule) = "{\"description\":\"【功能：内部调度观测】静态放置期间记录的预测值；不参与本次实际装箱和执行限制\"}"];
+}
+
+message SchedulingEstimate {
+  option (message_rule) = "{\"description\":\"【功能：调度资源估值】Server reservation 的资源估值审计信息；不是 episode 执行限制\",\"additionalProperties\":false}";
+  optional Resources resources = 1 [json_name = "resources", (required) = true, (field_rule) = "{\"description\":\"【功能：调度资源估值】使用契约 Resources 单位的调度装箱输入\"}"];
+  optional string source = 2 [json_name = "source", (required) = true, (field_rule) = "{\"enum\":[\"execution_resources\",\"request_spec\",\"hub_prior\",\"online_profile\",\"platform_default\"],\"description\":\"【功能：调度资源估值】动态内存估值来源；未采样的 CPU、磁盘和进程维度保留执行资源申请值\"}"];
+  optional int64 profile_version = 3 [json_name = "profile_version", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：调度资源估值】画像版本；非画像来源为 0\"}"];
 }
 
 message EpisodeResult {
-  option (message_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】Worker 产生候选结果，Server 校验租约后形成唯一权威终态\",\"additionalProperties\":false,\"allOf\":[{\"if\":{\"properties\":{\"execution_status\":{\"const\":\"completed\"}}},\"then\":{\"required\":[\"started_at_ms\",\"trajectory_ref\",\"final_answer\",\"termination_reason\"]}}]}";
+  option (message_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】Worker 产生候选结果，Server 校验租约后形成唯一权威终态\",\"additionalProperties\":false,\"allOf\":[{\"if\":{\"required\":[\"execution_kind\"],\"properties\":{\"execution_kind\":{\"const\":\"instance_interaction\"}}},\"then\":{\"not\":{\"anyOf\":[{\"required\":[\"sample_id\"]},{\"required\":[\"dataset\"]}]}},\"else\":{\"required\":[\"sample_id\",\"dataset\"]}}]}";
   optional string run_id = 1 [json_name = "run_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional string episode_id = 2 [json_name = "episode_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
   optional int64 attempt_id = 3 [json_name = "attempt_id", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 返回 episode 结果】有效 attempt\"}"];
   reserved 4;
   reserved "task_id";
-  optional string sample_id = 15 [json_name = "sample_id", (required) = true, (field_rule) = "{\"description\": \"【功能：样本身份关联】数据集内的原始样本编号，与 dataset 共同确定样本\", \"minLength\": 1}"];
-  optional DatasetRef dataset = 16 [json_name = "dataset", (required) = true, (field_rule) = "{\"description\": \"【功能：样本身份关联】样本所属数据集、固定版本、划分及子集\"}"];
-  optional string execution_status = 5 [json_name = "execution_status", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】执行是否完成\",\"enum\":[\"completed\",\"failed\",\"timeout\",\"cancelled\"]}"];
+  optional string sample_id = 15 [json_name = "sample_id", (field_rule) = "{\"description\": \"【功能：样本身份关联】数据集内的原始样本编号，与 dataset 共同确定样本\", \"minLength\": 1}"];
+  optional DatasetRef dataset = 16 [json_name = "dataset", (field_rule) = "{\"description\": \"【功能：样本身份关联】样本所属数据集、固定版本、划分及子集\"}"];
+  optional string execution_status = 5 [json_name = "execution_status", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】执行是否完成；paused 表示已在安全边界提交检查点并可续跑，不是终态\",\"enum\":[\"completed\",\"failed\",\"timeout\",\"cancelled\",\"paused\"]}"];
   optional ScoreResult score = 6 [json_name = "score", (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】仅实际评分时产生；无评分省略，Server 结合 ExecutionPlan 校验应有评分，不能伪造零分\"}"];
   optional bytes final_answer = 7 [(json_value) = true, json_name = "final_answer", (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空，例如仅按交互轨迹评分，不自动提取最后一次模型响应或工作区修改\",\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/ContentPart\"}}"];
   optional string termination_reason = 8 [json_name = "termination_reason", (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】Worker 根据实际停止事实填写；失败和取消使用 execution_status 与 error\",\"enum\":[\"final_answer\",\"environment_terminal\",\"environment_truncated\",\"budget_exhausted\"]}"];
@@ -92,6 +126,22 @@ message EpisodeResult {
   optional int64 finished_at_ms = 12 [json_name = "finished_at_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 返回 episode 结果】UTC Unix 毫秒；跨机器用于记录，超时执行使用本机单调时钟\"}"];
   optional ErrorRecord error = 13 [json_name = "error", (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】Worker 在执行失败时填写结构化错误；Server 据其分类决定是否允许基础设施重试\"}"];
   optional string cleanup_status = 14 [json_name = "cleanup_status", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】清理可独立重试，不改变任务评分\",\"enum\":[\"completed\",\"pending\",\"failed\"]}"];
+  optional ResourceSample resource_sample = 17 [json_name = "resource_sample", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】本 attempt 后端 cgroup 的可选资源样本；缺失时不更新动态画像，Server 由锁定 Plan 派生画像身份\"}"];
+  optional string execution_kind = 18 [json_name = "execution_kind", (field_rule) = "{\"enum\":[\"agent_episode\",\"instance_interaction\"],\"description\":\"【功能：Worker 返回 episode 结果】结果所属监督模式\"}"];
+  optional CheckpointManifest checkpoint = 19 [json_name = "checkpoint", (field_rule) = "{\"description\":\"【功能：断点续跑】execution_status=paused 时必填，指向已提交的最近检查点；Server 保存后用于生成续跑 attempt\"}"];
+}
+
+message ResourceSample {
+  option (message_rule) = "{\"description\":\"【功能：Worker 资源遥测】由 attempt 隔离 cgroup 采集的可归因结果样本；Server 仍须验证与锁定执行限制一致\",\"additionalProperties\":false}";
+  optional int64 duration_ms = 1 [json_name = "duration_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】从 attempt 启动到终结的毫秒数\"}"];
+  optional int64 memory_peak_bytes = 2 [json_name = "memory_peak_bytes", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 memory.peak 字节数\"}"];
+  optional bool oom_killed = 3 [json_name = "oom_killed", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 memory.events 的 oom_kill 是否增加；只用于资源归因的失败下界，不代表可恢复\"}"];
+  optional int64 cpu_usage_usec = 4 [json_name = "cpu_usage_usec", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 cpu.stat usage_usec；缺少该文件或字段时省略\"}"];
+  optional int64 pids_peak = 5 [json_name = "pids_peak", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 pids.peak；内核不支持时省略\"}"];
+  optional bool pids_limit_hit = 6 [json_name = "pids_limit_hit", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 pids.events 的 max 是否增加；仅作为进程上限失败归因证据\"}"];
+  optional int64 disk_used_bytes = 7 [json_name = "disk_used_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt 已挂载 workspace 与可选 scoring tmpfs 的 statvfs 已分配字节数之和；不含宿主目录和容器镜像\"}"];
+  optional int64 disk_quota_bytes = 8 [json_name = "disk_quota_bytes", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt 已挂载 workspace 与可选 scoring tmpfs 的 statvfs 容量之和\"}"];
+  optional bool disk_quota_hit = 9 [json_name = "disk_quota_hit", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】statvfs 显示 attempt 的 workspace 或 scoring tmpfs 已无可分配块；仅作为磁盘配额失败归因证据\"}"];
 }
 
 message WorkerRegistration {
@@ -106,6 +156,12 @@ message WorkerRegistration {
 
 }
 
+message AvailableResources {
+  option (message_rule) = "{\"description\":\"【功能：Worker 负载与健康状态上报】Worker 可信可用资源信号；只填已能按注册容量范围测量的维度，缺省维度表示未知\",\"additionalProperties\":false}";
+  optional int64 memory_bytes = 1 [json_name = "memory_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 负载与健康状态上报】任务 cgroup memory.max 减 memory.current；仅在 memory.max 与注册容量一致时上报\"}"];
+  optional int64 disk_bytes = 2 [json_name = "disk_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 负载与健康状态上报】当前可用 workspace 磁盘预算；仅在能够覆盖全部活动 attempt 挂载并与注册容量对齐时上报\"}"];
+}
+
 message Heartbeat {
   option (message_rule) = "{\"description\":\"【功能：Worker 负载与健康状态上报】控制面健康与容量快照\",\"additionalProperties\":false}";
   optional string worker_id = 1 [json_name = "worker_id", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 负载与健康状态上报】不透明身份标识；不得用其他实体的 ID 代填\",\"minLength\":1,\"maxLength\":256}"];
@@ -117,6 +173,7 @@ message Heartbeat {
   reserved "ready_images";
   optional bytes ready_preparations = 7 [(json_value) = true, json_name = "ready_preparations", (field_rule) = "{\"description\":\"【功能：Worker 负载与健康状态上报】Worker 填写当前已准备运行资源的不透明标识；Server 只与 preparation_key 比较用于同负载排序；未知或过期不会免除执行前检查\",\"type\":\"array\",\"maxItems\":512,\"uniqueItems\":true,\"items\":{\"type\":\"string\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}}"];
   optional bool preparation_ready = 8 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】preparation_ready\"}"];
+  optional AvailableResources available_resources = 9 [json_name = "available_resources", (field_rule) = "{\"description\":\"【功能：Worker 负载与健康状态上报】Worker 按注册资源容量范围上报可核验的资源余量；每个维度独立可选，未知时省略，Server 仅对可信 memory/disk 信号执行 clamp\"}"];
 
 }
 
@@ -131,6 +188,82 @@ message ResultReport {
   option (message_rule) = "{\"description\":\"【功能：Worker 向 Server 上报结果】Worker 重传结果；Server 按 attempt+lease 去重和排除旧结果\",\"additionalProperties\":false}";
   optional Lease lease = 1 [json_name = "lease", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 向 Server 上报结果】Worker 原样带回派发租约；Server 验证后才接受对应 attempt 的结果\"}"];
   optional EpisodeResult result = 2 [json_name = "result", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 向 Server 上报结果】Worker 填写完整 EpisodeResult；Server 持久化并发布给结果读取接口\"}"];
+}
+
+message InstanceRequest {
+  option (message_rule) = "{\"description\":\"【功能：实例交互】按 episode 查询或关闭实例\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [json_name = "episode_id", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例交互】episode 身份\"}"];
+  optional int64 attempt_id = 2 [json_name = "attempt_id", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：实例交互】attempt 身份\"}"];
+}
+message InstanceQuery {
+  option (message_rule) = "{\"description\":\"【功能：实例交互】上游按 episode 查询实例\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [json_name = "episode_id", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例交互】episode 身份\"}"];
+}
+message InstanceOperationQuery {
+  option (message_rule) = "{\"description\":\"【功能：实例交互】上游按 episode 查询 operation\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [json_name = "episode_id", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例交互】episode 身份\"}"];
+  optional string operation_id = 2 [json_name = "operation_id", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例交互】operation 身份\"}"];
+}
+
+message InstanceOperationRequest {
+  option (message_rule) = "{\"description\":\"【功能：实例交互】查询一个幂等 operation\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [json_name = "episode_id", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例交互】episode 身份\"}"];
+  optional string operation_id = 2 [json_name = "operation_id", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例交互】operation 身份\"}"];
+  optional int64 attempt_id = 3 [json_name = "attempt_id", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：实例交互】attempt 身份\"}"];
+}
+
+message InstanceInteractionRequest {
+  option (message_rule) = "{\"description\":\"【功能：实例交互】Server 按当前 attempt/lease 转发到 owning Worker\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [json_name = "episode_id", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例交互】episode 身份\"}" ];
+  optional int64 attempt_id = 2 [json_name = "attempt_id", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：实例交互】attempt 身份\"}" ];
+  optional Lease lease = 3 [json_name = "lease", (required) = true, (field_rule) = "{\"description\":\"【功能：实例交互】当前派发租约\"}"];
+  optional string operation_id = 4 [json_name = "operation_id", (required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：实例交互】幂等操作身份\"}" ];
+  optional string kind = 5 [json_name = "kind", (required) = true, (field_rule) = "{\"enum\":[\"health\",\"exec\",\"upload\",\"download\",\"download_dir\"],\"description\":\"【功能：实例交互】操作类型\"}" ];
+  optional bytes payload = 6 [json_name = "payload", (json_value) = true, (required) = true, (field_rule) = "{\"description\":\"【功能：实例交互】受限操作载荷\"}"];
+}
+
+message InstanceInteractionQuery {
+  option (message_rule) = "{\"description\":\"【功能：实例交互】上游请求；Server 内部绑定当前 attempt/lease\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [json_name = "episode_id", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例交互】episode 身份\"}"];
+  optional string operation_id = 2 [json_name = "operation_id", (required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：实例交互】幂等操作身份\"}"];
+  optional string kind = 3 [json_name = "kind", (required) = true, (field_rule) = "{\"enum\":[\"health\",\"exec\",\"upload\",\"download\",\"download_dir\"],\"description\":\"【功能：实例交互】操作类型\"}"];
+  optional bytes payload = 4 [json_name = "payload", (json_value) = true, (required) = true, (field_rule) = "{\"description\":\"【功能：实例交互】受限操作载荷\"}"];
+}
+
+message InstanceCloseRequest {
+  option (message_rule) = "{\"description\":\"【功能：实例交互】Worker 关闭当前 attempt 的远端实例\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [json_name = "episode_id", (required) = true, (field_rule) = "{\"description\":\"【功能：实例交互】episode 身份\"}"];
+  optional int64 attempt_id = 2 [json_name = "attempt_id", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：实例交互】attempt 身份\"}" ];
+  optional Lease lease = 3 [json_name = "lease", (required) = true, (field_rule) = "{\"description\":\"【功能：实例交互】当前派发租约\"}"];
+}
+
+message InstanceCloseQuery {
+  option (message_rule) = "{\"description\":\"【功能：实例交互】上游关闭请求；Server 内部绑定当前 attempt/lease\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [json_name = "episode_id", (required) = true, (field_rule) = "{\"description\":\"【功能：实例交互】episode 身份\"}"];
+}
+
+message InstanceInteractionResponse {
+  option (message_rule) = "{\"description\":\"【功能：实例交互】受限交互响应\",\"additionalProperties\":false}";
+  optional string operation_id = 1 [json_name = "operation_id", (required) = true, (field_rule) = "{\"description\":\"【功能：实例交互】幂等操作身份\"}"];
+  optional string state = 2 [json_name = "state", (required) = true, (field_rule) = "{\"enum\":[\"completed\",\"known_error\",\"unknown\"],\"description\":\"【功能：实例交互】操作状态\"}" ];
+  optional bytes payload = 3 [json_name = "payload", (json_value) = true, (field_rule) = "{\"description\":\"【功能：实例交互】受限操作结果\"}"];
+  optional string error = 4 [json_name = "error", (field_rule) = "{\"description\":\"【功能：实例交互】脱敏错误摘要\"}"];
+}
+
+message InstanceState {
+  option (message_rule) = "{\"description\":\"【功能：实例交互】Worker 持久化的实例状态投影\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [json_name = "episode_id", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例交互】episode 身份\"}"];
+  optional string state = 2 [json_name = "state", (required) = true, (field_rule) = "{\"enum\":[\"pending\",\"ready\",\"error\",\"closing\",\"closed\",\"unknown\"],\"description\":\"【功能：实例交互】实例状态\"}"];
+  optional string error = 3 [json_name = "error", (field_rule) = "{\"description\":\"【功能：实例交互】脱敏错误摘要\"}"];
+  optional int64 updated_at_ms = 4 [json_name = "updated_at_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：实例交互】状态更新时间\"}"];
+}
+
+message InstanceOperation {
+  option (message_rule) = "{\"description\":\"【功能：实例交互】Worker 持久化的 operation 投影\",\"additionalProperties\":false}";
+  optional string operation_id = 1 [json_name = "operation_id", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：实例交互】operation 身份\"}"];
+  optional string state = 2 [json_name = "state", (required) = true, (field_rule) = "{\"enum\":[\"in_progress\",\"completed\",\"known_error\",\"unknown\"],\"description\":\"【功能：实例交互】operation 状态\"}"];
+  optional bytes response = 3 [json_name = "response", (json_value) = true, (field_rule) = "{\"description\":\"【功能：实例交互】受限响应\"}"];
+  optional int64 updated_at_ms = 4 [json_name = "updated_at_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：实例交互】operation 更新时间\"}"];
 }
 
 message CursorRequest {

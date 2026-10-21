@@ -32,11 +32,20 @@ pub fn preparation() -> Arc<PrewarmManager> {
         "process_profiles":{"native":{
             "rootfs":"/", "bubblewrap":std::env::current_exe().unwrap(), "cgroup_parent":"/"
         }}
-    })).unwrap();
-    settings.dataset_selections.push(serde_json::from_value(selection).unwrap());
-    let manager = Arc::new(PrewarmManager::new(
-        settings, &datasets, &[package], &["backends/process".into()]
-    ).unwrap());
+    }))
+    .unwrap();
+    settings
+        .dataset_selections
+        .push(serde_json::from_value(selection).unwrap());
+    let manager = Arc::new(
+        PrewarmManager::new(
+            settings,
+            &datasets,
+            &[package],
+            &["backends/process".into()],
+        )
+        .unwrap(),
+    );
     manager
         .prepare(&std::sync::atomic::AtomicBool::new(false))
         .unwrap();

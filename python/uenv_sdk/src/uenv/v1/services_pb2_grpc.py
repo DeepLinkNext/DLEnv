@@ -85,6 +85,36 @@ class EpisodeServiceStub(object):
                 request_serializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
                 response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
                 _registered_method=True)
+        self.PauseEpisode = channel.unary_unary(
+                '/uenv.v1.EpisodeService/PauseEpisode',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
+                _registered_method=True)
+        self.ResumeEpisode = channel.unary_unary(
+                '/uenv.v1.EpisodeService/ResumeEpisode',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
+                _registered_method=True)
+        self.GetInstanceState = channel.unary_unary(
+                '/uenv.v1.EpisodeService/GetInstanceState',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.InstanceQuery.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceState.FromString,
+                _registered_method=True)
+        self.GetInstanceOperation = channel.unary_unary(
+                '/uenv.v1.EpisodeService/GetInstanceOperation',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.InstanceOperationQuery.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceOperation.FromString,
+                _registered_method=True)
+        self.InstanceInteraction = channel.unary_unary(
+                '/uenv.v1.EpisodeService/InstanceInteraction',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.InstanceInteractionQuery.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceInteractionResponse.FromString,
+                _registered_method=True)
+        self.CloseInstance = channel.unary_unary(
+                '/uenv.v1.EpisodeService/CloseInstance',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.InstanceCloseQuery.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
+                _registered_method=True)
 
 
 class EpisodeServiceServicer(object):
@@ -156,6 +186,44 @@ class EpisodeServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def PauseEpisode(self, request, context):
+        """请求一个已派发 episode 在下一个安全边界提交检查点并暂停；不等同于取消，暂停后可续跑。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ResumeEpisode(self, request, context):
+        """把一个已暂停 episode 重新排队，由 Server 生成携带检查点的续跑 attempt；从未暂停的 episode 不得调用。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetInstanceState(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetInstanceOperation(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def InstanceInteraction(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CloseInstance(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_EpisodeServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -202,6 +270,36 @@ def add_EpisodeServiceServicer_to_server(servicer, server):
             'CancelEpisode': grpc.unary_unary_rpc_method_handler(
                     servicer.CancelEpisode,
                     request_deserializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
+            ),
+            'PauseEpisode': grpc.unary_unary_rpc_method_handler(
+                    servicer.PauseEpisode,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
+            ),
+            'ResumeEpisode': grpc.unary_unary_rpc_method_handler(
+                    servicer.ResumeEpisode,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
+            ),
+            'GetInstanceState': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetInstanceState,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceQuery.FromString,
+                    response_serializer=uenv_dot_v1_dot_execution__pb2.InstanceState.SerializeToString,
+            ),
+            'GetInstanceOperation': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetInstanceOperation,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceOperationQuery.FromString,
+                    response_serializer=uenv_dot_v1_dot_execution__pb2.InstanceOperation.SerializeToString,
+            ),
+            'InstanceInteraction': grpc.unary_unary_rpc_method_handler(
+                    servicer.InstanceInteraction,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceInteractionQuery.FromString,
+                    response_serializer=uenv_dot_v1_dot_execution__pb2.InstanceInteractionResponse.SerializeToString,
+            ),
+            'CloseInstance': grpc.unary_unary_rpc_method_handler(
+                    servicer.CloseInstance,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceCloseQuery.FromString,
                     response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
             ),
     }
@@ -461,6 +559,168 @@ class EpisodeService(object):
             metadata,
             _registered_method=True)
 
+    @staticmethod
+    def PauseEpisode(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.EpisodeService/PauseEpisode',
+            uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+            uenv_dot_v1_dot_common__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ResumeEpisode(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.EpisodeService/ResumeEpisode',
+            uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+            uenv_dot_v1_dot_common__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetInstanceState(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.EpisodeService/GetInstanceState',
+            uenv_dot_v1_dot_execution__pb2.InstanceQuery.SerializeToString,
+            uenv_dot_v1_dot_execution__pb2.InstanceState.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetInstanceOperation(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.EpisodeService/GetInstanceOperation',
+            uenv_dot_v1_dot_execution__pb2.InstanceOperationQuery.SerializeToString,
+            uenv_dot_v1_dot_execution__pb2.InstanceOperation.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def InstanceInteraction(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.EpisodeService/InstanceInteraction',
+            uenv_dot_v1_dot_execution__pb2.InstanceInteractionQuery.SerializeToString,
+            uenv_dot_v1_dot_execution__pb2.InstanceInteractionResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CloseInstance(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.EpisodeService/CloseInstance',
+            uenv_dot_v1_dot_execution__pb2.InstanceCloseQuery.SerializeToString,
+            uenv_dot_v1_dot_common__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
 
 class ControlPlaneServiceStub(object):
     """Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
@@ -502,6 +762,26 @@ class ControlPlaneServiceStub(object):
         self.ConfirmCleanup = channel.unary_unary(
                 '/uenv.v1.ControlPlaneService/ConfirmCleanup',
                 request_serializer=uenv_dot_v1_dot_services__pb2.CleanupConfirmation.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
+                _registered_method=True)
+        self.ReportInstanceState = channel.unary_unary(
+                '/uenv.v1.ControlPlaneService/ReportInstanceState',
+                request_serializer=uenv_dot_v1_dot_services__pb2.InstanceStateReport.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
+                _registered_method=True)
+        self.ReportInstanceOperation = channel.unary_unary(
+                '/uenv.v1.ControlPlaneService/ReportInstanceOperation',
+                request_serializer=uenv_dot_v1_dot_services__pb2.InstanceOperationReport.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
+                _registered_method=True)
+        self.AcquireModelPermit = channel.unary_unary(
+                '/uenv.v1.ControlPlaneService/AcquireModelPermit',
+                request_serializer=uenv_dot_v1_dot_services__pb2.ModelPermitRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_services__pb2.ModelPermitResponse.FromString,
+                _registered_method=True)
+        self.ReleaseModelPermit = channel.unary_unary(
+                '/uenv.v1.ControlPlaneService/ReleaseModelPermit',
+                request_serializer=uenv_dot_v1_dot_services__pb2.ModelPermitRelease.SerializeToString,
                 response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
                 _registered_method=True)
 
@@ -554,6 +834,32 @@ class ControlPlaneServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ReportInstanceState(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ReportInstanceOperation(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def AcquireModelPermit(self, request, context):
+        """Worker 在每次模型生成 HTTP 请求前申请共享服务池 permit。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ReleaseModelPermit(self, request, context):
+        """已确认结束的请求归还 permit；结果未知时省略 release，由租约到期回收。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ControlPlaneServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -585,6 +891,26 @@ def add_ControlPlaneServiceServicer_to_server(servicer, server):
             'ConfirmCleanup': grpc.unary_unary_rpc_method_handler(
                     servicer.ConfirmCleanup,
                     request_deserializer=uenv_dot_v1_dot_services__pb2.CleanupConfirmation.FromString,
+                    response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
+            ),
+            'ReportInstanceState': grpc.unary_unary_rpc_method_handler(
+                    servicer.ReportInstanceState,
+                    request_deserializer=uenv_dot_v1_dot_services__pb2.InstanceStateReport.FromString,
+                    response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
+            ),
+            'ReportInstanceOperation': grpc.unary_unary_rpc_method_handler(
+                    servicer.ReportInstanceOperation,
+                    request_deserializer=uenv_dot_v1_dot_services__pb2.InstanceOperationReport.FromString,
+                    response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
+            ),
+            'AcquireModelPermit': grpc.unary_unary_rpc_method_handler(
+                    servicer.AcquireModelPermit,
+                    request_deserializer=uenv_dot_v1_dot_services__pb2.ModelPermitRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_services__pb2.ModelPermitResponse.SerializeToString,
+            ),
+            'ReleaseModelPermit': grpc.unary_unary_rpc_method_handler(
+                    servicer.ReleaseModelPermit,
+                    request_deserializer=uenv_dot_v1_dot_services__pb2.ModelPermitRelease.FromString,
                     response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
             ),
     }
@@ -763,6 +1089,114 @@ class ControlPlaneService(object):
             metadata,
             _registered_method=True)
 
+    @staticmethod
+    def ReportInstanceState(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.ControlPlaneService/ReportInstanceState',
+            uenv_dot_v1_dot_services__pb2.InstanceStateReport.SerializeToString,
+            uenv_dot_v1_dot_common__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ReportInstanceOperation(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.ControlPlaneService/ReportInstanceOperation',
+            uenv_dot_v1_dot_services__pb2.InstanceOperationReport.SerializeToString,
+            uenv_dot_v1_dot_common__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def AcquireModelPermit(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.ControlPlaneService/AcquireModelPermit',
+            uenv_dot_v1_dot_services__pb2.ModelPermitRequest.SerializeToString,
+            uenv_dot_v1_dot_services__pb2.ModelPermitResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ReleaseModelPermit(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.ControlPlaneService/ReleaseModelPermit',
+            uenv_dot_v1_dot_services__pb2.ModelPermitRelease.SerializeToString,
+            uenv_dot_v1_dot_common__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
 
 class WorkerServiceStub(object):
     """Server 调用的 Worker 控制面。任务派发、撤回、取消和缩容排空都经过这里。
@@ -792,6 +1226,31 @@ class WorkerServiceStub(object):
         self.CancelEpisode = channel.unary_unary(
                 '/uenv.v1.WorkerService/CancelEpisode',
                 request_serializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
+                _registered_method=True)
+        self.PauseEpisode = channel.unary_unary(
+                '/uenv.v1.WorkerService/PauseEpisode',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
+                _registered_method=True)
+        self.GetInstanceState = channel.unary_unary(
+                '/uenv.v1.WorkerService/GetInstanceState',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.InstanceRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceState.FromString,
+                _registered_method=True)
+        self.GetInstanceOperation = channel.unary_unary(
+                '/uenv.v1.WorkerService/GetInstanceOperation',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.InstanceOperationRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceOperation.FromString,
+                _registered_method=True)
+        self.ProxyInstanceInteraction = channel.unary_unary(
+                '/uenv.v1.WorkerService/ProxyInstanceInteraction',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.InstanceInteractionRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceInteractionResponse.FromString,
+                _registered_method=True)
+        self.CloseInstance = channel.unary_unary(
+                '/uenv.v1.WorkerService/CloseInstance',
+                request_serializer=uenv_dot_v1_dot_execution__pb2.InstanceCloseRequest.SerializeToString,
                 response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
                 _registered_method=True)
 
@@ -828,6 +1287,37 @@ class WorkerServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def PauseEpisode(self, request, context):
+        """Server 要求 Worker 在下一个安全边界为该 episode 提交检查点并暂停；Worker 以 paused 结果上报后才确认。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetInstanceState(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetInstanceOperation(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ProxyInstanceInteraction(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CloseInstance(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_WorkerServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -849,6 +1339,31 @@ def add_WorkerServiceServicer_to_server(servicer, server):
             'CancelEpisode': grpc.unary_unary_rpc_method_handler(
                     servicer.CancelEpisode,
                     request_deserializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
+            ),
+            'PauseEpisode': grpc.unary_unary_rpc_method_handler(
+                    servicer.PauseEpisode,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
+            ),
+            'GetInstanceState': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetInstanceState,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_execution__pb2.InstanceState.SerializeToString,
+            ),
+            'GetInstanceOperation': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetInstanceOperation,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceOperationRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_execution__pb2.InstanceOperation.SerializeToString,
+            ),
+            'ProxyInstanceInteraction': grpc.unary_unary_rpc_method_handler(
+                    servicer.ProxyInstanceInteraction,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceInteractionRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_execution__pb2.InstanceInteractionResponse.SerializeToString,
+            ),
+            'CloseInstance': grpc.unary_unary_rpc_method_handler(
+                    servicer.CloseInstance,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.InstanceCloseRequest.FromString,
                     response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
             ),
     }
@@ -960,6 +1475,141 @@ class WorkerService(object):
             target,
             '/uenv.v1.WorkerService/CancelEpisode',
             uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+            uenv_dot_v1_dot_common__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PauseEpisode(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.WorkerService/PauseEpisode',
+            uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+            uenv_dot_v1_dot_common__pb2.Ack.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetInstanceState(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.WorkerService/GetInstanceState',
+            uenv_dot_v1_dot_execution__pb2.InstanceRequest.SerializeToString,
+            uenv_dot_v1_dot_execution__pb2.InstanceState.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetInstanceOperation(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.WorkerService/GetInstanceOperation',
+            uenv_dot_v1_dot_execution__pb2.InstanceOperationRequest.SerializeToString,
+            uenv_dot_v1_dot_execution__pb2.InstanceOperation.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ProxyInstanceInteraction(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.WorkerService/ProxyInstanceInteraction',
+            uenv_dot_v1_dot_execution__pb2.InstanceInteractionRequest.SerializeToString,
+            uenv_dot_v1_dot_execution__pb2.InstanceInteractionResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CloseInstance(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.WorkerService/CloseInstance',
+            uenv_dot_v1_dot_execution__pb2.InstanceCloseRequest.SerializeToString,
             uenv_dot_v1_dot_common__pb2.Ack.FromString,
             options,
             channel_credentials,

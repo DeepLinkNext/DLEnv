@@ -220,6 +220,26 @@ fn full_validation_rejects_nested_wrong_types_and_unknown_business_fields() {
 }
 
 #[test]
+fn resource_sample_contract_accepts_only_positive_memory_peaks() {
+    let schema = schema();
+    schema
+        .validate(
+            "ResourceSample",
+            &json!({"duration_ms":20,"memory_peak_bytes":4096,"oom_killed":false}),
+        )
+        .unwrap();
+    assert!(
+        schema
+            .validate(
+                "ResourceSample",
+                &json!({"duration_ms":20,"memory_peak_bytes":0,"oom_killed":false})
+            )
+            .is_err()
+    );
+    assert!(schema.validate("ResourceSample", &json!({"duration_ms":20,"memory_peak_bytes":4096,"oom_killed":false,"profile_key":"untrusted"})).is_err());
+}
+
+#[test]
 fn result_identity_checks_dataset_scope_and_separate_executions() {
     let schema = schema();
     let plan = fixture("execution_plan");
@@ -310,6 +330,187 @@ fn result_transaction_uses_stored_retry_and_fences_delayed_first_attempt() {
     assert!(server.accept_result(&changed, &schema, now + 9000).is_err());
     assert!(server.is_report_accepted(&changed).is_err());
     assert!(server.results(run).unwrap().is_empty());
+}
+
+#[test]
+fn model_permits_enforce_a_shared_hard_cap_and_survive_repository_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("model-permits.db");
+    let schema = schema();
+    let batch = fixture("batch_request");
+    let mut plan = fixture("execution_plan");
+    plan["model"]["model_service_id"] = json!("shared-models");
+    plan = uenv_common::validation::seal_plan(&plan).unwrap();
+    let episode_id = plan["episode_id"].as_str().unwrap().to_owned();
+    let mut repository = EpisodeRepository::open(&path, 10).unwrap();
+    repository
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 10_000;
+    let dispatch = repository
+        .dispatch(&episode_id, &worker, 1, now, 5_000)
+        .unwrap();
+    let request = |request_id: &str| {
+        json!({
+            "service_id":"shared-models", "episode_id":episode_id, "attempt_id":1,
+            "lease":dispatch["lease"], "request_id":request_id, "request_timeout_ms":1_000
+        })
+    };
+    let mut exceeds_lease = request("too-long");
+    exceeds_lease["request_timeout_ms"] = json!(5_001);
+    assert_eq!(
+        repository
+            .acquire_model_permit("w1", &exceeds_lease, 4, now)
+            .unwrap_err()
+            .code,
+        "MODEL_REQUEST_TIMEOUT_EXCEEDS_LEASE"
+    );
+
+    // Separate SQLite connections race for one slot; the IMMEDIATE transaction
+    // must admit exactly one request across both connections.
+    let requests = [request("generation-a"), request("generation-b")];
+    let results = std::thread::scope(|scope| {
+        requests
+            .iter()
+            .map(|value| {
+                let path = path.clone();
+                let value = value.clone();
+                scope.spawn(move || {
+                    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+                    repo.acquire_model_permit("w1", &value, 4, now).unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|join| join.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| result["granted"] == true)
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| result["granted"] == false)
+            .count(),
+        1
+    );
+    let granted_request = if results[0]["granted"] == true {
+        &requests[0]
+    } else {
+        &requests[1]
+    };
+    let repeated = repository
+        .acquire_model_permit("w1", granted_request, 4, now + 1)
+        .unwrap();
+    assert_eq!(repeated["granted"], true);
+    assert_eq!(
+        repeated["permit_id"],
+        results
+            .iter()
+            .find(|value| value["granted"] == true)
+            .unwrap()["permit_id"]
+    );
+    assert_eq!(
+        repository
+            .acquire_model_permit("other-worker", granted_request, 4, now + 2)
+            .unwrap_err()
+            .code,
+        "MODEL_PERMIT_OWNERSHIP_MISMATCH"
+    );
+    drop(repository);
+
+    let mut reopened = EpisodeRepository::open(&path, 10).unwrap();
+    let denied = reopened
+        .acquire_model_permit("w1", &request("generation-c"), 4, now + 3)
+        .unwrap();
+    assert_eq!(denied["granted"], false);
+    let release = json!({
+        "service_id":"shared-models", "episode_id":episode_id, "attempt_id":1,
+        "lease":dispatch["lease"], "request_id":granted_request["request_id"],
+        "permit_id":repeated["permit_id"], "outcome":"known_rejected",
+        "capacity_signal":"rate_limited", "retry_after_ms":1_000
+    });
+    assert!(
+        reopened
+            .release_model_permit("w1", &release, 4, now + 4)
+            .unwrap()
+    );
+    assert!(
+        !reopened
+            .release_model_permit("w1", &release, 4, now + 5)
+            .unwrap()
+    );
+    let cooling = reopened
+        .acquire_model_permit("w1", &request("generation-c"), 4, now + 6)
+        .unwrap();
+    assert_eq!(cooling["granted"], false);
+    assert!(cooling["retry_after_ms"].as_u64().unwrap() >= 998);
+    let release_for = |value: &Value, permit_id: &Value| {
+        json!({
+            "service_id":"shared-models", "episode_id":episode_id, "attempt_id":1,
+            "lease":dispatch["lease"], "request_id":value["request_id"],
+            "permit_id":permit_id, "outcome":"completed"
+        })
+    };
+    let first_after_cooldown = request("generation-c");
+    let mut granted = reopened
+        .acquire_model_permit("w1", &first_after_cooldown, 4, now + 1_005)
+        .unwrap();
+    assert_eq!(granted["granted"], true);
+    reopened
+        .release_model_permit(
+            "w1",
+            &release_for(&first_after_cooldown, &granted["permit_id"]),
+            4,
+            now + 1_006,
+        )
+        .unwrap();
+    for index in 0..9 {
+        let value = request(&format!("healthy-{index}"));
+        granted = reopened
+            .acquire_model_permit("w1", &value, 4, now + 1_010 + index * 2)
+            .unwrap();
+        assert_eq!(granted["granted"], true);
+        reopened
+            .release_model_permit(
+                "w1",
+                &release_for(&value, &granted["permit_id"]),
+                4,
+                now + 1_011 + index * 2,
+            )
+            .unwrap();
+    }
+    let parallel_a = request("parallel-a");
+    let parallel_b = request("parallel-b");
+    let first_parallel = reopened
+        .acquire_model_permit("w1", &parallel_a, 4, now + 1_100)
+        .unwrap();
+    let second_parallel = reopened
+        .acquire_model_permit("w1", &parallel_b, 4, now + 1_100)
+        .unwrap();
+    assert_eq!(first_parallel["granted"], true);
+    assert_eq!(second_parallel["granted"], true);
+    let reduced = json!({
+        "service_id":"shared-models", "episode_id":episode_id, "attempt_id":1,
+        "lease":dispatch["lease"], "request_id":parallel_a["request_id"],
+        "permit_id":first_parallel["permit_id"], "outcome":"known_rejected",
+        "capacity_signal":"rate_limited", "retry_after_ms":10
+    });
+    reopened
+        .release_model_permit("w1", &reduced, 4, now + 1_101)
+        .unwrap();
+    assert_eq!(
+        reopened
+            .acquire_model_permit("w1", &request("after-reduction"), 4, now + 1_102)
+            .unwrap()["granted"],
+        false
+    );
 }
 
 #[test]
@@ -616,4 +817,114 @@ fn run_spec_reads_original_configuration_and_survives_reopen() {
         server.run_spec("missing").unwrap_err().code,
         "RUN_NOT_FOUND"
     );
+}
+
+#[test]
+fn paused_result_parks_episode_and_resume_requeues_with_checkpoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let batch = fixture("batch_request");
+    let plan = fixture("execution_plan");
+    let id = plan["episode_id"].as_str().unwrap();
+    let run = plan["run_id"].as_str().unwrap();
+    let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
+    server
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
+
+    // Pause is only meaningful for a running episode.
+    assert_eq!(
+        server
+            .pause_episode(&json!({"request_id":"p0","episode_id":id}), now)
+            .unwrap_err()
+            .code,
+        "EPISODE_NOT_RUNNING"
+    );
+
+    let first = server.dispatch(id, &worker, 1, now, 5000).unwrap();
+    server
+        .pause_episode(&json!({"request_id":"p1","episode_id":id}), now)
+        .unwrap();
+    // Repeating the request is a no-op.
+    server
+        .pause_episode(&json!({"request_id":"p2","episode_id":id}), now)
+        .unwrap();
+
+    let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
+    let trace = files.put_json(&json!({"fixture":"paused"})).unwrap();
+    let state = json!({"version":1,"episode_id":id,"epoch":"e:a1","plan_digest":format!("sha256:{}", "a".repeat(64)),"next_operation_seq":1});
+    let state_ref = files.put_json(&state).unwrap();
+    let manifest = json!({
+        "checkpoint_id": "c1", "episode_id": id, "epoch": "e:a1", "generation": 1,
+        "attempt_id": 1, "state_ref": state_ref, "plan_digest": format!("sha256:{}", "a".repeat(64)),
+        "next_operation_seq": 1, "created_at_ms": now,
+    });
+    let result = json!({"run_id":run,"episode_id":id,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"attempt_id":1,"execution_status":"paused","cleanup_status":"completed","trajectory_ref":trace,"started_at_ms":now,"finished_at_ms":now+1,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":1},"checkpoint":manifest});
+    let report = json!({"lease":first["lease"],"result":result});
+    server.accept_result(&report, &schema, now + 2).unwrap();
+
+    // Paused is not terminal: no result is published, the episode parks.
+    assert_eq!(
+        server.statuses(run).unwrap(),
+        vec![(id.to_string(), "paused".to_string())]
+    );
+    assert!(server.results(run).unwrap().is_empty());
+    assert_eq!(server.paused_checkpoint(id).unwrap(), manifest);
+
+    // Resume requeues with the checkpoint embedded in the next plan; it is
+    // not charged as a failure retry and keeps the original deadline.
+    server.resume_episode(id, &state, &schema, now + 3).unwrap();
+    assert_eq!(
+        server.statuses(run).unwrap(),
+        vec![(id.to_string(), "resuming".to_string())]
+    );
+    assert!(server.queued(now + 3, 10).unwrap().contains(&id.to_string()));
+    let second = server.dispatch(id, &worker, 1, now + 4, 5000).unwrap();
+    assert_eq!(second["plan"]["attempt_id"], 2);
+    assert_eq!(second["plan"]["deadline_at_ms"], plan["deadline_at_ms"]);
+    assert_eq!(second["plan"]["checkpoint_resume"]["manifest"], manifest);
+    assert_eq!(second["plan"]["checkpoint_resume"]["state"], state);
+}
+
+#[test]
+fn cancelling_a_paused_episode_is_terminal_and_drops_the_checkpoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let batch = fixture("batch_request");
+    let plan = fixture("execution_plan");
+    let id = plan["episode_id"].as_str().unwrap();
+    let run = plan["run_id"].as_str().unwrap();
+    let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
+    server
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let first = server.dispatch(id, &worker, 1, now, 5000).unwrap();
+    let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
+    let trace = files.put_json(&json!({"fixture":"paused"})).unwrap();
+    let state_ref = files
+        .put_json(&json!({"version":1,"episode_id":id}))
+        .unwrap();
+    let manifest = json!({
+        "checkpoint_id": "c1", "episode_id": id, "epoch": "e:a1", "generation": 1,
+        "attempt_id": 1, "state_ref": state_ref, "plan_digest": format!("sha256:{}", "a".repeat(64)),
+        "next_operation_seq": 1, "created_at_ms": now,
+    });
+    let result = json!({"run_id":run,"episode_id":id,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"attempt_id":1,"execution_status":"paused","cleanup_status":"completed","trajectory_ref":trace,"started_at_ms":now,"finished_at_ms":now+1,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":1},"checkpoint":manifest});
+    server
+        .accept_result(&json!({"lease":first["lease"],"result":result}), &schema, now + 2)
+        .unwrap();
+    server
+        .cancel_episode(&json!({"request_id":"c1","episode_id":id}), now + 3)
+        .unwrap();
+    assert_eq!(
+        server.statuses(run).unwrap(),
+        vec![(id.to_string(), "cancelled".to_string())]
+    );
+    assert_eq!(server.results(run).unwrap().len(), 1);
+    // The checkpoint is gone: resume is no longer possible.
+    assert_eq!(server.paused_checkpoint(id).unwrap_err().code, "EPISODE_NOT_PAUSED");
 }

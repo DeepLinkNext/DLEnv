@@ -26,6 +26,7 @@ pub struct EpisodeApplication {
     datasets: uenv_common::dataset_catalog::DatasetCatalog,
     metadata_cache: MetadataCache,
     profiles: BTreeMap<(String, String), AgentToolProfile>,
+    model_services: crate::domain::model_service::ModelServiceCatalog,
     pub(crate) repository: SharedEpisodeRepository,
     pub changed: Arc<tokio::sync::Notify>,
     pub(crate) files: PathBuf,
@@ -57,6 +58,7 @@ impl EpisodeApplication {
             catalog,
             datasets,
             profiles: indexed,
+            model_services: Default::default(),
             repository: Arc::new(Mutex::new(Box::new(repository))),
             changed: Arc::new(tokio::sync::Notify::new()),
             files,
@@ -67,13 +69,51 @@ impl EpisodeApplication {
         self.metadata_cache = MetadataCache::default();
         self
     }
-    pub fn dispatch_schema(&self, commands: &[(Value, bool)]) -> Result<ContractSchema> {
+    pub fn with_model_services(
+        mut self,
+        pools: Vec<crate::domain::model_service::ModelServicePool>,
+    ) -> Result<Self> {
+        self.model_services = crate::domain::model_service::ModelServiceCatalog::new(pools)?;
+        Ok(self)
+    }
+    pub fn acquire_model_permit(
+        &self,
+        worker_id: &str,
+        request: &Value,
+        now: u64,
+    ) -> Result<Value> {
+        self.schema.validate("ModelPermitRequest", request)?;
+        let service_id = string(request, "service_id")?;
+        let hard_limit = self
+            .model_services
+            .get(service_id)
+            .and_then(crate::domain::model_service::ModelServicePool::hard_limit)
+            .ok_or_else(|| ControlError::new("MODEL_SERVICE_POOL_UNKNOWN"))?;
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .acquire_model_permit(worker_id, request, hard_limit, now)
+    }
+    pub fn release_model_permit(&self, worker_id: &str, request: &Value, now: u64) -> Result<()> {
+        self.schema.validate("ModelPermitRelease", request)?;
+        let hard_limit = self
+            .model_services
+            .get(string(request, "service_id")?)
+            .and_then(crate::domain::model_service::ModelServicePool::hard_limit)
+            .ok_or_else(|| ControlError::new("MODEL_SERVICE_POOL_UNKNOWN"))?;
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .release_model_permit(worker_id, request, hard_limit, now)?;
+        Ok(())
+    }
+    pub fn dispatch_schema(&self, commands: &[(Value, bool, bool)]) -> Result<ContractSchema> {
         let Some(source) = &self.metadata else {
             return Ok((*self.schema).clone());
         };
         let mut schema: Option<ContractSchema> = None;
         let mut seen = std::collections::BTreeSet::new();
-        for (dispatch, _) in commands {
+        for (dispatch, _, _) in commands {
             let plan = &dispatch["plan"];
             let datasets = [plan["task"]["dataset"].clone()];
             // Check every requested digest, but merge each publication set once.
@@ -105,7 +145,7 @@ impl EpisodeApplication {
             )?;
         // Reuse the same pinned metadata as dispatch; never infer schemas from
         // untrusted result contents or hold the database lock during Hub I/O.
-        self.dispatch_schema(&[(dispatch, false)])
+        self.dispatch_schema(&[(dispatch, false, false)])
     }
 
     pub fn existing_input_file(&self, reference: &Value) -> Result<bool> {
@@ -155,7 +195,18 @@ impl EpisodeApplication {
     pub fn submit(&self, batch: &Value, now: u64) -> Result<Value> {
         self.schema.validate_shape("BatchRequest", batch)?;
         self.schema.validate_shape("RunSpec", &batch["run_spec"])?;
-        let selected = if let Some(source) = &self.metadata {
+        // Instance-interaction runs carry no model; model-service mapping
+        // only constrains runs that actually call a model (mirrors the
+        // submission boundary in the public SDK's prepare_run).
+        if batch["run_spec"]["execution_kind"] != "instance_interaction" {
+            self.model_services
+                .validate_model(&batch["run_spec"]["model"])?;
+        }
+        // Instance-interaction episodes have no dataset task to resolve
+        // metadata for; the instance plan branch ignores catalog/datasets.
+        let selected = if batch["run_spec"]["execution_kind"] == "instance_interaction" {
+            None
+        } else if let Some(source) = &self.metadata {
             let mut datasets = BTreeMap::new();
             for episode in batch["episodes"]
                 .as_array()
@@ -195,10 +246,12 @@ impl EpisodeApplication {
             for episode in batch["episodes"].as_array().unwrap() {
                 let mut references = std::collections::BTreeSet::new();
                 uenv_common::references::collect_references(&batch["run_spec"], &mut references);
-                uenv_common::references::collect_references(
-                    &episode["task"]["input"],
-                    &mut references,
-                );
+                if batch["run_spec"]["execution_kind"] != "instance_interaction" {
+                    uenv_common::references::collect_references(
+                        &episode["task"]["input"],
+                        &mut references,
+                    );
+                }
                 if batch["run_spec"]["scoring"]["enabled"] == true
                     && let Some(private) = episode.get("private_data")
                 {
@@ -213,20 +266,26 @@ impl EpisodeApplication {
                 }
             }
         }
-        let agent = &batch["run_spec"]["agent"]["implementation"];
-        let key = (
-            string(agent, "id")?.to_owned(),
-            string(agent, "version")?.to_owned(),
-        );
-        let profile = if let Some(metadata) = &selected {
-            metadata
-                .agent_profiles
-                .iter()
-                .find(|p| p.agent["id"] == key.0 && p.agent["version"] == key.1)
+        let profile = if batch["run_spec"]["execution_kind"] == "instance_interaction" {
+            None
         } else {
-            self.profiles.get(&key)
-        }
-        .ok_or_else(|| ControlError::new("AGENT_PROFILE_NOT_INSTALLED"))?;
+            let agent = &batch["run_spec"]["agent"]["implementation"];
+            let key = (
+                string(agent, "id")?.to_owned(),
+                string(agent, "version")?.to_owned(),
+            );
+            Some(
+                if let Some(metadata) = &selected {
+                    metadata
+                        .agent_profiles
+                        .iter()
+                        .find(|p| p.agent["id"] == key.0 && p.agent["version"] == key.1)
+                } else {
+                    self.profiles.get(&key)
+                }
+                .ok_or_else(|| ControlError::new("AGENT_PROFILE_NOT_INSTALLED"))?,
+            )
+        };
         let resolver = PlanResolver {
             schema: schema,
             catalog,
@@ -255,6 +314,110 @@ impl EpisodeApplication {
         self.changed.notify_one();
         Ok(result)
     }
+
+    pub fn submit_as(&self, batch: &Value, now: u64, principal: &str) -> Result<Value> {
+        let run = &batch["run_spec"];
+        if run["execution_kind"] == "instance_interaction" {
+            let run_id = string(run, "run_id")?;
+            let owner = self
+                .repository
+                .lock()
+                .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+                .run_owner(run_id)?;
+            if let Some(owner) = owner
+                && owner != principal
+            {
+                return Err(ControlError::new("RUN_OWNER_CONFLICT"));
+            }
+        }
+        let receipt = self.submit(batch, now)?;
+        if run["execution_kind"] == "instance_interaction" {
+            self.repository
+                .lock()
+                .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+                .bind_run_owner(string(run, "run_id")?, principal)?;
+        }
+        Ok(receipt)
+    }
+
+    pub fn authorize_run_principal(&self, run_id: &str, principal: &str) -> Result<()> {
+        let run = self
+            .repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .run_spec(run_id)?;
+        if run["execution_kind"] == "instance_interaction" {
+            let owner = self
+                .repository
+                .lock()
+                .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+                .run_owner(run_id)?
+                .ok_or_else(|| ControlError::new("RUN_OWNER_MISSING"))?;
+            if owner != principal {
+                return Err(ControlError::new("RUN_ACCESS_DENIED"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Stored RunSpec exactly as submitted, without metadata re-resolution.
+    /// Interface layers that only need descriptive fields (for example the
+    /// REST façade's environment body) use this instead of `run_spec`,
+    /// whose metadata selection assumes dataset-backed runs.
+    pub fn stored_run_spec(&self, run_id: &str) -> Result<Value> {
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .run_spec(run_id)
+    }
+
+    /// Owning run of an episode, for interface layers that already performed
+    /// `authorize_episode_owner` and need run context for response bodies.
+    pub fn episode_run_id(&self, episode_id: &str) -> Result<String> {
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .episode_run_id(episode_id)?
+            .ok_or_else(|| ControlError::new("EPISODE_NOT_FOUND"))
+    }
+
+    pub fn authorize_episode_owner(&self, episode_id: &str, principal: &str) -> Result<()> {
+        let run_id = self
+            .repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .episode_run_id(episode_id)?
+            .ok_or_else(|| ControlError::new("EPISODE_NOT_FOUND"))?;
+        self.authorize_run_principal(&run_id, principal)
+    }
+
+    pub fn authorize_episode_principal(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+        principal: &str,
+    ) -> Result<()> {
+        let dispatch = self
+            .repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .attempt_dispatch(episode_id, attempt_id)?;
+        self.authorize_run_principal(
+            dispatch["plan"]["run_id"]
+                .as_str()
+                .ok_or_else(|| ControlError::new("INVALID_ATTEMPT_DISPATCH"))?,
+            principal,
+        )
+    }
+
+    pub fn instance_dispatch(&self, episode_id: &str, principal: &str) -> Result<Value> {
+        self.authorize_episode_owner(episode_id, principal)?;
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .active_dispatch(episode_id)?
+            .ok_or_else(|| ControlError::new("INSTANCE_ATTEMPT_NOT_ACTIVE"))
+    }
     pub fn read_results(&self, query: &Value) -> Result<Vec<Value>> {
         self.schema.validate("CursorRequest", query)?;
         self.repository
@@ -268,6 +431,46 @@ impl EpisodeApplication {
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
             .cancel_episode(request, now)?;
+        self.changed.notify_one();
+        Ok(())
+    }
+    pub fn pause(&self, request: &Value, now: u64) -> Result<()> {
+        self.schema.validate("CancelRequest", request)?;
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .pause_episode(request, now)?;
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    /// Resume a paused episode from its committed checkpoint. The checkpoint
+    /// state object was uploaded to the Server file store together with the
+    /// paused result; it is embedded in the new plan so any Worker can pick
+    /// up the attempt.
+    pub fn resume(&self, request: &Value, now: u64) -> Result<()> {
+        self.schema.validate("CancelRequest", request)?;
+        let episode_id = uenv_contracts::string(request, "episode_id")?;
+        let mut repository = self
+            .repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?;
+        let manifest = repository.paused_checkpoint(episode_id)?;
+        let state_ref = manifest
+            .get("state_ref")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let files = LocalFileStore::open(&self.files)?;
+        let mut reader = files
+            .open_reader(&state_ref)
+            .map_err(|_| ControlError::new("CHECKPOINT_STATE_MISSING"))?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut bytes)
+            .map_err(|_| ControlError::new("CHECKPOINT_STATE_MISSING"))?;
+        let state: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| ControlError::new("CHECKPOINT_STATE_INVALID"))?;
+        repository.resume_episode(episode_id, &state, &self.schema, now)?;
+        drop(repository);
         self.changed.notify_one();
         Ok(())
     }
@@ -294,6 +497,34 @@ impl EpisodeApplication {
                     .ok_or_else(|| ControlError::new("INVALID_RUN_OFFSET"))?
             );
         }
+        self.schema.validate("RunListResponse", &response)?;
+        Ok(response)
+    }
+
+    pub fn list_runs_for(&self, request: &Value, principal: &str) -> Result<Value> {
+        self.schema.validate("RunListRequest", request)?;
+        let limit = uenv_contracts::u64_field(request, "limit")? as usize;
+        let offset = usize::try_from(uenv_contracts::u64_field(request, "offset")?)
+            .map_err(|_| ControlError::new("INVALID_RUN_OFFSET"))?;
+        let repository = self
+            .repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?;
+        let ids = repository.run_ids(limit.saturating_mul(2).saturating_add(1), offset)?;
+        let mut runs = Vec::new();
+        for id in ids {
+            let spec = repository.run_spec(&id)?;
+            if spec["execution_kind"] == "instance_interaction"
+                && repository.run_owner(&id)?.as_deref() != Some(principal)
+            {
+                continue;
+            }
+            runs.push(repository.run_status(&id)?);
+            if runs.len() == limit {
+                break;
+            }
+        }
+        let response = serde_json::json!({"runs": runs});
         self.schema.validate("RunListResponse", &response)?;
         Ok(response)
     }
@@ -369,7 +600,7 @@ impl EpisodeApplication {
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
             .queued(now, limit)
     }
-    pub fn assigned(&self, worker_id: &str) -> Result<Vec<(Value, bool)>> {
+    pub fn assigned(&self, worker_id: &str) -> Result<Vec<(Value, bool, bool)>> {
         self.repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
@@ -387,6 +618,32 @@ impl EpisodeApplication {
         }
         Ok(())
     }
+    pub fn report_instance_state(&self, worker_id: &str, value: &Value, now: u64) -> Result<()> {
+        self.schema.validate("InstanceStateReport", value)?;
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .report_instance_state(worker_id, value, now)
+    }
+    pub fn report_instance_operation(&self, worker_id: &str, value: &Value, now: u64) -> Result<()> {
+        self.schema.validate("InstanceOperationReport", value)?;
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .report_instance_operation(worker_id, value, now)
+    }
+    pub fn instance_state_projection(&self, episode_id: &str, attempt_id: u64) -> Result<Option<Value>> {
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .instance_state_projection(episode_id, attempt_id)
+    }
+    pub fn instance_operation_projection(&self, episode_id: &str, attempt_id: u64, operation_id: &str) -> Result<Option<Value>> {
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .instance_operation_projection(episode_id, attempt_id, operation_id)
+    }
     pub fn open_result_file(&self, query: &Value) -> Result<Box<dyn std::io::Read>> {
         use uenv_common::ports::Clock;
         self.open_result_file_at(query, uenv_common::ports::SystemClock.unix_time_ms())
@@ -402,8 +659,17 @@ impl EpisodeApplication {
                 string(query, "episode_id")?,
                 uenv_contracts::u64_field(query, "attempt_id")?,
             )?;
-        let expires = self.repository.lock().map_err(|_|ControlError::new("DATABASE_LOCK_POISONED"))?.result_files_expires_at(string(query,"episode_id")?,uenv_contracts::u64_field(query,"attempt_id")?)?;
-        if expires.is_some_and(|expiry|now>=expiry) { return Err(ControlError::new("RESULT_FILES_EXPIRED")); }
+        let expires = self
+            .repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .result_files_expires_at(
+                string(query, "episode_id")?,
+                uenv_contracts::u64_field(query, "attempt_id")?,
+            )?;
+        if expires.is_some_and(|expiry| now >= expiry) {
+            return Err(ControlError::new("RESULT_FILES_EXPIRED"));
+        }
         let reference = &query["artifact_ref"];
         let encoded = uenv_contracts::canonical_bytes(reference)?;
         if !self.result_file_grants(query)?.contains(&encoded) {

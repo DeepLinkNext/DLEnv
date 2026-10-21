@@ -35,6 +35,7 @@ ALLOWED_DECLARATION_FIELDS = {
     "models",
     "internet_access",
     "scoring_internet_access",
+    "resource_prior",
     "required_capabilities",
     "runtime",
     "required_tool_names",
@@ -275,9 +276,9 @@ def validate_declaration(declaration: dict) -> None:
         raise ValueError("Unknown publication model roles")
     if role == "dataset" and "input" not in models:
         raise ValueError("package.yaml models.input is required")
-    if role != "dataset" and set(declaration) & {"internet_access", "scoring_internet_access", "runtime"}:
+    if role != "dataset" and set(declaration) & {"internet_access", "scoring_internet_access", "runtime", "resource_prior"}:
         raise ValueError(
-            "Runtime image and internet access belong to the dataset environment"
+            "Runtime image, internet access, and resource prior belong to the dataset environment"
         )
     from .runtime_resources import validate_runtime
     validate_runtime(declaration.get("runtime"))
@@ -456,6 +457,8 @@ def build_manifest(package: dict, output: Path) -> dict:
         manifest["internet_access"] = declaration.get("internet_access", False)
         if "scoring_internet_access" in declaration:
             manifest["scoring_internet_access"] = declaration["scoring_internet_access"]
+        if "resource_prior" in declaration:
+            manifest["resource_prior"] = deepcopy(declaration["resource_prior"])
     if package_role(declaration) == "agent":
         manifest["required_tool_names"] = declaration.get("required_tool_names", [])
     for name, definition in package.get("tools", {}).items():

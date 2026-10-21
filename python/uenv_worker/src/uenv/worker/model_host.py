@@ -19,6 +19,12 @@ class ModelHost:
         self.provider.read_artifact = lambda ref: read_artifact(
             peer, "model.read_artifact", ref
         )
+        self.provider.acquire_permit = lambda request: peer.request(
+            "model.acquire_permit", request
+        )
+        self.provider.release_permit = lambda request: peer.request(
+            "model.release_permit", request
+        )
         return {"model.generate": self.generate, "host.close": self.close}
 
     def generate(self, command):
