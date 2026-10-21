@@ -115,6 +115,12 @@ impl EpisodeApplication {
         let mut seen = std::collections::BTreeSet::new();
         for (dispatch, _, _) in commands {
             let plan = &dispatch["plan"];
+            // Instance interactions have no Agent/Dataset packages or extension
+            // schemas. Keep their dispatch, abort and result acknowledgement on
+            // the same bundled contract used when submitting the instance.
+            if plan["execution_kind"] == "instance_interaction" {
+                continue;
+            }
             let datasets = [plan["task"]["dataset"].clone()];
             // Check every requested digest, but merge each publication set once.
             let metadata = self.metadata_cache.selected(source, plan, &datasets)?;

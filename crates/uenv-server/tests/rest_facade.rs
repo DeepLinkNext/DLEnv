@@ -337,6 +337,25 @@ fn instance_submit_skips_model_and_dataset_resolution() {
         .submit_as(&batch, 1_000, "owner-a")
         .expect("instance submission must not resolve model or datasets");
     assert_eq!(receipt["episode_ids"], json!([episode_id]));
+    // Exercise the sealed plan at the metadata-enabled dispatch boundary too.
+    // Instances carry no package-owned schemas; neither dispatch nor abort may
+    // try to resolve the absent Agent, Backend or Dataset identities.
+    let db = rusqlite::Connection::open(temp.path().join("server.db")).unwrap();
+    let raw: String = db.query_row("SELECT plan FROM episodes WHERE episode_id=?", [&episode_id], |row| row.get(0)).unwrap();
+    let plan: Value = serde_json::from_str(&raw).unwrap();
+    for (cancelled, pause) in [(false, false), (true, false), (false, true)] {
+        let dispatch_schema = application.dispatch_schema(&[(json!({"plan":plan}), cancelled, pause)])
+            .expect("instance dispatch/cleanup must use the platform contract without Hub metadata");
+        dispatch_schema.validate("ExecutionPlan", &plan).unwrap();
+        let mut invalid = plan.clone();
+        invalid["instance"].as_object_mut().unwrap().remove("image");
+        assert!(dispatch_schema.validate("ExecutionPlan", &invalid).is_err());
+    }
+    let agent: Value = serde_json::from_slice(&std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/contracts/episodes/gsm8k/execution_plan.json")
+    ).unwrap()).unwrap();
+    assert!(application.dispatch_schema(&[(json!({"plan":agent}), false, false)]).is_err(),
+        "agent episodes must still resolve their package metadata");
     // Only the submitting principal owns the instance afterwards.
     application
         .authorize_episode_owner(&episode_id, "owner-a")
