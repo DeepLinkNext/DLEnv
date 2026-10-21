@@ -658,3 +658,65 @@ fn exhausted_cleanup_recovery_refuses_live_attempts() {
     }).unwrap_err().code, "WORKER_RECOVERY_BUSY");
     assert_eq!(ledger.unfinished().unwrap(), vec![dispatch]);
 }
+
+
+#[test]
+fn instance_abort_before_claim_reports_and_releases_without_dataset_identity() {
+    for expired in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let schema = ContractSchema::bundled();
+        let instance = json!({
+            "image":"img:1", "cluster_name":"dbox", "ttl_seconds":600,
+            "user":"alice", "project":"p", "credential_ref":"credential",
+            "network_policy":"restricted", "session_timeout_ms":600000,
+            "resources":{"cpu_cores":1,"memory_bytes":1073741824,"process_limit":64,"disk_bytes":1073741824}
+        });
+        let limits = json!({"total_timeout_ms":600000,"finalize_reserve_ms":30000});
+        let batch = json!({
+            "run_spec":{"schema_version":"vnext.3","run_id":"instance-run",
+                "purpose":"trajectory_collection","execution_kind":"instance_interaction",
+                "instance":instance,"limits":limits,"trajectory_retention_days":7,
+                "retry":{"max_attempts":1,"initial_backoff_ms":500,"max_backoff_ms":5000}},
+            "batch_id":"instance-batch","episodes":[{"episode_id":"instance-episode",
+                "request_id":"instance-request","batch_id":"instance-batch","sample_index":0,"seed":0}]
+        });
+        let plan = uenv_common::validation::seal_plan(&json!({
+            "episode_id":"instance-episode","run_id":"instance-run","attempt_id":1,
+            "purpose":"trajectory_collection","execution_kind":"instance_interaction",
+            "seed":0,"instance":instance,"limits":limits,"tools":[],
+            "required_capabilities":[],"internet_access":false,"deadline_at_ms":1600000,
+            "scheduling_resources":instance["resources"]
+        })).unwrap();
+        let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
+        server.submit(&batch, &schema, &|_, _| Ok(plan.clone())).unwrap();
+        let worker = json!({"worker_id":"w1","endpoint":"http://127.0.0.1:19100",
+            "capacity":1,"capabilities":[],"datasets":[],"components":[],
+            "resource_capacity":instance["resources"]});
+        server.register_worker(&worker).unwrap();
+        server.heartbeat_worker(&json!({"worker_id":"w1","timestamp_ms":1599000,
+            "available_slots":1,"preparation_ready":true,"active_leases":[],"draining":false}), 1599000).unwrap();
+        server.reserve_waiting(uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
+            false, false, 1, 1599000, 100).unwrap();
+        let dispatch = server.assigned("w1").unwrap().remove(0).0;
+        let now = if expired {1599200} else {1599001};
+        let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
+        assert!(ledger.abort_unclaimed(&dispatch, &schema, "w1", 1, now).unwrap());
+        assert!(!ledger.abort_unclaimed(&dispatch, &schema, "w1", 1, now + 1).unwrap());
+        assert!(ledger.unfinished().unwrap().is_empty());
+        let report = ledger.pending_reports().unwrap().remove(0);
+        let result = &report["result"];
+        assert_eq!(result["execution_kind"], "instance_interaction");
+        assert_eq!(result["execution_status"], if expired {"timeout"} else {"cancelled"});
+        assert_eq!(result["cleanup_status"], "completed");
+        assert!(result.get("dataset").is_none() && result.get("sample_id").is_none());
+        schema.validate("EpisodeResult", result).unwrap();
+        server.verify_report_worker("w1", &report).unwrap();
+        server.accept_result(&report, &schema, now + 2).unwrap();
+        server.accept_result(&report, &schema, now + 3).unwrap();
+        ledger.acknowledge(&report).unwrap();
+        assert!(ledger.pending_reports().unwrap().is_empty());
+        let db = rusqlite::Connection::open(temp.path().join("server.db")).unwrap();
+        let released: Option<u64> = db.query_row("SELECT released_at_ms FROM dispatches WHERE episode_id=?", ["instance-episode"], |row| row.get(0)).unwrap();
+        assert!(released.is_some(), "accepted cleanup must release the original reservation");
+    }
+}

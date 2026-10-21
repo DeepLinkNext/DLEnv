@@ -183,6 +183,11 @@ fn record_memory_sample(
     now: u64,
     invalid_telemetry: bool,
 ) -> Result<()> {
+    // Instance interactions have no dataset/backend workload identity, just as
+    // their placement path does not use dataset resource profiles.
+    if plan["execution_kind"] == "instance_interaction" {
+        return Ok(());
+    }
     let profile_key = crate::domain::resource_estimate::profile_key(plan)?;
     let episode_id = string(result, "episode_id")?;
     let attempt_id = u64_field(result, "attempt_id")?;

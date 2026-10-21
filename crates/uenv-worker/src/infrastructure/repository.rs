@@ -450,9 +450,15 @@ impl WorkerLedger {
         }
         let expired = u64_field(&dispatch["lease"], "expires_at_ms")? <= now
             || u64_field(p, "deadline_at_ms")? <= now;
-        let result = json!({"run_id":p["run_id"],"episode_id":id,"attempt_id":attempt,"dataset":p["task"]["dataset"],"sample_id":p["task"]["sample_id"],
+        let mut result = json!({"run_id":p["run_id"],"episode_id":id,"attempt_id":attempt,
             "execution_status":if expired{"timeout"}else{"cancelled"},"cleanup_status":"completed",
             "finished_at_ms":now,"usage":dispatch["consumed_usage"]});
+        if p["execution_kind"] == "instance_interaction" {
+            result["execution_kind"] = p["execution_kind"].clone();
+        } else {
+            result["dataset"] = p["task"]["dataset"].clone();
+            result["sample_id"] = p["task"]["sample_id"].clone();
+        }
         validate_result_for_plan(&result, p, schema)?;
         tx.execute(
             "INSERT INTO executions(episode_id,attempt_id,dispatch,result) VALUES(?,?,?,?)",
