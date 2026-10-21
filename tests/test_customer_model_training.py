@@ -71,7 +71,8 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
         self.hub.image_storage.side_effect=lambda space:{'workspace_id':space,'charged_bytes':11,'images':1,'reserved_images':0,'expired_images':0}
         self.http=TestClient(TestServer(create_app('http://server',hub=self.hub,state_dir=state,
             metrics_endpoint=str(self.metrics.make_url('/')).rstrip('/'),client_factory=Mock(return_value=self.client),
-            console_settings={'authentication':'platform','token_file':str(self.root/'operator'),'model_sessions':self.model_settings})))
+            console_settings={'authentication':'platform','token_file':str(self.root/'operator'),'model_sessions':self.model_settings,
+                'training_gateways':[{'url':'http://127.0.0.1:1','token_file':str(self.root/'operator')}]})))
         await self.http.start_server(); self.addAsyncCleanup(self.http.close)
         self.model_settings['origin']=str(self.http.make_url('/')).rstrip('/')
         operator={'Authorization':'Bearer '+self.operator_token}
