@@ -131,7 +131,7 @@ fn instance_plan_reserves_without_dataset_or_backend() {
         "purpose": "trajectory_collection", "execution_kind": "instance_interaction",
         "seed": 0, "instance": batch["run_spec"]["instance"],
         "limits": batch["run_spec"]["limits"], "tools": [],
-        "required_capabilities": [], "internet_access": false,
+        "required_capabilities": ["env_gateway.v1"], "internet_access": false,
         "attempt_id": 1, "deadline_at_ms": 1_600_000,
         "scheduling_resources": batch["run_spec"]["instance"]["resources"]
     });
@@ -140,10 +140,22 @@ fn instance_plan_reserves_without_dataset_or_backend() {
     let plan_for_resolve = plan.clone();
     repo.submit(&batch, &schema(), &|_, _| Ok(plan_for_resolve.clone()))
         .unwrap();
-    // A worker with no datasets and no components must still be eligible.
+    // A worker without the env-gateway capability must not be selected,
+    // even though instance plans need no datasets or components.
+    let plain = json!({
+        "worker_id": "w0", "endpoint": "http://127.0.0.1:19101", "capacity": 1,
+        "capabilities": ["exec.v1"], "datasets": [], "components": [],
+        "resource_capacity": resources(16.0, 17179869184u64)
+    });
+    repo.register_worker(&plain).unwrap();
+    repo.heartbeat_worker(&hb("w0", 1), 1_000_000).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, false, true, 1, 1_000_000, 1000)
+        .unwrap();
+    assert!(repo.assigned("w0").unwrap().is_empty());
+    // A gateway-capable worker with no datasets and no components is eligible.
     let worker = json!({
         "worker_id": "w1", "endpoint": "http://127.0.0.1:19100", "capacity": 1,
-        "capabilities": ["exec.v1"], "datasets": [], "components": [],
+        "capabilities": ["exec.v1", "env_gateway.v1"], "datasets": [], "components": [],
         "resource_capacity": resources(16.0, 17179869184u64)
     });
     repo.register_worker(&worker).unwrap();
@@ -279,19 +291,24 @@ fn dynamic_placement_reselects_worker_using_available_memory_clamp() {
         1_500_000_000u64
     );
     let db = rusqlite::Connection::open(&path).unwrap();
-    let observations: Vec<(String, bool, bool)> = db
+    let observations: Vec<(String, bool, bool, Option<String>, bool)> = db
         .prepare(
-            "SELECT worker_id,static_fit,estimate_fit FROM placement_shadow_observations \
+            "SELECT worker_id,static_fit,estimate_fit,estimate_rejection,clamp_only FROM placement_shadow_observations \
              WHERE worker_id IN ('w1','w2') ORDER BY worker_id",
         )
         .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })
         .unwrap()
         .collect::<std::result::Result<_, _>>()
         .unwrap();
     assert_eq!(
         observations,
-        vec![("w1".into(), true, false), ("w2".into(), true, true)]
+        vec![
+            ("w1".into(), true, false, Some("memory_bytes".into()), true),
+            ("w2".into(), true, true, None, false)
+        ]
     );
 }
 

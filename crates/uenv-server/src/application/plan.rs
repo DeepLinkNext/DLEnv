@@ -93,7 +93,10 @@ impl PlanResolver<'_> {
                 "instance": instance,
                 "limits": limits,
                 "tools": [],
-                "required_capabilities": [],
+                // Only Workers that configured the env-gateway adapter may
+                // receive instance sessions; they advertise this capability
+                // at registration (see uenv-worker main).
+                "required_capabilities": ["env_gateway.v1"],
                 "internet_access": instance["network_policy"] == "internet",
                 "attempt_id": 1,
                 "deadline_at_ms": accepted_at_ms + limits["total_timeout_ms"].as_u64().ok_or_else(|| ControlError::new("INVALID_TOTAL_TIMEOUT"))?,

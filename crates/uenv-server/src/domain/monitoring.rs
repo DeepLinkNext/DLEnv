@@ -42,4 +42,14 @@ pub struct ShadowGateStatus {
     pub p95_scheduling_us: u64,
     pub frozen_profiles: u64,
     pub passed: bool,
+    /// Placement rejections attributed to the dimension that blocked the
+    /// static (registered-capacity) view. This is the bottleneck signal:
+    /// only a dimension that actually blocks placements can repay a
+    /// dynamic-estimate investment.
+    pub static_rejections: BTreeMap<String, u64>,
+    /// Rejections in the estimate view split by cause: rejections that only
+    /// appear under the heartbeat clamp are counted separately from
+    /// estimate rejections that also fail registered capacity.
+    pub estimate_rejections: BTreeMap<String, u64>,
+    pub clamp_only_rejections: BTreeMap<String, u64>,
 }

@@ -62,7 +62,7 @@ pub fn resolve_estimate(plan: &Value, enabled: bool) -> Result<ResourceEstimate>
     }
     if let Some(resources) = plan.get("scheduling_prior") {
         return Ok(ResourceEstimate {
-            resources: resources.clone(),
+            resources: floored_prior(execution, resources),
             source: "hub_prior",
             profile_version: 0,
         });
@@ -72,6 +72,30 @@ pub fn resolve_estimate(plan: &Value, enabled: bool) -> Result<ResourceEstimate>
         source: "platform_default",
         profile_version: 0,
     })
+}
+
+/// A package author's prior is an estimate, not a measured admission: until a
+/// dimension has passed its own shadow/gate admission, its scheduling value
+/// may not fall below the Plan execution resources for that dimension. This
+/// floor applies only to the local-profile prior path; explicit
+/// `scheduling_resources` overrides and instance reservations never pass
+/// through here.
+fn floored_prior(execution: &Value, prior: &Value) -> Value {
+    let mut floored = prior.clone();
+    for field in ["memory_bytes", "disk_bytes", "process_limit"] {
+        if let (Some(estimate), Some(floor)) = (prior[field].as_u64(), execution[field].as_u64())
+            && estimate < floor
+        {
+            floored[field] = json!(floor);
+        }
+    }
+    if let (Some(estimate), Some(floor)) =
+        (prior["cpu_cores"].as_f64(), execution["cpu_cores"].as_f64())
+        && estimate < floor
+    {
+        floored["cpu_cores"] = execution["cpu_cores"].clone();
+    }
+    floored
 }
 
 /// Stable identity inputs available on a resolved Plan. Per-episode IDs and input data are
@@ -171,10 +195,37 @@ mod tests {
         });
         let estimate = resolve_estimate(&plan, true).unwrap();
         assert_eq!(estimate.source, "hub_prior");
-        assert_eq!(estimate.resources, plan["scheduling_prior"]);
+        // Unadmitted dimensions are floored at the Plan execution resources:
+        // cpu rises 1 -> 2, dimensions above the Plan keep the prior value.
+        assert_eq!(
+            estimate.resources,
+            json!({"cpu_cores":2,"memory_bytes":16,"disk_bytes":8,"process_limit":6})
+        );
         let request = json!({"backend":plan["backend"],"scheduling_prior":plan["scheduling_prior"],
             "scheduling_resources":{"cpu_cores":1,"memory_bytes":32,"disk_bytes":8,"process_limit":6}});
-        assert_eq!(resolve_estimate(&request, true).unwrap().source, "request_spec");
+        assert_eq!(
+            resolve_estimate(&request, true).unwrap().source,
+            "request_spec"
+        );
+    }
+
+    #[test]
+    fn hub_prior_below_plan_is_floored_per_dimension_and_equal_values_are_kept() {
+        let execution = json!({"cpu_cores":2.5,"memory_bytes":16,"disk_bytes":8,"process_limit":6});
+        for prior in [
+            json!({"cpu_cores":0.5,"memory_bytes":1,"disk_bytes":1,"process_limit":1}),
+            json!({"cpu_cores":2.5,"memory_bytes":16,"disk_bytes":8,"process_limit":6}),
+        ] {
+            let plan = json!({"backend":{"resources":execution},"scheduling_prior":prior});
+            assert_eq!(resolve_estimate(&plan, true).unwrap().resources, execution);
+        }
+        // The floor never rewrites the locked execution resources themselves.
+        let plan = json!({"backend":{"resources":execution},"scheduling_prior":{"cpu_cores":9,"memory_bytes":64,"disk_bytes":32,"process_limit":24}});
+        assert_eq!(plan["backend"]["resources"], execution);
+        assert_eq!(
+            resolve_estimate(&plan, true).unwrap().resources,
+            plan["scheduling_prior"]
+        );
     }
 
     #[test]

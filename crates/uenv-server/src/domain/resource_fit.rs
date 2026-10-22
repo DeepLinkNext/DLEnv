@@ -139,6 +139,85 @@ impl PartialOrd for DominantResourceUtilization {
     }
 }
 
+/// First dimension whose summed requirement exceeds capacity, in the same
+/// check order as `fits`. `None` means the allocations fit. Placement shadow
+/// records this so bottleneck analysis can attribute rejections to the
+/// dimension that actually blocked placement instead of guessing from
+/// utilization alone.
+pub fn rejection_reason(capacity: &Value, allocations: &[Value]) -> Result<Option<&'static str>> {
+    for field in ["memory_bytes", "disk_bytes", "process_limit"] {
+        let limit = capacity[field]
+            .as_u64()
+            .ok_or_else(|| ControlError::new("INVALID_RESOURCE_CAPACITY"))?
+            as u128;
+        let mut used = 0u128;
+        for item in allocations {
+            used = used
+                .checked_add(
+                    item[field]
+                        .as_u64()
+                        .ok_or_else(|| ControlError::new("INVALID_RESOURCE_REQUIREMENT"))?
+                        as u128,
+                )
+                .ok_or_else(|| ControlError::new("RESOURCE_OVERFLOW"))?;
+        }
+        if used > limit {
+            return Ok(Some(field));
+        }
+    }
+    if decimal_sum_fits(
+        &capacity["cpu_cores"],
+        &allocations
+            .iter()
+            .map(|v| &v["cpu_cores"])
+            .collect::<Vec<_>>(),
+    )? {
+        Ok(None)
+    } else {
+        Ok(Some("cpu_cores"))
+    }
+}
+
+/// Name of the dimension with the highest projected utilization, using the
+/// same exact arithmetic as `dominant_utilization`.
+pub fn dominant_dimension(capacity: &Value, allocations: &[Value]) -> Result<&'static str> {
+    let mut dominant: Option<(&'static str, Ratio)> = None;
+    for field in ["cpu_cores", "memory_bytes", "disk_bytes", "process_limit"] {
+        let limit = decimal(&capacity[field], "INVALID_RESOURCE_CAPACITY")?;
+        if limit.0 == Natural::zero() {
+            return Err(ControlError::new("INVALID_RESOURCE_CAPACITY"));
+        }
+        let values = allocations
+            .iter()
+            .map(|allocation| decimal(&allocation[field], "INVALID_RESOURCE_REQUIREMENT"))
+            .collect::<Result<Vec<_>>>()?;
+        let scale = values
+            .iter()
+            .map(|value| value.1)
+            .chain([limit.1])
+            .max()
+            .unwrap_or(0);
+        let mut numerator = Natural::zero();
+        for (mut value, fraction) in values {
+            value.multiply_power_of_ten(scale - fraction);
+            numerator.add_assign(&value);
+        }
+        let mut denominator = limit.0;
+        denominator.multiply_power_of_ten(scale - limit.1);
+        let utilization = Ratio {
+            numerator,
+            denominator,
+        };
+        if dominant
+            .as_ref()
+            .is_none_or(|(_, current)| utilization.compare(current).is_gt())
+        {
+            dominant = Some((field, utilization));
+        }
+    }
+    Ok(dominant.unwrap().0)
+}
+
 pub fn fits(capacity: &Value, allocations: &[Value]) -> Result<bool> {
     for field in ["memory_bytes", "disk_bytes", "process_limit"] {
         let limit = capacity[field]
@@ -394,6 +473,64 @@ mod available_capacity_tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn rejection_reason_names_the_blocking_dimension() {
+        let capacity =
+            json!({"cpu_cores":2,"memory_bytes":1000,"disk_bytes":2000,"process_limit":64});
+        assert_eq!(
+            rejection_reason(
+                &capacity,
+                &[json!({"cpu_cores":1,"memory_bytes":500,"disk_bytes":100,"process_limit":8})]
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            rejection_reason(
+                &capacity,
+                &[json!({"cpu_cores":1,"memory_bytes":1500,"disk_bytes":100,"process_limit":8})]
+            )
+            .unwrap(),
+            Some("memory_bytes")
+        );
+        assert_eq!(
+            rejection_reason(
+                &capacity,
+                &[json!({"cpu_cores":3,"memory_bytes":500,"disk_bytes":100,"process_limit":8})]
+            )
+            .unwrap(),
+            Some("cpu_cores")
+        );
+        assert_eq!(
+            rejection_reason(
+                &capacity,
+                &[json!({"cpu_cores":1,"memory_bytes":500,"disk_bytes":100,"process_limit":65})]
+            )
+            .unwrap(),
+            Some("process_limit")
+        );
+        assert_eq!(
+            dominant_dimension(
+                &capacity,
+                &[json!({"cpu_cores":1,"memory_bytes":900,"disk_bytes":100,"process_limit":8})]
+            )
+            .unwrap(),
+            "memory_bytes"
+        );
+        // fits and rejection_reason must agree on every case above.
+        for allocations in [
+            json!({"cpu_cores":1,"memory_bytes":500,"disk_bytes":100,"process_limit":8}),
+            json!({"cpu_cores":1,"memory_bytes":1500,"disk_bytes":100,"process_limit":8}),
+        ] {
+            assert_eq!(
+                fits(&capacity, &[allocations.clone()]).unwrap(),
+                rejection_reason(&capacity, &[allocations])
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]
