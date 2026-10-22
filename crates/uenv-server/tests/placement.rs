@@ -73,14 +73,33 @@ fn enqueue(repo: &mut EpisodeRepository, n: usize) -> Vec<Value> {
     plans
 }
 fn worker(plan: &Value, id: &str, capacity: u64) -> Value {
-    json!({"worker_id":id,"endpoint":"http://127.0.0.1:19100","capacity":capacity,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":resources(16.0,16)})
+    json!({"instance_id":format!("{id}-boot"),"preparation_slots":2,"worker_id":id,"endpoint":"http://127.0.0.1:19100","capacity":capacity,"capabilities":plan["required_capabilities"],"datasets":[],"components":[plan["backend"]["implementation"]],"resource_capacity":resources(16.0,16)})
 }
 fn hb(id: &str, slots: u64) -> Value {
     json!({"worker_id":id,"timestamp_ms":0,"available_slots":slots,"preparation_ready":true,"active_leases":[],"draining":false})
 }
+// Existing placement cases start from verified warm resources. Exercise the
+// same assignment/report interface as Worker instead of heartbeat cache hints.
+fn complete_preparations(repo: &mut EpisodeRepository, now: u64) {
+    repo.prepare_waiting(now).unwrap();
+    for worker in repo.workers().unwrap() {
+        let id = worker["registration"]["worker_id"].as_str().unwrap();
+        for (mut report, cancel) in repo.preparation_commands(id).unwrap() {
+            if cancel {
+                continue;
+            }
+            report.as_object_mut().unwrap().remove("selection");
+            report.as_object_mut().unwrap().remove("deadline_at_ms");
+            report["state"] = json!("ready");
+            schema().validate("PreparationReport", &report).unwrap();
+            repo.report_preparation(id, &report, now).unwrap();
+        }
+    }
+}
 fn register(repo: &mut EpisodeRepository, plan: &Value, id: &str, capacity: u64, now: u64) {
     repo.register_worker(&worker(plan, id, capacity)).unwrap();
     repo.heartbeat_worker(&hb(id, capacity), now).unwrap();
+    complete_preparations(repo, now);
 }
 fn reserve(repo: &mut EpisodeRepository, id: &str, now: u64) -> Option<Value> {
     repo.reserve(id, Strategy::LeastLoaded, 1, now, 1000)
@@ -185,13 +204,20 @@ fn dispatch_budget_is_bounded_when_submission_follows_the_scheduling_timestamp()
             let now = accepted.checked_add_signed(elapsed).unwrap();
             register(&mut repo, &plans[0], "w1", 1, now);
             let dispatch = if batched {
-                repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000).unwrap();
+                repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000)
+                    .unwrap();
                 repo.assigned("w1").unwrap()[0].0.clone()
             } else {
                 reserve(&mut repo, "e-0", now).unwrap()
             };
-            assert_eq!(dispatch["remaining_timeout_ms"], total - elapsed.max(0) as u64);
-            assert_eq!(dispatch["plan"]["deadline_at_ms"], plans[0]["deadline_at_ms"]);
+            assert_eq!(
+                dispatch["remaining_timeout_ms"],
+                total - elapsed.max(0) as u64
+            );
+            assert_eq!(
+                dispatch["plan"]["deadline_at_ms"],
+                plans[0]["deadline_at_ms"]
+            );
             // Check the consumer's actual contract, not just the producer value.
             uenv_common::lease::verify("w1", &dispatch, 1, now).unwrap();
         }
@@ -209,18 +235,25 @@ fn scheduling_pass_skips_incompatible_head_and_preserves_resource_reservations()
     let db = rusqlite::Connection::open(&path).unwrap();
     let mut unsupported = plans[0].clone();
     unsupported["required_capabilities"] = json!(["unsupported-capability"]);
-    db.execute("UPDATE episodes SET plan=? WHERE episode_id='e-0'", [unsupported.to_string()]).unwrap();
-    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000).unwrap();
+    db.execute(
+        "UPDATE episodes SET plan=? WHERE episode_id='e-0'",
+        [unsupported.to_string()],
+    )
+    .unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000)
+        .unwrap();
     // The supported task behind an incompatible head runs. The third does not
     // fit remaining memory, despite the Worker advertising four slots.
     let commands = repo.assigned("w1").unwrap();
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].0["plan"]["episode_id"], "e-1");
-    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000)
+        .unwrap();
     assert_eq!(repo.assigned("w1").unwrap().len(), 1);
     drop(repo);
     let mut repo = EpisodeRepository::open(&path, 10).unwrap();
-    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000)
+        .unwrap();
     assert_eq!(repo.assigned("w1").unwrap().len(), 1);
 }
 
@@ -234,21 +267,31 @@ fn dynamic_estimate_is_reserved_without_changing_worker_execution_limit() {
     plan["scheduling_resources"] = resources(1.0, 1_500_000_000);
     plan.as_object_mut().unwrap().remove("plan_digest");
     plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
-    rusqlite::Connection::open(&path).unwrap().execute(
-        "UPDATE episodes SET plan=? WHERE episode_id=?",
-        rusqlite::params![serde_json::to_string(&plan).unwrap(), plan["episode_id"].as_str().unwrap()],
-    ).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE episodes SET plan=? WHERE episode_id=?",
+            rusqlite::params![
+                serde_json::to_string(&plan).unwrap(),
+                plan["episode_id"].as_str().unwrap()
+            ],
+        )
+        .unwrap();
     pass_shadow_gate(&path);
     let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
     let mut w = worker(&plans[0], "w1", 1);
     w["resource_capacity"] = resources(4.0, 2_000_000_000);
     repo.register_worker(&w).unwrap();
     repo.heartbeat_worker(&hb("w1", 1), now).unwrap();
+    complete_preparations(&mut repo, now);
 
     repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
         .unwrap();
     let dispatch = repo.assigned("w1").unwrap().remove(0).0;
-    assert_eq!(dispatch["scheduling_estimate"]["resources"]["memory_bytes"], 1_500_000_000u64);
+    assert_eq!(
+        dispatch["scheduling_estimate"]["resources"]["memory_bytes"],
+        1_500_000_000u64
+    );
     assert_eq!(dispatch["scheduling_estimate"]["source"], "request_spec");
     assert_eq!(dispatch["plan"]["backend"]["resources"]["memory_bytes"], 12);
     assert_eq!(dispatch["scheduling_estimate"]["profile_version"], 0);
@@ -265,10 +308,16 @@ fn dynamic_placement_reselects_worker_using_available_memory_clamp() {
     plan["scheduling_resources"] = resources(1.0, 1_500_000_000);
     plan.as_object_mut().unwrap().remove("plan_digest");
     plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
-    rusqlite::Connection::open(&path).unwrap().execute(
-        "UPDATE episodes SET plan=? WHERE episode_id=?",
-        rusqlite::params![serde_json::to_string(&plan).unwrap(), plan["episode_id"].as_str().unwrap()],
-    ).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE episodes SET plan=? WHERE episode_id=?",
+            rusqlite::params![
+                serde_json::to_string(&plan).unwrap(),
+                plan["episode_id"].as_str().unwrap()
+            ],
+        )
+        .unwrap();
     pass_shadow_gate(&path);
     let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
     for (id, memory) in [("w1", 4_000_000_000u64), ("w2", 2_000_000_000u64)] {
@@ -276,9 +325,20 @@ fn dynamic_placement_reselects_worker_using_available_memory_clamp() {
         registration["resource_capacity"] = resources(4.0, memory);
         repo.register_worker(&registration).unwrap();
         let mut heartbeat = hb(id, 1);
-        heartbeat["available_resources"] = json!({"memory_bytes": if id == "w1" { 1_000_000_000u64 } else { memory }});
+        heartbeat["available_resources"] =
+            json!({"memory_bytes": if id == "w1" { 1_000_000_000u64 } else { memory }});
         schema().validate("Heartbeat", &heartbeat).unwrap();
         repo.heartbeat_worker(&heartbeat, now).unwrap();
+        let selection = uenv_common::preparation::selection(&plan).unwrap().unwrap();
+        let key = uenv_common::preparation::key(&selection).unwrap();
+        let request = json!({"preparation_id":key,"worker_id":id,"worker_instance":format!("{id}-boot"),"generation":1,"selection":selection,"deadline_at_ms":plan["deadline_at_ms"]});
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO preparations VALUES(?,?,?,?,?,'ready',NULL,?)",
+                rusqlite::params![key, id, format!("{id}-boot"), 1, request.to_string(), now],
+            )
+            .unwrap();
     }
     repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
         .unwrap();
@@ -322,10 +382,16 @@ fn degraded_shadow_gate_falls_back_to_static_reservation() {
     plan["scheduling_resources"] = resources(1.0, 1_500_000_000);
     plan.as_object_mut().unwrap().remove("plan_digest");
     plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
-    rusqlite::Connection::open(&path).unwrap().execute(
-        "UPDATE episodes SET plan=? WHERE episode_id=?",
-        rusqlite::params![serde_json::to_string(&plan).unwrap(), plan["episode_id"].as_str().unwrap()],
-    ).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE episodes SET plan=? WHERE episode_id=?",
+            rusqlite::params![
+                serde_json::to_string(&plan).unwrap(),
+                plan["episode_id"].as_str().unwrap()
+            ],
+        )
+        .unwrap();
     pass_shadow_gate(&path);
     let db = rusqlite::Connection::open(&path).unwrap();
     for index in 0..6 {
@@ -338,10 +404,18 @@ fn degraded_shadow_gate_falls_back_to_static_reservation() {
     let mut heartbeat = hb("w1", 1);
     heartbeat["available_resources"] = json!({"memory_bytes":100});
     repo.heartbeat_worker(&heartbeat, now).unwrap();
-    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000).unwrap();
+    complete_preparations(&mut repo, now);
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+        .unwrap();
     let dispatch = repo.assigned("w1").unwrap().remove(0).0;
-    assert_eq!(dispatch["scheduling_estimate"]["source"], "execution_resources");
-    assert_eq!(dispatch["scheduling_estimate"]["resources"]["memory_bytes"], 12);
+    assert_eq!(
+        dispatch["scheduling_estimate"]["source"],
+        "execution_resources"
+    );
+    assert_eq!(
+        dispatch["scheduling_estimate"]["resources"]["memory_bytes"],
+        12
+    );
 }
 
 #[test]
@@ -360,12 +434,17 @@ fn reservation_uses_persisted_online_profile_after_trust_threshold() {
     w["resource_capacity"] = resources(4.0, 3_000_000_000);
     repo.register_worker(&w).unwrap();
     repo.heartbeat_worker(&hb("w1", 1), now).unwrap();
+    complete_preparations(&mut repo, now);
     pass_shadow_gate(&path);
 
-    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+        .unwrap();
     let dispatch = repo.assigned("w1").unwrap().remove(0).0;
     assert_eq!(dispatch["scheduling_estimate"]["source"], "online_profile");
-    assert_eq!(dispatch["scheduling_estimate"]["resources"]["memory_bytes"], 2147483648u64);
+    assert_eq!(
+        dispatch["scheduling_estimate"]["resources"]["memory_bytes"],
+        2147483648u64
+    );
     assert_eq!(dispatch["scheduling_estimate"]["profile_version"], 4);
     assert_eq!(dispatch["plan"]["backend"]["resources"]["memory_bytes"], 12);
 }
@@ -381,14 +460,20 @@ fn concurrent_scheduling_passes_do_not_overreserve_resources() {
     let a = EpisodeRepository::open(&path, 10).unwrap();
     let b = EpisodeRepository::open(&path, 10).unwrap();
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-    let threads = [a,b].into_iter().map(|mut db| {
-        let barrier = barrier.clone();
-        std::thread::spawn(move || {
-            barrier.wait();
-            db.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000).unwrap();
+    let threads = [a, b]
+        .into_iter()
+        .map(|mut db| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                db.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000)
+                    .unwrap();
+            })
         })
-    }).collect::<Vec<_>>();
-    for thread in threads { thread.join().unwrap(); }
+        .collect::<Vec<_>>();
+    for thread in threads {
+        thread.join().unwrap();
+    }
     assert_eq!(repo.assigned("w1").unwrap().len(), 1);
 }
 
@@ -540,9 +625,19 @@ fn ineligible_workers_are_filtered_and_unchanged_heartbeats_do_not_wake() {
     resource_signal["available_resources"] = json!({"memory_bytes":8});
     let mut overreported = resource_signal.clone();
     overreported["available_resources"]["memory_bytes"] = json!(17);
-    assert_eq!(repo.heartbeat_worker(&overreported, now + 1).unwrap_err().code, "INVALID_REPORTED_RESOURCE_CAPACITY");
+    assert_eq!(
+        repo.heartbeat_worker(&overreported, now + 1)
+            .unwrap_err()
+            .code,
+        "INVALID_REPORTED_RESOURCE_CAPACITY"
+    );
     overreported["available_resources"] = json!({"disk_bytes":10_000_000_001u64});
-    assert_eq!(repo.heartbeat_worker(&overreported, now + 1).unwrap_err().code, "INVALID_REPORTED_RESOURCE_CAPACITY");
+    assert_eq!(
+        repo.heartbeat_worker(&overreported, now + 1)
+            .unwrap_err()
+            .code,
+        "INVALID_REPORTED_RESOURCE_CAPACITY"
+    );
     assert!(repo.heartbeat_worker(&resource_signal, now + 1).unwrap());
     assert!(!repo.heartbeat_worker(&resource_signal, now + 2).unwrap());
     let mut draining = hb("w1", 4);
@@ -674,56 +769,30 @@ fn least_loaded_uses_projected_dominant_resources_before_resource_readiness() {
 }
 
 #[test]
-fn readiness_keys_never_admit_unavailable_workers() {
-    let key = format!("sha256:{}", "a".repeat(64));
-    for scenario in [
-        "ready",
-        "other_backend",
-        "other_digest",
-        "full",
-        "draining",
-        "stale",
-    ] {
-        let temp = tempfile::tempdir().unwrap();
-        let mut repo = EpisodeRepository::open(&temp.path().join("state.db"), 10).unwrap();
-        let batch = fixture("batch_request");
-        let mut plan = fixture("execution_plan");
-        plan["backend"]["implementation"]["id"] = json!("backends/docker");
-        plan["backend"]["resources"] = resources(1.0, 12);
-        plan["preparation_key"] = json!(key);
-        plan.as_object_mut().unwrap().remove("plan_digest");
-        plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
-        repo.submit(&batch, &schema(), &|_, _| Ok(plan.clone()))
-            .unwrap();
-        let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
-        register(&mut repo, &plan, "a-cold", 4, now);
-        register(&mut repo, &plan, "z-cached", 4, now);
-        let mut heartbeat = hb("z-cached", if scenario == "full" { 0 } else { 4 });
-        heartbeat["ready_preparations"] =
-            json!([if ["other_backend", "other_digest"].contains(&scenario) {
-                format!("sha256:{}", "b".repeat(64))
-            } else {
-                key.clone()
-            }]);
-        heartbeat["draining"] = json!(scenario == "draining");
-        schema().validate("Heartbeat", &heartbeat).unwrap();
-        let at = if scenario == "stale" {
-            now - 16000
-        } else {
-            now
-        };
+fn heartbeat_cache_hint_cannot_replace_an_exact_preparation_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = EpisodeRepository::open(&tmp.path().join("state.db"), 10).unwrap();
+    let plans = enqueue(&mut repo, 1);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    repo.register_worker(&worker(&plans[0], "worker", 4))
+        .unwrap();
+    let mut heartbeat = hb("worker", 4);
+    let selection = uenv_common::preparation::selection(&plans[0])
+        .unwrap()
+        .unwrap();
+    heartbeat["ready_preparations"] = json!([uenv_common::preparation::key(&selection).unwrap()]);
+    repo.heartbeat_worker(&heartbeat, now).unwrap();
+    assert!(reserve(&mut repo, "e-0", now).is_none());
+    complete_preparations(&mut repo, now);
+    // Full, draining and stale nodes stay unavailable despite exact readiness.
+    for (slots, draining, at) in [(0, false, now), (4, true, now), (4, false, now - 16000)] {
+        let mut heartbeat = hb("worker", slots);
+        heartbeat["draining"] = json!(draining);
         repo.heartbeat_worker(&heartbeat, at).unwrap();
-        assert!(
-            reserve(&mut repo, plan["episode_id"].as_str().unwrap(), now).is_some(),
-            "{scenario}"
-        );
-        let expected = if scenario == "ready" {
-            "z-cached"
-        } else {
-            "a-cold"
-        };
-        assert_eq!(repo.assigned(expected).unwrap().len(), 1, "{scenario}");
+        assert!(reserve(&mut repo, "e-0", now).is_none());
     }
+    repo.heartbeat_worker(&hb("worker", 4), now).unwrap();
+    assert!(reserve(&mut repo, "e-0", now).is_some());
 }
 
 #[test]
@@ -735,7 +804,8 @@ fn legacy_deployment_drain_flag_does_not_override_worker_heartbeat() {
     let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
     register(&mut repo, &plans[0], "w1", 4, now);
     let old = rusqlite::Connection::open(&path).unwrap();
-    old.execute_batch("ALTER TABLE workers ADD COLUMN draining INTEGER NOT NULL DEFAULT 1").unwrap();
+    old.execute_batch("ALTER TABLE workers ADD COLUMN draining INTEGER NOT NULL DEFAULT 1")
+        .unwrap();
     drop(old);
     drop(repo);
     let mut repo = EpisodeRepository::open(&path, 10).unwrap();
@@ -746,72 +816,313 @@ fn legacy_deployment_drain_flag_does_not_override_worker_heartbeat() {
 #[test]
 fn workspace_queue_is_transactional_and_dispatch_is_fair() {
     use uenv_server::domain::run_management::RunManagementRepository;
-    let tmp=tempfile::tempdir().unwrap();
-    let mut repo=EpisodeRepository::open(&tmp.path().join("quota.db"),100).unwrap();
-    let policy=json!({"max_pending_runs":10,"max_queued_episodes":2,"max_running_episodes":3,"max_preparing_episodes":3,"max_upload_bytes":1000,"max_stored_bytes":10000,"max_transfers":2});
-    let mut saved_plan=Value::Null;
-    for (space,count) in [("a",3),("b",1)] {
-        repo.workspace_quota(&json!({"workspace_id":space,"policy":policy})).unwrap();
-        let mut batch=fixture("batch_request");
-        batch["batch_id"]=json!(format!("batch-{space}")); batch["run_spec"]["run_id"]=json!(format!("run-{space}"));
-        let template=batch["episodes"][0].clone();
-        batch["episodes"]=json!((0..count).map(|i| { let mut e=template.clone(); e["batch_id"]=batch["batch_id"].clone();e["episode_id"]=json!(format!("{space}-{i}"));e["request_id"]=json!(format!("{space}-{i}"));e["sample_index"]=json!(i);e }).collect::<Vec<_>>());
-        let registration=json!({"run_id":batch["run_spec"]["run_id"],"name":"","purpose":batch["run_spec"]["purpose"],"planned_episodes":count,"dataset_package":batch["run_spec"]["dataset_package"],"datasets":[template["task"]["dataset"]],"workspace_id":space,"submitted_by":"user"});
-        repo.register_managed("run",&registration,1).unwrap();
-        let resolve=|e:&Value,run:&Value| { let mut p=fixture("execution_plan"); p["run_id"]=run["run_id"].clone();p["episode_id"]=e["episode_id"].clone();p["backend"]["resources"]=resources(1.0,12);p.as_object_mut().unwrap().remove("plan_digest");p["plan_digest"]=json!(uenv_contracts::digest(&p).unwrap());Ok(p) };
-        if space=="a" {
-            assert_eq!(repo.submit(&batch,&schema(),&resolve).unwrap_err().code,"WORKSPACE_QUEUE_QUOTA");
-            assert_eq!(repo.workspace_quota(&json!({"workspace_id":space})).unwrap()["queued_episodes"],0);
-            let mut larger=policy.clone();larger["max_queued_episodes"]=json!(4);
-            repo.workspace_quota(&json!({"workspace_id":space,"policy":larger})).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = EpisodeRepository::open(&tmp.path().join("quota.db"), 100).unwrap();
+    let policy = json!({"max_pending_runs":10,"max_queued_episodes":2,"max_running_episodes":3,"max_preparing_episodes":3,"max_upload_bytes":1000,"max_stored_bytes":10000,"max_transfers":2});
+    let mut saved_plan = Value::Null;
+    for (space, count) in [("a", 3), ("b", 1)] {
+        repo.workspace_quota(&json!({"workspace_id":space,"policy":policy}))
+            .unwrap();
+        let mut batch = fixture("batch_request");
+        batch["batch_id"] = json!(format!("batch-{space}"));
+        batch["run_spec"]["run_id"] = json!(format!("run-{space}"));
+        let template = batch["episodes"][0].clone();
+        batch["episodes"] = json!(
+            (0..count)
+                .map(|i| {
+                    let mut e = template.clone();
+                    e["batch_id"] = batch["batch_id"].clone();
+                    e["episode_id"] = json!(format!("{space}-{i}"));
+                    e["request_id"] = json!(format!("{space}-{i}"));
+                    e["sample_index"] = json!(i);
+                    e
+                })
+                .collect::<Vec<_>>()
+        );
+        let registration = json!({"run_id":batch["run_spec"]["run_id"],"name":"","purpose":batch["run_spec"]["purpose"],"planned_episodes":count,"dataset_package":batch["run_spec"]["dataset_package"],"datasets":[template["task"]["dataset"]],"workspace_id":space,"submitted_by":"user"});
+        repo.register_managed("run", &registration, 1).unwrap();
+        let resolve = |e: &Value, run: &Value| {
+            let mut p = fixture("execution_plan");
+            p["run_id"] = run["run_id"].clone();
+            p["episode_id"] = e["episode_id"].clone();
+            p["backend"]["resources"] = resources(1.0, 12);
+            p.as_object_mut().unwrap().remove("plan_digest");
+            p["plan_digest"] = json!(uenv_contracts::digest(&p).unwrap());
+            Ok(p)
+        };
+        if space == "a" {
+            assert_eq!(
+                repo.submit(&batch, &schema(), &resolve).unwrap_err().code,
+                "WORKSPACE_QUEUE_QUOTA"
+            );
+            assert_eq!(
+                repo.workspace_quota(&json!({"workspace_id":space}))
+                    .unwrap()["queued_episodes"],
+                0
+            );
+            let mut larger = policy.clone();
+            larger["max_queued_episodes"] = json!(4);
+            repo.workspace_quota(&json!({"workspace_id":space,"policy":larger}))
+                .unwrap();
         }
-        let receipt=repo.submit(&batch,&schema(),&resolve).unwrap();
-        assert_eq!(repo.submit(&batch,&schema(),&resolve).unwrap(),receipt);
-        saved_plan=resolve(&batch["episodes"][0],&batch["run_spec"]).unwrap();
+        let receipt = repo.submit(&batch, &schema(), &resolve).unwrap();
+        assert_eq!(repo.submit(&batch, &schema(), &resolve).unwrap(), receipt);
+        saved_plan = resolve(&batch["episodes"][0], &batch["run_spec"]).unwrap();
     }
-    let mut w=worker(&saved_plan,"shared",2);w["resource_capacity"]=resources(16.0,32);
-    w["resource_capacity"]["disk_bytes"]=json!(30000000000u64);
-    w["resource_capacity"]["process_limit"]=json!(4096);
-    repo.register_worker(&w).unwrap();repo.heartbeat_worker(&hb("shared",2),1).unwrap();
-    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, 2, 10000).unwrap();
-    for space in ["a","b"] {
-        assert_eq!(repo.workspace_quota(&json!({"workspace_id":space})).unwrap()["running_episodes"],1);
+    let mut w = worker(&saved_plan, "shared", 2);
+    w["resource_capacity"] = resources(16.0, 32);
+    w["resource_capacity"]["disk_bytes"] = json!(30000000000u64);
+    w["resource_capacity"]["process_limit"] = json!(4096);
+    repo.register_worker(&w).unwrap();
+    repo.heartbeat_worker(&hb("shared", 2), 1).unwrap();
+    complete_preparations(&mut repo, 1);
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, 2, 10000)
+        .unwrap();
+    for space in ["a", "b"] {
+        assert_eq!(
+            repo.workspace_quota(&json!({"workspace_id":space}))
+                .unwrap()["running_episodes"],
+            1
+        );
     }
-    repo.cancel_run("run-a",3).unwrap();
-    let usage=repo.workspace_quota(&json!({"workspace_id":"a"})).unwrap();
-    assert_eq!(usage["queued_episodes"],0);
-    assert_eq!(usage["running_episodes"],1); // The original reservation lives until cleanup.
+    repo.cancel_run("run-a", 3).unwrap();
+    let usage = repo.workspace_quota(&json!({"workspace_id":"a"})).unwrap();
+    assert_eq!(usage["queued_episodes"], 0);
+    assert_eq!(usage["running_episodes"], 1); // The original reservation lives until cleanup.
 }
 
 #[test]
 fn workspace_preparation_budget_defers_cold_work_until_worker_reports_ready() {
     use uenv_server::domain::run_management::RunManagementRepository;
-    let temp=tempfile::tempdir().unwrap();
-    let mut repo=EpisodeRepository::open(&temp.path().join("quota.db"),100).unwrap();
-    let policy=json!({"max_pending_runs":10,"max_queued_episodes":10,"max_running_episodes":2,"max_preparing_episodes":1,"max_upload_bytes":1000,"max_stored_bytes":10000,"max_transfers":2});
-    repo.workspace_quota(&json!({"workspace_id":"space","policy":policy})).unwrap();
-    let batch=fixture("batch_request");
-    let registration=json!({"run_id":batch["run_spec"]["run_id"],"name":"","purpose":batch["run_spec"]["purpose"],
+    let temp = tempfile::tempdir().unwrap();
+    let mut repo = EpisodeRepository::open(&temp.path().join("quota.db"), 100).unwrap();
+    let policy = json!({"max_pending_runs":10,"max_queued_episodes":10,"max_running_episodes":2,"max_preparing_episodes":1,"max_upload_bytes":1000,"max_stored_bytes":10000,"max_transfers":2});
+    repo.workspace_quota(&json!({"workspace_id":"space","policy":policy}))
+        .unwrap();
+    let batch = fixture("batch_request");
+    let registration = json!({"run_id":batch["run_spec"]["run_id"],"name":"","purpose":batch["run_spec"]["purpose"],
         "dataset_package":batch["run_spec"]["dataset_package"],"datasets":[batch["episodes"][0]["task"]["dataset"]],
         "planned_episodes":2,"workspace_id":"space","submitted_by":"user"});
-    repo.register_managed("run",&registration,1).unwrap();
-    let plans=enqueue(&mut repo,2);
-    let key=format!("sha256:{}","a".repeat(64));
-    let db=rusqlite::Connection::open(temp.path().join("quota.db")).unwrap();
+    repo.register_managed("run", &registration, 1).unwrap();
+    let plans = enqueue(&mut repo, 2);
+    let key = format!("sha256:{}", "a".repeat(64));
+    let db = rusqlite::Connection::open(temp.path().join("quota.db")).unwrap();
     for mut plan in plans.clone() {
-        plan["preparation_key"]=json!(key);
+        plan["preparation_key"] = json!(key);
         plan.as_object_mut().unwrap().remove("plan_digest");
-        plan["plan_digest"]=json!(uenv_contracts::digest(&plan).unwrap());
-        db.execute("UPDATE episodes SET plan=? WHERE episode_id=?",[plan.to_string(),plan["episode_id"].as_str().unwrap().to_owned()]).unwrap();
+        plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
+        db.execute(
+            "UPDATE episodes SET plan=? WHERE episode_id=?",
+            [
+                plan.to_string(),
+                plan["episode_id"].as_str().unwrap().to_owned(),
+            ],
+        )
+        .unwrap();
     }
-    let now=plans[0]["deadline_at_ms"].as_u64().unwrap()-10000;
-    let mut w=worker(&plans[0],"worker",2);
-    w["resource_capacity"]=json!({"cpu_cores":16,"memory_bytes":32,"disk_bytes":30000000000u64,"process_limit":4096});
-    repo.register_worker(&w).unwrap();repo.heartbeat_worker(&hb("worker",2),now).unwrap();
-    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 10000).unwrap();
-    assert_eq!(repo.assigned("worker").unwrap().len(),1);
-    let mut ready=hb("worker",1);ready["ready_preparations"]=json!([key]);
-    repo.heartbeat_worker(&ready,now+1).unwrap();
-    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now + 1, 10000).unwrap();
-    assert_eq!(repo.assigned("worker").unwrap().len(),2);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let mut w = worker(&plans[0], "worker", 2);
+    w["resource_capacity"] =
+        json!({"cpu_cores":16,"memory_bytes":32,"disk_bytes":30000000000u64,"process_limit":4096});
+    repo.register_worker(&w).unwrap();
+    repo.heartbeat_worker(&hb("worker", 2), now).unwrap();
+    repo.prepare_waiting(now).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM preparation_waiters", [], |r| r
+            .get::<_, u64>(0))
+            .unwrap(),
+        1
+    );
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 10000)
+        .unwrap();
+    assert!(repo.assigned("worker").unwrap().is_empty());
+    complete_preparations(&mut repo, now + 1);
+    repo.prepare_waiting(now + 1).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now + 1, 10000)
+        .unwrap();
+    assert_eq!(repo.assigned("worker").unwrap().len(), 2);
+}
+
+#[test]
+fn preparation_is_shared_durable_and_independent_of_execution_slots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("preparation.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plans = enqueue(&mut repo, 2);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let mut registration = worker(&plans[0], "w", 2);
+    registration["datasets"] = json!([]);
+    registration["components"] = json!([plans[0]["backend"]["implementation"]]);
+    repo.register_worker(&registration).unwrap();
+    repo.heartbeat_worker(&hb("w", 0), now).unwrap();
+    repo.prepare_waiting(now).unwrap();
+    let commands = repo.preparation_commands("w").unwrap();
+    assert_eq!(commands.len(), 1); // Two episodes, one immutable selection.
+    assert!(!commands[0].1);
+    assert!(repo.assigned("w").unwrap().is_empty());
+    drop(repo);
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    assert_eq!(repo.preparation_commands("w").unwrap(), commands);
+    repo.cancel_episode(&json!({"episode_id":"e-0","reason":"user"}), now + 1)
+        .unwrap();
+    repo.prepare_waiting(now + 1).unwrap();
+    assert!(!repo.preparation_commands("w").unwrap()[0].1);
+    repo.cancel_episode(&json!({"episode_id":"e-1","reason":"user"}), now + 2)
+        .unwrap();
+    repo.prepare_waiting(now + 2).unwrap();
+    assert!(repo.preparation_commands("w").unwrap()[0].1);
+    let mut report = commands[0].0.clone();
+    report.as_object_mut().unwrap().remove("selection");
+    report.as_object_mut().unwrap().remove("deadline_at_ms");
+    report["state"] = json!("ready");
+    repo.report_preparation("w", &report, now + 3).unwrap();
+    assert!(repo.preparation_commands("w").unwrap()[0].1); // Late success cannot undo cancel.
+    report["state"] = json!("cancelled");
+    repo.report_preparation("w", &report, now + 4).unwrap();
+    assert!(repo.preparation_commands("w").unwrap().is_empty());
+    assert!(repo.assigned("w").unwrap().is_empty());
+}
+
+#[test]
+fn restarted_worker_cannot_become_ready_from_a_previous_instance_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = EpisodeRepository::open(&tmp.path().join("restart.db"), 10).unwrap();
+    let plans = enqueue(&mut repo, 1);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let mut registration = worker(&plans[0], "w", 2);
+    repo.register_worker(&registration).unwrap();
+    repo.heartbeat_worker(&hb("w", 2), now).unwrap();
+    repo.prepare_waiting(now).unwrap();
+    let mut stale = repo.preparation_commands("w").unwrap()[0].0.clone();
+    registration["instance_id"] = json!("new-boot");
+    repo.register_worker(&registration).unwrap();
+    repo.heartbeat_worker(&hb("w", 2), now + 1).unwrap();
+    repo.prepare_waiting(now + 1).unwrap();
+    let current = repo.preparation_commands("w").unwrap()[0].0.clone();
+    assert!(current["generation"].as_u64().unwrap() > stale["generation"].as_u64().unwrap());
+    stale.as_object_mut().unwrap().remove("selection");
+    stale.as_object_mut().unwrap().remove("deadline_at_ms");
+    stale["state"] = json!("ready");
+    repo.report_preparation("w", &stale, now + 2).unwrap();
+    assert!(reserve(&mut repo, "e-0", now + 2).is_none());
+    complete_preparations(&mut repo, now + 3);
+    assert!(reserve(&mut repo, "e-0", now + 3).is_some());
+}
+
+#[test]
+fn admin_warmup_shares_queue_and_restarts_with_the_registered_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = EpisodeRepository::open(&tmp.path().join("warmup.db"), 10).unwrap();
+    let plan = fixture("execution_plan");
+    let mut registration = worker(&plan, "w", 1);
+    repo.register_worker(&registration).unwrap();
+    repo.heartbeat_worker(&hb("w", 0), 1).unwrap();
+    let selection = uenv_common::preparation::selection(&plan).unwrap().unwrap();
+    let request = json!({"intent_id":"operator-1","worker_ids":["w"],"selections":[selection.clone(),selection]});
+    repo.warm_resources(&request, 1).unwrap();
+    assert!(repo.preparation_commands("w").unwrap().is_empty());
+    repo.prepare_waiting(1).unwrap();
+    let old = repo.preparation_commands("w").unwrap();
+    assert_eq!(old.len(), 1);
+    assert!(repo.assigned("w").unwrap().is_empty());
+    assert!(repo.warm_resources(&request, 2).is_ok());
+    registration["instance_id"] = json!("replacement");
+    repo.register_worker(&registration).unwrap();
+    repo.heartbeat_worker(&hb("w", 0), 3).unwrap();
+    repo.prepare_waiting(3).unwrap();
+    let current = repo.preparation_commands("w").unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].0["worker_instance"], "replacement");
+    assert!(
+        current[0].0["generation"].as_u64().unwrap() > old[0].0["generation"].as_u64().unwrap()
+    );
+}
+
+#[test]
+fn a_local_preparation_failure_can_move_to_another_compatible_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = EpisodeRepository::open(&tmp.path().join("retry.db"), 10).unwrap();
+    let plans = enqueue(&mut repo, 1);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    for id in ["a", "b"] {
+        repo.register_worker(&worker(&plans[0], id, 1)).unwrap();
+        repo.heartbeat_worker(&hb(id, 1), now).unwrap();
+    }
+    repo.prepare_waiting(now).unwrap();
+    let mut failed = repo.preparation_commands("a").unwrap()[0].0.clone();
+    failed.as_object_mut().unwrap().remove("selection");
+    failed.as_object_mut().unwrap().remove("deadline_at_ms");
+    failed["state"] = json!("failed");
+    failed["error_code"] = json!("COMPONENT_ROLE_LOAD_FAILED");
+    repo.report_preparation("a", &failed, now + 1).unwrap();
+    let status = repo
+        .run_status(plans[0]["run_id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        status["preparation_counts"][0]["error_code"],
+        "COMPONENT_ROLE_LOAD_FAILED"
+    );
+    assert_eq!(status["preparation_counts"][0]["failure_count"], 1);
+    repo.prepare_waiting(now + 2).unwrap();
+    assert_eq!(repo.preparation_commands("b").unwrap().len(), 1);
+    complete_preparations(&mut repo, now + 3);
+    assert!(reserve(&mut repo, "e-0", now + 3).is_some());
+}
+
+#[test]
+fn warmup_status_remains_pending_during_bounded_transient_retry() {
+    use uenv_common::ports::{Clock, SystemClock};
+    let now = SystemClock.unix_time_ms();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = EpisodeRepository::open(&tmp.path().join("warm-retry.db"), 10).unwrap();
+    let plan = fixture("execution_plan");
+    repo.register_worker(&worker(&plan, "w", 1)).unwrap();
+    repo.heartbeat_worker(&hb("w", 0), now).unwrap();
+    let selection = uenv_common::preparation::selection(&plan).unwrap().unwrap();
+    repo.warm_resources(
+        &json!({"intent_id":"retry-observer","worker_ids":["w"],"selections":[selection]}),
+        now,
+    )
+    .unwrap();
+    repo.prepare_waiting(now).unwrap();
+    for failure in 1..=3 {
+        let mut report = repo.preparation_commands("w").unwrap()[0].0.clone();
+        report.as_object_mut().unwrap().remove("selection");
+        report.as_object_mut().unwrap().remove("deadline_at_ms");
+        report["state"] = json!("failed");
+        report["error_code"] = json!("IMAGE_PREPARATION_FAILED");
+        report["updated_at_ms"] = json!(now);
+        repo.report_preparation("w", &report, now).unwrap();
+        assert_eq!(
+            repo.warmup_status("retry-observer").unwrap()["preparations"][0]["state"],
+            if failure < 3 { "pending" } else { "failed" }
+        );
+        repo.prepare_waiting(now + 1001).unwrap();
+    }
+}
+
+#[test]
+fn queue_timeout_preserves_the_preparation_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = EpisodeRepository::open(&tmp.path().join("failure.db"), 10).unwrap();
+    let plan = enqueue(&mut repo, 1).remove(0);
+    let deadline = plan["deadline_at_ms"].as_u64().unwrap();
+    let now = deadline - 10000;
+    repo.register_worker(&worker(&plan, "w", 1)).unwrap();
+    repo.heartbeat_worker(&hb("w", 1), now).unwrap();
+    repo.prepare_waiting(now).unwrap();
+    let mut report = repo.preparation_commands("w").unwrap()[0].0.clone();
+    report.as_object_mut().unwrap().remove("selection");
+    report.as_object_mut().unwrap().remove("deadline_at_ms");
+    report["state"] = json!("failed");
+    report["error_code"] = json!("PREPARATION_DISK_FULL");
+    repo.report_preparation("w", &report, now + 1).unwrap();
+    repo.expire_deadlines(deadline).unwrap();
+    let result = repo
+        .results(plan["run_id"].as_str().unwrap())
+        .unwrap()
+        .remove(0);
+    assert_eq!(result["error"]["code"], "PREPARATION_DISK_FULL");
+    assert_eq!(result["execution_status"], "timeout");
+    assert_eq!(result["usage"]["generation_count"], 0);
 }

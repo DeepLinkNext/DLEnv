@@ -408,12 +408,6 @@ pub fn compatible(worker: &Value, plan: &Value) -> bool {
         };
         return required.iter().all(|value| capabilities.contains(value));
     }
-    if !worker["datasets"]
-        .as_array()
-        .is_some_and(|values| values.contains(&plan["resolved_dataset"]))
-    {
-        return false;
-    }
     let Some(capabilities) = worker["capabilities"].as_array() else {
         return false;
     };
@@ -426,20 +420,7 @@ pub fn compatible(worker: &Value, plan: &Value) -> bool {
     let Some(components) = worker["components"].as_array() else {
         return false;
     };
-    [
-        &plan["dataset_package"],
-        &plan["agent"]["implementation"],
-        &plan["backend"]["implementation"],
-    ]
-    .into_iter()
-    .chain(
-        plan["tools"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|t| &t["implementation"]),
-    )
-    .all(|v| components.contains(v))
+    components.contains(&plan["backend"]["implementation"])
 }
 
 #[cfg(test)]

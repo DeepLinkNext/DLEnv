@@ -35,6 +35,11 @@ impl ContractSchema {
         schema
     }
 
+    /// Persist the verified, attempt-local schema set with the original claim.
+    pub fn extensions(&self) -> impl Iterator<Item = &Value> {
+        self.extensions.values()
+    }
+
     pub fn register_extension(&mut self, schema: Value) -> Result<()> {
         if !jsonschema::meta::try_is_valid(&schema).unwrap_or(false) {
             return Err(ControlError::new("INVALID_EXTENSION_SCHEMA"));
@@ -67,11 +72,17 @@ impl ContractSchema {
     /// Reuse compiled validators across requests and identical registry clones.
     pub fn validator(&self, name: &str) -> Result<Arc<jsonschema::Validator>> {
         self.definition(name)?;
-        if let Some(validator) = self.validators.read()
-            .map_err(|_| ControlError::new("SCHEMA_CACHE_LOCK_POISONED"))?.get(name) {
+        if let Some(validator) = self
+            .validators
+            .read()
+            .map_err(|_| ControlError::new("SCHEMA_CACHE_LOCK_POISONED"))?
+            .get(name)
+        {
             return Ok(validator.clone());
         }
-        let mut validators = self.validators.write()
+        let mut validators = self
+            .validators
+            .write()
             .map_err(|_| ControlError::new("SCHEMA_CACHE_LOCK_POISONED"))?;
         if let Some(validator) = validators.get(name) {
             return Ok(validator.clone());

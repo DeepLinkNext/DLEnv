@@ -139,3 +139,35 @@ pub async fn close_instance(
     client.close_instance(Request::new(value)).await?;
     Ok(())
 }
+
+/// Reuses the authenticated Worker channel; ACK never marks a preparation ready.
+pub async fn deliver_preparations(
+    endpoint: &str,
+    commands: Vec<(Value, bool)>,
+    schema: &ContractSchema,
+) -> Result<(), Status> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let mut client = connect(endpoint).await?;
+    for (mut request, cancel) in commands {
+        if cancel {
+            request.as_object_mut().unwrap().remove("selection");
+            request.as_object_mut().unwrap().remove("deadline_at_ms");
+            client
+                .cancel_preparation(Request::new(
+                    wire::from_json("PreparationCancellation", &request, schema)
+                        .map_err(|e| Status::failed_precondition(e.code))?,
+                ))
+                .await?;
+        } else {
+            client
+                .prepare_resources(Request::new(
+                    wire::from_json("PreparationRequest", &request, schema)
+                        .map_err(|e| Status::failed_precondition(e.code))?,
+                ))
+                .await?;
+        }
+    }
+    Ok(())
+}

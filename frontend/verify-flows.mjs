@@ -263,14 +263,14 @@ context.capabilities = { platform: true, deployment: false };
 tree = render(delivery.ResourceDelivery, { resource: authored, component: liveAgent, onClose() {} });
 await settle();
 assert.equal(targetReads, 0, "users without deployment permission do not query managed nodes");
-assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("启用所选固定版本")).length, 0);
+assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("预热所选版本")).length, 0);
 context.capabilities = { management: true, deployment: true };
 tree = render(delivery.ResourceDelivery, { resource: authored, component: liveAgent, onClose() {} });
 await settle();
 assert.equal(targetReads, 1, "existing deployment capability enables the original node query");
 context.capabilities = { platform: true, deployment: false };
 tree = render(delivery.ResourceDelivery, { resource: authored, component: liveAgent, onClose() {} });
-assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("启用所选固定版本")).length, 0, "a capability change hides previously loaded deployment controls");
+assert.equal(nodes(tree, n => n.type === "Button" && text(n).includes("预热所选版本")).length, 0, "a capability change hides previously loaded deployment controls");
 assert.equal(targetReads, 1);
 context.capabilities = { management: true, deployment: true };
 reset();
@@ -293,7 +293,7 @@ assert.equal(publishInputs[0].input.files, undefined);
 assert.equal(
   nodes(
     tree,
-    (n) => n.type === "Button" && text(n).includes("启用所选固定版本"),
+    (n) => n.type === "Button" && text(n).includes("预热所选版本"),
   ).length,
   0,
 );
@@ -311,7 +311,7 @@ await settle();
 tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
 await settle();
 tree = render(delivery.ResourceDelivery, { resource: authored, onClose() {} });
-assert.ok(button(tree, "启用所选固定版本").disabled);
+assert.ok(button(tree, "预热所选版本").disabled);
 nodes(
   tree,
   (n) => n.type === "input" && n.props.type === "checkbox",
@@ -323,12 +323,12 @@ runApi.enableResource = async (input, key) => {
     id: key,
     kind: "resource_enable",
     state: "running",
-    stage: "applying_configuration",
+    stage: "preparing_resources",
     created_at_ms: 1,
     updated_at_ms: 1,
   });
 };
-button(tree, "启用所选固定版本").onClick();
+button(tree, "预热所选版本").onClick();
 await settle();
 assert.equal(enableInputs.length, 1);
 assert.deepEqual(

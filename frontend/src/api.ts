@@ -673,6 +673,7 @@ export interface RunStatus {
   run_id: string;
   cancellation_requested: boolean;
   counts: { state: RunState; episode_count: number }[];
+  preparation_counts?: { state: "waiting" | "preparing" | "ready" | "failed"; episode_count: number; error_code?: string; failure_count?: number }[];
 }
 export interface RunPage {
   runs: RunStatus[];
@@ -739,6 +740,13 @@ export function readRunStatus(value: unknown): RunStatus {
     run_id: text(v.run_id),
     cancellation_requested: boolean(v.cancellation_requested),
     counts,
+    preparation_counts: v.preparation_counts === undefined ? [] : array(v.preparation_counts, item => {
+      const entry = object(item), state = text(entry.state);
+      if (state !== "waiting" && state !== "preparing" && state !== "ready" && state !== "failed") return invalid();
+      return {state, episode_count: integer(entry.episode_count),
+        error_code: entry.error_code === undefined ? undefined : text(entry.error_code),
+        failure_count: entry.failure_count === undefined ? undefined : integer(entry.failure_count)};
+    }),
   };
 }
 export function runProgress(run: RunStatus) {

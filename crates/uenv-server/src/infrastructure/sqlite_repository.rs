@@ -591,6 +591,7 @@ fn finish_shadow_observations(
 }
 
 mod management;
+mod preparation;
 mod quota;
 mod result_storage;
 mod retention;
@@ -816,6 +817,7 @@ impl SqliteEpisodeRepository {
             [uuid::Uuid::new_v4().to_string()]).map_err(db_error)?;
         management::initialize(&db)?;
         quota::initialize(&db)?;
+        preparation::initialize(&db)?;
         result_storage::initialize(&db)?;
         Ok(Self {
             db,
@@ -890,6 +892,21 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         Ok(new_version)
     }
 
+    fn warm_resources(&mut self, request: &Value, now: u64) -> Result<Value> {
+        preparation::warm(&mut self.db, request, now)
+    }
+    fn warmup_status(&self, intent: &str) -> Result<Value> {
+        preparation::warmup_status(&self.db, intent)
+    }
+    fn prepare_waiting(&mut self, now: u64) -> Result<()> {
+        preparation::assign(&mut self.db, now)
+    }
+    fn preparation_commands(&self, worker: &str) -> Result<Vec<(Value, bool)>> {
+        preparation::commands(&self.db, worker)
+    }
+    fn report_preparation(&mut self, worker: &str, report: &Value, now: u64) -> Result<()> {
+        preparation::report(&self.db, worker, report, now)
+    }
     fn storage_identity(&self) -> Result<String> {
         self.db
             .query_row(
@@ -1262,7 +1279,18 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         {
             return Ok(false);
         }
-        if old.is_some() {
+        let same_platform = old.as_ref().is_some_and(|raw| {
+            let mut previous = decode(raw.clone()).unwrap_or(Value::Null);
+            let mut current = worker.clone();
+            if let Some(value) = previous.as_object_mut() {
+                value.remove("instance_id");
+            }
+            if let Some(value) = current.as_object_mut() {
+                value.remove("instance_id");
+            }
+            previous == current
+        });
+        if old.is_some() && !same_platform {
             let active: u64 = tx
                 .query_row(
                     "SELECT count(*) FROM dispatches WHERE worker_id=? AND released_at_ms IS NULL",
@@ -1945,6 +1973,13 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
                 })
                 .map_err(db_error)?;
             let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now,"usage":usage,"error":{"code":"QUEUE_TIMEOUT","phase":"queue","message":"Deadline reached before dispatch","retryable":false}});
+            if state == "queued" {
+                if let Some(code) = preparation::failure(&tx, id)? {
+                    result["error"]["code"] = json!(code);
+                    result["error"]["message"] =
+                        json!("Resource preparation failed before the queue deadline");
+                }
+            }
             if plan["execution_kind"] == "instance_interaction" {
                 result["execution_kind"] = json!("instance_interaction");
             } else {
@@ -2444,7 +2479,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_error)?;
         Ok(
-            json!({"run_id":run_id, "cancellation_requested":cancellation_requested, "counts":counts}),
+            json!({"run_id":run_id, "cancellation_requested":cancellation_requested, "counts":counts, "preparation_counts":preparation::counts(&tx,run_id)?}),
         )
     }
 
@@ -2569,29 +2604,10 @@ fn dispatch_in(
         return Err(ControlError::new("RETRY_BACKOFF_ACTIVE"));
     }
     let plan = decode(plan)?;
-    let required = uenv_contracts::array(&plan, "required_capabilities")?;
-    let available = uenv_contracts::array(worker, "capabilities")?;
-    if required.iter().any(|c| !available.contains(c)) {
+    // Business content is admitted by the preparation state in reserve_in and
+    // by the Worker's immutable snapshot. Registration describes platform ability.
+    if !crate::domain::resource_fit::compatible(worker, &plan) {
         return Err(ControlError::new("WORKER_CAPABILITY_MISMATCH"));
-    }
-    let components = uenv_contracts::array(worker, "components")?;
-    // Instance plans select no catalog components (see resource_fit::compatible).
-    if plan["execution_kind"] != "instance_interaction" {
-        for selected in [
-            &plan["dataset_package"],
-            &plan["agent"]["implementation"],
-            &plan["backend"]["implementation"],
-        ]
-        .into_iter()
-        .chain(
-            uenv_contracts::array(&plan, "tools")?
-                .iter()
-                .map(|v| &v["implementation"]),
-        ) {
-            if !components.contains(selected) {
-                return Err(ControlError::new("WORKER_COMPONENT_UNAVAILABLE"));
-            }
-        }
     }
     let worker_id = string(worker, "worker_id")?;
     let mut statement = tx
@@ -2834,7 +2850,6 @@ fn reserve_in(
     if u64_field(&plan, "deadline_at_ms")? <= now {
         return Ok(None);
     }
-    let may_prepare = quota::preparation_available(tx, &run_id, snapshots)?;
     let mut candidates = Vec::new();
     let profile_key = if resource_shadow && !instance {
         Some(crate::domain::resource_estimate::profile_key(&plan)?)
@@ -2916,13 +2931,7 @@ fn reserve_in(
         if !resource_fit::fits(placement_capacity, &allocations)? {
             continue;
         }
-        if !may_prepare
-            && plan.get("preparation_key").is_some_and(|key| {
-                !hb["ready_preparations"]
-                    .as_array()
-                    .is_some_and(|items| items.contains(key))
-            })
-        {
+        if !preparation::ready(tx, &plan, worker)? {
             continue;
         }
         candidates.push(Candidate {
@@ -2932,11 +2941,7 @@ fn reserve_in(
                 placement_capacity,
                 &allocations,
             )?,
-            preparation_ready: plan.get("preparation_key").is_some_and(|key| {
-                hb["ready_preparations"]
-                    .as_array()
-                    .is_some_and(|ready| ready.contains(key))
-            }),
+            preparation_ready: true,
         });
     }
     let after: Option<String> = tx

@@ -1,6 +1,6 @@
+pub mod available_resources;
 pub mod checkpoint;
 pub mod episode_service;
-pub mod available_resources;
 
 pub mod managed_executor;
 
@@ -12,3 +12,7 @@ pub mod recovery;
 pub mod runtime_resources;
 
 pub mod prewarm;
+
+pub mod preparation_snapshot;
+
+pub mod preparation_cache;

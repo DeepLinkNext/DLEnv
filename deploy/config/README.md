@@ -23,15 +23,15 @@ Docker/Podman 守护进程及其创建的容器由后端运行配置管理，须
 
 `cluster-multihost.yaml` 已为每个节点分别填写 SSH 示例；`cluster-local.yaml` 使用本地连接，不填写 SSH。显式填写相同的 `credential_group` 时，同组节点可以共用密码输入；`password_env` 引用控制机上相应节点的密码环境变量。主机密钥核对和变化拒绝规则保持生效。
 
-## 声明 Worker 组件
+## 声明 Worker 启动预热内容
 
 `worker.yaml` 的 `components.agents` 和 `components.tools` 按包的 `id`、`version` 选择，允许再填写 `digest` 锁定摘要。`components.datasets` 按数据集的 `id`、`revision`、`split`、`subset` 选择，系统从该发布记录读取它绑定的代码包。
 
 每项可填写 `source`，指定已构建并验证的离线发布目录。省略时，安装器从选定的共享 Hub 获取。默认 `current/defaults/...` 引用发行包自带内容。新建本地 Hub 时，安装器同时发布所选离线内容；连接共享 Hub 时只读取，所选版本需要事先发布。
 
-数据集项的 `process_profiles` 只填写管理员已验证适用的 Process 运行配置名称；名称必须在 `runtime.process_profiles` 中存在。容器任务还需准备 Docker/Podman 和所需固定镜像。
+数据集项的 `process_profiles` 只填写管理员已验证适用的 Process 运行配置名称；名称必须在 `runtime.process_profiles` 中存在。容器任务需要已安装的 Docker/Podman；固定镜像通过统一准备队列按需拉取或提前预热。
 
-Worker 启动时只启用明确声明且校验通过的组件。包保存在平台 rootfs 的 `packages/<digest>/`，原始数据发布记录保存在 `datasets/<identity-hash>/dataset-release.json`；路径由系统推导。包清单、Schema 和发布记录都是既有制品本身，不另行维护汇总的组件索引或安装位置文件。
+这些声明提供启动预热意图，不限制 Worker 可执行的业务组件。任务引用其他已发布内容时，Server 分配准备需求，Worker 通过同一队列自动安装、校验和缓存，无需修改组件清单或重启。包保存在平台 rootfs 的 `packages/<digest>/`，原始数据发布记录保存在 `datasets/<identity-hash>/dataset-release.json`；路径由系统推导。包清单、Schema 和发布记录都是既有制品本身，不另行维护汇总的组件索引或安装位置文件。
 
 集群入口根据拓扑为 Worker 设置 Hub 和 Server 地址，并根据集群名、节点名确定 Worker 身份，无需在模板中重复填写。启动时从 Hub 或本地 `source` 安装缺失组件；校验通过的已有组件直接复用。已经安装的内容仍先校验，损坏制品不能作为可用组件注册。
 

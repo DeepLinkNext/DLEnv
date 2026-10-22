@@ -18,7 +18,13 @@ impl AttemptExecutor for NoExecution {
     fn recover(&self, _: &Value) -> Result<()> {
         Ok(())
     }
-    fn execute(&self, _: &Value, _: &mut LocalFileStore, _: &RpcCancellation) -> Result<Value> {
+    fn execute(
+        &self,
+        _: &Value,
+        _: Option<&uenv_worker::application::preparation_snapshot::PreparedSnapshot>,
+        _: &mut LocalFileStore,
+        _: &RpcCancellation,
+    ) -> Result<Value> {
         panic!("no task execution")
     }
 }

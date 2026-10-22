@@ -2616,6 +2616,17 @@
             "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedDataset"
           },
           "description": "【功能：固定数据发布与预热】datasets"
+        },
+        "instance_id": {
+          "type": "string",
+          "description": "【功能：动态准备节点身份】instance_id",
+          "minLength": 1
+        },
+        "preparation_slots": {
+          "type": "integer",
+          "description": "【功能：动态准备节点身份】preparation_slots",
+          "minimum": 1,
+          "maximum": 32
         }
       },
       "required": [
@@ -3355,6 +3366,226 @@
         "seen_at_ms",
         "draining",
         "reservations"
+      ]
+    },
+    "NativeProfileBinding": {
+      "type": "object",
+      "description": "【功能：资源准备】显式原生兼容性绑定；消息缺失表示不变更绑定",
+      "additionalProperties": false,
+      "properties": {
+        "profiles": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "【功能：资源准备】已验证的原生配置名称",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "profiles"
+      ]
+    },
+    "ResourceSelection": {
+      "type": "object",
+      "description": "【功能：资源准备】固定内容选择；任务选择完整，管理员预热可只选择一个角色",
+      "additionalProperties": false,
+      "dependentRequired": {
+        "dataset": [
+          "dataset_package"
+        ],
+        "dataset_package": [
+          "dataset"
+        ],
+        "native_binding": [
+          "dataset"
+        ]
+      },
+      "anyOf": [
+        {
+          "required": [
+            "dataset"
+          ]
+        },
+        {
+          "required": [
+            "agent"
+          ]
+        },
+        {
+          "properties": {
+            "tools": {
+              "minItems": 1
+            }
+          }
+        }
+      ],
+      "properties": {
+        "dataset": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedDataset",
+          "description": "【功能：资源准备】dataset"
+        },
+        "dataset_package": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent",
+          "description": "【功能：资源准备】dataset_package"
+        },
+        "agent": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent",
+          "description": "【功能：资源准备】agent"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent"
+          },
+          "description": "【功能：资源准备】tools"
+        },
+        "backend": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent",
+          "description": "【功能：资源准备】backend"
+        },
+        "runtime": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/RuntimeSpec",
+          "description": "【功能：资源准备】runtime"
+        },
+        "native_binding": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/NativeProfileBinding",
+          "description": "【功能：资源准备】管理员确认的数据版本与节点原生运行配置绑定"
+        }
+      },
+      "required": [
+        "tools",
+        "backend"
+      ]
+    },
+    "PreparationRequest": {
+      "type": "object",
+      "description": "【功能：资源准备】Persisted preparation assignment. Acceptance is not resource readiness.",
+      "additionalProperties": false,
+      "properties": {
+        "preparation_id": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "【功能：资源准备】preparation_id"
+        },
+        "worker_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：资源准备】worker_id"
+        },
+        "worker_instance": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：资源准备】worker_instance"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：资源准备】generation"
+        },
+        "selection": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResourceSelection",
+          "description": "【功能：资源准备】selection"
+        },
+        "deadline_at_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：资源准备】deadline_at_ms"
+        }
+      },
+      "required": [
+        "preparation_id",
+        "worker_id",
+        "worker_instance",
+        "generation",
+        "selection",
+        "deadline_at_ms"
+      ]
+    },
+    "PreparationCancellation": {
+      "type": "object",
+      "description": "【功能：资源准备】Cancel this assignment generation only; other waiters retain their resources.",
+      "additionalProperties": false,
+      "properties": {
+        "preparation_id": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "【功能：资源准备】preparation_id"
+        },
+        "worker_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：资源准备】worker_id"
+        },
+        "worker_instance": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：资源准备】worker_instance"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：资源准备】generation"
+        }
+      },
+      "required": [
+        "preparation_id",
+        "worker_id",
+        "worker_instance",
+        "generation"
+      ]
+    },
+    "PreparationReport": {
+      "type": "object",
+      "description": "【功能：资源准备】Exact preparation outcome fenced by Worker epoch and assignment generation.",
+      "additionalProperties": false,
+      "properties": {
+        "preparation_id": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "【功能：资源准备】preparation_id"
+        },
+        "worker_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：资源准备】worker_id"
+        },
+        "worker_instance": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：资源准备】worker_instance"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：资源准备】generation"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "preparing",
+            "ready",
+            "failed",
+            "cancelled"
+          ],
+          "description": "【功能：资源准备】state"
+        },
+        "error_code": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "【功能：资源准备】error_code"
+        }
+      },
+      "required": [
+        "preparation_id",
+        "worker_id",
+        "worker_instance",
+        "generation",
+        "state"
       ]
     },
     "HubVersionRef": {
@@ -5247,6 +5478,81 @@
         "running_episodes"
       ]
     },
+    "ResourceWarmupRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：管理员预热】沿用任务准备队列，登记和查询有期限的预热意图",
+      "properties": {
+        "intent_id": {
+          "type": "string",
+          "description": "【功能：管理员预热】intent_id",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "worker_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "【功能：管理员预热】worker_ids",
+          "minItems": 1,
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "selections": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ResourceSelection"
+          },
+          "description": "【功能：管理员预热】selections",
+          "minItems": 1,
+          "maxItems": 128
+        }
+      },
+      "required": [
+        "intent_id",
+        "worker_ids",
+        "selections"
+      ]
+    },
+    "ResourceWarmupQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：管理员预热】沿用任务准备队列，登记和查询有期限的预热意图",
+      "properties": {
+        "intent_id": {
+          "type": "string",
+          "description": "【功能：管理员预热】intent_id",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "intent_id"
+      ]
+    },
+    "ResourceWarmupStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：管理员预热】沿用任务准备队列，登记和查询有期限的预热意图",
+      "properties": {
+        "intent_id": {
+          "type": "string",
+          "description": "【功能：管理员预热】intent_id"
+        },
+        "preparations": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/PreparationReport"
+          },
+          "description": "【功能：管理员预热】preparations"
+        }
+      },
+      "required": [
+        "intent_id",
+        "preparations"
+      ]
+    },
     "CompanionContainer": {
       "type": "object",
       "description": "【功能：工具配套容器】工具包作者声明，Worker 读取并创建同一 attempt 的配套服务；多个已选工具的声明必须一致",
@@ -6129,6 +6435,13 @@
           },
           "maxItems": 10,
           "description": "【功能：运行状态查询结果】Server 返回各已存在状态的任务数量；缺少某状态表示其任务数为零"
+        },
+        "preparation_counts": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/RunPreparationCount"
+          },
+          "description": "【功能：运行环境准备】排队任务的环境依赖状态，与客户端提交阶段区分"
         }
       },
       "required": [
@@ -6364,6 +6677,42 @@
         "ready_workers",
         "missing_heartbeat",
         "capacity"
+      ]
+    },
+    "RunPreparationCount": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：运行环境准备】同一事务读取的依赖状态数量，不创建执行 attempt",
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": [
+            "waiting",
+            "preparing",
+            "ready",
+            "failed"
+          ],
+          "description": "【功能：运行环境准备】等待分配、正在准备、等待执行或准备失败"
+        },
+        "episode_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行环境准备】对应的排队任务数量"
+        },
+        "error_code": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：运行环境准备】当前失败原因；不返回节点凭据或路径"
+        },
+        "failure_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行环境准备】该节点实例已报告的失败次数"
+        }
+      },
+      "required": [
+        "state",
+        "episode_count"
       ]
     },
     "StateEvent": {

@@ -23,7 +23,7 @@ import time
 
 sys.dont_write_bytecode = True
 from deploy.installer.state import read, atomic, write_json, safe_home, deployment_lock
-from deploy.installer.configuration import configuration_changes
+from deploy.installer.configuration import configuration_changes, migrate_worker_configuration
 from deploy.installer.release import release_directory, validate_release, main as install_program
 from deploy.installer.release_files import file_digest, payload_files
 from deploy.installer.topology import systemd_slice, registry_auth, service_auth
@@ -407,6 +407,16 @@ def build_configuration(home, release, generation, settings, identities):
         payload = source.read_bytes()
         if hashlib.sha256(payload).hexdigest() != hashes[role + ".yaml"]:
             raise ValueError("YAML changed during installation")
+        if role == "worker":
+            migrated = migrate_worker_configuration(configs[role])
+            if migrated != configs[role]:
+                from deploy.installer.content import yaml
+                # Original input remains untouched and the new generation keeps
+                # a private recovery copy beside its converted configuration.
+                atomic(cfg / (source.name + ".before-preparation-migration"), payload)
+                own(cfg / (source.name + ".before-preparation-migration"), identities.get(role, (0, 0)), 0o600)
+                payload = yaml.safe_dump(migrated, sort_keys=False).encode("utf-8")
+                configs[role] = migrated
         atomic(cfg / source.name, payload)
         own(cfg / source.name, identities.get(role, (0, 0)), 0o600)
     connection = settings.get("client")
@@ -471,7 +481,7 @@ def build_configuration(home, release, generation, settings, identities):
 
 
 def probe_configuration(home, release, generation, settings):
-    config = load_configurations(release, settings)[0]["worker"]
+    config = migrate_worker_configuration(load_configurations(release, settings)[0]["worker"])
     def candidate(value):
         # Probe the staged generation before moving the active installation links.
         path = Path(value)

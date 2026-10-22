@@ -132,6 +132,30 @@ fn read_cgroup_resource_sample(group: &Path) -> Option<Value> {
     Some(sample)
 }
 
+/// Available unprivileged capacity of the actual local storage filesystem.
+/// Reserved root blocks are intentionally excluded.
+pub fn storage_capacity(path: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let device = fs::metadata(path)
+        .map_err(|_| ControlError::new("STORAGE_CAPACITY_UNAVAILABLE"))?
+        .dev();
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| ControlError::new("INVALID_STORAGE_PATH"))?;
+    // SAFETY: path is NUL terminated; statvfs initializes the C output.
+    let available = unsafe {
+        let mut info: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(path.as_ptr(), &mut info) != 0 {
+            return Err(ControlError::new("STORAGE_CAPACITY_UNAVAILABLE"));
+        }
+        (info.f_bavail as u64).saturating_mul(if info.f_frsize == 0 {
+            info.f_bsize as u64
+        } else {
+            info.f_frsize as u64
+        })
+    };
+    Ok((device, available))
+}
+
 fn statvfs_tmpfs(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -503,6 +527,41 @@ impl LinuxBackend {
         };
         Ok(json!({"plan_digest":plan["plan_digest"], "driver":driver,
             "cgroup_parent":parent.canonicalize().map_err(io_error)?}))
+    }
+
+    /// Match the durable owner to a configured driver before reclaiming resources.
+    /// Dataset compatibility bindings may change while an old attempt still exists.
+    pub fn recover_configured_attempt(
+        engines: Vec<Engine>,
+        parent: &Path,
+        plan: &Value,
+    ) -> Result<()> {
+        if engines.is_empty() {
+            return Err(ControlError::new("BACKEND_ROLE_DRIVER_UNAVAILABLE"));
+        }
+        let parent = parent.canonicalize().map_err(io_error)?;
+        let marker = parent
+            .join(Self::attempt_name(plan, &parent)?)
+            .join("owner.json");
+        if marker.exists() {
+            let actual: Value = serde_json::from_slice(&fs::read(&marker).map_err(io_error)?)
+                .map_err(|_| ControlError::new("RESOURCE_OWNER_INVALID"))?;
+            for engine in engines {
+                let expected = Self::owner(&engine, plan)?;
+                let legacy = matches!(engine, Engine::Process { .. })
+                    && actual.as_object().is_some_and(|o| o.len() == 2)
+                    && actual["plan_digest"] == expected["plan_digest"]
+                    && actual["cgroup_parent"] == expected["cgroup_parent"];
+                if actual == expected || legacy {
+                    return Self::recover_attempt(engine, &parent, plan);
+                }
+            }
+            return Err(ControlError::new("RESOURCE_OWNER_MISMATCH"));
+        }
+        for engine in engines {
+            Self::recover_attempt(engine, &parent, plan)?;
+        }
+        Ok(())
     }
 
     /// Only the exact, owner-verified attempt may be reclaimed at startup.
@@ -2307,6 +2366,36 @@ mod role_mount_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn recovery_uses_owned_profile_after_dataset_binding_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let groups = tempfile::tempdir().unwrap();
+        let engine = |id: &str| Engine::Process {
+            profile_id: id.into(),
+            rootfs: root.path().join(id),
+            bubblewrap: "/unused".into(),
+            cgroup_parent: groups.path().into(),
+        };
+        let plan = json!({"plan_digest":"sha256:owned-attempt","internet_access":false});
+        let backend = LinuxBackend::for_attempt(engine("old"), root.path(), &plan).unwrap();
+        let session = backend.root.clone();
+        std::mem::forget(backend); // Simulate loss of the owner process before open.
+        assert_eq!(
+            LinuxBackend::recover_configured_attempt(vec![engine("new")], root.path(), &plan)
+                .unwrap_err()
+                .code,
+            "RESOURCE_OWNER_MISMATCH"
+        );
+        assert!(session.exists());
+        LinuxBackend::recover_configured_attempt(
+            vec![engine("new"), engine("old")],
+            root.path(),
+            &plan,
+        )
+        .unwrap();
+        assert!(!session.exists());
     }
 
     #[test]

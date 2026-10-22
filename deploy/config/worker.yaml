@@ -10,8 +10,8 @@ resource_capacity:
   memory_bytes: 4294967296
   process_limit: 256
   disk_bytes: 4294967296
-# Worker reads these declarations and prepares verified components before registration.
-# Hub 连接由集群拓扑确定；Worker 启动时获取缺失组件，校验并复用已有缓存。
+# Optional startup warmup; task demand uses the same preparation queue.
+# Hub 连接由集群拓扑确定；清单不限制新任务可使用的已发布组件。
 components:
   # Add datasets when preparing evaluation or training tasks.
   datasets: []
@@ -36,9 +36,10 @@ runtime:
   platform_rootfs: config/../rootfs
   session_directory: state/worker/sessions
   preparation:
-    # eager prepares every selected image before admission; on_demand prepares
-    # an image through the same runtime interface when an attempt needs it.
-    mode: eager
+    min_free_bytes: 1073741824 # Keep 1 GiB available; exclude reserved root blocks.
+    reserve_bytes_per_preparation: 268435456 # Concurrent downloads each hold 256 MiB headroom.
+    # Resource preparation has its own bounded queue, separate from execution.
+    concurrency: 4
   default_process_profile: tutorial
   process_profiles:
     tutorial:

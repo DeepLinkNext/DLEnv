@@ -30,6 +30,8 @@ pub fn recover_interrupted(
         })
         .collect();
     for dispatch in &interrupted {
+        let selected_schema = ledger.execution_schema(&dispatch["plan"], schema)?;
+        let schema = &selected_schema;
         if dispatch["plan"]["execution_kind"] == "instance_interaction" {
             let plan = &dispatch["plan"];
             ledger.record_instance_orphan(
@@ -131,10 +133,14 @@ pub fn recover_exhausted_cleanup(
     if !ledger.unfinished()?.is_empty() {
         return Err(ControlError::new("WORKER_RECOVERY_BUSY"));
     }
-    let mut candidates = ledger.unresolved_cleanup()?.into_iter().filter(|(dispatch, attempts)| {
-        dispatch["plan"]["episode_id"].as_str() == Some(episode_id) && *attempts >= 3
-    });
-    let (dispatch, _) = candidates.next()
+    let mut candidates = ledger
+        .unresolved_cleanup()?
+        .into_iter()
+        .filter(|(dispatch, attempts)| {
+            dispatch["plan"]["episode_id"].as_str() == Some(episode_id) && *attempts >= 3
+        });
+    let (dispatch, _) = candidates
+        .next()
         .ok_or_else(|| ControlError::new("EXHAUSTED_CLEANUP_NOT_FOUND"))?;
     if candidates.next().is_some() {
         return Err(ControlError::new("AMBIGUOUS_CLEANUP_ATTEMPT"));
@@ -142,9 +148,11 @@ pub fn recover_exhausted_cleanup(
     let plan = &dispatch["plan"];
     cleanup(plan)?;
     ledger.complete_cleanup(plan)?;
-    Ok(json!({"run_id":plan["run_id"], "episode_id":plan["episode_id"],
+    Ok(
+        json!({"run_id":plan["run_id"], "episode_id":plan["episode_id"],
         "attempt_id":plan["attempt_id"], "cleanup_completed":true,
-        "server_confirmation":"pending_coordinator"}))
+        "server_confirmation":"pending_coordinator"}),
+    )
 }
 
 /// Preserve the existing on-disk journal location; only Worker chooses it.

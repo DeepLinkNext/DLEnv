@@ -13,7 +13,7 @@ pub fn seal_plan(plan: &Value) -> Result<Value> {
     object.remove("plan_digest");
     // checkpoint_resume is an execution directive pointing at digest-verified
     // checkpoint state, not part of the locked execution configuration; the
-    // checkpoint manifest digest (uenv_runtime::checkpoint::plan_digest)
+    // checkpoint manifest digest computed by Runtime
     // already excludes it. Excluding it here keeps one attempt's identity
     // stable across a same-attempt (Worker-local) resume. The field itself
     // stays in the returned Plan; only the digest input is stripped.

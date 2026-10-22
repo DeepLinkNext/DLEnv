@@ -163,6 +163,9 @@ message WorkerRegistration {
   optional Resources resource_capacity = 6 [json_name = "resource_capacity", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 注册与调度容量登记】Worker 可管理的 CPU/内存/存储总量；BackendSpec.resources 是单个 episode 的资源申请\"}"];
   repeated ResolvedDataset datasets = 7 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】datasets\"}"];
 
+  optional string instance_id = 8 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u52a8\u6001\u51c6\u5907\u8282\u70b9\u8eab\u4efd\u3011instance_id\", \"minLength\": 1}"];
+  optional int64 preparation_slots = 9 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u52a8\u6001\u51c6\u5907\u8282\u70b9\u8eab\u4efd\u3011preparation_slots\", \"minimum\": 1, \"maximum\": 32}"];
+
 }
 
 message AvailableResources {
@@ -328,4 +331,48 @@ message WorkerStatus {
   optional int64 seen_at_ms = 3 [json_name = "seen_at_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Server 观察 Worker 状态】Server 最后收到心跳的 UTC 毫秒\"}"];
   optional bool draining = 4 [json_name = "draining", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 观察 Worker 状态】Server 或 Worker 已进入排空状态\"}"];
   optional bytes reservations = 5 [json_name = "reservations", (required) = true, (json_value) = true, (field_rule) = "{\"description\":\"【功能：Server 观察 Worker 状态】Server 尚未释放的任务预约，仅展示身份和截止时间；不暴露任务输入、评分材料或完整租约\",\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"episode_id\":{\"type\":\"string\"},\"attempt_id\":{\"type\":\"integer\",\"minimum\":1},\"run_id\":{\"type\":\"string\"},\"deadline_at_ms\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"episode_id\",\"attempt_id\",\"run_id\",\"deadline_at_ms\"]}}"];
+}
+
+message NativeProfileBinding {
+  option (message_rule) = "{\"description\": \"【功能：资源准备】显式原生兼容性绑定；消息缺失表示不变更绑定\", \"additionalProperties\": false}";
+  repeated string profiles = 1 [(required) = true, (field_rule) = "{\"description\": \"【功能：资源准备】已验证的原生配置名称\", \"minItems\": 1, \"maxItems\": 32, \"uniqueItems\": true, \"items\": {\"type\": \"string\", \"minLength\": 1}}"];
+}
+
+message ResourceSelection {
+  option (message_rule) = "{\"description\": \"【功能：资源准备】固定内容选择；任务选择完整，管理员预热可只选择一个角色\", \"additionalProperties\": false, \"dependentRequired\": {\"dataset\": [\"dataset_package\"], \"dataset_package\": [\"dataset\"], \"native_binding\": [\"dataset\"]}, \"anyOf\": [{\"required\": [\"dataset\"]}, {\"required\": [\"agent\"]}, {\"properties\": {\"tools\": {\"minItems\": 1}}}]}";
+  optional ResolvedDataset dataset = 1 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011dataset\"}"];
+  optional ResolvedComponent dataset_package = 2 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011dataset_package\"}"];
+  optional ResolvedComponent agent = 3 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011agent\"}"];
+  repeated ResolvedComponent tools = 4 [(required) = true, (field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011tools\"}"];
+  optional ResolvedComponent backend = 5 [(required) = true, (field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011backend\"}"];
+  optional RuntimeSpec runtime = 6 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011runtime\"}"];
+  optional NativeProfileBinding native_binding = 7 [(field_rule) = "{\"description\": \"【功能：资源准备】管理员确认的数据版本与节点原生运行配置绑定\"}"];
+}
+
+message PreparationRequest {
+  option (message_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011Persisted preparation assignment. Acceptance is not resource readiness.\", \"additionalProperties\": false}";
+  optional string preparation_id = 1 [(required) = true, (field_rule) = "{\"pattern\": \"^sha256:[0-9a-f]{64}$\", \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011preparation_id\"}"];
+  optional string worker_id = 2 [(required) = true, (field_rule) = "{\"minLength\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011worker_id\"}"];
+  optional string worker_instance = 3 [(required) = true, (field_rule) = "{\"minLength\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011worker_instance\"}"];
+  optional int64 generation = 4 [(required) = true, (field_rule) = "{\"minimum\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011generation\"}"];
+  optional ResourceSelection selection = 5 [(required) = true, (field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011selection\"}"];
+  optional int64 deadline_at_ms = 6 [(required) = true, (field_rule) = "{\"minimum\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011deadline_at_ms\"}"];
+}
+
+message PreparationCancellation {
+  option (message_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011Cancel this assignment generation only; other waiters retain their resources.\", \"additionalProperties\": false}";
+  optional string preparation_id = 1 [(required) = true, (field_rule) = "{\"pattern\": \"^sha256:[0-9a-f]{64}$\", \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011preparation_id\"}"];
+  optional string worker_id = 2 [(required) = true, (field_rule) = "{\"minLength\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011worker_id\"}"];
+  optional string worker_instance = 3 [(required) = true, (field_rule) = "{\"minLength\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011worker_instance\"}"];
+  optional int64 generation = 4 [(required) = true, (field_rule) = "{\"minimum\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011generation\"}"];
+}
+
+message PreparationReport {
+  option (message_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011Exact preparation outcome fenced by Worker epoch and assignment generation.\", \"additionalProperties\": false}";
+  optional string preparation_id = 1 [(required) = true, (field_rule) = "{\"pattern\": \"^sha256:[0-9a-f]{64}$\", \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011preparation_id\"}"];
+  optional string worker_id = 2 [(required) = true, (field_rule) = "{\"minLength\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011worker_id\"}"];
+  optional string worker_instance = 3 [(required) = true, (field_rule) = "{\"minLength\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011worker_instance\"}"];
+  optional int64 generation = 4 [(required) = true, (field_rule) = "{\"minimum\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011generation\"}"];
+  optional string state = 5 [(required) = true, (field_rule) = "{\"enum\": [\"pending\", \"preparing\", \"ready\", \"failed\", \"cancelled\"], \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011state\"}"];
+  optional string error_code = 6 [(field_rule) = "{\"maxLength\": 256, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011error_code\"}"];
 }

@@ -334,7 +334,7 @@ fn prepared_completion_survives_crash_on_either_side_of_terminal_write() {
 #[test]
 fn cleanup_retry_is_durable_bounded_and_never_rewrites_result() {
     use uenv_runtime::ControlError;
-    use uenv_worker::application::recovery::{recover_interrupted, recover_exhausted_cleanup};
+    use uenv_worker::application::recovery::{recover_exhausted_cleanup, recover_interrupted};
     let temp = tempfile::tempdir().unwrap();
     let schema = schema();
     let plan = fixture("execution_plan");
@@ -372,9 +372,14 @@ fn cleanup_retry_is_durable_bounded_and_never_rewrites_result() {
             .code,
         "WORKER_CLEANUP_PENDING"
     );
-    assert_eq!(recover_exhausted_cleanup(&mut ledger, plan["episode_id"].as_str().unwrap(), |_| {
-        panic!("automatic retries are not exhausted")
-    }).unwrap_err().code, "EXHAUSTED_CLEANUP_NOT_FOUND");
+    assert_eq!(
+        recover_exhausted_cleanup(&mut ledger, plan["episode_id"].as_str().unwrap(), |_| {
+            panic!("automatic retries are not exhausted")
+        })
+        .unwrap_err()
+        .code,
+        "EXHAUSTED_CLEANUP_NOT_FOUND"
+    );
     for expected in 0..3 {
         assert_eq!(ledger.unresolved_cleanup().unwrap()[0].1, expected);
         ledger.begin_cleanup(&plan).unwrap();
@@ -384,19 +389,31 @@ fn cleanup_retry_is_durable_bounded_and_never_rewrites_result() {
     let mut ledger = WorkerLedger::open(&path).unwrap();
     assert_eq!(ledger.unresolved_cleanup().unwrap()[0].1, 3);
     assert_eq!(ledger.pending_reports().unwrap(), vec![report.clone()]);
-    assert_eq!(recover_exhausted_cleanup(&mut ledger, "another-episode", |_| {
-        panic!("must not recover an unrelated episode")
-    }).unwrap_err().code, "EXHAUSTED_CLEANUP_NOT_FOUND");
-    assert_eq!(recover_exhausted_cleanup(&mut ledger, plan["episode_id"].as_str().unwrap(), |_| {
-        Err(ControlError::new("TEST_CLEANUP_FAILED"))
-    }).unwrap_err().code, "TEST_CLEANUP_FAILED");
+    assert_eq!(
+        recover_exhausted_cleanup(&mut ledger, "another-episode", |_| {
+            panic!("must not recover an unrelated episode")
+        })
+        .unwrap_err()
+        .code,
+        "EXHAUSTED_CLEANUP_NOT_FOUND"
+    );
+    assert_eq!(
+        recover_exhausted_cleanup(&mut ledger, plan["episode_id"].as_str().unwrap(), |_| {
+            Err(ControlError::new("TEST_CLEANUP_FAILED"))
+        })
+        .unwrap_err()
+        .code,
+        "TEST_CLEANUP_FAILED"
+    );
     assert_eq!(ledger.unresolved_cleanup().unwrap()[0].1, 3);
     let mut calls = 0;
-    let receipt = recover_exhausted_cleanup(&mut ledger, plan["episode_id"].as_str().unwrap(), |saved| {
-        assert_eq!(saved, &plan);
-        calls += 1;
-        Ok(())
-    }).unwrap();
+    let receipt =
+        recover_exhausted_cleanup(&mut ledger, plan["episode_id"].as_str().unwrap(), |saved| {
+            assert_eq!(saved, &plan);
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(calls, 1);
     assert_eq!(receipt["cleanup_completed"], true);
     assert!(ledger.unresolved_cleanup().unwrap().is_empty());
@@ -419,12 +436,33 @@ fn budget_rejected_dispatch_can_be_cancelled_without_executing() {
         "remaining_timeout_ms":plan["limits"]["total_timeout_ms"].as_u64().unwrap()+13,
         "consumed_usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
     let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
-    assert_eq!(ledger.claim(&dispatch, &schema, "w1", 1, now, 1).unwrap_err().code,
-        "DISPATCH_BUDGET_INCREASED");
-    assert!(ledger.abort_unclaimed(&dispatch, &schema, "other", 1, now).is_err());
-    assert!(ledger.abort_unclaimed(&dispatch, &schema, "w1", 2, now).is_err());
-    assert!(ledger.abort_unclaimed(&dispatch, &schema, "w1", 1, now).unwrap());
-    assert!(!ledger.abort_unclaimed(&dispatch, &schema, "w1", 1, now).unwrap());
+    assert_eq!(
+        ledger
+            .claim(&dispatch, &schema, "w1", 1, now, 1)
+            .unwrap_err()
+            .code,
+        "DISPATCH_BUDGET_INCREASED"
+    );
+    assert!(
+        ledger
+            .abort_unclaimed(&dispatch, &schema, "other", 1, now)
+            .is_err()
+    );
+    assert!(
+        ledger
+            .abort_unclaimed(&dispatch, &schema, "w1", 2, now)
+            .is_err()
+    );
+    assert!(
+        ledger
+            .abort_unclaimed(&dispatch, &schema, "w1", 1, now)
+            .unwrap()
+    );
+    assert!(
+        !ledger
+            .abort_unclaimed(&dispatch, &schema, "w1", 1, now)
+            .unwrap()
+    );
     assert!(ledger.unfinished().unwrap().is_empty());
     let reports = ledger.pending_reports().unwrap();
     assert_eq!(reports.len(), 1);
@@ -653,12 +691,16 @@ fn exhausted_cleanup_recovery_refuses_live_attempts() {
         "consumed_usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
     let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
     ledger.claim(&dispatch, &schema, "w1", 1, now, 1).unwrap();
-    assert_eq!(recover_exhausted_cleanup(&mut ledger, plan["episode_id"].as_str().unwrap(), |_| {
-        panic!("a live Worker must not be recovered")
-    }).unwrap_err().code, "WORKER_RECOVERY_BUSY");
+    assert_eq!(
+        recover_exhausted_cleanup(&mut ledger, plan["episode_id"].as_str().unwrap(), |_| {
+            panic!("a live Worker must not be recovered")
+        })
+        .unwrap_err()
+        .code,
+        "WORKER_RECOVERY_BUSY"
+    );
     assert_eq!(ledger.unfinished().unwrap(), vec![dispatch]);
 }
-
 
 #[test]
 fn instance_abort_before_claim_reports_and_releases_without_dataset_identity() {
@@ -686,27 +728,54 @@ fn instance_abort_before_claim_reports_and_releases_without_dataset_identity() {
             "seed":0,"instance":instance,"limits":limits,"tools":[],
             "required_capabilities":[],"internet_access":false,"deadline_at_ms":1600000,
             "scheduling_resources":instance["resources"]
-        })).unwrap();
+        }))
+        .unwrap();
         let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
-        server.submit(&batch, &schema, &|_, _| Ok(plan.clone())).unwrap();
+        server
+            .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+            .unwrap();
         let worker = json!({"worker_id":"w1","endpoint":"http://127.0.0.1:19100",
             "capacity":1,"capabilities":[],"datasets":[],"components":[],
             "resource_capacity":instance["resources"]});
         server.register_worker(&worker).unwrap();
-        server.heartbeat_worker(&json!({"worker_id":"w1","timestamp_ms":1599000,
-            "available_slots":1,"preparation_ready":true,"active_leases":[],"draining":false}), 1599000).unwrap();
-        server.reserve_waiting(uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
-            false, false, 1, 1599000, 100).unwrap();
+        server
+            .heartbeat_worker(
+                &json!({"worker_id":"w1","timestamp_ms":1599000,
+            "available_slots":1,"preparation_ready":true,"active_leases":[],"draining":false}),
+                1599000,
+            )
+            .unwrap();
+        server
+            .reserve_waiting(
+                uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
+                false,
+                false,
+                1,
+                1599000,
+                100,
+            )
+            .unwrap();
         let dispatch = server.assigned("w1").unwrap().remove(0).0;
-        let now = if expired {1599200} else {1599001};
+        let now = if expired { 1599200 } else { 1599001 };
         let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
-        assert!(ledger.abort_unclaimed(&dispatch, &schema, "w1", 1, now).unwrap());
-        assert!(!ledger.abort_unclaimed(&dispatch, &schema, "w1", 1, now + 1).unwrap());
+        assert!(
+            ledger
+                .abort_unclaimed(&dispatch, &schema, "w1", 1, now)
+                .unwrap()
+        );
+        assert!(
+            !ledger
+                .abort_unclaimed(&dispatch, &schema, "w1", 1, now + 1)
+                .unwrap()
+        );
         assert!(ledger.unfinished().unwrap().is_empty());
         let report = ledger.pending_reports().unwrap().remove(0);
         let result = &report["result"];
         assert_eq!(result["execution_kind"], "instance_interaction");
-        assert_eq!(result["execution_status"], if expired {"timeout"} else {"cancelled"});
+        assert_eq!(
+            result["execution_status"],
+            if expired { "timeout" } else { "cancelled" }
+        );
         assert_eq!(result["cleanup_status"], "completed");
         assert!(result.get("dataset").is_none() && result.get("sample_id").is_none());
         schema.validate("EpisodeResult", result).unwrap();
@@ -716,8 +785,17 @@ fn instance_abort_before_claim_reports_and_releases_without_dataset_identity() {
         ledger.acknowledge(&report).unwrap();
         assert!(ledger.pending_reports().unwrap().is_empty());
         let db = rusqlite::Connection::open(temp.path().join("server.db")).unwrap();
-        let released: Option<u64> = db.query_row("SELECT released_at_ms FROM dispatches WHERE episode_id=?", ["instance-episode"], |row| row.get(0)).unwrap();
-        assert!(released.is_some(), "accepted cleanup must release the original reservation");
+        let released: Option<u64> = db
+            .query_row(
+                "SELECT released_at_ms FROM dispatches WHERE episode_id=?",
+                ["instance-episode"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            released.is_some(),
+            "accepted cleanup must release the original reservation"
+        );
     }
 }
 
@@ -740,11 +818,20 @@ fn legacy_profile_dispatch_roundtrips_and_aborts_with_original_lease() {
         "source":"online_profile_provisional","profile_version":1});
     let wire: uenv_contracts::protocol::DispatchRequest =
         uenv_contracts::wire::from_json("DispatchRequest", &dispatch, &schema).unwrap();
-    assert_eq!(uenv_contracts::wire::to_json("DispatchRequest", &wire, &schema).unwrap(), dispatch);
+    assert_eq!(
+        uenv_contracts::wire::to_json("DispatchRequest", &wire, &schema).unwrap(),
+        dispatch
+    );
     let mut unknown = dispatch.clone();
     unknown["scheduling_estimate"]["source"] = json!("unrecognized_source");
-    assert!(uenv_contracts::wire::from_json::<uenv_contracts::protocol::DispatchRequest>(
-        "DispatchRequest", &unknown, &schema).is_err());
+    assert!(
+        uenv_contracts::wire::from_json::<uenv_contracts::protocol::DispatchRequest>(
+            "DispatchRequest",
+            &unknown,
+            &schema
+        )
+        .is_err()
+    );
     let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
     let mut forged = dispatch.clone();
     forged["lease"]["worker_id"] = json!("a".repeat(64));
@@ -772,4 +859,27 @@ fn legacy_profile_dispatch_roundtrips_and_aborts_with_original_lease() {
     server.accept_result(&report, &schema, now + 203).unwrap();
     ledger.acknowledge(&report).unwrap();
     assert!(ledger.pending_reports().unwrap().is_empty());
+}
+
+#[test]
+fn completed_preparation_replays_without_repeating_or_accepting_stale_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("preparation-outbox.db");
+    let ledger = WorkerLedger::open(&path).unwrap();
+    let request = json!({"preparation_id":"fixed-content","worker_id":"w","worker_instance":"boot","generation":2});
+    let mut report = request.clone();
+    report["state"] = json!("failed");
+    report["error_code"] = json!("NATIVE_PROFILE_NOT_VERIFIED");
+    ledger.save_preparation(&request, &report).unwrap();
+    ledger.acknowledge_preparation(&report).unwrap();
+    drop(ledger);
+    let ledger = WorkerLedger::open(&path).unwrap();
+    assert!(ledger.replay_preparation(&request).unwrap());
+    assert_eq!(ledger.preparation_reports().unwrap(), vec![report]);
+    let mut stale = request.clone();
+    stale["generation"] = json!(1);
+    assert!(ledger.replay_preparation(&stale).unwrap());
+    let mut newer = request;
+    newer["generation"] = json!(3);
+    assert!(!ledger.replay_preparation(&newer).unwrap());
 }

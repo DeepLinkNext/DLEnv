@@ -33,6 +33,9 @@ struct Server {
 }
 #[tonic::async_trait]
 impl WorkerServer for Server {
+    async fn report_preparation(&self, _: &Value) -> Result<()> {
+        Ok(())
+    }
     async fn download_inputs(&self, _: &Value, _: &Path) -> Result<()> {
         self.downloads.fetch_add(1, Ordering::SeqCst);
         std::future::pending().await
@@ -47,7 +50,7 @@ impl WorkerServer for Server {
     async fn confirm_cleanup(&self, _: &Value) -> Result<bool> {
         Ok(true)
     }
-    async fn report_result(&self, _: &Value, _: &Path) -> Result<bool> {
+    async fn report_result(&self, _: &Value, _: &Path, _: Arc<ContractSchema>) -> Result<bool> {
         Ok(self.accept.load(Ordering::SeqCst))
     }
 }
@@ -56,7 +59,13 @@ impl AttemptExecutor for Executor {
     fn recover(&self, _: &Value) -> Result<()> {
         Ok(())
     }
-    fn execute(&self, _: &Value, _: &mut LocalFileStore, _: &RpcCancellation) -> Result<Value> {
+    fn execute(
+        &self,
+        _: &Value,
+        _: Option<&uenv_worker::application::preparation_snapshot::PreparedSnapshot>,
+        _: &mut LocalFileStore,
+        _: &RpcCancellation,
+    ) -> Result<Value> {
         panic!("cancelled input transfer must not start an executor")
     }
 }
@@ -309,6 +318,9 @@ async fn slow_outbox_delivery_is_bounded_without_duplicate_or_lost_acknowledgmen
     }
     #[tonic::async_trait]
     impl WorkerServer for GatedServer {
+        async fn report_preparation(&self, _: &Value) -> Result<()> {
+            Ok(())
+        }
         async fn download_inputs(&self, _: &Value, _: &Path) -> Result<()> {
             unreachable!()
         }
@@ -318,7 +330,12 @@ async fn slow_outbox_delivery_is_bounded_without_duplicate_or_lost_acknowledgmen
         async fn confirm_cleanup(&self, _: &Value) -> Result<bool> {
             Ok(true)
         }
-        async fn report_result(&self, report: &Value, _: &Path) -> Result<bool> {
+        async fn report_result(
+            &self,
+            report: &Value,
+            _: &Path,
+            _: Arc<ContractSchema>,
+        ) -> Result<bool> {
             let id = report["result"]["episode_id"].as_str().unwrap().to_owned();
             self.calls.lock().unwrap().push(id.clone());
             self.permits.acquire().await.unwrap().forget();
@@ -334,6 +351,7 @@ async fn slow_outbox_delivery_is_bounded_without_duplicate_or_lost_acknowledgmen
         service
             .execute(
                 &next,
+                service.schema(),
                 |_| Err(uenv_contracts::ControlError::new("CONTROL_FAILURE")),
                 |_| Ok(()),
             )

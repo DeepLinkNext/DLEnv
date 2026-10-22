@@ -3561,6 +3561,7 @@ dependencies = [
  "uenv-contracts",
  "uenv-runtime",
  "uenv-server",
+ "uenv-worker",
 ]
 
 [[package]]

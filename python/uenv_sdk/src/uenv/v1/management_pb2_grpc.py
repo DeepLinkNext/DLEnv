@@ -34,6 +34,16 @@ class RunManagementServiceStub(object):
         Args:
             channel: A grpc.Channel.
         """
+        self.WarmResources = channel.unary_unary(
+                '/uenv.v1.RunManagementService/WarmResources',
+                request_serializer=uenv_dot_v1_dot_management__pb2.ResourceWarmupRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_management__pb2.ResourceWarmupStatus.FromString,
+                _registered_method=True)
+        self.GetWarmup = channel.unary_unary(
+                '/uenv.v1.RunManagementService/GetWarmup',
+                request_serializer=uenv_dot_v1_dot_management__pb2.ResourceWarmupQuery.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_management__pb2.ResourceWarmupStatus.FromString,
+                _registered_method=True)
         self.RegisterRun = channel.unary_unary(
                 '/uenv.v1.RunManagementService/RegisterRun',
                 request_serializer=uenv_dot_v1_dot_management__pb2.ManagedRunRegistration.SerializeToString,
@@ -83,6 +93,18 @@ class RunManagementServiceStub(object):
 
 class RunManagementServiceServicer(object):
     """Missing associated documentation comment in .proto file."""
+
+    def WarmResources(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetWarmup(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
 
     def RegisterRun(self, request, context):
         """Missing associated documentation comment in .proto file."""
@@ -141,6 +163,16 @@ class RunManagementServiceServicer(object):
 
 def add_RunManagementServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
+            'WarmResources': grpc.unary_unary_rpc_method_handler(
+                    servicer.WarmResources,
+                    request_deserializer=uenv_dot_v1_dot_management__pb2.ResourceWarmupRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_management__pb2.ResourceWarmupStatus.SerializeToString,
+            ),
+            'GetWarmup': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetWarmup,
+                    request_deserializer=uenv_dot_v1_dot_management__pb2.ResourceWarmupQuery.FromString,
+                    response_serializer=uenv_dot_v1_dot_management__pb2.ResourceWarmupStatus.SerializeToString,
+            ),
             'RegisterRun': grpc.unary_unary_rpc_method_handler(
                     servicer.RegisterRun,
                     request_deserializer=uenv_dot_v1_dot_management__pb2.ManagedRunRegistration.FromString,
@@ -196,6 +228,60 @@ def add_RunManagementServiceServicer_to_server(servicer, server):
  # This class is part of an EXPERIMENTAL API.
 class RunManagementService(object):
     """Missing associated documentation comment in .proto file."""
+
+    @staticmethod
+    def WarmResources(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.RunManagementService/WarmResources',
+            uenv_dot_v1_dot_management__pb2.ResourceWarmupRequest.SerializeToString,
+            uenv_dot_v1_dot_management__pb2.ResourceWarmupStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetWarmup(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.RunManagementService/GetWarmup',
+            uenv_dot_v1_dot_management__pb2.ResourceWarmupQuery.SerializeToString,
+            uenv_dot_v1_dot_management__pb2.ResourceWarmupStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
 
     @staticmethod
     def RegisterRun(request,

@@ -263,8 +263,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             tokio::select! {
                 _=tokio::time::sleep(delay)=>if let Err(error)=scheduler.tick().await{eprintln!("Scheduler deadline: {}",error.code());},
                 _=stop.changed()=>break,
-                _=interval.tick()=>if let Err(error)=scheduler.tick().await{eprintln!("Scheduler: {}",error.code());},
-                _=changed.notified()=>if let Err(error)=scheduler.tick().await{eprintln!("Scheduler: {}",error.code());}
+                _=interval.tick()=>if let Err(error)=scheduler.tick().await{eprintln!("Scheduler: {}: {}",error.code(),error.message());},
+                _=changed.notified()=>if let Err(error)=scheduler.tick().await{eprintln!("Scheduler: {}: {}",error.code(),error.message());}
             }
         }
     });

@@ -21,7 +21,7 @@ const stages: Record<string, string> = {
   publishing: "发布固定代码版本",
   preparing_data: "转换并校验数据",
   publishing_data: "发布固定数据版本",
-  applying_configuration: "应用节点配置并检查准备状态",
+  preparing_resources: "正在准备节点环境",
   delivering_credential: "交付模型凭据",
   preparing_and_submitting: "准备并提交训练",
   submitted: "训练已提交",
@@ -261,7 +261,7 @@ export function ResourceDelivery({
   return (
     <Modal
       wide
-      title={released ? "发布数据与启用资源" : "发布代码包"}
+      title={released ? "发布数据与预热环境" : "发布代码包"}
       onClose={onClose}
       footer={<Button onClick={onClose}>关闭</Button>}
     >
@@ -397,7 +397,7 @@ export function ResourceDelivery({
           </Panel>
         )}
         {released && capabilities?.deployment && (
-          <Panel title="部署到节点" className="delivery-section">
+          <Panel title="预热到节点" className="delivery-section">
             <div className="padded">
               {targetError && (
                 <Notice tone="red">
@@ -410,7 +410,7 @@ export function ResourceDelivery({
               {targets && (
                 <>
                   {!targets.workers.length && (
-                    <Empty title="暂无可部署的节点" detail="请联系平台管理员添加执行节点。" />
+                    <Empty title="暂无可用的节点" detail="请联系平台管理员添加执行节点。" />
                   )}
                   {targets.workers.map((worker) => (
                     <label className="toggle-row" key={worker.worker_id}>
@@ -482,7 +482,7 @@ export function ResourceDelivery({
                       );
                     }}
                   >
-                    启用所选固定版本
+                    预热所选版本
                   </Button>
                 </>
               )}

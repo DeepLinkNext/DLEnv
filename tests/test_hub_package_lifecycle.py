@@ -13,6 +13,21 @@ class HubPackageLifecycleTests(unittest.TestCase):
             component=build_release(ROOT/"packages/datasets/gsm8k",release)
             with publication_hub(root,binary) as hub:
                 hub.publish_package(release,component)
+                cache=root/"cache";cache.mkdir()
+                abandoned=cache/(".hub-download-"+component["digest"].removeprefix("sha256:")+"-abandoned")
+                abandoned.mkdir();(abandoned/"partial").write_bytes(b"incomplete")
+                installed,_=hub.install_package(component,cache)
+                self.assertFalse(abandoned.exists())
+                self.assertTrue((installed/"manifest.json").is_file())
+                self.assertFalse(list(cache.glob(".uenv-install-*")))
+                from uenv.sdk.package_release import package_cache_lock, reclaim_downloads
+                abandoned.mkdir();(abandoned/"partial").write_bytes(b"incomplete")
+                (abandoned/"partial").chmod(0o444);abandoned.chmod(0o555)
+                with package_cache_lock(cache,component["digest"]):
+                    self.assertEqual(reclaim_downloads(cache),0)
+                    self.assertTrue(abandoned.exists())
+                self.assertEqual(reclaim_downloads(cache),1)
+                self.assertTrue((installed/"manifest.json").is_file())
                 before=hub.package_sources(component)
                 self.assertEqual(hub.package_catalog(role="dataset")["packages"],[{"id":component["id"],"version_count":1}])
                 hub.archive_package(component["id"],component["version"],reason="superseded")

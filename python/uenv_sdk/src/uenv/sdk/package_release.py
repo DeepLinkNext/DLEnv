@@ -24,7 +24,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+import re
 import zipfile
+
+
 
 from . import UEnvModel, bind_schema, model_json_schema
 from .package_loader import (
@@ -436,6 +440,82 @@ def _runtime_permissions(directory):
     directory.chmod(0o555)
 
 
+@contextmanager
+def package_cache_lock(cache, digest, *, blocking=True):
+    """Coordinate one digest across metadata subprocesses; process exit releases it."""
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("INVALID_PACKAGE_DIGEST")
+    directory = Path(cache) / ".locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / digest.removeprefix("sha256:")).open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0, os.SEEK_END)
+            if stream.tell() == 0:
+                stream.write(b"\0")
+                stream.flush()
+            stream.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if not blocking or error.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                        raise
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            try:
+                yield
+            finally:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def clear_download_staging(cache, digest):
+    """Caller owns the digest lock; only this installer's staging is reclaimed."""
+    removed = 0
+    prefix = ".hub-download-" + digest.removeprefix("sha256:") + "-"
+    for path in Path(cache).glob(prefix + "*"):
+        if path.is_dir() and not path.is_symlink():
+            # A kill can occur after verification made the private copy readonly.
+            # Only locked staging is made writable, never a committed package.
+            for directory, _, files in os.walk(path, followlinks=False):
+                Path(directory).chmod(0o700)
+                if os.name == "nt":
+                    for name in files:
+                        child = Path(directory) / name
+                        if not child.is_symlink():
+                            child.chmod(0o600)
+            shutil.rmtree(path)
+            removed += 1
+    return removed
+
+
+def reclaim_downloads(cache):
+    """Recover killed installers without waiting for or deleting active installs."""
+    cache = Path(cache)
+    digests = set()
+    for path in cache.glob(".hub-download-*"):
+        match = re.fullmatch(r"\.hub-download-([0-9a-f]{64})-.+", path.name)
+        if match:
+            digests.add("sha256:" + match[1])
+    removed = 0
+    for digest in sorted(digests):
+        try:
+            with package_cache_lock(cache, digest, blocking=False):
+                removed += clear_download_staging(cache, digest)
+        except OSError as error:
+            if error.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                raise
+    return removed
+
+
 def install_release(source, cache, component):
     """Atomically cache a verified bundle by digest; reuse only verified bytes."""
     source, cache = Path(source).resolve(strict=True), Path(cache).resolve()
@@ -446,7 +526,12 @@ def install_release(source, cache, component):
         verify_release(destination, component)
         _runtime_permissions(destination)
         return destination
-    with tempfile.TemporaryDirectory(prefix=".uenv-install-", dir=cache) as temporary:
+    # Keep downloaded-copy staging under the digest-locked Hub stage so an
+    # interrupted subprocess is reclaimed on the next same-content installation.
+    temporary_parent = source if source.parent == cache and source.name.startswith(
+        ".hub-download-" + component["digest"].removeprefix("sha256:") + "-"
+    ) else cache
+    with tempfile.TemporaryDirectory(prefix=".uenv-install-", dir=temporary_parent) as temporary:
         stage = Path(temporary)
         for relative in [
             "manifest.json",

@@ -1181,9 +1181,12 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                 releases = publish_prepared_directory(hub, prepared, body["component"])
                 result = {"component": body["component"], "datasets": [entry["data"]["dataset"] for entry in releases]}
             elif kind == "resource_enable":
-                state.update_operation(identifier, stage="applying_configuration")
+                from .resource_preparation import warm_resource
+                state.update_operation(identifier, stage="preparing_resources")
                 uncertain = True
-                result = deployment_call("enable", body)
+                with client_factory(endpoint, hub=hub) as client:
+                    result = warm_resource(client, hub, identifier, body,
+                        lambda stage: state.update_operation(identifier, stage=stage))
             elif kind == "credential_register":
                 state.update_operation(identifier, stage="delivering_credential")
                 uncertain = True

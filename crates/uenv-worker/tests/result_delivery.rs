@@ -181,6 +181,7 @@ async fn missing_result_file_does_not_block_other_reports() {
         fn execute(
             &self,
             _: &Value,
+            _: Option<&uenv_worker::application::preparation_snapshot::PreparedSnapshot>,
             _: &mut LocalFileStore,
             _: &uenv_runtime::rpc::RpcCancellation,
         ) -> uenv_contracts::Result<Value> {
@@ -305,6 +306,7 @@ fn failure_cleanup_keeps_heartbeat_and_cancellation_responsive() {
     let executing = std::thread::spawn(move || {
         worker.execute(
             &d,
+            &app.schema,
             |_| Err(uenv_contracts::ControlError::new("REVIEW_FAILURE")),
             |_| {
                 started.send(()).unwrap();

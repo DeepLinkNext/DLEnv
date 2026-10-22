@@ -31,7 +31,13 @@ impl ControlPlane {
             application.schema.clone(),
             application.changed.clone(),
         );
-        let placement = PlacementScheduler::new(application.repository.clone(), strategy, resource_estimate, resource_shadow, epoch);
+        let placement = PlacementScheduler::new(
+            application.repository.clone(),
+            strategy,
+            resource_estimate,
+            resource_shadow,
+            epoch,
+        );
         Ok(Self {
             application,
             registry,
@@ -63,6 +69,12 @@ impl ControlPlane {
     pub async fn tick(&self) -> Result<(), Status> {
         let now = SystemClock.unix_time_ms();
         self.application.expire_deadlines(now).map_err(status)?;
+        self.application
+            .repository
+            .lock()
+            .map_err(|_| Status::internal("DATABASE_LOCK_POISONED"))?
+            .prepare_waiting(now)
+            .map_err(status)?;
         self.placement.schedule_waiting(now).map_err(status)?;
         let mut deliveries = Vec::new();
         for snapshot in self.registry.snapshots().map_err(status)? {
@@ -72,10 +84,27 @@ impl ControlPlane {
             let w = &snapshot["registration"];
             let id = w["worker_id"].as_str().unwrap();
             let commands = self.application.assigned(id).map_err(status)?;
-            deliveries.push((w["endpoint"].as_str().unwrap().to_owned(), commands));
+            let preparations = self
+                .application
+                .repository
+                .lock()
+                .map_err(|_| Status::internal("DATABASE_LOCK_POISONED"))?
+                .preparation_commands(id)
+                .map_err(status)?;
+            deliveries.push((
+                w["endpoint"].as_str().unwrap().to_owned(),
+                commands,
+                preparations,
+            ));
         }
         stream::iter(deliveries)
-            .map(|(endpoint, commands)| async move {
+            .map(|(endpoint, commands, preparations)| async move {
+                worker_client::deliver_preparations(
+                    &endpoint,
+                    preparations,
+                    &self.application.schema,
+                )
+                .await?;
                 let app = self.application.clone();
                 let schema_commands = commands.clone();
                 let schema =

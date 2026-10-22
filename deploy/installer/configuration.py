@@ -63,3 +63,15 @@ def configuration_changes(before, after, *, additive_process_profile=False):
             raise ValueError(f"{role}: storage, addresses, TLS, identity and execution runtime changes require migration")
         changed.append(role)
     return changed
+
+
+def migrate_worker_configuration(config):
+    """One-time generation migration; runtime has one preparation path."""
+    from copy import deepcopy
+    value = deepcopy(config)
+    preparation = value.get("runtime", {}).get("preparation", {})
+    if "mode" in preparation:
+        if preparation["mode"] not in {"eager", "on_demand"}:
+            raise ValueError("INVALID_LEGACY_PREPARATION_MODE")
+        del preparation["mode"]
+    return value

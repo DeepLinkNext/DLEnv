@@ -4,7 +4,7 @@ use crate::application::ports::{AttemptExecutor, WorkerServer};
 use futures::{StreamExt, stream};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uenv_contracts::{ControlError, Result};
@@ -20,6 +20,11 @@ struct Active {
     attempt: u64,
     cancel: RpcCancellation,
 }
+struct PreparationJob {
+    generation: u64,
+    stop: Arc<AtomicBool>,
+    deadline: Arc<AtomicU64>,
+}
 #[derive(Clone)]
 pub struct WorkerCoordinator {
     service: Arc<WorkerEpisodeService>,
@@ -29,6 +34,7 @@ pub struct WorkerCoordinator {
     executor: Arc<dyn AttemptExecutor>,
     server: Arc<dyn WorkerServer>,
     active: Arc<Mutex<BTreeMap<String, Active>>>,
+    preparations: Arc<Mutex<BTreeMap<String, PreparationJob>>>,
     draining: Arc<AtomicBool>,
     synchronized: Arc<AtomicBool>,
     admission: Arc<Mutex<()>>,
@@ -49,12 +55,177 @@ impl WorkerCoordinator {
             reporting: Default::default(),
             results_ready: Default::default(),
             active: Default::default(),
+            preparations: Default::default(),
             draining: Default::default(),
             synchronized: Default::default(),
             admission: Default::default(),
             inflight: Default::default(),
         }
     }
+    pub async fn prepare_resources(&self, request: Value) -> Result<()> {
+        use uenv_contracts::{string, u64_field};
+        self.service
+            .schema()
+            .validate("PreparationRequest", &request)?;
+        let registration = self.service.registration();
+        if request["worker_id"] != registration["worker_id"]
+            || request["worker_instance"] != registration["instance_id"]
+        {
+            return Err(ControlError::new("WORKER_IDENTITY_MISMATCH"));
+        }
+        if self.draining.load(Ordering::SeqCst) {
+            return Err(ControlError::new("WORKER_DRAINING"));
+        }
+        let id = string(&request, "preparation_id")?.to_owned();
+        if id != uenv_common::preparation::key(&request["selection"])? {
+            return Err(ControlError::new("PREPARATION_SELECTION_MISMATCH"));
+        }
+        let generation = u64_field(&request, "generation")?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let deadline = Arc::new(AtomicU64::new(u64_field(&request, "deadline_at_ms")?));
+        {
+            let mut active = self
+                .preparations
+                .lock()
+                .map_err(|_| ControlError::new("PREPARATION_LOCK_POISONED"))?;
+            if let Some(old) = active.get(&id) {
+                if old.generation >= generation {
+                    if old.generation == generation {
+                        old.deadline
+                            .fetch_max(deadline.load(Ordering::SeqCst), Ordering::SeqCst);
+                    }
+                    return Ok(());
+                }
+                old.stop.store(true, Ordering::SeqCst);
+                return Err(ControlError::new(
+                    "PREPARATION_PREVIOUS_GENERATION_STOPPING",
+                ));
+            }
+            if self.service.replay_preparation(&request)? {
+                self.results_ready.notify_one();
+                return Ok(());
+            }
+            if active.len() >= self.preparation.queue_capacity() {
+                return Err(ControlError::new("PREPARATION_QUEUE_FULL"));
+            }
+            active.insert(
+                id.clone(),
+                PreparationJob {
+                    generation,
+                    stop: stop.clone(),
+                    deadline: deadline.clone(),
+                },
+            );
+        }
+        let mut report = request.clone();
+        report.as_object_mut().unwrap().remove("selection");
+        report.as_object_mut().unwrap().remove("deadline_at_ms");
+        report["state"] = serde_json::json!("preparing");
+        if let Err(error) = self.service.save_preparation(&request, &report) {
+            let mut active = self.preparations.lock().unwrap_or_else(|e| e.into_inner());
+            if active
+                .get(&id)
+                .is_some_and(|current| current.generation == generation)
+            {
+                active.remove(&id);
+            }
+            return Err(error);
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let acquire = this.preparation.slots.clone().acquire_owned();
+            use uenv_common::ports::{Clock, SystemClock};
+            let cancelled = async {
+                while !stop.load(Ordering::SeqCst)
+                    && SystemClock.unix_time_ms() < deadline.load(Ordering::SeqCst)
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            let acquired = tokio::select! {
+                result = acquire => result.ok(),
+                _ = cancelled => None,
+            };
+            let result = match acquired {
+                Some(permit) => {
+                    let prep = this.preparation.clone();
+                    let selection = request["selection"].clone();
+                    let stop = stop.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        prep.prepare_selection(
+                            &selection,
+                            || deadline.load(Ordering::SeqCst),
+                            &stop,
+                        )
+                        .map(|_| ())
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err(ControlError::new("PREPARATION_TASK_FAILED")))
+                }
+                _ => Err(ControlError::new("PREPARATION_TIMEOUT")),
+            };
+            match result {
+                Ok(()) => {
+                    report["state"] = serde_json::json!(if stop.load(Ordering::SeqCst) {
+                        "cancelled"
+                    } else {
+                        "ready"
+                    })
+                }
+                Err(error) => {
+                    report["state"] = serde_json::json!(if stop.load(Ordering::SeqCst) {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    });
+                    report["error_code"] = serde_json::json!(error.code);
+                }
+            }
+            if let Err(error) = this.service.save_preparation(&request, &report) {
+                eprintln!("Preparation persistence: {}", error.code);
+            }
+            if let Ok(mut active) = this.preparations.lock() {
+                if active
+                    .get(&id)
+                    .is_some_and(|current| current.generation == generation)
+                {
+                    active.remove(&id);
+                }
+            }
+            this.results_ready.notify_one();
+        });
+        Ok(())
+    }
+    pub fn cancel_preparation(&self, request: &Value) -> Result<()> {
+        self.service
+            .schema()
+            .validate("PreparationCancellation", request)?;
+        if request["worker_id"] != self.service.registration()["worker_id"]
+            || request["worker_instance"] != self.service.registration()["instance_id"]
+        {
+            return Err(ControlError::new("WORKER_IDENTITY_MISMATCH"));
+        }
+        if let Some(job) = self
+            .preparations
+            .lock()
+            .map_err(|_| ControlError::new("PREPARATION_LOCK_POISONED"))?
+            .get(request["preparation_id"].as_str().unwrap())
+        {
+            if job.generation == request["generation"].as_u64().unwrap() {
+                job.stop.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+        }
+        // Also acknowledge cancellation after completion or process recovery.
+        // Active jobs acknowledge only after their subprocess and leases exit.
+        let mut report = request.clone();
+        report["state"] = serde_json::json!("cancelled");
+        self.service.save_preparation(request, &report)?;
+        self.results_ready.notify_one();
+        Ok(())
+    }
+
     pub fn is_serving(&self) -> Result<bool> {
         Ok(self.synchronized.load(Ordering::SeqCst)
             && self.preparation.is_ready()
@@ -89,11 +260,25 @@ impl WorkerCoordinator {
         self.is_drained()
     }
     pub fn is_drained(&self) -> Result<bool> {
-        Ok(self.inflight.load(Ordering::SeqCst) == 0 && self.service.ready_to_stop()?)
+        Ok(self.inflight.load(Ordering::SeqCst) == 0
+            && self
+                .preparations
+                .lock()
+                .map_err(|_| ControlError::new("PREPARATION_LOCK_POISONED"))?
+                .is_empty()
+            && self.service.ready_to_stop()?)
     }
     pub fn begin_drain(&self) {
         let _gate = self.admission.lock().unwrap_or_else(|e| e.into_inner());
         self.draining.store(true, Ordering::SeqCst);
+        for job in self
+            .preparations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            job.stop.store(true, Ordering::SeqCst);
+        }
     }
     pub fn cancel_active(&self) -> Result<()> {
         let active = self
@@ -113,6 +298,14 @@ impl WorkerCoordinator {
     }
     /// Failed reports retain their immutable outbox row without starving later rows.
     pub async fn report_results(&self) -> Result<()> {
+        self.preparation
+            .flush_invalidations(|key| self.service.invalidate_preparation(key))?;
+        for report in self.service.preparation_reports()? {
+            if self.server.report_preparation(&report).await.is_ok() {
+                self.service.acknowledge_preparation(&report)?;
+            }
+        }
+
         let _guard = self.reporting.lock().await;
         let mut first_error = None;
         // Keep one outbox snapshot in flight, but let independent attempts
@@ -124,7 +317,11 @@ impl WorkerCoordinator {
                 let outcome = async {
                     if !self
                         .server
-                        .report_result(&report, self.service.files_directory())
+                        .report_result(
+                            &report,
+                            self.service.files_directory(),
+                            self.service.execution_schema(&report["result"])?,
+                        )
                         .await?
                     {
                         return Err(ControlError::new("RESULT_NOT_ACCEPTED"));
@@ -195,7 +392,24 @@ impl WorkerCoordinator {
         }
         Ok(())
     }
+    fn prepared_snapshot(
+        &self,
+        plan: &Value,
+    ) -> Result<Option<Arc<super::preparation_snapshot::PreparedSnapshot>>> {
+        match self.preparation.admit(plan) {
+            Err(error) if error.code == "RESOURCES_NOT_PREPARED" => {
+                if let Some(selection) = uenv_common::preparation::selection(plan)? {
+                    self.service
+                        .invalidate_preparation(&uenv_common::preparation::key(&selection)?)?;
+                    self.results_ready.notify_one();
+                }
+                Err(error)
+            }
+            outcome => outcome,
+        }
+    }
     pub async fn dispatch(&self, dispatch: Value) -> Result<()> {
+        let snapshot = self.prepared_snapshot(&dispatch["plan"])?;
         let inflight = {
             let _gate = self
                 .admission
@@ -207,7 +421,6 @@ impl WorkerCoordinator {
             if !self.preparation.is_ready() {
                 return Err(ControlError::new("WORKER_NOT_PREPARED"));
             }
-            self.preparation.admit(&dispatch["plan"])?;
             self.inflight.fetch_add(1, Ordering::SeqCst);
             Inflight(self.inflight.clone())
         };
@@ -220,6 +433,7 @@ impl WorkerCoordinator {
             let attempt = dispatch["plan"]["attempt_id"].as_u64().unwrap();
             let result = this.service.execute(
                 &dispatch,
+                snapshot.as_ref().map(|s| s.schema.as_ref()).unwrap_or(this.service.schema()),
                 |files| {
                     let cancel = RpcCancellation::default();
                     if this.draining.load(Ordering::SeqCst)
@@ -261,7 +475,7 @@ impl WorkerCoordinator {
                         if remaining == 0 { return Err(ControlError::new("INPUT_TRANSFER_TIMEOUT").in_phase("prepare")); }
                         let mut prepared = dispatch.clone();
                         prepared["remaining_timeout_ms"] = serde_json::json!(remaining);
-                        this.executor.execute(&prepared, files, &cancel)
+                        this.executor.execute(&prepared, snapshot.as_deref(), files, &cancel)
                     }))
                     .unwrap_or_else(|_| Err(ControlError::new("EXECUTOR_PANICKED")));
                     if let Ok(mut active) = this.active.lock()
@@ -285,9 +499,8 @@ impl WorkerCoordinator {
                     if let Some(error) = state.get("error") {
                         report["error"] = error.clone();
                     }
-                    let _ = tokio::runtime::Handle::current().block_on(
-                        this.server.report_instance_state(&report),
-                    );
+                    let _ = tokio::runtime::Handle::current()
+                        .block_on(this.server.report_instance_state(&report));
                 }
             }
             if matches!(&result, Ok(Some(_))) {
@@ -313,6 +526,30 @@ impl WorkerCoordinator {
     /// a Worker restart. Mirrors `dispatch` admission, but the durable claim
     /// already exists, so the service resumes instead of claiming.
     pub async fn dispatch_resume(&self, dispatch: Value, resume: Value) -> Result<()> {
+        // Recovery uses the same fixed-selection preparation before resuming an
+        // existing ledger claim; it never creates another execution attempt.
+        if let Some(selection) = uenv_common::preparation::selection(&dispatch["plan"])? {
+            let deadline = dispatch["plan"]["deadline_at_ms"].as_u64().unwrap();
+            let preparation = self.preparation.clone();
+            let stop = self.draining.clone();
+            self.inflight.fetch_add(1, Ordering::SeqCst);
+            let preparing = Inflight(self.inflight.clone());
+            use uenv_common::ports::{Clock, SystemClock};
+            let permit = tokio::time::timeout(
+                Duration::from_millis(deadline.saturating_sub(SystemClock.unix_time_ms())),
+                preparation.slots.clone().acquire_owned(),
+            )
+            .await
+            .map_err(|_| ControlError::new("PREPARATION_TIMEOUT"))?
+            .map_err(|_| ControlError::new("PREPARATION_CANCELLED"))?;
+            tokio::task::spawn_blocking(move || {
+                let (_permit, _preparing) = (permit, preparing);
+                preparation.prepare_selection(&selection, || deadline, &stop)
+            })
+            .await
+            .map_err(|_| ControlError::new("PREPARATION_TASK_FAILED"))??;
+        }
+        let snapshot = self.prepared_snapshot(&dispatch["plan"])?;
         let inflight = {
             let _gate = self
                 .admission
@@ -324,7 +561,6 @@ impl WorkerCoordinator {
             if !self.preparation.is_ready() {
                 return Err(ControlError::new("WORKER_NOT_PREPARED"));
             }
-            self.preparation.admit(&dispatch["plan"])?;
             self.inflight.fetch_add(1, Ordering::SeqCst);
             Inflight(self.inflight.clone())
         };
@@ -340,6 +576,7 @@ impl WorkerCoordinator {
             resumed["plan"]["checkpoint_resume"] = resume;
             let result = this.service.execute_resumed(
                 &dispatch,
+                snapshot.as_ref().map(|s| s.schema.as_ref()).unwrap_or(this.service.schema()),
                 |files| {
                     let cancel = RpcCancellation::default();
                     if this.draining.load(Ordering::SeqCst)
@@ -378,7 +615,7 @@ impl WorkerCoordinator {
                         if remaining == 0 { return Err(ControlError::new("INPUT_TRANSFER_TIMEOUT").in_phase("prepare")); }
                         let mut prepared = resumed.clone();
                         prepared["remaining_timeout_ms"] = serde_json::json!(remaining);
-                        this.executor.execute(&prepared, files, &cancel)
+                        this.executor.execute(&prepared, snapshot.as_deref(), files, &cancel)
                     }))
                     .unwrap_or_else(|_| Err(ControlError::new("EXECUTOR_PANICKED")));
                     if let Ok(mut active) = this.active.lock()

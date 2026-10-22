@@ -377,8 +377,13 @@ impl Backend for RoleBackend {
                 if let Some(ca) = std::env::var_os("UENV_CA_CERT") {
                     c.env("UENV_CA_CERT", ca);
                 }
-                c.env("UENV_MODEL_CREDENTIALS", selected_model_credentials(
-                    self.settings.model_credentials_file.as_deref(), &task_bootstrap["model"])?);
+                c.env(
+                    "UENV_MODEL_CREDENTIALS",
+                    selected_model_credentials(
+                        self.settings.model_credentials_file.as_deref(),
+                        &task_bootstrap["model"],
+                    )?,
+                );
                 c
             } else {
                 self.backend.role_command(
@@ -540,15 +545,17 @@ impl AttemptExecutor for ManagedExecutor {
     fn execute(
         &self,
         dispatch: &Value,
+        snapshot: Option<&super::preparation_snapshot::PreparedSnapshot>,
         files: &mut LocalFileStore,
         cancel: &RpcCancellation,
     ) -> Result<Value> {
+        let snapshot = snapshot.ok_or_else(|| ControlError::new("RESOURCES_NOT_PREPARED"))?;
+        snapshot.admit(&dispatch["plan"])?;
+        let settings = &snapshot.settings;
+        let schema = &snapshot.schema;
         let plan = &dispatch["plan"];
-        let engine = super::runtime_resources::engine(&self.settings, plan)?;
-        let packages = verified_packages(
-            &self.settings.platform_rootfs,
-            &self.settings.component_packages,
-        )?;
+        let engine = super::runtime_resources::engine(settings, plan)?;
+        let packages = verified_packages(&settings.platform_rootfs, &settings.component_packages)?;
         let dataset_package = packages
             .iter()
             .find(|p| p.location.component == plan["dataset_package"])
@@ -594,7 +601,7 @@ impl AttemptExecutor for ManagedExecutor {
                     .find(|t| t["implementation"]["id"] == binding["implementation"]["id"])
                     .unwrap();
                 if let Some(service) = spec.get("companion") {
-                    self.schema.validate("CompanionContainer", service)?;
+                    schema.validate("CompanionContainer", service)?;
                     if matches!(engine, Engine::Process { .. }) {
                         return Err(ControlError::new("COMPANION_BACKEND_UNSUPPORTED"));
                     }
@@ -659,11 +666,11 @@ impl AttemptExecutor for ManagedExecutor {
             Engine::Process { profile_id, .. } => Some(profile_id.clone()),
             _ => None,
         };
-        let backend = LinuxBackend::for_attempt(engine, &self.settings.session_directory, plan)?
-            .with_prepared_images(self.settings.prepared_images.clone());
+        let backend = LinuxBackend::for_attempt(engine, &settings.session_directory, plan)?
+            .with_prepared_images(settings.prepared_images.clone());
         let mut backend = RoleBackend {
             backend,
-            settings: self.settings.clone(),
+            settings: settings.clone(),
             bootstrap,
             slots: roles
                 .iter()
@@ -696,7 +703,7 @@ impl AttemptExecutor for ManagedExecutor {
             uenv_runtime::event_spool::EventSpool::archive_existing(&spool_root, plan)?;
         }
         let supervisor = EpisodeSupervisor::with_cancellation(
-            &self.schema,
+            schema,
             &SystemClock,
             cancel,
             self.capabilities.clone(),
@@ -745,11 +752,21 @@ impl AttemptExecutor for ManagedExecutor {
 
 impl ManagedExecutor {
     pub fn recover(&self, plan: &Value) -> Result<()> {
-        LinuxBackend::recover_attempt(
-            super::runtime_resources::engine(&self.settings, plan)?,
-            &self.settings.session_directory,
-            plan,
-        )
+        let engines = if plan["backend"]["implementation"]["id"] == "backends/process" {
+            self.settings
+                .process_profiles
+                .iter()
+                .map(|(id, profile)| uenv_runtime::backends::Engine::Process {
+                    profile_id: id.clone(),
+                    rootfs: profile.rootfs.clone(),
+                    bubblewrap: profile.bubblewrap.clone(),
+                    cgroup_parent: profile.cgroup_parent.clone(),
+                })
+                .collect()
+        } else {
+            vec![super::runtime_resources::engine(&self.settings, plan)?]
+        };
+        LinuxBackend::recover_configured_attempt(engines, &self.settings.session_directory, plan)
     }
 }
 
@@ -871,7 +888,9 @@ fn selected_model_credentials(path: Option<&Path>, model: &Value) -> Result<Stri
         .map_err(|_| ControlError::new("MODEL_CREDENTIAL_FILE_UNREADABLE"))?;
     let values: Value = serde_json::from_str(&raw)
         .map_err(|_| ControlError::new("MODEL_CREDENTIAL_FILE_INVALID"))?;
-    let credential = values.get(reference).and_then(Value::as_str)
+    let credential = values
+        .get(reference)
+        .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ControlError::new("MODEL_CREDENTIAL_NOT_FOUND"))?;
     Ok(json!({reference: credential}).to_string())
@@ -885,10 +904,22 @@ mod companion_tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("credentials.json");
         std::fs::write(&path, r#"{"one":"first-secret","two":"second-secret"}"#).unwrap();
-        let selected = selected_model_credentials(Some(&path), &json!({"credential_ref":"one"})).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&selected).unwrap(), json!({"one":"first-secret"}));
-        assert_eq!(selected_model_credentials(None, &json!({"credential_ref":""})).unwrap(), "{}");
-        assert_eq!(selected_model_credentials(Some(&path), &json!({"credential_ref":"missing"})).unwrap_err().code, "MODEL_CREDENTIAL_NOT_FOUND");
+        let selected =
+            selected_model_credentials(Some(&path), &json!({"credential_ref":"one"})).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&selected).unwrap(),
+            json!({"one":"first-secret"})
+        );
+        assert_eq!(
+            selected_model_credentials(None, &json!({"credential_ref":""})).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            selected_model_credentials(Some(&path), &json!({"credential_ref":"missing"}))
+                .unwrap_err()
+                .code,
+            "MODEL_CREDENTIAL_NOT_FOUND"
+        );
     }
     #[test]
     fn selected_tools_share_one_exact_service_or_fail_without_replacing_it() {

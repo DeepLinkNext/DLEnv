@@ -256,7 +256,15 @@ impl WorkerEpisodeService {
         if let Some(supervisor) = supervisor {
             if supervisor.close(3).is_err() {
                 remote_cleanup_state = "orphan_pending";
-                self.ledger.lock().map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?.record_instance_orphan(&episode_id, attempt_id, saved_handle.as_ref(), SystemClock.unix_time_ms())?;
+                self.ledger
+                    .lock()
+                    .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+                    .record_instance_orphan(
+                        &episode_id,
+                        attempt_id,
+                        saved_handle.as_ref(),
+                        SystemClock.unix_time_ms(),
+                    )?;
             }
         } else if let Some(saved) = self.instance_state(&episode_id, attempt_id)?
             && saved["state"] == "ready"
@@ -278,14 +286,32 @@ impl WorkerEpisodeService {
             };
             if client.close(&handle, 3).is_err() {
                 remote_cleanup_state = "orphan_pending";
-                self.ledger.lock().map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?.record_instance_orphan(&episode_id, attempt_id, Some(&saved["handle"]), SystemClock.unix_time_ms())?;
+                self.ledger
+                    .lock()
+                    .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+                    .record_instance_orphan(
+                        &episode_id,
+                        attempt_id,
+                        Some(&saved["handle"]),
+                        SystemClock.unix_time_ms(),
+                    )?;
             }
         }
         let now = SystemClock.unix_time_ms();
         self.ledger
             .lock()
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-            .save_instance_state(&episode_id, attempt_id, if remote_cleanup_state == "completed" { "closed" } else { "unknown" }, None, now)?;
+            .save_instance_state(
+                &episode_id,
+                attempt_id,
+                if remote_cleanup_state == "completed" {
+                    "closed"
+                } else {
+                    "unknown"
+                },
+                None,
+                now,
+            )?;
         let result = serde_json::json!({
             "run_id": dispatch["plan"]["run_id"],
             "episode_id": episode_id,
@@ -329,39 +355,19 @@ impl WorkerEpisodeService {
     pub fn execute(
         &self,
         dispatch: &Value,
+        schema: &ContractSchema,
         run: impl FnOnce(&mut LocalFileStore) -> Result<Value>,
         cleanup: impl FnMut(&Value) -> Result<()>,
     ) -> Result<Option<Value>> {
-        self.schema.validate("DispatchRequest", dispatch)?;
+        schema.validate("DispatchRequest", dispatch)?;
         let plan = &dispatch["plan"];
         let is_instance = plan["execution_kind"] == "instance_interaction";
-        if !is_instance
-            && !self.registration["datasets"]
-                .as_array()
-                .is_some_and(|ds| ds.contains(&plan["resolved_dataset"]))
-        {
-            return Err(ControlError::new("WORKER_DATASET_UNAVAILABLE"));
-        }
         if !is_instance {
-            let components = self.registration["components"]
+            if !self.registration["components"]
                 .as_array()
-                .ok_or_else(|| ControlError::new("WORKER_COMPONENTS_INVALID"))?;
-            for selected in [
-                &plan["dataset_package"],
-                &plan["agent"]["implementation"],
-                &plan["backend"]["implementation"],
-            ]
-            .into_iter()
-            .chain(
-                plan["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|t| &t["implementation"]),
-            ) {
-                if !components.contains(selected) {
-                    return Err(ControlError::new("WORKER_COMPONENT_UNAVAILABLE"));
-                }
+                .is_some_and(|items| items.contains(&plan["backend"]["implementation"]))
+            {
+                return Err(ControlError::new("WORKER_COMPONENT_UNAVAILABLE"));
             }
             for capability in plan["required_capabilities"].as_array().unwrap() {
                 if !self.registration["capabilities"]
@@ -380,7 +386,7 @@ impl WorkerEpisodeService {
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
         if !ledger.claim(
             dispatch,
-            &self.schema,
+            schema,
             string(&self.registration, "worker_id")?,
             self.epoch,
             SystemClock.unix_time_ms(),
@@ -408,7 +414,7 @@ impl WorkerEpisodeService {
         let result = match execution {
             Ok(result) => result,
             Err(error) => recover_claimed_attempt(
-                &self.schema,
+                schema,
                 &mut files,
                 &spool_directory(&self.files)?,
                 dispatch,
@@ -437,7 +443,7 @@ impl WorkerEpisodeService {
         self.ledger
             .lock()
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-            .finish(&result, &self.schema)?;
+            .finish(&result, schema)?;
         self.after_finish(&result);
         Ok(Some(result))
     }
@@ -465,6 +471,7 @@ impl WorkerEpisodeService {
     pub fn execute_resumed(
         &self,
         dispatch: &Value,
+        schema: &ContractSchema,
         run: impl FnOnce(&mut LocalFileStore) -> Result<Value>,
         cleanup: impl FnMut(&Value) -> Result<()>,
     ) -> Result<Option<Value>> {
@@ -476,10 +483,7 @@ impl WorkerEpisodeService {
                 .ledger
                 .lock()
                 .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
-            let still_open = ledger
-                .unfinished()?
-                .iter()
-                .any(|open| open == dispatch);
+            let still_open = ledger.unfinished()?.iter().any(|open| open == dispatch);
             if !still_open {
                 return Ok(None);
             }
@@ -489,7 +493,7 @@ impl WorkerEpisodeService {
         let result = match run(&mut files) {
             Ok(result) => result,
             Err(error) => recover_claimed_attempt(
-                &self.schema,
+                schema,
                 &mut files,
                 &spool_directory(&self.files)?,
                 dispatch,
@@ -501,7 +505,7 @@ impl WorkerEpisodeService {
         self.ledger
             .lock()
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-            .finish(&result, &self.schema)?;
+            .finish(&result, schema)?;
         self.after_finish(&result);
         Ok(Some(result))
     }
@@ -547,17 +551,35 @@ impl WorkerEpisodeService {
     }
 
     pub fn retry_instance_orphans(&self) -> Result<()> {
-        let candidates = self.ledger.lock().map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?.instance_orphan_retries()?;
-        if candidates.is_empty() { return Ok(()); }
-        let control_url = std::env::var("UENV_ENV_GATEWAY_URL").map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
-        let token = std::env::var("UENV_ENV_GATEWAY_TOKEN").map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
+        let candidates = self
+            .ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+            .instance_orphan_retries()?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let control_url = std::env::var("UENV_ENV_GATEWAY_URL")
+            .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
+        let token = std::env::var("UENV_ENV_GATEWAY_TOKEN")
+            .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
         let client = EnvGatewayClient::new(&control_url, token, Duration::from_secs(30))?;
         for (dispatch, handle, _attempts) in candidates {
             let episode_id = string(&dispatch["plan"], "episode_id")?;
             let attempt_id = u64_field(&dispatch["plan"], "attempt_id")?;
-            let remote = InstanceHandle { env_id: string(&handle, "env_id")?.to_owned(), url: string(&handle, "url")?.to_owned() };
+            let remote = InstanceHandle {
+                env_id: string(&handle, "env_id")?.to_owned(),
+                url: string(&handle, "url")?.to_owned(),
+            };
             if client.close(&remote, 1).is_ok() {
-                self.ledger.lock().map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?.mark_instance_orphan_completed(&episode_id, attempt_id, SystemClock.unix_time_ms())?;
+                self.ledger
+                    .lock()
+                    .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+                    .mark_instance_orphan_completed(
+                        &episode_id,
+                        attempt_id,
+                        SystemClock.unix_time_ms(),
+                    )?;
             }
         }
         Ok(())
@@ -577,12 +599,6 @@ impl WorkerEpisodeService {
                 continue;
             }
             let plan = &dispatch["plan"];
-            if !self.registration["datasets"]
-                .as_array()
-                .is_some_and(|ds| ds.contains(&plan["resolved_dataset"]))
-            {
-                return Err(ControlError::new("WORKER_DATASET_UNAVAILABLE"));
-            }
             self.ledger
                 .lock()
                 .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
@@ -668,6 +684,47 @@ impl WorkerEpisodeService {
     }
     pub fn files_directory(&self) -> &std::path::Path {
         &self.files
+    }
+    pub fn execution_schema(&self, identity: &Value) -> Result<Arc<ContractSchema>> {
+        Ok(Arc::new(
+            self.ledger
+                .lock()
+                .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+                .execution_schema(identity, &self.schema)?,
+        ))
+    }
+    pub fn schema(&self) -> &Arc<ContractSchema> {
+        &self.schema
+    }
+    pub fn replay_preparation(&self, request: &Value) -> Result<bool> {
+        self.ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+            .replay_preparation(request)
+    }
+    pub fn save_preparation(&self, request: &Value, report: &Value) -> Result<()> {
+        self.ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+            .save_preparation(request, report)
+    }
+    pub fn invalidate_preparation(&self, key: &str) -> Result<()> {
+        self.ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+            .invalidate_preparation(key, self.registration["instance_id"].as_str().unwrap_or(""))
+    }
+    pub fn preparation_reports(&self) -> Result<Vec<Value>> {
+        self.ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+            .preparation_reports()
+    }
+    pub fn acknowledge_preparation(&self, report: &Value) -> Result<()> {
+        self.ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+            .acknowledge_preparation(report)
     }
     pub fn registration(&self) -> &Value {
         &self.registration

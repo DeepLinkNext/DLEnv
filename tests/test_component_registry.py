@@ -25,9 +25,10 @@ class BuiltinBackendTests(unittest.TestCase):
             registry.validate("ResolvedComponent", actual["component"])
             self.assertEqual(actual["component"]["digest"], "sha256:" + hashlib.sha256(canonical_bytes(definition)).hexdigest())
         selected = builtin_backends(["podman", "process"])["components"]
-        self.assertEqual(selected, [all_backends[2], all_backends[0]])
+        by_id = {entry["component"]["id"]: entry for entry in all_backends}
+        self.assertEqual(selected, [by_id["backends/podman"], by_id["backends/process"]])
         selected[0]["component"]["version"] = "broken"
-        self.assertEqual(builtin_backends(["podman"])["components"][0], all_backends[2])
+        self.assertEqual(builtin_backends(["podman"])["components"][0], by_id["backends/podman"])
         self.assertEqual(builtin_backends([])["components"], [])
         for invalid in (["missing"], ["process", "process"], "process", [None]):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "INVALID_BACKEND_SELECTION"):
@@ -71,6 +72,24 @@ class ComponentRegistryTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.temporary.cleanup()
 
+    def test_startup_and_admin_warmup_resolve_fixed_objects_without_installing(self):
+        from unittest.mock import patch
+        from uenv.sdk.component_registry import warmup_selections
+        backend = builtin_backends(["process", "docker"])
+        with tempfile.TemporaryDirectory() as temporary:
+            rootfs = Path(temporary)
+            install_components(self.selection, rootfs)
+            metadata = installed_components(self.selection, rootfs, backend)["metadata"]
+            with patch("uenv.sdk.component_registry.install_components", side_effect=AssertionError("metadata only")):
+                choices = warmup_selections(metadata, self.selection, backend)
+            datasets = [item for item in choices if "dataset" in item]
+            self.assertEqual(len(datasets), 1)
+            self.assertEqual(datasets[0]["dataset_package"], self.release["manifest"]["dataset_package"])
+            self.assertEqual(datasets[0]["native_binding"]["profiles"], ["tutorial"])
+            self.assertEqual(datasets[0]["backend"]["id"], "backends/process")
+            self.assertTrue(any(item.get("agent") == self.agent for item in choices))
+            self.assertTrue(any(item["tools"] for item in choices))
+
     def test_install_reload_and_roles_without_aggregate_files(self):
         with tempfile.TemporaryDirectory() as temporary:
             rootfs = Path(temporary)
@@ -84,6 +103,44 @@ class ComponentRegistryTests(unittest.TestCase):
             self.assertFalse(list(rootfs.rglob("locations.json")))
             # Cached packages do not silently enable themselves.
             self.assertEqual(installed_components({}, rootfs, {})["packages"], [])
+
+    def test_fixed_selection_loads_only_selected_content_and_retains_native_binding(self):
+        import hashlib
+        from unittest.mock import patch
+        from uenv.sdk.component_registry import prepare_selection
+        from uenv.sdk.schema_registry import canonical_bytes
+        with tempfile.TemporaryDirectory() as temporary:
+            rootfs = Path(temporary)
+            install_components(self.selection, rootfs)
+            # An unrelated broken publication cannot disable this selection.
+            unrelated = rootfs / "packages" / ("f" * 64)
+            unrelated.mkdir()
+            (unrelated / "manifest.json").write_text("broken")
+            backend = builtin_backends(["process"])
+            selection = {
+                "dataset": {"dataset": self.dataset, "manifest_digest": "sha256:" + hashlib.sha256(canonical_bytes(self.release["manifest"])).hexdigest()},
+                "dataset_package": self.release["manifest"]["dataset_package"],
+                "agent": self.agent, "tools": [], "backend": backend["components"][0]["component"],
+            }
+            with patch("uenv.sdk.hub.HubClient", side_effect=AssertionError("cache must not download")):
+                ready = prepare_selection(selection, rootfs, backend, {"endpoint": "https://unused"}, self.selection["datasets"])
+                self.assertEqual(len(ready["packages"]), 2)
+                self.assertEqual(ready["packages"][-1]["native_profiles"], ["tutorial"])
+                self.assertEqual(ready["metadata"]["datasets"], [self.release])
+                self.assertEqual(ready["images"], [])
+                changed = deepcopy(selection)
+                changed["dataset"]["manifest_digest"] = "sha256:" + "0" * 64
+                with self.assertRaisesRegex(ValueError, "DATASET_RELEASE_DIGEST_MISMATCH"):
+                    prepare_selection(changed, rootfs, backend)
+            # Reload is immutable, and selected bytes are checked every time.
+            ready["metadata"]["datasets"][0]["manifest"]["dataset"]["id"] = "changed"
+            self.assertEqual(prepare_selection(selection, rootfs, backend)["metadata"]["datasets"], [self.release])
+            directory = rootfs / "packages" / self.agent["digest"].split(":")[1]
+            wheel = next(directory.rglob("*.whl"))
+            wheel.chmod(0o600)
+            wheel.write_bytes(b"corrupt")
+            with self.assertRaises(ValueError):
+                prepare_selection(selection, rootfs, backend)
 
     def test_publication_cache_reuses_clients_but_checks_origin_identity_and_bytes(self):
         import shutil

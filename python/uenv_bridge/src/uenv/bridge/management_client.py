@@ -13,6 +13,12 @@ class RunManagementClient:
             encode(value, message, self.client.registry), timeout=self.client.rpc_timeout),
             self.client.registry)
 
+    def warm_resources(self, request):
+        return self._call("WarmResources", pb.ResourceWarmupRequest, request)
+
+    def warmup_status(self, intent_id):
+        return self._call("GetWarmup", pb.ResourceWarmupQuery, {"intent_id": intent_id})
+
     def register_run(self, registration):
         return self._call("RegisterRun", pb.ManagedRunRegistration, registration)
 

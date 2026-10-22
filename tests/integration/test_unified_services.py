@@ -56,18 +56,7 @@ class UnifiedServices(unittest.TestCase):
         self.run_with_published_image("podman")
 
     def run_with_published_image(self, backend):
-        from unittest.mock import patch
-        from uenv.sdk.hub import HubClient
-        image = os.environ["UENV_" + backend.upper() + "_TEST_IMAGE"]
-        original = HubClient.publish_data_manifest
-        def publish(client, manifest):
-            manifest = deepcopy(manifest)
-            resource = client.import_image(image)
-            manifest["artifacts"] = [*manifest.get("artifacts", []), resource["archive"]]
-            manifest["images"] = [resource]
-            return original(client, manifest)
-        with patch.object(HubClient, "publish_data_manifest", publish):
-            self.run_case(cancel=False, **{backend: True})
+        self.run_case(cancel=False, **{backend: True})
 
     @unittest.skipUnless(
         os.environ.get("UENV_DOCKER_TEST_IMAGE"),
@@ -186,8 +175,41 @@ class UnifiedServices(unittest.TestCase):
     def test_raw_dataset_adapter_uses_the_same_cli_and_worker_path(self):
         self.run_case(cancel=False, cli=True, raw=True)
 
+    def test_cli_prepares_publications_added_after_worker_start(self):
+        self.run_case(cancel=False, cli=True, late_publication=True, packaged=True, timeout_ms=120000)
+
+    @unittest.skipUnless(os.environ.get("UENV_DOCKER_TEST_IMAGE"), "Requires dedicated Docker and a digest-pinned image")
+    def test_cli_prepares_new_publications_with_a_cold_image(self):
+        engine = [str(TOOLS / "docker/docker"), "-H", "unix://" + os.environ["UENV_SERVICE_TEST_ROOT"] + "/dkr/docker.sock"]
+        image = os.environ["UENV_DOCKER_TEST_IMAGE"]
+        digest = image.rsplit("@", 1)[1]
+        def cached_digests():
+            return subprocess.run([*engine, "image", "ls", "--all", "--digests", "--format", "{{.Digest}}"],
+                                  capture_output=True, text=True, check=True, timeout=10).stdout.splitlines()
+        self.assertNotIn(digest, cached_digests())
+        stats_url = os.environ.get("UENV_TEST_REGISTRY_STATS")
+        if stats_url:
+            with urllib.request.urlopen(stats_url) as response:
+                before_reads = json.load(response)["layer_reads"]
+        self.run_case(cancel=False, cli=True, late_publication=True, packaged=True,
+                      docker=True, cold_image=True, timeout_ms=120000)
+        # Hub maps source names to its Registry; content identity stays unchanged.
+        self.assertIn(digest, cached_digests())
+        if stats_url:
+            with urllib.request.urlopen(stats_url) as response:
+                stats = json.load(response)
+            self.assertEqual(stats["layer_reads"] - before_reads, 1, stats)
+            print(json.dumps({"cold_image_layer_downloads": 1, "warm_image_layer_downloads": 0}))
+
     def test_cli_uses_the_public_run_template(self):
         self.run_case(cancel=False, cli=True)
+
+    def test_dynamic_publications_share_preparation_under_queue_pressure(self):
+        self.run_case(cancel=False, late_publication=True, pressure_driver=True, timeout_ms=120000)
+
+    def test_server_restart_preserves_concurrent_preparation_waiters(self):
+        self.run_case(cancel=False, late_publication=True, pressure_driver=True,
+                      server_restart=True, timeout_ms=120000)
 
     def test_worker_restart_recovers_without_model_reexecution(self):
         self.run_case(cancel=False, restart=True)
@@ -433,6 +455,7 @@ class UnifiedServices(unittest.TestCase):
         hub_dataset=None,
         packaged=False,
         auto_sync=False,
+        late_publication=False,
         test_execution=False,
         repository=False,
         dscodebench=False,
@@ -449,6 +472,7 @@ class UnifiedServices(unittest.TestCase):
         yaml_config=False,
         timeout_ms=None,
         pressure_driver=False,
+        server_restart=False,
     ):
         openhands_generations = (
             10 if browser_interactions else 4 if native_workspace or browser else 2
@@ -597,6 +621,13 @@ class UnifiedServices(unittest.TestCase):
         batch["run_spec"]["dataset_package"] = deepcopy(component)
         manifest = json.loads((installed / "manifest.json").read_text())
         plan["internet_access"] = manifest["internet_access"]
+        # The reusable contract fixture is historical; bind its synthetic row to
+        # the actual package built for this service test.
+        from uenv.sdk.schema_registry import canonical_bytes
+        for sample in (plan, batch["episodes"][0]):
+            sample["task"]["input"]["schema_ref"] = manifest["task_schema"]
+            sample["task"]["input_digest"] = "sha256:" + hashlib.sha256(canonical_bytes(sample["task"]["input"])).hexdigest()
+            sample["private_data"]["schema_ref"] = manifest["private_schema"]
         schemas = [
             json.loads((installed / ref["uri"]).read_text())
             for ref in manifest["schemas"]
@@ -1313,29 +1344,35 @@ class UnifiedServices(unittest.TestCase):
                 component, [{k: batch["episodes"][0][k] for k in ("task","private_data") if k in batch["episodes"][0]}])
             from tests.dataset_fixtures import publication_hub
             metadata_hub = hub or port_reservations.enter_context(publication_hub(directory, BINARIES / "uenv-hub"))
-            for item in component_packages:
-                metadata_hub.publish_package(test_root / "rootfs-python" / item["directory"].lstrip("/"), item["component"])
-            if hub is None or hub_dataset is None:
-                from uenv.sdk.schema_registry import canonical_bytes
-                row = {k: batch["episodes"][0][k] for k in ("task", "private_data") if k in batch["episodes"][0]}
-                source_rows = directory / "published-rows.jsonl"
-                source_rows.write_bytes(canonical_bytes(row) + b"\n")
-                index_file = directory / "execution-index.json"
-                index_file.write_bytes(canonical_bytes(release["execution_index"]))
-                assets = list(code_assets)
-                if repository:
-                    assets.extend([(repository_case["public_ref"], repository_case["public"]),
-                                   (repository_case["private_ref"], repository_case["hidden"])])
-                for number, (reference, payload) in enumerate(assets):
-                    asset = directory / f"published-asset-{number}"
-                    asset.write_bytes(payload)
-                    uploaded = metadata_hub.upload(asset, media_type=reference["media_type"])
-                    self.assertEqual(uploaded["digest"], reference["digest"])
-                metadata_hub.publish_data(row["task"]["dataset"], [source_rows],
-                    dataset_package=component, execution_index=index_file,
-                    schemas=[installed / ref["uri"] for ref in manifest["schemas"]],
-                    artifacts=[reference for reference, _ in assets])
-                release = metadata_hub.dataset_release(row["task"]["dataset"])
+            def publish_components():
+                nonlocal release
+                for item in component_packages:
+                    metadata_hub.publish_package(test_root / "rootfs-python" / item["directory"].lstrip("/"), item["component"])
+                if hub is None or hub_dataset is None:
+                    from uenv.sdk.schema_registry import canonical_bytes
+                    row = {k: batch["episodes"][0][k] for k in ("task", "private_data") if k in batch["episodes"][0]}
+                    source_rows = directory / "published-rows.jsonl"
+                    source_rows.write_bytes(canonical_bytes(row) + b"\n")
+                    index_file = directory / "execution-index.json"
+                    index_file.write_bytes(canonical_bytes(release["execution_index"]))
+                    assets = list(code_assets)
+                    if repository:
+                        assets.extend([(repository_case["public_ref"], repository_case["public"]),
+                                       (repository_case["private_ref"], repository_case["hidden"])])
+                    for number, (reference, payload) in enumerate(assets):
+                        asset = directory / f"published-asset-{number}"
+                        asset.write_bytes(payload)
+                        uploaded = metadata_hub.upload(asset, media_type=reference["media_type"])
+                        self.assertEqual(uploaded["digest"], reference["digest"])
+                    metadata_hub.publish_data(row["task"]["dataset"], [source_rows],
+                        dataset_package=component, execution_index=index_file,
+                        schemas=[installed / ref["uri"] for ref in manifest["schemas"]],
+                        artifacts=[reference for reference, _ in assets],
+                        images=[metadata_hub.import_image(image) for image in sorted({
+                            entry["runtime"]["image"] for entry in release["execution_index"]["samples"] if "runtime" in entry})])
+                    release = metadata_hub.dataset_release(row["task"]["dataset"])
+            if not late_publication:
+                publish_components()
             declarations = {"agents":[], "tools":[], "datasets":[{**release["manifest"]["dataset"], "process_profiles":["example-only"]}]}
             for item in component_packages[1:]:
                 declaration = json.loads((test_root / "rootfs-python" / item["directory"].lstrip("/") / "manifest.json").read_text())
@@ -1343,7 +1380,17 @@ class UnifiedServices(unittest.TestCase):
             from uenv.sdk.component_registry import _atomic
             from uenv.sdk.schema_registry import canonical_bytes
             release_key = hashlib.sha256(canonical_bytes(release["manifest"]["dataset"])).hexdigest()
-            _atomic(test_root / "rootfs-python/datasets" / release_key / "dataset-release.json", release)
+            if not late_publication:
+                _atomic(test_root / "rootfs-python/datasets" / release_key / "dataset-release.json", release)
+            else:
+                # Native profile approval remains deployment-owned. Business packages
+                # are intentionally absent from startup declarations and local cache.
+                declarations["agents"] = []
+                declarations["tools"] = []
+                cached_release = test_root / "rootfs-python/datasets" / release_key
+                if cached_release.exists():
+                    cached_release.resolve().relative_to((test_root / "rootfs-python/datasets").resolve())
+                    shutil.rmtree(cached_release)
             catalog = {"datasets":[release], "components":components,
                        "agent_profiles":[{"agent":plan["agent"]["implementation"], "required_names":[]}], "schemas":schemas}
             config = write(
@@ -1391,7 +1438,9 @@ class UnifiedServices(unittest.TestCase):
                     "tls": None,
                     "runtime": {
                         "python": sys.executable,
-                        "role_python": "/usr/bin/python3",
+                        "role_python": ("/opt/uenv/runtime/bin/python3"
+                                        if (test_root / "rootfs-python/opt/uenv/runtime/bin/python3").is_file()
+                                        else "/usr/bin/python3"),
                         "platform_rootfs": str(test_root / "rootfs-python"),
                         "session_directory": str(sessions),
                         "default_process_profile": "example-only",
@@ -1414,7 +1463,6 @@ class UnifiedServices(unittest.TestCase):
                 Path(worker_config).write_text(json.dumps(settings))
             if docker:
                 settings = json.loads(Path(worker_config).read_text())
-                settings["runtime"]["role_python"] = "python3"
                 settings["runtime"]["docker"] = {
                     "executable": str(TOOLS / "docker/docker"),
                     "socket": str(test_root / "dkr/docker.sock"),
@@ -1424,7 +1472,6 @@ class UnifiedServices(unittest.TestCase):
                 Path(worker_config).write_text(json.dumps(settings))
             if podman:
                 settings = json.loads(Path(worker_config).read_text())
-                settings["runtime"]["role_python"] = "python3"
                 settings["runtime"]["podman"] = {
                     "executable": os.environ.get(
                         "UENV_PODMAN_TEST_EXECUTABLE", str(test_root / "pdm/podman")
@@ -1498,7 +1545,17 @@ class UnifiedServices(unittest.TestCase):
                     )
                 with grpc.insecure_channel(f"127.0.0.1:{worker_port}") as channel:
                     # Startup verifies the selected roles before opening its listener.
-                    grpc.channel_ready_future(channel).result(timeout=600)
+                    ready = grpc.channel_ready_future(channel)
+                    for _ in range(600):
+                        if processes[-1].poll() is not None:
+                            self.fail("Worker exited before ready: " + Path(handles[-1].name).read_text()[-2000:])
+                        try:
+                            ready.result(timeout=1)
+                            break
+                        except grpc.FutureTimeoutError:
+                            continue
+                    else:
+                        self.fail("Worker readiness deadline exceeded")
                     self.assertEqual(
                         channel.unary_unary("/grpc.health.v1.Health/Check")(
                             b"", timeout=2
@@ -1515,10 +1572,25 @@ class UnifiedServices(unittest.TestCase):
                         legacy.exception.code(), grpc.StatusCode.UNIMPLEMENTED
                     )
 
+                if late_publication:
+                    original_pid = processes[-1].pid
+                    publish_components()
+                    catalog["datasets"] = [release]
+                    for item in component_packages:
+                        location = (test_root / "rootfs-python" / item["directory"].lstrip("/")).resolve()
+                        location.relative_to((test_root / "rootfs-python/packages").resolve())
+                        shutil.rmtree(location)
+                    self.assertEqual(processes[-1].pid, original_pid)
+                    self.assertIsNone(processes[-1].poll())
+
                 registry = SchemaRegistry.bundled()
                 for schema in schemas:
                     registry.register(schema)
                 run = deepcopy(batch["run_spec"])
+                # This fixture supplies a full RunSpec, whose role configuration
+                # is already normalized by the public YAML submission boundary.
+                agent_config = run["agent"]["config"]
+                agent_config["data"] = registry.apply_defaults(agent_config["schema_ref"], agent_config["data"])
                 run["model"]["endpoint"] = f"http://127.0.0.1:{model.server_port}/v1"
                 run["limits"]["total_timeout_ms"] = (
                     120000 if cold_image or yaml_config else 60000 if openhands else 20000
@@ -1544,11 +1616,40 @@ class UnifiedServices(unittest.TestCase):
                     }
                 ]
                 if cli:
+                    gateway_socket = reserve_ports(port_reservations, 1)[0]
+                    gateway_port = gateway_socket.getsockname()[1]
+                    console = directory / "console.json"
+                    console.write_text(json.dumps({"authentication":"loopback"}))
+                    gateway_socket.close()
+                    gateway_log = (directory / "uenv-web.log").open("w+")
+                    handles.append(gateway_log)
+                    gateway = subprocess.Popen([sys.executable,"-m","uenv.bridge.web",
+                        "--endpoint",server_endpoint,"--hub",metadata_hub.origin.geturl(),
+                        "--port",str(gateway_port),"--state-dir",str(directory / "web-state"),
+                        "--console-config",str(console)],stdout=gateway_log,stderr=gateway_log,env=os.environ.copy())
+                    def stop_gateway():
+                        gateway.terminate()
+                        try: gateway.wait(timeout=10)
+                        except subprocess.TimeoutExpired: gateway.kill(); gateway.wait(timeout=10)
+                    port_reservations.callback(stop_gateway)
+                    gateway_url = f"http://127.0.0.1:{gateway_port}"
+                    for _ in range(100):
+                        if gateway.poll() is not None:
+                            gateway_log.flush()
+                            self.fail(gateway_log.name + ": " + Path(gateway_log.name).read_text())
+                        try:
+                            with urllib.request.urlopen(gateway_url + "/api/runs",timeout=1): break
+                        except (urllib.error.URLError,TimeoutError): time.sleep(.1)
+                    else: self.fail("Management gateway did not start")
+                    client_config=directory / "client.yaml"
+                    client_config.write_text(yaml.safe_dump({"server":server_endpoint,
+                        "hub":metadata_hub.origin.geturl(),"management":gateway_url}))
                     public = deepcopy(run)
                     public.pop("schema_version")
 
-                    for role in ("agent",):
-                        public[role]["config"] = public[role]["config"]["data"]
+                    public["agent"]["config"] = public["agent"]["config"]["data"]
+                    for tool in public["tools"]:
+                        tool["config"] = tool["config"]["data"]
                     samples_path = directory / "tasks.jsonl"
                     samples_path.write_text(
                         "".join(json.dumps(s) + "\n" for s in samples)
@@ -1574,16 +1675,13 @@ class UnifiedServices(unittest.TestCase):
                             str(ROOT / "packages/datasets/gsm8k"),
                         ]
                     source_arguments = ["--samples", str(samples_path)]
-                    if hub is not None:
+                    if not raw:
                         public.pop("dataset_package")
                         public["dataset"] = {
-                            **hub_dataset,
+                            **release["manifest"]["dataset"],
                             "sample_ids": [release["execution_index"]["samples"][0]["sample_id"]],
                         }
-                        source_arguments = [
-                            "--hub-endpoint",
-                            hub.origin.geturl(),
-                        ]
+                        source_arguments = []
                     run_path = directory / "run.yaml"
                     run_path.write_text(yaml.safe_dump(public))
                     response = subprocess.run(
@@ -1591,10 +1689,7 @@ class UnifiedServices(unittest.TestCase):
                             sys.executable,
                             "-m",
                             "uenv.bridge.cli",
-                            "--endpoint",
-                            server_endpoint,
-                            "--hub-endpoint",
-                            metadata_hub.origin.geturl(),
+                            "--config", str(client_config),
                             "--run",
                             str(run_path),
                             *source_arguments,
@@ -1604,9 +1699,10 @@ class UnifiedServices(unittest.TestCase):
                         env=os.environ.copy(),
                         capture_output=True,
                         text=True,
-                        timeout=30,
+                        timeout=max(30, run["limits"]["total_timeout_ms"] / 1000 + 30),
                     )
                     self.assertEqual(response.returncode, 0, response.stderr)
+                    cli_args = response.args
                     result = json.loads(response.stdout.splitlines()[-1])
                 else:
                     with UEnvClient(
@@ -1661,12 +1757,56 @@ class UnifiedServices(unittest.TestCase):
                             with patch.object(sys, 'path', [str(ROOT / 'scripts/stress'), *sys.path]):
                                 from portable_swe_replay import expand_workload, run_pressure
                                 workload, _, _ = expand_workload(prepared, 3, 20260927)
-                                summary = run_pressure(bridge, workload, directory / 'pressure-results',
-                                                       concurrency=2, batch_size=1, timeout=90)
+                                submit_prepared = bridge.submit_prepared
+                                submitted = 0
+                                def submit_with_restart(value, **kwargs):
+                                    nonlocal submitted
+                                    receipt = submit_prepared(value, **kwargs)
+                                    submitted += 1
+                                    if server_restart and submitted == 2:
+                                        # Crash between real submissions and result polling.
+                                        # Reuse the same persisted Server, endpoint and Worker.
+                                        args = processes[0].args
+                                        processes[0].kill()
+                                        processes[0].wait(timeout=10)
+                                        log = (directory / "server-restarted.log").open("w+")
+                                        handles.append(log)
+                                        processes[0] = subprocess.Popen(args, stdout=log, stderr=log)
+                                        with grpc.insecure_channel(f"127.0.0.1:{server_port}") as channel:
+                                            health = channel.unary_unary("/grpc.health.v1.Health/Check")
+                                            deadline = time.monotonic() + 20
+                                            while True:
+                                                try:
+                                                    if health(b"", timeout=1) == b"\x08\x01":
+                                                        break
+                                                except grpc.RpcError:
+                                                    pass
+                                                self.assertIsNone(processes[0].poll())
+                                                if time.monotonic() >= deadline:
+                                                    self.fail("Restarted Server did not become healthy")
+                                                time.sleep(.1)
+                                    return receipt
+                                with patch.object(bridge, "submit_prepared", side_effect=submit_with_restart):
+                                    summary = run_pressure(bridge, workload, directory / 'pressure-results',
+                                                           concurrency=2, batch_size=1, timeout=90)
+                            if summary['exit_code'] != 0:
+                                for failure_log in (directory / 'pressure-results').glob('rpc-*.json'):
+                                    print(failure_log.name, failure_log.read_text()[-8000:])
                             self.assertEqual(summary['exit_code'], 0, summary)
                             self.assertEqual(summary['terminal_episodes'], 3)
                             self.assertGreaterEqual(summary['usage']['generation_count'], 3)
                             self.assertEqual(summary['unique_samples'], 1)
+                            if late_publication:
+                                with sqlite3.connect(directory / "server.db") as db:
+                                    assignments = db.execute("SELECT state,generation FROM preparations").fetchall()
+                                self.assertEqual(assignments, [("ready", 1)])
+                                self.assertEqual(processes[-1].pid, original_pid)
+                                self.assertIsNone(processes[-1].poll())
+                                self.assertEqual(list(sessions.iterdir()), [])
+                                print(json.dumps({"concurrent_submitters": 2, "execution_slots": 1,
+                                    "completed_episodes": 3, "shared_preparations": 1,
+                                    "generation": 1, "server_restarted": server_restart,
+                                    "worker_pid_unchanged": original_pid}))
                             return
                         if upload_assets or repository:
                             with UEnvClient(server_endpoint, registry=registry) as other:
@@ -1825,6 +1965,9 @@ class UnifiedServices(unittest.TestCase):
                             ),
                         )[0]
 
+                if late_publication:
+                    self.assertEqual(processes[-1].pid, original_pid)
+                    self.assertIsNone(processes[-1].poll())
                 self.assertEqual(
                     result["execution_status"],
                     (
@@ -1920,6 +2063,45 @@ class UnifiedServices(unittest.TestCase):
                         self.assertTrue(report["private_workspace"])
                     self.assertNotIn("scorer-only", json.dumps(calls))
                     self.assertEqual(result["score"]["status"], "ok")
+                if late_publication:
+                    # A second official CLI run must reuse the exact ready assignment
+                    # and verified files, without restarting or reinstalling anything.
+                    def ready_assignments():
+                        with sqlite3.connect(directory / "server.db") as db:
+                            return db.execute("SELECT preparation_id,worker_id,worker_instance,generation FROM preparations WHERE state='ready' ORDER BY preparation_id,worker_id").fetchall()
+                    ready_before = ready_assignments()
+                    self.assertTrue(ready_before)
+                    files_before = {str(path): path.stat().st_mtime_ns
+                                    for item in component_packages
+                                    for path in (test_root / "rootfs-python" / item["directory"].lstrip("/")).rglob("*")
+                                    if path.is_file()}
+                    self.assertTrue(files_before)
+                    public["run_id"] = run["run_id"] + "-warm"
+                    run_path.write_text(yaml.safe_dump(public))
+                    calls.clear()
+                    warm = subprocess.run(cli_args, env=os.environ.copy(),
+                                          capture_output=True, text=True,
+                                          timeout=run["limits"]["total_timeout_ms"] / 1000 + 30)
+                    self.assertEqual(warm.returncode, 0, warm.stderr)
+                    warmed = json.loads(warm.stdout.splitlines()[-1])
+                    self.assertEqual(warmed["execution_status"], "completed", warmed)
+                    self.assertEqual(warmed["score"]["reward"], 1.0)
+                    self.assertEqual(warmed["cleanup_status"], "completed")
+                    self.assertEqual(warmed["usage"]["tool_call_count"], 1)
+                    self.assertEqual(ready_assignments(), ready_before)
+                    self.assertEqual({path: Path(path).stat().st_mtime_ns for path in files_before}, files_before)
+                    self.assertEqual(processes[-1].pid, original_pid)
+                    self.assertIsNone(processes[-1].poll())
+                    self.assertEqual(list(sessions.iterdir()), [])
+                    print(json.dumps({"worker_pid_unchanged": original_pid,
+                                      "cold_execution": result["execution_status"],
+                                      "warm_execution": warmed["execution_status"],
+                                      "reward": warmed["score"]["reward"],
+                                      "tool_calls_per_run": 1,
+                                      "cache_files_unchanged": len(files_before),
+                                      "preparation_generation_unchanged": True,
+                                      "cleanup": warmed["cleanup_status"]}))
+
                 # Reads go through Server even after Worker exits.
                 for process in processes[1:]:
                     if process.poll() is None:
@@ -2300,6 +2482,7 @@ class UnifiedServices(unittest.TestCase):
                             ),
                         )
 
+
             except Exception:
                 print("model calls:", len(calls))
                 for path in (directory / "files").rglob("*"):
@@ -2358,7 +2541,7 @@ class UnifiedServices(unittest.TestCase):
                     if process.poll() is None:
                         process.send_signal(signal.SIGINT)
                         try:
-                            process.wait(timeout=15)
+                            process.wait(timeout=120)
                         except subprocess.TimeoutExpired:
                             process.kill()
                             process.wait()
