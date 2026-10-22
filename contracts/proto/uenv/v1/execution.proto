@@ -100,10 +100,12 @@ message DispatchRequest {
   optional SchedulingEstimate shadow_estimate = 6 [json_name = "shadow_estimate", (field_rule) = "{\"description\":\"【功能：内部调度观测】静态放置期间记录的预测值；不参与本次实际装箱和执行限制\"}"];
 }
 
+// Keep the legacy provisional provenance label readable for frozen dispatches.
+// Current producers use online_profile; existing leases still require exact abort/report acknowledgement.
 message SchedulingEstimate {
   option (message_rule) = "{\"description\":\"【功能：调度资源估值】Server reservation 的资源估值审计信息；不是 episode 执行限制\",\"additionalProperties\":false}";
   optional Resources resources = 1 [json_name = "resources", (required) = true, (field_rule) = "{\"description\":\"【功能：调度资源估值】使用契约 Resources 单位的调度装箱输入\"}"];
-  optional string source = 2 [json_name = "source", (required) = true, (field_rule) = "{\"enum\":[\"execution_resources\",\"request_spec\",\"hub_prior\",\"online_profile\",\"platform_default\"],\"description\":\"【功能：调度资源估值】动态内存估值来源；未采样的 CPU、磁盘和进程维度保留执行资源申请值\"}"];
+  optional string source = 2 [json_name = "source", (required) = true, (field_rule) = "{\"enum\":[\"execution_resources\",\"request_spec\",\"hub_prior\",\"online_profile\",\"online_profile_provisional\",\"platform_default\"],\"description\":\"【功能：调度资源估值】动态内存估值来源；未采样的 CPU、磁盘和进程维度保留执行资源申请值\"}"];
   optional int64 profile_version = 3 [json_name = "profile_version", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：调度资源估值】画像版本；非画像来源为 0\"}"];
 }
 

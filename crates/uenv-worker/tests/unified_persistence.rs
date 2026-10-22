@@ -720,3 +720,56 @@ fn instance_abort_before_claim_reports_and_releases_without_dataset_identity() {
         assert!(released.is_some(), "accepted cleanup must release the original reservation");
     }
 }
+
+#[test]
+fn legacy_profile_dispatch_roundtrips_and_aborts_with_original_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let p = fixture("execution_plan");
+    let now = p["deadline_at_ms"].as_u64().unwrap() - 1000;
+
+    let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
+    server
+        .submit(&fixture("batch_request"), &schema, &|_, _| Ok(p.clone()))
+        .unwrap();
+    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":p["required_capabilities"],"datasets":[p["resolved_dataset"]],"components":[p["dataset_package"],p["agent"]["implementation"],p["backend"]["implementation"]],"resource_capacity":p["backend"]["resources"]});
+    let mut dispatch = server
+        .dispatch(p["episode_id"].as_str().unwrap(), &worker, 1, now, 100)
+        .unwrap();
+    dispatch["scheduling_estimate"] = json!({"resources":p["backend"]["resources"],
+        "source":"online_profile_provisional","profile_version":1});
+    let wire: uenv_contracts::protocol::DispatchRequest =
+        uenv_contracts::wire::from_json("DispatchRequest", &dispatch, &schema).unwrap();
+    assert_eq!(uenv_contracts::wire::to_json("DispatchRequest", &wire, &schema).unwrap(), dispatch);
+    let mut unknown = dispatch.clone();
+    unknown["scheduling_estimate"]["source"] = json!("unrecognized_source");
+    assert!(uenv_contracts::wire::from_json::<uenv_contracts::protocol::DispatchRequest>(
+        "DispatchRequest", &unknown, &schema).is_err());
+    let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
+    let mut forged = dispatch.clone();
+    forged["lease"]["worker_id"] = json!("a".repeat(64));
+    assert!(
+        ledger
+            .abort_unclaimed(&forged, &schema, "w1", 1, now + 200)
+            .is_err()
+    );
+    assert!(
+        ledger
+            .abort_unclaimed(&dispatch, &schema, "w1", 1, now + 200)
+            .unwrap()
+    );
+    assert!(
+        !ledger
+            .abort_unclaimed(&dispatch, &schema, "w1", 1, now + 201)
+            .unwrap()
+    );
+    assert!(ledger.unfinished().unwrap().is_empty());
+    let report = ledger.pending_reports().unwrap().remove(0);
+    assert_eq!(report["result"]["execution_status"], "timeout");
+    assert!(report["result"].get("trajectory_ref").is_none());
+    server.verify_report_worker("w1", &report).unwrap();
+    server.accept_result(&report, &schema, now + 202).unwrap();
+    server.accept_result(&report, &schema, now + 203).unwrap();
+    ledger.acknowledge(&report).unwrap();
+    assert!(ledger.pending_reports().unwrap().is_empty());
+}

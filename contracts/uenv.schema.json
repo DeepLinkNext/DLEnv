@@ -2293,6 +2293,7 @@
             "request_spec",
             "hub_prior",
             "online_profile",
+            "online_profile_provisional",
             "platform_default"
           ],
           "description": "【功能：调度资源估值】动态内存估值来源；未采样的 CPU、磁盘和进程维度保留执行资源申请值"

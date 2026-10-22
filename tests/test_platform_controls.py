@@ -60,6 +60,21 @@ class PlatformControlTests(unittest.TestCase):
             hub.list_packages(role='dataset')
             conn.close()
 
+    def test_principal_bound_credentials_preserve_strict_sdk_parsing(self):
+        self.value['incoming'][0]['principal_id']='resource-profiler'
+        self.value['outgoing']['https://hub.example']=self.token
+        self.save()
+        self.assertEqual(authorization('https://hub.example'), {'authorization':'Bearer '+self.token})
+        self.value['incoming'][0]['principal_id']=7
+        self.save()
+        with self.assertRaisesRegex(ValueError,'INVALID_SERVICE_AUTH_FILE'):
+            authorization('https://hub.example')
+        self.value['incoming'][0]['principal_id']='resource-profiler'
+        self.value['incoming'][0]['unknown_principal_setting']=True
+        self.save()
+        with self.assertRaisesRegex(ValueError,'INVALID_SERVICE_AUTH_FILE'):
+            authorization('https://hub.example')
+
     def test_exact_origin_and_private_file_fail_closed(self):
         self.value['outgoing']['https://hub.example']=self.token;self.save()
         self.assertIn('authorization',authorization('https://hub.example/'))
