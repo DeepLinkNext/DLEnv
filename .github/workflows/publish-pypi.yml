@@ -41,7 +41,12 @@ jobs:
           from uenv.bridge import UEnvClient
           from uenv.bridge.integrations.verl import local, jobs
           import aiohttp
-          SchemaRegistry.bundled()
+          registry = SchemaRegistry.bundled()
+          registry.validate("RunStatus", {
+              "run_id": "installed-wheel-check", "cancellation_requested": False,
+              "counts": [{"state": "queued", "episode_count": 1}],
+              "preparation_counts": [{"state": "preparing", "episode_count": 1}],
+          })
           assert all(util.find_spec(name) is None for name in ('torch', 'verl', 'vllm'))
           print('Installed SDK', metadata.version('uenv-sdk'), 'Bridge', metadata.version('uenv-bridge'))
           PY

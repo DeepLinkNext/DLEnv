@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uenv-bridge"
-version = "0.2.8"
+version = "0.2.9"
 description = "Unified UEnv submission client"
 requires-python = ">=3.11"
-dependencies = ["uenv-sdk[grpc]==0.1.4", "grpcio>=1.80,<2", "PyYAML>=6,<7", "aiohttp>=3.12,<4"]
+dependencies = ["uenv-sdk[grpc]==0.1.5", "grpcio>=1.80,<2", "PyYAML>=6,<7", "aiohttp>=3.12,<4"]
 
 readme = { text = "UEnv client for evaluation, trajectory collection, environment publishing and training integration. Install with `python -m pip install -U uenv-bridge`, then run `uenv --help`. For local training, install in your existing PyTorch, VeRL and vLLM environment. GPU training frameworks and model weights are prepared separately. Documentation: https://uenv.io", content-type = "text/markdown" }
 
