@@ -528,7 +528,9 @@ const CATALOG: &str = "
      THEN 'cancel_requested' ELSE coalesce(json_extract(m.observation,'$.state'),'unknown') END
  ELSE CASE WHEN coalesce(c.cancelling,0)>0 THEN 'cancel_requested'
    WHEN coalesce(c.dispatched,0)>0 THEN 'dispatched' WHEN coalesce(c.queued,0)>0 THEN 'queued'
-   WHEN m.stop_requested=1 THEN 'cancelled'
+   WHEN m.stop_requested=1 AND NOT (
+     coalesce(c.accepted,0)>0 AND coalesce(c.accepted,0)>=json_extract(m.registration,'$.planned_episodes')
+     AND coalesce(c.ended,0)=coalesce(c.accepted,0)) THEN 'cancelled'
    WHEN coalesce(c.accepted,0)<json_extract(m.registration,'$.planned_episodes') THEN 'preparing'
    WHEN coalesce(c.failed,0)>0 THEN 'failed' WHEN coalesce(c.timeout,0)>0 THEN 'timeout'
    WHEN coalesce(c.cancelled,0)>0 THEN 'cancelled' WHEN coalesce(c.accepted,0)>0 THEN 'completed' ELSE 'preparing' END END state,

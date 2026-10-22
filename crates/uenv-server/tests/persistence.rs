@@ -928,3 +928,49 @@ fn cancelling_a_paused_episode_is_terminal_and_drops_the_checkpoint() {
     // The checkpoint is gone: resume is no longer possible.
     assert_eq!(server.paused_checkpoint(id).unwrap_err().code, "EPISODE_NOT_PAUSED");
 }
+
+#[test]
+fn late_stop_preserves_complete_terminal_outcomes_but_not_partial_windows() {
+    use uenv_server::domain::run_management::RunManagementRepository;
+    for (status, planned) in [("completed",1),("failed",1),("timeout",1),("cancelled",1),("completed",2)] {
+        let temp = tempfile::tempdir().unwrap();
+        let schema = schema();
+        let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
+        let batch = fixture("batch_request");
+        let plan = fixture("execution_plan");
+        let run = plan["run_id"].as_str().unwrap();
+        let id = plan["episode_id"].as_str().unwrap();
+        server.register_managed("run", &json!({"run_id":run,"name":"terminal outcome",
+            "purpose":"evaluation","planned_episodes":planned,
+            "dataset_package":batch["run_spec"]["dataset_package"],"datasets":[plan["task"]["dataset"]]}), 1).unwrap();
+        server.submit(&batch, &schema, &|_, _| Ok(plan.clone())).unwrap();
+        let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],
+            "datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],
+            "resource_capacity":plan["backend"]["resources"]});
+        let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
+        let dispatch = server.dispatch(id, &worker, 1, now, 500).unwrap();
+        let mut result = json!({"run_id":run,"episode_id":id,"attempt_id":1,
+            "dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],
+            "execution_status":status,"cleanup_status":"completed","finished_at_ms":now+1,
+            "final_answer":[{"kind":"text","text":"fixture result"}],
+            "usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+        if status == "completed" {
+            let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
+            result["trajectory_ref"] = files.put_json(&json!({"fixture":"completed catalog outcome"})).unwrap();
+            result["started_at_ms"] = json!(now);
+            result["termination_reason"] = json!("final_answer");
+            result["score"] = json!({"status":"ok","success":true,"reward":1,
+                "metrics":[],"evidence":[],"scorer":plan["dataset_package"]});
+        }
+        if status == "failed" {
+            result["error"] = json!({"code":"FIXTURE_FAILURE","phase":"agent","message":"fixture","retryable":false});
+        }
+        server.accept_result(&json!({"lease":dispatch["lease"],"result":result}), &schema, now+1).unwrap();
+        let stopped = server.stop_managed(&json!({"kind":"run","id":run}), now+2).unwrap();
+        assert_eq!(stopped["stop_requested"], true, "preserve the original stop audit");
+        let page = server.run_catalog(&json!({"offset":0,"limit":20,"sort":"newest"}), now+3).unwrap();
+        let expected = if planned == 1 { status } else { "cancelled" };
+        assert_eq!(page["items"][0]["state"], expected, "status={status}, planned={planned}");
+        assert_eq!(page["items"][0]["ended"], 1);
+    }
+}
