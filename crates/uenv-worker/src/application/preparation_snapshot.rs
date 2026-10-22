@@ -105,12 +105,24 @@ impl PreparedSnapshot {
         if let Some(dataset) = selection.get("dataset") {
             plan["task"] = json!({"dataset":dataset["dataset"]});
         }
+        if selection["backend"]["id"] == "backends/process"
+            && let Some(package) = package
+        {
+            settings.prepare_dataset_process(
+                &selection["dataset"]["dataset"],
+                &package.location.component,
+                &package.manifest,
+            )?;
+        }
         let engine = super::runtime_resources::engine(&settings, &plan)?;
         let mut targets = Vec::new();
         if selection["backend"]["id"] == "backends/process" {
             if let Some(package) = package {
                 let (profile, _) = settings.dataset_process(&selection["dataset"]["dataset"])?;
-                if !package.location.native_profiles.contains(profile) {
+                let installed = settings.component_packages.iter().find(|entry| {
+                    entry.component == package.location.component
+                }).ok_or_else(|| ControlError::new("DATASET_PACKAGE_NOT_INSTALLED"))?;
+                if !installed.native_profiles.contains(profile) {
                     return Err(ControlError::new("NATIVE_PROFILE_NOT_VERIFIED"));
                 }
             }

@@ -1383,10 +1383,12 @@ class UnifiedServices(unittest.TestCase):
             if not late_publication:
                 _atomic(test_root / "rootfs-python/datasets" / release_key / "dataset-release.json", release)
             else:
-                # Native profile approval remains deployment-owned. Business packages
-                # are intentionally absent from startup declarations and local cache.
+                # All business publications, including the dataset identity, are
+                # absent at startup. Process preparation must derive its binding
+                # from the installed node default after publication.
                 declarations["agents"] = []
                 declarations["tools"] = []
+                declarations["datasets"] = []
                 cached_release = test_root / "rootfs-python/datasets" / release_key
                 if cached_release.exists():
                     cached_release.resolve().relative_to((test_root / "rootfs-python/datasets").resolve())

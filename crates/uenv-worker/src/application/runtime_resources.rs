@@ -43,6 +43,49 @@ mod tests {
     }
 
     #[test]
+    fn new_process_publication_uses_default_without_mutating_node_settings() {
+        use super::super::{managed_executor::RuntimeSettings, package_installation::InstalledPackage};
+        let mut node: RuntimeSettings = serde_json::from_value(json!({
+            "python":"/python", "role_python":"/python", "platform_rootfs":"/platform",
+            "session_directory":"/sessions", "default_process_profile":"tutorial",
+            "process_profiles":{"tutorial":{"rootfs":"/tutorial","bubblewrap":"/bwrap","cgroup_parent":"/cgroup"}}
+        })).unwrap();
+        let component = json!({"id":"new-dataset", "version":"1.0.0", "digest":"fixed"});
+        node.component_packages.push(InstalledPackage {
+            component: component.clone(), directory: "/packages/fixed".into(),
+            native_profiles: Default::default(),
+        });
+        let dataset = json!({"id":"new-data", "revision":"one", "split":"test", "subset":""});
+        let mut task = node.clone();
+        task.prepare_dataset_process(&dataset, &component, &json!({})).unwrap();
+        task.prepare_dataset_process(&dataset, &component, &json!({})).unwrap();
+        assert_eq!(task.dataset_process(&dataset).unwrap().0, "tutorial");
+        assert_eq!(task.dataset_selections.len(), 1);
+        assert!(task.component_packages[0].native_profiles.contains("tutorial"));
+        assert!(node.dataset_selections.is_empty());
+        assert!(node.component_packages[0].native_profiles.is_empty());
+
+        let mut requires_image = node.clone();
+        assert_eq!(requires_image.prepare_dataset_process(&dataset, &component, &json!({"runtime":image('a')}))
+            .unwrap_err().code, "NATIVE_PROFILE_NOT_VERIFIED");
+        assert!(requires_image.dataset_selections.is_empty());
+        let mut missing_default = node.clone();
+        missing_default.default_process_profile = None;
+        assert_eq!(missing_default.prepare_dataset_process(&dataset, &component, &json!({}))
+            .unwrap_err().code, "DEFAULT_PROCESS_PROFILE_REQUIRED");
+
+        // An explicit compatibility decision, including no native profile, is
+        // not overwritten by automatic preparation.
+        let mut explicit = node.clone();
+        let mut selected = dataset.clone();
+        selected["process_profiles"] = json!([]);
+        explicit.dataset_selections.push(serde_json::from_value(selected).unwrap());
+        explicit.prepare_dataset_process(&dataset, &component, &json!({})).unwrap();
+        assert_eq!(explicit.dataset_process(&dataset).err().unwrap().code, "NATIVE_PROFILE_NOT_VERIFIED");
+        assert!(explicit.component_packages[0].native_profiles.is_empty());
+    }
+
+    #[test]
     fn process_profiles_follow_exact_data_publications_and_reject_ambiguity() {
         let mut settings: super::super::managed_executor::RuntimeSettings =
             serde_json::from_value(json!({

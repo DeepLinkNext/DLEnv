@@ -58,10 +58,10 @@ pub struct RuntimeSettings {
     pub default_process_profile: Option<String>,
     pub docker: Option<DockerSettings>,
     pub podman: Option<PodmanSettings>,
-    /// Derived from selected, verified package manifests at startup.
+    /// Derived from verified package manifests for this immutable preparation.
     #[serde(skip)]
     pub component_packages: Vec<InstalledPackage>,
-    /// Exact data selections from the deployment, not package-wide profile unions.
+    /// Exact deployment or prepared data bindings, not package-wide profile unions.
     #[serde(skip)]
     pub dataset_selections: Vec<uenv_common::catalog_loader::DatasetSelection>,
     pub model_credentials_file: Option<PathBuf>,
@@ -771,6 +771,36 @@ impl ManagedExecutor {
 }
 
 impl RuntimeSettings {
+    /// Derive a task-local binding for a publication without a container runtime.
+    /// The prepared snapshot is exposed only after isolated role probing succeeds.
+    /// Explicit node bindings remain authoritative for specialized environments.
+    pub(crate) fn prepare_dataset_process(
+        &mut self,
+        dataset: &Value,
+        component: &Value,
+        manifest: &Value,
+    ) -> Result<()> {
+        if self.selected_dataset(dataset).is_some() {
+            return Ok(());
+        }
+        if manifest.get("runtime").is_some() {
+            return Err(ControlError::new("NATIVE_PROFILE_NOT_VERIFIED"));
+        }
+        let profile = self.default_process()?.0.to_owned();
+        let mut selected = dataset.clone();
+        selected["process_profiles"] = serde_json::json!([profile]);
+        let selected = serde_json::from_value(selected)
+            .map_err(|_| ControlError::new("INVALID_NATIVE_BINDING"))?;
+        let package = self
+            .component_packages
+            .iter_mut()
+            .find(|package| package.component == *component)
+            .ok_or_else(|| ControlError::new("DATASET_PACKAGE_NOT_INSTALLED"))?;
+        package.native_profiles.insert(profile);
+        self.dataset_selections.push(selected);
+        Ok(())
+    }
+
     pub fn selected_dataset(
         &self,
         dataset: &Value,
