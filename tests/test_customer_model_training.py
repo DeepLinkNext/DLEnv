@@ -250,7 +250,10 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
         async with OutboundModelSession(self.manager,str(self.model.make_url('/v1'))) as session:
             transport=GatewayTrainingClient(load_client_settings(profile,allow_platform=True),
                 session_id=session.descriptor['session_id'],training_id=identifier,training_attempt_id=self.records[identifier]["current_attempt_id"])
-            plan=await asyncio.to_thread(transport.submit_training,self.run,[{'task':self.fixture.batch['episodes'][0]['task']}])
+            # This transport fixture explicitly doubles Hub/Server metadata;
+            # selected package schema loading is covered by TrainingConsumerTests.
+            with patch.object(transport,'_load_training_schemas'):
+                plan=await asyncio.to_thread(transport.submit_training,self.run,[{'task':self.fixture.batch['episodes'][0]['task']}])
             values=await asyncio.to_thread(lambda:list(transport.training_results(plan,tokenizer=self.fixture.component,timeout=2)))
             self.assertEqual(len(values),1)
             self.assertEqual(values[0][1][0]['output_token_ids'],self.fixture.events[0]['payload']['output_token_ids'])
