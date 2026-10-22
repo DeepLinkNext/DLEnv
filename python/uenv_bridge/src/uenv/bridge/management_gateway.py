@@ -208,8 +208,17 @@ class ManagementGatewayClient:
             if operation["state"] == "accepted":
                 if not operation.get("run_id"):
                     raise ValueError("SUBMISSION_RUN_ID_MISSING")
-                return operation["run_id"]
-            if operation["state"] not in {"preparing", "submitting"}:
+                # Acceptance freezes a durable window before its first batch
+                # reaches Server. Reuse this wait budget until the exact locked
+                # RunSpec is readable; never resubmit work or retry authorization.
+                try:
+                    self.run_spec(operation["run_id"])
+                except GatewayError as error:
+                    if error.status != 404:
+                        raise
+                else:
+                    return operation["run_id"]
+            elif operation["state"] not in {"preparing", "submitting"}:
                 raise RuntimeError("Submission did not reach acceptance: " + identifier + " (" + operation["state"] + ")")
             (stop_event.wait if stop_event is not None else time.sleep)(0.2)
             operation = self.submission(identifier)
