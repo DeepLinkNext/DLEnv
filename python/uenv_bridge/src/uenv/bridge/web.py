@@ -622,7 +622,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             return "CONFIG_OR_SAMPLE_INVALID"
         return "SUBMISSION_UNAVAILABLE"
 
-    def perform_submission(identifier, run=None, samples=None, prepared=None, batch_size=100, principal=None, model_session_id=None, training_id=None, training_attempt_id=None):
+    def perform_submission(identifier, run=None, samples=None, prepared=None, batch_size=100, seed=0, principal=None, model_session_id=None, training_id=None, training_attempt_id=None):
         try:
             with client_factory(endpoint, index=index, **({"hub": hub} if hub is not None else {})) as client:
                 selected_hub = hub
@@ -631,8 +631,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                     identities.submission_owner(journal.ownership(identifier))
                     selected_hub = AuthorizedHub(hub,identities.resources,principal)
                 if prepared is None:
-                    prepared = (client.prepare_hub(run, hub=selected_hub) if samples is None
-                                else client.prepare(run, samples))
+                    prepared = (client.prepare_hub(run, hub=selected_hub, seed=seed) if samples is None
+                                else client.prepare(run, samples, seed=seed))
                     # Commit BEFORE the first network submission. All future
                     # attempts reuse these exact batch/episode/request identities.
                     journal.save_prepared(identifier, prepared)
@@ -786,8 +786,11 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             raise ValueError("Duplicate submission identity")
         state = require_journal()
         state.validate_id(key)
-        if "run" not in body or set(body) - {"run", "samples", "name", "owner", "batch_size", "model_session_id", "training_id", "training_attempt_id"}:
+        if "run" not in body or set(body) - {"run", "samples", "name", "owner", "batch_size", "seed", "model_session_id", "training_id", "training_attempt_id"}:
             raise ValueError("Unexpected submission fields")
+        seed = body.get("seed", 0)
+        if type(seed) is not int or seed < 0:
+            raise ValueError("INVALID_EPISODE_SEED")
         run = run_document(body["run"])
         principal = request.get(PRINCIPAL)
         if principal is not None:
@@ -827,6 +830,9 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         if type(batch_size) is not int or not 1 <= batch_size <= 1000:
             raise ValueError("INVALID_SUBMISSION_WINDOW")
         value = {"run": run, "name": name}
+        # Omitted and explicit zero preserve the original submission identity.
+        if seed != 0:
+            value["seed"] = seed
         if principal is not None:
             value["model_session_id"] = body["model_session_id"]
             if 'training_id' in body:
@@ -847,6 +853,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                 raise web.HTTPServiceUnavailable(text="SUBMISSION_CAPACITY") from None
         try:
             intent = {"run": run, "batch_size": batch_size}
+            if seed != 0:
+                intent["seed"] = seed
             if principal is not None:
                 intent["model_session_id"] = body["model_session_id"]
                 if 'training_id' in body:

@@ -171,9 +171,9 @@ class ManagementGatewayClient:
         return self.request("/managed-runs", {"prepared": prepared, "name": name, "batch_size": batch_size},
                             identifier=identifier or prepared["run_spec"]["run_id"])
 
-    def submit_run(self, run, *, identifier, name="", batch_size=100, model_session_id=None, training_id=None, training_attempt_id=None):
+    def submit_run(self, run, *, identifier, name="", batch_size=100, seed=0, model_session_id=None, training_id=None, training_attempt_id=None):
         """Send authored configuration; only Web prepares private Hub samples."""
-        body = {"run": run, "name": name, "batch_size": batch_size}
+        body = {"run": run, "name": name, "batch_size": batch_size, "seed": seed}
         if model_session_id is not None:
             body["model_session_id"] = model_session_id
         if training_id is not None:

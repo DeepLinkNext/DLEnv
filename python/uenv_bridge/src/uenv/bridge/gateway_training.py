@@ -19,7 +19,7 @@ class GatewayTrainingClient(ManagementGatewayClient):
         task = samples[0]['task']
         authored = deepcopy(run); authored.pop('run_id',None)
         authored['dataset'] = {**task['dataset'],'sample_ids':[task['sample_id']]}
-        self.operation = self.submit_run(authored,identifier=uuid4().hex,
+        self.operation = self.submit_run(authored,identifier=uuid4().hex,seed=seed,
             model_session_id=self.session_id,training_id=self.training_id,training_attempt_id=self.training_attempt_id)
         run_id = self.wait_submission(self.operation,stop_event=stop_event)
         frozen = self.run_spec(run_id)

@@ -119,8 +119,6 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         action = command[-1]
         if action == 'targets':
             return deepcopy(self.targets)
-        if action == 'enable':
-            return {'workers': [{'worker_id': value, 'state': 'succeeded'} for value in payload['worker_ids']]}
         if action == 'credentials':
             return {'credential_ref': payload['reference'], 'workers': [{'worker_id': 'worker-1', 'state': 'succeeded'}]}
         if action in {'create', 'status', 'stop'}:
@@ -267,33 +265,25 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 502)
         self.assertNotIn('private', await response.text())
 
-    async def test_enable_uses_fixed_installer_and_partial_results_are_not_success(self):
+    async def test_enable_reuses_resource_preparation_and_reports_partial_failure(self):
         body = {'role': 'agent', 'component': self.component, 'worker_ids': ['worker-1']}
-        original = self.process_response
-        def process(command, payload, **kw):
-            if command[-1] == 'enable':
-                return {'workers': [{'worker_id': 'worker-1', 'state': 'failed', 'error': 'CONFIGURATION_CONFLICT'}]}
-            return original(command, payload, **kw)
-        self.process.side_effect = process
-        response = await self.post('/api/resources/enable', body)
-        self.assertEqual(response.status, 202, await response.text())
-        operation = await self.finished()
+        with patch('uenv.bridge.resource_preparation.warm_resource', return_value={
+                'workers': [{'worker_id': 'worker-1', 'state': 'failed', 'error': 'CONFIGURATION_CONFLICT'}]}) as warm:
+            response = await self.post('/api/resources/enable', body)
+            self.assertEqual(response.status, 202, await response.text())
+            operation = await self.finished()
         self.assertEqual(operation['state'], 'partial_failed', operation)
-        call = next(c for c in self.process.call_args_list if c.args[0][-1] == 'enable')
-        self.assertEqual(call.args[0][0], '/trusted/deployment/python')
-        self.assertEqual(call.args[0][1], str(ROOT / 'deploy/installer/cluster.py'))
-        self.assertEqual(call.args[1], body)
-        self.assertEqual(len(call.args[0]), 6)
-        self.assertNotIn(self.component['id'], call.args[0])
+        warm.assert_called_once()
+        self.assertEqual(warm.call_args.args[:4], (self.client, self.hub, 'operation-test-1', body))
+        self.assertFalse(any(c.args[0][-1] == 'enable' for c in self.process.call_args_list))
 
     async def test_enable_rejects_unmanaged_nodes_mismatch_and_empty_delivery(self):
         body = {'role': 'agent', 'component': self.component, 'worker_ids': ['unknown']}
         self.assertEqual((await self.post('/api/resources/enable', body)).status, 400)
         body['worker_ids'] = ['worker-1']
-        original = self.process_response
-        self.process.side_effect = lambda command, payload, **kw: {'workers': []} if command[-1] == 'enable' else original(command, payload, **kw)
-        await self.post('/api/resources/enable', body)
-        self.assertEqual((await self.finished())['state'], 'unknown')
+        with patch('uenv.bridge.resource_preparation.warm_resource', return_value={'workers': []}):
+            await self.post('/api/resources/enable', body)
+            self.assertEqual((await self.finished())['state'], 'unknown')
         self.assertEqual((await self.finished())['error'], 'INVALID_WORKER_DELIVERY_RESULT')
 
     async def test_credential_is_stdin_only_and_never_in_journal_or_response(self):

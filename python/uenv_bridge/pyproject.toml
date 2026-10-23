@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uenv-bridge"
-version = "0.2.9"
+version = "0.2.10"
 description = "Unified UEnv submission client"
 requires-python = ">=3.11"
 dependencies = ["uenv-sdk[grpc]==0.1.5", "grpcio>=1.80,<2", "PyYAML>=6,<7", "aiohttp>=3.12,<4"]

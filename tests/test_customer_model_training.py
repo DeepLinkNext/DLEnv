@@ -253,7 +253,8 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
             # This transport fixture explicitly doubles Hub/Server metadata;
             # selected package schema loading is covered by TrainingConsumerTests.
             with patch.object(transport,'_load_training_schemas'):
-                plan=await asyncio.to_thread(transport.submit_training,self.run,[{'task':self.fixture.batch['episodes'][0]['task']}])
+                plan=await asyncio.to_thread(transport.submit_training,self.run,[{'task':self.fixture.batch['episodes'][0]['task']}],seed=18273645)
+            self.assertEqual(self.client.prepare_hub.call_args.kwargs['seed'],18273645)
             values=await asyncio.to_thread(lambda:list(transport.training_results(plan,tokenizer=self.fixture.component,timeout=2)))
             self.assertEqual(len(values),1)
             self.assertEqual(values[0][1][0]['output_token_ids'],self.fixture.events[0]['payload']['output_token_ids'])

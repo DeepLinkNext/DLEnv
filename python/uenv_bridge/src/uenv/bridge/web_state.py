@@ -242,7 +242,7 @@ class SubmissionJournal:
                 # The original authored request is private journal state, never
                 # a browser projection. Fix the run identity before preparation.
                 intent = json.loads(json.dumps(intent, allow_nan=False))
-                if set(intent) - {"run", "samples", "batch_size", "model_session_id", "training_id", "training_attempt_id"} or not isinstance(intent.get("run"), dict):
+                if set(intent) - {"run", "samples", "batch_size", "seed", "model_session_id", "training_id", "training_attempt_id"} or not isinstance(intent.get("run"), dict):
                     raise ValueError("INVALID_SUBMISSION_INTENT")
                 run_id = intent["run"].get("run_id") or str(uuid4())
                 if not isinstance(run_id, str) or not 1 <= len(run_id) <= 256:
