@@ -32,35 +32,63 @@ fn cgroup_counter(contents: &str, name: &str) -> Option<u64> {
 /// Whether any cgroup in the attempt subtree recorded a pids limit event.
 /// Kernels mounted without hierarchical pids events (`pids_localevents`)
 /// keep descendant events at the descendant, so the attempt root alone can
-/// read a structural zero; the bounded subtree walk covers both semantics.
-/// Returns `None` when no events file could be read at all.
+/// read a structural zero; a complete bounded subtree walk covers both
+/// semantics. Returns `None` when the walk is incomplete, so callers must not
+/// treat a partial zero as evidence that no limit event occurred.
 fn pids_subtree_limit_hit(group: &Path) -> Option<bool> {
     let mut hit = false;
-    let mut readable = false;
+    let mut complete = true;
     let mut stack = vec![(group.to_path_buf(), 0_usize)];
     let mut visited = 0_usize;
     while let Some((directory, depth)) = stack.pop() {
         visited += 1;
         if visited > 256 {
+            complete = false;
             break;
         }
         if let Ok(events) = fs::read_to_string(directory.join("pids.events"))
             && let Some(max_events) = cgroup_counter(&events, "max")
         {
-            readable = true;
             hit |= max_events > 0;
+        } else {
+            // A partial walk cannot prove that no descendant hit its limit.
+            complete = false;
         }
-        if depth < 8
-            && let Ok(entries) = fs::read_dir(&directory)
-        {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    stack.push((entry.path(), depth + 1));
+        if depth < 8 {
+            match fs::read_dir(&directory) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) if entry.file_type().is_ok_and(|kind| kind.is_dir()) => {
+                                stack.push((entry.path(), depth + 1));
+                            }
+                            Ok(_) => {}
+                            Err(_) => complete = false,
+                        }
+                    }
                 }
+                Err(_) => complete = false,
+            }
+        } else {
+            match fs::read_dir(&directory) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) if entry.file_type().is_ok_and(|kind| kind.is_dir()) => {
+                                // Do not silently treat children beyond the
+                                // supported depth as an observed zero.
+                                complete = false;
+                            }
+                            Ok(_) => {}
+                            Err(_) => complete = false,
+                        }
+                    }
+                }
+                Err(_) => complete = false,
             }
         }
     }
-    readable.then_some(hit)
+    complete.then_some(hit)
 }
 
 fn read_cgroup_resource_sample(group: &Path) -> Option<Value> {
@@ -124,10 +152,11 @@ fn read_cgroup_resource_sample(group: &Path) -> Option<Value> {
         }
         Err(_) => sample["process_status"] = json!("read_error"),
     }
-    if sample["process_status"] == "observed"
-        && let Some(hit) = pids_subtree_limit_hit(group)
-    {
-        sample["pids_limit_hit"] = json!(hit);
+    if sample["process_status"] == "observed" {
+        match pids_subtree_limit_hit(group) {
+            Some(hit) => sample["pids_limit_hit"] = json!(hit),
+            None => sample["process_status"] = json!("read_error"),
+        }
     }
     Some(sample)
 }
@@ -2173,6 +2202,24 @@ mod resource_sample_tests {
         assert!(sample.get("memory_peak_bytes").is_none());
         assert_eq!(sample["cpu_status"], "observed");
         assert_eq!(sample["process_status"], "observed");
+    }
+
+    #[test]
+    fn cgroup_sample_marks_process_dimension_unavailable_when_pids_walk_is_truncated() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("pids.peak"), "5\n").unwrap();
+        let mut current = root.path().to_path_buf();
+        for level in 0..=8 {
+            fs::write(current.join("pids.events"), "max 0\n").unwrap();
+            let child = current.join(format!("child-{level}"));
+            fs::create_dir(&child).unwrap();
+            current = child;
+        }
+        fs::write(current.join("pids.events"), "max 1\n").unwrap();
+
+        let sample = read_cgroup_resource_sample(root.path()).unwrap();
+        assert_eq!(sample["process_status"], "read_error");
+        assert!(sample.get("pids_limit_hit").is_none());
     }
 }
 

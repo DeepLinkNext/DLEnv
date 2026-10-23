@@ -39,12 +39,19 @@ pub struct PlacementSettings {
     #[serde(default = "default_schedule_retry_interval")]
     pub schedule_retry_interval_ms: u64,
     /// Use Server-owned scheduling estimates for reservation only. Worker execution
-    /// continues to use the RunSpec backend.resources limit.
-    #[serde(default)]
+    /// continues to use the RunSpec backend.resources limit. Estimates engage
+    /// progressively per profile (acknowledged budget, then observed peaks,
+    /// then trusted samples) with no manual rollout gate; setting this to
+    /// false is the operator kill switch that forces static reservations.
+    #[serde(default = "default_true")]
     pub resource_estimate: bool,
-    /// Compute and persist a shadow estimate while static resources still control fit.
-    #[serde(default)]
+    /// Compute and persist shadow estimate observations for monitoring. The
+    /// shadow gate no longer blocks placement; it is an alerting projection.
+    #[serde(default = "default_true")]
     pub resource_shadow: bool,
+}
+fn default_true() -> bool {
+    true
 }
 fn default_schedule_retry_interval() -> u64 {
     500
@@ -54,8 +61,8 @@ impl Default for PlacementSettings {
         Self {
             strategy: Default::default(),
             schedule_retry_interval_ms: 500,
-            resource_estimate: false,
-            resource_shadow: false,
+            resource_estimate: true,
+            resource_shadow: true,
         }
     }
 }
@@ -97,7 +104,7 @@ impl DeploymentSettings {
             return Err("scheduler.schedule_retry_interval_ms must be positive".into());
         }
         if self.scheduler.resource_estimate && !self.scheduler.resource_shadow {
-            return Err("scheduler.resource_estimate requires scheduler.resource_shadow so gate observations continue".into());
+            return Err("scheduler.resource_estimate requires scheduler.resource_shadow so estimate observations continue".into());
         }
         crate::domain::model_service::ModelServiceCatalog::new(self.model_services.clone())
             .map_err(|error| error.code.to_owned())?;
@@ -211,12 +218,18 @@ mod tests {
         let config: DeploymentSettings =
             serde_yaml::from_str(&YAML.replace("interval_ms: 250", "interval_ms: 0")).unwrap();
         assert!(config.validate_unified().is_err());
+        // Estimates require shadow observations; with shadow explicitly off
+        // the combination stays invalid (both default on otherwise).
         let estimate = serde_yaml::from_str::<DeploymentSettings>(&YAML.replace(
             "schedule_retry_interval_ms: 250",
-            "schedule_retry_interval_ms: 250\n  resource_estimate: true",
+            "schedule_retry_interval_ms: 250\n  resource_estimate: true\n  resource_shadow: false",
         ))
         .unwrap();
         assert!(estimate.validate_unified().is_err());
+        // Defaults: progressive estimates and shadow observations are on.
+        let defaults: DeploymentSettings = serde_yaml::from_str(YAML).unwrap();
+        assert!(defaults.scheduler.resource_estimate);
+        assert!(defaults.scheduler.resource_shadow);
     }
 
     #[test]

@@ -373,7 +373,10 @@ fn dynamic_placement_reselects_worker_using_available_memory_clamp() {
 }
 
 #[test]
-fn degraded_shadow_gate_falls_back_to_static_reservation() {
+fn shadow_degradation_does_not_block_estimate_reservation() {
+    // The shadow gate is a monitoring projection only: degraded shadow
+    // evidence must not close dynamic placement. The operator kill switch
+    // (resource_estimate=false) is the only manual off-ramp.
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("closed-shadow-gate.db");
     let mut repo = EpisodeRepository::open(&path, 10).unwrap();
@@ -407,14 +410,24 @@ fn degraded_shadow_gate_falls_back_to_static_reservation() {
     complete_preparations(&mut repo, now);
     repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
         .unwrap();
-    let dispatch = repo.assigned("w1").unwrap().remove(0).0;
+    // With estimates on, the 1.5 GB request estimate does not fit the
+    // worker's 100-byte available memory, so the episode stays queued:
+    // degraded shadow evidence no longer forces a static fallback dispatch.
+    assert!(repo.assigned("w1").unwrap().is_empty());
+    // The kill switch still forces a static reservation.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let path2 = tmp2.path().join("kill-switch.db");
+    let mut repo2 = EpisodeRepository::open(&path2, 10).unwrap();
+    let plans2 = enqueue(&mut repo2, 1);
+    let now2 = plans2[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    register(&mut repo2, &plans2[0], "w1", 1, now2);
+    repo2
+        .reserve_waiting(Strategy::LeastLoaded, false, true, 1, now2, 1000)
+        .unwrap();
+    let dispatch2 = repo2.assigned("w1").unwrap().remove(0).0;
     assert_eq!(
-        dispatch["scheduling_estimate"]["source"],
+        dispatch2["scheduling_estimate"]["source"],
         "execution_resources"
-    );
-    assert_eq!(
-        dispatch["scheduling_estimate"]["resources"]["memory_bytes"],
-        12
     );
 }
 
@@ -447,6 +460,55 @@ fn reservation_uses_persisted_online_profile_after_trust_threshold() {
     );
     assert_eq!(dispatch["scheduling_estimate"]["profile_version"], 4);
     assert_eq!(dispatch["plan"]["backend"]["resources"]["memory_bytes"], 12);
+}
+
+#[test]
+fn provisional_profile_reserves_from_observed_peak_before_trust_threshold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("provisional-profile.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plans = enqueue(&mut repo, 1);
+    // Give the Plan a realistic acknowledged budget (its execution
+    // resources); the profile key covers backend resources, so recompute it
+    // for the modified Plan.
+    let mut plan = plans[0].clone();
+    plan["backend"]["resources"] = resources(1.0, 2_000_000_000);
+    plan.as_object_mut().unwrap().remove("plan_digest");
+    plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
+    rusqlite::Connection::open(&path).unwrap().execute(
+        "UPDATE episodes SET plan=? WHERE episode_id=?",
+        rusqlite::params![serde_json::to_string(&plan).unwrap(), plan["episode_id"].as_str().unwrap()],
+    ).unwrap();
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let key = uenv_server::domain::resource_estimate::profile_key(&plan).unwrap();
+    rusqlite::Connection::open(&path).unwrap().execute(
+        "INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,observed_peak_memory_bytes) VALUES(?,3,1073741824,0,2,1,800000000)",
+        [key],
+    ).unwrap();
+    let mut w = worker(&plan, "w1", 1);
+    w["resource_capacity"] = resources(4.0, 4_000_000_000);
+    repo.register_worker(&w).unwrap();
+    repo.heartbeat_worker(&hb("w1", 1), now).unwrap();
+    complete_preparations(&mut repo, now);
+
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+        .unwrap();
+    let dispatch = repo.assigned("w1").unwrap().remove(0).0;
+    // 800 MB fully observed peak + 25% margin, below the 2 GB ceiling.
+    assert_eq!(
+        dispatch["scheduling_estimate"]["source"],
+        "online_profile_provisional"
+    );
+    assert_eq!(
+        dispatch["scheduling_estimate"]["resources"]["memory_bytes"],
+        1_000_000_000u64
+    );
+    assert_eq!(dispatch["scheduling_estimate"]["profile_version"], 2);
+    // Execution limits are untouched by the scheduling estimate.
+    assert_eq!(
+        dispatch["plan"]["backend"]["resources"]["memory_bytes"],
+        2_000_000_000u64
+    );
 }
 
 #[test]

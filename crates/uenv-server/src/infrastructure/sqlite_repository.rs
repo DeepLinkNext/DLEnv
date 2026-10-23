@@ -305,10 +305,15 @@ fn record_memory_sample(
     } else {
         ("trusted", "")
     };
+    let process_status_unavailable = sample
+        .get("process_status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status != "observed");
     let process_dim = match pids_peak {
         Some(observed) if process_limit.is_some_and(|limit| observed > limit) => {
             ("quarantined", "pids_peak_exceeds_execution_limit")
         }
+        _ if process_status_unavailable => ("missing", "process_sample_unavailable"),
         _ if pids_limit_hit => ("censored", "pids_limit"),
         None => ("missing", "pids_peak_missing"),
         Some(_) if incomplete => ("risk_only", "incomplete_attempt"),
@@ -368,10 +373,19 @@ fn record_memory_sample(
             freeze_dimension_in(tx, &profile_key, dimension, dimension_reason, now)?;
         }
     }
-    if memory_dim == ("censored", "oom_kill")
+    // A truncated (OOM/censored) or incomplete (risk_only) peak is not a
+    // complete observation: it only proves the workload needed at least that
+    // much memory, so it raises the lower bound and nothing else.
+    if matches!(memory_dim.0, "censored" | "risk_only")
         && let Some(observed) = peak
     {
-        tx.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,failure_lower_bound_memory_bytes) VALUES(?,0,MAX(1073741824,?),0,1,?,?) ON CONFLICT(profile_key) DO UPDATE SET effective_memory_bytes=MAX(online_profiles.effective_memory_bytes,excluded.effective_memory_bytes),failure_lower_bound_memory_bytes=MAX(online_profiles.failure_lower_bound_memory_bytes,excluded.failure_lower_bound_memory_bytes),version=online_profiles.version+1,updated_at_ms=excluded.updated_at_ms", params![profile_key,observed,now,observed]).map_err(db_error)?;
+        tx.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,failure_lower_bound_memory_bytes) VALUES(?,0,1073741824,0,1,?,?) ON CONFLICT(profile_key) DO UPDATE SET failure_lower_bound_memory_bytes=MAX(online_profiles.failure_lower_bound_memory_bytes,excluded.failure_lower_bound_memory_bytes),version=online_profiles.version+1,updated_at_ms=excluded.updated_at_ms", params![profile_key,now,observed]).map_err(db_error)?;
+    }
+    // Only a trusted (complete) peak may feed the provisional margin base.
+    if memory_dim.0 == "trusted"
+        && let Some(observed) = peak
+    {
+        tx.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,observed_peak_memory_bytes) VALUES(?,0,1073741824,0,1,?,?) ON CONFLICT(profile_key) DO UPDATE SET observed_peak_memory_bytes=MAX(online_profiles.observed_peak_memory_bytes,excluded.observed_peak_memory_bytes),updated_at_ms=excluded.updated_at_ms", params![profile_key,now,observed]).map_err(db_error)?;
     }
     let trusted = |dimension: &str| {
         dimensions
@@ -623,7 +637,7 @@ impl SqliteEpisodeRepository {
           CREATE INDEX IF NOT EXISTS resource_dimension_events_profile ON resource_dimension_events(profile_key,dimension,created_at_ms DESC);
           CREATE TABLE IF NOT EXISTS profile_dimension_freezes(profile_key TEXT NOT NULL,dimension TEXT NOT NULL,frozen INTEGER NOT NULL DEFAULT 0,freeze_reason TEXT,updated_at_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(profile_key,dimension));
           CREATE INDEX IF NOT EXISTS resource_samples_profile ON resource_samples(profile_key,created_at_ms DESC);
-          CREATE TABLE IF NOT EXISTS online_profiles(profile_key TEXT PRIMARY KEY,trusted_count INTEGER NOT NULL,effective_memory_bytes INTEGER NOT NULL,p95_memory_bytes INTEGER NOT NULL,version INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL,failure_lower_bound_memory_bytes INTEGER NOT NULL DEFAULT 0,frozen INTEGER NOT NULL DEFAULT 0,freeze_reason TEXT,low_windows INTEGER NOT NULL DEFAULT 0,canary_target_memory_bytes INTEGER,canary_remaining INTEGER NOT NULL DEFAULT 0,p95_cpu_millis INTEGER NOT NULL DEFAULT 0,p95_processes INTEGER NOT NULL DEFAULT 0,p95_disk_bytes INTEGER NOT NULL DEFAULT 0,trusted_cpu_count INTEGER NOT NULL DEFAULT 0,trusted_process_count INTEGER NOT NULL DEFAULT 0,trusted_disk_count INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE IF NOT EXISTS online_profiles(profile_key TEXT PRIMARY KEY,trusted_count INTEGER NOT NULL,effective_memory_bytes INTEGER NOT NULL,p95_memory_bytes INTEGER NOT NULL,version INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL,failure_lower_bound_memory_bytes INTEGER NOT NULL DEFAULT 0,frozen INTEGER NOT NULL DEFAULT 0,freeze_reason TEXT,low_windows INTEGER NOT NULL DEFAULT 0,canary_target_memory_bytes INTEGER,canary_remaining INTEGER NOT NULL DEFAULT 0,p95_cpu_millis INTEGER NOT NULL DEFAULT 0,p95_processes INTEGER NOT NULL DEFAULT 0,p95_disk_bytes INTEGER NOT NULL DEFAULT 0,trusted_cpu_count INTEGER NOT NULL DEFAULT 0,trusted_process_count INTEGER NOT NULL DEFAULT 0,trusted_disk_count INTEGER NOT NULL DEFAULT 0,observed_peak_memory_bytes INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS profile_health_events(profile_key TEXT NOT NULL,episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,unhealthy INTEGER NOT NULL CHECK(unhealthy IN (0,1)),created_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id));
           CREATE INDEX IF NOT EXISTS profile_health_events_window ON profile_health_events(profile_key,created_at_ms DESC,episode_id DESC,attempt_id DESC);
           CREATE TABLE IF NOT EXISTS online_profile_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,profile_key TEXT NOT NULL,action TEXT NOT NULL CHECK(action IN ('freeze','thaw')),actor TEXT NOT NULL,reason TEXT NOT NULL,details TEXT NOT NULL,created_at_ms INTEGER NOT NULL);
@@ -666,6 +680,7 @@ impl SqliteEpisodeRepository {
             ("trusted_cpu_count", "INTEGER NOT NULL DEFAULT 0"),
             ("trusted_process_count", "INTEGER NOT NULL DEFAULT 0"),
             ("trusted_disk_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("observed_peak_memory_bytes", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !profile_columns.iter().any(|existing| existing == column) {
                 db.execute_batch(&format!(
@@ -2779,17 +2794,35 @@ fn estimate_in(
     let mut estimate = crate::domain::resource_estimate::resolve_estimate(plan, enabled)?;
     if enabled && estimate.source != "request_spec" {
         let key = crate::domain::resource_estimate::profile_key(plan)?;
-        let profile: Option<(u64, u64, u64, u64)> = tx.query_row(
-            "SELECT trusted_count,effective_memory_bytes,version,failure_lower_bound_memory_bytes FROM online_profiles WHERE profile_key=?",
-            [&key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        let profile: Option<(u64, u64, u64, u64, u64, bool)> = tx.query_row(
+            "SELECT trusted_count,effective_memory_bytes,version,failure_lower_bound_memory_bytes,observed_peak_memory_bytes,frozen FROM online_profiles WHERE profile_key=?",
+            [&key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
         ).optional().map_err(db_error)?;
-        if let Some((_, memory, version, lower_bound)) = profile.filter(|value| {
-            value.0 >= crate::domain::resource_estimate::ONLINE_PROFILE_MIN_TRUSTED_SAMPLES
-                || value.3 > 0
-        }) {
-            estimate.resources["memory_bytes"] = json!(memory.max(lower_bound));
-            estimate.source = "online_profile";
-            estimate.profile_version = version;
+        if let Some((trusted_count, memory, version, lower_bound, observed_peak, frozen)) = profile
+        {
+            if trusted_count >= crate::domain::resource_estimate::ONLINE_PROFILE_MIN_TRUSTED_SAMPLES
+            {
+                estimate.resources["memory_bytes"] = json!(memory.max(lower_bound));
+                estimate.source = "online_profile";
+                estimate.profile_version = version;
+            } else if !frozen
+                && let Some(ceiling) =
+                    crate::domain::resource_estimate::scheduling_estimate_ceiling(plan)
+                && let Some(value) = crate::domain::resource_estimate::provisional_memory(
+                    observed_peak,
+                    lower_bound,
+                    ceiling,
+                )
+            {
+                // Provisional stage: the profile has observations but is not
+                // trusted yet. Dispatch from the observed peak with margin
+                // (bounded by the acknowledged budget, never below the
+                // observed lower bound) instead of waiting for a global
+                // sample threshold; checkpoint resume covers underestimates.
+                estimate.resources["memory_bytes"] = json!(value);
+                estimate.source = "online_profile_provisional";
+                estimate.profile_version = version;
+            }
         }
     }
     Ok(estimate)
@@ -2823,14 +2856,17 @@ fn reserve_in(
     if !quota::available(tx, &run_id)? {
         return Ok(None);
     }
-    // Dynamic placement is closed until the same transactional shadow-gate
-    // projection used by monitoring passes. A degraded gate immediately falls
-    // back to static resources while shadow observations continue.
+    // Estimate use is progressive per profile (cold start on the acknowledged
+    // budget, provisional on observed peaks, trusted after enough samples);
+    // it is not gated on a global sample threshold. The shadow gate remains a
+    // monitoring projection only. The `resource_estimate` switch is an
+    // operator kill switch: when off, reservations fall back to static
+    // resources while shadow observations continue.
     // Instance plans sit outside the estimate/shadow system: they have no
     // backend or dataset to profile, and their reservation is exactly the
     // requested instance resources recorded as `scheduling_resources`.
     let instance = plan["execution_kind"] == "instance_interaction";
-    let use_resource_estimate = !instance && resource_estimate && shadow_gate_status_in(tx)?.passed;
+    let use_resource_estimate = !instance && resource_estimate;
     let estimate = if instance {
         crate::domain::resource_estimate::ResourceEstimate {
             resources: plan["scheduling_resources"].clone(),
@@ -3205,7 +3241,8 @@ mod monitoring_tests {
         let failed = json!({"episode_id":"failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"memory_peak_bytes":2147483648u64,"oom_killed":true}});
         record_memory_sample(&tx, &plan, &failed, 0, false).unwrap();
         let failure_floor = estimate_in(&tx, &plan, true).unwrap();
-        assert_eq!(failure_floor.source, "online_profile");
+        // OOM evidence is provisional-stage: it only proves a lower bound.
+        assert_eq!(failure_floor.source, "online_profile_provisional");
         assert_eq!(failure_floor.resources["memory_bytes"], 2147483648u64);
         for index in 0..10 {
             let result = json!({"episode_id":format!("episode-{index}"),"attempt_id":1,
@@ -3276,7 +3313,7 @@ mod monitoring_tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":1073741824u64,"process_limit":64}}});
-        let failed = json!({"episode_id":"pids-failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"memory_peak_bytes":2147483648u64,"oom_killed":false,"pids_limit_hit":true}});
+        let failed = json!({"episode_id":"pids-failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"oom_killed":false,"pids_limit_hit":true}});
         record_memory_sample(&tx, &plan, &failed, 1, false).unwrap();
         let failed_reason: String = tx
             .query_row(
@@ -3337,7 +3374,7 @@ mod monitoring_tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":4096u64,"process_limit":64}}});
-        let failed = json!({"episode_id":"disk-failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"memory_peak_bytes":1024u64,"oom_killed":false,"disk_used_bytes":4096,"disk_quota_bytes":4096,"disk_quota_hit":true}});
+        let failed = json!({"episode_id":"disk-failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"oom_killed":false,"disk_used_bytes":4096,"disk_quota_bytes":4096,"disk_quota_hit":true}});
         record_memory_sample(&tx, &plan, &failed, 1, false).unwrap();
         let disposition: (String, String) = tx.query_row("SELECT disposition,reason FROM resource_dimension_events WHERE episode_id='disk-failed' AND dimension='disk'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
         assert_eq!(disposition, ("censored".into(), "disk_quota".into()));
@@ -3484,6 +3521,78 @@ mod monitoring_tests {
             )
             .unwrap();
         assert_eq!(stored, (None, None, None));
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn incomplete_pids_subtree_scan_cannot_produce_a_trusted_process_sample() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repository =
+            SqliteEpisodeRepository::open(&temp.path().join("profile.db"), 10).unwrap();
+        let tx = repository
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":1073741824u64,"process_limit":64}}});
+        let result = json!({"episode_id":"pids-incomplete","attempt_id":1,
+            "execution_status":"completed","cleanup_status":"completed",
+            "resource_sample":{"duration_ms":25,"memory_peak_bytes":2147483648u64,
+                "oom_killed":false,"cpu_usage_usec":50000,"pids_peak":7,
+                "process_status":"read_error","disk_used_bytes":512,
+                "disk_quota_bytes":4096,"disk_quota_hit":false}});
+        record_memory_sample(&tx, &plan, &result, 1, false).unwrap();
+        let key = crate::domain::resource_estimate::profile_key(&plan).unwrap();
+        let event: (String, String) = tx.query_row(
+            "SELECT disposition,reason FROM resource_dimension_events WHERE episode_id='pids-incomplete' AND dimension='process'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(
+            event,
+            (
+                "missing".to_owned(),
+                "process_sample_unavailable".to_owned()
+            )
+        );
+        let trusted_processes: u64 = tx.query_row(
+            "SELECT COUNT(*) FROM resource_samples WHERE profile_key=? AND pids_peak IS NOT NULL",
+            [&key], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(trusted_processes, 0);
+    }
+
+    #[test]
+    fn provisional_estimate_uses_observed_peak_then_incomplete_lower_bound() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repository =
+            SqliteEpisodeRepository::open(&temp.path().join("provisional.db"), 10).unwrap();
+        let tx = repository
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":1073741824u64,"process_limit":64}}});
+        for index in 0..3 {
+            let result = json!({"episode_id":format!("prov-{index}"),"attempt_id":1,
+                "execution_status":"completed","cleanup_status":"completed",
+                "resource_sample":{"duration_ms":25,"memory_peak_bytes":800000000u64,
+                    "oom_killed":false,"cpu_usage_usec":50000,"pids_peak":7,
+                    "disk_used_bytes":512,"disk_quota_bytes":4096,"disk_quota_hit":false}});
+            record_memory_sample(&tx, &plan, &result, index, false).unwrap();
+        }
+        // Below the trusted threshold the reservation already follows the
+        // observed peak with margin, bounded by the acknowledged budget
+        // (the Plan execution resources here).
+        let estimate = estimate_in(&tx, &plan, true).unwrap();
+        assert_eq!(estimate.source, "online_profile_provisional");
+        assert_eq!(estimate.resources["memory_bytes"], 1000000000u64);
+        // An incomplete attempt only proves a lower bound; the provisional
+        // reservation must not fall below it.
+        let failed = json!({"episode_id":"prov-failed","attempt_id":1,
+            "execution_status":"failed","cleanup_status":"completed",
+            "resource_sample":{"duration_ms":25,"memory_peak_bytes":2000000000u64,"oom_killed":false}});
+        record_memory_sample(&tx, &plan, &failed, 9, false).unwrap();
+        let estimate = estimate_in(&tx, &plan, true).unwrap();
+        assert_eq!(estimate.source, "online_profile_provisional");
+        assert_eq!(estimate.resources["memory_bytes"], 2000000000u64);
         tx.commit().unwrap();
     }
 

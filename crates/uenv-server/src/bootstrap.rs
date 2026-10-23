@@ -128,24 +128,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    if config.scheduler.resource_estimate {
-        use crate::domain::ports::EpisodeRepository;
-        let gate = repository.shadow_gate_status()?;
-        if !gate.passed {
-            return Err(format!(
-                "scheduler.resource_estimate is blocked by the shadow rollout gate (selected={}, sampled={}, false_rejects={}, underestimates={}, observations={}, storage_bytes={}, p95_scheduling_us={}, frozen_profiles={})",
-                gate.selected_attempts,
-                gate.sampled_attempts,
-                gate.false_rejects,
-                gate.underestimates,
-                gate.observations,
-                gate.storage_bytes,
-                gate.p95_scheduling_us,
-                gate.frozen_profiles,
-            )
-            .into());
-        }
-    }
     let _storage_access = uenv_common::storage::StorageAccess::service(&config.files)?;
     use crate::domain::ports::EpisodeRepository;
     crate::infrastructure::storage_binding::bind_server(

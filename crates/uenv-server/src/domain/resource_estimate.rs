@@ -1,4 +1,16 @@
 //! Scheduling-only estimates. These values never replace Worker execution limits.
+//!
+//! Three quantities stay distinct and must not be conflated:
+//! - the *execution hard limit* (`backend.resources`): enforced by the Worker
+//!   sandbox; estimates never change it.
+//! - the *acknowledged budget*: a user/platform-declared budget for the
+//!   workload — the package `scheduling_prior` (floored at the execution
+//!   resources) when present, otherwise the declared `backend.resources`
+//!   themselves. Cold start dispatches with this budget.
+//! - the *scheduling estimate ceiling*: the acknowledged budget expressed as
+//!   the largest value a provisional (not yet trusted) estimate may request.
+//!   Worker registered capacity is neither of these: it is only the hard
+//!   machine fit constraint applied afterwards by placement.
 use serde_json::{Value, json};
 use uenv_contracts::{ControlError, Result};
 
@@ -17,6 +29,46 @@ pub const MEMORY_CANARY_TARGET_PERCENT: u64 = 90;
 pub const MEMORY_CANARY_SAMPLES: u64 = 10;
 const FAST_UP_NUMERATOR: u64 = 110;
 const FAST_UP_DENOMINATOR: u64 = 100;
+/// Safety margin applied to the largest fully observed memory peak while a
+/// profile is still provisional (below the trusted-sample threshold).
+pub const PROVISIONAL_MEMORY_MARGIN_PERCENT: u64 = 125;
+
+/// The scheduling estimate ceiling for memory: the acknowledged budget for
+/// this Plan. A package prior is floored at the execution resources first, so
+/// the ceiling never sits below the declared execution resources.
+pub fn scheduling_estimate_ceiling(plan: &Value) -> Option<u64> {
+    let execution = plan
+        .pointer("/backend/resources/memory_bytes")
+        .and_then(Value::as_u64)?;
+    let ceiling = plan
+        .pointer("/scheduling_prior/memory_bytes")
+        .and_then(Value::as_u64)
+        .map_or(execution, |prior| prior.max(execution));
+    Some(ceiling)
+}
+
+/// Provisional memory estimate from not-yet-trusted evidence.
+///
+/// `observed_peak` is the largest *complete* observed peak (a truncated,
+/// OOM-killed or incomplete attempt never contributes here — it only raises
+/// `lower_bound`). The result carries the safety margin over the observed
+/// peak, is clamped to the acknowledged-budget ceiling, but is never pushed
+/// below the observed lower bound: when the lower bound itself exceeds the
+/// ceiling, the lower bound wins (protection over budget cosmetics) and the
+/// caller must not treat the value as margin-carrying.
+pub fn provisional_memory(observed_peak: u64, lower_bound: u64, ceiling: u64) -> Option<u64> {
+    if observed_peak == 0 && lower_bound == 0 {
+        return None;
+    }
+    let with_margin = observed_peak
+        .saturating_mul(PROVISIONAL_MEMORY_MARGIN_PERCENT)
+        .div_ceil(100);
+    let mut value = with_margin.max(lower_bound);
+    if value > ceiling && lower_bound <= ceiling {
+        value = ceiling;
+    }
+    Some(value)
+}
 
 /// Increase memory estimates quickly after a sufficiently supported high-water sample.
 /// This first implementation deliberately has no automatic downward transition; canary
@@ -249,6 +301,34 @@ mod tests {
             profile_key(&first).unwrap(),
             profile_key(&different).unwrap()
         );
+    }
+
+    #[test]
+    fn provisional_memory_applies_margin_and_respects_ceiling_and_lower_bound() {
+        // No evidence at all: no provisional estimate.
+        assert_eq!(provisional_memory(0, 0, 1_000), None);
+        // Complete peak carries the 25% margin.
+        assert_eq!(provisional_memory(800, 0, 10_000), Some(1_000));
+        // Margin is clamped to the acknowledged-budget ceiling.
+        assert_eq!(provisional_memory(800, 0, 900), Some(900));
+        // A lower bound above the observed peak wins over the margin.
+        assert_eq!(provisional_memory(100, 500, 10_000), Some(500));
+        // Lower bound above the ceiling: protection wins, never clamped
+        // below the observed lower bound.
+        assert_eq!(provisional_memory(800, 2_000, 900), Some(2_000));
+        // Lower-bound-only evidence (e.g. OOM) dispatches at the bound.
+        assert_eq!(provisional_memory(0, 700, 10_000), Some(700));
+    }
+
+    #[test]
+    fn scheduling_estimate_ceiling_uses_acknowledged_budget() {
+        let plain = json!({"backend":{"resources":{"memory_bytes":100}}});
+        assert_eq!(scheduling_estimate_ceiling(&plain), Some(100));
+        let prior_above = json!({"backend":{"resources":{"memory_bytes":100}},"scheduling_prior":{"memory_bytes":250}});
+        assert_eq!(scheduling_estimate_ceiling(&prior_above), Some(250));
+        // A prior below the execution resources is floored by them.
+        let prior_below = json!({"backend":{"resources":{"memory_bytes":100}},"scheduling_prior":{"memory_bytes":40}});
+        assert_eq!(scheduling_estimate_ceiling(&prior_below), Some(100));
     }
 
     #[test]
