@@ -1088,6 +1088,22 @@ fn admin_warmup_shares_queue_and_restarts_with_the_registered_process() {
     assert_eq!(old.len(), 1);
     assert!(repo.assigned("w").unwrap().is_empty());
     assert!(repo.warm_resources(&request, 2).is_ok());
+    // Reopening a populated database upgrades the reverse warmup lookup while
+    // preserving the intent and its restart generation semantics.
+    drop(repo);
+    let db = rusqlite::Connection::open(tmp.path().join("warmup.db")).unwrap();
+    db.execute_batch("DROP INDEX resource_warmup_dependency_selection")
+        .unwrap();
+    drop(db);
+    let mut repo = EpisodeRepository::open(&tmp.path().join("warmup.db"), 10).unwrap();
+    let db = rusqlite::Connection::open(tmp.path().join("warmup.db")).unwrap();
+    let mut query = db.prepare("EXPLAIN QUERY PLAN SELECT 1 FROM resource_warmup_dependencies d JOIN resource_warmups r ON r.intent_id=d.intent_id WHERE d.preparation_id=? AND d.worker_id=? AND r.deadline_at_ms>?").unwrap();
+    let plan = query
+        .query_map(rusqlite::params!["preparation", "w", 3], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(plan.iter().any(|step| step.contains("SEARCH d USING COVERING INDEX")), "{plan:?}");
     registration["instance_id"] = json!("replacement");
     repo.register_worker(&registration).unwrap();
     repo.heartbeat_worker(&hb("w", 0), 3).unwrap();

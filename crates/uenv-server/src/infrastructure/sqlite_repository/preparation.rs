@@ -9,7 +9,8 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS preparation_waiter_selection ON preparation_waiters(preparation_id,worker_id);
         CREATE TABLE IF NOT EXISTS preparation_retries(preparation_id TEXT NOT NULL,worker_id TEXT NOT NULL,worker_instance TEXT NOT NULL,failures INTEGER NOT NULL,PRIMARY KEY(preparation_id,worker_id,worker_instance));
         CREATE TABLE IF NOT EXISTS resource_warmups(intent_id TEXT PRIMARY KEY,request TEXT NOT NULL,deadline_at_ms INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS resource_warmup_dependencies(intent_id TEXT NOT NULL,preparation_id TEXT NOT NULL,worker_id TEXT NOT NULL,PRIMARY KEY(intent_id,preparation_id,worker_id));").map_err(db_error)
+        CREATE TABLE IF NOT EXISTS resource_warmup_dependencies(intent_id TEXT NOT NULL,preparation_id TEXT NOT NULL,worker_id TEXT NOT NULL,PRIMARY KEY(intent_id,preparation_id,worker_id));
+        CREATE INDEX IF NOT EXISTS resource_warmup_dependency_selection ON resource_warmup_dependencies(preparation_id,worker_id,intent_id);").map_err(db_error)
 }
 
 pub(super) fn ready(db: &Connection, plan: &Value, worker: &Value) -> Result<bool> {
