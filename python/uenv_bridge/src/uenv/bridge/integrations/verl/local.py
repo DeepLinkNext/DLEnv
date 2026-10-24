@@ -147,7 +147,10 @@ def report(manager,prefix,observation,attempt,timeout,process):
     deadline=time.monotonic()+timeout
     while True:
         try:
-            return manager.request(prefix+'/observe',{**observation,'training_attempt_id':attempt},timeout=max(.1,deadline-time.monotonic()))
+            # A lost response must not consume the whole reconnect budget.
+            # Retry the same observation on a fresh connection while time remains.
+            request_timeout = min(10, max(.1, deadline-time.monotonic()))
+            return manager.request(prefix+'/observe',{**observation,'training_attempt_id':attempt},timeout=request_timeout)
         except (urllib.error.URLError,ConnectionError,TimeoutError,GatewayError) as error:
             # Authorization/config errors are terminal; only transport/overload is retried.
             if isinstance(error,GatewayError) and error.status not in {429,502,503,504}: raise

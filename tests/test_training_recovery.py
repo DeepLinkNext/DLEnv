@@ -21,6 +21,25 @@ class TrainingRecoveryTests(unittest.TestCase):
         with self.assertRaises(GatewayError):local.report(manager,'/training',{},'a',10,None)
         self.assertEqual(manager.request.call_count,1)
 
+    def test_unanswered_observation_leaves_time_for_reconnection(self):
+        now=[0.0]
+        manager=Mock()
+        def request(*args,**kwargs):
+            if manager.request.call_count==1:
+                now[0]+=kwargs['timeout']
+                raise TimeoutError('response was lost during a short outage')
+            return {'stop_requested':False}
+        manager.request.side_effect=request
+        with patch.object(local.time,'monotonic',side_effect=lambda:now[0]), \
+                patch.object(local.time,'sleep',side_effect=lambda delay:now.__setitem__(0,now[0]+delay)):
+            result=local.report(manager,'/training',{'state':'running'},'same-attempt',30,None)
+        self.assertFalse(result['stop_requested'])
+        self.assertEqual(manager.request.call_count,2)
+        first,second=manager.request.call_args_list
+        self.assertLess(first.kwargs['timeout'],30)
+        self.assertEqual(first.args,second.args)
+        self.assertLess(now[0],30)
+
     def test_unreachable_web_has_bounded_retry(self):
         manager=Mock();manager.request.side_effect=TimeoutError()
         with patch.object(local.time,'monotonic',side_effect=[0,0,11]):
