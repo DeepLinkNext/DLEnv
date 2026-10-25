@@ -94,14 +94,46 @@ class LocalTraining:
         body = self.saved(principal,request.match_info['training_id'])
         partition = request.match_info['partition']
         authored = body[{'train':'run','validation':'validation_run'}[partition]]
+        paged = bool(request.query)
+        if paged:
+            if set(request.query) != {'offset','limit'}:
+                raise ValueError('INVALID_CURSOR')
+            offset, limit = int(request.query['offset']), int(request.query['limit'])
+            if offset < 0 or not 1 <= limit <= 1000:
+                raise ValueError('INVALID_CURSOR')
         selected = AuthorizedHub(self.hub,self.store().resources,principal)
         def prepare(client):
-            prepared = client.prepare_hub(authored,hub=selected,seed=0)
-            if len(prepared['episodes'])>10000:
+            if paged:
+                source = deepcopy(authored)
+                dataset = source.pop('dataset')
+                ids = dataset.pop('sample_ids',None)
+                total = len(ids) if ids is not None else len(selected.dataset_release(dataset)['execution_index']['samples'])
+                if offset >= total:
+                    raise ValueError('INVALID_CURSOR')
+                selection = ({'sample_ids':ids[offset:offset+limit]} if ids is not None
+                             else {'offset':offset})
+                prepared = client.prepare_hub(source,hub=selected,dataset=dataset,
+                    limit=limit,seed=0,**selection)
+            else:
+                # Released clients request a single projection. Preserve their
+                # bounded response; new clients use this same preparation in pages.
+                prepared = client.prepare_hub(authored,hub=selected,seed=0)
+            if not paged and len(prepared['episodes'])>10000:
                 raise ValueError('LOCAL_TRAINING_INPUT_LIMIT')
             run = deepcopy(prepared['run_spec']); run.pop('run_id',None)
             # Public task projection only. Scoring artifacts/answers stay in Web.
             result = {'run':run,'samples':[{'task':e['task']} for e in prepared['episodes']]}
+            if paged:
+                count = len(result['samples'])
+                if count != min(limit,total-offset):
+                    raise ValueError('TRAINING_INPUT_COUNT_MISMATCH')
+                more = offset+count < total
+                result.update(offset=offset,next_offset=offset+count if more else None)
+                # Keep the transport bound even when a valid sample is large.
+                # Omitted rows are fetched at the next cursor, never skipped.
+                while len(json.dumps(result).encode())>15*1024*1024 and len(result['samples'])>1:
+                    result['samples'].pop()
+                    result['next_offset'] = offset+len(result['samples'])
             if len(json.dumps(result).encode())>15*1024*1024:
                 raise ValueError('LOCAL_TRAINING_INPUT_LIMIT')
             return result
