@@ -5,6 +5,47 @@ import pytest
 from swe_smith.official import _installation_command
 
 
+@pytest.mark.parametrize("damage", [None, "missing_tag", "wrong_tag", "missing_revision", "wrong_description"])
+def test_cached_git_metadata_is_checked_without_changing_candidate(tmp_path, damage):
+    from swe_smith.official import _cached_git_metadata_command
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "UEnv test")
+    git("config", "user.email", "test@invalid")
+    source = tmp_path / "candidate.py"
+    source.write_text("original\n")
+    git("add", ".")
+    git("commit", "-qm", "Original tagged revision")
+    tag_commit = git("rev-parse", "HEAD")
+    git("tag", "v3.0.0.dev0")
+    source.write_text("fixed image base\n")
+    git("commit", "-qam", "Image source")
+    revision = git("rev-parse", "HEAD")
+    description = git("describe", "--tags", "--long", "--abbrev=10", revision)
+    git("remote", "add", "upstream", "https://network-must-not-be-used.invalid/repo.git")
+    source.write_text("uncommitted candidate patch\n")
+    if damage == "missing_tag":
+        git("tag", "-d", "v3.0.0.dev0")
+    elif damage == "wrong_tag":
+        git("tag", "-f", "v3.0.0.dev0", revision)
+    elif damage == "missing_revision":
+        revision = "0" * 40
+    elif damage == "wrong_description":
+        description = "unexpected-version"
+    command = _cached_git_metadata_command("v3.0.0.dev0", tag_commit, revision, description)
+    before_head = git("rev-parse", "HEAD")
+    for _ in range(2):
+        result = subprocess.run(["bash", "-ec", command], cwd=tmp_path, capture_output=True, text=True, timeout=5)
+        assert (result.returncode == 0) == (damage is None)
+        if damage is not None:
+            assert "SWE_SMITH_CACHED_GIT_METADATA_MISMATCH" in result.stderr
+        assert source.read_text() == "uncommitted candidate patch\n"
+        assert git("rev-parse", "HEAD") == before_head
+
+
 @pytest.mark.parametrize("existing", [None, "https://github.com/pandas-dev/pandas.git", "https://example.invalid/old.git"])
 def test_image_remote_setup_is_repeatable(tmp_path, existing):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)

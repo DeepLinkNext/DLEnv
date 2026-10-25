@@ -21,6 +21,25 @@ def installation_argv(repo):
     # install_cmds is a PythonProfile extension, not a RepoProfile field.
     # Other pinned profiles keep their own test command and image dependencies.
     commands = getattr(repository, "install_cmds", [])
+    if repo == "swesmith/pandas-dev__pandas.95280573":
+        # The immutable image already fetched this profile's version metadata.
+        # Verify it locally instead of fetching mutable upstream branches/tags
+        # again in every copied agent and scoring checkout. Still rebuild the
+        # current candidate, using the image's installed build dependencies.
+        if commands[:2] != [
+            "git remote add upstream https://github.com/pandas-dev/pandas.git",
+            "git fetch upstream --tags",
+        ]:
+            raise ValueError("SWE_SMITH_UNEXPECTED_PANDAS_INSTALL_COMMANDS")
+        commands = [
+            _cached_git_metadata_command(
+                "v3.0.0.dev0", "dc37a6d035474c25932d805cfe50a47b04916a83",
+                "95280573e15be59036f98d82a8792599c10c6603",
+                "v3.0.0.dev0-1992-g95280573e1",
+            ),
+            "export PIP_NO_INDEX=1",
+            *commands[2:],
+        ]
     if repo == "swesmith/pydantic__pydantic.acb0f10f":
         # OS dependencies belong to the pinned image. Its uv installation is
         # inside root's private home, so bootstrap the tested version once in
@@ -148,6 +167,17 @@ def installation_argv(repo):
     if isinstance(repository, PythonProfile):
         prefix += 'source /opt/miniconda3/bin/activate testbed\n'
     return [['bash', '-lc', prefix + '\n'.join(_installation_command(cmd) for cmd in commands)]]
+
+
+def _cached_git_metadata_command(tag, tag_commit, revision, description):
+    """Fail closed if the pinned image's build-version metadata is incomplete."""
+    checks = [
+        f'test "$(git rev-parse --verify {shlex.quote(tag + "^{commit}")})" = {shlex.quote(tag_commit)}',
+        f'test "$(git describe --tags --long --abbrev=10 {shlex.quote(revision)})" = {shlex.quote(description)}',
+    ]
+    return " && ".join(checks) + (
+        " || { echo SWE_SMITH_CACHED_GIT_METADATA_MISMATCH >&2; exit 1; }"
+    )
 
 
 def _installation_command(command):
