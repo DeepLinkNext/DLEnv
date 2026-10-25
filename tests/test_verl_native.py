@@ -60,6 +60,26 @@ class SamplingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, 'PlainAgent or OpenHands'):
             validate_run({**run, 'agent': {'implementation': {'id': 'agents/unknown'}}})
 
+    def test_workspace_agents_use_the_same_training_protocol_without_rewriting_identity(self):
+        from uenv.bridge.integrations.verl.sampling import training_agent_id
+        run = {"purpose": "training", "model": {"source": "real"},
+               "training": {"require_token_trace": True}, "scoring": {"enabled": True},
+               "agent": {"implementation": {"id": "workspaces/alice/agents/openhands", "version": "1"}},
+               "limits": {"max_generations": 6}}
+        before = deepcopy(run)
+        validate_run(run)
+        self.assertEqual(training_agent_id(run), "agents/openhands")
+        self.assertEqual(run, before)
+        for identifier in ["workspaces/alice/agents/plain", "agents/plain"]:
+            run["agent"]["implementation"]["id"] = identifier
+            with self.assertRaisesRegex(ValueError, "max_generations: 1"):
+                validate_run(run)
+        for identifier in ["workspaces//agents/openhands", "other/alice/agents/openhands",
+                           "workspaces/alice/nested/agents/openhands", "workspaces/alice/agents/unknown"]:
+            run["agent"]["implementation"]["id"] = identifier
+            with self.assertRaisesRegex(ValueError, "PlainAgent or OpenHands"):
+                validate_run(run)
+
     def test_parser_projection_preserves_original_nullable_schema_and_ambiguous_unions(self):
         from uenv.bridge.integrations.verl.sampling import _tool_parser_schema
         tool = {"type": "function", "function": {"name": "terminal", "parameters": {
@@ -282,14 +302,20 @@ class SamplingTests(unittest.IsolatedAsyncioTestCase):
             "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
         }}]}
 
+    async def test_hermes_tool_projection_preserves_tokens_and_uses_real_tool_template(self):
+        await self._assert_native_tool_projection("hermes")
+
     async def test_native_tool_projection_preserves_tokens_and_uses_real_tool_template(self):
+        await self._assert_native_tool_projection("qwen3_coder")
+
+    async def _assert_native_tool_projection(self, parser_format):
         parser, parsers, dependency_patch = self.tool_dependencies()
-        self.sampler.tool_parser_format = "qwen3_coder"
+        self.sampler.tool_parser_format = parser_format
         self.tokenizer.decode.return_value = "<tool_call><function=edit_file></function></tool_call>"
         request = self.tool_request()
         with dependency_patch:
             response = await self.sampler.generate(request)
-        parsers.ToolParser.get_tool_parser.assert_called_once_with("qwen3_coder", self.tokenizer)
+        parsers.ToolParser.get_tool_parser.assert_called_once_with(parser_format, self.tokenizer)
         parser.extract_tool_calls.assert_awaited_once_with(self.output.token_ids, request["tools"])
         self.assertEqual(self.tokenizer.apply_chat_template.call_args.kwargs["tools"], request["tools"])
         self.assertNotIn("tools", self.manager.generate.call_args.kwargs["sampling_params"])
@@ -554,12 +580,14 @@ class WorkerPreparationTests(unittest.IsolatedAsyncioTestCase):
         loop = self.loop(Manager())
         loop.data_config = self.config.data
         template = deepcopy(self.run)
-        template["agent"]["implementation"]["id"] = "agents/openhands"
-        with patch.object(loop.preparation, "resolve", new=AsyncMock(return_value=(template, {}, Mock()))), \
-             patch.object(self.module, "ModelGateway") as gateway:
-            with self.assertRaisesRegex(ValueError, "continuous_token.enable"):
-                await loop.run(dict(temperature=1, top_p=1, logprobs=True), task={"dataset": self.dataset})
-        gateway.assert_not_called()
+        for identifier in ["agents/openhands", "workspaces/alice/agents/openhands"]:
+            template["agent"]["implementation"]["id"] = identifier
+            with self.subTest(identifier=identifier), \
+                 patch.object(loop.preparation, "resolve", new=AsyncMock(return_value=(template, {}, Mock()))), \
+                 patch.object(self.module, "ModelGateway") as gateway:
+                with self.assertRaisesRegex(ValueError, "continuous_token.enable"):
+                    await loop.run(dict(temperature=1, top_p=1, logprobs=True), task={"dataset": self.dataset})
+            gateway.assert_not_called()
 
     async def test_tasks_keep_independent_gateway_parameters_and_client_cleanup(self):
         class Manager:

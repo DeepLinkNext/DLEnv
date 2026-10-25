@@ -20,7 +20,7 @@ from uenv.bridge.client import resolve_hub_run
 from uenv.bridge.client_settings import load_client_settings
 from uenv.bridge.model_gateway import ModelGateway
 from .adapter import VerlAdapter
-from .sampling import VerlSampler, validate_run, tokenizer_identity
+from .sampling import VerlSampler, validate_run, tokenizer_identity, training_agent_id
 
 
 class _WorkerPreparation:
@@ -110,7 +110,7 @@ class UEnvAgentLoop(AgentLoopBase):
         template, index, registry = await preparation.resolve(task["dataset"])
         run = deepcopy(template)
         continuous_builder = None
-        if run["agent"]["implementation"]["id"] == "agents/openhands":
+        if training_agent_id(run) == "agents/openhands":
             continuous = self.data_config.get("continuous_token", {})
             if not continuous.get("enable", False):
                 raise ValueError("OpenHands training requires data.continuous_token.enable")

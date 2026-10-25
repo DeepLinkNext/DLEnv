@@ -45,7 +45,10 @@ class ContinuousRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_native_proposal_and_feedback_preserve_training_tokens(self):
         await self._assert_continuous_tool_feedback("not_selected")
 
-    async def _assert_continuous_tool_feedback(self, first_name):
+    async def test_native_hermes_tools_preserve_actual_tokens_across_three_turns(self):
+        await self._assert_continuous_tool_feedback("terminal", parser_format="hermes")
+
+    async def _assert_continuous_tool_feedback(self, first_name, parser_format="qwen3_coder"):
         from transformers import AutoTokenizer
         from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
         model = os.environ["UENV_VERL_TOKENIZER"]
@@ -56,6 +59,12 @@ class ContinuousRuntimeTests(unittest.IsolatedAsyncioTestCase):
             f'<tool_call>\n<function={first_name}>\n<parameter=command>pwd</parameter>\n</function>\n</tool_call><|im_end|>',
             '<tool_call>\n<function=terminal>\n<parameter=command>git diff --stat</parameter>\n</function>\n</tool_call><|im_end|>',
             '<tool_call>\n<function=submit_patch>\n<parameter=cwd>/workspace/repo</parameter>\n</function>\n</tool_call><|im_end|>']]
+        if parser_format == "hermes":
+            outputs = [tokenizer.encode("<tool_call>" + json.dumps({"name": name, "arguments": args})
+                       + "</tool_call><|im_end|>", add_special_tokens=False)
+                       for name, args in [(first_name, {"command": "pwd"}),
+                                          ("terminal", {"command": "git diff --stat"}),
+                                          ("submit_patch", {"cwd": "/workspace/repo"})]]
         prompts = []
         async def generate(**kwargs):
             prompts.append(list(kwargs["prompt_ids"]))
@@ -68,7 +77,7 @@ class ContinuousRuntimeTests(unittest.IsolatedAsyncioTestCase):
         sampler = VerlSampler(SimpleNamespace(generate=generate), tokenizer, identity=tokenizer_identity(tokenizer),
             model_id=model, prompt_length=4096, response_length=4096,
             sampling_params={"temperature": 1, "top_p": 1, "logprobs": True},
-            chat_template_kwargs={"enable_thinking": False}, tool_parser_format="qwen3_coder",
+            chat_template_kwargs={"enable_thinking": False}, tool_parser_format=parser_format,
             continuous_token_builder=builder)
         messages = [{"role": "user", "content": "Inspect the repository and submit its patch."}]
         generations = []
