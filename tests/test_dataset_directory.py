@@ -49,6 +49,40 @@ class DatasetDirectoryTests(unittest.TestCase):
                     self.assertEqual(snapshot["manifest"]["dataset_package"], component)
                     self.assertEqual(len(snapshot["execution_index"]["samples"]), count)
 
+    def test_directory_preserves_and_verifies_declared_sample_attachments(self):
+        import shutil
+        from tests.fixtures.manual_examples.scripts.make_swe_demo import create
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            row = create(root / "fixture", "smith")
+            data = root / "data"
+            data.mkdir()
+            shutil.copyfile(root / "fixture/repository.tar", data / "repository.tar")
+            (data / "source.jsonl").write_text(json.dumps(row) + "\n")
+            (data / "dataset.yaml").write_text(json.dumps({
+                "id": "attachment-smith", "splits": [{"split": "train", "files": ["source.jsonl"], "count": 1}],
+                "artifacts": ["repository.tar"],
+            }))
+            release = root / "release"
+            build_release(ROOT / "packages/datasets/swe_smith", release)
+            command = [sys.executable, "-c",
+                "import sys; from uenv.sdk.data_publication import build_dataset_directory; build_dataset_directory(*sys.argv[1:])",
+                str(data), str(release)]
+            output = root / "built"
+            result = subprocess.run(command + [str(output)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sample = json.loads((output / "0/samples.jsonl").read_text().splitlines()[0])
+            self.assertEqual(sample["task"]["input"]["data"]["runtime_assets"], row["runtime_assets"])
+            ref = row["runtime_assets"][0]
+            snapshot = json.loads((output / "0/dataset-release.json").read_bytes())
+            self.assertIn(ref, snapshot["manifest"]["artifacts"])
+            self.assertEqual((output / "0/blobs" / ref["digest"].removeprefix("sha256:")).read_bytes(),
+                             (data / "repository.tar").read_bytes())
+            (data / "repository.tar").write_bytes(b"wrong attachment")
+            failed = subprocess.run(command + [str(root / "mismatched")], capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("Provide the local file for every sample attachment", failed.stderr)
+
     def test_partition_contract_and_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -60,14 +94,19 @@ class DatasetDirectoryTests(unittest.TestCase):
             identity, partitions = read_dataset_directory(root)
             self.assertEqual(identity, "example")
             self.assertEqual(partitions[0].files, (root / "rows.jsonl",))
+            write({**declaration, "artifacts": ["rows.jsonl"]})
+            self.assertEqual(read_dataset_directory(root), (identity, partitions))
             for bad in ({**declaration, "package": "duplicated-authority"},
+                        *({**declaration, "artifacts": value} for value in (
+                            None, "rows.jsonl", [""], [1], ["rows.jsonl", "./rows.jsonl"],
+                            [str(root / "rows.jsonl")], ["../outside.jsonl"], ["missing.jsonl"])),
                         {**declaration, "splits": []},
                         {**declaration, "splits": declaration["splits"] * 2},
                         {**declaration, "splits": [{"split": "all", "files": ["rows.jsonl"]}]},
                         {**declaration, "splits": [{"split": "test", "files": [str(root / "rows.jsonl")]}]},
                         {**declaration, "splits": [{"split": "test", "files": ["rows.jsonl"], "count": True}]}):
                 write(bad)
-                with self.subTest(bad=bad), self.assertRaises((ValueError, ValidationError)):
+                with self.subTest(bad=bad), self.assertRaises((ValueError, ValidationError, OSError)):
                     read_dataset_directory(root)
 
     def test_real_cli_publishes_source_then_data_without_source(self):
@@ -170,6 +209,7 @@ class DatasetDirectoryRegressionTests(unittest.TestCase):
         def existing_python(requirements, *, environment=None):
             yield sys.executable, os.environ.copy()
         hub = Mock()
+        hub.publication_id.side_effect = lambda identity: identity
         def install(*args):
             self.declare([{"split": "test", "files": ["one.jsonl"]}, {"split": "train", "files": ["two.jsonl"]}])
             return self.release, self.component

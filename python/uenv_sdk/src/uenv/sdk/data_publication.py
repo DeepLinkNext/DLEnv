@@ -32,13 +32,29 @@ class DataPartition:
     count: int | None = None
 
 
-def read_dataset_directory(directory):
+def _data_file_paths(root, files):
+    if not isinstance(files, list) or any(not isinstance(p, str) or not p for p in files):
+        raise ValueError("Data files must be a list of relative paths")
+    paths = []
+    for name in files:
+        path = (root / name).resolve(strict=True)
+        if Path(name).is_absolute() or not path.is_relative_to(root) or not path.is_file():
+            raise ValueError("Data source files must be inside the data directory")
+        if path in paths:
+            raise ValueError("Duplicate source file in declaration")
+        paths.append(path)
+    return tuple(paths)
+
+
+def _read_dataset_directory(directory):
     """Read a data declaration; dataset algorithms belong exclusively to the Adapter."""
     from .package_loader import load_yaml
     root = Path(directory).resolve(strict=True)
     declaration = load_yaml(root / "dataset.yaml")
-    if not isinstance(declaration, dict) or set(declaration) != {"id", "splits"}:
-        raise ValueError("dataset.yaml requires exactly id and splits")
+    if (not isinstance(declaration, dict) or not {"id", "splits"} <= set(declaration)
+            or set(declaration) - {"id", "splits", "artifacts"}):
+        raise ValueError("dataset.yaml requires id and splits; artifacts is optional")
+    artifacts = _data_file_paths(root, declaration.get("artifacts", []))
     entries = declaration["splits"]
     if not isinstance(entries, list) or not entries:
         raise ValueError("dataset.yaml splits must be a nonempty list")
@@ -54,21 +70,20 @@ def read_dataset_directory(directory):
             raise ValueError("Duplicate split/subset in dataset.yaml")
         seen.add(key)
         files = entry["files"]
-        if not isinstance(files, list) or not files or any(not isinstance(p, str) or not p for p in files):
+        if not files:
             raise ValueError("Partition files must be a nonempty list of relative paths")
-        paths = []
-        for name in files:
-            path = (root / name).resolve(strict=True)
-            if Path(name).is_absolute() or not path.is_relative_to(root) or not path.is_file():
-                raise ValueError("Data source files must be inside the data directory")
-            if path in paths:
-                raise ValueError("Duplicate source file in partition")
-            paths.append(path)
+        paths = _data_file_paths(root, files)
         count = entry.get("count")
         if count is not None and (type(count) is not int or count <= 0):
             raise ValueError("Partition count must be a positive integer")
-        partitions.append(DataPartition(*key, tuple(paths), count))
-    return declaration["id"], partitions
+        partitions.append(DataPartition(*key, paths, count))
+    return declaration["id"], partitions, artifacts
+
+
+def read_dataset_directory(directory):
+    """Read and validate a declaration, preserving the public partition contract."""
+    identity, partitions, _ = _read_dataset_directory(directory)
+    return identity, partitions
 
 
 def build_dataset_directory(directory, implementation_release, destination, declaration_digest=None, dataset_id=None):
@@ -78,7 +93,7 @@ def build_dataset_directory(directory, implementation_release, destination, decl
     before = _file_digest(root / "dataset.yaml")[0]
     if declaration_digest is not None and before != declaration_digest:
         raise ValueError("Data declaration changed during publication")
-    identity, partitions = read_dataset_directory(root)
+    identity, partitions, artifacts = _read_dataset_directory(root)
     if dataset_id is not None:
         identity = dataset_id
     manifest = json.loads((Path(implementation_release) / "manifest.json").read_bytes())
@@ -101,7 +116,8 @@ def build_dataset_directory(directory, implementation_release, destination, decl
     for index, partition in enumerate(partitions):
         dataset = {"id": identity, "revision": revision, "split": partition.split, "subset": partition.subset}
         snapshot = build_dataset_release(None, dataset, partition.files, output / str(index),
-            implementation_release=implementation_release, artifact_root=root)
+            implementation_release=implementation_release, artifact_root=root,
+            artifact_files=artifacts)
         if partition.count is not None and len(snapshot["execution_index"]["samples"]) != partition.count:
             raise ValueError(f"Incomplete partition {partition.split}/{partition.subset}: expected {partition.count} samples")
     # Detect accidental concurrent edits; never publish data under a stale revision.
