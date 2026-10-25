@@ -4,7 +4,10 @@ Only tools selected in RunSpec.tools are instantiated, inside the task sandbox.
 Imports below publish metadata; they never create a Conversation or executor.
 """
 
+import shlex
 import shutil
+
+from openhands.sdk.tool import ToolExecutor
 
 from openhands.sdk.tool.builtins.finish import (
     FinishTool,
@@ -17,6 +20,7 @@ from openhands.tools.terminal.definition import (
     TerminalAction,
     TOOL_DESCRIPTION as TERMINAL_DESCRIPTION,
 )
+from openhands.tools.terminal.utils.command import escape_bash_special_chars
 from openhands.tools.file_editor.definition import (
     FileEditorTool,
     FileEditorAction,
@@ -86,6 +90,32 @@ think = export_native_tool(
     execution_scope="agent_state",
     side_effect="read_only",
 )
+class LiteralCommandExecutor(ToolExecutor):
+    """Preserve shell text at the pinned 1.15 terminal's escaping boundary.
+
+    TerminalSession doubles unquoted \\; and \\| before writing to its PTY.
+    A single-quoted eval argument survives that transformation unchanged and
+    executes in the same shell, retaining cwd, variables and job control.
+    Input, special keys, timeouts, reset and cleanup remain upstream-owned.
+    """
+
+    def __init__(self, executor):
+        self.executor = executor
+
+    def __call__(self, action, conversation=None):
+        command = action.command.strip()
+        if (command and not action.is_input
+                and not self.executor.session._is_special_key(command)
+                and escape_bash_special_chars(command) != command):
+            encoded = action.model_copy(update={"command": "eval -- " + shlex.quote(command)})
+            result = self.executor(encoded, conversation)
+            return result.model_copy(update={"command": action.command})
+        return self.executor(action, conversation)
+
+    def close(self):
+        return self.executor.close()
+
+
 class PortableTerminalTool(TerminalTool):
     @classmethod
     def create(cls, conv_state, **kwargs):
@@ -94,7 +124,15 @@ class PortableTerminalTool(TerminalTool):
         # Reuse its supported subprocess backend without changing the task PATH.
         if shutil.which("tmux") is None:
             kwargs.setdefault("terminal_type", "subprocess")
-        return TerminalTool.create(conv_state, **kwargs)
+        definitions = TerminalTool.create(conv_state, **kwargs)
+        try:
+            return [definition.model_copy(update={
+                "executor": LiteralCommandExecutor(definition.executor)
+            }) for definition in definitions]
+        except BaseException:
+            for definition in definitions:
+                definition.executor.close()
+            raise
 
 
 terminal = export_native_tool(PortableTerminalTool, TerminalAction, TERMINAL_DESCRIPTION)
