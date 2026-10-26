@@ -427,6 +427,34 @@ assert.ok(
   ).length,
 );
 assert.ok(button(tree, "停止中…").disabled);
+for (const local of [false, true]) {
+  reset();
+  runApi.getTraining = async () => ({...detail, framework:"slime", local_execution:local,
+    job:{...job,state:"FAILED",resources_released:false,stop_requested:true},
+    attempts:[{request:{attempt_id:"attempt-one"},observation:{state:"failed"}}]});
+  tree = render(training.TrainingDetail, {id:"real-training"});
+  await settle();
+  tree = render(training.TrainingDetail, {id:"real-training"});
+  assert.equal(nodes(tree, n => n.type === "Button" && text(n) === "清理所属资源").length, local ? 0 : 1);
+  if (local) {
+    assert.ok(text(tree).includes("本机资源尚未确认释放"));
+    assert.ok(!text(tree).includes("uenv training resume"), "slime must not offer unimplemented checkpoint recovery");
+  }
+}
+reset();
+runApi.getTraining = async () => ({...detail, framework: "slime", local_execution: false,
+  execution_config: {trainer: {slime: {num_rollout: 4}}},
+  job: {...job, state: "SUCCEEDED"}});
+runApi.getTrainingOutput = async (_id, kind) => ({records: kind === "metrics" ? [
+  {step: 3, data: {"rollout/raw_reward": 0.25, "rollout/rewards": 0.0, "train/grad_norm": 2.0}},
+] : [], next_offset: 1, has_more: false});
+tree = render(training.TrainingDetail, {id: "real-training"});
+await settle();
+tree = render(training.TrainingDetail, {id: "real-training"});
+await settle();
+tree = render(training.TrainingDetail, {id: "real-training"});
+assert.equal(nodes(tree, n => n.type === "Metric" && n.props.value === "4 / 4 步").length, 1);
+assert.equal(nodes(tree, n => n.type === "Metric" && n.props.value === "0.2500").length, 1);
 reset();
 let overviewMetricReads = 0,
   checkpointReads = 0;
@@ -570,9 +598,16 @@ assert.ok(!text(tree).includes("配置助手"));
 reset();
 context.capabilities = {platform:true,local_training:true,submissions:true,environment_publication:true};
 tree = render(guide.CommandGuide, {initialPurpose:"training"});
-assert.equal(nodes(tree, n => typeof n.props?.command === "string" && /--execution local --id \S+ --run train.yaml --trainer trainer.yaml --mode sync/.test(n.props.command)).length, 1);
+assert.equal(nodes(tree, n => typeof n.props?.command === "string" && /--execution local --framework verl --id \S+ --run train.yaml --trainer trainer.yaml --mode sync/.test(n.props.command)).length, 1);
 assert.equal(nodes(tree, n => typeof n.props?.command === "string" && n.props.command.includes("managed-client.yaml")).length, 0);
 reset();
+context.capabilities = {training:true,training_frameworks:{slime:["sync"]}};
+tree = render(guide.CommandGuide, {initialPurpose:"training"});
+assert.equal(nodes(tree, n => typeof n.props?.command === "string" && n.props.command.includes("--framework slime")).length, 1);
+assert.equal(nodes(tree, n => n.props?.command?.includes("integrations.slime.configuration")).length, 1);
+assert.equal(nodes(tree, n => n.type === "Tabs")[1].props.value, "slime");
+reset();
+context.capabilities = {platform:true,local_training:true,submissions:true,environment_publication:true};
 for (const [role, label, directory, chapter] of [
   ["dataset", "环境", "my-environment", "custom-dataset"],
   ["agent", "智能体", "my-agent", "custom-agent"],

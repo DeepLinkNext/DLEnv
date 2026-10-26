@@ -107,6 +107,7 @@ for (const name of fs
 const result = {
   examples,
   configs,
+  slime: { sync: yaml("python/uenv_bridge/src/uenv/bridge/integrations/slime/recipes/slime_sync.yaml") },
   verl: {
     sync: yaml("python/uenv_bridge/src/uenv/bridge/integrations/verl/recipes/verl_sync.yaml"),
     async: yaml("python/uenv_bridge/src/uenv/bridge/integrations/verl/recipes/verl_async.yaml"),
