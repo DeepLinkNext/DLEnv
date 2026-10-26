@@ -55,12 +55,34 @@ fn ack() -> Response<pb::Ack> {
 }
 #[tonic::async_trait]
 impl pb::worker_service_server::WorkerService for WorkerGrpc {
+    async fn prepare_resources(
+        &self,
+        request: Request<pb::PreparationRequest>,
+    ) -> std::result::Result<Response<pb::Ack>, Status> {
+        let value =
+            wire::to_json("PreparationRequest", request.get_ref(), &self.schema).map_err(status)?;
+        self.coordinator
+            .prepare_resources(value)
+            .await
+            .map_err(status)?;
+        Ok(ack())
+    }
+    async fn cancel_preparation(
+        &self,
+        request: Request<pb::PreparationCancellation>,
+    ) -> std::result::Result<Response<pb::Ack>, Status> {
+        let value = wire::to_json("PreparationCancellation", request.get_ref(), &self.schema)
+            .map_err(status)?;
+        self.coordinator
+            .cancel_preparation(&value)
+            .map_err(status)?;
+        Ok(ack())
+    }
     async fn abort_dispatch(
         &self,
         request: Request<pb::DispatchRequest>,
     ) -> std::result::Result<Response<pb::Ack>, Status> {
-        let dispatch =
-            wire::to_json("DispatchRequest", request.get_ref(), &self.schema).map_err(status)?;
+        let dispatch = wire::decode_json("DispatchRequest", request.get_ref()).map_err(status)?;
         self.coordinator.abort_dispatch(&dispatch).map_err(status)?;
         Ok(ack())
     }
@@ -85,8 +107,7 @@ impl pb::worker_service_server::WorkerService for WorkerGrpc {
         &self,
         request: Request<pb::DispatchRequest>,
     ) -> std::result::Result<Response<pb::Ack>, Status> {
-        let dispatch =
-            wire::to_json("DispatchRequest", request.get_ref(), &self.schema).map_err(status)?;
+        let dispatch = wire::decode_json("DispatchRequest", request.get_ref()).map_err(status)?;
         self.coordinator.dispatch(dispatch).await.map_err(status)?;
         Ok(ack())
     }
@@ -98,6 +119,17 @@ impl pb::worker_service_server::WorkerService for WorkerGrpc {
             wire::to_json("CancelRequest", request.get_ref(), &self.schema).map_err(status)?;
         self.coordinator
             .cancel_episode(value["episode_id"].as_str().unwrap())
+            .map_err(status)?;
+        Ok(ack())
+    }
+    async fn pause_episode(
+        &self,
+        request: Request<pb::CancelRequest>,
+    ) -> std::result::Result<Response<pb::Ack>, Status> {
+        let value =
+            wire::to_json("CancelRequest", request.get_ref(), &self.schema).map_err(status)?;
+        self.coordinator
+            .pause_episode(value["episode_id"].as_str().unwrap())
             .map_err(status)?;
         Ok(ack())
     }

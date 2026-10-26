@@ -26,7 +26,11 @@ futures = "0.3"
 tokio-stream = { version = "0.1", features = ["net"] }
 sha2 = "0.10"
 
+[features]
+test-support = []
+
 [dev-dependencies]
+uenv-worker = { path = ".", features = ["test-support"] }
 uenv-server = { path = "../uenv-server" }
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"

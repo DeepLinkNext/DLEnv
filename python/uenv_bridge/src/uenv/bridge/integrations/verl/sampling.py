@@ -14,12 +14,25 @@ from uenv.bridge.model_gateway import ContinuationBudgetExhausted
 from ..sampling import tokenizer_identity
 
 
+def training_agent_id(run):
+    """Recognize the supported agent within its published workspace namespace.
+
+    The original versioned component reference is retained for Hub authorization
+    and Worker loading; this only selects the existing training protocol.
+    """
+    identifier = run["agent"]["implementation"]["id"]
+    parts = identifier.split("/")
+    if len(parts) == 4 and parts[0] == "workspaces" and parts[1]:
+        return "/".join(parts[2:])
+    return identifier
+
+
 def validate_run(run):
     if run["purpose"] != "training" or run["model"]["source"] != "real":
         raise ValueError("A real-model training RunSpec is required")
     if not run["training"]["require_token_trace"] or not run["scoring"]["enabled"]:
         raise ValueError("Training requires token traces and dataset scoring")
-    agent = run["agent"]["implementation"]["id"]
+    agent = training_agent_id(run)
     if agent not in {"agents/plain", "agents/openhands"}:
         raise ValueError("VeRL supports PlainAgent or OpenHands")
     if agent == "agents/plain" and run["limits"]["max_generations"] != 1:
@@ -86,7 +99,7 @@ class VerlSampler:
         template_options = deepcopy(self.chat_template_kwargs)
         parser, tools = None, request.get("tools")
         if tools:
-            if self.tool_parser_format != "qwen3_coder":
+            if self.tool_parser_format not in {"qwen3_coder", "hermes"}:
                 raise ValueError("Unsupported VeRL tool parser format: " + str(self.tool_parser_format))
             # Reuse the framework's protocol parser. Worker still binds calls to
             # selected tools and validates arguments; this sampler never executes them.

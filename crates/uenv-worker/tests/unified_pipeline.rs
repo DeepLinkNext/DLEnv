@@ -187,6 +187,7 @@ fn run_episode(with_tools: bool, scope: &str) {
     let result = worker
         .execute(
             &dispatch,
+            &schema,
             |files| {
                 EpisodeSupervisor::new(&schema, &SystemClock, Default::default())
                     .with_spool(&uenv_worker::application::recovery::spool_directory(
@@ -219,6 +220,7 @@ fn run_episode(with_tools: bool, scope: &str) {
         worker
             .execute(
                 &dispatch,
+                &schema,
                 |_| panic!("duplicate dispatch executed"),
                 |_| panic!("duplicate dispatch recovered")
             )

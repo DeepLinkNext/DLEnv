@@ -23,7 +23,7 @@ import time
 
 sys.dont_write_bytecode = True
 from deploy.installer.state import read, atomic, write_json, safe_home, deployment_lock
-from deploy.installer.configuration import configuration_changes
+from deploy.installer.configuration import configuration_changes, migrate_worker_configuration
 from deploy.installer.release import release_directory, validate_release, main as install_program
 from deploy.installer.release_files import file_digest, payload_files
 from deploy.installer.topology import systemd_slice, registry_auth, service_auth
@@ -407,6 +407,16 @@ def build_configuration(home, release, generation, settings, identities):
         payload = source.read_bytes()
         if hashlib.sha256(payload).hexdigest() != hashes[role + ".yaml"]:
             raise ValueError("YAML changed during installation")
+        if role == "worker":
+            migrated = migrate_worker_configuration(configs[role])
+            if migrated != configs[role]:
+                from deploy.installer.content import yaml
+                # Original input remains untouched and the new generation keeps
+                # a private recovery copy beside its converted configuration.
+                atomic(cfg / (source.name + ".before-preparation-migration"), payload)
+                own(cfg / (source.name + ".before-preparation-migration"), identities.get(role, (0, 0)), 0o600)
+                payload = yaml.safe_dump(migrated, sort_keys=False).encode("utf-8")
+                configs[role] = migrated
         atomic(cfg / source.name, payload)
         own(cfg / source.name, identities.get(role, (0, 0)), 0o600)
     connection = settings.get("client")
@@ -471,7 +481,7 @@ def build_configuration(home, release, generation, settings, identities):
 
 
 def probe_configuration(home, release, generation, settings):
-    config = load_configurations(release, settings)[0]["worker"]
+    config = migrate_worker_configuration(load_configurations(release, settings)[0]["worker"])
     def candidate(value):
         # Probe the staged generation before moving the active installation links.
         path = Path(value)
@@ -1545,14 +1555,33 @@ def adopt_worker(home, *, unit, expected, check_only=False):
                 or command[1:3] != ['--config', str(config)] or command[3] != '--delegate-cgroup'):
             raise ValueError("Worker execution does not match the selected installation")
         environment = {}
-        if directives.get('EnvironmentFile'):
-            raise ValueError("Resolve external unit environment files before adoption")
         for value in directives.get('Environment', []):
             for item in shlex.split(value):
                 key, value = item.split('=', 1)
                 if key in environment and environment[key] != value:
                     raise ValueError("Conflicting Worker environment")
                 environment[key] = value
+        environment_hashes = {}
+        for value in directives.get('EnvironmentFile', []):
+            for filename in shlex.split(value):
+                path = Path(filename.removeprefix('-'))
+                if not path.is_absolute():
+                    raise ValueError("Adoption requires absolute environment file paths")
+                path = owned_path(home, str(path.relative_to(home)), 'credentials')
+                info = path.stat()
+                if not path.is_file() or info.st_uid != home.stat().st_uid or info.st_mode & 0o077:
+                    raise ValueError("Worker environment file must be private and owned by the installation owner")
+                environment_hashes[str(path)] = file_digest(path)
+                for line in path.read_text().splitlines():
+                    if not line.strip() or line.lstrip().startswith(('#', ';')):
+                        continue
+                    fields = shlex.split(line)
+                    if len(fields) != 1 or '=' not in fields[0]:
+                        raise ValueError("Adoption requires single-line environment assignments; quote spaces")
+                    key, entry = fields[0].split('=', 1)
+                    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
+                        raise ValueError("Invalid Worker environment file assignment")
+                    environment[key] = entry
         if environment.get('UENV_INSTALL_ROOT') != str(home):
             raise ValueError("Worker installation root differs")
         def process():
@@ -1579,7 +1608,7 @@ def adopt_worker(home, *, unit, expected, check_only=False):
         settings['hub_endpoint'] = values['hub']['endpoint']
         configuration_settings(release, home, settings)
         state = {'format': 1, 'home': str(home), 'settings': settings, 'units': {'worker': unit},
-                 'unit_hashes': {unit: expected['unit_sha256']}, 'configuration_hashes': configuration_hashes(home),
+                 'unit_hashes': {unit: expected['unit_sha256']}, 'configuration_hashes': {**configuration_hashes(home), **environment_hashes},
                  'active': {'release': str(release), 'generation': str(home), 'settings': settings},
                  'owned_releases': [], 'owned_generations': [], 'current_step': 'complete',
                  'worker_prepared': True, 'adoption': {'at': time.time(), 'pid': pid, 'release_sha256': digest}}

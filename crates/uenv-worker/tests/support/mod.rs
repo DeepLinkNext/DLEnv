@@ -1,26 +1,12 @@
 use serde_json::json;
 use std::sync::Arc;
-use uenv_worker::application::{
-    managed_executor::RuntimeSettings,
-    package_installation::{InstalledPackage, VerifiedPackage},
-    prewarm::PrewarmManager,
-};
+use uenv_worker::application::{managed_executor::RuntimeSettings, prewarm::PrewarmManager};
 pub fn preparation() -> Arc<PrewarmManager> {
     let schema = uenv_contracts::ContractSchema::bundled();
     let release: uenv_common::dataset_catalog::DatasetRelease = serde_json::from_str(include_str!(
         "../../../../tests/fixtures/contracts/episodes/gsm8k/dataset_release.json"
     ))
     .unwrap();
-    let package = VerifiedPackage {
-        location: InstalledPackage {
-            component: release.manifest["dataset_package"].clone(),
-            directory: "/unused".into(),
-            native_profiles: std::collections::BTreeSet::from(["native".into()]),
-        },
-        manifest: json!({"provided_tools":[]}),
-        tools: vec![],
-        schemas: vec![],
-    };
     let mut datasets = uenv_common::dataset_catalog::DatasetCatalog::default();
     let mut selection = release.manifest["dataset"].clone();
     selection["process_profiles"] = json!(["native"]);
@@ -40,14 +26,34 @@ pub fn preparation() -> Arc<PrewarmManager> {
     let manager = Arc::new(
         PrewarmManager::new(
             settings,
-            &datasets,
-            &[package],
-            &["backends/process".into()],
+            None,
+            uenv_common::catalog_loader::InstalledCatalog::default(),
+            std::path::Path::new(":memory:"),
         )
         .unwrap(),
     );
+    let plan: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/contracts/episodes/gsm8k/execution_plan.json"
+    ))
+    .unwrap();
+    let mut schema = schema;
+    for entry in std::fs::read_dir(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/contracts/packages/gsm8k/schemas"),
+    )
+    .unwrap()
+    {
+        schema
+            .register_extension(
+                serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap(),
+            )
+            .unwrap();
+    }
     manager
-        .prepare(&std::sync::atomic::AtomicBool::new(false))
+        .seed_fixture(&plan, Arc::new(schema), datasets)
+        .unwrap();
+    manager
+        .verify(&std::sync::atomic::AtomicBool::new(false))
         .unwrap();
     manager
 }

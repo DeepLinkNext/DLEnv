@@ -29,32 +29,160 @@ fn cgroup_counter(contents: &str, name: &str) -> Option<u64> {
     })
 }
 
+/// Whether any cgroup in the attempt subtree recorded a pids limit event.
+/// Kernels mounted without hierarchical pids events (`pids_localevents`)
+/// keep descendant events at the descendant, so the attempt root alone can
+/// read a structural zero; a complete bounded subtree walk covers both
+/// semantics. Returns `None` when the walk is incomplete, so callers must not
+/// treat a partial zero as evidence that no limit event occurred.
+fn pids_subtree_limit_hit(group: &Path) -> Option<bool> {
+    let mut hit = false;
+    let mut complete = true;
+    let mut stack = vec![(group.to_path_buf(), 0_usize)];
+    let mut visited = 0_usize;
+    while let Some((directory, depth)) = stack.pop() {
+        visited += 1;
+        if visited > 256 {
+            complete = false;
+            break;
+        }
+        if let Ok(events) = fs::read_to_string(directory.join("pids.events"))
+            && let Some(max_events) = cgroup_counter(&events, "max")
+        {
+            hit |= max_events > 0;
+        } else {
+            // A partial walk cannot prove that no descendant hit its limit.
+            complete = false;
+        }
+        if depth < 8 {
+            match fs::read_dir(&directory) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) if entry.file_type().is_ok_and(|kind| kind.is_dir()) => {
+                                stack.push((entry.path(), depth + 1));
+                            }
+                            Ok(_) => {}
+                            Err(_) => complete = false,
+                        }
+                    }
+                }
+                Err(_) => complete = false,
+            }
+        } else {
+            match fs::read_dir(&directory) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) if entry.file_type().is_ok_and(|kind| kind.is_dir()) => {
+                                // Do not silently treat children beyond the
+                                // supported depth as an observed zero.
+                                complete = false;
+                            }
+                            Ok(_) => {}
+                            Err(_) => complete = false,
+                        }
+                    }
+                }
+                Err(_) => complete = false,
+            }
+        }
+    }
+    complete.then_some(hit)
+}
+
 fn read_cgroup_resource_sample(group: &Path) -> Option<Value> {
-    let peak = fs::read_to_string(group.join("memory.peak"))
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    let memory_events = fs::read_to_string(group.join("memory.events")).ok()?;
-    let oom_killed = cgroup_counter(&memory_events, "oom_kill")? > 0;
-    let mut sample = json!({"memory_peak_bytes":peak,"oom_killed":oom_killed});
-    if let Ok(cpu_stat) = fs::read_to_string(group.join("cpu.stat"))
-        && let Some(usage) = cgroup_counter(&cpu_stat, "usage_usec")
-    {
-        sample["cpu_usage_usec"] = json!(usage);
+    // Dimensions are read independently: one unreadable file only marks its
+    // own dimension missing/read_error and never discards the others.
+    let mut sample = json!({});
+    match fs::read_to_string(group.join("memory.peak")) {
+        Ok(text) => match text.trim().parse::<u64>() {
+            Ok(peak) => {
+                sample["memory_peak_bytes"] = json!(peak);
+                sample["memory_status"] = json!("observed");
+                if let Ok(events) = fs::read_to_string(group.join("memory.events"))
+                    && let Some(oom_kill) = cgroup_counter(&events, "oom_kill")
+                {
+                    sample["oom_killed"] = json!(oom_kill > 0);
+                }
+            }
+            Err(_) => sample["memory_status"] = json!("read_error"),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            sample["memory_status"] = json!("missing")
+        }
+        Err(_) => sample["memory_status"] = json!("read_error"),
     }
-    if let Ok(pids_peak) = fs::read_to_string(group.join("pids.peak"))
-        && let Ok(pids_peak) = pids_peak.trim().parse::<u64>()
-        && pids_peak > 0
-    {
-        sample["pids_peak"] = json!(pids_peak);
+    match fs::read_to_string(group.join("cpu.stat")) {
+        Ok(cpu_stat) => {
+            if let Some(usage) = cgroup_counter(&cpu_stat, "usage_usec") {
+                sample["cpu_usage_usec"] = json!(usage);
+                sample["cpu_status"] = json!("observed");
+                let nr_throttled = cgroup_counter(&cpu_stat, "nr_throttled");
+                let throttled_usec = cgroup_counter(&cpu_stat, "throttled_usec");
+                if let Some(value) = nr_throttled {
+                    sample["cpu_nr_throttled"] = json!(value);
+                }
+                if let Some(value) = throttled_usec {
+                    sample["cpu_throttled_usec"] = json!(value);
+                }
+                if nr_throttled.is_some() || throttled_usec.is_some() {
+                    sample["cpu_throttled"] =
+                        json!(nr_throttled.unwrap_or(0) > 0 || throttled_usec.unwrap_or(0) > 0);
+                }
+            } else {
+                sample["cpu_status"] = json!("read_error");
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            sample["cpu_status"] = json!("missing")
+        }
+        Err(_) => sample["cpu_status"] = json!("read_error"),
     }
-    if let Ok(pids_events) = fs::read_to_string(group.join("pids.events"))
-        && let Some(max_events) = cgroup_counter(&pids_events, "max")
-    {
-        sample["pids_limit_hit"] = json!(max_events > 0);
+    match fs::read_to_string(group.join("pids.peak")) {
+        Ok(text) => match text.trim().parse::<u64>() {
+            Ok(peak) if peak > 0 => {
+                sample["pids_peak"] = json!(peak);
+                sample["process_status"] = json!("observed");
+            }
+            _ => sample["process_status"] = json!("read_error"),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            sample["process_status"] = json!("missing")
+        }
+        Err(_) => sample["process_status"] = json!("read_error"),
+    }
+    if sample["process_status"] == "observed" {
+        match pids_subtree_limit_hit(group) {
+            Some(hit) => sample["pids_limit_hit"] = json!(hit),
+            None => sample["process_status"] = json!("read_error"),
+        }
     }
     Some(sample)
+}
+
+/// Available unprivileged capacity of the actual local storage filesystem.
+/// Reserved root blocks are intentionally excluded.
+pub fn storage_capacity(path: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let device = fs::metadata(path)
+        .map_err(|_| ControlError::new("STORAGE_CAPACITY_UNAVAILABLE"))?
+        .dev();
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| ControlError::new("INVALID_STORAGE_PATH"))?;
+    // SAFETY: path is NUL terminated; statvfs initializes the C output.
+    let available = unsafe {
+        let mut info: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(path.as_ptr(), &mut info) != 0 {
+            return Err(ControlError::new("STORAGE_CAPACITY_UNAVAILABLE"));
+        }
+        (info.f_bavail as u64).saturating_mul(if info.f_frsize == 0 {
+            info.f_bsize as u64
+        } else {
+            info.f_frsize as u64
+        })
+    };
+    Ok((device, available))
 }
 
 fn statvfs_tmpfs(path: &Path) -> Option<(u64, u64)> {
@@ -87,24 +215,20 @@ fn combine_tmpfs_usage(
     workspace: Option<(u64, u64)>,
     scoring: Option<(u64, u64)>,
 ) -> Option<Value> {
+    // One total budget: the workspace tmpfs is sized by `disk_bytes` and the
+    // scoring tmpfs is mounted with only the workspace's remaining space.
+    // Adding both quotas would double-count the same budget, so the quota
+    // stays the workspace quota while usages add.
     let (workspace_used, workspace_quota) = workspace?;
-    let (used, quota, hit) = match scoring {
-        Some((scoring_used, scoring_quota)) => (
-            workspace_used.saturating_add(scoring_used),
-            workspace_quota.saturating_add(scoring_quota),
-            workspace_used.saturating_add(scoring_used)
-                >= workspace_quota.saturating_add(scoring_quota),
-        ),
-        None => (
-            workspace_used,
-            workspace_quota,
-            workspace_used >= workspace_quota,
-        ),
-    };
-    (quota > 0).then(|| {
+    let scoring_used = scoring.map_or(0, |(used, _)| used);
+    let used = workspace_used.saturating_add(scoring_used);
+    let hit = workspace_used >= workspace_quota
+        || scoring.is_some_and(|(used, quota)| used >= quota)
+        || used >= workspace_quota;
+    (workspace_quota > 0).then(|| {
         json!({
             "disk_used_bytes": used,
-            "disk_quota_bytes": quota,
+            "disk_quota_bytes": workspace_quota,
             "disk_quota_hit": hit,
         })
     })
@@ -178,6 +302,12 @@ pub struct LinuxBackend {
     internet_access: bool,
     scoring_internet_access: bool,
     prepared_images: Vec<crate::images::PreparedImage>,
+    /// tmpfs usage captured at lifecycle boundaries: the workspace when it
+    /// is frozen read-only and the scoring mount just before it is
+    /// unmounted. The final resource sample prefers these over a late
+    /// statvfs that would miss the already-unmounted scoring space.
+    workspace_disk_boundary: Option<(u64, u64)>,
+    scoring_disk_boundary: Option<(u64, u64)>,
 }
 
 pub(crate) fn validate_image_platform(bytes: &[u8], architecture: &str) -> Result<()> {
@@ -344,6 +474,8 @@ impl LinuxBackend {
             internet_access: false,
             scoring_internet_access: false,
             prepared_images: vec![],
+            workspace_disk_boundary: None,
+            scoring_disk_boundary: None,
         })
     }
 
@@ -387,6 +519,8 @@ impl LinuxBackend {
             internet_access: false,
             scoring_internet_access,
             prepared_images: vec![],
+            workspace_disk_boundary: None,
+            scoring_disk_boundary: None,
         })
     }
 
@@ -422,6 +556,41 @@ impl LinuxBackend {
         };
         Ok(json!({"plan_digest":plan["plan_digest"], "driver":driver,
             "cgroup_parent":parent.canonicalize().map_err(io_error)?}))
+    }
+
+    /// Match the durable owner to a configured driver before reclaiming resources.
+    /// Dataset compatibility bindings may change while an old attempt still exists.
+    pub fn recover_configured_attempt(
+        engines: Vec<Engine>,
+        parent: &Path,
+        plan: &Value,
+    ) -> Result<()> {
+        if engines.is_empty() {
+            return Err(ControlError::new("BACKEND_ROLE_DRIVER_UNAVAILABLE"));
+        }
+        let parent = parent.canonicalize().map_err(io_error)?;
+        let marker = parent
+            .join(Self::attempt_name(plan, &parent)?)
+            .join("owner.json");
+        if marker.exists() {
+            let actual: Value = serde_json::from_slice(&fs::read(&marker).map_err(io_error)?)
+                .map_err(|_| ControlError::new("RESOURCE_OWNER_INVALID"))?;
+            for engine in engines {
+                let expected = Self::owner(&engine, plan)?;
+                let legacy = matches!(engine, Engine::Process { .. })
+                    && actual.as_object().is_some_and(|o| o.len() == 2)
+                    && actual["plan_digest"] == expected["plan_digest"]
+                    && actual["cgroup_parent"] == expected["cgroup_parent"];
+                if actual == expected || legacy {
+                    return Self::recover_attempt(engine, &parent, plan);
+                }
+            }
+            return Err(ControlError::new("RESOURCE_OWNER_MISMATCH"));
+        }
+        for engine in engines {
+            Self::recover_attempt(engine, &parent, plan)?;
+        }
+        Ok(())
     }
 
     /// Only the exact, owner-verified attempt may be reclaimed at startup.
@@ -501,6 +670,8 @@ impl LinuxBackend {
             internet_access: false,
             scoring_internet_access: false,
             prepared_images: vec![],
+            workspace_disk_boundary: None,
+            scoring_disk_boundary: None,
         };
         backend.close()
     }
@@ -1120,7 +1291,8 @@ impl LinuxBackend {
         // Retain the inspected immutable identity and spend only this call's
         // existing budget confirming exit, as removal reconciliation does.
         let stopped = run(
-            self.engine_command()?.args(["kill", "--signal", "KILL", &id]),
+            self.engine_command()?
+                .args(["kill", "--signal", "KILL", &id]),
             (remaining() / 2).clamp(1, 30_000),
             OUTPUT_LIMIT,
         );
@@ -1136,17 +1308,21 @@ impl LinuxBackend {
             }
             let state = checked(
                 self.engine_command()?.args([
-                    "container", "inspect", &id, "--format", "{{.State.Running}}",
+                    "container",
+                    "inspect",
+                    &id,
+                    "--format",
+                    "{{.State.Running}}",
                 ]),
                 left.min(5000),
             );
             match state {
                 Ok(output) => match std::str::from_utf8(&output.stdout).ok().map(str::trim) {
                     Some("false") => return Ok(()),
-                    Some("true") => {},
+                    Some("true") => {}
                     _ => return Err(ControlError::new("COMPANION_STOP_FAILED")),
                 },
-                Err(error) if error.code == "PROCESS_TIMEOUT" => {},
+                Err(error) if error.code == "PROCESS_TIMEOUT" => {}
                 Err(error) => return Err(error),
             }
             std::thread::sleep(std::time::Duration::from_millis(remaining().min(100)));
@@ -1387,6 +1563,12 @@ impl LinuxBackend {
 
     /// Close only the grading role; the Scorer and task lifecycle remain owned by the supervisor.
     pub fn close_scoring(&mut self) -> Result<()> {
+        // Boundary sample before unmount: after this call the scoring tmpfs
+        // is gone and a final statvfs could never observe its usage.
+        let scoring_path = self.root.join("scoring");
+        if self.mounted.iter().any(|path| path == &scoring_path) {
+            self.scoring_disk_boundary = statvfs_tmpfs(&scoring_path);
+        }
         if matches!(self.engine, Engine::Docker { .. } | Engine::Podman { .. }) {
             self.cleanup_container_record(&self.role_container_name("sandbox"))?;
         }
@@ -1714,6 +1896,10 @@ impl Backend for LinuxBackend {
             remaining,
         )?;
         self.frozen = true;
+        // Boundary sample: the frozen workspace cannot grow after this
+        // point, so this reading stays valid for the final sample even
+        // though scoring space is only created afterwards.
+        self.workspace_disk_boundary = statvfs_tmpfs(&self.root.join("workspace"));
         Ok(())
     }
 
@@ -1725,30 +1911,52 @@ impl Backend for LinuxBackend {
         Err(ControlError::new("SCORING_HOST_UNAVAILABLE"))
     }
 
+    fn workspace_dir(&self) -> Option<PathBuf> {
+        // Every engine binds this host directory as /workspace; snapshotting
+        // it before close() preserves agent work across a pause or crash.
+        let workspace = self.root.join("workspace");
+        if workspace.is_dir() {
+            Some(workspace)
+        } else {
+            None
+        }
+    }
+
+    fn restore_workspace(&mut self, archive: &[u8]) -> Result<()> {
+        crate::checkpoint::extract_archive(archive, &self.root.join("workspace"))
+    }
+
     fn resource_sample(&self) -> Option<Value> {
         let group = self.cgroup.as_ref()?;
         let mut sample = read_cgroup_resource_sample(group)?;
         let workspace = self.root.join("workspace");
         if !self.mounted.iter().any(|path| path == &workspace) {
+            sample["disk_status"] = json!("missing");
             return Some(sample);
         }
-        let workspace_usage = statvfs_tmpfs(&workspace);
+        // Prefer the lifecycle boundary readings; fall back to a live
+        // statvfs when a boundary was never reached (for example the
+        // attempt failed before freeze).
+        let workspace_usage = self
+            .workspace_disk_boundary
+            .or_else(|| statvfs_tmpfs(&workspace));
         let scoring = self.root.join("scoring");
-        let scoring_mounted = self.mounted.iter().any(|path| path == &scoring);
-        let scoring_usage = if scoring_mounted {
-            let Some(usage) = statvfs_tmpfs(&scoring) else {
-                return Some(sample);
-            };
-            Some(usage)
-        } else {
-            None
-        };
+        let scoring_usage = self.scoring_disk_boundary.or_else(|| {
+            self.mounted
+                .iter()
+                .any(|path| path == &scoring)
+                .then(|| statvfs_tmpfs(&scoring))
+                .flatten()
+        });
         if let Some(disk) = combine_tmpfs_usage(workspace_usage, scoring_usage)
             && let (Some(fields), Some(sample_fields)) = (disk.as_object(), sample.as_object_mut())
         {
             for (key, value) in fields {
                 sample_fields.insert(key.clone(), value.clone());
             }
+            sample["disk_status"] = json!("observed");
+        } else {
+            sample["disk_status"] = json!("read_error");
         }
         Some(sample)
     }
@@ -1914,10 +2122,17 @@ mod resource_sample_tests {
         let full_workspace = combine_tmpfs_usage(Some((4096, 4096)), None).unwrap();
         assert_eq!(full_workspace["disk_quota_hit"], true);
 
-        let with_scoring = combine_tmpfs_usage(Some((4095, 4096)), Some((2048, 2048))).unwrap();
-        assert_eq!(with_scoring["disk_used_bytes"], 6143);
-        assert_eq!(with_scoring["disk_quota_bytes"], 6144);
+        // Scoring consumes the workspace budget's remainder: usages add,
+        // the quota does not. A full scoring mount is a quota hit even
+        // before the summed usage reaches the total budget.
+        let with_scoring = combine_tmpfs_usage(Some((2048, 4096)), Some((1024, 2048))).unwrap();
+        assert_eq!(with_scoring["disk_used_bytes"], 3072);
+        assert_eq!(with_scoring["disk_quota_bytes"], 4096);
         assert_eq!(with_scoring["disk_quota_hit"], false);
+
+        let full_scoring = combine_tmpfs_usage(Some((4095, 4096)), Some((2048, 2048))).unwrap();
+        assert_eq!(full_scoring["disk_quota_bytes"], 4096);
+        assert_eq!(full_scoring["disk_quota_hit"], true);
 
         let full = combine_tmpfs_usage(Some((4096, 4096)), Some((2048, 2048))).unwrap();
         assert_eq!(full["disk_quota_hit"], true);
@@ -1949,6 +2164,7 @@ mod resource_sample_tests {
 
         let sample = read_cgroup_resource_sample(root.path()).unwrap();
         assert_eq!(sample["memory_peak_bytes"], 4096);
+        assert_eq!(sample["memory_status"], "observed");
         assert_eq!(sample["cpu_usage_usec"], 12345);
         assert_eq!(sample["pids_peak"], 7);
         assert_eq!(sample["pids_limit_hit"], true);
@@ -1957,6 +2173,53 @@ mod resource_sample_tests {
         let sample = read_cgroup_resource_sample(root.path()).unwrap();
         assert!(sample.get("pids_peak").is_none());
         assert_eq!(sample["cpu_usage_usec"], 12345);
+    }
+
+    #[test]
+    fn cgroup_sample_reads_cpu_throttling_and_subtree_pids_events() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("cpu.stat"),
+            "usage_usec 100\nnr_throttled 3\nthrottled_usec 450\n",
+        )
+        .unwrap();
+        fs::write(root.path().join("pids.peak"), "5\n").unwrap();
+        // Root events read zero (localevents-style); a descendant recorded
+        // the limit hit and must still be observed.
+        fs::write(root.path().join("pids.events"), "max 0\n").unwrap();
+        let child = root.path().join("roles");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("pids.events"), "max 1\n").unwrap();
+
+        let sample = read_cgroup_resource_sample(root.path()).unwrap();
+        assert_eq!(sample["cpu_nr_throttled"], 3);
+        assert_eq!(sample["cpu_throttled_usec"], 450);
+        assert_eq!(sample["cpu_throttled"], true);
+        assert_eq!(sample["pids_limit_hit"], true);
+        // Memory files are absent: only the memory dimension is missing,
+        // the other dimensions are still reported.
+        assert_eq!(sample["memory_status"], "missing");
+        assert!(sample.get("memory_peak_bytes").is_none());
+        assert_eq!(sample["cpu_status"], "observed");
+        assert_eq!(sample["process_status"], "observed");
+    }
+
+    #[test]
+    fn cgroup_sample_marks_process_dimension_unavailable_when_pids_walk_is_truncated() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("pids.peak"), "5\n").unwrap();
+        let mut current = root.path().to_path_buf();
+        for level in 0..=8 {
+            fs::write(current.join("pids.events"), "max 0\n").unwrap();
+            let child = current.join(format!("child-{level}"));
+            fs::create_dir(&child).unwrap();
+            current = child;
+        }
+        fs::write(current.join("pids.events"), "max 1\n").unwrap();
+
+        let sample = read_cgroup_resource_sample(root.path()).unwrap();
+        assert_eq!(sample["process_status"], "read_error");
+        assert!(sample.get("pids_limit_hit").is_none());
     }
 }
 
@@ -2150,6 +2413,36 @@ mod role_mount_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn recovery_uses_owned_profile_after_dataset_binding_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let groups = tempfile::tempdir().unwrap();
+        let engine = |id: &str| Engine::Process {
+            profile_id: id.into(),
+            rootfs: root.path().join(id),
+            bubblewrap: "/unused".into(),
+            cgroup_parent: groups.path().into(),
+        };
+        let plan = json!({"plan_digest":"sha256:owned-attempt","internet_access":false});
+        let backend = LinuxBackend::for_attempt(engine("old"), root.path(), &plan).unwrap();
+        let session = backend.root.clone();
+        std::mem::forget(backend); // Simulate loss of the owner process before open.
+        assert_eq!(
+            LinuxBackend::recover_configured_attempt(vec![engine("new")], root.path(), &plan)
+                .unwrap_err()
+                .code,
+            "RESOURCE_OWNER_MISMATCH"
+        );
+        assert!(session.exists());
+        LinuxBackend::recover_configured_attempt(
+            vec![engine("new"), engine("old")],
+            root.path(),
+            &plan,
+        )
+        .unwrap();
+        assert!(!session.exists());
     }
 
     #[test]
@@ -2789,22 +3082,42 @@ esac
     }
 }
 
-
 #[cfg(test)]
 mod stop_reconciliation_tests {
     use super::*;
 
     #[test]
     fn stop_confirms_exit_within_the_original_budget_and_keeps_ownership() {
-        for mode in ["delayed-error", "delayed-success", "lost-reply", "already-stopped", "still-running", "foreign", "invalid-state", "slow-inspect"] {
+        for mode in [
+            "delayed-error",
+            "delayed-success",
+            "lost-reply",
+            "already-stopped",
+            "still-running",
+            "foreign",
+            "invalid-state",
+            "slow-inspect",
+        ] {
             let root = tempfile::tempdir().unwrap();
             let executable = root.path().join("engine");
-            let backend = LinuxBackend::new(Engine::Docker {
-                executable: executable.clone(), socket: root.path().join("socket"),
-                isolation: HostIsolation { bubblewrap: "/unused".into(), cgroup_parent: root.path().into() },
-            }, root.path()).unwrap();
+            let backend = LinuxBackend::new(
+                Engine::Docker {
+                    executable: executable.clone(),
+                    socket: root.path().join("socket"),
+                    isolation: HostIsolation {
+                        bubblewrap: "/unused".into(),
+                        cgroup_parent: root.path().into(),
+                    },
+                },
+                root.path(),
+            )
+            .unwrap();
             let id = "a".repeat(64);
-            let owner = if mode == "foreign" { "foreign".to_owned() } else { backend.container_owner().unwrap() };
+            let owner = if mode == "foreign" {
+                "foreign".to_owned()
+            } else {
+                backend.container_owner().unwrap()
+            };
             let record = root.path().join("kill-id");
             let observations = root.path().join("observations");
             let kill = match mode {

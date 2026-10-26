@@ -240,6 +240,43 @@ class TrainingConsumerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity"):
             client.wait(self.batch)
 
+
+    def test_gateway_training_loads_selected_package_schemas_before_consumption(self):
+        from types import SimpleNamespace
+        from jsonschema.exceptions import ValidationError
+        from unittest.mock import patch
+        from uenv.bridge.gateway_training import GatewayTrainingClient
+        extension={"$schema":"https://json-schema.org/draft/2020-12/schema",
+            "$id":"uenv://packages/agents/custom/1.0.0/Config","type":"object",
+            "properties":{"prefix":{"type":"string"}},"required":["prefix"],"additionalProperties":False}
+        run=deepcopy(self.run)
+        run['agent']['config']={'schema_ref':extension['$id'],'data':{'prefix':'custom'}}
+        client=GatewayTrainingClient(SimpleNamespace(management='http://127.0.0.1:1',management_token_file=None),
+            session_id='session',training_id='training')
+        client.registry=self.registry
+        client.submit_run=Mock(return_value={'id':'operation'})
+        client.wait_submission=Mock(return_value=run['run_id'])
+        client.run_spec=Mock(return_value=run)
+        client.observation_plan=Mock(return_value={})
+        client.iter_results=Mock(return_value=iter([self.result]))
+        client.load_trajectory=Mock(return_value=(self.manifest,self.events))
+        package={'id':'datasets/custom','version':'1.0.0','digest':'sha256:'+'a'*64}
+        with patch('uenv.bridge.gateway_hub.GatewayHubClient') as hub_type, patch(
+                'uenv.sdk.component_registry.run_catalog',return_value={'schemas':[extension]}) as catalog:
+            hub=hub_type.return_value;hub.cache=None
+            hub.data.return_value={'dataset_package':package}
+            prepared=client.submit_training(run,[{'task':self.batch['episodes'][0]['task']}])
+            values=list(client.training_results(prepared,tokenizer=self.component))
+            self.assertEqual(values,[(self.result,self.generations)])
+            hub.data.assert_called_once_with(self.identity['dataset'])
+            args=catalog.call_args.args
+            self.assertIs(args[0].hub,hub)
+            self.assertEqual(args[1],{**run,'dataset_package':package})
+            self.assertEqual(args[2:],([],{}))  # No private execution index is delivered.
+            hub.dataset_release.assert_not_called()
+        broken=deepcopy(run);broken['agent']['config']['data']['prefix']=7
+        with self.assertRaises(ValidationError):client.registry.validate('RunSpec',broken)
+
     def test_training_consumption_streams_verified_records(self):
         client = object.__new__(UEnvClient)
         client.registry = self.registry

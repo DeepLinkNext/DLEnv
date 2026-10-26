@@ -18,6 +18,7 @@ use uenv_contracts::ContractSchema;
 use uenv_contracts::ControlError;
 use uenv_contracts::Result;
 use uenv_contracts::string;
+use uenv_contracts::u64_field;
 use uenv_runtime::backends::LinuxBackend;
 use uenv_runtime::ports::*;
 use uenv_runtime::rpc::*;
@@ -57,10 +58,10 @@ pub struct RuntimeSettings {
     pub default_process_profile: Option<String>,
     pub docker: Option<DockerSettings>,
     pub podman: Option<PodmanSettings>,
-    /// Derived from selected, verified package manifests at startup.
+    /// Derived from verified package manifests for this immutable preparation.
     #[serde(skip)]
     pub component_packages: Vec<InstalledPackage>,
-    /// Exact data selections from the deployment, not package-wide profile unions.
+    /// Exact deployment or prepared data bindings, not package-wide profile unions.
     #[serde(skip)]
     pub dataset_selections: Vec<uenv_common::catalog_loader::DatasetSelection>,
     pub model_credentials_file: Option<PathBuf>,
@@ -75,6 +76,7 @@ pub struct ManagedExecutor {
     pub capabilities: BTreeSet<String>,
     pub files: PathBuf,
     pub model_admission: Arc<std::sync::RwLock<Option<Arc<dyn super::ports::WorkerServer>>>>,
+    pub checkpoints: Option<Arc<super::checkpoint::CheckpointStore>>,
 }
 
 fn merge_companion(selected: &mut Option<Value>, service: &Value) -> Result<()> {
@@ -375,8 +377,13 @@ impl Backend for RoleBackend {
                 if let Some(ca) = std::env::var_os("UENV_CA_CERT") {
                     c.env("UENV_CA_CERT", ca);
                 }
-                c.env("UENV_MODEL_CREDENTIALS", selected_model_credentials(
-                    self.settings.model_credentials_file.as_deref(), &task_bootstrap["model"])?);
+                c.env(
+                    "UENV_MODEL_CREDENTIALS",
+                    selected_model_credentials(
+                        self.settings.model_credentials_file.as_deref(),
+                        &task_bootstrap["model"],
+                    )?,
+                );
                 c
             } else {
                 self.backend.role_command(
@@ -506,6 +513,12 @@ impl Backend for RoleBackend {
     fn resource_sample(&self) -> Option<Value> {
         self.backend.resource_sample()
     }
+    fn workspace_dir(&self) -> Option<std::path::PathBuf> {
+        self.backend.workspace_dir()
+    }
+    fn restore_workspace(&mut self, archive: &[u8]) -> Result<()> {
+        self.backend.restore_workspace(archive)
+    }
     fn close(&mut self) -> Result<()> {
         // The backend owns container/cgroup revocation; reap RPC transports
         // afterwards, including when resource cleanup reports an error.
@@ -532,15 +545,17 @@ impl AttemptExecutor for ManagedExecutor {
     fn execute(
         &self,
         dispatch: &Value,
+        snapshot: Option<&super::preparation_snapshot::PreparedSnapshot>,
         files: &mut LocalFileStore,
         cancel: &RpcCancellation,
     ) -> Result<Value> {
+        let snapshot = snapshot.ok_or_else(|| ControlError::new("RESOURCES_NOT_PREPARED"))?;
+        snapshot.admit(&dispatch["plan"])?;
+        let settings = &snapshot.settings;
+        let schema = &snapshot.schema;
         let plan = &dispatch["plan"];
-        let engine = super::runtime_resources::engine(&self.settings, plan)?;
-        let packages = verified_packages(
-            &self.settings.platform_rootfs,
-            &self.settings.component_packages,
-        )?;
+        let engine = super::runtime_resources::engine(settings, plan)?;
+        let packages = verified_packages(&settings.platform_rootfs, &settings.component_packages)?;
         let dataset_package = packages
             .iter()
             .find(|p| p.location.component == plan["dataset_package"])
@@ -586,7 +601,7 @@ impl AttemptExecutor for ManagedExecutor {
                     .find(|t| t["implementation"]["id"] == binding["implementation"]["id"])
                     .unwrap();
                 if let Some(service) = spec.get("companion") {
-                    self.schema.validate("CompanionContainer", service)?;
+                    schema.validate("CompanionContainer", service)?;
                     if matches!(engine, Engine::Process { .. }) {
                         return Err(ControlError::new("COMPANION_BACKEND_UNSUPPORTED"));
                     }
@@ -651,11 +666,11 @@ impl AttemptExecutor for ManagedExecutor {
             Engine::Process { profile_id, .. } => Some(profile_id.clone()),
             _ => None,
         };
-        let backend = LinuxBackend::for_attempt(engine, &self.settings.session_directory, plan)?
-            .with_prepared_images(self.settings.prepared_images.clone());
+        let backend = LinuxBackend::for_attempt(engine, &settings.session_directory, plan)?
+            .with_prepared_images(settings.prepared_images.clone());
         let mut backend = RoleBackend {
             backend,
-            settings: self.settings.clone(),
+            settings: settings.clone(),
             bootstrap,
             slots: roles
                 .iter()
@@ -679,14 +694,50 @@ impl AttemptExecutor for ManagedExecutor {
         let mut model = roles["model"].clone();
         let mut scorer = roles.get("scorer").cloned();
         let mut tools = agent.clone();
-        EpisodeSupervisor::with_cancellation(
-            &self.schema,
+        let spool_root = super::recovery::spool_directory(&self.files)?;
+        if plan.get("checkpoint_resume").is_some() {
+            // A fenced resume starts a fresh trajectory; under a
+            // same-attempt (Worker-local) resume the crashed attempt's
+            // journal occupies the canonical directory and must rotate
+            // aside first. New-attempt resumes have no journal there yet.
+            uenv_runtime::event_spool::EventSpool::archive_existing(&spool_root, plan)?;
+        }
+        let supervisor = EpisodeSupervisor::with_cancellation(
+            schema,
             &SystemClock,
             cancel,
             self.capabilities.clone(),
         )
-        .with_spool(&super::recovery::spool_directory(&self.files)?)
-        .execute(
+        .with_spool(&spool_root);
+        let supervisor = match &self.checkpoints {
+            Some(store) => {
+                let episode_id = string(plan, "episode_id")?;
+                let epoch = super::checkpoint::ledger_epoch(plan)?;
+                if let Some(resume) = plan.get("checkpoint_resume") {
+                    // Fencing: exactly one attempt may resume this
+                    // generation, and a consumed pause request must not
+                    // immediately pause the resumed attempt again.
+                    let generation = u64_field(&resume["manifest"], "generation")?;
+                    if !store.claim_resume(
+                        episode_id,
+                        &epoch,
+                        generation,
+                        u64_field(plan, "attempt_id")?,
+                        SystemClock.unix_time_ms(),
+                    )? {
+                        return Err(ControlError::new("CHECKPOINT_GENERATION_CLAIMED"));
+                    }
+                    store.clear_pause(episode_id)?;
+                }
+                supervisor.with_checkpointing(
+                    store.ledger(episode_id, &epoch),
+                    store.sink(episode_id, &epoch),
+                    epoch,
+                )
+            }
+            None => supervisor,
+        };
+        supervisor.execute(
             dispatch,
             &mut agent,
             &mut environment,
@@ -701,15 +752,55 @@ impl AttemptExecutor for ManagedExecutor {
 
 impl ManagedExecutor {
     pub fn recover(&self, plan: &Value) -> Result<()> {
-        LinuxBackend::recover_attempt(
-            super::runtime_resources::engine(&self.settings, plan)?,
-            &self.settings.session_directory,
-            plan,
-        )
+        let engines = if plan["backend"]["implementation"]["id"] == "backends/process" {
+            self.settings
+                .process_profiles
+                .iter()
+                .map(|(id, profile)| uenv_runtime::backends::Engine::Process {
+                    profile_id: id.clone(),
+                    rootfs: profile.rootfs.clone(),
+                    bubblewrap: profile.bubblewrap.clone(),
+                    cgroup_parent: profile.cgroup_parent.clone(),
+                })
+                .collect()
+        } else {
+            vec![super::runtime_resources::engine(&self.settings, plan)?]
+        };
+        LinuxBackend::recover_configured_attempt(engines, &self.settings.session_directory, plan)
     }
 }
 
 impl RuntimeSettings {
+    /// Derive a task-local binding for a publication without a container runtime.
+    /// The prepared snapshot is exposed only after isolated role probing succeeds.
+    /// Explicit node bindings remain authoritative for specialized environments.
+    pub(crate) fn prepare_dataset_process(
+        &mut self,
+        dataset: &Value,
+        component: &Value,
+        manifest: &Value,
+    ) -> Result<()> {
+        if self.selected_dataset(dataset).is_some() {
+            return Ok(());
+        }
+        if manifest.get("runtime").is_some() {
+            return Err(ControlError::new("NATIVE_PROFILE_NOT_VERIFIED"));
+        }
+        let profile = self.default_process()?.0.to_owned();
+        let mut selected = dataset.clone();
+        selected["process_profiles"] = serde_json::json!([profile]);
+        let selected = serde_json::from_value(selected)
+            .map_err(|_| ControlError::new("INVALID_NATIVE_BINDING"))?;
+        let package = self
+            .component_packages
+            .iter_mut()
+            .find(|package| package.component == *component)
+            .ok_or_else(|| ControlError::new("DATASET_PACKAGE_NOT_INSTALLED"))?;
+        package.native_profiles.insert(profile);
+        self.dataset_selections.push(selected);
+        Ok(())
+    }
+
     pub fn selected_dataset(
         &self,
         dataset: &Value,
@@ -827,7 +918,9 @@ fn selected_model_credentials(path: Option<&Path>, model: &Value) -> Result<Stri
         .map_err(|_| ControlError::new("MODEL_CREDENTIAL_FILE_UNREADABLE"))?;
     let values: Value = serde_json::from_str(&raw)
         .map_err(|_| ControlError::new("MODEL_CREDENTIAL_FILE_INVALID"))?;
-    let credential = values.get(reference).and_then(Value::as_str)
+    let credential = values
+        .get(reference)
+        .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ControlError::new("MODEL_CREDENTIAL_NOT_FOUND"))?;
     Ok(json!({reference: credential}).to_string())
@@ -841,10 +934,22 @@ mod companion_tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("credentials.json");
         std::fs::write(&path, r#"{"one":"first-secret","two":"second-secret"}"#).unwrap();
-        let selected = selected_model_credentials(Some(&path), &json!({"credential_ref":"one"})).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&selected).unwrap(), json!({"one":"first-secret"}));
-        assert_eq!(selected_model_credentials(None, &json!({"credential_ref":""})).unwrap(), "{}");
-        assert_eq!(selected_model_credentials(Some(&path), &json!({"credential_ref":"missing"})).unwrap_err().code, "MODEL_CREDENTIAL_NOT_FOUND");
+        let selected =
+            selected_model_credentials(Some(&path), &json!({"credential_ref":"one"})).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&selected).unwrap(),
+            json!({"one":"first-secret"})
+        );
+        assert_eq!(
+            selected_model_credentials(None, &json!({"credential_ref":""})).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            selected_model_credentials(Some(&path), &json!({"credential_ref":"missing"}))
+                .unwrap_err()
+                .code,
+            "MODEL_CREDENTIAL_NOT_FOUND"
+        );
     }
     #[test]
     fn selected_tools_share_one_exact_service_or_fail_without_replacing_it() {

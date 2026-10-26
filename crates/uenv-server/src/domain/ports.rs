@@ -6,6 +6,11 @@ use uenv_contracts::ContractSchema;
 use uenv_contracts::Result;
 pub type SharedEpisodeRepository = Arc<Mutex<Box<dyn EpisodeRepository>>>;
 pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagementRepository {
+    fn warm_resources(&mut self, request: &Value, now: u64) -> Result<Value>;
+    fn warmup_status(&self, intent: &str) -> Result<Value>;
+    fn prepare_waiting(&mut self, now: u64) -> Result<()>;
+    fn preparation_commands(&self, worker: &str) -> Result<Vec<(Value, bool)>>;
+    fn report_preparation(&mut self, worker: &str, report: &Value, now: u64) -> Result<()>;
     fn storage_identity(&self) -> Result<String>;
     fn retention_snapshot(&self, now: u64) -> Result<crate::domain::retention::RetentionSnapshot>;
     fn result_retention_snapshot(
@@ -50,7 +55,8 @@ pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagement
     fn accept_result(&mut self, report: &Value, schema: &ContractSchema, now: u64) -> Result<()>;
     fn expire_deadlines(&mut self, now: u64) -> Result<usize>;
     fn queued(&self, now: u64, limit: usize) -> Result<Vec<String>>;
-    fn assigned(&self, worker_id: &str) -> Result<Vec<(Value, bool)>>;
+    /// In-flight dispatches for a worker: (dispatch, cancelled, pause_requested).
+    fn assigned(&self, worker_id: &str) -> Result<Vec<(Value, bool, bool)>>;
     fn file_dispatch(&self, worker_id: &str, request: &Value) -> Result<Value>;
     fn grant_attempt_file(&mut self, worker_id: &str, request: &Value) -> Result<()>;
     fn attempt_file_references(
@@ -66,6 +72,16 @@ pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagement
     fn is_report_accepted(&self, report: &Value) -> Result<bool>;
     fn result_events(&self, query: &Value) -> Result<Vec<Value>>;
     fn cancel_episode(&mut self, request: &Value, now: u64) -> Result<()>;
+    fn pause_episode(&mut self, request: &Value, now: u64) -> Result<()>;
+    /// Latest committed checkpoint manifest of a paused episode.
+    fn paused_checkpoint(&self, episode_id: &str) -> Result<Value>;
+    fn resume_episode(
+        &mut self,
+        episode_id: &str,
+        state: &Value,
+        schema: &ContractSchema,
+        now: u64,
+    ) -> Result<()>;
     fn cancel_run(&mut self, run_id: &str, now: u64) -> Result<()>;
     fn run_ids(&self, limit: usize, offset: usize) -> Result<Vec<String>>;
     fn run_status(&self, run_id: &str) -> Result<Value>;
@@ -114,12 +130,7 @@ pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagement
     /// Persist or project an instance state report after exact dispatch/lease
     /// validation. Repositories that have not yet enabled the projection keep
     /// the validation boundary but do not silently accept an unrelated lease.
-    fn report_instance_state(
-        &mut self,
-        worker_id: &str,
-        report: &Value,
-        _now: u64,
-    ) -> Result<()> {
+    fn report_instance_state(&mut self, worker_id: &str, report: &Value, _now: u64) -> Result<()> {
         let dispatch = self
             .active_dispatch(report["episode_id"].as_str().unwrap_or_default())?
             .ok_or_else(|| uenv_contracts::ControlError::new("INSTANCE_DISPATCH_NOT_ACTIVE"))?;
@@ -136,10 +147,19 @@ pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagement
     ) -> Result<()> {
         self.report_instance_state(worker_id, report, now)
     }
-    fn instance_state_projection(&self, _episode_id: &str, _attempt_id: u64) -> Result<Option<Value>> {
+    fn instance_state_projection(
+        &self,
+        _episode_id: &str,
+        _attempt_id: u64,
+    ) -> Result<Option<Value>> {
         Ok(None)
     }
-    fn instance_operation_projection(&self, _episode_id: &str, _attempt_id: u64, _operation_id: &str) -> Result<Option<Value>> {
+    fn instance_operation_projection(
+        &self,
+        _episode_id: &str,
+        _attempt_id: u64,
+        _operation_id: &str,
+    ) -> Result<Option<Value>> {
         Ok(None)
     }
     fn acquire_model_permit(

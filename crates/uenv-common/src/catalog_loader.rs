@@ -112,8 +112,25 @@ impl MetadataSource {
 }
 
 pub fn metadata_request(python: &Path, request: &Value) -> Result<Value> {
-    use std::io::Write;
+    let started = std::time::Instant::now();
+    metadata_request_bounded(python, request, &|| {
+        600_000u64
+            .checked_sub(started.elapsed().as_millis() as u64)
+            .filter(|ms| *ms > 0)
+            .ok_or_else(|| ControlError::new("COMPONENT_METADATA_TIMEOUT"))
+    })
+}
+
+/// The same SDK process boundary with cancellation and a caller-owned deadline.
+/// Drain both pipes concurrently so large publication indexes cannot deadlock.
+pub fn metadata_request_bounded(
+    python: &Path,
+    request: &Value,
+    remaining: &dyn Fn() -> Result<u64>,
+) -> Result<Value> {
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
+    remaining()?;
     let mut child = Command::new(python)
         .args(["-m", "uenv.sdk.component_registry"])
         .stdin(Stdio::piped())
@@ -123,24 +140,73 @@ pub fn metadata_request(python: &Path, request: &Value) -> Result<Value> {
         .map_err(|_| ControlError::new("COMPONENT_METADATA_PROCESS_FAILED"))?;
     let input =
         serde_json::to_vec(request).map_err(|_| ControlError::new("INVALID_METADATA_REQUEST"))?;
-    let write = child.stdin.take().unwrap().write_all(&input);
-    if write.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(ControlError::new("COMPONENT_METADATA_PROCESS_FAILED"));
-    }
-    let output = child
-        .wait_with_output()
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (status, written, output, error) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let mut stdin = stdin;
+            stdin.write_all(&input)
+        });
+        let read = |mut stream: Box<dyn Read + Send>, limit: usize| {
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = stream.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                if bytes.len() <= limit {
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+            }
+            Ok::<_, std::io::Error>(bytes)
+        };
+        let out = scope.spawn(move || read(Box::new(stdout), 64 * 1024 * 1024));
+        let err = scope.spawn(move || read(Box::new(stderr), 65536));
+        let status = loop {
+            match remaining() {
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(error);
+                }
+                Ok(_) => {}
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(ControlError::new("COMPONENT_METADATA_PROCESS_FAILED"));
+                }
+            }
+        };
+        (status, writer.join(), out.join(), err.join())
+    });
+    let status = status?;
+    let output = output
+        .map_err(|_| ControlError::new("COMPONENT_METADATA_PROCESS_FAILED"))?
         .map_err(|_| ControlError::new("COMPONENT_METADATA_PROCESS_FAILED"))?;
-    if !output.status.success() {
-        eprintln!(
-            "Component metadata: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if !status.success() || !matches!(written, Ok(Ok(()))) {
+        if let Ok(value) = serde_json::from_slice::<Value>(&output)
+            && let Some(code) = value["error_code"].as_str()
+            && !code.is_empty()
+            && code.len() <= 128
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(ControlError::new(code));
+        }
+        let _ = error;
         return Err(ControlError::new("COMPONENT_METADATA_UNAVAILABLE"));
     }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|_| ControlError::new("INVALID_COMPONENT_METADATA"))
+    if output.len() > 64 * 1024 * 1024 {
+        return Err(ControlError::new("COMPONENT_METADATA_TOO_LARGE"));
+    }
+    serde_json::from_slice(&output).map_err(|_| ControlError::new("INVALID_COMPONENT_METADATA"))
 }
 
 #[derive(Clone, Default, serde::Serialize, Deserialize)]

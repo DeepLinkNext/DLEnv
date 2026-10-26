@@ -27,6 +27,10 @@ service EpisodeService {
   rpc ReadResultFile(ResultFileRequest) returns (stream FileChunk);
   // 取消一个明确的 episode，不影响同一 run 中的其他 episode。
   rpc CancelEpisode(CancelRequest) returns (Ack);
+  // 请求一个已派发 episode 在下一个安全边界提交检查点并暂停；不等同于取消，暂停后可续跑。
+  rpc PauseEpisode(CancelRequest) returns (Ack);
+  // 把一个已暂停 episode 重新排队，由 Server 生成携带检查点的续跑 attempt；从未暂停的 episode 不得调用。
+  rpc ResumeEpisode(CancelRequest) returns (Ack);
   rpc GetInstanceState(InstanceQuery) returns (InstanceState);
   rpc GetInstanceOperation(InstanceOperationQuery) returns (InstanceOperation);
   rpc InstanceInteraction(InstanceInteractionQuery) returns (InstanceInteractionResponse);
@@ -37,6 +41,7 @@ service EpisodeService {
 // 请求以 x-uenv-worker-id-bin metadata 声明节点 ID，不使用通信令牌或调用方鉴权。
 // 节点 ID 用于匹配注册、派发、文件和结果；不是秘密凭据。
 service ControlPlaneService {
+  rpc ReportPreparation(PreparationReport) returns (Ack);
   // Worker 按原派发租约读取该计划引用的输入文件。
   rpc ReadInputFile(AttemptFileRequest) returns (stream FileChunk);
   // Worker 在 ReportResult 之前上传结果依赖文件；完整校验后才发布文件。
@@ -59,6 +64,8 @@ service ControlPlaneService {
 
 // Server 调用的 Worker 控制面。任务派发、撤回、取消和缩容排空都经过这里。
 service WorkerService {
+  rpc PrepareResources(PreparationRequest) returns (Ack);
+  rpc CancelPreparation(PreparationCancellation) returns (Ack);
   // Server 缩容前要求 Worker 停止接收新任务并等待现有任务结束。
   rpc DrainWorker(WorkerDrainRequest) returns (Ack);
   // Server 撤回一次尚未被 Worker 接管的精确派发；Worker 必须持久化证明处理结果。
@@ -67,6 +74,8 @@ service WorkerService {
   rpc Dispatch(DispatchRequest) returns (Ack);
   // Server 要求 Worker 停止一个已经派发的 episode。
   rpc CancelEpisode(CancelRequest) returns (Ack);
+  // Server 要求 Worker 在下一个安全边界为该 episode 提交检查点并暂停；Worker 以 paused 结果上报后才确认。
+  rpc PauseEpisode(CancelRequest) returns (Ack);
   rpc GetInstanceState(InstanceRequest) returns (InstanceState);
   rpc GetInstanceOperation(InstanceOperationRequest) returns (InstanceOperation);
   rpc ProxyInstanceInteraction(InstanceInteractionRequest) returns (InstanceInteractionResponse);
@@ -169,14 +178,15 @@ message RunQuery {
 }
 message RunStateCount {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：运行进度统计】Server 从同一任务表按调度状态统计，不另存一套计数账\"}";
-  optional string state = 1 [(required) = true, (field_rule) = "{\"enum\":[\"queued\",\"dispatched\",\"cancel_requested\",\"completed\",\"failed\",\"cancelled\",\"timeout\"],\"description\":\"【功能：运行进度统计】Server 读取任务表 state；表示排队、已派发、取消中或终态，不表示 Environment 的业务状态\"}"];
+  optional string state = 1 [(required) = true, (field_rule) = "{\"enum\":[\"queued\",\"dispatched\",\"cancel_requested\",\"pause_requested\",\"paused\",\"resuming\",\"completed\",\"failed\",\"cancelled\",\"timeout\"],\"description\":\"【功能：运行进度统计】Server 读取任务表 state；表示排队、已派发、取消中、暂停中、已暂停、续跑中或终态，不表示 Environment 的业务状态\"}"];
   optional int64 episode_count = 2 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行进度统计】Server 按 state 计算任务数；客户端用于显示当前运行进度\"}"];
 }
 message RunStatus {
   option (message_rule) = "{\"additionalProperties\":false,\"description\":\"【功能：运行状态查询结果】同一数据库读取事务中的运行状态快照；不是轨迹，也不是模型可见内容\"}";
   optional string run_id = 1 [(required) = true, (field_rule) = "{\"minLength\":1,\"maxLength\":256,\"description\":\"【功能：运行状态查询结果】Server 返回被查询的运行标识，供客户端关联\"}"];
   optional bool cancellation_requested = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行状态查询结果】Server 读取持久化的整批取消标志；true 时拒绝该 run 的新批次，已接受批次仍可重传回执\"}"];
-  repeated RunStateCount counts = 3 [(required) = true, (field_rule) = "{\"maxItems\":7,\"description\":\"【功能：运行状态查询结果】Server 返回各已存在状态的任务数量；缺少某状态表示其任务数为零\"}"];
+  repeated RunStateCount counts = 3 [(required) = true, (field_rule) = "{\"maxItems\":10,\"description\":\"【功能：运行状态查询结果】Server 返回各已存在状态的任务数量；缺少某状态表示其任务数为零\"}"];
+  repeated RunPreparationCount preparation_counts = 4 [(field_rule) = "{\"description\": \"【功能：运行环境准备】排队任务的环境依赖状态，与客户端提交阶段区分\"}"];
 }
 
 message RunListRequest {
@@ -226,4 +236,12 @@ message WorkerPage {
   optional int64 ready_workers = 5 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 分页查询】全部节点中当前就绪数\"}"];
   optional int64 missing_heartbeat = 6 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 分页查询】全部节点中尚无心跳数\"}"];
   optional int64 capacity = 7 [(required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 分页查询】全部注册槽位总量，不代表空闲量\"}"];
+}
+
+message RunPreparationCount {
+  option (message_rule) = "{\"additionalProperties\": false, \"description\": \"【功能：运行环境准备】同一事务读取的依赖状态数量，不创建执行 attempt\"}";
+  optional string state = 1 [(required) = true, (field_rule) = "{\"enum\": [\"waiting\", \"preparing\", \"ready\", \"failed\"], \"description\": \"【功能：运行环境准备】等待分配、正在准备、等待执行或准备失败\"}"];
+  optional int64 episode_count = 2 [(required) = true, (field_rule) = "{\"minimum\": 0, \"description\": \"【功能：运行环境准备】对应的排队任务数量\"}"];
+  optional string error_code = 3 [(field_rule) = "{\"minLength\": 1, \"description\": \"【功能：运行环境准备】当前失败原因；不返回节点凭据或路径\"}"];
+  optional int64 failure_count = 4 [(field_rule) = "{\"minimum\": 0, \"description\": \"【功能：运行环境准备】该节点实例已报告的失败次数\"}"];
 }

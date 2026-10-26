@@ -61,7 +61,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let args = if cleanup_episode.is_some() { &args[..args.len() - 2] } else { &args[..] };
+    let args = if cleanup_episode.is_some() {
+        &args[..args.len() - 2]
+    } else {
+        &args[..]
+    };
     let check_config = args.last().is_some_and(|arg| arg == "--check-config");
     let probe = args.last().is_some_and(|arg| arg == "--probe-runtime");
     let health_check = args.last().is_some_and(|arg| arg == "--check-health");
@@ -132,19 +136,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // daemon's database ownership lock. Only terminal, exhausted attempts
         // may be recovered; the live coordinator confirms them to Server.
         // Serialize operator commands separately from the serving Worker.
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false)
-            .read(true).write(true).open(config.database.with_extension("cleanup.lock"))?;
-        lock.try_lock().map_err(|_| "Worker cleanup recovery is already in progress")?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(config.database.with_extension("cleanup.lock"))?;
+        lock.try_lock()
+            .map_err(|_| "Worker cleanup recovery is already in progress")?;
         config.runtime.dataset_selections = config.components.datasets;
         let executor = ManagedExecutor {
-            settings:config.runtime,
-            schema:Arc::new(uenv_contracts::ContractSchema::bundled()),
-            capabilities:config.capabilities, files:config.files,
+            settings: config.runtime,
+            schema: Arc::new(uenv_contracts::ContractSchema::bundled()),
+            capabilities: config.capabilities,
+            files: config.files,
             model_admission: Arc::new(std::sync::RwLock::new(None)),
+            checkpoints: None,
         };
         let mut ledger = WorkerLedger::open(&config.database)?;
         let receipt = uenv_worker::application::recovery::recover_exhausted_cleanup(
-            &mut ledger, &episode_id, |plan| executor.recover(plan),
+            &mut ledger,
+            &episode_id,
+            |plan| executor.recover(plan),
         )?;
         println!("{receipt}");
         return Ok(());
@@ -244,13 +257,17 @@ async fn serve(
             .map_err(|_| "Worker database is already owned by another process")?;
         Some(file)
     };
-    let metadata = uenv_common::catalog_loader::metadata_request(
-        &config.runtime.python,
-        &json!({
-            "operation":"installed", "components":config.components,
-            "rootfs":config.runtime.platform_rootfs, "backend":backend, "hub":config.hub,
-        }),
-    )?;
+    let metadata = if probe {
+        uenv_common::catalog_loader::metadata_request(
+            &config.runtime.python,
+            &json!({
+                "operation":"installed", "components":config.components,
+                "rootfs":config.runtime.platform_rootfs, "backend":backend, "hub":config.hub,
+            }),
+        )?
+    } else {
+        json!({"metadata":backend,"packages":[],"images":[]})
+    };
     let installation: InstalledCatalog = serde_json::from_value(metadata["metadata"].clone())?;
     config.runtime.component_packages = serde_json::from_value(metadata["packages"].clone())?;
     let images: Vec<uenv_runtime::images::PreparedImage> =
@@ -335,44 +352,112 @@ async fn serve(
             return Err("Agent package missing".into());
         }
     }
-    let registration = json!({"worker_id":config.worker_id,"endpoint":config.endpoint,"capacity":config.capacity,"capabilities":config.capabilities,"components":installation.components.iter().map(|c|c.component.clone()).collect::<Vec<_>>(),"resource_capacity":config.resource_capacity,"datasets":datasets.identities()?});
+    // The env-gateway capability is derived from the actual adapter
+    // configuration, never from the free-form deployment capability list:
+    // Server instance placement requires `env_gateway.v1`.
+    let mut advertised_capabilities = config.capabilities.clone();
+    if std::env::var_os("UENV_ENV_GATEWAY_URL").is_some() {
+        advertised_capabilities.insert("env_gateway.v1".to_owned());
+    }
+    let instance_id = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    );
+    let registration = json!({"instance_id":instance_id,"preparation_slots":config.runtime.preparation.concurrency,"worker_id":config.worker_id,"endpoint":config.endpoint,"capacity":config.capacity,"capabilities":advertised_capabilities,"components":installation.components.iter().map(|c|c.component.clone()).collect::<Vec<_>>(),"resource_capacity":config.resource_capacity,"datasets":datasets.identities()?});
     let mut ledger = WorkerLedger::open(&config.database)?;
-    let backends = installation
-        .components
-        .iter()
-        .filter(|c| c.roles.contains("backend"))
-        // Prewarm owns local image backends only.  An EnvGateway component is
-        // registered for PlanResolver/resource-fit matching, but must not be
-        // sent through local image preparation.
-        .filter(|c| c.component["id"] != "backends/env-gateway")
-        .map(|c| c.component["id"].as_str().unwrap().to_owned())
-        .collect::<Vec<_>>();
     let preparation = Arc::new(uenv_worker::application::prewarm::PrewarmManager::new(
         config.runtime.clone(),
-        &datasets,
-        &packages,
-        &backends,
+        config.hub.clone(),
+        backend,
+        &config.database,
     )?);
+    preparation.restore_native_bindings(&ledger.native_bindings()?)?;
+    let checkpoints = uenv_worker::application::checkpoint::CheckpointStore::open(
+        &config.database.with_file_name("checkpoints.db"),
+        &config.files,
+    )?;
     let executor = Arc::new(ManagedExecutor {
         settings: config.runtime,
         schema: schema.clone(),
         capabilities: config.capabilities,
         files: config.files.clone(),
         model_admission: Arc::new(std::sync::RwLock::new(None)),
+        checkpoints: Some(checkpoints.clone()),
     });
+    // Partition interrupted attempts: resumable checkpoints keep their
+    // backend session and are re-executed from the checkpoint after the
+    // coordinator is up; unknown-operation attempts are closed out with an
+    // explicit non-retryable code instead of blindly re-running side effects;
+    // everything else keeps the existing restart recovery.
+    let mut resumable: Vec<(Value, Value)> = Vec::new();
+    let mut blocked: Vec<Value> = Vec::new();
+    let mut remaining: Vec<Value> = Vec::new();
     for dispatch in ledger.unfinished()? {
-        if dispatch["plan"]["execution_kind"] != "instance_interaction" {
-            executor.recover(&dispatch["plan"])?;
+        if dispatch["plan"]["execution_kind"] == "instance_interaction" {
+            remaining.push(dispatch);
+            continue;
         }
+        let episode_id = dispatch["plan"]["episode_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        match checkpoints.resume_candidate(&episode_id) {
+            Ok(Some(candidate))
+                if checkpoints
+                    .unknown_operations(&episode_id, &candidate.epoch)?
+                    .is_empty() =>
+            {
+                resumable.push((
+                    dispatch,
+                    json!({"manifest": candidate.manifest, "state": candidate.state}),
+                ));
+            }
+            Ok(Some(_)) => blocked.push(dispatch),
+            _ => remaining.push(dispatch),
+        }
+    }
+    for dispatch in &remaining {
+        executor.recover(&dispatch["plan"])?;
     }
     let mut files = uenv_common::storage::LocalFileStore::open(&config.files)?;
     use uenv_common::ports::Clock;
+    let now = uenv_common::ports::SystemClock.unix_time_ms();
+    for dispatch in &blocked {
+        let selected_schema = ledger.execution_schema(&dispatch["plan"], &schema)?;
+        let result = uenv_worker::application::recovery::recover_claimed_attempt(
+            &selected_schema,
+            &mut files,
+            &uenv_worker::application::recovery::spool_directory(&config.files)?,
+            dispatch,
+            now,
+            uenv_contracts::ControlError::new("CHECKPOINT_OPERATION_UNKNOWN"),
+            |plan| executor.recover(plan),
+        )?;
+        ledger.finish(&result, &selected_schema)?;
+        eprintln!(
+            "Checkpoint resume blocked for {}: unknown operation state",
+            dispatch["plan"]["episode_id"]
+        );
+    }
+    let skip_episodes: std::collections::BTreeSet<String> = resumable
+        .iter()
+        .map(|(dispatch, _)| {
+            dispatch["plan"]["episode_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
     let recovered = uenv_worker::application::recovery::recover_interrupted(
         &mut ledger,
         &schema,
         &mut files,
         &uenv_worker::application::recovery::spool_directory(&config.files)?,
-        uenv_common::ports::SystemClock.unix_time_ms(),
+        now,
+        &skip_episodes,
         |_| Ok(()),
     )?;
     if recovered > 0 {
@@ -392,13 +477,16 @@ async fn serve(
             return Ok(());
         }
     }
-    let service = Arc::new(WorkerEpisodeService::new(
-        schema.clone(),
-        registration,
-        config.epoch,
-        ledger,
-        config.files.clone(),
-    )?);
+    let service = Arc::new(
+        WorkerEpisodeService::new(
+            schema.clone(),
+            registration,
+            config.epoch,
+            ledger,
+            config.files.clone(),
+        )?
+        .with_checkpoint_store(checkpoints.clone()),
+    );
 
     let (health, health_service) = tonic_health::server::health_reporter();
     let control_plane = Arc::new(ControlPlaneClient::new(
@@ -413,9 +501,19 @@ async fn serve(
     let coordinator = Arc::new(WorkerCoordinator::new(
         service,
         executor.clone(),
-        control_plane,
+        control_plane.clone(),
         preparation.clone(),
     ));
+    // Resume checkpointed attempts interrupted by the previous process. The
+    // Server still holds their original lease; results are fenced by it.
+    for (dispatch, resume) in resumable {
+        let coordinator = coordinator.clone();
+        tokio::spawn(async move {
+            if let Err(error) = coordinator.dispatch_resume(dispatch, resume).await {
+                eprintln!("Checkpoint resume failed: {} {}", error.code, error);
+            }
+        });
+    }
     let rpc = WorkerGrpc::new(coordinator.clone(), schema).with_health(health.clone());
     health
         .set_service_status(
@@ -448,6 +546,42 @@ async fn serve(
             }
         }
     });
+    let startup_manager = preparation.clone();
+    let startup_coordinator = coordinator.clone();
+    let startup_stop = preparation_stop.clone();
+    let startup_components = config.components.clone();
+    let startup_worker = config.worker_id.clone();
+    let startup_instance = instance_id.clone();
+    let startup_task = tokio::spawn(async move {
+        while !startup_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            if startup_coordinator.is_serving().unwrap_or(false) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let stop = startup_stop.clone();
+        let selections = tokio::task::spawn_blocking(move || {
+            startup_manager.startup_selections(&startup_components, &stop)
+        })
+        .await;
+        let selections = match selections {
+            Ok(Ok(items)) => items,
+            _ => {
+                eprintln!("Startup warmup metadata unavailable; task demand remains enabled");
+                return;
+            }
+        };
+        for batch in selections.chunks(128) {
+            let request = json!({"intent_id":format!("startup-{}-{}",startup_instance,&uenv_contracts::digest(&json!(batch)).unwrap()[7..]),"worker_ids":[startup_worker],"selections":batch});
+            while !startup_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                match control_plane.warm_resources(&request).await {
+                    Ok(()) => break,
+                    Err(error) => eprintln!("Startup warmup submission deferred: {}", error.code),
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    });
     let task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         loop {
@@ -461,7 +595,12 @@ async fn serve(
         }
     });
     uenv_common::service_auth::validate()?;
-    if std::env::var_os("UENV_SERVICE_AUTH_FILE").is_some() && config.tls.is_none() && !config.listen.ip().is_loopback() { return Err("SERVICE_AUTH_REQUIRES_TLS".into()); }
+    if std::env::var_os("UENV_SERVICE_AUTH_FILE").is_some()
+        && config.tls.is_none()
+        && !config.listen.ip().is_loopback()
+    {
+        return Err("SERVICE_AUTH_REQUIRES_TLS".into());
+    }
     let mut server = Server::builder();
     if let Some(tls) = config.tls {
         server = server.tls_config(ServerTlsConfig::new().identity(Identity::from_pem(
@@ -479,18 +618,12 @@ async fn serve(
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            if monitor.verify(&stop_preparing).is_err() {
-                if let Err(error) = monitor.prepare(&stop_preparing) {
-                    eprintln!("Resource repair failed: {}", error.code);
-                    if !matches!(
-                        error.code.as_str(),
-                        "IMAGE_PREPARATION_FAILED" | "IMAGE_PREPARATION_TIMEOUT"
-                    ) {
-                        // Fixed-content, Registry, platform and profile failures
-                        // require operator repair. Leave admission withdrawn.
-                        break;
-                    }
-                }
+            if let Err(error) = monitor.verify(&stop_preparing) {
+                eprintln!("Platform readiness: {}", error.code);
+            }
+            if let Err(error) = monitor.maintain_cache() {
+                // Resource pressure does not withdraw unrelated ready work.
+                eprintln!("Preparation cache: {}", error.code);
             }
         }
     });
@@ -500,14 +633,12 @@ async fn serve(
         let mut serving = Box::pin(
             server
                 .add_service(health_service)
-                .add_service(
-                    tonic::service::interceptor::InterceptedService::new(
-                        pb::worker_service_server::WorkerServiceServer::new(rpc)
-                            .max_decoding_message_size(2 * 1024 * 1024)
-                            .max_encoding_message_size(2 * 1024 * 1024),
-                        uenv_common::service_auth::Incoming("worker.dispatch"),
-                    ),
-                )
+                .add_service(tonic::service::interceptor::InterceptedService::new(
+                    pb::worker_service_server::WorkerServiceServer::new(rpc)
+                        .max_decoding_message_size(2 * 1024 * 1024)
+                        .max_encoding_message_size(2 * 1024 * 1024),
+                    uenv_common::service_auth::Incoming("worker.dispatch"),
+                ))
                 .serve_with_shutdown(config.listen, async {
                     termination.await;
                     drain.begin_drain();
@@ -549,6 +680,7 @@ async fn serve(
     };
     preparation_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     preparation_task.await?;
+    startup_task.await?;
     drain.begin_drain();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     if result.is_err() {

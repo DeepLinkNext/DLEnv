@@ -2132,6 +2132,10 @@
         "instance": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/InstanceSpec",
           "description": "【功能：环境实例交互】锁定的 env-gateway 实例约束"
+        },
+        "checkpoint_resume": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/CheckpointResume",
+          "description": "【功能：断点续跑】Server 仅为同一 rollout 的续跑 attempt 填写；Worker 据此恢复已提交检查点并回放已完成操作，从头重跑的新 attempt 禁止填写"
         }
       },
       "required": [
@@ -2146,6 +2150,93 @@
         "internet_access",
         "plan_digest",
         "deadline_at_ms"
+      ]
+    },
+    "CheckpointManifest": {
+      "type": "object",
+      "description": "【功能：断点续跑】Worker 在安全边界提交的检查点清单；对象先写入内容寻址存储并校验摘要，清单提交后才可被恢复引用",
+      "additionalProperties": false,
+      "properties": {
+        "checkpoint_id": {
+          "type": "string",
+          "description": "【功能：断点续跑】检查点稳定身份，由 episode、账本 epoch 与 generation 组成",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "episode_id": {
+          "type": "string",
+          "description": "【功能：断点续跑】检查点所属 episode",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "epoch": {
+          "type": "string",
+          "description": "【功能：断点续跑】操作账本作用域；同一 rollout 的续跑沿用，从头重跑使用新 epoch",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "generation": {
+          "type": "integer",
+          "description": "【功能：断点续跑】检查点代次，从 1 递增；恢复必须先原子认领该 generation，防止双执行者",
+          "minimum": 1
+        },
+        "attempt_id": {
+          "type": "integer",
+          "description": "【功能：断点续跑】写出该检查点的 attempt",
+          "minimum": 1
+        },
+        "state_ref": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
+          "description": "【功能：断点续跑】内容寻址的状态对象引用；恢复前必须按摘要校验完整字节"
+        },
+        "plan_digest": {
+          "type": "string",
+          "description": "【功能：断点续跑】写出检查点时锁定 Plan 的摘要（不含 checkpoint_resume 本身）；恢复时必须一致",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "next_operation_seq": {
+          "type": "integer",
+          "description": "【功能：断点续跑】下一个待执行操作的账本序号；小于该序号的操作均已完成并可回放",
+          "minimum": 0
+        },
+        "created_at_ms": {
+          "type": "integer",
+          "description": "【功能：断点续跑】检查点提交时间 UTC 毫秒",
+          "minimum": 0
+        },
+        "workspace_snapshot_ref": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
+          "description": "【功能：断点续跑】可选的工作区快照对象引用；后端不支持快照时省略，恢复同节点工作区或按后端契约处理"
+        }
+      },
+      "required": [
+        "checkpoint_id",
+        "episode_id",
+        "epoch",
+        "generation",
+        "attempt_id",
+        "state_ref",
+        "plan_digest",
+        "next_operation_seq",
+        "created_at_ms"
+      ]
+    },
+    "CheckpointResume": {
+      "type": "object",
+      "description": "【功能：断点续跑】Server 在续跑 attempt 的 Plan 中携带的已提交检查点；state 为 Worker 写出的状态对象原文，Worker 必须先校验其摘要与 manifest 一致再恢复",
+      "additionalProperties": false,
+      "properties": {
+        "manifest": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/CheckpointManifest",
+          "description": "【功能：断点续跑】待恢复的已提交检查点清单"
+        },
+        "state": {
+          "description": "【功能：断点续跑】检查点状态对象原文（JSON）；至少包含版本、操作游标、用量、当前 observation 与轨迹确认序号，凭据禁止写入"
+        }
+      },
+      "required": [
+        "manifest",
+        "state"
       ]
     },
     "DispatchRequest": {
@@ -2202,6 +2293,7 @@
             "request_spec",
             "hub_prior",
             "online_profile",
+            "online_profile_provisional",
             "platform_default"
           ],
           "description": "【功能：调度资源估值】动态内存估值来源；未采样的 CPU、磁盘和进程维度保留执行资源申请值"
@@ -2287,12 +2379,13 @@
         },
         "execution_status": {
           "type": "string",
-          "description": "【功能：Worker 返回 episode 结果】执行是否完成",
+          "description": "【功能：Worker 返回 episode 结果】执行是否完成；paused 表示已在安全边界提交检查点并可续跑，不是终态",
           "enum": [
             "completed",
             "failed",
             "timeout",
-            "cancelled"
+            "cancelled",
+            "paused"
           ]
         },
         "score": {
@@ -2358,6 +2451,10 @@
             "instance_interaction"
           ],
           "description": "【功能：Worker 返回 episode 结果】结果所属监督模式"
+        },
+        "checkpoint": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/CheckpointManifest",
+          "description": "【功能：断点续跑】execution_status=paused 时必填，指向已提交的最近检查点；Server 保存后用于生成续跑 attempt"
         }
       },
       "required": [
@@ -2372,18 +2469,18 @@
     },
     "ResourceSample": {
       "type": "object",
-      "description": "【功能：Worker 资源遥测】由 attempt 隔离 cgroup 采集的可归因结果样本；Server 仍须验证与锁定执行限制一致",
+      "description": "【功能：Worker 资源遥测】由 attempt 隔离 cgroup 采集的可归因结果样本；每个维度独立可选，缺失不解释为 0，Server 逐维验证并仍须与锁定执行限制一致",
       "additionalProperties": false,
       "properties": {
         "duration_ms": {
           "type": "integer",
           "minimum": 0,
-          "description": "【功能：Worker 资源遥测】从 attempt 启动到终结的毫秒数"
+          "description": "【功能：Worker 资源遥测】从 attempt 启动到终结的毫秒数；缺失时 CPU 平均值不可计算"
         },
         "memory_peak_bytes": {
           "type": "integer",
           "minimum": 1,
-          "description": "【功能：Worker 资源遥测】attempt cgroup v2 memory.peak 字节数"
+          "description": "【功能：Worker 资源遥测】attempt cgroup v2 memory.peak 字节数；内存维度不可读时省略，只隔离内存维度"
         },
         "oom_killed": {
           "type": "boolean",
@@ -2397,32 +2494,82 @@
         "pids_peak": {
           "type": "integer",
           "minimum": 1,
-          "description": "【功能：Worker 资源遥测】attempt cgroup v2 pids.peak；内核不支持时省略"
+          "description": "【功能：Worker 资源遥测】attempt cgroup v2 pids.peak（kernel task/thread 单位）；内核不支持时省略"
         },
         "pids_limit_hit": {
           "type": "boolean",
-          "description": "【功能：Worker 资源遥测】attempt cgroup v2 pids.events 的 max 是否增加；仅作为进程上限失败归因证据"
+          "description": "【功能：Worker 资源遥测】attempt cgroup 根或其子树任一后代 pids.events 的 max 是否大于 0；覆盖 pids_localevents 时后代事件不向父级传播的语义，仅作为进程上限失败归因证据"
         },
         "disk_used_bytes": {
           "type": "integer",
           "minimum": 0,
-          "description": "【功能：Worker 资源遥测】attempt 已挂载 workspace 与可选 scoring tmpfs 的 statvfs 已分配字节数之和；不含宿主目录和容器镜像"
+          "description": "【功能：Worker 资源遥测】attempt workspace 与 scoring tmpfs 在生命周期边界（workspace 冻结、scoring 卸载前）记录的已分配字节数之和；不含宿主目录和容器镜像"
         },
         "disk_quota_bytes": {
           "type": "integer",
           "minimum": 1,
-          "description": "【功能：Worker 资源遥测】attempt 已挂载 workspace 与可选 scoring tmpfs 的 statvfs 容量之和"
+          "description": "【功能：Worker 资源遥测】attempt 的单一总磁盘预算（workspace tmpfs 容量）；scoring 只使用该预算的剩余部分，不再相加为第二份 quota"
         },
         "disk_quota_hit": {
           "type": "boolean",
-          "description": "【功能：Worker 资源遥测】statvfs 显示 attempt 的 workspace 或 scoring tmpfs 已无可分配块；仅作为磁盘配额失败归因证据"
+          "description": "【功能：Worker 资源遥测】workspace 或 scoring tmpfs 已无可分配块，或两者已用之和达到总预算；仅作为磁盘配额失败归因证据"
+        },
+        "cpu_nr_throttled": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 资源遥测】attempt cgroup v2 cpu.stat nr_throttled 累计次数；内核未提供时省略，累计值只证明发生过节流"
+        },
+        "cpu_throttled_usec": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：Worker 资源遥测】attempt cgroup v2 cpu.stat throttled_usec 累计节流时长；内核未提供时省略"
+        },
+        "cpu_throttled": {
+          "type": "boolean",
+          "description": "【功能：Worker 资源遥测】nr_throttled 或 throttled_usec 大于 0；作为 CPU 删失/压力证据，不直接换算峰值需求"
+        },
+        "memory_status": {
+          "type": "string",
+          "enum": [
+            "observed",
+            "missing",
+            "read_error",
+            "unsupported"
+          ],
+          "description": "【功能：Worker 资源遥测】内存维度采样状态；非 observed 时内存数值缺失且不按 0 处理"
+        },
+        "cpu_status": {
+          "type": "string",
+          "enum": [
+            "observed",
+            "missing",
+            "read_error",
+            "unsupported"
+          ],
+          "description": "【功能：Worker 资源遥测】CPU 维度采样状态；与内存维度独立"
+        },
+        "process_status": {
+          "type": "string",
+          "enum": [
+            "observed",
+            "missing",
+            "read_error",
+            "unsupported"
+          ],
+          "description": "【功能：Worker 资源遥测】进程维度采样状态；与内存维度独立"
+        },
+        "disk_status": {
+          "type": "string",
+          "enum": [
+            "observed",
+            "missing",
+            "read_error",
+            "unsupported"
+          ],
+          "description": "【功能：Worker 资源遥测】磁盘维度采样状态；与内存维度独立"
         }
       },
-      "required": [
-        "duration_ms",
-        "memory_peak_bytes",
-        "oom_killed"
-      ]
+      "required": []
     },
     "WorkerRegistration": {
       "type": "object",
@@ -2469,6 +2616,17 @@
             "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedDataset"
           },
           "description": "【功能：固定数据发布与预热】datasets"
+        },
+        "instance_id": {
+          "type": "string",
+          "description": "【功能：动态准备节点身份】instance_id",
+          "minLength": 1
+        },
+        "preparation_slots": {
+          "type": "integer",
+          "description": "【功能：动态准备节点身份】preparation_slots",
+          "minimum": 1,
+          "maximum": 32
         }
       },
       "required": [
@@ -3208,6 +3366,226 @@
         "seen_at_ms",
         "draining",
         "reservations"
+      ]
+    },
+    "NativeProfileBinding": {
+      "type": "object",
+      "description": "【功能：资源准备】显式原生兼容性绑定；消息缺失表示不变更绑定",
+      "additionalProperties": false,
+      "properties": {
+        "profiles": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "【功能：资源准备】已验证的原生配置名称",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "profiles"
+      ]
+    },
+    "ResourceSelection": {
+      "type": "object",
+      "description": "【功能：资源准备】固定内容选择；任务选择完整，管理员预热可只选择一个角色",
+      "additionalProperties": false,
+      "dependentRequired": {
+        "dataset": [
+          "dataset_package"
+        ],
+        "dataset_package": [
+          "dataset"
+        ],
+        "native_binding": [
+          "dataset"
+        ]
+      },
+      "anyOf": [
+        {
+          "required": [
+            "dataset"
+          ]
+        },
+        {
+          "required": [
+            "agent"
+          ]
+        },
+        {
+          "properties": {
+            "tools": {
+              "minItems": 1
+            }
+          }
+        }
+      ],
+      "properties": {
+        "dataset": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedDataset",
+          "description": "【功能：资源准备】dataset"
+        },
+        "dataset_package": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent",
+          "description": "【功能：资源准备】dataset_package"
+        },
+        "agent": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent",
+          "description": "【功能：资源准备】agent"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent"
+          },
+          "description": "【功能：资源准备】tools"
+        },
+        "backend": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResolvedComponent",
+          "description": "【功能：资源准备】backend"
+        },
+        "runtime": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/RuntimeSpec",
+          "description": "【功能：资源准备】runtime"
+        },
+        "native_binding": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/NativeProfileBinding",
+          "description": "【功能：资源准备】管理员确认的数据版本与节点原生运行配置绑定"
+        }
+      },
+      "required": [
+        "tools",
+        "backend"
+      ]
+    },
+    "PreparationRequest": {
+      "type": "object",
+      "description": "【功能：资源准备】Persisted preparation assignment. Acceptance is not resource readiness.",
+      "additionalProperties": false,
+      "properties": {
+        "preparation_id": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "【功能：资源准备】preparation_id"
+        },
+        "worker_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：资源准备】worker_id"
+        },
+        "worker_instance": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：资源准备】worker_instance"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：资源准备】generation"
+        },
+        "selection": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ResourceSelection",
+          "description": "【功能：资源准备】selection"
+        },
+        "deadline_at_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：资源准备】deadline_at_ms"
+        }
+      },
+      "required": [
+        "preparation_id",
+        "worker_id",
+        "worker_instance",
+        "generation",
+        "selection",
+        "deadline_at_ms"
+      ]
+    },
+    "PreparationCancellation": {
+      "type": "object",
+      "description": "【功能：资源准备】Cancel this assignment generation only; other waiters retain their resources.",
+      "additionalProperties": false,
+      "properties": {
+        "preparation_id": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "【功能：资源准备】preparation_id"
+        },
+        "worker_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：资源准备】worker_id"
+        },
+        "worker_instance": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：资源准备】worker_instance"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：资源准备】generation"
+        }
+      },
+      "required": [
+        "preparation_id",
+        "worker_id",
+        "worker_instance",
+        "generation"
+      ]
+    },
+    "PreparationReport": {
+      "type": "object",
+      "description": "【功能：资源准备】Exact preparation outcome fenced by Worker epoch and assignment generation.",
+      "additionalProperties": false,
+      "properties": {
+        "preparation_id": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "【功能：资源准备】preparation_id"
+        },
+        "worker_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：资源准备】worker_id"
+        },
+        "worker_instance": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：资源准备】worker_instance"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：资源准备】generation"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "preparing",
+            "ready",
+            "failed",
+            "cancelled"
+          ],
+          "description": "【功能：资源准备】state"
+        },
+        "error_code": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "【功能：资源准备】error_code"
+        }
+      },
+      "required": [
+        "preparation_id",
+        "worker_id",
+        "worker_instance",
+        "generation",
+        "state"
       ]
     },
     "HubVersionRef": {
@@ -5112,6 +5490,81 @@
         "running_episodes"
       ]
     },
+    "ResourceWarmupRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：管理员预热】沿用任务准备队列，登记和查询有期限的预热意图",
+      "properties": {
+        "intent_id": {
+          "type": "string",
+          "description": "【功能：管理员预热】intent_id",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "worker_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "【功能：管理员预热】worker_ids",
+          "minItems": 1,
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "selections": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/ResourceSelection"
+          },
+          "description": "【功能：管理员预热】selections",
+          "minItems": 1,
+          "maxItems": 128
+        }
+      },
+      "required": [
+        "intent_id",
+        "worker_ids",
+        "selections"
+      ]
+    },
+    "ResourceWarmupQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：管理员预热】沿用任务准备队列，登记和查询有期限的预热意图",
+      "properties": {
+        "intent_id": {
+          "type": "string",
+          "description": "【功能：管理员预热】intent_id",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "intent_id"
+      ]
+    },
+    "ResourceWarmupStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：管理员预热】沿用任务准备队列，登记和查询有期限的预热意图",
+      "properties": {
+        "intent_id": {
+          "type": "string",
+          "description": "【功能：管理员预热】intent_id"
+        },
+        "preparations": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/PreparationReport"
+          },
+          "description": "【功能：管理员预热】preparations"
+        }
+      },
+      "required": [
+        "intent_id",
+        "preparations"
+      ]
+    },
     "CompanionContainer": {
       "type": "object",
       "description": "【功能：工具配套容器】工具包作者声明，Worker 读取并创建同一 attempt 的配套服务；多个已选工具的声明必须一致",
@@ -5951,12 +6404,15 @@
             "queued",
             "dispatched",
             "cancel_requested",
+            "pause_requested",
+            "paused",
+            "resuming",
             "completed",
             "failed",
             "cancelled",
             "timeout"
           ],
-          "description": "【功能：运行进度统计】Server 读取任务表 state；表示排队、已派发、取消中或终态，不表示 Environment 的业务状态"
+          "description": "【功能：运行进度统计】Server 读取任务表 state；表示排队、已派发、取消中、暂停中、已暂停、续跑中或终态，不表示 Environment 的业务状态"
         },
         "episode_count": {
           "type": "integer",
@@ -5989,8 +6445,15 @@
           "items": {
             "$ref": "urn:uenv:vnext:contracts#/$defs/RunStateCount"
           },
-          "maxItems": 7,
+          "maxItems": 10,
           "description": "【功能：运行状态查询结果】Server 返回各已存在状态的任务数量；缺少某状态表示其任务数为零"
+        },
+        "preparation_counts": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/RunPreparationCount"
+          },
+          "description": "【功能：运行环境准备】排队任务的环境依赖状态，与客户端提交阶段区分"
         }
       },
       "required": [
@@ -6228,6 +6691,42 @@
         "capacity"
       ]
     },
+    "RunPreparationCount": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：运行环境准备】同一事务读取的依赖状态数量，不创建执行 attempt",
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": [
+            "waiting",
+            "preparing",
+            "ready",
+            "failed"
+          ],
+          "description": "【功能：运行环境准备】等待分配、正在准备、等待执行或准备失败"
+        },
+        "episode_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行环境准备】对应的排队任务数量"
+        },
+        "error_code": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：运行环境准备】当前失败原因；不返回节点凭据或路径"
+        },
+        "failure_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行环境准备】该节点实例已报告的失败次数"
+        }
+      },
+      "required": [
+        "state",
+        "episode_count"
+      ]
+    },
     "StateEvent": {
       "type": "object",
       "description": "【功能：轨迹生命周期记录】基础生命周期事件",
@@ -6247,6 +6746,10 @@
         "session": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/SessionRef",
           "description": "【功能：轨迹生命周期记录】Worker 在获得运行资源后填写会话身份；后续状态事件和清理据此关联同一资源会话"
+        },
+        "resumed": {
+          "type": "boolean",
+          "description": "【功能：断点续跑标记】本次 attempt 由已提交检查点续跑时为 true；从头执行时缺省"
         }
       },
       "required": [
@@ -6558,12 +7061,13 @@
       "properties": {
         "execution_status": {
           "type": "string",
-          "description": "【功能：轨迹终态记录】终态",
+          "description": "【功能：轨迹终态记录】终态；paused 表示本 attempt 已提交检查点暂停，episode 可由后续 attempt 续跑",
           "enum": [
             "completed",
             "failed",
             "timeout",
-            "cancelled"
+            "cancelled",
+            "paused"
           ]
         },
         "usage": {

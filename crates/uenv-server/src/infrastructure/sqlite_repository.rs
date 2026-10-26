@@ -111,7 +111,47 @@ fn freeze_profile_in(
         params![profile_key, actor, reason, encode(details)?, now],
     )
     .map_err(db_error)?;
+    tx.execute(
+        "INSERT INTO profile_dimension_freezes(profile_key,dimension,frozen,freeze_reason,updated_at_ms) VALUES(?,'memory',1,?,?) ON CONFLICT(profile_key,dimension) DO UPDATE SET frozen=1,freeze_reason=excluded.freeze_reason,updated_at_ms=excluded.updated_at_ms",
+        params![profile_key, reason, now],
+    )
+    .map_err(db_error)?;
     Ok(true)
+}
+
+/// Freeze only one resource dimension. A process/disk contradiction must not
+/// freeze the memory profile or block the memory shadow gate.
+fn freeze_dimension_in(
+    tx: &rusqlite::Transaction<'_>,
+    profile_key: &str,
+    dimension: &str,
+    reason: &str,
+    now: u64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO profile_dimension_freezes(profile_key,dimension,frozen,freeze_reason,updated_at_ms) VALUES(?,?,1,?,?) ON CONFLICT(profile_key,dimension) DO UPDATE SET frozen=1,freeze_reason=excluded.freeze_reason,updated_at_ms=excluded.updated_at_ms",
+        params![profile_key, dimension, reason, now],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
+fn record_dimension_event(
+    tx: &rusqlite::Transaction<'_>,
+    profile_key: &str,
+    episode_id: &str,
+    attempt_id: u64,
+    dimension: &str,
+    disposition: &str,
+    reason: &str,
+    now: u64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO resource_dimension_events(profile_key,episode_id,attempt_id,dimension,disposition,reason,created_at_ms) VALUES(?,?,?,?,?,?,?)",
+        params![profile_key, episode_id, attempt_id, dimension, disposition, reason, now],
+    )
+    .map_err(db_error)?;
+    Ok(())
 }
 
 fn record_cohort_health(
@@ -183,6 +223,11 @@ fn record_memory_sample(
     now: u64,
     invalid_telemetry: bool,
 ) -> Result<()> {
+    // Instance interactions have no dataset/backend workload identity, just as
+    // their placement path does not use dataset resource profiles.
+    if plan["execution_kind"] == "instance_interaction" {
+        return Ok(());
+    }
     let profile_key = crate::domain::resource_estimate::profile_key(plan)?;
     let episode_id = string(result, "episode_id")?;
     let attempt_id = u64_field(result, "attempt_id")?;
@@ -196,11 +241,20 @@ fn record_memory_sample(
     let Some(sample) = result.get("resource_sample") else {
         return Ok(());
     };
-    let peak = u64_field(sample, "memory_peak_bytes")?;
-    let duration = u64_field(sample, "duration_ms")?;
-    let cpu_usage_usec = (duration > 0)
-        .then(|| sample.get("cpu_usage_usec").and_then(Value::as_u64))
-        .flatten();
+    // Every dimension is judged independently: a missing, censored or
+    // contradictory dimension never discards the other dimensions, and a
+    // successful attempt that hit a limit is censored evidence for that
+    // dimension, not an untruncated trusted value.
+    let duration = sample.get("duration_ms").and_then(Value::as_u64);
+    let peak = sample
+        .get("memory_peak_bytes")
+        .and_then(Value::as_u64)
+        .filter(|peak| *peak > 0);
+    let cpu_usage_usec = sample.get("cpu_usage_usec").and_then(Value::as_u64);
+    let cpu_throttled = sample
+        .get("cpu_throttled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let pids_peak = sample
         .get("pids_peak")
         .and_then(Value::as_u64)
@@ -210,10 +264,7 @@ fn record_memory_sample(
         .and_then(Value::as_u64)
         .zip(sample.get("disk_quota_bytes").and_then(Value::as_u64))
         .filter(|(_, quota)| *quota > 0);
-    let disk_pair = reported_disk_pair.filter(|(used, quota)| used <= quota);
-    let disk_used_bytes = disk_pair.map(|(used, _)| used);
-    let disk_quota_bytes = disk_pair.map(|(_, quota)| quota);
-    let disk_quota_hit = disk_pair.is_some()
+    let disk_quota_hit = reported_disk_pair.is_some()
         && sample
             .get("disk_quota_hit")
             .and_then(Value::as_bool)
@@ -229,36 +280,61 @@ fn record_memory_sample(
     let process_limit = plan
         .pointer("/backend/resources/process_limit")
         .and_then(Value::as_u64);
-    let resource_limit = u64_field(
-        plan.pointer("/backend/resources")
-            .ok_or_else(|| ControlError::new("MISSING_EXECUTION_RESOURCES"))?,
-        "memory_bytes",
-    )?;
+    let resource_limit = plan
+        .pointer("/backend/resources/memory_bytes")
+        .and_then(Value::as_u64);
     let completed = result["execution_status"] == "completed";
     let cleanup_completed = result["cleanup_status"] == "completed";
-    let process_peak_exceeds_limit = pids_peak
-        .zip(process_limit)
-        .is_some_and(|(observed, limit)| observed > limit);
-    let disk_sample_exceeds_quota = reported_disk_pair.is_some_and(|(used, quota)| used > quota);
-    let (disposition, reason) = if peak > resource_limit {
-        ("quarantined", "peak_exceeds_execution_limit")
-    } else if completed && oom_killed {
-        ("quarantined", "oom_conflicts_with_success")
-    } else if oom_killed && !completed {
-        ("censored", "oom_kill")
-    } else if process_peak_exceeds_limit {
-        ("quarantined", "pids_peak_exceeds_execution_limit")
-    } else if disk_sample_exceeds_quota {
-        ("quarantined", "disk_usage_exceeds_quota")
-    } else if disk_quota_hit && !completed {
-        ("censored", "disk_quota")
-    } else if pids_limit_hit && !completed {
-        ("censored", "pids_limit")
-    } else if !completed || !cleanup_completed {
+    let incomplete = !completed || !cleanup_completed;
+    let memory_dim = match peak {
+        None => ("missing", "memory_peak_missing"),
+        Some(observed) if resource_limit.is_some_and(|limit| observed > limit) => {
+            ("quarantined", "peak_exceeds_execution_limit")
+        }
+        Some(_) if completed && oom_killed => ("quarantined", "oom_conflicts_with_success"),
+        Some(_) if oom_killed => ("censored", "oom_kill"),
+        Some(_) if incomplete => ("risk_only", "incomplete_attempt"),
+        Some(_) => ("trusted", ""),
+    };
+    let cpu_dim = if cpu_throttled {
+        ("censored", "cpu_throttled")
+    } else if cpu_usage_usec.is_none() || duration.is_none_or(|value| value == 0) {
+        ("missing", "cpu_usage_missing")
+    } else if incomplete {
         ("risk_only", "incomplete_attempt")
     } else {
         ("trusted", "")
     };
+    let process_status_unavailable = sample
+        .get("process_status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status != "observed");
+    let process_dim = match pids_peak {
+        Some(observed) if process_limit.is_some_and(|limit| observed > limit) => {
+            ("quarantined", "pids_peak_exceeds_execution_limit")
+        }
+        _ if process_status_unavailable => ("missing", "process_sample_unavailable"),
+        _ if pids_limit_hit => ("censored", "pids_limit"),
+        None => ("missing", "pids_peak_missing"),
+        Some(_) if incomplete => ("risk_only", "incomplete_attempt"),
+        Some(_) => ("trusted", ""),
+    };
+    let disk_dim = match reported_disk_pair {
+        None => ("missing", "disk_usage_missing"),
+        Some((used, quota)) if used > quota => ("quarantined", "disk_usage_exceeds_quota"),
+        Some(_) if disk_quota_hit => ("censored", "disk_quota"),
+        Some(_) if incomplete => ("risk_only", "incomplete_attempt"),
+        Some(_) => ("trusted", ""),
+    };
+    let dimensions = [
+        ("memory", memory_dim),
+        ("cpu", cpu_dim),
+        ("process", process_dim),
+        ("disk", disk_dim),
+    ];
+    // The legacy whole-sample event keeps carrying the memory dimension,
+    // which is what the memory shadow gate measures.
+    let (disposition, reason) = memory_dim;
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO resource_sample_events(profile_key,episode_id,attempt_id,disposition,reason,memory_peak_bytes,created_at_ms) VALUES(?,?,?,?,?,?,?)",
         params![profile_key, episode_id, attempt_id, disposition, reason, peak, now],
@@ -266,37 +342,84 @@ fn record_memory_sample(
     if inserted == 0 {
         return Ok(());
     }
-    prune_resource_sample_events(tx)?;
-    tx.execute("UPDATE placement_shadow_observations SET actual_memory_peak_bytes=?,actual_disposition=? WHERE episode_id=? AND attempt_id=? AND selected=1", params![peak,disposition,episode_id,attempt_id]).map_err(db_error)?;
-    if disposition == "quarantined" {
-        freeze_profile_in(
+    for (dimension, (dimension_disposition, dimension_reason)) in dimensions {
+        record_dimension_event(
             tx,
             &profile_key,
-            "system",
-            reason,
-            &json!({"episode_id":episode_id,"attempt_id":attempt_id,"disposition":disposition}),
+            &episode_id,
+            attempt_id,
+            dimension,
+            dimension_disposition,
+            dimension_reason,
             now,
         )?;
-        return Ok(());
     }
-    if disposition == "censored" {
-        if reason == "oom_kill" {
-            tx.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,failure_lower_bound_memory_bytes) VALUES(?,0,MAX(1073741824,?),0,1,?,?) ON CONFLICT(profile_key) DO UPDATE SET effective_memory_bytes=MAX(online_profiles.effective_memory_bytes,excluded.effective_memory_bytes),failure_lower_bound_memory_bytes=MAX(online_profiles.failure_lower_bound_memory_bytes,excluded.failure_lower_bound_memory_bytes),version=online_profiles.version+1,updated_at_ms=excluded.updated_at_ms", params![profile_key,peak,now,peak]).map_err(db_error)?;
+    prune_resource_sample_events(tx)?;
+    tx.execute("UPDATE placement_shadow_observations SET actual_memory_peak_bytes=?,actual_disposition=? WHERE episode_id=? AND attempt_id=? AND selected=1", params![peak,disposition,episode_id,attempt_id]).map_err(db_error)?;
+    for (dimension, (dimension_disposition, dimension_reason)) in dimensions {
+        if dimension_disposition != "quarantined" {
+            continue;
         }
-        return Ok(());
+        if dimension == "memory" {
+            freeze_profile_in(
+                tx,
+                &profile_key,
+                "system",
+                dimension_reason,
+                &json!({"episode_id":episode_id,"attempt_id":attempt_id,"disposition":dimension_disposition}),
+                now,
+            )?;
+        } else {
+            freeze_dimension_in(tx, &profile_key, dimension, dimension_reason, now)?;
+        }
     }
-    if disposition != "trusted" {
+    // A truncated (OOM/censored) or incomplete (risk_only) peak is not a
+    // complete observation: it only proves the workload needed at least that
+    // much memory, so it raises the lower bound and nothing else.
+    if matches!(memory_dim.0, "censored" | "risk_only")
+        && let Some(observed) = peak
+    {
+        tx.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,failure_lower_bound_memory_bytes) VALUES(?,0,1073741824,0,1,?,?) ON CONFLICT(profile_key) DO UPDATE SET failure_lower_bound_memory_bytes=MAX(online_profiles.failure_lower_bound_memory_bytes,excluded.failure_lower_bound_memory_bytes),version=online_profiles.version+1,updated_at_ms=excluded.updated_at_ms", params![profile_key,now,observed]).map_err(db_error)?;
+    }
+    // Only a trusted (complete) peak may feed the provisional margin base.
+    if memory_dim.0 == "trusted"
+        && let Some(observed) = peak
+    {
+        tx.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,observed_peak_memory_bytes) VALUES(?,0,1073741824,0,1,?,?) ON CONFLICT(profile_key) DO UPDATE SET observed_peak_memory_bytes=MAX(online_profiles.observed_peak_memory_bytes,excluded.observed_peak_memory_bytes),updated_at_ms=excluded.updated_at_ms", params![profile_key,now,observed]).map_err(db_error)?;
+    }
+    let trusted = |dimension: &str| {
+        dimensions
+            .iter()
+            .any(|(name, (value, _))| *name == dimension && *value == "trusted")
+    };
+    if !dimensions.iter().any(|(_, (value, _))| *value == "trusted") {
         return Ok(());
     }
     let inserted = tx.execute(
-        "INSERT OR IGNORE INTO resource_samples(profile_key,episode_id,attempt_id,memory_peak_bytes,duration_ms,cpu_usage_usec,pids_peak,disk_used_bytes,disk_quota_bytes,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        params![profile_key, episode_id, attempt_id, peak, duration, cpu_usage_usec, pids_peak, disk_used_bytes, disk_quota_bytes, now],
+        "INSERT OR IGNORE INTO resource_samples(profile_key,episode_id,attempt_id,memory_peak_bytes,memory_trusted,duration_ms,cpu_usage_usec,pids_peak,disk_used_bytes,disk_quota_bytes,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        params![
+            profile_key,
+            episode_id,
+            attempt_id,
+            peak.unwrap_or(0),
+            trusted("memory"),
+            duration.unwrap_or(0),
+            trusted("cpu").then_some(cpu_usage_usec).flatten(),
+            trusted("process").then_some(pids_peak).flatten(),
+            trusted("disk")
+                .then_some(reported_disk_pair.map(|(used, _)| used))
+                .flatten(),
+            trusted("disk")
+                .then_some(reported_disk_pair.map(|(_, quota)| quota))
+                .flatten(),
+            now
+        ],
     ).map_err(db_error)?;
     if inserted == 0 {
         return Ok(());
     }
 
-    let mut statement = tx.prepare("SELECT memory_peak_bytes FROM resource_samples WHERE profile_key=? ORDER BY created_at_ms DESC,episode_id DESC,attempt_id DESC LIMIT 1000").map_err(db_error)?;
+    let mut statement = tx.prepare("SELECT memory_peak_bytes FROM resource_samples WHERE profile_key=? AND memory_trusted=1 ORDER BY created_at_ms DESC,episode_id DESC,attempt_id DESC LIMIT 1000").map_err(db_error)?;
     let mut peaks = statement
         .query_map([&profile_key], |row| row.get::<_, u64>(0))
         .map_err(db_error)?
@@ -304,6 +427,9 @@ fn record_memory_sample(
         .map_err(db_error)?;
     peaks.sort_unstable();
     let percentile = |n: usize| {
+        if peaks.is_empty() {
+            return 0;
+        }
         peaks[peaks
             .len()
             .saturating_mul(n)
@@ -380,10 +506,21 @@ fn record_memory_sample(
         .copied()
         .unwrap_or(0);
     let trusted_disk_count = disk_samples.len() as u64;
+    if !trusted("memory") {
+        // Only non-memory dimensions contributed trusted values: refresh
+        // their observation statistics without touching memory estimate
+        // state, trusted count, canary or freeze state.
+        tx.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,p95_cpu_millis,p95_processes,p95_disk_bytes,trusted_cpu_count,trusted_process_count,trusted_disk_count) VALUES(?,0,1073741824,0,1,?,?,?,?,?,?,?) ON CONFLICT(profile_key) DO UPDATE SET updated_at_ms=excluded.updated_at_ms,p95_cpu_millis=excluded.p95_cpu_millis,p95_processes=excluded.p95_processes,p95_disk_bytes=excluded.p95_disk_bytes,trusted_cpu_count=excluded.trusted_cpu_count,trusted_process_count=excluded.trusted_process_count,trusted_disk_count=excluded.trusted_disk_count",
+            params![profile_key,now,p95_cpu_millis,p95_processes,p95_disk_bytes,trusted_cpu_count,trusted_process_count,trusted_disk_count]).map_err(db_error)?;
+        tx.execute("DELETE FROM resource_samples WHERE profile_key=? AND rowid NOT IN (SELECT rowid FROM resource_samples WHERE profile_key=? ORDER BY created_at_ms DESC,episode_id DESC,attempt_id DESC LIMIT 1000)", params![profile_key,profile_key]).map_err(db_error)?;
+        return Ok(());
+    }
     let previous: Option<(u64,u64,u64,u64,bool,u64,Option<u64>,u64)> = tx.query_row(
         "SELECT trusted_count,effective_memory_bytes,version,failure_lower_bound_memory_bytes,frozen,low_windows,canary_target_memory_bytes,canary_remaining FROM online_profiles WHERE profile_key=?",
         [&profile_key], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?))
     ).optional().map_err(db_error)?;
+    // trusted_count is cumulative across the retained window: it must not
+    // shrink when old samples are pruned to the latest 1000 rows.
     let count = previous
         .as_ref()
         .map_or(1, |value| value.0.saturating_add(1));
@@ -408,7 +545,7 @@ fn record_memory_sample(
         canary_remaining = 0;
         effective = effective.max(prior);
     } else if let Some(target) = canary_target {
-        if peak > target {
+        if peak.is_some_and(|observed| observed > target) {
             canary_target = None;
             canary_remaining = 0;
             low_windows = 0;
@@ -468,6 +605,7 @@ fn finish_shadow_observations(
 }
 
 mod management;
+mod preparation;
 mod quota;
 mod result_storage;
 mod retention;
@@ -482,23 +620,30 @@ impl SqliteEpisodeRepository {
     pub fn open(path: &Path, capacity: usize) -> Result<Self> {
         Self::open_with_instance_capacity(path, capacity, capacity)
     }
-    pub fn open_with_instance_capacity(path: &Path, capacity: usize, instance_capacity: usize) -> Result<Self> {
+    pub fn open_with_instance_capacity(
+        path: &Path,
+        capacity: usize,
+        instance_capacity: usize,
+    ) -> Result<Self> {
         let db = open(path)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS input_files(reference TEXT PRIMARY KEY NOT NULL);
           CREATE TABLE IF NOT EXISTS runs(run_id TEXT PRIMARY KEY,spec TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS run_owners(run_id TEXT PRIMARY KEY REFERENCES runs(run_id),principal TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS batches(batch_id TEXT PRIMARY KEY,digest TEXT NOT NULL,receipt TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS episodes(episode_id TEXT PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,run_id TEXT NOT NULL REFERENCES runs(run_id),request TEXT NOT NULL,plan TEXT NOT NULL,state TEXT NOT NULL,lease TEXT,worker_id TEXT,result TEXT);
+          CREATE TABLE IF NOT EXISTS episodes(episode_id TEXT PRIMARY KEY,request_id TEXT UNIQUE NOT NULL,run_id TEXT NOT NULL REFERENCES runs(run_id),request TEXT NOT NULL,plan TEXT NOT NULL,state TEXT NOT NULL,lease TEXT,worker_id TEXT,result TEXT,checkpoint TEXT);
           CREATE TABLE IF NOT EXISTS attempts(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,result TEXT NOT NULL,PRIMARY KEY(episode_id,attempt_id));
-          CREATE TABLE IF NOT EXISTS resource_samples(profile_key TEXT NOT NULL,episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,memory_peak_bytes INTEGER NOT NULL,duration_ms INTEGER NOT NULL,cpu_usage_usec INTEGER,pids_peak INTEGER,disk_used_bytes INTEGER,disk_quota_bytes INTEGER,created_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id));
+          CREATE TABLE IF NOT EXISTS resource_samples(profile_key TEXT NOT NULL,episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,memory_peak_bytes INTEGER NOT NULL,memory_trusted INTEGER NOT NULL DEFAULT 1,duration_ms INTEGER NOT NULL,cpu_usage_usec INTEGER,pids_peak INTEGER,disk_used_bytes INTEGER,disk_quota_bytes INTEGER,created_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id));
+          CREATE TABLE IF NOT EXISTS resource_dimension_events(profile_key TEXT NOT NULL,episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,dimension TEXT NOT NULL,disposition TEXT NOT NULL,reason TEXT NOT NULL,created_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id,dimension));
+          CREATE INDEX IF NOT EXISTS resource_dimension_events_profile ON resource_dimension_events(profile_key,dimension,created_at_ms DESC);
+          CREATE TABLE IF NOT EXISTS profile_dimension_freezes(profile_key TEXT NOT NULL,dimension TEXT NOT NULL,frozen INTEGER NOT NULL DEFAULT 0,freeze_reason TEXT,updated_at_ms INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(profile_key,dimension));
           CREATE INDEX IF NOT EXISTS resource_samples_profile ON resource_samples(profile_key,created_at_ms DESC);
-          CREATE TABLE IF NOT EXISTS online_profiles(profile_key TEXT PRIMARY KEY,trusted_count INTEGER NOT NULL,effective_memory_bytes INTEGER NOT NULL,p95_memory_bytes INTEGER NOT NULL,version INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL,failure_lower_bound_memory_bytes INTEGER NOT NULL DEFAULT 0,frozen INTEGER NOT NULL DEFAULT 0,freeze_reason TEXT,low_windows INTEGER NOT NULL DEFAULT 0,canary_target_memory_bytes INTEGER,canary_remaining INTEGER NOT NULL DEFAULT 0,p95_cpu_millis INTEGER NOT NULL DEFAULT 0,p95_processes INTEGER NOT NULL DEFAULT 0,p95_disk_bytes INTEGER NOT NULL DEFAULT 0,trusted_cpu_count INTEGER NOT NULL DEFAULT 0,trusted_process_count INTEGER NOT NULL DEFAULT 0,trusted_disk_count INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE IF NOT EXISTS online_profiles(profile_key TEXT PRIMARY KEY,trusted_count INTEGER NOT NULL,effective_memory_bytes INTEGER NOT NULL,p95_memory_bytes INTEGER NOT NULL,version INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL,failure_lower_bound_memory_bytes INTEGER NOT NULL DEFAULT 0,frozen INTEGER NOT NULL DEFAULT 0,freeze_reason TEXT,low_windows INTEGER NOT NULL DEFAULT 0,canary_target_memory_bytes INTEGER,canary_remaining INTEGER NOT NULL DEFAULT 0,p95_cpu_millis INTEGER NOT NULL DEFAULT 0,p95_processes INTEGER NOT NULL DEFAULT 0,p95_disk_bytes INTEGER NOT NULL DEFAULT 0,trusted_cpu_count INTEGER NOT NULL DEFAULT 0,trusted_process_count INTEGER NOT NULL DEFAULT 0,trusted_disk_count INTEGER NOT NULL DEFAULT 0,observed_peak_memory_bytes INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS profile_health_events(profile_key TEXT NOT NULL,episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,unhealthy INTEGER NOT NULL CHECK(unhealthy IN (0,1)),created_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id));
           CREATE INDEX IF NOT EXISTS profile_health_events_window ON profile_health_events(profile_key,created_at_ms DESC,episode_id DESC,attempt_id DESC);
           CREATE TABLE IF NOT EXISTS online_profile_audit(id INTEGER PRIMARY KEY AUTOINCREMENT,profile_key TEXT NOT NULL,action TEXT NOT NULL CHECK(action IN ('freeze','thaw')),actor TEXT NOT NULL,reason TEXT NOT NULL,details TEXT NOT NULL,created_at_ms INTEGER NOT NULL);
           CREATE INDEX IF NOT EXISTS online_profile_audit_profile ON online_profile_audit(profile_key,created_at_ms DESC,id DESC);
           CREATE TABLE IF NOT EXISTS resource_sample_events(profile_key TEXT NOT NULL,episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,disposition TEXT NOT NULL,reason TEXT NOT NULL,memory_peak_bytes INTEGER,created_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id));
-          CREATE TABLE IF NOT EXISTS placement_shadow_observations(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,worker_id TEXT NOT NULL,profile_key TEXT NOT NULL,static_fit INTEGER NOT NULL,estimate_fit INTEGER NOT NULL,selected INTEGER NOT NULL DEFAULT 0,static_resources TEXT NOT NULL,estimate_resources TEXT NOT NULL,actual_memory_peak_bytes INTEGER,actual_disposition TEXT,scheduling_us INTEGER NOT NULL DEFAULT 0,created_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id,worker_id));
+          CREATE TABLE IF NOT EXISTS placement_shadow_observations(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,worker_id TEXT NOT NULL,profile_key TEXT NOT NULL,static_fit INTEGER NOT NULL,estimate_fit INTEGER NOT NULL,selected INTEGER NOT NULL DEFAULT 0,static_resources TEXT NOT NULL,estimate_resources TEXT NOT NULL,actual_memory_peak_bytes INTEGER,actual_disposition TEXT,scheduling_us INTEGER NOT NULL DEFAULT 0,static_rejection TEXT,estimate_rejection TEXT,estimate_clamped INTEGER NOT NULL DEFAULT 0,clamp_only INTEGER NOT NULL DEFAULT 0,dominant_dimension TEXT,created_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id,worker_id));
           CREATE INDEX IF NOT EXISTS shadow_scheduling_latency ON placement_shadow_observations(scheduling_us);
           CREATE TABLE IF NOT EXISTS model_permits(request_id TEXT PRIMARY KEY,permit_id TEXT NOT NULL UNIQUE,service_id TEXT NOT NULL,episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,worker_id TEXT NOT NULL,lease_id TEXT NOT NULL,expires_at_ms INTEGER NOT NULL,released_at_ms INTEGER,outcome TEXT);
           CREATE INDEX IF NOT EXISTS model_permits_service_active ON model_permits(service_id,released_at_ms,expires_at_ms);
@@ -535,6 +680,7 @@ impl SqliteEpisodeRepository {
             ("trusted_cpu_count", "INTEGER NOT NULL DEFAULT 0"),
             ("trusted_process_count", "INTEGER NOT NULL DEFAULT 0"),
             ("trusted_disk_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("observed_peak_memory_bytes", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             if !profile_columns.iter().any(|existing| existing == column) {
                 db.execute_batch(&format!(
@@ -563,6 +709,13 @@ impl SqliteEpisodeRepository {
                 .map_err(db_error)?;
             }
         }
+        if !sample_columns
+            .iter()
+            .any(|existing| existing == "memory_trusted")
+        {
+            db.execute_batch("ALTER TABLE resource_samples ADD COLUMN memory_trusted INTEGER NOT NULL DEFAULT 1;")
+                .map_err(db_error)?;
+        }
         let shadow_columns: Vec<String> = db
             .prepare("PRAGMA table_info(placement_shadow_observations)")
             .map_err(db_error)?
@@ -575,6 +728,31 @@ impl SqliteEpisodeRepository {
             .any(|column| column == "scheduling_us")
         {
             db.execute_batch("ALTER TABLE placement_shadow_observations ADD COLUMN scheduling_us INTEGER NOT NULL DEFAULT 0;")
+                .map_err(db_error)?;
+        }
+        for (column, definition) in [
+            ("static_rejection", "TEXT"),
+            ("estimate_rejection", "TEXT"),
+            ("estimate_clamped", "INTEGER NOT NULL DEFAULT 0"),
+            ("clamp_only", "INTEGER NOT NULL DEFAULT 0"),
+            ("dominant_dimension", "TEXT"),
+        ] {
+            if !shadow_columns.iter().any(|existing| existing == column) {
+                db.execute_batch(&format!(
+                    "ALTER TABLE placement_shadow_observations ADD COLUMN {column} {definition};"
+                ))
+                .map_err(db_error)?;
+            }
+        }
+        let episode_columns: Vec<String> = db
+            .prepare("PRAGMA table_info(episodes)")
+            .map_err(db_error)?
+            .query_map([], |row| row.get(1))
+            .map_err(db_error)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(db_error)?;
+        if !episode_columns.iter().any(|column| column == "checkpoint") {
+            db.execute_batch("ALTER TABLE episodes ADD COLUMN checkpoint TEXT;")
                 .map_err(db_error)?;
         }
         db.execute_batch("CREATE TABLE IF NOT EXISTS workers(worker_id TEXT PRIMARY KEY,registration TEXT NOT NULL,heartbeat TEXT,seen_at_ms INTEGER NOT NULL DEFAULT 0);
@@ -654,8 +832,13 @@ impl SqliteEpisodeRepository {
             [uuid::Uuid::new_v4().to_string()]).map_err(db_error)?;
         management::initialize(&db)?;
         quota::initialize(&db)?;
+        preparation::initialize(&db)?;
         result_storage::initialize(&db)?;
-        Ok(Self { db, capacity, instance_capacity })
+        Ok(Self {
+            db,
+            capacity,
+            instance_capacity,
+        })
     }
 }
 impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
@@ -681,32 +864,38 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
-        let previous: Option<(u64, Option<String>)> = tx
+        let previous: Option<(u64, Option<String>, bool)> = tx
             .query_row(
-                "SELECT version,freeze_reason FROM online_profiles WHERE profile_key=? AND frozen=1",
+                "SELECT version,freeze_reason,frozen FROM online_profiles WHERE profile_key=?",
                 [profile_key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(db_error)?;
-        let Some((version, freeze_reason)) = previous else {
-            let exists: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM online_profiles WHERE profile_key=?)",
-                    [profile_key],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)?;
-            return Err(ControlError::new(if exists {
-                "PROFILE_NOT_FROZEN"
-            } else {
-                "PROFILE_NOT_FOUND"
-            }));
+        let dimension_frozen: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM profile_dimension_freezes WHERE profile_key=? AND frozen=1)",
+                [profile_key],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        let Some((version, freeze_reason, memory_frozen)) = previous else {
+            return Err(ControlError::new("PROFILE_NOT_FOUND"));
         };
+        if !memory_frozen && !dimension_frozen {
+            return Err(ControlError::new("PROFILE_NOT_FROZEN"));
+        }
         let new_version = version.saturating_add(1);
         tx.execute(
-            "UPDATE online_profiles SET frozen=0,freeze_reason=NULL,low_windows=0,canary_target_memory_bytes=NULL,canary_remaining=0,version=?,updated_at_ms=? WHERE profile_key=? AND frozen=1",
+            "UPDATE online_profiles SET frozen=0,freeze_reason=NULL,low_windows=0,canary_target_memory_bytes=NULL,canary_remaining=0,version=?,updated_at_ms=? WHERE profile_key=?",
             params![new_version, now, profile_key],
+        )
+        .map_err(db_error)?;
+        // Thaw clears every dimension freeze for the profile, not only the
+        // memory freeze mirrored in online_profiles.
+        tx.execute(
+            "UPDATE profile_dimension_freezes SET frozen=0,freeze_reason=NULL,updated_at_ms=? WHERE profile_key=?",
+            params![now, profile_key],
         )
         .map_err(db_error)?;
         tx.execute(
@@ -718,6 +907,21 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         Ok(new_version)
     }
 
+    fn warm_resources(&mut self, request: &Value, now: u64) -> Result<Value> {
+        preparation::warm(&mut self.db, request, now)
+    }
+    fn warmup_status(&self, intent: &str) -> Result<Value> {
+        preparation::warmup_status(&self.db, intent)
+    }
+    fn prepare_waiting(&mut self, now: u64) -> Result<()> {
+        preparation::assign(&mut self.db, now)
+    }
+    fn preparation_commands(&self, worker: &str) -> Result<Vec<(Value, bool)>> {
+        preparation::commands(&self.db, worker)
+    }
+    fn report_preparation(&mut self, worker: &str, report: &Value, now: u64) -> Result<()> {
+        preparation::report(&self.db, worker, report, now)
+    }
     fn storage_identity(&self) -> Result<String> {
         self.db
             .query_row(
@@ -894,17 +1098,18 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             }
         }
         let queued: usize = self.db.query_row(
-            "SELECT count(*) FROM episodes WHERE state IN ('queued','dispatched','cancel_requested')",
+            "SELECT count(*) FROM episodes WHERE state IN ('queued','dispatched','cancel_requested','pause_requested','resuming')",
             [], |r| r.get(0),
         ).map_err(db_error)?;
         let added = uenv_contracts::array(batch, "episodes")?
             .len()
             .saturating_sub(plans.len());
-        let queue_limit = if run.get("execution_kind").and_then(Value::as_str) == Some("instance_interaction") {
-            self.capacity.min(self.instance_capacity)
-        } else {
-            self.capacity
-        };
+        let queue_limit =
+            if run.get("execution_kind").and_then(Value::as_str) == Some("instance_interaction") {
+                self.capacity.min(self.instance_capacity)
+            } else {
+                self.capacity
+            };
         if queued.saturating_add(added) > queue_limit {
             return Err(ControlError::retryable("QUEUE_CAPACITY_EXCEEDED"));
         }
@@ -959,7 +1164,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         }
         validate_batch_submission(batch, old_spec.as_ref(), schema)?;
         management::validate_submission(&tx, batch)?;
-        let queued:usize=tx.query_row("SELECT count(*) FROM episodes WHERE state IN ('queued','dispatched','cancel_requested')",[],|r|r.get(0)).map_err(db_error)?;
+        let queued:usize=tx.query_row("SELECT count(*) FROM episodes WHERE state IN ('queued','dispatched','cancel_requested','pause_requested','resuming')",[],|r|r.get(0)).map_err(db_error)?;
         let episodes = uenv_contracts::array(batch, "episodes")?;
         let mut added = 0;
         if old.is_none() {
@@ -987,7 +1192,9 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
                 }
             } else {
                 added += 1;
-                let queue_limit = if run.get("execution_kind").and_then(Value::as_str) == Some("instance_interaction") {
+                let queue_limit = if run.get("execution_kind").and_then(Value::as_str)
+                    == Some("instance_interaction")
+                {
                     self.capacity.min(self.instance_capacity)
                 } else {
                     self.capacity
@@ -1087,7 +1294,18 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         {
             return Ok(false);
         }
-        if old.is_some() {
+        let same_platform = old.as_ref().is_some_and(|raw| {
+            let mut previous = decode(raw.clone()).unwrap_or(Value::Null);
+            let mut current = worker.clone();
+            if let Some(value) = previous.as_object_mut() {
+                value.remove("instance_id");
+            }
+            if let Some(value) = current.as_object_mut() {
+                value.remove("instance_id");
+            }
+            previous == current
+        });
+        if old.is_some() && !same_platform {
             let active: u64 = tx
                 .query_row(
                     "SELECT count(*) FROM dispatches WHERE worker_id=? AND released_at_ms IS NULL",
@@ -1174,7 +1392,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         worker_snapshots_in(&self.db)
     }
     fn next_scheduling_wakeup(&self, now: u64) -> Result<Option<u64>> {
-        self.db.query_row("SELECT MIN(CASE WHEN r.not_before_ms>? THEN MIN(r.not_before_ms,json_extract(e.plan,'$.deadline_at_ms')) ELSE json_extract(e.plan,'$.deadline_at_ms') END) FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE e.state IN ('queued','dispatched','cancel_requested')",[now],|r|r.get(0)).map_err(db_error)
+        self.db.query_row("SELECT MIN(CASE WHEN r.not_before_ms>? THEN MIN(r.not_before_ms,json_extract(e.plan,'$.deadline_at_ms')) ELSE json_extract(e.plan,'$.deadline_at_ms') END) FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE e.state IN ('queued','dispatched','cancel_requested','pause_requested','resuming')",[now],|r|r.get(0)).map_err(db_error)
     }
     fn reserve_waiting(
         &mut self,
@@ -1192,7 +1410,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let ids: Vec<String> = {
-            let mut q = tx.prepare("SELECT episode_id FROM (SELECT e.episode_id,e.rowid AS sequence,ROW_NUMBER() OVER(PARTITION BY COALESCE(json_extract(m.registration,'$.workspace_id'),'') ORDER BY e.rowid) AS position,COALESCE(t.turn,0) AS turn FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id LEFT JOIN managed_records m ON m.kind='run' AND m.id=e.run_id LEFT JOIN workspace_turns t ON t.workspace_id=COALESCE(json_extract(m.registration,'$.workspace_id'),'') WHERE e.state='queued' AND COALESCE(r.not_before_ms,0)<=? AND json_extract(e.plan,'$.deadline_at_ms')>?) ORDER BY position,turn,sequence").map_err(db_error)?;
+            let mut q = tx.prepare("SELECT episode_id FROM (SELECT e.episode_id,e.rowid AS sequence,ROW_NUMBER() OVER(PARTITION BY COALESCE(json_extract(m.registration,'$.workspace_id'),'') ORDER BY e.rowid) AS position,COALESCE(t.turn,0) AS turn FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id LEFT JOIN managed_records m ON m.kind='run' AND m.id=e.run_id LEFT JOIN workspace_turns t ON t.workspace_id=COALESCE(json_extract(m.registration,'$.workspace_id'),'') WHERE e.state IN ('queued','resuming') AND COALESCE(r.not_before_ms,0)<=? AND json_extract(e.plan,'$.deadline_at_ms')>?) ORDER BY position,turn,sequence").map_err(db_error)?;
             q.query_map(params![now, now], |r| r.get(0))
                 .map_err(db_error)?
                 .collect::<std::result::Result<_, _>>()
@@ -1277,14 +1495,21 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         Ok(changed > 0)
     }
     fn report_instance_state(&mut self, worker_id: &str, r: &Value, now: u64) -> Result<()> {
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
         let id = string(r, "episode_id")?;
         let attempt = u64_field(r, "attempt_id")?;
-        let (owner, lease): (String, String) = tx.query_row(
-            "SELECT worker_id, payload FROM dispatches WHERE episode_id=? AND attempt_id=?",
-            params![id, attempt],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(db_error)?.ok_or_else(|| ControlError::new("INSTANCE_DISPATCH_NOT_ACTIVE"))?;
+        let (owner, lease): (String, String) = tx
+            .query_row(
+                "SELECT worker_id, payload FROM dispatches WHERE episode_id=? AND attempt_id=?",
+                params![id, attempt],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or_else(|| ControlError::new("INSTANCE_DISPATCH_NOT_ACTIVE"))?;
         if owner != worker_id || decode(lease)?["lease"] != r["lease"] {
             return Err(ControlError::new("INSTANCE_LEASE_MISMATCH"));
         }
@@ -1295,14 +1520,21 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         tx.commit().map_err(db_error)
     }
     fn report_instance_operation(&mut self, worker_id: &str, r: &Value, now: u64) -> Result<()> {
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
         let id = string(r, "episode_id")?;
         let attempt = u64_field(r, "attempt_id")?;
-        let (owner, lease): (String, String) = tx.query_row(
-            "SELECT worker_id, payload FROM dispatches WHERE episode_id=? AND attempt_id=?",
-            params![id, attempt],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(db_error)?.ok_or_else(|| ControlError::new("INSTANCE_DISPATCH_NOT_ACTIVE"))?;
+        let (owner, lease): (String, String) = tx
+            .query_row(
+                "SELECT worker_id, payload FROM dispatches WHERE episode_id=? AND attempt_id=?",
+                params![id, attempt],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or_else(|| ControlError::new("INSTANCE_DISPATCH_NOT_ACTIVE"))?;
         if owner != worker_id || decode(lease)?["lease"] != r["lease"] {
             return Err(ControlError::new("INSTANCE_LEASE_MISMATCH"));
         }
@@ -1313,7 +1545,11 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         ).map_err(db_error)?;
         tx.commit().map_err(db_error)
     }
-    fn instance_state_projection(&self, episode_id: &str, attempt_id: u64) -> Result<Option<Value>> {
+    fn instance_state_projection(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+    ) -> Result<Option<Value>> {
         self.db.query_row(
             "SELECT state,error,updated_at_ms FROM instance_state_reports WHERE episode_id=? AND attempt_id=?",
             params![episode_id, attempt_id],
@@ -1327,7 +1563,12 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             },
         ).optional().map_err(db_error)
     }
-    fn instance_operation_projection(&self, episode_id: &str, attempt_id: u64, operation_id: &str) -> Result<Option<Value>> {
+    fn instance_operation_projection(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+        operation_id: &str,
+    ) -> Result<Option<Value>> {
         self.db.query_row(
             "SELECT state,response,updated_at_ms FROM instance_operation_reports WHERE episode_id=? AND attempt_id=? AND operation_id=?",
             params![episode_id, attempt_id, operation_id],
@@ -1615,7 +1856,11 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         // Exact saved lease fences result ownership. Expiry prevents new
         // admission; it must not discard an already running attempt's cleanup
         // report merely because the network or cleanup finished after expiry.
-        if state != "dispatched" && state != "cancel_requested" && !server_closed {
+        if state != "dispatched"
+            && state != "cancel_requested"
+            && state != "pause_requested"
+            && !server_closed
+        {
             return Err(ControlError::new("INVALID_EPISODE_STATE"));
         }
         validate_result_for_plan(result, &plan, schema)?;
@@ -1644,6 +1889,22 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             return tx.commit().map_err(db_error);
         }
         record_memory_sample(&tx, &plan, result, now, invalid_telemetry)?;
+        if result["execution_status"] == "paused" && state != "cancel_requested" {
+            // Not a terminal state: persist the committed checkpoint and park
+            // the episode. No notification is published; ResumeEpisode (or a
+            // cancel) decides what happens next. A racing cancel wins and the
+            // result falls through to the cancelled conversion below.
+            let checkpoint = result
+                .get("checkpoint")
+                .cloned()
+                .ok_or_else(|| ControlError::new("PAUSED_RESULT_MISSING_CHECKPOINT"))?;
+            tx.execute(
+                "UPDATE episodes SET state='paused',checkpoint=?,lease=NULL,worker_id=NULL,result=NULL WHERE episode_id=?",
+                params![encode(&checkpoint)?, episode_id],
+            )
+            .map_err(db_error)?;
+            return tx.commit().map_err(db_error);
+        }
         let run: String = tx
             .query_row(
                 "SELECT spec FROM runs WHERE run_id=?",
@@ -1707,7 +1968,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let plans: Vec<String> = {
-            let mut q=tx.prepare("SELECT plan FROM episodes WHERE state IN ('queued','dispatched','cancel_requested') AND json_extract(plan,'$.deadline_at_ms')<=?").map_err(db_error)?;
+            let mut q=tx.prepare("SELECT plan FROM episodes WHERE state IN ('queued','dispatched','cancel_requested','pause_requested','resuming') AND json_extract(plan,'$.deadline_at_ms')<=?").map_err(db_error)?;
             q.query_map([now], |r| r.get(0))
                 .map_err(db_error)?
                 .collect::<std::result::Result<_, _>>()
@@ -1727,6 +1988,13 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
                 })
                 .map_err(db_error)?;
             let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"execution_status":"timeout","cleanup_status":"completed","finished_at_ms":now,"usage":usage,"error":{"code":"QUEUE_TIMEOUT","phase":"queue","message":"Deadline reached before dispatch","retryable":false}});
+            if state == "queued" {
+                if let Some(code) = preparation::failure(&tx, id)? {
+                    result["error"]["code"] = json!(code);
+                    result["error"]["message"] =
+                        json!("Resource preparation failed before the queue deadline");
+                }
+            }
             if plan["execution_kind"] == "instance_interaction" {
                 result["execution_kind"] = json!("instance_interaction");
             } else {
@@ -1767,21 +2035,29 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         Ok(plans.len())
     }
     fn queued(&self, now: u64, limit: usize) -> Result<Vec<String>> {
-        let mut q=self.db.prepare("SELECT e.episode_id FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE e.state='queued' AND COALESCE(r.not_before_ms,0)<=? ORDER BY e.rowid LIMIT ?").map_err(db_error)?;
+        let mut q=self.db.prepare("SELECT e.episode_id FROM episodes e LEFT JOIN retry_delays r ON r.episode_id=e.episode_id WHERE e.state IN ('queued','resuming') AND COALESCE(r.not_before_ms,0)<=? ORDER BY e.rowid LIMIT ?").map_err(db_error)?;
         q.query_map(params![now, limit as u64], |r| r.get(0))
             .map_err(db_error)?
             .collect::<std::result::Result<_, _>>()
             .map_err(db_error)
     }
-    fn assigned(&self, worker_id: &str) -> Result<Vec<(Value, bool)>> {
-        let mut q=self.db.prepare("SELECT d.payload,e.state FROM dispatches d JOIN episodes e ON e.episode_id=d.episode_id WHERE d.worker_id=? AND d.released_at_ms IS NULL AND (e.state IN ('dispatched','cancel_requested') OR json_extract(e.result,'$.error.code')='WORKER_RESULT_TIMEOUT') AND d.attempt_id=json_extract(e.plan,'$.attempt_id')").map_err(db_error)?;
+    fn assigned(&self, worker_id: &str) -> Result<Vec<(Value, bool, bool)>> {
+        let mut q=self.db.prepare("SELECT d.payload,e.state FROM dispatches d JOIN episodes e ON e.episode_id=d.episode_id WHERE d.worker_id=? AND d.released_at_ms IS NULL AND (e.state IN ('dispatched','cancel_requested','pause_requested') OR json_extract(e.result,'$.error.code')='WORKER_RESULT_TIMEOUT') AND d.attempt_id=json_extract(e.plan,'$.attempt_id')").map_err(db_error)?;
         q.query_map([worker_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })
         .map_err(db_error)?
         .map(|row| {
             let (raw, state) = row.map_err(db_error)?;
-            Ok((decode(raw)?, state != "dispatched"))
+            Ok((
+                decode(raw)?,
+                // Abort semantics: anything no longer normally dispatched
+                // (cancel requested, or a terminal row kept for late
+                // evidence) must never execute again. A pause request is
+                // delivered separately and is not an abort.
+                state != "dispatched" && state != "pause_requested",
+                state == "pause_requested",
+            ))
         })
         .collect()
     }
@@ -1965,6 +2241,85 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         cancel_in_transaction(&tx, episode_id, &state, raw, now)?;
         tx.commit().map_err(db_error)
     }
+    fn pause_episode(&mut self, request: &Value, _now: u64) -> Result<()> {
+        let episode_id = string(request, "episode_id")?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let state: Option<String> = tx
+            .query_row(
+                "SELECT state FROM episodes WHERE episode_id=?",
+                [episode_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        match state.as_deref() {
+            Some("dispatched") => {
+                tx.execute(
+                    "UPDATE episodes SET state='pause_requested' WHERE episode_id=?",
+                    [episode_id],
+                )
+                .map_err(db_error)?;
+            }
+            // Repeating a pause request is a no-op, mirroring cancel.
+            Some("pause_requested") | Some("paused") => {}
+            Some(_) => return Err(ControlError::new("EPISODE_NOT_RUNNING")),
+            None => return Err(ControlError::new("EPISODE_NOT_FOUND")),
+        }
+        tx.commit().map_err(db_error)
+    }
+    fn paused_checkpoint(&self, episode_id: &str) -> Result<Value> {
+        let raw: Option<String> = self
+            .db
+            .query_row(
+                "SELECT checkpoint FROM episodes WHERE episode_id=? AND state='paused'",
+                [episode_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .flatten();
+        raw.map(decode)
+            .transpose()?
+            .ok_or_else(|| ControlError::new("EPISODE_NOT_PAUSED"))
+    }
+    fn resume_episode(
+        &mut self,
+        episode_id: &str,
+        state: &Value,
+        schema: &ContractSchema,
+        _now: u64,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let (plan_raw, checkpoint_raw, state_db): (String, Option<String>, String) = tx
+            .query_row(
+                "SELECT plan,checkpoint,state FROM episodes WHERE episode_id=?",
+                [episode_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(db_error)?;
+        if state_db != "paused" {
+            return Err(ControlError::new("EPISODE_NOT_PAUSED"));
+        }
+        let manifest = checkpoint_raw
+            .map(decode)
+            .transpose()?
+            .ok_or_else(|| ControlError::new("EPISODE_NOT_PAUSED"))?;
+        let plan = decode(plan_raw)?;
+        let resume = json!({"manifest": manifest, "state": state});
+        let next = crate::application::plan::resume_execution_plan(&plan, &resume, schema)?;
+        tx.execute(
+            "UPDATE episodes SET plan=?,state='resuming',checkpoint=NULL,lease=NULL,worker_id=NULL,result=NULL WHERE episode_id=?",
+            params![encode(&next)?, episode_id],
+        )
+        .map_err(db_error)?;
+        tx.commit().map_err(db_error)
+    }
     fn cancel_run(&mut self, run_id: &str, now: u64) -> Result<()> {
         let tx = self
             .db
@@ -2139,7 +2494,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_error)?;
         Ok(
-            json!({"run_id":run_id, "cancellation_requested":cancellation_requested, "counts":counts}),
+            json!({"run_id":run_id, "cancellation_requested":cancellation_requested, "counts":counts, "preparation_counts":preparation::counts(&tx,run_id)?}),
         )
     }
 
@@ -2193,7 +2548,7 @@ fn cancel_in_transaction(
     raw: String,
     now: u64,
 ) -> Result<()> {
-    if state == "queued" {
+    if state == "queued" || state == "paused" {
         let plan = decode(raw)?;
         let mut result = json!({"run_id":plan["run_id"],"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":now,"usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
         if plan["execution_kind"] == "instance_interaction" {
@@ -2211,7 +2566,7 @@ fn cancel_in_transaction(
         }
         let encoded = encode(&result)?;
         tx.execute(
-            "UPDATE episodes SET state='cancelled',result=? WHERE episode_id=?",
+            "UPDATE episodes SET state='cancelled',result=?,checkpoint=NULL WHERE episode_id=?",
             params![encoded, episode_id],
         )
         .map_err(db_error)?;
@@ -2220,7 +2575,7 @@ fn cancel_in_transaction(
             params![episode_id, encoded],
         )
         .map_err(db_error)?;
-    } else if state == "dispatched" {
+    } else if state == "dispatched" || state == "pause_requested" {
         tx.execute(
             "UPDATE episodes SET state='cancel_requested' WHERE episode_id=?",
             [episode_id],
@@ -2249,7 +2604,7 @@ fn dispatch_in(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(db_error)?;
-    if state != "queued" {
+    if state != "queued" && state != "resuming" {
         return Err(ControlError::new("EPISODE_NOT_QUEUED"));
     }
     let not_before: Option<u64> = tx
@@ -2264,26 +2619,10 @@ fn dispatch_in(
         return Err(ControlError::new("RETRY_BACKOFF_ACTIVE"));
     }
     let plan = decode(plan)?;
-    let required = uenv_contracts::array(&plan, "required_capabilities")?;
-    let available = uenv_contracts::array(worker, "capabilities")?;
-    if required.iter().any(|c| !available.contains(c)) {
+    // Business content is admitted by the preparation state in reserve_in and
+    // by the Worker's immutable snapshot. Registration describes platform ability.
+    if !crate::domain::resource_fit::compatible(worker, &plan) {
         return Err(ControlError::new("WORKER_CAPABILITY_MISMATCH"));
-    }
-    let components = uenv_contracts::array(worker, "components")?;
-    for selected in [
-        &plan["dataset_package"],
-        &plan["agent"]["implementation"],
-        &plan["backend"]["implementation"],
-    ]
-    .into_iter()
-    .chain(
-        uenv_contracts::array(&plan, "tools")?
-            .iter()
-            .map(|v| &v["implementation"]),
-    ) {
-        if !components.contains(selected) {
-            return Err(ControlError::new("WORKER_COMPONENT_UNAVAILABLE"));
-        }
     }
     let worker_id = string(worker, "worker_id")?;
     let mut statement = tx
@@ -2388,6 +2727,26 @@ fn shadow_gate_status_in(
             |row| row.get(0),
         )
         .map_err(db_error)?;
+    let rejection_counts = |sql: &str| -> Result<std::collections::BTreeMap<String, u64>> {
+        connection
+            .prepare(sql)
+            .map_err(db_error)?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+            })
+            .map_err(db_error)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(db_error)
+    };
+    let static_rejections = rejection_counts(
+        "SELECT static_rejection,COUNT(*) FROM placement_shadow_observations WHERE static_rejection IS NOT NULL GROUP BY static_rejection",
+    )?;
+    let estimate_rejections = rejection_counts(
+        "SELECT estimate_rejection,COUNT(*) FROM placement_shadow_observations WHERE estimate_rejection IS NOT NULL AND clamp_only=0 GROUP BY estimate_rejection",
+    )?;
+    let clamp_only_rejections = rejection_counts(
+        "SELECT estimate_rejection,COUNT(*) FROM placement_shadow_observations WHERE estimate_rejection IS NOT NULL AND clamp_only=1 GROUP BY estimate_rejection",
+    )?;
     let sample_sufficient =
         sampled_attempts >= crate::domain::monitoring::SHADOW_GATE_MIN_SAMPLED_ATTEMPTS;
     let coverage_ok = selected_attempts > 0
@@ -2421,6 +2780,9 @@ fn shadow_gate_status_in(
         p95_scheduling_us,
         frozen_profiles,
         passed,
+        static_rejections,
+        estimate_rejections,
+        clamp_only_rejections,
     })
 }
 
@@ -2432,17 +2794,35 @@ fn estimate_in(
     let mut estimate = crate::domain::resource_estimate::resolve_estimate(plan, enabled)?;
     if enabled && estimate.source != "request_spec" {
         let key = crate::domain::resource_estimate::profile_key(plan)?;
-        let profile: Option<(u64, u64, u64, u64)> = tx.query_row(
-            "SELECT trusted_count,effective_memory_bytes,version,failure_lower_bound_memory_bytes FROM online_profiles WHERE profile_key=?",
-            [&key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        let profile: Option<(u64, u64, u64, u64, u64, bool)> = tx.query_row(
+            "SELECT trusted_count,effective_memory_bytes,version,failure_lower_bound_memory_bytes,observed_peak_memory_bytes,frozen FROM online_profiles WHERE profile_key=?",
+            [&key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
         ).optional().map_err(db_error)?;
-        if let Some((_, memory, version, lower_bound)) = profile.filter(|value| {
-            value.0 >= crate::domain::resource_estimate::ONLINE_PROFILE_MIN_TRUSTED_SAMPLES
-                || value.3 > 0
-        }) {
-            estimate.resources["memory_bytes"] = json!(memory.max(lower_bound));
-            estimate.source = "online_profile";
-            estimate.profile_version = version;
+        if let Some((trusted_count, memory, version, lower_bound, observed_peak, frozen)) = profile
+        {
+            if trusted_count >= crate::domain::resource_estimate::ONLINE_PROFILE_MIN_TRUSTED_SAMPLES
+            {
+                estimate.resources["memory_bytes"] = json!(memory.max(lower_bound));
+                estimate.source = "online_profile";
+                estimate.profile_version = version;
+            } else if !frozen
+                && let Some(ceiling) =
+                    crate::domain::resource_estimate::scheduling_estimate_ceiling(plan)
+                && let Some(value) = crate::domain::resource_estimate::provisional_memory(
+                    observed_peak,
+                    lower_bound,
+                    ceiling,
+                )
+            {
+                // Provisional stage: the profile has observations but is not
+                // trusted yet. Dispatch from the observed peak with margin
+                // (bounded by the acknowledged budget, never below the
+                // observed lower bound) instead of waiting for a global
+                // sample threshold; checkpoint resume covers underestimates.
+                estimate.resources["memory_bytes"] = json!(value);
+                estimate.source = "online_profile_provisional";
+                estimate.profile_version = version;
+            }
         }
     }
     Ok(estimate)
@@ -2464,7 +2844,7 @@ fn reserve_in(
     use crate::domain::resource_fit;
     let raw: Option<String> = tx
         .query_row(
-            "SELECT plan FROM episodes WHERE episode_id=? AND state='queued'",
+            "SELECT plan FROM episodes WHERE episode_id=? AND state IN ('queued','resuming')",
             [episode_id],
             |r| r.get(0),
         )
@@ -2476,23 +2856,46 @@ fn reserve_in(
     if !quota::available(tx, &run_id)? {
         return Ok(None);
     }
-    // Dynamic placement is closed until the same transactional shadow-gate
-    // projection used by monitoring passes. A degraded gate immediately falls
-    // back to static resources while shadow observations continue.
-    let use_resource_estimate = resource_estimate && shadow_gate_status_in(tx)?.passed;
-    let estimate = estimate_in(tx, &plan, use_resource_estimate)?;
-    let shadow = resource_shadow
-        .then(|| estimate_in(tx, &plan, true))
-        .transpose()?;
+    // Estimate use is progressive per profile (cold start on the acknowledged
+    // budget, provisional on observed peaks, trusted after enough samples);
+    // it is not gated on a global sample threshold. The shadow gate remains a
+    // monitoring projection only. The `resource_estimate` switch is an
+    // operator kill switch: when off, reservations fall back to static
+    // resources while shadow observations continue.
+    // Instance plans sit outside the estimate/shadow system: they have no
+    // backend or dataset to profile, and their reservation is exactly the
+    // requested instance resources recorded as `scheduling_resources`.
+    let instance = plan["execution_kind"] == "instance_interaction";
+    let use_resource_estimate = !instance && resource_estimate;
+    let estimate = if instance {
+        crate::domain::resource_estimate::ResourceEstimate {
+            resources: plan["scheduling_resources"].clone(),
+            source: "request_spec",
+            profile_version: 0,
+        }
+    } else {
+        estimate_in(tx, &plan, use_resource_estimate)?
+    };
+    let shadow = if instance {
+        None
+    } else {
+        resource_shadow
+            .then(|| estimate_in(tx, &plan, true))
+            .transpose()?
+    };
     if u64_field(&plan, "deadline_at_ms")? <= now {
         return Ok(None);
     }
-    let may_prepare = quota::preparation_available(tx, &run_id, snapshots)?;
     let mut candidates = Vec::new();
-    let profile_key = if resource_shadow {
+    let profile_key = if resource_shadow && !instance {
         Some(crate::domain::resource_estimate::profile_key(&plan)?)
     } else {
         None
+    };
+    let plan_resources = if instance {
+        plan["scheduling_resources"].clone()
+    } else {
+        plan["backend"]["resources"].clone()
     };
     for snapshot in snapshots {
         let Some(current) = crate::domain::worker_capacity::current_capacity(snapshot, now)? else {
@@ -2524,7 +2927,7 @@ fn reserve_in(
             &worker["resource_capacity"]
         };
         let mut static_allocations = base_allocations.clone();
-        static_allocations.push(plan["backend"]["resources"].clone());
+        static_allocations.push(plan_resources.clone());
         let static_fit = resource_fit::fits(&worker["resource_capacity"], &static_allocations)?;
         let estimate_resources = shadow
             .as_ref()
@@ -2534,24 +2937,37 @@ fn reserve_in(
         estimate_allocations.push(estimate_resources.clone());
         let estimate_fit = resource_fit::fits(&estimate_capacity, &estimate_allocations)?;
         if let Some(key) = &profile_key {
-            tx.execute("INSERT INTO placement_shadow_observations(episode_id,attempt_id,worker_id,profile_key,static_fit,estimate_fit,static_resources,estimate_resources,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(episode_id,attempt_id,worker_id) DO UPDATE SET profile_key=excluded.profile_key,static_fit=excluded.static_fit,estimate_fit=excluded.estimate_fit,static_resources=excluded.static_resources,estimate_resources=excluded.estimate_resources,selected=0,actual_memory_peak_bytes=NULL,actual_disposition=NULL,created_at_ms=excluded.created_at_ms", params![episode_id,u64_field(&plan,"attempt_id")?,string(worker,"worker_id")?,key,static_fit,estimate_fit,encode(&plan["backend"]["resources"])?,encode(&estimate_resources)?,now]).map_err(db_error)?;
+            // Record why each view rejected (or that it fit) so bottleneck
+            // analysis can separate a static-resource rejection from one
+            // caused only by the heartbeat available-capacity clamp: an
+            // estimate rejection with estimate_clamped=1 whose dimension
+            // fits the registered capacity is a clamp rejection.
+            let static_rejection =
+                resource_fit::rejection_reason(&worker["resource_capacity"], &static_allocations)?;
+            let estimate_rejection =
+                resource_fit::rejection_reason(&estimate_capacity, &estimate_allocations)?;
+            let estimate_clamped = estimate_capacity != worker["resource_capacity"];
+            // A rejection is clamp-only only when the estimate would fit
+            // the registered capacity but not the clamped capacity.
+            let clamp_only = estimate_clamped
+                && !estimate_fit
+                && resource_fit::fits(&worker["resource_capacity"], &estimate_allocations)?;
+            let dominant = resource_fit::dominant_dimension(
+                &worker["resource_capacity"],
+                &static_allocations,
+            )?;
+            tx.execute("INSERT INTO placement_shadow_observations(episode_id,attempt_id,worker_id,profile_key,static_fit,estimate_fit,static_resources,estimate_resources,static_rejection,estimate_rejection,estimate_clamped,clamp_only,dominant_dimension,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(episode_id,attempt_id,worker_id) DO UPDATE SET profile_key=excluded.profile_key,static_fit=excluded.static_fit,estimate_fit=excluded.estimate_fit,static_resources=excluded.static_resources,estimate_resources=excluded.estimate_resources,static_rejection=excluded.static_rejection,estimate_rejection=excluded.estimate_rejection,estimate_clamped=excluded.estimate_clamped,clamp_only=excluded.clamp_only,dominant_dimension=excluded.dominant_dimension,selected=0,actual_memory_peak_bytes=NULL,actual_disposition=NULL,created_at_ms=excluded.created_at_ms", params![episode_id,u64_field(&plan,"attempt_id")?,string(worker,"worker_id")?,key,static_fit,estimate_fit,encode(&plan_resources)?,encode(&estimate_resources)?,static_rejection,estimate_rejection,estimate_clamped,clamp_only,dominant,now]).map_err(db_error)?;
         }
         let mut allocations = base_allocations;
         allocations.push(if use_resource_estimate {
             estimate.resources.clone()
         } else {
-            plan["backend"]["resources"].clone()
+            plan_resources.clone()
         });
         if !resource_fit::fits(placement_capacity, &allocations)? {
             continue;
         }
-        if !may_prepare
-            && plan.get("preparation_key").is_some_and(|key| {
-                !hb["ready_preparations"]
-                    .as_array()
-                    .is_some_and(|items| items.contains(key))
-            })
-        {
+        if !preparation::ready(tx, &plan, worker)? {
             continue;
         }
         candidates.push(Candidate {
@@ -2561,11 +2977,7 @@ fn reserve_in(
                 placement_capacity,
                 &allocations,
             )?,
-            preparation_ready: plan.get("preparation_key").is_some_and(|key| {
-                hb["ready_preparations"]
-                    .as_array()
-                    .is_some_and(|ready| ready.contains(key))
-            }),
+            preparation_ready: true,
         });
     }
     let after: Option<String> = tx
@@ -2596,7 +3008,7 @@ fn reserve_in(
     let scheduling_resources = if use_resource_estimate {
         estimate.resources.clone()
     } else {
-        plan["backend"]["resources"].clone()
+        plan_resources.clone()
     };
     let source = if use_resource_estimate {
         estimate.source
@@ -2829,7 +3241,8 @@ mod monitoring_tests {
         let failed = json!({"episode_id":"failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"memory_peak_bytes":2147483648u64,"oom_killed":true}});
         record_memory_sample(&tx, &plan, &failed, 0, false).unwrap();
         let failure_floor = estimate_in(&tx, &plan, true).unwrap();
-        assert_eq!(failure_floor.source, "online_profile");
+        // OOM evidence is provisional-stage: it only proves a lower bound.
+        assert_eq!(failure_floor.source, "online_profile_provisional");
         assert_eq!(failure_floor.resources["memory_bytes"], 2147483648u64);
         for index in 0..10 {
             let result = json!({"episode_id":format!("episode-{index}"),"attempt_id":1,
@@ -2900,11 +3313,11 @@ mod monitoring_tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":1073741824u64,"process_limit":64}}});
-        let failed = json!({"episode_id":"pids-failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"memory_peak_bytes":2147483648u64,"oom_killed":false,"pids_limit_hit":true}});
+        let failed = json!({"episode_id":"pids-failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"oom_killed":false,"pids_limit_hit":true}});
         record_memory_sample(&tx, &plan, &failed, 1, false).unwrap();
         let failed_reason: String = tx
             .query_row(
-                "SELECT reason FROM resource_sample_events WHERE episode_id='pids-failed'",
+                "SELECT reason FROM resource_dimension_events WHERE episode_id='pids-failed' AND dimension='process'",
                 [],
                 |row| row.get(0),
             )
@@ -2924,20 +3337,30 @@ mod monitoring_tests {
         record_memory_sample(&tx, &plan, &contradicted, 2, false).unwrap();
         let success_reason: String = tx
             .query_row(
-                "SELECT reason FROM resource_sample_events WHERE episode_id='pids-success'",
+                "SELECT reason FROM resource_dimension_events WHERE episode_id='pids-success' AND dimension='process'",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
         assert_eq!(success_reason, "pids_peak_exceeds_execution_limit");
+        // Only the process dimension freezes; the memory profile stays open.
+        let key = crate::domain::resource_estimate::profile_key(&plan).unwrap();
         let frozen: bool = tx
             .query_row(
                 "SELECT frozen FROM online_profiles WHERE profile_key=?",
-                [crate::domain::resource_estimate::profile_key(&plan).unwrap()],
+                [&key],
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(frozen);
+        assert!(!frozen);
+        let dimension_frozen: bool = tx
+            .query_row(
+                "SELECT frozen FROM profile_dimension_freezes WHERE profile_key=? AND dimension='process'",
+                [&key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(dimension_frozen);
         tx.commit().unwrap();
     }
 
@@ -2951,9 +3374,9 @@ mod monitoring_tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":4096u64,"process_limit":64}}});
-        let failed = json!({"episode_id":"disk-failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"memory_peak_bytes":1024u64,"oom_killed":false,"disk_used_bytes":4096,"disk_quota_bytes":4096,"disk_quota_hit":true}});
+        let failed = json!({"episode_id":"disk-failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"oom_killed":false,"disk_used_bytes":4096,"disk_quota_bytes":4096,"disk_quota_hit":true}});
         record_memory_sample(&tx, &plan, &failed, 1, false).unwrap();
-        let disposition: (String, String) = tx.query_row("SELECT disposition,reason FROM resource_sample_events WHERE episode_id='disk-failed'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+        let disposition: (String, String) = tx.query_row("SELECT disposition,reason FROM resource_dimension_events WHERE episode_id='disk-failed' AND dimension='disk'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
         assert_eq!(disposition, ("censored".into(), "disk_quota".into()));
         let memory_floor: Option<u64> = tx
             .query_row(
@@ -2968,7 +3391,7 @@ mod monitoring_tests {
     }
 
     #[test]
-    fn contradictory_disk_usage_is_quarantined_and_freezes_profile() {
+    fn contradictory_disk_usage_is_quarantined_and_freezes_only_disk() {
         let temp = tempfile::tempdir().unwrap();
         let mut repository =
             SqliteEpisodeRepository::open(&temp.path().join("disk-contradiction.db"), 10).unwrap();
@@ -2983,7 +3406,7 @@ mod monitoring_tests {
         let key = crate::domain::resource_estimate::profile_key(&plan).unwrap();
         let event: (String, String) = tx
             .query_row(
-                "SELECT disposition,reason FROM resource_sample_events WHERE episode_id='disk-contradiction'",
+                "SELECT disposition,reason FROM resource_dimension_events WHERE episode_id='disk-contradiction' AND dimension='disk'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -2992,6 +3415,8 @@ mod monitoring_tests {
             event,
             ("quarantined".into(), "disk_usage_exceeds_quota".into())
         );
+        // The memory dimension of the same sample remains trusted and the
+        // memory profile is not frozen; only the disk dimension freezes.
         let frozen: bool = tx
             .query_row(
                 "SELECT frozen FROM online_profiles WHERE profile_key=?",
@@ -2999,15 +3424,23 @@ mod monitoring_tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(frozen);
-        let accepted_samples: u64 = tx
+        assert!(!frozen);
+        let dimension_frozen: bool = tx
             .query_row(
-                "SELECT COUNT(*) FROM resource_samples WHERE episode_id='disk-contradiction'",
-                [],
+                "SELECT frozen FROM profile_dimension_freezes WHERE profile_key=? AND dimension='disk'",
+                [&key],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(accepted_samples, 0);
+        assert!(dimension_frozen);
+        let accepted: (u64, Option<u64>) = tx
+            .query_row(
+                "SELECT COUNT(*),disk_used_bytes FROM resource_samples WHERE episode_id='disk-contradiction'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(accepted, (1, None));
         tx.commit().unwrap();
     }
 
@@ -3045,6 +3478,179 @@ mod monitoring_tests {
         record_memory_sample(&tx, &plan, &replay, 2001, false).unwrap();
         let after_replay: (u64,u64,u64) = tx.query_row("SELECT trusted_cpu_count,trusted_process_count,trusted_disk_count FROM online_profiles WHERE profile_key=?", [&key], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
         assert_eq!(after_replay, counts);
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn successful_limit_hits_are_censored_per_dimension_not_trusted() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repository =
+            SqliteEpisodeRepository::open(&temp.path().join("censored-success.db"), 10).unwrap();
+        let tx = repository
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":4096u64,"process_limit":64}}});
+        let result = json!({"episode_id":"hit-success","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":1000,"memory_peak_bytes":1024u64,"oom_killed":false,"cpu_usage_usec":5000,"cpu_throttled":true,"pids_peak":7,"pids_limit_hit":true,"disk_used_bytes":4096,"disk_quota_bytes":4096,"disk_quota_hit":true}});
+        record_memory_sample(&tx, &plan, &result, 1, false).unwrap();
+        let events: Vec<(String, String)> = tx
+            .prepare(
+                "SELECT dimension,disposition FROM resource_dimension_events WHERE episode_id='hit-success' ORDER BY dimension",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                ("cpu".to_string(), "censored".to_string()),
+                ("disk".to_string(), "censored".to_string()),
+                ("memory".to_string(), "trusted".to_string()),
+                ("process".to_string(), "censored".to_string()),
+            ]
+        );
+        // Only the trusted memory value is stored; censored dimensions do
+        // not enter their observation windows.
+        let stored: (Option<u64>, Option<u64>, Option<u64>) = tx
+            .query_row(
+                "SELECT cpu_usage_usec,pids_peak,disk_used_bytes FROM resource_samples WHERE episode_id='hit-success'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (None, None, None));
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn incomplete_pids_subtree_scan_cannot_produce_a_trusted_process_sample() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repository =
+            SqliteEpisodeRepository::open(&temp.path().join("profile.db"), 10).unwrap();
+        let tx = repository
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":1073741824u64,"process_limit":64}}});
+        let result = json!({"episode_id":"pids-incomplete","attempt_id":1,
+            "execution_status":"completed","cleanup_status":"completed",
+            "resource_sample":{"duration_ms":25,"memory_peak_bytes":2147483648u64,
+                "oom_killed":false,"cpu_usage_usec":50000,"pids_peak":7,
+                "process_status":"read_error","disk_used_bytes":512,
+                "disk_quota_bytes":4096,"disk_quota_hit":false}});
+        record_memory_sample(&tx, &plan, &result, 1, false).unwrap();
+        let key = crate::domain::resource_estimate::profile_key(&plan).unwrap();
+        let event: (String, String) = tx.query_row(
+            "SELECT disposition,reason FROM resource_dimension_events WHERE episode_id='pids-incomplete' AND dimension='process'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(
+            event,
+            (
+                "missing".to_owned(),
+                "process_sample_unavailable".to_owned()
+            )
+        );
+        let trusted_processes: u64 = tx.query_row(
+            "SELECT COUNT(*) FROM resource_samples WHERE profile_key=? AND pids_peak IS NOT NULL",
+            [&key], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(trusted_processes, 0);
+    }
+
+    #[test]
+    fn provisional_estimate_uses_observed_peak_then_incomplete_lower_bound() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repository =
+            SqliteEpisodeRepository::open(&temp.path().join("provisional.db"), 10).unwrap();
+        let tx = repository
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":1073741824u64,"process_limit":64}}});
+        for index in 0..3 {
+            let result = json!({"episode_id":format!("prov-{index}"),"attempt_id":1,
+                "execution_status":"completed","cleanup_status":"completed",
+                "resource_sample":{"duration_ms":25,"memory_peak_bytes":800000000u64,
+                    "oom_killed":false,"cpu_usage_usec":50000,"pids_peak":7,
+                    "disk_used_bytes":512,"disk_quota_bytes":4096,"disk_quota_hit":false}});
+            record_memory_sample(&tx, &plan, &result, index, false).unwrap();
+        }
+        // Below the trusted threshold the reservation already follows the
+        // observed peak with margin, bounded by the acknowledged budget
+        // (the Plan execution resources here).
+        let estimate = estimate_in(&tx, &plan, true).unwrap();
+        assert_eq!(estimate.source, "online_profile_provisional");
+        assert_eq!(estimate.resources["memory_bytes"], 1000000000u64);
+        // An incomplete attempt only proves a lower bound; the provisional
+        // reservation must not fall below it.
+        let failed = json!({"episode_id":"prov-failed","attempt_id":1,
+            "execution_status":"failed","cleanup_status":"completed",
+            "resource_sample":{"duration_ms":25,"memory_peak_bytes":2000000000u64,"oom_killed":false}});
+        record_memory_sample(&tx, &plan, &failed, 9, false).unwrap();
+        let estimate = estimate_in(&tx, &plan, true).unwrap();
+        assert_eq!(estimate.source, "online_profile_provisional");
+        assert_eq!(estimate.resources["memory_bytes"], 2000000000u64);
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn missing_memory_dimension_keeps_other_trusted_dimensions() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repository =
+            SqliteEpisodeRepository::open(&temp.path().join("partial-sample.db"), 10).unwrap();
+        let tx = repository
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":4096u64,"process_limit":64}}});
+        let result = json!({"episode_id":"partial","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":1000,"cpu_usage_usec":5000,"pids_peak":7}});
+        record_memory_sample(&tx, &plan, &result, 1, false).unwrap();
+        let key = crate::domain::resource_estimate::profile_key(&plan).unwrap();
+        let memory_event: (String, String) = tx
+            .query_row(
+                "SELECT disposition,reason FROM resource_dimension_events WHERE episode_id='partial' AND dimension='memory'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            memory_event,
+            ("missing".into(), "memory_peak_missing".into())
+        );
+        let counts: (u64, u64, u64, u64) = tx
+            .query_row(
+                "SELECT trusted_count,trusted_cpu_count,trusted_process_count,trusted_disk_count FROM online_profiles WHERE profile_key=?",
+                [&key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (0, 1, 1, 0));
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn instance_results_skip_local_profile_without_dataset_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repository =
+            SqliteEpisodeRepository::open(&temp.path().join("instance-skip.db"), 10).unwrap();
+        let tx = repository
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let plan = json!({"execution_kind":"instance_interaction","episode_id":"inst-1"});
+        let result = json!({"episode_id":"inst-1","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":10,"memory_peak_bytes":1024,"oom_killed":false}});
+        record_memory_sample(&tx, &plan, &result, 1, false).unwrap();
+        let events: u64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM resource_dimension_events",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(events, 0);
         tx.commit().unwrap();
     }
 

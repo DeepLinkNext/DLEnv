@@ -147,3 +147,27 @@ fn optional_lists_preserve_absence_empty_and_values() {
         );
     }
 }
+
+#[test]
+fn preparation_selection_preserves_absent_native_binding_across_rpc() {
+    let schema = ContractSchema::bundled();
+    let plan: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/contracts/episodes/gsm8k/execution_plan.json"
+    ))
+    .unwrap();
+    for data in [false, true] {
+        let mut selection = json!({"agent":plan["agent"]["implementation"],"backend":plan["backend"]["implementation"],"tools":[]});
+        if data {
+            selection["dataset"] = plan["resolved_dataset"].clone();
+            selection["dataset_package"] = plan["dataset_package"].clone();
+            selection["native_binding"] = json!({"profiles":["verified"]});
+        }
+        let value = json!({"preparation_id":uenv_contracts::digest(&selection).unwrap(),"worker_id":"w","worker_instance":"boot","generation":1,"deadline_at_ms":123,"selection":selection});
+        let encoded: protocol::PreparationRequest =
+            wire::from_json("PreparationRequest", &value, &schema).unwrap();
+        assert_eq!(
+            wire::to_json("PreparationRequest", &encoded, &schema).unwrap(),
+            value
+        );
+    }
+}

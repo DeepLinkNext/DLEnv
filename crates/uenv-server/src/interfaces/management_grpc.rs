@@ -17,6 +17,40 @@ fn status(e: ControlError) -> Status {
 }
 #[tonic::async_trait]
 impl pb::run_management_service_server::RunManagementService for ManagementGrpc {
+    async fn warm_resources(
+        &self,
+        request: Request<pb::ResourceWarmupRequest>,
+    ) -> Result<Response<pb::ResourceWarmupStatus>, Status> {
+        let app = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let value = wire::to_json("ResourceWarmupRequest", &request.into_inner(), &app.schema)
+                .map_err(status)?;
+            let result = app
+                .warm_resources(&value, SystemClock.unix_time_ms())
+                .map_err(status)?;
+            wire::from_json("ResourceWarmupStatus", &result, &app.schema)
+                .map(Response::new)
+                .map_err(status)
+        })
+        .await
+        .map_err(|_| Status::internal("MANAGEMENT_TASK_FAILED"))?
+    }
+    async fn get_warmup(
+        &self,
+        request: Request<pb::ResourceWarmupQuery>,
+    ) -> Result<Response<pb::ResourceWarmupStatus>, Status> {
+        let app = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let value = wire::to_json("ResourceWarmupQuery", &request.into_inner(), &app.schema)
+                .map_err(status)?;
+            let result = app.warmup_status(&value).map_err(status)?;
+            wire::from_json("ResourceWarmupStatus", &result, &app.schema)
+                .map(Response::new)
+                .map_err(status)
+        })
+        .await
+        .map_err(|_| Status::internal("MANAGEMENT_TASK_FAILED"))?
+    }
     async fn register_run(
         &self,
         request: Request<pb::ManagedRunRegistration>,
@@ -118,21 +152,39 @@ impl pb::run_management_service_server::RunManagementService for ManagementGrpc 
         .await
         .map_err(|_| Status::internal("MANAGEMENT_TASK_FAILED"))?
     }
-    async fn workspace_quota(&self, request: Request<pb::WorkspaceQuotaRequest>) -> Result<Response<pb::WorkspaceQuotaSnapshot>,Status> {
-        let app=self.0.clone();
+    async fn workspace_quota(
+        &self,
+        request: Request<pb::WorkspaceQuotaRequest>,
+    ) -> Result<Response<pb::WorkspaceQuotaSnapshot>, Status> {
+        let app = self.0.clone();
         tokio::task::spawn_blocking(move || {
-            let value=wire::to_json("WorkspaceQuotaRequest",&request.into_inner(),&app.schema).map_err(status)?;
-            let result=app.workspace_quota(&value).map_err(status)?;
-            wire::from_json("WorkspaceQuotaSnapshot",&result,&app.schema).map(Response::new).map_err(status)
-        }).await.map_err(|_| Status::internal("MANAGEMENT_TASK_FAILED"))?
+            let value = wire::to_json("WorkspaceQuotaRequest", &request.into_inner(), &app.schema)
+                .map_err(status)?;
+            let result = app.workspace_quota(&value).map_err(status)?;
+            wire::from_json("WorkspaceQuotaSnapshot", &result, &app.schema)
+                .map(Response::new)
+                .map_err(status)
+        })
+        .await
+        .map_err(|_| Status::internal("MANAGEMENT_TASK_FAILED"))?
     }
-    async fn begin_training_attempt(&self, request: Request<pb::TrainingAttemptRequest>) -> Result<Response<pb::ManagedRecord>,Status> {
-        let app=self.0.clone();
+    async fn begin_training_attempt(
+        &self,
+        request: Request<pb::TrainingAttemptRequest>,
+    ) -> Result<Response<pb::ManagedRecord>, Status> {
+        let app = self.0.clone();
         tokio::task::spawn_blocking(move || {
-            let value=wire::to_json("TrainingAttemptRequest",&request.into_inner(),&app.schema).map_err(status)?;
-            let result=app.begin_training_attempt(&value,SystemClock.unix_time_ms()).map_err(status)?;
-            wire::from_json("ManagedRecord",&result,&app.schema).map(Response::new).map_err(status)
-        }).await.map_err(|_| Status::internal("MANAGEMENT_TASK_FAILED"))?
+            let value = wire::to_json("TrainingAttemptRequest", &request.into_inner(), &app.schema)
+                .map_err(status)?;
+            let result = app
+                .begin_training_attempt(&value, SystemClock.unix_time_ms())
+                .map_err(status)?;
+            wire::from_json("ManagedRecord", &result, &app.schema)
+                .map(Response::new)
+                .map_err(status)
+        })
+        .await
+        .map_err(|_| Status::internal("MANAGEMENT_TASK_FAILED"))?
     }
     async fn list_catalog(
         &self,

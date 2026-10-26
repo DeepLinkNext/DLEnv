@@ -52,7 +52,7 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
             batch['run_spec'] = {k:deepcopy(v) for k,v in run.items() if k!='dataset'}
             batch['run_spec'].setdefault('run_id','projected-input')
             for e in batch['episodes']:
-                e['task']['dataset'] = {k:v for k,v in run.get('dataset',e['task']['dataset']).items() if k!='sample_ids'}
+                e['task']['dataset'] = {k:v for k,v in run.get('dataset',kwargs.get('dataset',e['task']['dataset'])).items() if k!='sample_ids'}
             self.batches[batch['run_spec']['run_id']] = batch
             return batch
         self.client.prepare_hub.side_effect = prepare
@@ -71,10 +71,16 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
         metrics=web.Application(); metrics.router.add_get('/workers',lambda r:web.json_response([]))
         self.metrics=TestServer(metrics); await self.metrics.start_server(); self.addAsyncCleanup(self.metrics.close)
         self.hub=Mock(origin=urlsplit('http://hub'))
+        self.hub.dataset_release.return_value={'execution_index':{'samples':[{}]}}
+        # This fixture doubles Hub metadata just like resolve_hub_run below;
+        # real package/data ownership is covered by the authorized Hub tests.
+        release=patch('uenv.bridge.authorized_hub.AuthorizedHub.dataset_release',side_effect=self.hub.dataset_release)
+        release.start();self.addCleanup(release.stop)
         self.hub.image_storage.side_effect=lambda space:{'workspace_id':space,'charged_bytes':11,'images':1,'reserved_images':0,'expired_images':0}
         self.http=TestClient(TestServer(create_app('http://server',hub=self.hub,state_dir=state,
             metrics_endpoint=str(self.metrics.make_url('/')).rstrip('/'),client_factory=Mock(return_value=self.client),
-            console_settings={'authentication':'platform','token_file':str(self.root/'operator'),'model_sessions':self.model_settings})))
+            console_settings={'authentication':'platform','token_file':str(self.root/'operator'),'model_sessions':self.model_settings,
+                'training_gateways':[{'url':'http://127.0.0.1:1','token_file':str(self.root/'operator')}]})))
         await self.http.start_server(); self.addAsyncCleanup(self.http.close)
         self.model_settings['origin']=str(self.http.make_url('/')).rstrip('/')
         operator={'Authorization':'Bearer '+self.operator_token}
@@ -258,6 +264,68 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status, 403, await response.text())
                 self.assertEqual((await response.json())['error'], reason)
 
+    async def test_local_inputs_page_more_than_ten_thousand_selected_samples(self):
+        trainer=load_template('sync'); trainer['actor_rollout_ref']['model']['path']=self.run['model']['model_id']
+        self.run['dataset']['sample_ids']=[str(i) for i in range(10001)]
+        validation=deepcopy(self.run); validation['dataset']['split']='test'; validation['dataset']['sample_ids']=['heldout']
+        trainer['uenv']['validation_run']=validation
+        def page(run,**kwargs):
+            result=deepcopy(self.fixture.batch); result['run_spec']=deepcopy(run)
+            result['run_spec']['run_id']='page-run'; result['episodes']=[]
+            self.assertLessEqual(kwargs['limit'],128)
+            for identity in kwargs['sample_ids']:
+                e=deepcopy(self.fixture.batch['episodes'][0]); e['task']['sample_id']=identity
+                e['task']['dataset']=kwargs['dataset']; result['episodes'].append(e)
+            return result
+        self.client.prepare_hub.side_effect=page
+        with patch('uenv.bridge.integrations.verl.jobs.configure_recipe'):
+            root,identifier=await asyncio.to_thread(prepare_local,self.manager,'paged-training',self.run,trainer,
+                mode='sync',name='paged',directory=self.root/'paged',config=self.root/'client.yaml')
+        rows=[json.loads(line) for line in (root/'train/samples.jsonl').read_text().splitlines()]
+        self.assertEqual([r['task']['sample_id'] for r in rows],self.run['dataset']['sample_ids'])
+        self.assertTrue(all(set(r)=={'task'} for r in rows))
+        self.assertEqual(len((root/'validation/samples.jsonl').read_text().splitlines()),1)
+        for query in ['offset=-1&limit=128','offset=0&limit=1001','offset=0','offset=10001&limit=128']:
+            response=await self.http.get('/api/local-trainings/'+identifier+'/inputs/train?'+query,headers=self.headers)
+            self.assertNotEqual(response.status,200)
+        response=await self.http.get('/api/local-trainings/'+identifier+'/inputs/train?offset=0&limit=128')
+        self.assertEqual(response.status,401)
+
+    async def test_input_page_byte_bound_returns_next_unconsumed_row(self):
+        from uenv.bridge.web_local_training import LocalTraining
+        request=Mock(query={'offset':'0','limit':'2'},match_info={'training_id':'id','partition':'train'})
+        principal=Mock(); request.get.return_value=principal
+        async def invoke(request,operation):return operation(self.client)
+        endpoint=LocalTraining(Mock(),Mock(),self.hub,invoke,lambda:True)
+        endpoint.context=Mock(return_value=principal)
+        authored=deepcopy(self.run);authored['dataset']['sample_ids']=['a','b']
+        endpoint.saved=Mock(return_value={'run':authored})
+        batch=deepcopy(self.fixture.batch);first=deepcopy(batch['episodes'][0]);first['task']['large']='x'*(8*1024*1024)
+        batch['episodes']=[first,deepcopy(first)]
+        self.client.prepare_hub.side_effect=None;self.client.prepare_hub.return_value=batch
+        result=json.loads((await endpoint.inputs(request)).text)
+        self.assertEqual(len(result['samples']),1);self.assertEqual(result['next_offset'],1)
+        first['task']['large']='x'*(16*1024*1024);batch['episodes']=[first];authored['dataset']['sample_ids']=['a']
+        with self.assertRaisesRegex(ValueError,'LOCAL_TRAINING_INPUT_LIMIT'):await endpoint.inputs(request)
+
+    async def test_unselected_full_partition_finishes_after_exact_page_boundary(self):
+        trainer=load_template('sync');trainer['actor_rollout_ref']['model']['path']=self.run['model']['model_id']
+        validation=deepcopy(self.run);validation['dataset']['split']='test';trainer['uenv']['validation_run']=validation
+        self.hub.dataset_release.return_value={'execution_index':{'samples':[{}]*256}}
+        offsets=[]
+        def page(run,**kwargs):
+            offset=kwargs['offset'];offsets.append((kwargs['dataset']['split'],offset))
+            result={'run_spec':deepcopy(run),'episodes':[]}
+            for i in range(offset,min(offset+kwargs['limit'],256)):
+                e=deepcopy(self.fixture.batch['episodes'][0]);e['task']['dataset']=kwargs['dataset'];e['task']['sample_id']=str(i);result['episodes'].append(e)
+            return result
+        self.client.prepare_hub.side_effect=page
+        with patch('uenv.bridge.integrations.verl.jobs.configure_recipe'):
+            root,_=await asyncio.to_thread(prepare_local,self.manager,'unselected-training',self.run,trainer,
+                mode='sync',name='all',directory=self.root/'all',config=self.root/'client.yaml')
+        self.assertEqual(len((root/'train/samples.jsonl').read_text().splitlines()),256)
+        self.assertEqual(offsets,[(self.run['dataset']['split'],0),(self.run['dataset']['split'],128),('test',0),('test',128)])
+
     async def test_local_two_yaml_projection_registration_and_rollout_binding(self):
         trainer=load_template('sync'); trainer['actor_rollout_ref']['model']['path']=self.run['model']['model_id']
         validation=deepcopy(self.run); validation['dataset']['split']='test'
@@ -301,26 +369,25 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
         self.client.results.side_effect=results
         self.client.load_trajectory.side_effect=trajectory
         from tests.test_gateway_results import MissingRun
-        status_reads = []
-        def initial_status(identifier):
-            status_reads.append(identifier)
-            if len(status_reads) == 1:
-                raise MissingRun()
-            return {'run_id':identifier,'cancellation_requested':False,'counts':[]}
+        configuration_reads = []
         def ready_configuration(identifier):
-            self.assertGreater(len(status_reads), 1)
+            configuration_reads.append(identifier)
+            if len(configuration_reads) == 1:
+                raise MissingRun()
             return deepcopy(self.batches[identifier]['run_spec'])
-        self.client.run_status.side_effect = initial_status
         self.client.run_spec.side_effect = ready_configuration
         async with OutboundModelSession(self.manager,str(self.model.make_url('/v1'))) as session:
             transport=GatewayTrainingClient(load_client_settings(profile,allow_platform=True),
                 session_id=session.descriptor['session_id'],training_id=identifier,training_attempt_id=self.records[identifier]["current_attempt_id"])
-            plan=await asyncio.to_thread(transport.submit_training,self.run,[{'task':self.fixture.batch['episodes'][0]['task']}],seed=271828)
-            self.assertEqual(self.client.prepare_hub.call_args.kwargs['seed'],271828)
+            # This transport fixture explicitly doubles Hub/Server metadata;
+            # selected package schema loading is covered by TrainingConsumerTests.
+            with patch.object(transport,'_load_training_schemas'):
+                plan=await asyncio.to_thread(transport.submit_training,self.run,[{'task':self.fixture.batch['episodes'][0]['task']}],seed=18273645)
+            self.assertEqual(self.client.prepare_hub.call_args.kwargs['seed'],18273645)
             values=await asyncio.to_thread(lambda:list(transport.training_results(plan,tokenizer=self.fixture.component,timeout=2)))
             self.assertEqual(len(values),1)
             self.assertEqual(values[0][1][0]['output_token_ids'],self.fixture.events[0]['payload']['output_token_ids'])
-            self.assertEqual(len(status_reads), 2)
+            self.assertGreaterEqual(len(configuration_reads), 2)
         response=await self.http.get('/api/trainings/'+identifier,headers=self.headers)
         self.assertEqual(response.status,200,await response.text())
         self.assertTrue((await response.json())['local_execution'])
@@ -418,6 +485,28 @@ class LocalLauncherTests(unittest.TestCase):
             observation = manager.request.call_args.args[1]
             self.assertEqual(observation['state'], 'failed')
             self.assertTrue(observation['resources_released'])
+
+    def test_invalid_input_pages_fail_preparation_and_report_same_training(self):
+        from uenv.bridge import training_local as local
+        sample={'task':{'dataset':{'id':'data','revision':'fixed','split':'train','subset':''},'sample_id':'a'}}
+        for failure in ['cursor','config','duplicate','old-server','private']:
+            with self.subTest(failure=failure),tempfile.TemporaryDirectory() as directory:
+                calls=[]
+                def request(path,*args,**kwargs):
+                    if path=='/local-trainings':return {'training_id':'training','training_attempt_id':'attempt'}
+                    if '/inputs/' not in path:return {}
+                    calls.append(path);offset=0 if len(calls)==1 else 1
+                    page={'run':{},'samples':[deepcopy(sample)],'offset':offset,'next_offset':1 if offset==0 else None}
+                    if failure=='cursor':page['next_offset']=0
+                    if failure=='config' and offset:page['run']={'changed':True}
+                    if failure=='old-server':page.pop('next_offset')
+                    if failure=='private':page['samples'][0]['private_data']={}
+                    return page
+                manager=Mock();manager.request.side_effect=request;root=Path(directory)/'training'
+                with patch.object(local,'launch_request',return_value={}),patch.object(local.jobs,'validate_config',return_value={}):
+                    with self.assertRaises(ValueError):local.prepare(manager,'key',{}, {},mode='sync',name='',directory=root,config=None)
+                self.assertTrue(json.loads((root/'local-outcome.json').read_text())['reporting_confirmed'])
+                manager.request.assert_any_call('/local-trainings/training/stop',{'training_attempt_id':'attempt'})
 
     def test_outbound_session_settings_do_not_replace_management_targets(self):
         from uenv.bridge.web import management_identity

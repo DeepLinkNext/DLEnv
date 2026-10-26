@@ -245,6 +245,32 @@ fn render(snapshot: SchedulingMetrics) -> String {
             "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
         ));
     }
+    for (name, help, counts) in [
+        (
+            "uenv_resource_shadow_static_rejections",
+            "Candidate placements rejected by the static resource view, by blocking dimension.",
+            &snapshot.shadow_gate.static_rejections,
+        ),
+        (
+            "uenv_resource_shadow_estimate_rejections",
+            "Candidate placements rejected by the estimate view at registered capacity, by blocking dimension.",
+            &snapshot.shadow_gate.estimate_rejections,
+        ),
+        (
+            "uenv_resource_shadow_clamp_only_rejections",
+            "Candidate placements rejected only because of the heartbeat available-capacity clamp, by blocking dimension.",
+            &snapshot.shadow_gate.clamp_only_rejections,
+        ),
+    ] {
+        output.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+        for (dimension, count) in counts {
+            let dimension = dimension
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n");
+            output.push_str(&format!("{name}{{dimension=\"{dimension}\"}} {count}\n"));
+        }
+    }
     output.push_str("# HELP uenv_dispatch_estimate_sources Persisted dispatches by scheduling estimate source.\n# TYPE uenv_dispatch_estimate_sources gauge\n");
     for (source, count) in snapshot.estimate_sources {
         let source = source

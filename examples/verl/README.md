@@ -11,7 +11,7 @@
 
 仓库和发行包根目录已经提供这两份文件，无需先导出。两份训练配置相互独立，只需修改和使用所选的一份。UEnv 采样插件的注册配置由 Bridge 包自动提供，无需导出或维护额外文件。
 
-当前原生配方提供 PlainAgent 单轮文本；OpenHands 多轮文本使用 VeRL 0.9 的原生连续 token 构建器，配置见 [SWE-Smith 示例](../datasets/swe_smith/README.md)。配置工具时，使用模型对应的 `actor_rollout_ref.rollout.multi_turn.format: qwen3_coder` 解析实际生成中的调用，再由 Worker 校验和执行。截断或未闭合的工具输出不执行。工具结果不替换生成 token/logprob；多模态输入尚未开放。
+PlainAgent 使用文本消息与 `max_generations: 1`。OpenHands 多轮训练需要含原生 continuous-token builder 的 VeRL 0.9 环境，设置 `data.continuous_token.enable: true`、Qwen 模型的 `data.continuous_token.model_family: qwen` 和 `actor_rollout_ref.rollout.multi_turn.enable: true`。`multi_turn.format` 按模型原生工具协议选择：Qwen2.5/Qwen3 JSON 调用使用 `hermes`，Qwen Coder XML 调用使用 `qwen3_coder`；均复用 VeRL 解析器，由 Worker 校验和执行工具。截断或未闭合的工具输出不执行。连续轨迹保留真实生成 token/logprob，工具反馈参与后续上下文但不计入模型输出损失。当前不接受多模态输入。安装步骤统一使用 VeRL 0.9.0；完整配置见 [SWE-Smith 示例](../datasets/swe_smith/README.md)。
 
 ## 准备与运行
 

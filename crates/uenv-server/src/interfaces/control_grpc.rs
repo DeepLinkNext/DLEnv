@@ -22,16 +22,45 @@ fn ack() -> Response<pb::Ack> {
 #[derive(Clone)]
 pub struct ControlGrpc(pub Arc<ControlPlane>);
 impl ControlGrpc {
-    pub fn into_service(self) -> tonic::service::interceptor::InterceptedService<pb::control_plane_service_server::ControlPlaneServiceServer<Self>, uenv_common::service_auth::Incoming> {
-        tonic::service::interceptor::InterceptedService::new(pb::control_plane_service_server::ControlPlaneServiceServer::new(self)
-            .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
-            .send_compressed(tonic::codec::CompressionEncoding::Gzip)
-            .max_decoding_message_size(2 * 1024 * 1024)
-            .max_encoding_message_size(2 * 1024 * 1024), uenv_common::service_auth::Incoming("server.control"))
+    pub fn into_service(
+        self,
+    ) -> tonic::service::interceptor::InterceptedService<
+        pb::control_plane_service_server::ControlPlaneServiceServer<Self>,
+        uenv_common::service_auth::Incoming,
+    > {
+        tonic::service::interceptor::InterceptedService::new(
+            pb::control_plane_service_server::ControlPlaneServiceServer::new(self)
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+                .max_decoding_message_size(2 * 1024 * 1024)
+                .max_encoding_message_size(2 * 1024 * 1024),
+            uenv_common::service_auth::Incoming("server.control"),
+        )
     }
 }
 #[tonic::async_trait]
 impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
+    async fn report_preparation(
+        &self,
+        request: Request<pb::PreparationReport>,
+    ) -> Result<Response<pb::Ack>, Status> {
+        let worker = self.0.worker_id(request.metadata())?;
+        let report = wire::to_json(
+            "PreparationReport",
+            request.get_ref(),
+            &self.0.application.schema,
+        )
+        .map_err(status)?;
+        self.0
+            .application
+            .repository
+            .lock()
+            .map_err(|_| Status::internal("DATABASE_LOCK_POISONED"))?
+            .report_preparation(&worker, &report, SystemClock.unix_time_ms())
+            .map_err(status)?;
+        self.0.application.changed.notify_one();
+        Ok(ack())
+    }
     type ReadInputFileStream = super::file_grpc::FileStream;
     async fn read_input_file(
         &self,
@@ -103,8 +132,12 @@ impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
         request: Request<pb::InstanceStateReport>,
     ) -> Result<Response<pb::Ack>, Status> {
         let id = self.0.worker_id(request.metadata())?;
-        let value = wire::to_json("InstanceStateReport", request.get_ref(), &self.0.application.schema)
-            .map_err(status)?;
+        let value = wire::to_json(
+            "InstanceStateReport",
+            request.get_ref(),
+            &self.0.application.schema,
+        )
+        .map_err(status)?;
         self.0
             .application
             .report_instance_state(&id, &value, SystemClock.unix_time_ms())
@@ -116,8 +149,12 @@ impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
         request: Request<pb::InstanceOperationReport>,
     ) -> Result<Response<pb::Ack>, Status> {
         let id = self.0.worker_id(request.metadata())?;
-        let value = wire::to_json("InstanceOperationReport", request.get_ref(), &self.0.application.schema)
-            .map_err(status)?;
+        let value = wire::to_json(
+            "InstanceOperationReport",
+            request.get_ref(),
+            &self.0.application.schema,
+        )
+        .map_err(status)?;
         self.0
             .application
             .report_instance_operation(&id, &value, SystemClock.unix_time_ms())

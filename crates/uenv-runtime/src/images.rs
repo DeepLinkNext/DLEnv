@@ -50,19 +50,55 @@ pub fn execution_image<'a>(image: &'a str, registry_image: Option<&'a str>) -> R
     Ok(target)
 }
 
+/// Identity of the engine endpoint and host platform owning cached images.
+pub fn store_identity(engine: &Engine) -> Result<String> {
+    let command = engine.command()?;
+    Ok(format!(
+        "{:?}/{:?}/{}",
+        command.get_program(),
+        command.get_args().collect::<Vec<_>>(),
+        std::env::consts::ARCH
+    ))
+}
+
+/// Query the configured engine's local image store, rather than assuming /var/lib/docker.
+pub fn store_directory(engine: &Engine, timeout_ms: u64) -> Result<std::path::PathBuf> {
+    let format = match engine {
+        Engine::Docker { .. } => "{{.DockerRootDir}}",
+        Engine::Podman { .. } => "{{.Store.GraphRoot}}",
+        _ => return Err(ControlError::new("IMAGE_BACKEND_REQUIRED")),
+    };
+    let output = run(
+        engine.command()?.args(["info", "--format", format]),
+        timeout_ms,
+        4096,
+    )?;
+    let path = std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if output.exit_code != 0 || !path.is_absolute() || !path.is_dir() {
+        return Err(ControlError::new("STORAGE_CAPACITY_UNAVAILABLE"));
+    }
+    Ok(path)
+}
+
 pub fn prepare(
     engine: &Engine,
     image: &str,
     registry_image: Option<&str>,
     remaining: impl Fn() -> Result<u64>,
 ) -> Result<String> {
+    prepare_managed(engine, image, registry_image, remaining, || Ok(()))
+}
+
+/// Record ownership only after the engine proves this immutable image absent.
+pub fn prepare_managed(
+    engine: &Engine,
+    image: &str,
+    registry_image: Option<&str>,
+    remaining: impl Fn() -> Result<u64>,
+    before_pull: impl Fn() -> Result<()>,
+) -> Result<String> {
     let executable_image = execution_image(image, registry_image)?;
-    let command = engine.command()?;
-    let key = format!(
-        "{:?}/{:?}/{image}",
-        command.get_program(),
-        command.get_args().collect::<Vec<_>>()
-    );
+    let key = format!("{}/{image}", store_identity(engine)?);
     let lock = {
         let mut map = LOCKS
             .get_or_init(Default::default)
@@ -106,6 +142,7 @@ pub fn prepare(
         if execute(engine.command()?.arg("info"))?.exit_code != 0 {
             return Err(ControlError::new("IMAGE_INSPECTION_FAILED"));
         }
+        before_pull()?;
         let output =
             execute(
                 engine
@@ -123,6 +160,39 @@ pub fn prepare(
     crate::backends::validate_image_platform(&platform.stdout, std::env::consts::ARCH)?;
     Ok(executable_image.to_owned())
 }
+/// Remove only the exact registered object, without force or global pruning.
+pub fn remove(
+    engine: &Engine,
+    image: &str,
+    registry_image: Option<&str>,
+    timeout_ms: u64,
+) -> Result<()> {
+    let target = execution_image(image, registry_image)?;
+    if run(
+        engine.command()?.args(["image", "inspect", target]),
+        timeout_ms,
+        1024 * 1024,
+    )?
+    .exit_code
+        != 0
+    {
+        if run(engine.command()?.arg("info"), timeout_ms, 1024 * 1024)?.exit_code != 0 {
+            return Err(ControlError::new("IMAGE_INSPECTION_FAILED"));
+        }
+        // Same absence semantics as preparation; already removed is success.
+        return Ok(());
+    }
+    let output = run(
+        engine.command()?.args(["image", "rm", target]),
+        timeout_ms,
+        1024 * 1024,
+    )?;
+    if output.exit_code != 0 {
+        return Err(ControlError::new("IMAGE_RECLAMATION_DEFERRED"));
+    }
+    Ok(())
+}
+
 pub fn ready(engine: &Engine, backend_id: &str) -> Result<Vec<Value>> {
     let output = run(
         engine.command()?.args([

@@ -119,6 +119,19 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_batches(1)
         self.assertEqual(self.client.submit_prepared.call_count, 1)
 
+    async def test_seed_is_part_of_identity_and_defaults_to_zero(self):
+        await self.post()
+        await self.terminal('accepted')
+        self.assertEqual((await self.post({**self.input, 'seed': 0})).status, 200)
+        self.assertEqual((await self.post({**self.input, 'seed': 17})).status, 409)
+        self.assertEqual(self.client.prepare_hub.call_count, 1)
+
+    async def test_invalid_seed_is_rejected_before_preparation(self):
+        for seed in [-1, True, 1.5, '17', None]:
+            with self.subTest(seed=seed):
+                self.assertEqual((await self.post({**self.input, 'seed': seed})).status, 400)
+        self.client.prepare_hub.assert_not_called()
+
     async def test_same_key_different_input_conflicts_before_sdk(self):
         await self.post()
         await self.terminal('accepted')
@@ -158,8 +171,7 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
             for index, seed in enumerate((-1, False, None, '73', 1.5)):
                 with self.subTest(seed=seed):
                     self.key = f'invalid-seed-{index:04d}'
-                    self.assertEqual((await self.post({'run': run, 'samples': samples, 'seed': seed})).status, 202)
-                    await self.terminal('failed')
+                    self.assertEqual((await self.post({'run': run, 'samples': samples, 'seed': seed})).status, 400)
             self.assertEqual(self.client.submit_prepared.call_count, 1)
             self.client.prepare_hub.assert_not_called()
 
@@ -231,7 +243,7 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         body = deepcopy(self.input)
         del body["run"]["run_id"]
         body["batch_size"] = 3
-        body["seed"] = 314159
+        body["seed"] = 2147483647
         self.client.prepare_hub.side_effect = ValueError("temporarily unavailable")
         response = await self.post(body)
         first = await response.json()
@@ -251,16 +263,16 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(accepted["run_id"],first["run_id"])
         calls = self.client.prepare_hub.call_args_list
         self.assertEqual(calls[0],calls[1])
-        self.assertEqual(calls[1].kwargs['seed'], 314159)
+        self.assertEqual(calls[1].kwargs['seed'],2147483647)
         with closing(sqlite3.connect(Path(self.temp.name)/"submissions.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT batch_size FROM run_windows").fetchone()[0],3)
             self.assertIsNone(db.execute("SELECT intent FROM submissions").fetchone()[0])
 
     async def test_standardized_samples_reuse_prepare_not_hub_preparation(self):
         samples = [{'task': {'input': {'question': '2+3?'}}}]
-        await self.post({'run': {'run_id':self.run_id, 'purpose': 'evaluation'}, 'samples': samples, 'seed': 97})
+        await self.post({'run': {'run_id':self.run_id, 'purpose': 'evaluation'}, 'samples': samples, 'seed': 91})
         await self.terminal('accepted')
-        self.client.prepare.assert_called_once_with({'run_id':self.run_id, 'purpose': 'evaluation'}, samples, seed=97)
+        self.client.prepare.assert_called_once_with({'run_id':self.run_id, 'purpose': 'evaluation'}, samples, seed=91)
         self.client.prepare_hub.assert_not_called()
 
     async def test_configuration_query_reads_server_and_optional_web_name(self):

@@ -12,6 +12,20 @@ impl RunManagementApplication {
     pub fn new(schema: Arc<ContractSchema>, repository: SharedEpisodeRepository) -> Self {
         Self { schema, repository }
     }
+    pub fn warm_resources(&self, request: &Value, now: u64) -> Result<Value> {
+        self.schema.validate("ResourceWarmupRequest", request)?;
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .warm_resources(request, now)
+    }
+    pub fn warmup_status(&self, query: &Value) -> Result<Value> {
+        self.schema.validate("ResourceWarmupQuery", query)?;
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .warmup_status(uenv_contracts::string(query, "intent_id")?)
+    }
     pub fn register(&self, kind: &str, value: &Value, now: u64) -> Result<Value> {
         self.schema.validate(
             if kind == "run" {
@@ -65,12 +79,18 @@ impl RunManagementApplication {
             .observe_management(value, now)
     }
     pub fn workspace_quota(&self, value: &Value) -> Result<Value> {
-        self.schema.validate("WorkspaceQuotaRequest",value)?;
-        self.repository.lock().map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?.workspace_quota(value)
+        self.schema.validate("WorkspaceQuotaRequest", value)?;
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .workspace_quota(value)
     }
     pub fn begin_training_attempt(&self, value: &Value, now: u64) -> Result<Value> {
-        self.schema.validate("TrainingAttemptRequest",value)?;
-        self.repository.lock().map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?.begin_training_attempt(value,now)
+        self.schema.validate("TrainingAttemptRequest", value)?;
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .begin_training_attempt(value, now)
     }
     pub fn catalog(&self, value: &Value, now: u64) -> Result<Value> {
         self.schema.validate("RunCatalogQuery", value)?;

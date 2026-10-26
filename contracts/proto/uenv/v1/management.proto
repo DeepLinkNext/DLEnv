@@ -3,8 +3,11 @@ package uenv.v1;
 import "uenv/v1/annotations.proto";
 import "uenv/v1/common.proto";
 import "uenv/v1/task.proto";
+import "uenv/v1/execution.proto";
 
 service RunManagementService {
+  rpc WarmResources(ResourceWarmupRequest) returns (ResourceWarmupStatus);
+  rpc GetWarmup(ResourceWarmupQuery) returns (ResourceWarmupStatus);
   rpc RegisterRun(ManagedRunRegistration) returns (ManagedRecord);
   rpc RegisterTraining(TrainingRegistration) returns (ManagedRecord);
   rpc GetRecord(ManagedQuery) returns (ManagedRecord);
@@ -231,4 +234,22 @@ message WorkspaceQuotaSnapshot {
   optional int64 queued_episodes = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】queued_episodes\",\"minimum\":0}"];
   optional int64 running_episodes = 5 [(required) = true, (field_rule) = "{\"description\":\"【功能：平台运行控制】running_episodes\",\"minimum\":0}"];
   optional int64 result_charged_bytes = 6 [(field_rule) = "{\"description\":\"【功能：存储管理】result_charged_bytes\",\"minimum\":0}"];
+}
+
+message ResourceWarmupRequest {
+  option (message_rule) = "{\"additionalProperties\": false, \"description\": \"【功能：管理员预热】沿用任务准备队列，登记和查询有期限的预热意图\"}";
+  optional string intent_id = 1 [(required) = true, (field_rule) = "{\"description\": \"【功能：管理员预热】intent_id\", \"minLength\": 1, \"maxLength\": 128}"];
+  repeated string worker_ids = 2 [(required) = true, (field_rule) = "{\"description\": \"【功能：管理员预热】worker_ids\", \"minItems\": 1, \"maxItems\": 100, \"uniqueItems\": true}"];
+  repeated ResourceSelection selections = 3 [(required) = true, (field_rule) = "{\"description\": \"【功能：管理员预热】selections\", \"minItems\": 1, \"maxItems\": 128}"];
+}
+
+message ResourceWarmupQuery {
+  option (message_rule) = "{\"additionalProperties\": false, \"description\": \"【功能：管理员预热】沿用任务准备队列，登记和查询有期限的预热意图\"}";
+  optional string intent_id = 1 [(required) = true, (field_rule) = "{\"description\": \"【功能：管理员预热】intent_id\", \"minLength\": 1, \"maxLength\": 128}"];
+}
+
+message ResourceWarmupStatus {
+  option (message_rule) = "{\"additionalProperties\": false, \"description\": \"【功能：管理员预热】沿用任务准备队列，登记和查询有期限的预热意图\"}";
+  optional string intent_id = 1 [(required) = true, (field_rule) = "{\"description\": \"【功能：管理员预热】intent_id\"}"];
+  repeated PreparationReport preparations = 2 [(required) = true, (field_rule) = "{\"description\": \"【功能：管理员预热】preparations\"}"];
 }

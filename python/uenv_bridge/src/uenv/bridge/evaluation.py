@@ -165,7 +165,7 @@ def observe_prepared(client, prepared, *, output=None, timeout=None):
     client.registry.validate("BatchRequest", prepared)
     run_id = prepared["run_spec"]["run_id"]
     registration = run_registration(prepared)
-    remaining = wait_for_initial_run(client, registration, prepared["run_spec"]["limits"]["total_timeout_ms"], timeout)
+    remaining = _wait_for_initial_run(client, registration, prepared["run_spec"]["limits"]["total_timeout_ms"], timeout)
     return evaluate_prepared(client, prepared, output=output, timeout=remaining, _observe_only=True)
 
 
@@ -176,7 +176,7 @@ def observe_run(client, run_id, *, output=None, timeout=None, stop_event=None):
     validate_observation_plan(client.registry, plan)
     if plan["registration"]["run_id"] != run_id:
         raise ValueError("RUN_OBSERVATION_IDENTITY_MISMATCH")
-    remaining = wait_for_initial_run(client, plan["registration"], plan["total_timeout_ms"], timeout,stop_event=stop_event)
+    remaining = _wait_for_initial_run(client, plan["registration"], plan["total_timeout_ms"], timeout,stop_event=stop_event)
     # This is observation state, deliberately not a valid BatchRequest. It never
     # contains task input, private_data, resolved artifacts, or submit identities.
     selection = {"run_spec": {"run_id": run_id, "scoring": {"enabled": plan["scoring_enabled"]}},
@@ -185,8 +185,7 @@ def observe_run(client, run_id, *, output=None, timeout=None, stop_event=None):
                              _observe_only=True, _observation_plan=plan,stop_event=stop_event)
 
 
-def wait_for_initial_run(client, registration, total_timeout_ms, timeout, *, stop_event=None):
-    """Wait for a registered controller's first execution window, without submitting."""
+def _wait_for_initial_run(client, registration, total_timeout_ms, timeout, *, stop_event=None):
     run_id = registration["run_id"]
     started = time.monotonic()
     initial_budget = min(60.0, total_timeout_ms / 1000)

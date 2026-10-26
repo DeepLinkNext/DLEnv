@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from .web_access import PRINCIPAL
 from uenv.sdk.tls import context as tls_context
 
 LOCAL_HEADER = "X-UEnv-Owner-Local"
@@ -46,7 +47,9 @@ def owner_routing(settings, require_management, read_token, slots):
     @web.middleware
     async def route(request, handler):
         identifier = request.match_info.get("training_id") or request.match_info.get("operation_id")
-        if not peers or identifier is None:
+        # Workspace handlers own local-training identity and permission checks.
+        # Only operator-managed jobs participate in peer owner discovery.
+        if PRINCIPAL in request or not peers or identifier is None:
             return await handler(request)
         # Authorize before probing another gateway, including on GET requests.
         state = require_management(request)

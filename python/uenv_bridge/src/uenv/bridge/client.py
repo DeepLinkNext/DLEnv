@@ -695,6 +695,39 @@ class UEnvClient:
             self.registry,
         )
 
+    def pause(self, episode_id, reason="Paused by caller"):
+        """Ask the Worker to stop at the next safe boundary and commit a
+        checkpoint. The episode parks in `paused` (not terminal) once the
+        Worker reports the committed checkpoint."""
+        request = {
+            "request_id": str(uuid4()),
+            "episode_id": episode_id,
+            "reason": reason,
+        }
+        return decode(
+            self.stub.PauseEpisode(
+                encode(request, pb.CancelRequest, self.registry),
+                timeout=self.rpc_timeout,
+            ),
+            self.registry,
+        )
+
+    def resume(self, episode_id, reason="Resumed by caller"):
+        """Requeue a paused episode; the next attempt resumes from the
+        committed checkpoint instead of starting over."""
+        request = {
+            "request_id": str(uuid4()),
+            "episode_id": episode_id,
+            "reason": reason,
+        }
+        return decode(
+            self.stub.ResumeEpisode(
+                encode(request, pb.CancelRequest, self.registry),
+                timeout=self.rpc_timeout,
+            ),
+            self.registry,
+        )
+
     def instance_state(self, episode_id, *, timeout=None):
         """Read the Worker-owned instance state through the authenticated Server."""
         budget = _rpc_timeout(self.rpc_timeout, timeout)

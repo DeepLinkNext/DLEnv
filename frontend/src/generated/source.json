@@ -1709,7 +1709,9 @@
         "platform_rootfs": "config/../rootfs",
         "session_directory": "state/worker/sessions",
         "preparation": {
-          "mode": "eager"
+          "min_free_bytes": 1073741824,
+          "reserve_bytes_per_preparation": 268435456,
+          "concurrency": 4
         },
         "default_process_profile": "tutorial",
         "process_profiles": {

@@ -10,6 +10,7 @@ message StateEvent {
   option (message_rule) = "{\"description\":\"【功能：轨迹生命周期记录】基础生命周期事件\",\"additionalProperties\":false}";
   optional string phase = 1 [json_name = "phase", (required) = true, (field_rule) = "{\"description\":\"【功能：轨迹生命周期记录】执行阶段\",\"enum\":[\"preparing\",\"running\",\"scoring\",\"finalizing\",\"cleaning\"]}"];
   optional SessionRef session = 2 [json_name = "session", (field_rule) = "{\"description\":\"【功能：轨迹生命周期记录】Worker 在获得运行资源后填写会话身份；后续状态事件和清理据此关联同一资源会话\"}"];
+  optional bool resumed = 3 [json_name = "resumed", (field_rule) = "{\"description\":\"【功能：断点续跑标记】本次 attempt 由已提交检查点续跑时为 true；从头执行时缺省\"}"];
 }
 
 message TrajectoryEvent {
@@ -48,7 +49,7 @@ message TrajectoryManifest {
 
 message TerminalEvent {
   option (message_rule) = "{\"description\":\"【功能：轨迹终态记录】轨迹内终态摘要，避免与 EpisodeResult.trajectory_ref 形成 digest 环\",\"additionalProperties\":false}";
-  optional string execution_status = 1 [json_name = "execution_status", (required) = true, (field_rule) = "{\"description\":\"【功能：轨迹终态记录】终态\",\"enum\":[\"completed\",\"failed\",\"timeout\",\"cancelled\"]}"];
+  optional string execution_status = 1 [json_name = "execution_status", (required) = true, (field_rule) = "{\"description\":\"【功能：轨迹终态记录】终态；paused 表示本 attempt 已提交检查点暂停，episode 可由后续 attempt 续跑\",\"enum\":[\"completed\",\"failed\",\"timeout\",\"cancelled\",\"paused\"]}"];
   optional Usage usage = 2 [json_name = "usage", (required) = true, (field_rule) = "{\"description\":\"【功能：轨迹终态记录】Worker 填写本 episode 最终预算用量与调用次数；响应未确认调用按预留计入，实际训练 token 读取 generation 事件\"}"];
   optional ErrorRecord error = 3 [json_name = "error", (field_rule) = "{\"description\":\"【功能：轨迹终态记录】Worker 在失败、超时或取消时填写终态错误；结果读取端用它解释结束原因\"}"];
 }

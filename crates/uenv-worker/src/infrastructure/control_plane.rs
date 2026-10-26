@@ -19,6 +19,30 @@ impl ControlPlaneClient {
             schema,
         }
     }
+    /// Startup configuration is an ordinary warmup intent, never a local queue.
+    pub async fn warm_resources(&self, request: &Value) -> Result<()> {
+        let channel = uenv_common::configuration::grpc_endpoint(self.endpoint.clone())
+            .map_err(|_| ControlError::new("INVALID_SERVER_ENDPOINT"))?
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .connect()
+            .await
+            .map_err(|_| ControlError::new("SERVER_UNAVAILABLE"))?;
+        let mut client =
+            pb::run_management_service_client::RunManagementServiceClient::with_interceptor(
+                channel,
+                uenv_common::service_auth::Outgoing(self.endpoint.clone()),
+            );
+        client
+            .warm_resources(self.request(wire::from_json(
+                "ResourceWarmupRequest",
+                request,
+                &self.schema,
+            )?))
+            .await
+            .map_err(transport_error)?;
+        Ok(())
+    }
     fn request<T>(&self, message: T) -> Request<T> {
         let mut request = Request::new(message);
         request.metadata_mut().insert_bin(
@@ -30,7 +54,9 @@ impl ControlPlaneClient {
     async fn connect(
         &self,
     ) -> Result<
-        pb::control_plane_service_client::ControlPlaneServiceClient<uenv_common::service_auth::AuthChannel>,
+        pb::control_plane_service_client::ControlPlaneServiceClient<
+            uenv_common::service_auth::AuthChannel,
+        >,
     > {
         let channel = uenv_common::configuration::grpc_endpoint(self.endpoint.clone())
             .map_err(|_| ControlError::new("INVALID_SERVER_ENDPOINT"))?
@@ -39,7 +65,12 @@ impl ControlPlaneClient {
             .connect()
             .await
             .map_err(|_| ControlError::new("SERVER_UNAVAILABLE"))?;
-        Ok(pb::control_plane_service_client::ControlPlaneServiceClient::with_interceptor(channel, uenv_common::service_auth::Outgoing(self.endpoint.clone())))
+        Ok(
+            pb::control_plane_service_client::ControlPlaneServiceClient::with_interceptor(
+                channel,
+                uenv_common::service_auth::Outgoing(self.endpoint.clone()),
+            ),
+        )
     }
 }
 fn transport_error(error: Status) -> ControlError {
@@ -52,6 +83,19 @@ fn transport_error(error: Status) -> ControlError {
 }
 #[tonic::async_trait]
 impl WorkerServer for ControlPlaneClient {
+    async fn report_preparation(&self, report: &Value) -> Result<()> {
+        self.connect()
+            .await?
+            .report_preparation(self.request(wire::from_json(
+                "PreparationReport",
+                report,
+                &self.schema,
+            )?))
+            .await
+            .map_err(transport_error)?;
+        Ok(())
+    }
+
     async fn acquire_model_permit(&self, value: &Value) -> Result<Value> {
         let mut client = self.connect().await?;
         let response = client
@@ -129,7 +173,12 @@ impl WorkerServer for ControlPlaneClient {
             .accepted
             == Some(true))
     }
-    async fn report_result(&self, report: &Value, files: &Path) -> Result<bool> {
+    async fn report_result(
+        &self,
+        report: &Value,
+        files: &Path,
+        schema: Arc<ContractSchema>,
+    ) -> Result<bool> {
         let mut client = file_client::connect(&self.endpoint)
             .await
             .map_err(transport_error)?;
@@ -138,12 +187,12 @@ impl WorkerServer for ControlPlaneClient {
             &self.worker_id,
             files.to_path_buf(),
             report,
-            self.schema.clone(),
+            schema.clone(),
         )
         .await
         .map_err(transport_error)?;
         Ok(client
-            .report_result(self.request(wire::from_json("ResultReport", report, &self.schema)?))
+            .report_result(self.request(wire::from_json("ResultReport", report, &schema)?))
             .await
             .map_err(transport_error)?
             .into_inner()
@@ -154,22 +203,28 @@ impl WorkerServer for ControlPlaneClient {
         let mut client = self.connect().await?;
         Ok(client
             .report_instance_state(self.request(wire::from_json(
-                "InstanceStateReport", report, &self.schema,
+                "InstanceStateReport",
+                report,
+                &self.schema,
             )?))
             .await
             .map_err(transport_error)?
             .into_inner()
-            .accepted == Some(true))
+            .accepted
+            == Some(true))
     }
     async fn report_instance_operation(&self, report: &Value) -> Result<bool> {
         let mut client = self.connect().await?;
         Ok(client
             .report_instance_operation(self.request(wire::from_json(
-                "InstanceOperationReport", report, &self.schema,
+                "InstanceOperationReport",
+                report,
+                &self.schema,
             )?))
             .await
             .map_err(transport_error)?
             .into_inner()
-            .accepted == Some(true))
+            .accepted
+            == Some(true))
     }
 }

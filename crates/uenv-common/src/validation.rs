@@ -11,8 +11,16 @@ use uenv_contracts::u64_field;
 pub fn seal_plan(plan: &Value) -> Result<Value> {
     let mut object = object(plan, "ExecutionPlan")?.clone();
     object.remove("plan_digest");
-    let value = Value::Object(object.clone());
-    object.insert("plan_digest".to_owned(), Value::String(digest(&value)?));
+    // checkpoint_resume is an execution directive pointing at digest-verified
+    // checkpoint state, not part of the locked execution configuration; the
+    // checkpoint manifest digest computed by Runtime
+    // already excludes it. Excluding it here keeps one attempt's identity
+    // stable across a same-attempt (Worker-local) resume. The field itself
+    // stays in the returned Plan; only the digest input is stripped.
+    let mut digest_input = object.clone();
+    digest_input.remove("checkpoint_resume");
+    let sealed_digest = digest(&Value::Object(digest_input))?;
+    object.insert("plan_digest".to_owned(), Value::String(sealed_digest));
     Ok(Value::Object(object))
 }
 
@@ -222,6 +230,36 @@ pub fn validate_result_for_plan(
 mod interaction_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn seal_plan_digest_ignores_checkpoint_resume_but_keeps_the_field() {
+        let base = json!({
+            "episode_id":"episode-1", "run_id":"run-1", "attempt_id":1, "seed":7,
+            "task":{"x":1}
+        });
+        let sealed = seal_plan(&base).unwrap();
+        let mut resumed = sealed.clone();
+        resumed["checkpoint_resume"] = json!({"manifest":{"generation":3},"state":{}});
+        // Attaching the resume directive must not change the sealed digest,
+        // or a same-attempt Worker-local resume would invalidate the Plan
+        // (and its trajectory spool identity) it is resuming.
+        assert_eq!(
+            seal_plan(&resumed).unwrap()["plan_digest"],
+            sealed["plan_digest"]
+        );
+        let resealed = seal_plan(&resumed).unwrap();
+        assert_eq!(
+            resealed["checkpoint_resume"],
+            json!({"manifest":{"generation":3},"state":{}})
+        );
+        // Locked configuration changes still change the digest.
+        let mut changed = sealed.clone();
+        changed["seed"] = json!(8);
+        assert_ne!(
+            seal_plan(&changed).unwrap()["plan_digest"],
+            sealed["plan_digest"]
+        );
+    }
 
     #[test]
     fn interaction_plan_and_result_do_not_require_dataset_identity() {

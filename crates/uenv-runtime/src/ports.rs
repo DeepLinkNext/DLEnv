@@ -22,6 +22,20 @@ pub trait Backend {
     fn resource_sample(&self) -> Option<Value> {
         None
     }
+    /// Directory whose contents form the attempt workspace snapshot, when the
+    /// backend keeps the workspace on the Worker filesystem. `None` means the
+    /// backend cannot snapshot (for example a remote instance); a checkpoint
+    /// then records no workspace snapshot and resume must re-attach or fail
+    /// explicitly rather than pretend the workspace survived.
+    fn workspace_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// Restore workspace contents from an archive produced by
+    /// `checkpoint::archive_directory`. Called on a freshly opened backend
+    /// before the environment is prepared.
+    fn restore_workspace(&mut self, _archive: &[u8]) -> Result<()> {
+        Err(crate::ControlError::new("WORKSPACE_RESTORE_UNSUPPORTED"))
+    }
     fn close(&mut self) -> Result<()>;
 }
 
@@ -47,6 +61,46 @@ pub trait ToolHost {
     /// Stops tool-owned background writers; success means no later writes.
     fn freeze(&mut self, remaining_timeout_ms: u64) -> Result<()>;
     fn close(&mut self) -> Result<()>;
+}
+
+/// Outcome of admitting one side-effecting operation against the durable
+/// operation ledger used for checkpoint resume.
+pub enum OperationAdmission {
+    /// The operation has not run in this ledger epoch; execute it now.
+    Execute,
+    /// The operation already completed in this ledger epoch with a verified
+    /// identical request; replay the recorded result instead of re-executing.
+    Replay(Value),
+}
+
+/// Durable record of model/tool operations for one rollout ledger epoch.
+/// Implementations must persist `accepted` before the caller executes, and
+/// `completed` (with the exact result) before the result is delivered onward.
+/// An operation left `accepted` after a crash is *unknown*: admission of the
+/// same operation id must fail rather than blindly re-executing it.
+pub trait OperationLedger {
+    fn admit(
+        &mut self,
+        operation_id: &str,
+        kind: &str,
+        request_digest: &str,
+    ) -> Result<OperationAdmission>;
+    fn complete(&mut self, operation_id: &str, result: &Value) -> Result<()>;
+}
+
+/// Sink for durable checkpoint commits at safe boundaries (no operation in
+/// flight). `commit_checkpoint` returns the committed manifest; the caller
+/// treats a checkpoint as resumable only after this returns successfully.
+pub trait CheckpointSink {
+    fn commit_checkpoint(&mut self, state: &Value) -> Result<Value>;
+    /// Whether a pause was requested for this episode; polled only at safe
+    /// boundaries, never interrupts an in-flight operation.
+    fn pause_requested(&mut self) -> bool {
+        false
+    }
+    fn last_manifest(&self) -> Option<Value> {
+        None
+    }
 }
 
 /// Converts the selected model API using command.tools as the only tool table.

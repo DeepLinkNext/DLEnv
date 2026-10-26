@@ -854,143 +854,6 @@ def management_targets(cluster):
     return {"workers": result, "server": cluster.endpoint("server"), "hub": cluster.endpoint("hub")}
 
 
-def _selected_resource(configs, request):
-    """Only resource selection changes here; node preflight still validates config."""
-    desired = deepcopy(configs)
-    worker = desired["worker"]
-    role = request["role"]
-    key = {"dataset": "datasets", "agent": "agents", "tools": "tools"}[role]
-    entry = deepcopy(request["dataset"] if role == "dataset" else request["component"])
-    identity = ("id", "revision", "split", "subset") if role == "dataset" else ("id", "version")
-    entries = worker["components"][key]
-    matches = [i for i, current in enumerate(entries) if all(current.get(k) == entry.get(k) for k in identity)]
-    if len(matches) > 1:
-        raise ValueError("DUPLICATE_RESOURCE_CONFIGURATION")
-    if role == "dataset":
-        profiles = request.get("process_profiles", [])
-        if any(profile not in worker["runtime"].get("process_profiles", {}) for profile in profiles):
-            raise ValueError("PROCESS_PROFILE_NOT_INSTALLED")
-        if profiles:
-            entry["process_profiles"] = sorted(set(profiles))
-    if matches:
-        current = entries[matches[0]]
-        if "digest" in entry and current.get("digest", entry["digest"]) != entry["digest"]:
-            raise ValueError("COMPONENT_DIGEST_CONFLICT")
-        if role == "dataset":
-            profiles = sorted(set(current.get("process_profiles", [])) | set(entry.get("process_profiles", [])))
-            if profiles:
-                entry["process_profiles"] = profiles
-        entries[matches[0]] = {**current, **entry}
-    else:
-        entries.append(entry)
-    return desired
-
-
-def _without_selected(configs, request):
-    values = deepcopy(configs)
-    key = {"dataset": "datasets", "agent": "agents", "tools": "tools"}[request["role"]]
-    reference = request["dataset"] if request["role"] == "dataset" else request["component"]
-    fields = ("id", "revision", "split", "subset") if request["role"] == "dataset" else ("id", "version")
-    values["worker"]["components"][key] = [item for item in values["worker"]["components"][key]
-        if not all(item.get(field) == reference.get(field) for field in fields)]
-    return json.dumps(values, sort_keys=True)
-
-
-def enable_resources(cluster_path, request):
-    """Maintain selected existing nodes; never install a new node or a runtime."""
-    allowed = {"worker_ids", "role", "component", "dataset", "process_profiles"}
-    if not isinstance(request, dict) or set(request) - allowed or request.get("role") not in {"dataset", "agent", "tools"}:
-        raise ValueError("INVALID_RESOURCE_ENABLEMENT")
-    identifiers = request.get("worker_ids")
-    if (not isinstance(identifiers, list) or not identifiers or len(identifiers) > 100
-            or any(not isinstance(v, str) or not v for v in identifiers) or len(set(identifiers)) != len(identifiers)):
-        raise ValueError("INVALID_WORKER_SELECTION")
-    component = request.get("component")
-    if (not isinstance(component, dict) or set(component) != {"id", "version", "digest"}
-            or not all(isinstance(v, str) and v for v in component.values())
-            or not re.fullmatch(r"sha256:[0-9a-f]{64}", component["digest"])):
-        raise ValueError("PINNED_COMPONENT_REQUIRED")
-    if request["role"] == "dataset":
-        dataset = request.get("dataset")
-        if not isinstance(dataset, dict) or set(dataset) != {"id", "revision", "split", "subset"} or not all(isinstance(v, str) for v in dataset.values()):
-            raise ValueError("PINNED_DATASET_REQUIRED")
-    elif "dataset" in request or "process_profiles" in request:
-        raise ValueError("DATASET_SETTINGS_ON_CODE_PACKAGE")
-    profiles = request.get("process_profiles", [])
-    if not isinstance(profiles, list) or any(not isinstance(p, str) for p in profiles):
-        raise ValueError("INVALID_PROCESS_PROFILES")
-    path = Path(cluster_path).resolve(strict=True)
-    cluster = load_cluster(path, ROOT)
-    state = Path.home() / ".local/state/uenv/clusters" / cluster.name
-    state.mkdir(parents=True, mode=0o700, exist_ok=True)
-    if state.is_symlink():
-        raise ValueError("CLUSTER_STATE_SYMLINK")
-    results, cache = [], {}
-    with deployment_lock(state):
-        cluster = load_cluster(path, ROOT)
-        targets = {effective_configs(cluster, n)["worker"]["worker_id"]: n for n in cluster.nodes if "worker" in n.roles}
-        if set(identifiers) - targets.keys():
-            raise ValueError("WORKER_NOT_MANAGED_BY_CLUSTER")
-        before_bytes = path.read_bytes()
-        raw = yaml.safe_load(before_bytes)
-        # Check purely local constraints for all targets before any remote write.
-        for identifier in identifiers:
-            _selected_resource(effective_configs(cluster, targets[identifier]), request)
-        try:
-            for identifier in identifiers:
-                node = targets[identifier]
-                try:
-                    source = effective_configs(cluster, node)
-                    desired = _selected_resource(source, request)
-                    with connection(node, cache, interactive=False) as client:
-                        installed = installed_node(client, node)
-                        if not installed:
-                            raise ValueError("WORKER_NOT_INSTALLED")
-                        if installed.get("configuration_update"):
-                            recover_node_configuration(client, node)
-                            installed = installed_node(client, node)
-                        if installed.get("step") != "complete":
-                            raise ValueError("NODE_INSTALLATION_INCOMPLETE")
-                        current = installed["configs"]
-                        # A previous interrupted request may have saved desired
-                        # selection before changing this node. Only that exact
-                        # resource difference can converge; preserve other drift.
-                        if _without_selected(current, request) != _without_selected(source, request):
-                            raise ValueError("NODE_CONFIGURATION_DRIFT")
-                        if json.dumps(_selected_resource(current, request), sort_keys=True) != json.dumps(desired, sort_keys=True):
-                            raise ValueError("NODE_RESOURCE_CONFIGURATION_DRIFT")
-                        update_node_configuration(client, node, current, desired, check_only=True)
-                        if path.read_bytes() != before_bytes:
-                            raise ValueError("CLUSTER_CONFIGURATION_CHANGED")
-                        authored = _selected_resource({"worker": node.configs["worker"]}, request)["worker"]
-                        if authored != node.configs["worker"]:
-                            directory = path.parent / ".console-config"
-                            directory.mkdir(mode=0o700, exist_ok=True)
-                            if directory.is_symlink():
-                                raise ValueError("CLUSTER_CONFIG_SYMLINK")
-                            output = directory / (cluster.name + "-" + node.name + "-worker.yaml")
-                            atomic(output, yaml.safe_dump(authored, sort_keys=False))
-                            raw["hosts"][node.name]["configs"]["worker"] = output.relative_to(path.parent).as_posix()
-                            before_bytes = yaml.safe_dump(raw, sort_keys=False).encode()
-                            atomic(path, before_bytes)
-                            node.configs["worker"] = authored
-                        update_node_configuration(client, node, current, desired)
-                        verified = installed_node(client, node)
-                        if verified.get("health_error") or verified.get("configs") != desired:
-                            raise ValueError("WORKER_PREPARATION_NOT_READY")
-                        references = verified.get("report", {}).get("verified_worker", {}).get("components", [])
-                        if component not in references:
-                            raise ValueError("WORKER_COMPONENT_NOT_VERIFIED")
-                        results.append({"worker_id": identifier, "state": "succeeded"})
-                except Exception as error:
-                    # Do not publish SSH errors, paths or raw remote output.
-                    code = str(error) if isinstance(error, ValueError) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,100}", str(error)) else type(error).__name__
-                    results.append({"worker_id": identifier, "state": "failed", "error": code})
-        finally:
-            cache.clear()
-    return {"workers": results}
-
-
 def register_cluster_credential(cluster_path, request):
     """Keep secrets in the installer-owned store and deliver to every managed Worker."""
     if not isinstance(request, dict) or set(request) - {"reference", "secret"}:
@@ -1059,17 +922,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cluster", required=True, type=Path)
     parser.add_argument("--nodes", nargs="+", help="Install/check Worker-only nodes, or maintain one Server/Worker node")
-    parser.add_argument("--action", choices=("install", "check", "upgrade", "rollback", "targets", "enable", "credentials"), default="install")
+    parser.add_argument("--action", choices=("install", "check", "upgrade", "rollback", "targets", "credentials"), default="install")
     parser.add_argument("--plan", action="store_true")
     parser.add_argument("--yes", action="store_true")
     args = parser.parse_args(argv)
     if args.nodes is not None and args.action not in {"install", "check", "upgrade", "rollback"}:
         parser.error("--nodes is supported for install/check/upgrade/rollback")
-    if args.action in {"targets", "enable", "credentials"}:
+    if args.action in {"targets", "credentials"}:
         if args.action == "targets":
             result = management_targets(load_cluster(args.cluster, ROOT))
-        elif args.action == "enable":
-            result = enable_resources(args.cluster, json.load(sys.stdin))
         else:
             result = register_cluster_credential(args.cluster, json.load(sys.stdin))
         print(json.dumps(result, ensure_ascii=False))

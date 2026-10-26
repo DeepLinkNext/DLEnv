@@ -67,6 +67,27 @@ message ExecutionPlan {
   optional Resources scheduling_prior = 26 [json_name = "scheduling_prior", (field_rule) = "{\"description\":\"【功能：Hub 资源估值先验】Server 从已锁定 dataset_package 版本的 PackageManifest 派生，仅作为调度冷启动估值；不替代 backend.resources 执行限制\"}"];
   optional string execution_kind = 27 [json_name = "execution_kind", (field_rule) = "{\"enum\":[\"agent_episode\",\"instance_interaction\"],\"description\":\"【功能：执行监督模式】锁定本次执行路径\"}"];
   optional InstanceSpec instance = 28 [json_name = "instance", (field_rule) = "{\"description\":\"【功能：环境实例交互】锁定的 env-gateway 实例约束\"}"];
+  optional CheckpointResume checkpoint_resume = 29 [json_name = "checkpoint_resume", (field_rule) = "{\"description\":\"【功能：断点续跑】Server 仅为同一 rollout 的续跑 attempt 填写；Worker 据此恢复已提交检查点并回放已完成操作，从头重跑的新 attempt 禁止填写\"}"];
+}
+
+message CheckpointManifest {
+  option (message_rule) = "{\"description\":\"【功能：断点续跑】Worker 在安全边界提交的检查点清单；对象先写入内容寻址存储并校验摘要，清单提交后才可被恢复引用\",\"additionalProperties\":false}";
+  optional string checkpoint_id = 1 [json_name = "checkpoint_id", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点稳定身份，由 episode、账本 epoch 与 generation 组成\",\"minLength\":1,\"maxLength\":512}"];
+  optional string episode_id = 2 [json_name = "episode_id", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点所属 episode\",\"minLength\":1,\"maxLength\":256}"];
+  optional string epoch = 3 [json_name = "epoch", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】操作账本作用域；同一 rollout 的续跑沿用，从头重跑使用新 epoch\",\"minLength\":1,\"maxLength\":512}"];
+  optional int64 generation = 4 [json_name = "generation", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点代次，从 1 递增；恢复必须先原子认领该 generation，防止双执行者\",\"minimum\":1}"];
+  optional int64 attempt_id = 5 [json_name = "attempt_id", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】写出该检查点的 attempt\",\"minimum\":1}"];
+  optional ArtifactRef state_ref = 6 [json_name = "state_ref", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】内容寻址的状态对象引用；恢复前必须按摘要校验完整字节\"}"];
+  optional string plan_digest = 7 [json_name = "plan_digest", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】写出检查点时锁定 Plan 的摘要（不含 checkpoint_resume 本身）；恢复时必须一致\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}"];
+  optional int64 next_operation_seq = 8 [json_name = "next_operation_seq", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】下一个待执行操作的账本序号；小于该序号的操作均已完成并可回放\",\"minimum\":0}"];
+  optional int64 created_at_ms = 9 [json_name = "created_at_ms", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点提交时间 UTC 毫秒\",\"minimum\":0}"];
+  optional ArtifactRef workspace_snapshot_ref = 10 [json_name = "workspace_snapshot_ref", (field_rule) = "{\"description\":\"【功能：断点续跑】可选的工作区快照对象引用；后端不支持快照时省略，恢复同节点工作区或按后端契约处理\"}"];
+}
+
+message CheckpointResume {
+  option (message_rule) = "{\"description\":\"【功能：断点续跑】Server 在续跑 attempt 的 Plan 中携带的已提交检查点；state 为 Worker 写出的状态对象原文，Worker 必须先校验其摘要与 manifest 一致再恢复\",\"additionalProperties\":false}";
+  optional CheckpointManifest manifest = 1 [json_name = "manifest", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】待恢复的已提交检查点清单\"}"];
+  optional bytes state = 2 [(json_value) = true, json_name = "state", (required) = true, (field_rule) = "{\"description\":\"【功能：断点续跑】检查点状态对象原文（JSON）；至少包含版本、操作游标、用量、当前 observation 与轨迹确认序号，凭据禁止写入\"}"];
 }
 
 message DispatchRequest {
@@ -79,10 +100,12 @@ message DispatchRequest {
   optional SchedulingEstimate shadow_estimate = 6 [json_name = "shadow_estimate", (field_rule) = "{\"description\":\"【功能：内部调度观测】静态放置期间记录的预测值；不参与本次实际装箱和执行限制\"}"];
 }
 
+// Keep the legacy provisional provenance label readable for frozen dispatches.
+// Current producers use online_profile; existing leases still require exact abort/report acknowledgement.
 message SchedulingEstimate {
   option (message_rule) = "{\"description\":\"【功能：调度资源估值】Server reservation 的资源估值审计信息；不是 episode 执行限制\",\"additionalProperties\":false}";
   optional Resources resources = 1 [json_name = "resources", (required) = true, (field_rule) = "{\"description\":\"【功能：调度资源估值】使用契约 Resources 单位的调度装箱输入\"}"];
-  optional string source = 2 [json_name = "source", (required) = true, (field_rule) = "{\"enum\":[\"execution_resources\",\"request_spec\",\"hub_prior\",\"online_profile\",\"platform_default\"],\"description\":\"【功能：调度资源估值】动态内存估值来源；未采样的 CPU、磁盘和进程维度保留执行资源申请值\"}"];
+  optional string source = 2 [json_name = "source", (required) = true, (field_rule) = "{\"enum\":[\"execution_resources\",\"request_spec\",\"hub_prior\",\"online_profile\",\"online_profile_provisional\",\"platform_default\"],\"description\":\"【功能：调度资源估值】动态内存估值来源；未采样的 CPU、磁盘和进程维度保留执行资源申请值\"}"];
   optional int64 profile_version = 3 [json_name = "profile_version", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：调度资源估值】画像版本；非画像来源为 0\"}"];
 }
 
@@ -95,7 +118,7 @@ message EpisodeResult {
   reserved "task_id";
   optional string sample_id = 15 [json_name = "sample_id", (field_rule) = "{\"description\": \"【功能：样本身份关联】数据集内的原始样本编号，与 dataset 共同确定样本\", \"minLength\": 1}"];
   optional DatasetRef dataset = 16 [json_name = "dataset", (field_rule) = "{\"description\": \"【功能：样本身份关联】样本所属数据集、固定版本、划分及子集\"}"];
-  optional string execution_status = 5 [json_name = "execution_status", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】执行是否完成\",\"enum\":[\"completed\",\"failed\",\"timeout\",\"cancelled\"]}"];
+  optional string execution_status = 5 [json_name = "execution_status", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】执行是否完成；paused 表示已在安全边界提交检查点并可续跑，不是终态\",\"enum\":[\"completed\",\"failed\",\"timeout\",\"cancelled\",\"paused\"]}"];
   optional ScoreResult score = 6 [json_name = "score", (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】仅实际评分时产生；无评分省略，Server 结合 ExecutionPlan 校验应有评分，不能伪造零分\"}"];
   optional bytes final_answer = 7 [(json_value) = true, json_name = "final_answer", (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】Agent.run 显式返回的最终提交；文本、补丁文本、文件引用复用 ContentPart；可为空，例如仅按交互轨迹评分，不自动提取最后一次模型响应或工作区修改\",\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/ContentPart\"}}"];
   optional string termination_reason = 8 [json_name = "termination_reason", (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】Worker 根据实际停止事实填写；失败和取消使用 execution_status 与 error\",\"enum\":[\"final_answer\",\"environment_terminal\",\"environment_truncated\",\"budget_exhausted\"]}"];
@@ -107,19 +130,27 @@ message EpisodeResult {
   optional string cleanup_status = 14 [json_name = "cleanup_status", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 返回 episode 结果】清理可独立重试，不改变任务评分\",\"enum\":[\"completed\",\"pending\",\"failed\"]}"];
   optional ResourceSample resource_sample = 17 [json_name = "resource_sample", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】本 attempt 后端 cgroup 的可选资源样本；缺失时不更新动态画像，Server 由锁定 Plan 派生画像身份\"}"];
   optional string execution_kind = 18 [json_name = "execution_kind", (field_rule) = "{\"enum\":[\"agent_episode\",\"instance_interaction\"],\"description\":\"【功能：Worker 返回 episode 结果】结果所属监督模式\"}"];
+  optional CheckpointManifest checkpoint = 19 [json_name = "checkpoint", (field_rule) = "{\"description\":\"【功能：断点续跑】execution_status=paused 时必填，指向已提交的最近检查点；Server 保存后用于生成续跑 attempt\"}"];
 }
 
 message ResourceSample {
-  option (message_rule) = "{\"description\":\"【功能：Worker 资源遥测】由 attempt 隔离 cgroup 采集的可归因结果样本；Server 仍须验证与锁定执行限制一致\",\"additionalProperties\":false}";
-  optional int64 duration_ms = 1 [json_name = "duration_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】从 attempt 启动到终结的毫秒数\"}"];
-  optional int64 memory_peak_bytes = 2 [json_name = "memory_peak_bytes", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 memory.peak 字节数\"}"];
-  optional bool oom_killed = 3 [json_name = "oom_killed", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 memory.events 的 oom_kill 是否增加；只用于资源归因的失败下界，不代表可恢复\"}"];
+  option (message_rule) = "{\"description\":\"【功能：Worker 资源遥测】由 attempt 隔离 cgroup 采集的可归因结果样本；每个维度独立可选，缺失不解释为 0，Server 逐维验证并仍须与锁定执行限制一致\",\"additionalProperties\":false}";
+  optional int64 duration_ms = 1 [json_name = "duration_ms", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】从 attempt 启动到终结的毫秒数；缺失时 CPU 平均值不可计算\"}"];
+  optional int64 memory_peak_bytes = 2 [json_name = "memory_peak_bytes", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 memory.peak 字节数；内存维度不可读时省略，只隔离内存维度\"}"];
+  optional bool oom_killed = 3 [json_name = "oom_killed", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 memory.events 的 oom_kill 是否增加；只用于资源归因的失败下界，不代表可恢复\"}"];
   optional int64 cpu_usage_usec = 4 [json_name = "cpu_usage_usec", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 cpu.stat usage_usec；缺少该文件或字段时省略\"}"];
-  optional int64 pids_peak = 5 [json_name = "pids_peak", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 pids.peak；内核不支持时省略\"}"];
-  optional bool pids_limit_hit = 6 [json_name = "pids_limit_hit", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 pids.events 的 max 是否增加；仅作为进程上限失败归因证据\"}"];
-  optional int64 disk_used_bytes = 7 [json_name = "disk_used_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt 已挂载 workspace 与可选 scoring tmpfs 的 statvfs 已分配字节数之和；不含宿主目录和容器镜像\"}"];
-  optional int64 disk_quota_bytes = 8 [json_name = "disk_quota_bytes", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt 已挂载 workspace 与可选 scoring tmpfs 的 statvfs 容量之和\"}"];
-  optional bool disk_quota_hit = 9 [json_name = "disk_quota_hit", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】statvfs 显示 attempt 的 workspace 或 scoring tmpfs 已无可分配块；仅作为磁盘配额失败归因证据\"}"];
+  optional int64 pids_peak = 5 [json_name = "pids_peak", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 pids.peak（kernel task/thread 单位）；内核不支持时省略\"}"];
+  optional bool pids_limit_hit = 6 [json_name = "pids_limit_hit", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】attempt cgroup 根或其子树任一后代 pids.events 的 max 是否大于 0；覆盖 pids_localevents 时后代事件不向父级传播的语义，仅作为进程上限失败归因证据\"}"];
+  optional int64 disk_used_bytes = 7 [json_name = "disk_used_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt workspace 与 scoring tmpfs 在生命周期边界（workspace 冻结、scoring 卸载前）记录的已分配字节数之和；不含宿主目录和容器镜像\"}"];
+  optional int64 disk_quota_bytes = 8 [json_name = "disk_quota_bytes", (field_rule) = "{\"minimum\":1,\"description\":\"【功能：Worker 资源遥测】attempt 的单一总磁盘预算（workspace tmpfs 容量）；scoring 只使用该预算的剩余部分，不再相加为第二份 quota\"}"];
+  optional bool disk_quota_hit = 9 [json_name = "disk_quota_hit", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】workspace 或 scoring tmpfs 已无可分配块，或两者已用之和达到总预算；仅作为磁盘配额失败归因证据\"}"];
+  optional int64 cpu_nr_throttled = 10 [json_name = "cpu_nr_throttled", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 cpu.stat nr_throttled 累计次数；内核未提供时省略，累计值只证明发生过节流\"}"];
+  optional int64 cpu_throttled_usec = 11 [json_name = "cpu_throttled_usec", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Worker 资源遥测】attempt cgroup v2 cpu.stat throttled_usec 累计节流时长；内核未提供时省略\"}"];
+  optional bool cpu_throttled = 12 [json_name = "cpu_throttled", (field_rule) = "{\"description\":\"【功能：Worker 资源遥测】nr_throttled 或 throttled_usec 大于 0；作为 CPU 删失/压力证据，不直接换算峰值需求\"}"];
+  optional string memory_status = 13 [json_name = "memory_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】内存维度采样状态；非 observed 时内存数值缺失且不按 0 处理\"}"];
+  optional string cpu_status = 14 [json_name = "cpu_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】CPU 维度采样状态；与内存维度独立\"}"];
+  optional string process_status = 15 [json_name = "process_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】进程维度采样状态；与内存维度独立\"}"];
+  optional string disk_status = 16 [json_name = "disk_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】磁盘维度采样状态；与内存维度独立\"}"];
 }
 
 message WorkerRegistration {
@@ -131,6 +162,9 @@ message WorkerRegistration {
   repeated ResolvedComponent components = 5 [json_name = "components", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 注册与调度容量登记】已安装可执行组件；包括后端，不另设后端清单\"}"];
   optional Resources resource_capacity = 6 [json_name = "resource_capacity", (required) = true, (field_rule) = "{\"description\":\"【功能：Worker 注册与调度容量登记】Worker 可管理的 CPU/内存/存储总量；BackendSpec.resources 是单个 episode 的资源申请\"}"];
   repeated ResolvedDataset datasets = 7 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】datasets\"}"];
+
+  optional string instance_id = 8 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u52a8\u6001\u51c6\u5907\u8282\u70b9\u8eab\u4efd\u3011instance_id\", \"minLength\": 1}"];
+  optional int64 preparation_slots = 9 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u52a8\u6001\u51c6\u5907\u8282\u70b9\u8eab\u4efd\u3011preparation_slots\", \"minimum\": 1, \"maximum\": 32}"];
 
 }
 
@@ -297,4 +331,48 @@ message WorkerStatus {
   optional int64 seen_at_ms = 3 [json_name = "seen_at_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：Server 观察 Worker 状态】Server 最后收到心跳的 UTC 毫秒\"}"];
   optional bool draining = 4 [json_name = "draining", (required) = true, (field_rule) = "{\"description\":\"【功能：Server 观察 Worker 状态】Server 或 Worker 已进入排空状态\"}"];
   optional bytes reservations = 5 [json_name = "reservations", (required) = true, (json_value) = true, (field_rule) = "{\"description\":\"【功能：Server 观察 Worker 状态】Server 尚未释放的任务预约，仅展示身份和截止时间；不暴露任务输入、评分材料或完整租约\",\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"episode_id\":{\"type\":\"string\"},\"attempt_id\":{\"type\":\"integer\",\"minimum\":1},\"run_id\":{\"type\":\"string\"},\"deadline_at_ms\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"episode_id\",\"attempt_id\",\"run_id\",\"deadline_at_ms\"]}}"];
+}
+
+message NativeProfileBinding {
+  option (message_rule) = "{\"description\": \"【功能：资源准备】显式原生兼容性绑定；消息缺失表示不变更绑定\", \"additionalProperties\": false}";
+  repeated string profiles = 1 [(required) = true, (field_rule) = "{\"description\": \"【功能：资源准备】已验证的原生配置名称\", \"minItems\": 1, \"maxItems\": 32, \"uniqueItems\": true, \"items\": {\"type\": \"string\", \"minLength\": 1}}"];
+}
+
+message ResourceSelection {
+  option (message_rule) = "{\"description\": \"【功能：资源准备】固定内容选择；任务选择完整，管理员预热可只选择一个角色\", \"additionalProperties\": false, \"dependentRequired\": {\"dataset\": [\"dataset_package\"], \"dataset_package\": [\"dataset\"], \"native_binding\": [\"dataset\"]}, \"anyOf\": [{\"required\": [\"dataset\"]}, {\"required\": [\"agent\"]}, {\"properties\": {\"tools\": {\"minItems\": 1}}}]}";
+  optional ResolvedDataset dataset = 1 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011dataset\"}"];
+  optional ResolvedComponent dataset_package = 2 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011dataset_package\"}"];
+  optional ResolvedComponent agent = 3 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011agent\"}"];
+  repeated ResolvedComponent tools = 4 [(required) = true, (field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011tools\"}"];
+  optional ResolvedComponent backend = 5 [(required) = true, (field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011backend\"}"];
+  optional RuntimeSpec runtime = 6 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011runtime\"}"];
+  optional NativeProfileBinding native_binding = 7 [(field_rule) = "{\"description\": \"【功能：资源准备】管理员确认的数据版本与节点原生运行配置绑定\"}"];
+}
+
+message PreparationRequest {
+  option (message_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011Persisted preparation assignment. Acceptance is not resource readiness.\", \"additionalProperties\": false}";
+  optional string preparation_id = 1 [(required) = true, (field_rule) = "{\"pattern\": \"^sha256:[0-9a-f]{64}$\", \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011preparation_id\"}"];
+  optional string worker_id = 2 [(required) = true, (field_rule) = "{\"minLength\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011worker_id\"}"];
+  optional string worker_instance = 3 [(required) = true, (field_rule) = "{\"minLength\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011worker_instance\"}"];
+  optional int64 generation = 4 [(required) = true, (field_rule) = "{\"minimum\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011generation\"}"];
+  optional ResourceSelection selection = 5 [(required) = true, (field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011selection\"}"];
+  optional int64 deadline_at_ms = 6 [(required) = true, (field_rule) = "{\"minimum\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011deadline_at_ms\"}"];
+}
+
+message PreparationCancellation {
+  option (message_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011Cancel this assignment generation only; other waiters retain their resources.\", \"additionalProperties\": false}";
+  optional string preparation_id = 1 [(required) = true, (field_rule) = "{\"pattern\": \"^sha256:[0-9a-f]{64}$\", \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011preparation_id\"}"];
+  optional string worker_id = 2 [(required) = true, (field_rule) = "{\"minLength\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011worker_id\"}"];
+  optional string worker_instance = 3 [(required) = true, (field_rule) = "{\"minLength\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011worker_instance\"}"];
+  optional int64 generation = 4 [(required) = true, (field_rule) = "{\"minimum\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011generation\"}"];
+}
+
+message PreparationReport {
+  option (message_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011Exact preparation outcome fenced by Worker epoch and assignment generation.\", \"additionalProperties\": false}";
+  optional string preparation_id = 1 [(required) = true, (field_rule) = "{\"pattern\": \"^sha256:[0-9a-f]{64}$\", \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011preparation_id\"}"];
+  optional string worker_id = 2 [(required) = true, (field_rule) = "{\"minLength\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011worker_id\"}"];
+  optional string worker_instance = 3 [(required) = true, (field_rule) = "{\"minLength\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011worker_instance\"}"];
+  optional int64 generation = 4 [(required) = true, (field_rule) = "{\"minimum\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011generation\"}"];
+  optional string state = 5 [(required) = true, (field_rule) = "{\"enum\": [\"pending\", \"preparing\", \"ready\", \"failed\", \"cancelled\"], \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011state\"}"];
+  optional string error_code = 6 [(field_rule) = "{\"maxLength\": 256, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011error_code\"}"];
 }

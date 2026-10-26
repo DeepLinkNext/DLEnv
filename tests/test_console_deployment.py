@@ -1,4 +1,4 @@
-"""Resource selection delegates actual maintenance and keeps topology ownership."""
+"""Warmup uses control-plane preparation; credentials retain installer ownership."""
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from copy import deepcopy
 import io
@@ -17,6 +17,41 @@ from tests import test_configuration_update as configuration_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPONENT = {'id': 'tools/custom', 'version': '1.0.0', 'digest': 'sha256:'+'a'*64}
+
+
+class ConsoleWarmupTests(unittest.TestCase):
+    def test_tools_use_fixed_server_assignments_without_installer_maintenance(self):
+        from unittest.mock import Mock
+        from uenv.sdk import SchemaRegistry
+        from uenv.bridge.resource_preparation import warm_resource
+        client, hub = Mock(), Mock()
+        client.registry = SchemaRegistry.bundled()
+        from contextlib import nullcontext
+        from uenv.sdk.package_release import build_release
+        temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
+        release = Path(temporary.name) / "release"
+        component = build_release(ROOT / "packages/tools/arithmetic", release)
+        hub.cache = None
+        hub.package.return_value = (json.loads((release / "manifest.json").read_text()), component)
+        hub._cached_file.side_effect = lambda request: nullcontext(release / request["artifact"]["uri"])
+        client.management.warm_resources.return_value = {"preparations": [{"worker_id": "w", "state": "pending"}]}
+        client.management.warmup_status.return_value = {"preparations": [{"worker_id": "w", "state": "ready"}]}
+        stages = []
+        with patch("uenv.bridge.resource_preparation.time.sleep"), \
+                patch.object(cluster, "connection", side_effect=AssertionError("warmup must not use SSH")), \
+                patch.object(cluster, "update_node_configuration", side_effect=AssertionError("warmup must not restart")):
+            result = warm_resource(client, hub, "same-operation", {"role": "tools", "component": component,
+                                   "worker_ids": ["w"]}, stages.append)
+        request = client.management.warm_resources.call_args.args[0]
+        self.assertEqual(request["intent_id"], "same-operation")
+        self.assertEqual(request["worker_ids"], ["w"])
+        self.assertTrue(request["selections"])
+        for selection in request["selections"]:
+            self.assertEqual(selection["tools"][0]["digest"], component["digest"])
+            self.assertNotIn("agent", selection)
+            self.assertNotIn("dataset", selection)
+        self.assertEqual(stages, ["preparing_resources"])
+        self.assertEqual(result, {"workers": [{"worker_id": "w", "state": "succeeded"}]})
 
 
 class ConsoleClusterTests(unittest.TestCase):
@@ -54,58 +89,6 @@ class ConsoleClusterTests(unittest.TestCase):
         self.stack.enter_context(patch.object(cluster, 'installed_node', inspect))
         self.stack.enter_context(patch.object(cluster, 'update_node_configuration', update))
         self.request = {'role':'tools', 'component':COMPONENT, 'worker_ids':['control-one']}
-
-    def test_only_selected_config_source_changes_and_other_fields_survive(self):
-        original_bytes = (self.root / 'worker.yaml').read_bytes()
-        before_two = deepcopy(self.current['two'])
-        result = cluster.enable_resources(self.path, self.request)
-        self.assertEqual(result, {'workers':[{'worker_id':'control-one', 'state':'succeeded'}]})
-        after = cluster.load_cluster(self.path, ROOT)
-        selected = next(n for n in after.nodes if n.name == 'one')
-        self.assertEqual(cluster.effective_configs(after, selected), self.current['one'])
-        self.assertEqual(self.current['two'], before_two)
-        self.assertEqual((self.root / 'worker.yaml').read_bytes(), original_bytes)
-        authored = yaml.safe_load(self.path.read_text())
-        self.assertTrue(authored['hosts']['one']['configs']['worker'].startswith('.console-config/'))
-        self.assertEqual(authored['hosts']['two']['configs']['worker'], 'worker.yaml')
-        self.assertEqual(self.current['one']['worker']['capacity'], before_two['worker']['capacity'])
-        cluster.enable_resources(self.path, self.request)
-        self.assertEqual(self.current['one']['worker']['components']['tools'].count(COMPONENT), 1)
-        self.assertEqual(self.maintenance[-1][1], self.maintenance[-1][2], 'repeated enable delegates an unchanged native configuration')
-
-    def test_partial_failure_reconciles_exact_source_and_keeps_successful_nodes(self):
-        self.request['worker_ids'] = ['control-one', 'control-two']
-        self.fail.add('two')
-        first = cluster.enable_resources(self.path, self.request)
-        self.assertEqual([w['state'] for w in first['workers']], ['succeeded','failed'])
-        self.assertNotIn('sensitive', json.dumps(first))
-        self.fail.clear()
-        second = cluster.enable_resources(self.path, self.request)
-        self.assertEqual([w['state'] for w in second['workers']], ['succeeded','succeeded'])
-        self.assertEqual(self.current['one']['worker']['components']['tools'].count(COMPONENT), 1)
-        self.assertEqual(self.current['two']['worker']['components']['tools'].count(COMPONENT), 1)
-
-    def test_unrelated_drift_and_unknown_targets_cannot_be_overwritten(self):
-        self.current['one']['worker']['capacity'] += 1
-        before = self.path.read_bytes()
-        result = cluster.enable_resources(self.path, self.request)
-        self.assertEqual(result['workers'][0]['error'], 'NODE_CONFIGURATION_DRIFT')
-        self.assertEqual(self.path.read_bytes(), before)
-        self.assertEqual(self.maintenance, [])
-        self.request['worker_ids'] = ['other']
-        with self.assertRaises(ValueError): cluster.enable_resources(self.path, self.request)
-
-    def test_selected_digest_conflict_is_not_hidden_by_recovery(self):
-        self.current['one']['worker']['components']['tools'].append({**COMPONENT, 'digest': 'sha256:'+'f'*64})
-        result = cluster.enable_resources(self.path, self.request)
-        self.assertEqual(result['workers'][0]['state'], 'failed')
-        self.assertEqual(self.maintenance, [])
-
-    def test_requested_runtime_profile_must_exist_before_any_remote_change(self):
-        request = {'role': 'dataset', 'component': COMPONENT, 'dataset': {'id':'data','revision':'fixed','split':'test','subset':''}, 'worker_ids':['control-one'], 'process_profiles':['not-installed']}
-        with self.assertRaisesRegex(ValueError, 'PROCESS_PROFILE_NOT_INSTALLED'):
-            cluster.enable_resources(self.path, request)
-        self.assertEqual(self.maintenance, [])
 
     def test_credentials_share_installer_store_and_retry_uses_it_without_a_secret(self):
         calls = []

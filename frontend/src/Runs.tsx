@@ -240,7 +240,12 @@ export function RunProgressOverview({ status }: { status: RunStatus }) {
         <div className={`run-stage ${count("queued") > 0 ? "has-active" : ""}`}>
           <div className="run-stage-top"><span className="run-stage-number">01</span><strong>{count("queued")}</strong></div>
           <h3>排队</h3>
-          <p>等待分配执行节点</p>
+          <p>{(status.preparation_counts || []).map(entry => (
+            <span key={`${entry.state}:${entry.error_code || ""}`} style={{display: "block"}}>
+              {{waiting:"等待准备", preparing:"准备环境", ready:"等待执行", failed:"环境准备失败"}[entry.state]} {entry.episode_count}
+              {entry.error_code && <details><summary>查看原因</summary><span>{preparationFailureText(entry.error_code)}（此类准备最多失败 {entry.failure_count || 1} 次）</span></details>}
+            </span>
+          ))}</p>
         </div>
         <div className={`run-stage ${count("dispatched") + cancelling > 0 ? "has-active" : ""}`}>
           <div className="run-stage-top"><span className="run-stage-number">02</span><strong>{count("dispatched") + cancelling}</strong></div>
@@ -706,4 +711,18 @@ export function Episode({ runId, id }: { runId: string; id: string }) {
       )}
     </>
   );
+}
+
+function preparationFailureText(code: string): string {
+  const messages: Record<string, string> = {
+    PREPARATION_DISK_FULL: "执行节点存储空间不足，请联系管理员释放空间后重试",
+    PREPARATION_CACHE_FULL: "执行节点缓存额度不足，请联系管理员调整额度后重试",
+    IMAGE_PREPARATION_FAILED: "镜像下载失败，请检查镜像访问权限或稍后重试",
+    IMAGE_INSPECTION_FAILED: "执行节点暂时无法访问镜像服务",
+    COMPONENT_METADATA_UNAVAILABLE: "暂时无法读取发布内容，请稍后重试",
+    COMPONENT_ROLE_LOAD_FAILED: "组件无法加载，请检查发布包和运行依赖",
+    NATIVE_PROFILE_NOT_VERIFIED: "该环境需要管理员配置对应的运行环境",
+    PREPARATION_TIMEOUT: "环境准备超时，请检查任务时限",
+  };
+  return messages[code] || `环境准备未完成（${code}），请检查发布内容或联系管理员`;
 }

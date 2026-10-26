@@ -786,6 +786,9 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         state.validate_id(key)
         if "run" not in body or set(body) - {"run", "samples", "name", "owner", "batch_size", "seed", "model_session_id", "training_id", "training_attempt_id"}:
             raise ValueError("Unexpected submission fields")
+        seed = body.get("seed", 0)
+        if type(seed) is not int or seed < 0:
+            raise ValueError("INVALID_EPISODE_SEED")
         run = run_document(body["run"])
         principal = request.get(PRINCIPAL)
         if principal is not None:
@@ -825,10 +828,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         if type(batch_size) is not int or not 1 <= batch_size <= 1000:
             raise ValueError("INVALID_SUBMISSION_WINDOW")
         value = {"run": run, "name": name}
-        # Omitted and default seeds retain the original request identity. Other
-        # values reach prepare's BatchRequest validation, including invalid ones.
-        seed = body.get("seed", 0)
-        if type(seed) is not int or seed != 0:
+        # Omitted and explicit zero preserve the original submission identity.
+        if seed != 0:
             value["seed"] = seed
         if principal is not None:
             value["model_session_id"] = body["model_session_id"]
@@ -850,7 +851,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                 raise web.HTTPServiceUnavailable(text="SUBMISSION_CAPACITY") from None
         try:
             intent = {"run": run, "batch_size": batch_size}
-            if "seed" in value:
+            if seed != 0:
                 intent["seed"] = seed
             if principal is not None:
                 intent["model_session_id"] = body["model_session_id"]
@@ -1195,9 +1196,12 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                 releases = publish_prepared_directory(hub, prepared, body["component"])
                 result = {"component": body["component"], "datasets": [entry["data"]["dataset"] for entry in releases]}
             elif kind == "resource_enable":
-                state.update_operation(identifier, stage="applying_configuration")
+                from .resource_preparation import warm_resource
+                state.update_operation(identifier, stage="preparing_resources")
                 uncertain = True
-                result = deployment_call("enable", body)
+                with client_factory(endpoint, hub=hub) as client:
+                    result = warm_resource(client, hub, identifier, body,
+                        lambda stage: state.update_operation(identifier, stage=stage))
             elif kind == "credential_register":
                 state.update_operation(identifier, stage="delivering_credential")
                 uncertain = True

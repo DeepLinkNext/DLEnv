@@ -22,6 +22,13 @@ serde_yaml.workspace = true
 sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
 axum = "0.8"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# ring must stay the only rustls provider in this binary: tonic's tls-ring
+# resolves the process-level provider the same way, and two providers make
+# rustls refuse to pick one at startup.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 async-stream = "0.3"
 reqwest = { version = "0.12", features = ["json"] }
 libc = "0.2"

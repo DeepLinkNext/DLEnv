@@ -43,7 +43,7 @@ def publication_hub(directory, binary):
     config = directory / "metadata-hub.yaml"
     config.write_text(yaml.safe_dump({"server":{"host":"127.0.0.1", "port":port},
         "database":{"url":f"sqlite://{directory}/metadata-hub.db"},
-        "packages":{"artifact_dir":str(directory / "metadata-files")}, "rate_limit":{"enabled":False}, "images":{"registry":"registry.example/uenv","platform":"linux/amd64"}}))
+        "packages":{"artifact_dir":str(directory / "metadata-files")}, "rate_limit":{"enabled":False}, "images":{"registry":os.environ.get("UENV_TEST_IMAGE_REGISTRY","registry.example/uenv"),"platform":"linux/amd64"}}))
     with (directory / "metadata-hub.log").open("w+") as log:
         process = subprocess.Popen([str(binary), "--config", str(config)], stdout=log, stderr=log, env={k:v for k,v in os.environ.items() if not k.startswith("UENV_HUB_")})
         try:

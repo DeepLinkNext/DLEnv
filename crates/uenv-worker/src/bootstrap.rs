@@ -11,10 +11,13 @@ pub fn control_resources(capacity: u64) -> Result<Value> {
     if capacity == 0 {
         return Err(ControlError::new("INVALID_WORKER_CAPACITY"));
     }
-    let memory = capacity.checked_mul(96 * 1024 * 1024)
+    let memory = capacity
+        .checked_mul(96 * 1024 * 1024)
         .and_then(|v| v.checked_add(512 * 1024 * 1024))
         .ok_or_else(|| ControlError::new("INVALID_WORKER_CAPACITY"))?;
-    let processes = capacity.checked_mul(32).and_then(|v| v.checked_add(128))
+    let processes = capacity
+        .checked_mul(32)
+        .and_then(|v| v.checked_add(128))
         .ok_or_else(|| ControlError::new("INVALID_WORKER_CAPACITY"))?;
     Ok(json!({
         "cpu_cores": capacity.div_ceil(8).clamp(1, 8),
@@ -44,7 +47,7 @@ pub fn probe_runtime(
     settings: &crate::application::managed_executor::RuntimeSettings,
 ) -> Result<()> {
     probe_container_engines(settings)?;
-    probe(settings, true)
+    probe(settings, true, &|| Ok(90_000))
 }
 
 /// Validate selected role imports before advertising any component on startup.
@@ -55,7 +58,36 @@ pub fn probe_components(
     if settings.component_packages.is_empty() {
         return Ok(());
     }
-    probe(settings, false)
+    probe_components_bounded(settings, &|| Ok(90_000))
+}
+
+/// Check platform support independently of business publications.
+pub fn probe_platform(
+    settings: &crate::application::managed_executor::RuntimeSettings,
+) -> Result<()> {
+    verify_platform(settings)?;
+    probe(settings, false, &|| Ok(90_000))
+}
+pub fn verify_platform(
+    settings: &crate::application::managed_executor::RuntimeSettings,
+) -> Result<()> {
+    probe_container_engines(settings)?;
+    for profile in settings.process_profiles.values() {
+        if !profile.rootfs.is_dir()
+            || !profile.bubblewrap.is_file()
+            || !profile.cgroup_parent.is_dir()
+        {
+            return Err(ControlError::new("PROCESS_PLATFORM_UNAVAILABLE"));
+        }
+    }
+    Ok(())
+}
+pub fn probe_components_bounded(
+    settings: &crate::application::managed_executor::RuntimeSettings,
+    remaining: &dyn Fn() -> Result<u64>,
+) -> Result<()> {
+    remaining()?;
+    probe(settings, false, remaining)
 }
 
 fn probe_container_engines(
@@ -67,8 +99,10 @@ fn probe_container_engines(
     ] {
         if installed {
             crate::application::runtime_resources::engine(
-                settings, &json!({"backend":{"implementation":{"id":id}}}),
-            )?.validate_container_runtime(10000)?;
+                settings,
+                &json!({"backend":{"implementation":{"id":id}}}),
+            )?
+            .validate_container_runtime(10000)?;
         }
     }
     Ok(())
@@ -77,6 +111,7 @@ fn probe_container_engines(
 fn probe(
     settings: &crate::application::managed_executor::RuntimeSettings,
     network: bool,
+    remaining: &dyn Fn() -> Result<u64>,
 ) -> Result<()> {
     crate::application::package_installation::verified_packages(
         &settings.platform_rootfs,
@@ -123,7 +158,7 @@ fn probe(
     )?;
     let result = (|| {
         backend.open(&json!({"implementation":{"id":"backends/process"},
-            "resources":{"cpu_cores":1,"memory_bytes":536870912,"process_limit":64,"disk_bytes":16777216}}), None, true, 90000)?;
+            "resources":{"cpu_cores":1,"memory_bytes":536870912,"process_limit":64,"disk_bytes":16777216}}), None, true, remaining()?.min(90000))?;
         let mut program = "import pathlib,socket; import uenv.worker.task_host,mcp,uvicorn; from uenv.sdk import SchemaRegistry; SchemaRegistry.bundled(); p=pathlib.Path('/workspace/deployment-probe'); p.write_text('ok'); assert p.read_text()=='ok'; p.unlink()".to_owned();
         if network {
             program.push_str("; socket.getaddrinfo('pypi.org',443); s=socket.create_connection(('pypi.org',443),10); s.close()");
@@ -136,7 +171,7 @@ fn probe(
                 "-c".into(),
                 program,
             ],
-            90000,
+            remaining()?.min(90000),
         )?;
         if output.exit_code != 0 {
             eprintln!("Runtime probe: {}", String::from_utf8_lossy(&output.stderr));
@@ -153,8 +188,13 @@ fn probe(
                 "import json,sys; sys.path.insert(0,'/opt/uenv/python'); from uenv.sdk.package_release import load_release; load_release(sys.argv[1],json.loads(sys.argv[2]))".into(),
                 package.directory.to_string_lossy().into_owned(),
                 package.component.to_string(),
-            ], "{}", 90000)?;
-            let output = uenv_runtime::process::run(&mut command, 90000, 1024 * 1024)?;
+            ], "{}", remaining()?.min(90000))?;
+            let output = uenv_runtime::process::run_checked(
+                &mut command,
+                remaining()?.min(90000),
+                1024 * 1024,
+                || remaining().map(|_| ()),
+            )?;
             if output.exit_code != 0 {
                 eprintln!(
                     "Component probe {}: {}",
@@ -164,7 +204,7 @@ fn probe(
                 return Err(ControlError::new("COMPONENT_ROLE_LOAD_FAILED"));
             }
         }
-        backend.freeze(10000)?;
+        backend.freeze(remaining()?.min(10000))?;
         Ok(())
     })();
     let cleanup = backend.close();
@@ -278,14 +318,19 @@ mod tests {
             "session_directory":root.path(), "process_profiles":{},
             "docker":{"executable":engine,"socket":root.path().join("socket"),"bubblewrap":"/missing/bwrap","cgroup_parent":root.path()},
         })).unwrap();
-        assert_eq!(probe_components(&settings).unwrap_err().code, "CONTAINER_CGROUP_DRIVER_UNSUPPORTED");
-        assert_eq!(probe_runtime(&settings).unwrap_err().code, "CONTAINER_CGROUP_DRIVER_UNSUPPORTED");
+        assert_eq!(
+            probe_components(&settings).unwrap_err().code,
+            "CONTAINER_CGROUP_DRIVER_UNSUPPORTED"
+        );
+        assert_eq!(
+            probe_runtime(&settings).unwrap_err().code,
+            "CONTAINER_CGROUP_DRIVER_UNSUPPORTED"
+        );
         fs::write(&engine, "#!/bin/sh\nprintf 'cgroupfs\\n'\n").unwrap();
         probe_components(&settings).unwrap();
         settings.docker = None;
         probe_components(&settings).unwrap();
     }
-
 
     #[test]
     #[ignore = "requires this test process to run in an exclusively delegated Linux cgroup"]

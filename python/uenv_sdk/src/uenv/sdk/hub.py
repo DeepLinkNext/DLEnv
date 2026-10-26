@@ -15,7 +15,7 @@ from urllib.parse import quote, urlsplit
 from . import SchemaRegistry
 from .service_auth import authorization
 from .data_preparation import validate_sample
-from .package_release import verify_release, install_release, _relative, _file_digest
+from .package_release import verify_release, install_release, package_cache_lock, clear_download_staging, _relative, _file_digest
 # Compatibility for the former offline metadata import paths.
 from .package_release import package_catalog as package_catalog
 from .schema_registry import canonical_bytes
@@ -218,21 +218,26 @@ class HubClient:
         manifest, component = self.package(component)
         cache = Path(cache).resolve()
         cache.mkdir(parents=True, exist_ok=True)
-        destination = cache / component["digest"].removeprefix("sha256:")
-        if destination.exists():
-            verify_release(destination, component)
-            return destination, component
-        with tempfile.TemporaryDirectory(prefix=".hub-download-", dir=cache) as temp:
-            stage = Path(temp)
-            (stage / "manifest.json").write_bytes(canonical_bytes(manifest))
-            for ref in _refs(manifest):
-                path = stage / _relative(ref["uri"])
-                path.parent.mkdir(parents=True, exist_ok=True)
-                self._download({"package": component, "artifact": ref}, path)
-            installed = install_release(stage, cache, component)
-        return installed, component
+        with package_cache_lock(cache, component["digest"]):
+            destination = cache / component["digest"].removeprefix("sha256:")
+            # Same-digest lock proves no live installer owns these abandoned stages.
+            prefix = ".hub-download-" + component["digest"].removeprefix("sha256:") + "-"
+            clear_download_staging(cache, component["digest"])
+            if destination.exists():
+                verify_release(destination, component)
+                return destination, component
+            with tempfile.TemporaryDirectory(prefix=prefix, dir=cache) as temp:
+                stage = Path(temp)
+                (stage / "manifest.json").write_bytes(canonical_bytes(manifest))
+                for ref in _refs(manifest):
+                    path = stage / _relative(ref["uri"])
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    self._download({"package": component, "artifact": ref}, path)
+                installed = install_release(stage, cache, component)
+            return installed, component
 
-    def publish_data(self, dataset, files, *, dataset_package, execution_index, schemas=(), artifacts=()):
+
+    def publish_data(self, dataset, files, *, dataset_package, execution_index, schemas=(), artifacts=(), images=()):
         """Files are already normalized JSONL; DatasetAdapter runs before this call."""
         manifest = {
             "release_format": "dataset.v1",
@@ -245,6 +250,8 @@ class HubClient:
             ],
             "artifacts": [deepcopy(reference) for reference in artifacts],
         }
+        if images:
+            manifest["images"] = deepcopy(list(images))
         return self.publish_data_manifest(manifest)
 
     def image_storage(self, workspace_id):

@@ -5,10 +5,10 @@ pub use uenv_contracts::Result;
 pub mod catalog;
 pub mod catalog_loader;
 pub mod configuration;
-pub mod service_auth;
 pub mod lease;
 pub mod ports;
 pub mod references;
+pub mod service_auth;
 pub mod storage;
 pub mod termination_signal;
 #[cfg(any(test, feature = "test-support"))]
@@ -17,3 +17,5 @@ pub mod trajectory;
 pub mod validation;
 
 pub mod dataset_catalog;
+
+pub mod preparation;

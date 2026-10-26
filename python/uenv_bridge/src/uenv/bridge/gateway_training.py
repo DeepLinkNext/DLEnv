@@ -22,10 +22,22 @@ class GatewayTrainingClient(ManagementGatewayClient):
         self.operation = self.submit_run(authored,identifier=uuid4().hex,seed=seed,
             model_session_id=self.session_id,training_id=self.training_id,training_attempt_id=self.training_attempt_id)
         run_id = self.wait_submission(self.operation,stop_event=stop_event)
-        plan = self.observation_plan(run_id)
-        from .evaluation import wait_for_initial_run
-        wait_for_initial_run(self,plan['registration'],plan['total_timeout_ms'],None,stop_event=stop_event)
-        return {'run_spec':self.run_spec(run_id),'observation_plan':plan}
+        frozen = self.run_spec(run_id)
+        self._load_training_schemas(frozen, task['dataset'])
+        return {'run_spec':frozen,'observation_plan':self.observation_plan(run_id)}
+
+    def _load_training_schemas(self, run, dataset):
+        from .gateway_hub import GatewayHubClient
+        from uenv.sdk.component_registry import Publications, run_catalog
+        hub = GatewayHubClient(self)
+        # Resolve immutable schemas through the existing public Web transport.
+        # The data manifest identifies its package; its private execution index
+        # stays on the platform and is never needed by the training consumer.
+        selected = {**run, 'dataset_package':hub.data(dataset)['dataset_package']}
+        metadata = run_catalog(Publications(hub), selected, [], {})
+        for extension in metadata['schemas']:
+            self.registry.register(extension)
+        self.registry.validate('RunSpec', run)
 
     def iter_results(self, prepared, *, timeout=600,poll_interval=0.2,stop_event=None):
         reader = ResultReader(self,None,timeout=timeout,poll_interval=poll_interval,

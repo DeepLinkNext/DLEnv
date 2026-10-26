@@ -21,7 +21,9 @@ def credentials():
         if set(value) != {'incoming', 'outgoing'} or not isinstance(value['incoming'], list) or not isinstance(value['outgoing'], dict):
             raise ValueError()
         for entry in value['incoming']:
-            if set(entry) - {'token','scopes','worker_id'} or not isinstance(entry['scopes'], list):
+            if set(entry) - {'token','scopes','worker_id','principal_id'} or not isinstance(entry['scopes'], list):
+                raise ValueError()
+            if entry.get('principal_id') is not None and not isinstance(entry['principal_id'], str):
                 raise ValueError()
         for token in [e['token'] for e in value['incoming']] + list(value['outgoing'].values()):
             if not isinstance(token, str) or len(token) < 32 or not token.isascii() or not all(c.isalnum() or c in '-_' for c in token):

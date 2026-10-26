@@ -15,6 +15,7 @@ pub trait AttemptExecutor: Send + Sync + 'static {
     fn execute(
         &self,
         dispatch: &Value,
+        snapshot: Option<&super::preparation_snapshot::PreparedSnapshot>,
         files: &mut LocalFileStore,
         cancellation: &RpcCancellation,
     ) -> Result<Value>;
@@ -22,10 +23,16 @@ pub trait AttemptExecutor: Send + Sync + 'static {
 
 #[tonic::async_trait]
 pub trait WorkerServer: Send + Sync + 'static {
+    async fn report_preparation(&self, report: &Value) -> Result<()>;
     async fn download_inputs(&self, dispatch: &Value, files: &Path) -> Result<()>;
     async fn heartbeat(&self, registration: &Value, heartbeat: &Value) -> Result<()>;
     async fn confirm_cleanup(&self, confirmation: &Value) -> Result<bool>;
-    async fn report_result(&self, report: &Value, files: &Path) -> Result<bool>;
+    async fn report_result(
+        &self,
+        report: &Value,
+        files: &Path,
+        schema: std::sync::Arc<uenv_contracts::ContractSchema>,
+    ) -> Result<bool>;
     async fn report_instance_state(&self, report: &Value) -> Result<bool> {
         let _ = report;
         Err(ControlError::new("INSTANCE_REPORT_UNAVAILABLE"))

@@ -53,29 +53,11 @@ pub(super) fn scheduled(db: &Connection, run: &str) -> Result<()> {
     db.execute("INSERT INTO workspace_turns(workspace_id,turn) VALUES (?,(SELECT COALESCE(MAX(turn),0)+1 FROM workspace_turns)) ON CONFLICT(workspace_id) DO UPDATE SET turn=excluded.turn",[space]).map_err(db_error)?;
     Ok(())
 }
-pub(super) fn preparation_available(
-    db: &Connection,
-    run: &str,
-    snapshots: &[Value],
-) -> Result<bool> {
+pub(super) fn preparation_available(db: &Connection, run: &str) -> Result<bool> {
     let Some(space) = workspace(db, run)? else {
         return Ok(true);
     };
     let limit = u64_field(&policy(db, &space)?, "max_preparing_episodes")?;
-    let rows:Vec<String>=db.prepare("SELECT d.payload FROM dispatches d JOIN episodes e ON e.episode_id=d.episode_id JOIN managed_records m ON m.kind='run' AND m.id=e.run_id WHERE d.released_at_ms IS NULL AND json_extract(m.registration,'$.workspace_id')=?").map_err(db_error)?.query_map([space],|r|r.get(0)).map_err(db_error)?.collect::<std::result::Result<_,_>>().map_err(db_error)?;
-    let mut preparing = 0;
-    for raw in rows {
-        let dispatch = decode(raw)?;
-        if let Some(key) = dispatch["plan"].get("preparation_key") {
-            let ready = snapshots
-                .iter()
-                .find(|s| s["registration"]["worker_id"] == dispatch["lease"]["worker_id"])
-                .and_then(|s| s["heartbeat"]["ready_preparations"].as_array())
-                .is_some_and(|items| items.contains(key));
-            if !ready {
-                preparing += 1;
-            }
-        }
-    }
-    Ok(preparing < limit)
+    let count: u64 = db.query_row("SELECT count(*) FROM preparation_waiters w JOIN preparations p ON p.preparation_id=w.preparation_id AND p.worker_id=w.worker_id JOIN episodes e ON e.episode_id=w.episode_id JOIN managed_records m ON m.kind='run' AND m.id=e.run_id WHERE p.state IN ('pending','preparing') AND json_extract(m.registration,'$.workspace_id')=?",[space],|r|r.get(0)).map_err(db_error)?;
+    Ok(count < limit)
 }

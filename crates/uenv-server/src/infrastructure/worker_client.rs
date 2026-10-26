@@ -8,7 +8,7 @@ use uenv_contracts::protocol as pb;
 use uenv_contracts::wire;
 pub async fn deliver(
     endpoint: &str,
-    commands: Vec<(Value, bool)>,
+    commands: Vec<(Value, bool, bool)>,
     schema: &ContractSchema,
     now: u64,
 ) -> Result<(), Status> {
@@ -28,8 +28,24 @@ pub async fn deliver(
         channel,
         uenv_common::service_auth::Outgoing(endpoint.to_owned()),
     );
-    for (dispatch, cancelled) in commands {
+    for (dispatch, cancelled, pause) in commands {
         let expired = dispatch["lease"]["expires_at_ms"].as_u64().unwrap_or(0) <= now;
+        if pause && !cancelled && !expired {
+            // Advisory: asks the Worker to stop at the next safe boundary
+            // and commit a checkpoint. Repeated delivery is idempotent.
+            let pause_request = serde_json::json!({
+                "request_id": format!(
+                    "pause:{}",
+                    dispatch["plan"]["episode_id"].as_str().unwrap_or_default()
+                ),
+                "episode_id": dispatch["plan"]["episode_id"],
+                "reason": "paused by user request",
+            });
+            let value = wire::from_json("CancelRequest", &pause_request, schema)
+                .map_err(|e| Status::failed_precondition(e.code))?;
+            client.pause_episode(Request::new(value)).await?;
+            continue;
+        }
         if cancelled || expired {
             let value = wire::from_json("DispatchRequest", &dispatch, schema)
                 .map_err(|e| Status::failed_precondition(e.code))?;
@@ -121,5 +137,37 @@ pub async fn close_instance(
         .map_err(|e| Status::invalid_argument(e.code))?;
     let mut client = connect(endpoint).await?;
     client.close_instance(Request::new(value)).await?;
+    Ok(())
+}
+
+/// Reuses the authenticated Worker channel; ACK never marks a preparation ready.
+pub async fn deliver_preparations(
+    endpoint: &str,
+    commands: Vec<(Value, bool)>,
+    schema: &ContractSchema,
+) -> Result<(), Status> {
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let mut client = connect(endpoint).await?;
+    for (mut request, cancel) in commands {
+        if cancel {
+            request.as_object_mut().unwrap().remove("selection");
+            request.as_object_mut().unwrap().remove("deadline_at_ms");
+            client
+                .cancel_preparation(Request::new(
+                    wire::from_json("PreparationCancellation", &request, schema)
+                        .map_err(|e| Status::failed_precondition(e.code))?,
+                ))
+                .await?;
+        } else {
+            client
+                .prepare_resources(Request::new(
+                    wire::from_json("PreparationRequest", &request, schema)
+                        .map_err(|e| Status::failed_precondition(e.code))?,
+                ))
+                .await?;
+        }
+    }
     Ok(())
 }

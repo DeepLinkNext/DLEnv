@@ -1,4 +1,16 @@
 //! Scheduling-only estimates. These values never replace Worker execution limits.
+//!
+//! Three quantities stay distinct and must not be conflated:
+//! - the *execution hard limit* (`backend.resources`): enforced by the Worker
+//!   sandbox; estimates never change it.
+//! - the *acknowledged budget*: a user/platform-declared budget for the
+//!   workload — the package `scheduling_prior` (floored at the execution
+//!   resources) when present, otherwise the declared `backend.resources`
+//!   themselves. Cold start dispatches with this budget.
+//! - the *scheduling estimate ceiling*: the acknowledged budget expressed as
+//!   the largest value a provisional (not yet trusted) estimate may request.
+//!   Worker registered capacity is neither of these: it is only the hard
+//!   machine fit constraint applied afterwards by placement.
 use serde_json::{Value, json};
 use uenv_contracts::{ControlError, Result};
 
@@ -17,6 +29,46 @@ pub const MEMORY_CANARY_TARGET_PERCENT: u64 = 90;
 pub const MEMORY_CANARY_SAMPLES: u64 = 10;
 const FAST_UP_NUMERATOR: u64 = 110;
 const FAST_UP_DENOMINATOR: u64 = 100;
+/// Safety margin applied to the largest fully observed memory peak while a
+/// profile is still provisional (below the trusted-sample threshold).
+pub const PROVISIONAL_MEMORY_MARGIN_PERCENT: u64 = 125;
+
+/// The scheduling estimate ceiling for memory: the acknowledged budget for
+/// this Plan. A package prior is floored at the execution resources first, so
+/// the ceiling never sits below the declared execution resources.
+pub fn scheduling_estimate_ceiling(plan: &Value) -> Option<u64> {
+    let execution = plan
+        .pointer("/backend/resources/memory_bytes")
+        .and_then(Value::as_u64)?;
+    let ceiling = plan
+        .pointer("/scheduling_prior/memory_bytes")
+        .and_then(Value::as_u64)
+        .map_or(execution, |prior| prior.max(execution));
+    Some(ceiling)
+}
+
+/// Provisional memory estimate from not-yet-trusted evidence.
+///
+/// `observed_peak` is the largest *complete* observed peak (a truncated,
+/// OOM-killed or incomplete attempt never contributes here — it only raises
+/// `lower_bound`). The result carries the safety margin over the observed
+/// peak, is clamped to the acknowledged-budget ceiling, but is never pushed
+/// below the observed lower bound: when the lower bound itself exceeds the
+/// ceiling, the lower bound wins (protection over budget cosmetics) and the
+/// caller must not treat the value as margin-carrying.
+pub fn provisional_memory(observed_peak: u64, lower_bound: u64, ceiling: u64) -> Option<u64> {
+    if observed_peak == 0 && lower_bound == 0 {
+        return None;
+    }
+    let with_margin = observed_peak
+        .saturating_mul(PROVISIONAL_MEMORY_MARGIN_PERCENT)
+        .div_ceil(100);
+    let mut value = with_margin.max(lower_bound);
+    if value > ceiling && lower_bound <= ceiling {
+        value = ceiling;
+    }
+    Some(value)
+}
 
 /// Increase memory estimates quickly after a sufficiently supported high-water sample.
 /// This first implementation deliberately has no automatic downward transition; canary
@@ -62,7 +114,7 @@ pub fn resolve_estimate(plan: &Value, enabled: bool) -> Result<ResourceEstimate>
     }
     if let Some(resources) = plan.get("scheduling_prior") {
         return Ok(ResourceEstimate {
-            resources: resources.clone(),
+            resources: floored_prior(execution, resources),
             source: "hub_prior",
             profile_version: 0,
         });
@@ -72,6 +124,30 @@ pub fn resolve_estimate(plan: &Value, enabled: bool) -> Result<ResourceEstimate>
         source: "platform_default",
         profile_version: 0,
     })
+}
+
+/// A package author's prior is an estimate, not a measured admission: until a
+/// dimension has passed its own shadow/gate admission, its scheduling value
+/// may not fall below the Plan execution resources for that dimension. This
+/// floor applies only to the local-profile prior path; explicit
+/// `scheduling_resources` overrides and instance reservations never pass
+/// through here.
+fn floored_prior(execution: &Value, prior: &Value) -> Value {
+    let mut floored = prior.clone();
+    for field in ["memory_bytes", "disk_bytes", "process_limit"] {
+        if let (Some(estimate), Some(floor)) = (prior[field].as_u64(), execution[field].as_u64())
+            && estimate < floor
+        {
+            floored[field] = json!(floor);
+        }
+    }
+    if let (Some(estimate), Some(floor)) =
+        (prior["cpu_cores"].as_f64(), execution["cpu_cores"].as_f64())
+        && estimate < floor
+    {
+        floored["cpu_cores"] = execution["cpu_cores"].clone();
+    }
+    floored
 }
 
 /// Stable identity inputs available on a resolved Plan. Per-episode IDs and input data are
@@ -171,10 +247,37 @@ mod tests {
         });
         let estimate = resolve_estimate(&plan, true).unwrap();
         assert_eq!(estimate.source, "hub_prior");
-        assert_eq!(estimate.resources, plan["scheduling_prior"]);
+        // Unadmitted dimensions are floored at the Plan execution resources:
+        // cpu rises 1 -> 2, dimensions above the Plan keep the prior value.
+        assert_eq!(
+            estimate.resources,
+            json!({"cpu_cores":2,"memory_bytes":16,"disk_bytes":8,"process_limit":6})
+        );
         let request = json!({"backend":plan["backend"],"scheduling_prior":plan["scheduling_prior"],
             "scheduling_resources":{"cpu_cores":1,"memory_bytes":32,"disk_bytes":8,"process_limit":6}});
-        assert_eq!(resolve_estimate(&request, true).unwrap().source, "request_spec");
+        assert_eq!(
+            resolve_estimate(&request, true).unwrap().source,
+            "request_spec"
+        );
+    }
+
+    #[test]
+    fn hub_prior_below_plan_is_floored_per_dimension_and_equal_values_are_kept() {
+        let execution = json!({"cpu_cores":2.5,"memory_bytes":16,"disk_bytes":8,"process_limit":6});
+        for prior in [
+            json!({"cpu_cores":0.5,"memory_bytes":1,"disk_bytes":1,"process_limit":1}),
+            json!({"cpu_cores":2.5,"memory_bytes":16,"disk_bytes":8,"process_limit":6}),
+        ] {
+            let plan = json!({"backend":{"resources":execution},"scheduling_prior":prior});
+            assert_eq!(resolve_estimate(&plan, true).unwrap().resources, execution);
+        }
+        // The floor never rewrites the locked execution resources themselves.
+        let plan = json!({"backend":{"resources":execution},"scheduling_prior":{"cpu_cores":9,"memory_bytes":64,"disk_bytes":32,"process_limit":24}});
+        assert_eq!(plan["backend"]["resources"], execution);
+        assert_eq!(
+            resolve_estimate(&plan, true).unwrap().resources,
+            plan["scheduling_prior"]
+        );
     }
 
     #[test]
@@ -198,6 +301,34 @@ mod tests {
             profile_key(&first).unwrap(),
             profile_key(&different).unwrap()
         );
+    }
+
+    #[test]
+    fn provisional_memory_applies_margin_and_respects_ceiling_and_lower_bound() {
+        // No evidence at all: no provisional estimate.
+        assert_eq!(provisional_memory(0, 0, 1_000), None);
+        // Complete peak carries the 25% margin.
+        assert_eq!(provisional_memory(800, 0, 10_000), Some(1_000));
+        // Margin is clamped to the acknowledged-budget ceiling.
+        assert_eq!(provisional_memory(800, 0, 900), Some(900));
+        // A lower bound above the observed peak wins over the margin.
+        assert_eq!(provisional_memory(100, 500, 10_000), Some(500));
+        // Lower bound above the ceiling: protection wins, never clamped
+        // below the observed lower bound.
+        assert_eq!(provisional_memory(800, 2_000, 900), Some(2_000));
+        // Lower-bound-only evidence (e.g. OOM) dispatches at the bound.
+        assert_eq!(provisional_memory(0, 700, 10_000), Some(700));
+    }
+
+    #[test]
+    fn scheduling_estimate_ceiling_uses_acknowledged_budget() {
+        let plain = json!({"backend":{"resources":{"memory_bytes":100}}});
+        assert_eq!(scheduling_estimate_ceiling(&plain), Some(100));
+        let prior_above = json!({"backend":{"resources":{"memory_bytes":100}},"scheduling_prior":{"memory_bytes":250}});
+        assert_eq!(scheduling_estimate_ceiling(&prior_above), Some(250));
+        // A prior below the execution resources is floored by them.
+        let prior_below = json!({"backend":{"resources":{"memory_bytes":100}},"scheduling_prior":{"memory_bytes":40}});
+        assert_eq!(scheduling_estimate_ceiling(&prior_below), Some(100));
     }
 
     #[test]

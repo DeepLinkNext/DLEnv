@@ -40,14 +40,34 @@ def prepare(manager, identifier, run, trainer, *, mode, name, directory, config,
     print(json.dumps({'training_id':training_id,'directory':str(root)},ensure_ascii=False),flush=True)
     try:
         for partition in ('train','validation'):
-            projection = manager.request('/local-trainings/'+quote(training_id,safe='')+'/inputs/'+partition)
             target = root/partition; target.mkdir(mode=0o700)
-            jobs._write(target/'train.yaml',projection['run'],as_yaml=True)
             fd = os.open(target/'samples.jsonl',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
             with os.fdopen(fd,'w',encoding='utf-8') as stream:
-                for sample in projection['samples']:
-                    if set(sample)!= {'task'}: raise ValueError('PUBLIC_TRAINING_PROJECTION_REQUIRED')
-                    stream.write(json.dumps(sample,ensure_ascii=False)+'\n')
+                offset, resolved, seen = 0, None, set()
+                while True:
+                    projection = manager.request('/local-trainings/'+quote(training_id,safe='')+
+                        '/inputs/'+partition+'?offset='+str(offset)+'&limit=128')
+                    if projection.get('offset') != offset or 'next_offset' not in projection:
+                        raise ValueError('LOCAL_TRAINING_PAGINATION_REQUIRED')
+                    if resolved is None:
+                        resolved = projection['run']
+                        jobs._write(target/'train.yaml',resolved,as_yaml=True)
+                    elif projection['run'] != resolved:
+                        raise ValueError('TRAINING_INPUT_CONFIG_CHANGED')
+                    samples = projection['samples']
+                    if not isinstance(samples,list) or len(samples)>128:
+                        raise ValueError('INVALID_TRAINING_INPUT_PAGE')
+                    for sample in samples:
+                        if set(sample)!= {'task'}: raise ValueError('PUBLIC_TRAINING_PROJECTION_REQUIRED')
+                        identity = json.dumps([sample['task']['dataset'],sample['task']['sample_id']],sort_keys=True)
+                        if identity in seen: raise ValueError('DUPLICATE_TRAINING_SAMPLE')
+                        seen.add(identity)
+                        stream.write(json.dumps(sample,ensure_ascii=False)+'\n')
+                    cursor = projection['next_offset']
+                    if cursor is None: break
+                    if type(cursor) is not int or not samples or cursor != offset+len(samples):
+                        raise ValueError('INVALID_TRAINING_INPUT_CURSOR')
+                    offset = cursor
         if jobs._sample_identities(root/'train/samples.jsonl') & jobs._sample_identities(root/'validation/samples.jsonl'):
             raise ValueError('TRAIN_VALIDATION_OVERLAP')
         cfg['uenv']['training_attempt_id'] = registered['training_attempt_id']
@@ -175,7 +195,10 @@ def report(manager,prefix,observation,attempt,timeout,process):
     deadline=time.monotonic()+timeout
     while True:
         try:
-            return manager.request(prefix+'/observe',{**observation,'training_attempt_id':attempt},timeout=max(.1,deadline-time.monotonic()))
+            # A lost response must not consume the whole reconnect budget.
+            # Retry the same observation on a fresh connection while time remains.
+            request_timeout = min(10, max(.1, deadline-time.monotonic()))
+            return manager.request(prefix+'/observe',{**observation,'training_attempt_id':attempt},timeout=request_timeout)
         except (urllib.error.URLError,ConnectionError,TimeoutError,GatewayError) as error:
             # Authorization/config errors are terminal; only transport/overload is retried.
             if isinstance(error,GatewayError) and error.status not in {429,502,503,504}: raise

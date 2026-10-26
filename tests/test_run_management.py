@@ -231,3 +231,45 @@ class RunManagementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"TERMINAL"):
             migrate_training(self.journal,self.client,Mock(),"training-01",lambda *args:{"state":"RUNNING"},apply=True)
         self.client.management.register_training.assert_not_called()
+
+
+class GatewaySubmissionReadinessTests(unittest.TestCase):
+    def setUp(self):
+        from uenv.bridge.management_gateway import ManagementGatewayClient
+        self.gateway = ManagementGatewayClient('http://127.0.0.1:1')
+        self.operation = {'id': 'accepted-intent', 'run_id': 'frozen-run', 'state': 'accepted'}
+        self.gateway.submission = Mock(return_value=self.operation)
+
+    def test_accepted_intent_waits_for_first_batch_configuration(self):
+        from uenv.bridge.management_gateway import GatewayError
+        self.gateway.run_spec = Mock(side_effect=[GatewayError(404), {'run_id': 'frozen-run'}])
+        with patch('time.sleep'):
+            self.assertEqual(self.gateway.wait_submission(self.operation), 'frozen-run')
+        self.assertEqual(self.gateway.run_spec.call_count, 2)
+        self.gateway.submission.assert_called_once_with('accepted-intent')
+
+    def test_configuration_authorization_error_is_not_retried(self):
+        from uenv.bridge.management_gateway import GatewayError
+        self.gateway.run_spec = Mock(side_effect=GatewayError(403))
+        with self.assertRaises(GatewayError) as caught:
+            self.gateway.wait_submission(self.operation)
+        self.assertEqual(caught.exception.status, 403)
+        self.gateway.submission.assert_not_called()
+
+    def test_configuration_readiness_preserves_original_timeout(self):
+        from uenv.bridge.management_gateway import GatewayError
+        self.gateway.run_spec = Mock(side_effect=GatewayError(404))
+        with patch('time.sleep'), patch('time.monotonic', side_effect=[0, 0, 2]):
+            with self.assertRaisesRegex(TimeoutError, 'SUBMISSION_OUTCOME_UNKNOWN'):
+                self.gateway.wait_submission(self.operation, timeout=1)
+
+    def test_configuration_readiness_preserves_cancellation(self):
+        import threading
+        from uenv.bridge.management_gateway import GatewayError
+        stopped = threading.Event()
+        def not_ready(identifier):
+            stopped.set()
+            raise GatewayError(404)
+        self.gateway.run_spec = Mock(side_effect=not_ready)
+        with self.assertRaisesRegex(InterruptedError, 'SUBMISSION_WAIT_STOPPED'):
+            self.gateway.wait_submission(self.operation, stop_event=stopped)

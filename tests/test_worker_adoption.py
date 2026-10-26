@@ -67,5 +67,39 @@ class AdoptionTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.adopt()
         self.assertFalse((self.home/'deployment-state.json').exists())
 
+    def environment_file(self, text='UENV_GATEWAY_AUTH="private value"\n'):
+        path=self.home/'credentials/gateway.env';path.write_text(text);path.chmod(0o600)
+        unit=self.units/self.unit
+        unit.write_text(unit.read_text()+f'EnvironmentFile=-{path}\n')
+        self.expected['unit_sha256']=file_digest(unit)
+        return path
+
+    def test_private_environment_file_is_verified_and_retained_under_owner_checks(self):
+        path=self.environment_file();self.env['UENV_GATEWAY_AUTH']='private value'
+        self.assertFalse(self.adopt(check_only=True)['adopted'])
+        self.adopt()
+        state=json.loads((self.home/'deployment-state.json').read_text())
+        self.assertEqual(state['configuration_hashes'][str(path)],file_digest(path))
+        self.assertNotIn('private value',json.dumps(state))
+        node.register_model_credential(self.home,'console_relay','new-secret')
+        path.write_text('UENV_GATEWAY_AUTH=changed\n')
+        with self.assertRaises(ValueError):node.register_model_credential(self.home,'console_second','no')
+        self.assertNotIn('console_second',json.loads(self.store.read_text()))
+
+    def test_environment_file_must_match_live_process_and_be_private(self):
+        path=self.environment_file()
+        with self.assertRaises(ValueError):self.adopt()
+        self.assertFalse((self.home/'deployment-state.json').exists())
+        self.env['UENV_GATEWAY_AUTH']='private value';path.chmod(0o644)
+        with self.assertRaises(ValueError):self.adopt()
+        self.assertFalse((self.home/'deployment-state.json').exists())
+
+    def test_environment_file_symlink_or_complex_assignment_is_rejected(self):
+        path=self.environment_file();self.env['UENV_GATEWAY_AUTH']='private value'
+        other=self.root/'external.env';path.rename(other);path.symlink_to(other)
+        with self.assertRaises(ValueError):self.adopt()
+        path.unlink();path.write_text('UENV_GATEWAY_AUTH=unquoted spaces\n');path.chmod(0o600)
+        with self.assertRaises(ValueError):self.adopt()
+
 
 if __name__=='__main__':unittest.main()

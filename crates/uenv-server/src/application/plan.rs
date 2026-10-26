@@ -93,7 +93,10 @@ impl PlanResolver<'_> {
                 "instance": instance,
                 "limits": limits,
                 "tools": [],
-                "required_capabilities": [],
+                // Only Workers that configured the env-gateway adapter may
+                // receive instance sessions; they advertise this capability
+                // at registration (see uenv-worker main).
+                "required_capabilities": ["env_gateway.v1"],
                 "internet_access": instance["network_policy"] == "internet",
                 "attempt_id": 1,
                 "deadline_at_ms": accepted_at_ms + limits["total_timeout_ms"].as_u64().ok_or_else(|| ControlError::new("INVALID_TOTAL_TIMEOUT"))?,
@@ -415,6 +418,23 @@ pub fn retry_execution_plan(
     }
     let mut next = object(plan, "ExecutionPlan")?.clone();
     next.insert("attempt_id".to_owned(), json!(attempt_id + 1));
+    seal_plan(&Value::Object(next))
+}
+
+/// Build the plan for a checkpoint-resume attempt. This is not a failure
+/// retry: the attempt counter still advances for fencing, but the resume is
+/// not charged against `max_attempts`, and the locked configuration is
+/// carried over unchanged apart from `checkpoint_resume`.
+pub fn resume_execution_plan(
+    plan: &Value,
+    resume: &Value,
+    schema: &ContractSchema,
+) -> Result<Value> {
+    validate_execution_plan(plan, schema)?;
+    let attempt_id = u64_field(plan, "attempt_id")?;
+    let mut next = object(plan, "ExecutionPlan")?.clone();
+    next.insert("attempt_id".to_owned(), json!(attempt_id + 1));
+    next.insert("checkpoint_resume".to_owned(), resume.clone());
     seal_plan(&Value::Object(next))
 }
 

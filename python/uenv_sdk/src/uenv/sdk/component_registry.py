@@ -168,17 +168,24 @@ def _dataset_ref(entry):
 def installed_components(components, rootfs, backend):
     """Read only explicitly selected packages from the standard digest layout."""
     rootfs = Path(rootfs).resolve(strict=True)
-    available = {}
-    for path in (rootfs / "packages").glob("*/manifest.json"):
-        manifest = _read(path)
-        component = identity(manifest)
-        if path.parent.name != component["digest"].removeprefix("sha256:"):
-            continue
-        available.setdefault((component["id"], component["version"]), []).append((path.parent, component))
     fragments, locations, seen = [backend], [], set()
 
     def add(selected, role, profiles=()):
-        candidates = [(directory, component) for directory, component in available.get((selected["id"], selected["version"]), []) if matches(component, selected)]
+        # Fixed task references address one digest directly. Legacy installer
+        # selections without a digest resolve here once, before publication use.
+        if selected.get("digest"):
+            SchemaRegistry.bundled().validate("ResolvedComponent", {
+                key: selected[key] for key in ("id", "version", "digest")})
+            paths = [rootfs / "packages" / selected["digest"].removeprefix("sha256:") / "manifest.json"]
+        else:
+            paths = (rootfs / "packages").glob("*/manifest.json")
+        candidates = []
+        for path in paths:
+            if not path.is_file():
+                continue
+            component = identity(_read(path))
+            if path.parent.name == component["digest"].removeprefix("sha256:") and matches(component, selected):
+                candidates.append((path.parent, component))
         if not candidates:
             if selected.get("digest") and (rootfs / "packages" / selected["digest"].removeprefix("sha256:")).exists():
                 raise ValueError("PACKAGE_MANIFEST_MISSING_OR_CHANGED")
@@ -263,7 +270,7 @@ def install_components(components, rootfs, hub=None):
 
 
 def prepare_components(components, rootfs, backend, hub=None, installation_root=None):
-    """Worker startup reconciles its declaration against verified cached packages."""
+    """Reconcile a fixed selection against the verified, content-addressed cache."""
     selected = deepcopy(components)
     try:
         result = installed_components(selected, rootfs, backend)
@@ -295,6 +302,100 @@ def prepare_components(components, rootfs, backend, hub=None, installation_root=
     return result
 
 
+def prepare_selection(selection, rootfs, backend, hub=None, native_datasets=()):
+    """Prepare exactly one locked task's publications, never the whole Hub.
+
+    Native compatibility comes from node administration, not submitted content.
+    Image mappings are validated for the full publication before narrowing the
+    download set to the selected runtime. The original dataset index is retained.
+    """
+    SchemaRegistry.bundled().validate("ResourceSelection", selection)
+    if not any(item["component"] == selection["backend"]
+               for item in backend.get("components", [])):
+        raise ValueError("BACKEND_ROLE_DRIVER_UNAVAILABLE")
+    selected_backend = {**backend, "components": [item for item in backend["components"]
+                                                if item["component"] == selection["backend"]]}
+    datasets = []
+    if "dataset" in selection:
+        dataset = deepcopy(selection["dataset"]["dataset"])
+        profiles = [item.get("process_profiles", []) for item in native_datasets
+                    if _dataset_ref(item) == dataset]
+        if len(profiles) > 1:
+            raise ValueError("AMBIGUOUS_DATASET_PROCESS_PROFILE")
+        dataset["process_profiles"] = profiles[0] if profiles else []
+        datasets.append(dataset)
+    tools = [package_owner(item) for item in selection["tools"]]
+    tools = [item for item in tools if item != selection.get("agent")]
+    components = {"agents": [selection["agent"]] if "agent" in selection else [],
+                  "tools": tools, "datasets": datasets}
+    result = prepare_components(components, rootfs, selected_backend, hub)
+    if datasets:
+        release, = result["metadata"]["datasets"]
+        manifest = release["manifest"]
+        if ("sha256:" + hashlib.sha256(canonical_bytes(manifest)).hexdigest()
+                != selection["dataset"]["manifest_digest"]):
+            raise ValueError("DATASET_RELEASE_DIGEST_MISMATCH")
+        if manifest["dataset_package"] != selection["dataset_package"]:
+            raise ValueError("DATASET_PACKAGE_MISMATCH")
+    available = [item["component"] for item in result["metadata"]["components"]]
+    if any(item not in available for item in selection["tools"]):
+        raise ValueError("TOOL_PACKAGE_NOT_INSTALLED")
+    return result
+
+
+def warmup_selections(metadata, components, backend):
+    """Turn a trusted startup/admin declaration into fixed queue selections.
+
+    Only metadata is resolved here. Worker preparation owns package installation,
+    image pulling, role probing and readiness for every returned selection.
+    """
+    choices = []
+    for role in ("agents", "tools", "datasets"):
+        for entry in components.get(role, []):
+            base = {"tools": []}
+            runtimes = [None]
+            if role == "datasets":
+                release = next(item for item in metadata.get("datasets", [])
+                               if item["manifest"]["dataset"] == _dataset_ref(entry))
+                manifest = release["manifest"]
+                package = manifest["dataset_package"]
+                descriptor = next(item for item in metadata["components"] if item["component"] == package)
+                base.update(dataset={"dataset": manifest["dataset"], "manifest_digest":
+                            "sha256:" + hashlib.sha256(canonical_bytes(manifest)).hexdigest()},
+                            dataset_package=package)
+                runtimes = [item.get("runtime", descriptor.get("runtime"))
+                            for item in release["execution_index"]["samples"]] or [descriptor.get("runtime")]
+            elif role == "agents":
+                base["agent"] = next(item["component"] for item in metadata["components"]
+                                     if matches(item["component"], entry) and "agent" in item["roles"])
+            else:
+                base["tools"] = [item["component"] for item in metadata["components"]
+                                 if "tool" in item["roles"] and matches(package_owner(item["component"]), package_owner(entry))]
+                if not base["tools"]:
+                    raise ValueError("TOOL_PACKAGE_NOT_INSTALLED")
+            for item in backend["components"]:
+                reference = item["component"]
+                if reference["id"] not in {"backends/process", "backends/docker", "backends/podman"}:
+                    continue
+                if entry.get("process_profiles") and reference["id"] != "backends/process":
+                    continue
+                if reference["id"] == "backends/process":
+                    if role == "datasets" and not entry.get("process_profiles"):
+                        continue
+                    selection = {**deepcopy(base), "backend": reference}
+                    if role == "datasets":
+                        selection["native_binding"] = {"profiles": sorted(entry["process_profiles"])}
+                    choices.append(selection)
+                else:
+                    for runtime in runtimes:
+                        choices.append({**deepcopy(base), "backend": reference,
+                                        **({"runtime": runtime} if runtime else {})})
+    choices = list({canonical_bytes(choice): choice for choice in choices}.values())
+    for choice in choices:
+        SchemaRegistry.bundled().validate("ResourceSelection", choice)
+    return choices
+
+
 def dataset_images(metadata, backend):
     """Resolve immutable Registry mappings. No image bytes enter SDK storage."""
     images = {}
@@ -324,10 +425,24 @@ def main():
     backend = request.get("backend")
     if backend is None:
         backend = builtin_backends(request.get("backends"))
-    if request["operation"] == "installed":
+    if request["operation"] == "reclaim_staging":
+        from .package_release import reclaim_downloads
+        result = {"removed": reclaim_downloads(Path(request["rootfs"]) / "packages")}
+    elif request["operation"] == "installed":
         import os
         result = prepare_components(request["components"], request["rootfs"], backend,
                                     request.get("hub"), os.environ.get("UENV_INSTALL_ROOT"))
+    elif request["operation"] == "prepare":
+        result = prepare_selection(request["selection"], request["rootfs"], backend,
+                                   request.get("hub"), request.get("native_datasets", []))
+    elif request["operation"] == "warmup":
+        try:
+            metadata = installed_components(request["components"], request["rootfs"], backend)["metadata"]
+        except ComponentNotInstalled:
+            if not request.get("hub"):
+                raise
+            metadata = selection_catalog(hub_publications(request["hub"]), request["components"], backend)
+        result = warmup_selections(metadata, request["components"], backend)
     elif request["operation"] == "selection":
         result = selection_catalog(hub_publications(request["hub"]), request["components"], backend)
     else:
@@ -336,4 +451,15 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        import re
+        import sys
+        # Metadata subprocesses return bounded codes, never a traceback carrying
+        # source paths, task data or authentication headers across the boundary.
+        code = str(error) if isinstance(error, ValueError) else "COMPONENT_METADATA_UNAVAILABLE"
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", code):
+            code = "COMPONENT_METADATA_INVALID" if isinstance(error, ValueError) else "COMPONENT_METADATA_UNAVAILABLE"
+        print(json.dumps({"error_code": code}))
+        sys.exit(1)

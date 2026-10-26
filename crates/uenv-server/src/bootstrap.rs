@@ -128,24 +128,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    if config.scheduler.resource_estimate {
-        use crate::domain::ports::EpisodeRepository;
-        let gate = repository.shadow_gate_status()?;
-        if !gate.passed {
-            return Err(format!(
-                "scheduler.resource_estimate is blocked by the shadow rollout gate (selected={}, sampled={}, false_rejects={}, underestimates={}, observations={}, storage_bytes={}, p95_scheduling_us={}, frozen_profiles={})",
-                gate.selected_attempts,
-                gate.sampled_attempts,
-                gate.false_rejects,
-                gate.underestimates,
-                gate.observations,
-                gate.storage_bytes,
-                gate.p95_scheduling_us,
-                gate.frozen_profiles,
-            )
-            .into());
-        }
-    }
     let _storage_access = uenv_common::storage::StorageAccess::service(&config.files)?;
     use crate::domain::ports::EpisodeRepository;
     crate::infrastructure::storage_binding::bind_server(
@@ -201,6 +183,34 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let rest = if let Some(settings) = &config.rest {
+        if std::env::var_os("UENV_SERVICE_AUTH_FILE").is_some()
+            && !settings.tls
+            && !settings.listen.ip().is_loopback()
+        {
+            return Err("SERVICE_AUTH_REQUIRES_TLS".into());
+        }
+        let tls_config = if settings.tls {
+            let tls = config
+                .tls
+                .as_ref()
+                .ok_or_else(|| "rest.tls requires the deployment tls certificate".to_string())?;
+            Some(crate::interfaces::rest_facade::tls_server_config(
+                &tls.certificate,
+                &tls.private_key,
+            )?)
+        } else {
+            None
+        };
+        let auth_required = std::env::var_os("UENV_SERVICE_AUTH_FILE").is_some();
+        Some((
+            tokio::net::TcpListener::bind(settings.listen).await?,
+            crate::interfaces::rest_facade::router(app.clone(), settings, auth_required),
+            tls_config,
+        ))
+    } else {
+        None
+    };
     let (shutdown, signal) = tokio::sync::watch::channel(false);
     let mut metrics_stop = signal.clone();
     let mut metrics_task = tokio::spawn(async move {
@@ -210,6 +220,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = metrics_stop.changed().await;
                 })
                 .await
+        } else {
+            Ok(())
+        }
+    });
+    let rest_stop = signal.clone();
+    let mut rest_task = tokio::spawn(async move {
+        if let Some((listener, router, tls_config)) = rest {
+            crate::interfaces::rest_facade::serve(listener, router, tls_config, rest_stop).await
         } else {
             Ok(())
         }
@@ -227,8 +245,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             tokio::select! {
                 _=tokio::time::sleep(delay)=>if let Err(error)=scheduler.tick().await{eprintln!("Scheduler deadline: {}",error.code());},
                 _=stop.changed()=>break,
-                _=interval.tick()=>if let Err(error)=scheduler.tick().await{eprintln!("Scheduler: {}",error.code());},
-                _=changed.notified()=>if let Err(error)=scheduler.tick().await{eprintln!("Scheduler: {}",error.code());}
+                _=interval.tick()=>if let Err(error)=scheduler.tick().await{eprintln!("Scheduler: {}: {}",error.code(),error.message());},
+                _=changed.notified()=>if let Err(error)=scheduler.tick().await{eprintln!("Scheduler: {}: {}",error.code(),error.message());}
             }
         }
     });
@@ -299,6 +317,13 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => {
             metrics_task.abort();
             let _ = metrics_task.await;
+        }
+    }
+    match tokio::time::timeout(Duration::from_secs(5), &mut rest_task).await {
+        Ok(result) => result??,
+        Err(_) => {
+            rest_task.abort();
+            let _ = rest_task.await;
         }
     }
     result?;

@@ -16,6 +16,18 @@ import deploy.installer.node as deploy
 from deploy.installer.content import yaml
 
 
+class PreparationMigrationTests(unittest.TestCase):
+    def test_migration_is_idempotent_and_preserves_startup_intent(self):
+        from deploy.installer.configuration import migrate_worker_configuration
+        value = {"components": {"tools": [{"id": "tools/example", "version": "1"}]},
+                 "runtime": {"preparation": {"mode": "on_demand", "concurrency": 2}}}
+        migrated = migrate_worker_configuration(value)
+        self.assertEqual(migrated["runtime"]["preparation"], {"concurrency": 2})
+        self.assertEqual(migrated["components"], value["components"])
+        self.assertEqual(migrate_worker_configuration(migrated), migrated)
+        self.assertEqual(value["runtime"]["preparation"]["mode"], "on_demand")
+
+
 class ConfigurationUpdateTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
