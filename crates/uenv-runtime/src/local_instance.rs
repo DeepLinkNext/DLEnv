@@ -9,7 +9,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use uenv_contracts::{ControlError, Result};
 
-use crate::env_gateway::{InstanceHandle, InstanceSessionBackend, normalize_exec_response};
+use crate::env_gateway::{
+    InstanceHandle, InstanceSessionBackend, command_from_argv, normalize_exec_response,
+};
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
@@ -172,6 +174,61 @@ impl LocalDockerClient {
         }
         cmd
     }
+
+    fn docker_exec_base(&self, container_id: &str, operation: &Value) -> Result<Command> {
+        let mut cmd = self.docker_command();
+        cmd.arg("exec");
+        if let Some(cwd) = operation.get("cwd").and_then(Value::as_str) {
+            cmd.args(["-w", cwd]);
+        }
+        if let Some(Value::Object(env)) = operation.get("env") {
+            for (key, value) in env {
+                let value = value
+                    .as_str()
+                    .ok_or_else(|| ControlError::new("LOCAL_INSTANCE_EXEC_ENV_INVALID"))?;
+                cmd.args(["-e", &format!("{key}={value}")]);
+            }
+        }
+        cmd.arg(container_id);
+        Ok(cmd)
+    }
+
+    /// Background start aligned with remote-exec-server `/exec` detach:
+    /// return immediately with `pid`; do not collect command output; `timeout_sec`
+    /// does not bound the detached process lifetime (only the short launch probe).
+    fn exec_detached(&self, container_id: &str, operation: &Value) -> Result<Value> {
+        let command = exec_command_string(operation)?;
+        // Group the user command so redirects/`&` bind correctly, then print $!.
+        let launcher = format!("({command}) >/dev/null 2>&1 & echo $!");
+        let mut cmd = self.docker_exec_base(container_id, operation)?;
+        cmd.args(["/bin/sh", "-lc", &launcher]);
+        // Launch itself must finish quickly; keep a bounded probe window.
+        let output = run_command_allow_failure(&mut cmd, 30_000)?;
+        if output.exit_code != 0 {
+            return Err(ControlError::new("LOCAL_INSTANCE_DETACH_FAILED"));
+        }
+        let pid_text = String::from_utf8_lossy(&output.stdout);
+        let pid = pid_text
+            .lines()
+            .rev()
+            .find_map(|line| {
+                let line = line.trim();
+                if line.is_empty() {
+                    None
+                } else {
+                    line.parse::<u64>().ok()
+                }
+            })
+            .ok_or_else(|| ControlError::new("LOCAL_INSTANCE_DETACH_PID_INVALID"))?;
+        Ok(normalize_exec_response(json!({
+            "stdout": "",
+            "stderr": "",
+            "exit_code": 0,
+            "return_code": 0,
+            "detached": true,
+            "pid": pid,
+        })))
+    }
 }
 
 impl InstanceSessionBackend for LocalDockerClient {
@@ -186,21 +243,11 @@ impl InstanceSessionBackend for LocalDockerClient {
 
     fn exec(&self, handle: &InstanceHandle, operation: &Value) -> Result<Value> {
         let id = self.container_id(handle)?;
+        if wants_detach(operation) {
+            return self.exec_detached(id, operation);
+        }
         let (argv, timeout_ms) = exec_argv(operation)?;
-        let mut cmd = self.docker_command();
-        cmd.arg("exec");
-        if let Some(cwd) = operation.get("cwd").and_then(Value::as_str) {
-            cmd.args(["-w", cwd]);
-        }
-        if let Some(Value::Object(env)) = operation.get("env") {
-            for (key, value) in env {
-                let value = value
-                    .as_str()
-                    .ok_or_else(|| ControlError::new("LOCAL_INSTANCE_EXEC_ENV_INVALID"))?;
-                cmd.args(["-e", &format!("{key}={value}")]);
-            }
-        }
-        cmd.arg(id);
+        let mut cmd = self.docker_exec_base(id, operation)?;
         cmd.args(&argv);
         let output = run_command_allow_failure(&mut cmd, timeout_ms)?;
         let stdout = truncate_lossy(&output.stdout);
@@ -330,6 +377,26 @@ fn apply_network(cmd: &mut Command, policy: Option<&str>) -> Result<()> {
         Some("internet") => Ok(()),
         Some(_) => Err(ControlError::new("LOCAL_INSTANCE_NETWORK_UNSUPPORTED")),
     }
+}
+
+fn wants_detach(operation: &Value) -> bool {
+    operation
+        .get("detach")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn exec_command_string(operation: &Value) -> Result<String> {
+    if let Some(command) = operation.get("command").and_then(Value::as_str) {
+        if command.is_empty() {
+            return Err(ControlError::new("LOCAL_INSTANCE_EXEC_COMMAND_MISSING"));
+        }
+        return Ok(command.to_owned());
+    }
+    if let Some(argv) = operation.get("argv").and_then(Value::as_array) {
+        return command_from_argv(argv);
+    }
+    Err(ControlError::new("LOCAL_INSTANCE_EXEC_COMMAND_MISSING"))
 }
 
 fn exec_argv(operation: &Value) -> Result<(Vec<String>, u64)> {
@@ -475,6 +542,20 @@ mod tests {
         assert_eq!(argv, vec!["/bin/sh", "-lc", "uname -a"]);
         let (argv, _) = exec_argv(&json!({"argv": ["/bin/echo", "hi"]})).unwrap();
         assert_eq!(argv, vec!["/bin/echo", "hi"]);
+    }
+
+    #[test]
+    fn detach_flag_and_command_string() {
+        assert!(!wants_detach(&json!({"command": "sleep 1"})));
+        assert!(wants_detach(&json!({"command": "sleep 1", "detach": true})));
+        assert_eq!(
+            exec_command_string(&json!({"command": "sleep 60"})).unwrap(),
+            "sleep 60"
+        );
+        assert_eq!(
+            exec_command_string(&json!({"argv": ["/bin/sleep", "60"]})).unwrap(),
+            "/bin/sleep 60"
+        );
     }
 
     #[test]
