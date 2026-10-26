@@ -175,6 +175,15 @@ class SweSmithScorer(Scorer):
     def score(self, request: ScoreInput) -> ScoreResult:
         workspace = self.workspace
         prepare_repository(request.task, workspace, self.copy_artifact)
+        if request.task.input.repo == "swesmith/iterative__dvc.1d6ea681":
+            # This pinned DVC version hardcodes /var/tmp/dvc on Linux and
+            # ignores DVC_SITE_CACHE_DIR there. Bind only a directory owned
+            # by this scoring workspace; keep the image root read-only and
+            # retain the admitted disk quota and every original graded test.
+            cache = ".uenv-dvc-site-cache"
+            if workspace.run(["mkdir", "-p", cache])["exit_code"]:
+                raise RpcError("SWE_SMITH_SITE_CACHE_PREPARATION_FAILED")
+            workspace.configure_bindings([{"source": cache, "destination": "/var/tmp/dvc"}])
         if request.task.input.repo == "swesmith/facebookresearch__hydra.0f03eb60":
             from pathlib import PurePosixPath
             source = str(PurePosixPath(request.task.input.workspace_path).relative_to('/workspace'))

@@ -3,6 +3,12 @@ from .repository import prepare_repository
 from .context import repository_context
 
 PATCH_INSTRUCTIONS = """Repair the public issue using the current source excerpts below.
+Repository setup has already completed using the public setup_argv in the task input.
+Each terminal tool call starts a new process: environment activation and exports
+inside a setup shell do not persist into later calls. For commands that need the
+repository dependencies, use the environment activation from setup_argv in that
+same terminal command. A missing command in the default shell does not by itself
+mean dependencies need reinstalling into a different Python environment.
 When file editing and Git diff export tools are available, edit the actual source files
 and submit the Git-generated patch artifact through the configured final-answer tool.
 Do not handwrite a diff in this mode. Follow tool schemas and use exact source matches.

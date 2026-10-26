@@ -147,3 +147,47 @@ def test_dspy_image_constraints_ignore_user_dependencies_on_repeated_setup(tmp_p
         constraints=(home/'.uenv-dspy-image-constraints.txt').read_text()
         assert 'uenv-user-dependency' not in constraints
         assert 'mcp==1.10.0' in (home/'.uenv-dspy-proxy-requirements.txt').read_text()
+
+
+def test_dvc_scoring_cache_binding_is_task_owned_and_precedes_original_grading():
+    order = []
+    workspace = SimpleNamespace(
+        run=lambda argv: order.append(("run", argv)) or {"exit_code": 0},
+        configure_bindings=lambda bindings: order.append(("binding", bindings)),
+        write_file=lambda *args: None,
+        export_file=lambda *args, **kwargs: {"uri": "test:report"},
+    )
+    scorer = SweSmithScorer(workspace=workspace, workspace_factory=lambda *_: None,
+                           read_artifact=lambda *_: None, read_trajectory=lambda *_: None)
+    request = SimpleNamespace(task=SimpleNamespace(input=SimpleNamespace(
+        repo="swesmith/iterative__dvc.1d6ea681", workspace_path="/workspace/repo")))
+    report = {"status": "ok", "success": False, "report": {"per_test": {"original-test": False}}}
+    def grade(*args):
+        order.append(("score", None))
+        return report
+    with patch("swe_smith.scorer.prepare_repository",
+               side_effect=lambda *args: order.append(("prepare", None))), \
+         patch("swe_smith.scorer._run_swe", side_effect=grade):
+        result = scorer.score(request)
+    assert result.reward == 0
+    assert order == [
+        ("prepare", None),
+        ("run", ["mkdir", "-p", ".uenv-dvc-site-cache"]),
+        ("binding", [{"source": ".uenv-dvc-site-cache", "destination": "/var/tmp/dvc"}]),
+        ("score", None),
+    ]
+    assert report["report"]["per_test"] == {"original-test": False}
+
+
+def test_dvc_scoring_cache_creation_failure_does_not_grade_or_bind():
+    workspace = SimpleNamespace(run=lambda argv: {"exit_code": 1})
+    scorer = SweSmithScorer(workspace=workspace, workspace_factory=lambda *_: None,
+                           read_artifact=lambda *_: None, read_trajectory=lambda *_: None)
+    request = SimpleNamespace(task=SimpleNamespace(input=SimpleNamespace(
+        repo="swesmith/iterative__dvc.1d6ea681", workspace_path="/workspace/repo")))
+    with patch("swe_smith.scorer.prepare_repository"), \
+         patch("swe_smith.scorer._run_swe") as grade:
+        with pytest.raises(RpcError) as error:
+            scorer.score(request)
+    assert error.value.code == "SWE_SMITH_SITE_CACHE_PREPARATION_FAILED"
+    grade.assert_not_called()
