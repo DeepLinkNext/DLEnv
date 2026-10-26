@@ -51,6 +51,13 @@ fn transform(descriptor: &MessageDescriptor, value: &mut Value, encode: bool) ->
                 };
             } else if let Kind::Message(child) = field.kind() {
                 transform(&child, item, encode)?;
+            } else if encode && matches!(field.kind(), Kind::Double | Kind::Float) {
+                // ProtoJSON accepts numeric strings for floating point fields.
+                // Preserve the decimal text until prost-reflect parses it;
+                // arbitrary_precision exposes JSON numbers as private maps.
+                if let Value::Number(number) = item {
+                    *item = Value::String(number.to_string());
+                }
             }
             Ok(())
         };

@@ -30,6 +30,24 @@ fn rejects_unknown_fields_before_serialization() {
 }
 
 #[test]
+fn persisted_training_metrics_preserve_small_floating_point_values() {
+    let schema = ContractSchema::bundled();
+    // Repository JSON is parsed with arbitrary_precision. Deserializing that
+    // Value directly exposes serde_json's private number map to prost-reflect.
+    let value: Value = serde_json::from_str(
+        r#"{"step":1,"loss":-0.000000029802322387695312,"mean_reward":0.000000014901161193847656}"#,
+    )
+    .unwrap();
+    let encoded: protocol::TrainingMetricsSummary =
+        wire::from_json("TrainingMetricsSummary", &value, &schema).unwrap();
+    let decoded = wire::to_json("TrainingMetricsSummary", &encoded, &schema).unwrap();
+    assert_eq!(decoded["step"], value["step"]);
+    for field in ["loss", "mean_reward"] {
+        assert_eq!(decoded[field].as_f64(), value[field].as_f64());
+    }
+}
+
+#[test]
 fn json_business_integers_are_lossless_above_ieee_double_precision() {
     let mut schema = uenv_contracts::ContractSchema::bundled();
     schema.register_extension(serde_json::json!({"$id":"urn:test:integer","type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false})).unwrap();

@@ -46,6 +46,25 @@ fn registration_is_idempotent_and_survives_restart() {
     );
 }
 #[test]
+fn framework_identity_is_preserved_and_legacy_retries_do_not_rewrite_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = SqliteEpisodeRepository::open(&tmp.path().join("db"), 100).unwrap();
+    let old = training("legacy-training");
+    let first = repo.register_managed("training", &old, 10).unwrap();
+    let mut upgraded = old.clone();
+    upgraded["framework"] = json!("verl");
+    assert_eq!(first, repo.register_managed("training", &upgraded, 20).unwrap());
+    upgraded["framework"] = json!("slime");
+    assert_eq!(repo.register_managed("training", &upgraded, 30).unwrap_err().code,
+               "MANAGEMENT_IDEMPOTENCY_CONFLICT");
+    let mut slime = training("slime-training");
+    slime["framework"] = json!("slime");
+    let saved = repo.register_managed("training", &slime, 40).unwrap();
+    assert_eq!(saved["training"]["framework"], "slime");
+    assert_eq!(saved, repo.register_managed("training", &slime, 50).unwrap());
+}
+
+#[test]
 fn lease_fences_old_owners_and_preserves_success_across_read_failure() {
     let tmp = tempfile::tempdir().unwrap();
     let mut repo = SqliteEpisodeRepository::open(&tmp.path().join("db"), 100).unwrap();
@@ -205,7 +224,7 @@ async fn public_grpc_management_roundtrip_uses_generated_contracts() {
     .unwrap();
     let lease = client.claim(claim).await.unwrap().into_inner();
     let lease = wire::to_json("ManagementLease", &lease, &schema).unwrap();
-    let observation:pb::ManagementObservation=wire::from_json("ManagementObservation",&json!({"lease":lease,"sequence":1,"source":"ray","state":"completed","metrics":{"step":20}}),&schema).unwrap();
+    let observation:pb::ManagementObservation=wire::from_json("ManagementObservation",&json!({"lease":lease,"sequence":1,"source":"ray","state":"completed","metrics":{"step":20,"loss":-0.000000029802322387695312,"mean_reward":0.000000014901161193847656}}),&schema).unwrap();
     client.observe(observation).await.unwrap();
     let page = client
         .list_catalog(
@@ -220,6 +239,10 @@ async fn public_grpc_management_roundtrip_uses_generated_contracts() {
     assert_eq!(
         page["items"][0]["record"]["observation"]["metrics"]["step"],
         20
+    );
+    assert_eq!(
+        page["items"][0]["record"]["observation"]["metrics"]["loss"].as_f64(),
+        Some(-0.000000029802322387695312)
     );
     stop.send(()).unwrap();
     server.await.unwrap();

@@ -4277,6 +4277,14 @@
             "local",
             "ray"
           ]
+        },
+        "framework": {
+          "type": "string",
+          "description": "【功能：训练框架接入】训练框架身份；历史记录允许省略，新训练登记显式提供",
+          "enum": [
+            "verl",
+            "slime"
+          ]
         }
       },
       "required": [
@@ -4470,6 +4478,10 @@
           "description": "【功能：平台运行控制】training_attempt_id",
           "minLength": 1,
           "maxLength": 256
+        },
+        "resources_released": {
+          "type": "boolean",
+          "description": "【功能：训练生命周期】所属框架资源释放已确认；false 表示尚未确认，省略表示未知"
         }
       },
       "required": [
