@@ -301,6 +301,59 @@ class ReadReconnectTests(unittest.TestCase):
             call.assert_not_called()
 
 
+    def test_metadata_post_reconnects_without_resubmitting_or_changing_identity(self):
+        import io, time
+        from urllib.error import URLError
+        from uenv.bridge.management_gateway import ManagementGatewayClient
+        for route in ['/packages/resolve', '/datasets/resolve']:
+            with self.subTest(route=route):
+                manager=ManagementGatewayClient('http://127.0.0.1', token='test_'+'x'*40)
+                now=[0.0]; seen=[]
+                body={'id':'immutable', 'digest':'sha256:'+'a'*64}
+                def open_request(request, *, timeout):
+                    seen.append((request.full_url, request.data, request.get_header('Authorization'), timeout))
+                    if len(seen)==1:
+                        now[0]+=timeout
+                        raise URLError(TimeoutError('metadata connection lost'))
+                    return io.BytesIO(b'{"manifest":{}}')
+                with patch.object(manager.opener,'open',side_effect=open_request), \
+                     patch.object(time,'monotonic',side_effect=lambda:now[0]), \
+                     patch.object(time,'sleep',side_effect=lambda delay:now.__setitem__(0,now[0]+delay)):
+                    self.assertEqual(manager.request(route,body,timeout=30),{'manifest':{}})
+                self.assertEqual(len(seen),2)
+                self.assertEqual(seen[0][:3],seen[1][:3])
+                self.assertLess(now[0],30)
+
+    def test_metadata_retry_has_total_deadline_and_does_not_retry_denials(self):
+        import time
+        from urllib.error import URLError
+        from uenv.bridge.management_gateway import ManagementGatewayClient, GatewayError
+        manager=ManagementGatewayClient('http://127.0.0.1')
+        now=[0.0]; attempts=[]
+        def unavailable(request, *, timeout):
+            attempts.append(timeout);now[0]+=timeout
+            raise URLError(TimeoutError('offline'))
+        with patch.object(manager.opener,'open',side_effect=unavailable), \
+             patch.object(time,'monotonic',side_effect=lambda:now[0]), \
+             patch.object(time,'sleep',side_effect=lambda delay:now.__setitem__(0,now[0]+delay)):
+            with self.assertRaises(URLError):manager.request('/packages/resolve',{'id':'same'},timeout=25)
+        self.assertGreater(len(attempts),1)
+        self.assertAlmostEqual(now[0],25)
+        for status in [400,401,403,404,409]:
+            with self.subTest(status=status), patch.object(manager,'_open',side_effect=GatewayError(status)) as call:
+                with self.assertRaises(GatewayError):manager.request('/packages/resolve',{'id':'same'})
+                self.assertEqual(call.call_count,1)
+
+    def test_metadata_retry_never_replays_mutating_post_routes(self):
+        from urllib.error import URLError
+        from uenv.bridge.management_gateway import ManagementGatewayClient
+        manager=ManagementGatewayClient('http://127.0.0.1')
+        for route in ['/runs','/hub/publications/package','/hub/reserve','/local-trainings/one/resume','/submissions/one/retry']:
+            with self.subTest(route=route), patch.object(manager,'_open',side_effect=URLError('offline')) as call:
+                with self.assertRaises(URLError):manager.request(route,{},identifier='stable')
+                self.assertEqual(call.call_count,1)
+
+
 class ModelReconnectExpiryTests(unittest.IsolatedAsyncioTestCase):
     async def test_expiry_uses_original_stop_and_cannot_stop_new_transport(self):
         import asyncio

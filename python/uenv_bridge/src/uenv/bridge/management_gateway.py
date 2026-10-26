@@ -84,28 +84,32 @@ class ManagementGatewayClient:
             raise GatewayError(error.code, code) from None
 
     def request(self, path, body=None, *, identifier=None, timeout=None, attempt_timeout=None):
-        # Read-only polling resumes from the caller's unchanged cursor. Mutating
-        # requests retain the original explicit idempotency/recovery protocols.
-        # Short polling reads may reserve time for retries; preparation keeps its full budget.
+        # These existing POST routes only resolve metadata; HTTP method alone
+        # cannot distinguish them from mutations. Never retry submission/publication.
+        metadata_read = path in {'/packages/resolve', '/datasets/resolve'}
+        retryable_read = body is None or metadata_read
+        # Input preparation keeps its full attempt budget; short metadata reads
+        # reserve time for reconnection within the unchanged total deadline.
         import time
         from urllib.error import URLError
         from http.client import IncompleteRead
         if timeout is not None and (type(timeout) not in (int,float) or not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("RPC timeout override must be positive and finite")
         if attempt_timeout is not None:
-            if body is not None or type(attempt_timeout) not in (int,float) or not math.isfinite(attempt_timeout) or attempt_timeout <= 0:
+            if not retryable_read or type(attempt_timeout) not in (int,float) or not math.isfinite(attempt_timeout) or attempt_timeout <= 0:
                 raise ValueError("INVALID_READ_ATTEMPT_TIMEOUT")
+        attempt_budget = attempt_timeout or (10 if metadata_read else 120)
         deadline = time.monotonic() + (120 if timeout is None else timeout)
         while True:
             try:
                 with self._open(path, body, identifier=identifier,
-                                timeout=timeout if body is not None else min(attempt_timeout or 120,max(.001,deadline-time.monotonic()))) as response:
+                                timeout=timeout if not retryable_read else min(attempt_budget,max(.001,deadline-time.monotonic()))) as response:
                     data = response.read(16 * 1024 * 1024 + 1)
                     if len(data) > 16 * 1024 * 1024:
                         raise ValueError("MANAGEMENT_RESPONSE_TOO_LARGE")
                     return json.loads(data)
             except (URLError,ConnectionError,TimeoutError,IncompleteRead,GatewayError) as error:
-                if body is not None or (isinstance(error,GatewayError) and error.status not in {429,502,503,504}):
+                if not retryable_read or (isinstance(error,GatewayError) and error.status not in {429,502,503,504}):
                     raise
                 if time.monotonic() >= deadline: raise
                 time.sleep(min(.5,max(0,deadline-time.monotonic())))
