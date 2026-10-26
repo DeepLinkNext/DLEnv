@@ -56,13 +56,8 @@ def load_console_settings(path):
             # Resolving a venv's executable symlink loses its pyvenv.cfg and dependencies.
             value[key] = os.path.abspath(target) if key == "deployment_python" else str(target.resolve())
     if "training" in value:
-        training = value["training"]
-        if not isinstance(training, dict) or set(training) != {"python", "ray_endpoint", "shared_directory"}:
-            raise ValueError("INVALID_TRAINING_SETTINGS")
-        value["training"] = dict(training)
-        for key in ("python", "shared_directory"):
-            target = path.parent / training[key]
-            value["training"][key] = os.path.abspath(target) if key == "python" else str(target.resolve())
+        from .training_settings import load_training_settings
+        value["training"] = load_training_settings(value["training"], path.parent)
     if "model_sessions" in value:
         value["model_sessions"] = dict(value["model_sessions"])
         value["model_sessions"]["token_file"] = str((path.parent / value["model_sessions"]["token_file"]).absolute())
@@ -94,7 +89,7 @@ def _process_environment(*, service_credentials=False):
     # Only the installed, operator-owned training entrypoint may use internal
     # service credentials. Uploaded package/build subprocesses keep the default.
     if service_credentials:
-        allowed.add("UENV_SERVICE_AUTH_FILE")
+        allowed.update({"UENV_SERVICE_AUTH_FILE", "RAY_AUTH_MODE", "RAY_AUTH_TOKEN_PATH", "RAY_AUTH_TOKEN"})
     return {key: value for key, value in os.environ.items() if key in allowed}
 
 
@@ -191,6 +186,9 @@ def _author_directory(state, identifier, body, marker):
 
 def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                metrics_endpoint=None, state_dir=None, console_settings=None):
+    if console_settings is not None and "training" in console_settings:
+        from .training_settings import load_training_settings
+        console_settings = {**console_settings, "training": load_training_settings(console_settings["training"], Path.cwd())}
     if console_settings is not None:
         if console_settings.get("authentication", "token") not in {"token", "loopback", "platform"}:
             raise ValueError("INVALID_CONSOLE_AUTHENTICATION")
@@ -203,7 +201,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         if ("cluster_config" in console_settings or "training" in console_settings) and "release_directory" not in console_settings:
             raise ValueError("Management needs the installed release directory")
         if "training" in console_settings:
-            parsed = urlsplit(console_settings["training"]["ray_endpoint"])
+            parsed = urlsplit(next(iter(console_settings["training"]["environments"].values()))["ray_endpoint"])
             if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
                 raise ValueError("Ray endpoint must be an HTTP(S) origin")
     slots = asyncio.Semaphore(8)
@@ -622,7 +620,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             return "CONFIG_OR_SAMPLE_INVALID"
         return "SUBMISSION_UNAVAILABLE"
 
-    def perform_submission(identifier, run=None, samples=None, prepared=None, batch_size=100, principal=None, model_session_id=None, training_id=None, training_attempt_id=None):
+    def perform_submission(identifier, run=None, samples=None, prepared=None, batch_size=100, seed=0, principal=None, model_session_id=None, training_id=None, training_attempt_id=None):
         try:
             with client_factory(endpoint, index=index, **({"hub": hub} if hub is not None else {})) as client:
                 selected_hub = hub
@@ -631,8 +629,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                     identities.submission_owner(journal.ownership(identifier))
                     selected_hub = AuthorizedHub(hub,identities.resources,principal)
                 if prepared is None:
-                    prepared = (client.prepare_hub(run, hub=selected_hub) if samples is None
-                                else client.prepare(run, samples))
+                    prepared = (client.prepare_hub(run, hub=selected_hub, seed=seed) if samples is None
+                                else client.prepare(run, samples, seed=seed))
                     # Commit BEFORE the first network submission. All future
                     # attempts reuse these exact batch/episode/request identities.
                     journal.save_prepared(identifier, prepared)
@@ -786,7 +784,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             raise ValueError("Duplicate submission identity")
         state = require_journal()
         state.validate_id(key)
-        if "run" not in body or set(body) - {"run", "samples", "name", "owner", "batch_size", "model_session_id", "training_id", "training_attempt_id"}:
+        if "run" not in body or set(body) - {"run", "samples", "name", "owner", "batch_size", "seed", "model_session_id", "training_id", "training_attempt_id"}:
             raise ValueError("Unexpected submission fields")
         run = run_document(body["run"])
         principal = request.get(PRINCIPAL)
@@ -827,6 +825,11 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         if type(batch_size) is not int or not 1 <= batch_size <= 1000:
             raise ValueError("INVALID_SUBMISSION_WINDOW")
         value = {"run": run, "name": name}
+        # Omitted and default seeds retain the original request identity. Other
+        # values reach prepare's BatchRequest validation, including invalid ones.
+        seed = body.get("seed", 0)
+        if type(seed) is not int or seed != 0:
+            value["seed"] = seed
         if principal is not None:
             value["model_session_id"] = body["model_session_id"]
             if 'training_id' in body:
@@ -847,6 +850,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                 raise web.HTTPServiceUnavailable(text="SUBMISSION_CAPACITY") from None
         try:
             intent = {"run": run, "batch_size": batch_size}
+            if "seed" in value:
+                intent["seed"] = seed
             if principal is not None:
                 intent["model_session_id"] = body["model_session_id"]
                 if 'training_id' in body:
@@ -920,7 +925,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         def read(client):
             principal = request.get(PRINCIPAL)
             record = owned_run(client, principal, identifier)
-            return {"run_spec": client.run_spec(identifier),
+            spec = client.run_spec(identifier)
+            return {"run_spec": spec, "schemas": (client.index or {}).get('schemas', []),
                     "can_cancel": can_manage_run(principal, record["run"] if record else {})}
         response = await invoke(request, read)
         if journal is not None:
@@ -1103,8 +1109,14 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             raise web.HTTPServiceUnavailable(text="TRAINING_NOT_CONFIGURED")
         return require_journal()
 
-    def training_settings():
-        return {**console_settings["training"], "release_directory": console_settings["release_directory"],
+    def training_settings(framework="verl", identifier=None):
+        if journal is not None and identifier is not None:
+            binding = journal.training_environment(identifier)
+            if binding is not None:
+                return binding
+        from .training_settings import select_environment
+        control, target = select_environment(console_settings["training"], framework)
+        return {**target, "control_python": control, "release_directory": console_settings["release_directory"],
                 "server": endpoint, "hub": hub.origin.geturl()}
 
     def deployment_call(action, body=None):
@@ -1123,11 +1135,13 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             raise web.HTTPConflict(text='LOCAL_LAUNCH_CANNOT_BE_REPLAYED')
         if kind != "training":
             raise ValueError("NOT_A_TRAINING_OPERATION")
-        settings = training_settings()
+        settings = state.training_environment(identifier)
+        if settings is None:
+            raise ValueError("TRAINING_EXECUTION_BINDING_UNKNOWN")
         fingerprint = hashlib.sha256(json.dumps(saved, sort_keys=True, allow_nan=False).encode()).hexdigest()
-        return _python_operation([settings["python"], "-m", "uenv.bridge.integrations.verl.jobs", action],
+        return _python_operation([settings["control_python"], "-m", "uenv.bridge.training_jobs", action],
             {"settings": settings, "id": identifier, "fingerprint": fingerprint,
-             "request": {key: saved[key] for key in ("run", "trainer", "mode", "validation_run") if key in saved}, **(body or {})},
+             "request": {key: saved[key] for key in ("run", "trainer", "mode", "validation_run", "framework") if key in saved}, **(body or {})},
             timeout=3900 if action == "create" else 120,
             environment=_process_environment(service_credentials=True))
 
@@ -1235,7 +1249,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                 state.get_operation(key)
             except KeyError:
                 raise web.HTTPServiceUnavailable(text="OPERATION_CAPACITY") from None
-        current, created = state.begin_operation(key, kind, fingerprint, body)
+        current, created = state.begin_operation(key, kind, fingerprint, body,
+            training_environment=training_settings(body.get("framework", "verl"), key) if kind == "training" else None)
         if created:
             launch_submission(lambda: perform_operation(key, secret))
         elif secret is not None and current["state"] in {"failed", "unknown", "partial_failed"} and state.retry_operation(key):
@@ -1244,15 +1259,19 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         return web.json_response(current, status=200 if current["state"] == "succeeded" else 202)
 
     async def capabilities(request):
+        available = {"verl": ["sync", "async"], "slime": ["sync"]}
+        if not platform_mode:
+            configured = (console_settings or {}).get("training", {}).get("environments", {})
+            available = {name:modes for name,modes in available.items() if name in configured}
         if platform_mode and (PRINCIPAL in request or not request.headers.getall("Authorization", [])):
-            return web.json_response({"platform": True, "github_login": bool(github_login.settings), "session_authenticated": PRINCIPAL in request, "local_training": bool(PRINCIPAL in request and request[PRINCIPAL].role in {'member','admin'} and model_sessions.settings),
+            return web.json_response({"platform": True, "github_login": bool(github_login.settings), "session_authenticated": PRINCIPAL in request, "training_frameworks": available, "local_training": bool(PRINCIPAL in request and request[PRINCIPAL].role in {'member','admin'} and model_sessions.settings),
                 "environment_publication": bool(PRINCIPAL in request and request[PRINCIPAL].role in {"member", "admin"} and console_settings.get("publication_enabled") and hub is not None),
                 "submissions": bool(PRINCIPAL in request and request[PRINCIPAL].role in {"admin","member"} and model_sessions.settings), "management": False, "publication": False,
                 "deployment": False, "training": False, "authorization_required": True})
         return web.json_response({"submissions": journal is not None, "management": console_settings is not None,
             "publication": bool(console_settings and console_settings.get("publication_enabled")),
             "deployment": bool(console_settings and "cluster_config" in console_settings),
-            "training": bool(console_settings and "training" in console_settings), "authorization_required": bool(console_settings and console_settings.get("authentication", "token") in {"token", "platform"})})
+            "training_frameworks": available, "training": bool(console_settings and "training" in console_settings), "authorization_required": bool(console_settings and console_settings.get("authentication", "token") in {"token", "platform"})})
 
     async def packages(request):
         query_fields(request, {"role", "search", "offset", "limit", "view"})
@@ -1442,17 +1461,17 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
 
     async def training_templates(request):
         if PRINCIPAL not in request: require_management(request)
-        query_fields(request, {"mode"})
-        from .integrations.verl.jobs import template
-        return web.json_response({"trainer": template({}, request.query.get("mode", "sync"))})
+        query_fields(request, {"mode", "framework"})
+        from .training_jobs import template
+        return web.json_response({"trainer": template({}, request.query.get("mode", "sync"), request.query.get("framework", "verl"))})
 
     async def validated_training(request):
         if hub is None:
             raise web.HTTPServiceUnavailable(text="HUB_NOT_CONFIGURED")
         body = await request.json()
-        if not isinstance(body, dict) or not {"run", "trainer", "mode"} <= set(body) or set(body) - {"run", "trainer", "mode", "name", "validation_run"}:
+        if not isinstance(body, dict) or not {"run", "trainer", "mode"} <= set(body) or set(body) - {"run", "trainer", "mode", "name", "validation_run", "framework"}:
             raise ValueError("EXPECTED_TRAINING_CONFIG")
-        from .integrations.verl.configuration import launch_request
+        from .training_configuration import launch_request
         authored = launch_request(body["run"], body["trainer"], mode=body["mode"], validation_run=body.get("validation_run"))
         body = {**body, **authored}
         body["run"] = run_document(body["run"])
@@ -1462,12 +1481,12 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             raise IdentityError('LOCAL_MODEL_MUST_OWN_TOKENIZATION',403)
         if not isinstance(body.get("name", ""), str) or len(body.get("name", "")) > 200:
             raise ValueError("INVALID_TRAINING_NAME")
-        from .integrations.verl.jobs import validate_config
+        from .training_jobs import validate_config
         if "validation_run" in body:
             body["validation_run"] = run_document(body["validation_run"])
         try:
-            settings = training_settings() if console_settings and "training" in console_settings else {}
-            validate_config(settings, {key: body[key] for key in ("run", "trainer", "mode", "validation_run") if key in body})
+            settings = training_settings(body.get("framework", "verl"), request.headers.get("Idempotency-Key")) if console_settings and "training" in console_settings else {}
+            validate_config(settings, {key: body[key] for key in ("run", "trainer", "mode", "validation_run", "framework") if key in body})
         except ValueError as error:
             # Only stable configuration codes are public, never exception payloads.
             code = str(error)
@@ -1517,7 +1536,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         kind, body = state.operation_request(identifier)
         if kind != "training":
             raise web.HTTPNotFound(text="TRAINING_NOT_FOUND")
-        result = {"operation": operation, "name": body.get("name", ""), "run": body["run"], "trainer": body["trainer"], "mode": body["mode"], **({"validation_run": body["validation_run"]} if "validation_run" in body else {})}
+        result = {"operation": operation, "name": body.get("name", ""), "run": body["run"], "trainer": body["trainer"], "mode": body["mode"], "framework": body.get("framework", "verl"), **({"validation_run": body["validation_run"]} if "validation_run" in body else {})}
         # Read the same persisted Ray observation used by the catalog; output
         # details remain lazy. A failed refresh does not erase a confirmed state.
         if operation["state"] != "running":

@@ -44,7 +44,7 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
             fixture.registry.register(json.loads(schema_path.read_text()))
         self.run_id = self.batch['run_spec']['run_id']
         self.receipt = {'batch_id': self.batch['batch_id'], 'episode_ids': [row['episode_id'] for row in self.batch['episodes']]}
-        self.client = Mock(registry=fixture.registry)
+        self.client = Mock(registry=fixture.registry, index={})
         self.client.__enter__ = Mock(return_value=self.client)
         self.client.__exit__ = Mock(return_value=False)
         self.client.prepare.return_value = self.batch
@@ -96,7 +96,7 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         response = await self.post()
         self.assertEqual(response.status, 202)
         item = await self.terminal('accepted')
-        self.client.prepare_hub.assert_called_once_with(self.input['run'], hub=self.hub)
+        self.client.prepare_hub.assert_called_once_with(self.input['run'], hub=self.hub, seed=0)
         await self.wait_batches(1)
         self.client.submit_prepared.assert_called_once_with(self.first_batch)
         self.client.submit.assert_not_called()
@@ -126,6 +126,43 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 409)
         self.assertEqual(self.client.prepare_hub.call_count, 1)
 
+    async def test_default_seed_preserves_identity_and_changed_seed_conflicts(self):
+        await self.post()
+        original = await self.terminal('accepted')
+        response = await self.post({**self.input, 'seed': 0})
+        self.assertEqual(response.status, 200)
+        self.assertEqual(await response.json(), original)
+        response = await self.post({**self.input, 'seed': 73})
+        self.assertEqual(response.status, 409)
+        self.client.prepare_hub.assert_called_once()
+
+    async def test_seed_reaches_validated_batch_and_invalid_seeds_never_submit(self):
+        from tests.dataset_fixtures import install_samples
+        from uenv.sdk.data_preparation import _digest
+        samples = [{key: deepcopy(self.batch['episodes'][0][key])
+                    for key in ('task', 'private_data')}]
+        samples[0]['task']['input_digest'] = _digest(samples[0]['task']['input'])
+        run = deepcopy(self.batch['run_spec'])
+        with UEnvClient('http://127.0.0.1:1', registry=self.fixture.registry) as client:
+            install_samples(client, run['dataset_package'], samples)
+            self.client.prepare.side_effect = client.prepare
+            self.client.submit_prepared.side_effect = lambda batch: {
+                'batch_id': batch['batch_id'],
+                'episode_ids': [e['episode_id'] for e in batch['episodes']],
+            }
+            await self.post({'run': run, 'samples': samples, 'seed': 73})
+            await self.terminal('accepted')
+            await self.wait_batches(1)
+            submitted = self.client.submit_prepared.call_args.args[0]
+            self.assertEqual(submitted['episodes'][0]['seed'], 73)
+            for index, seed in enumerate((-1, False, None, '73', 1.5)):
+                with self.subTest(seed=seed):
+                    self.key = f'invalid-seed-{index:04d}'
+                    self.assertEqual((await self.post({'run': run, 'samples': samples, 'seed': seed})).status, 202)
+                    await self.terminal('failed')
+            self.assertEqual(self.client.submit_prepared.call_count, 1)
+            self.client.prepare_hub.assert_not_called()
+
     async def test_simultaneous_duplicate_requests_admit_only_one_preparation(self):
         entered, release = threading.Event(), threading.Event()
         def prepare(*args, **kwargs):
@@ -154,7 +191,9 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lost_reply_and_restart_replay_the_exact_saved_batch(self):
         self.client.submit_prepared.side_effect = LostReply()
-        await self.post()
+        self.batch['episodes'][0]['seed'] = 73
+        self.first_batch['episodes'][0]['seed'] = 73
+        await self.post({**self.input, 'seed': 73})
         await self.terminal('accepted')
         await self.wait_batches(1)
         await self.http.close()
@@ -162,9 +201,11 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         self.http = await self.open_http()
         await self.wait_batches(2)
         self.client.prepare_hub.assert_called_once()
+        self.assertEqual(self.client.prepare_hub.call_args.kwargs['seed'], 73)
         calls = self.client.submit_prepared.call_args_list
         self.assertEqual(calls[0].args[0], calls[1].args[0])
         self.assertEqual(calls[1].args[0]['episodes'][0]['request_id'], self.batch['episodes'][0]['request_id'])
+        self.assertEqual(calls[1].args[0]['episodes'][0]['seed'], 73)
 
     async def test_prepare_failure_is_not_an_unknown_remote_commit(self):
         self.client.prepare_hub.side_effect = ValueError('password=secret')
@@ -190,6 +231,7 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         body = deepcopy(self.input)
         del body["run"]["run_id"]
         body["batch_size"] = 3
+        body["seed"] = 314159
         self.client.prepare_hub.side_effect = ValueError("temporarily unavailable")
         response = await self.post(body)
         first = await response.json()
@@ -209,15 +251,16 @@ class WebRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(accepted["run_id"],first["run_id"])
         calls = self.client.prepare_hub.call_args_list
         self.assertEqual(calls[0],calls[1])
+        self.assertEqual(calls[1].kwargs['seed'], 314159)
         with closing(sqlite3.connect(Path(self.temp.name)/"submissions.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT batch_size FROM run_windows").fetchone()[0],3)
             self.assertIsNone(db.execute("SELECT intent FROM submissions").fetchone()[0])
 
     async def test_standardized_samples_reuse_prepare_not_hub_preparation(self):
         samples = [{'task': {'input': {'question': '2+3?'}}}]
-        await self.post({'run': {'run_id':self.run_id, 'purpose': 'evaluation'}, 'samples': samples})
+        await self.post({'run': {'run_id':self.run_id, 'purpose': 'evaluation'}, 'samples': samples, 'seed': 97})
         await self.terminal('accepted')
-        self.client.prepare.assert_called_once_with({'run_id':self.run_id, 'purpose': 'evaluation'}, samples)
+        self.client.prepare.assert_called_once_with({'run_id':self.run_id, 'purpose': 'evaluation'}, samples, seed=97)
         self.client.prepare_hub.assert_not_called()
 
     async def test_configuration_query_reads_server_and_optional_web_name(self):

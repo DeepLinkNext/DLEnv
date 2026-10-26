@@ -38,20 +38,22 @@ class LocalTraining:
     async def create(self, request):
         principal = self.context(request)
         body = await request.json()
-        if request.query or not isinstance(body,dict) or set(body)-{'run','trainer','mode','name','validation_run','launch_id'}:
+        if request.query or not isinstance(body,dict) or set(body)-{'run','trainer','mode','name','validation_run','launch_id','framework'}:
             raise ValueError('INVALID_LOCAL_TRAINING')
+        framework = body.get('framework','verl')
+        from .integrations import get_framework
+        get_framework(framework)
         launch_id = body['launch_id']
         self.journal().validate_id(launch_id)
-        from .integrations.verl.configuration import launch_request
-        from .integrations.verl.jobs import validate_config
+        from .training_configuration import launch_request
+        from .training_jobs import validate_config
         body = {**launch_request(body['run'],body['trainer'],mode=body.get('mode','sync'),
-                                validation_run=body.get('validation_run')), 'name':body.get('name','')}
+                                validation_run=body.get('validation_run')), 'name':body.get('name',''),
+                **({'framework':framework} if 'framework' in body else {})}
         # Installed recipes contain machine-specific agent-loop paths. Web never
         # executes that path; validate against its own identical installed recipe.
-        from .integrations.verl.configuration import agent_loop_path
         validation_body = deepcopy(body)
         validation_body.pop('name',None)
-        validation_body['trainer'].setdefault('actor_rollout_ref',{}).setdefault('rollout',{}).setdefault('agent',{})['agent_loop_config_path'] = agent_loop_path()
         validate_config({},validation_body)
         if body['run'].get('purpose') != 'training' or 'validation_run' not in body:
             raise ValueError('TRAINING_AND_HELD_OUT_INPUT_REQUIRED')
@@ -75,7 +77,7 @@ class LocalTraining:
             def register(client):
                 from .client import resolve_hub_run
                 resolved,_ = resolve_hub_run(body['run'],selected,client.registry)
-                registration = {'training_id':identifier,'name':body['name'],'mode':body['mode'],
+                registration = {'training_id':identifier,'name':body['name'],'mode':body['mode'],'framework':framework,
                     'dataset_package':resolved['dataset_package'],
                     'datasets':list({json.dumps({k:v for k,v in source['dataset'].items() if k!='sample_ids'},sort_keys=True):{k:v for k,v in source['dataset'].items() if k!='sample_ids'} for source in (body['run'],body['validation_run'])}.values()),
                     'fingerprint':fingerprint(body),'backend_id':identifier,'execution':'local',**body['owner']}
@@ -121,22 +123,28 @@ class LocalTraining:
             dataset = candidate.pop('dataset')
             ids = dataset.pop('sample_ids',None)
             if not isinstance(ids,list) or len(ids)!=1:
-                raise ValueError('ONE_NATIVE_VERL_SAMPLE_REQUIRED')
+                raise ValueError('ONE_NATIVE_TRAINING_SAMPLE_REQUIRED')
+            dataset_selected = sample_selected = False
             for source in (saved['run'],saved['validation_run']):
                 if {k:v for k,v in source['dataset'].items() if k!='sample_ids'} != dataset:
                     continue
+                dataset_selected = True
                 if 'sample_ids' in source['dataset'] and ids[0] not in source['dataset']['sample_ids']:
-                    raise IdentityError('TRAINING_SAMPLE_NOT_SELECTED',403)
+                    continue
+                sample_selected = True
                 expected,_ = resolve_hub_run(source,selected,client.registry)
                 for value in (candidate,expected):
                     value.pop('run_id',None)
                     value['model'].pop('endpoint',None)
                     for key in ('temperature','top_p'):
                         value['model'].get('generation',{}).pop(key,None)
-                if candidate != expected:
-                    raise IdentityError('TRAINING_ROLLOUT_CONFIG_CHANGED',403)
-                return
-            raise IdentityError('TRAINING_DATASET_NOT_SELECTED',403)
+                if candidate == expected:
+                    return
+            if not dataset_selected:
+                raise IdentityError('TRAINING_DATASET_NOT_SELECTED',403)
+            if not sample_selected:
+                raise IdentityError('TRAINING_SAMPLE_NOT_SELECTED',403)
+            raise IdentityError('TRAINING_ROLLOUT_CONFIG_CHANGED',403)
         await self.invoke(request,check)
 
     async def observe(self, request):
@@ -144,7 +152,9 @@ class LocalTraining:
         identifier = request.match_info['training_id']
         self.saved(principal,identifier)
         body = await request.json()
-        if not isinstance(body,dict) or set(body)-{'state','metrics','training_attempt_id'} or body.get('state') not in {'running','completed','failed','cancelled'}:
+        if not isinstance(body,dict) or set(body)-{'state','metrics','training_attempt_id','resources_released','error'} or body.get('state') not in {'running','completed','failed','cancelled'}:
+            raise ValueError('INVALID_LOCAL_TRAINING_OBSERVATION')
+        if ('resources_released' in body and type(body['resources_released']) is not bool) or body.get('error') not in {None,'TRAINING_RESOURCE_CLEANUP_FAILED'}:
             raise ValueError('INVALID_LOCAL_TRAINING_OBSERVATION')
         # Claim and observe are serialized for this Web process. The original
         # Server lease epoch prevents an old Web process from writing after restart.
@@ -222,7 +232,7 @@ class LocalTraining:
         operation['kind']='training'
         from .training_management import training_snapshot
         record = await self.invoke(request,lambda c:c.management.get('training',identifier))
-        return web.json_response({'operation':operation,'local_execution':True,
+        return web.json_response({'operation':operation,'local_execution':True,'framework':body.get('framework','verl'),
             **{k:body[k] for k in ('name','run','trainer','mode')},'attempts':record.get('attempts',[]),'current_attempt_id':record.get('current_attempt_id'),**training_snapshot(record)})
 
     async def output(self,request):
@@ -239,7 +249,7 @@ class LocalTraining:
             rows=[]
             if summary:
                 rows=[{'training_attempt_id':record.get('current_attempt_id'),'step':summary['step'],'data':{target:summary[source] for source,target in
-                    [('mean_reward','critic/rewards/mean'),('loss','actor/pg_loss')] if source in summary}}]
+                    ([('mean_reward','rollout/raw_reward'),('loss','train/pg_loss')] if self.saved(principal,identifier).get('framework')=='slime' else [('mean_reward','critic/rewards/mean'),('loss','actor/pg_loss')]) if source in summary}}]
             return web.json_response({'records':rows,'next_offset':0,'reset':True,'has_more':False})
         if action=='runs':
             def read(client):

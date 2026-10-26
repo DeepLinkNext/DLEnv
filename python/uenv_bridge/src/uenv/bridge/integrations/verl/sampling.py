@@ -11,14 +11,7 @@ from uenv.sdk.training_records import parameter_version_bounds
 from uenv.bridge.model_gateway import ContinuationBudgetExhausted
 
 
-def tokenizer_identity(tokenizer):
-    if not tokenizer.is_fast or not tokenizer.chat_template:
-        raise ValueError("UEnv training requires a fast tokenizer with a chat template")
-    content = json.dumps({"tokenizer": tokenizer.backend_tokenizer.to_str(),
-                          "special_tokens": tokenizer.special_tokens_map,
-                          "chat_template": tokenizer.chat_template}, sort_keys=True).encode()
-    return {"id": "tokenizers/verl", "version": "1.0.0",
-            "digest": "sha256:" + hashlib.sha256(content).hexdigest()}
+from ..sampling import tokenizer_identity
 
 
 def validate_run(run):
@@ -33,20 +26,7 @@ def validate_run(run):
         raise ValueError("PlainAgent requires max_generations: 1")
 
 
-def validate_chat_template_kwargs(settings):
-    """Accept scalar model-template options while fixing native token format."""
-    if not isinstance(settings, dict):
-        raise ValueError("Chat template settings must be a mapping")
-    if settings.keys() & {"tokenize", "add_generation_prompt", "return_dict", "return_tensors",
-                          "chat_template", "conversation", "tools", "documents", "continue_final_message",
-                          "return_assistant_tokens_mask", "padding", "truncation", "max_length", "tokenizer_kwargs"}:
-        raise ValueError("Chat template settings cannot override the native token-record format")
-    for key, value in settings.items():
-        if (not isinstance(key, str) or not key or type(value) not in (str, bool, int, float, type(None))
-                or (isinstance(value, str) and ("${" in value or "\x00" in value))
-                or (type(value) is float and not math.isfinite(value))):
-            raise ValueError("Invalid scalar chat template setting")
-    return deepcopy(settings)
+from ...training_configuration import validate_chat_template_kwargs
 
 
 def _tool_parser_schema(tool):

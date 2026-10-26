@@ -15,14 +15,17 @@ class GatewayTrainingClient(ManagementGatewayClient):
 
     def submit_training(self, run, samples, *, seed=0, stop_event=None):
         if len(samples)!=1 or set(samples[0]) != {'task'}:
-            raise ValueError('ONE_PUBLIC_VERL_TASK_REQUIRED')
+            raise ValueError('ONE_PUBLIC_TRAINING_TASK_REQUIRED')
         task = samples[0]['task']
         authored = deepcopy(run); authored.pop('run_id',None)
         authored['dataset'] = {**task['dataset'],'sample_ids':[task['sample_id']]}
-        self.operation = self.submit_run(authored,identifier=uuid4().hex,
+        self.operation = self.submit_run(authored,identifier=uuid4().hex,seed=seed,
             model_session_id=self.session_id,training_id=self.training_id,training_attempt_id=self.training_attempt_id)
         run_id = self.wait_submission(self.operation,stop_event=stop_event)
-        return {'run_spec':self.run_spec(run_id),'observation_plan':self.observation_plan(run_id)}
+        plan = self.observation_plan(run_id)
+        from .evaluation import wait_for_initial_run
+        wait_for_initial_run(self,plan['registration'],plan['total_timeout_ms'],None,stop_event=stop_event)
+        return {'run_spec':self.run_spec(run_id),'observation_plan':plan}
 
     def iter_results(self, prepared, *, timeout=600,poll_interval=0.2,stop_event=None):
         reader = ResultReader(self,None,timeout=timeout,poll_interval=poll_interval,

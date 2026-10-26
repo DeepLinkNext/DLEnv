@@ -85,7 +85,7 @@ class WorkspaceHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await identity_fixtures.PlatformHTTPTests.asyncSetUp(self)
         self.fixture = fixtures.TrainingConsumerTests(); self.fixture.setUp()
-        self.sdk = Mock(registry=self.fixture.registry)
+        self.sdk = Mock(registry=self.fixture.registry, index={})
         self.sdk.__enter__ = Mock(return_value=self.sdk)
         self.sdk.__exit__ = Mock(return_value=False)
         self.factory.side_effect = None

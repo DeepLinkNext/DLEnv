@@ -157,6 +157,21 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         response = await self.http.post('/api/uploads', headers={'Origin': 'http://outside.example'})
         self.assertEqual(response.status, 403)
 
+    async def test_slime_capability_and_template_follow_configured_frameworks(self):
+        await self.http.close()
+        target = self.settings['training']
+        self.settings['training'] = {'control_python': '/trusted/control/python',
+            'environments': {'slime': target}}
+        self.http = await self.open_http()
+        response = await self.http.get('/api/capabilities', headers=self.headers)
+        self.assertEqual((await response.json())['training_frameworks'], {'slime': ['sync']})
+        response = await self.http.get('/api/trainings/templates?framework=slime&mode=sync', headers=self.headers)
+        self.assertEqual(response.status, 200, await response.text())
+        self.assertEqual((await response.json())['trainer']['model_recipe'], 'qwen2.5-0.5B')
+        response = await self.http.get('/api/trainings/templates?framework=slime&mode=async', headers=self.headers)
+        self.assertEqual(response.status, 400, await response.text())
+        self.assertFalse(any(call.args[0][-1] == 'create' for call in self.process.call_args_list))
+
     async def test_worker_page_forwards_bounded_query_and_preserves_global_totals(self):
         response=await self.http.get('/api/workers/page?search=worker&state=unready&offset=0&limit=1')
         self.assertEqual(response.status,200,await response.text())
@@ -383,6 +398,16 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(operation['state'], 'succeeded')
         call = next(c for c in self.process.call_args_list if c.args[0][-1] == 'create')
         self.assertEqual(call.args[1]['request']['validation_run'], validation)
+        # A changed default environment does not reinterpret an old VeRL receipt.
+        await self.http.close()
+        self.settings['training'] = {'control_python': '/new/control/python', 'environments': {
+            'slime': {'python': '/new/slime/python', 'ray_endpoint': 'http://slime:8265',
+                      'shared_directory': str(self.root/'slime')}}}
+        self.http = await self.open_http()
+        with patch('uenv.bridge.web.resolve_hub_run', return_value=({}, {})):
+            response = await self.post('/api/trainings', {**body, 'framework': 'verl'}, key='training-hub-val-1')
+            self.assertEqual(response.status, 200, await response.text())
+        self.assertEqual(sum(c.args[0][-1] == 'create' for c in self.process.call_args_list), 1)
 
     async def test_configuration_validation_without_ray_does_not_submit(self):
         settings = {k:v for k,v in self.settings.items() if k != 'training'}
@@ -454,7 +479,7 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(operation['result']['state'], 'RUNNING')
         resolve.assert_called_once()
         call = next(c for c in self.process.call_args_list if c.args[0][-1] == 'create')
-        self.assertEqual(call.args[0], ['/trusted/training/python', '-m', 'uenv.bridge.integrations.verl.jobs', 'create'])
+        self.assertEqual(call.args[0], ['/trusted/training/python', '-m', 'uenv.bridge.training_jobs', 'create'])
         self.assertEqual(call.args[1]['id'], 'training-test-1')
         response = await self.http.get('/api/trainings/training-test-1', headers=self.headers)
         self.assertEqual(response.status, 200, await response.text())

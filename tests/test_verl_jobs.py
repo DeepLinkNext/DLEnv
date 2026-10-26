@@ -224,7 +224,7 @@ class VeRLJobsTests(unittest.TestCase):
         kwargs = self.client.submit_job.call_args.kwargs
         root = Path(self.settings['shared_directory']) / self.identifier
         self.assertEqual(kwargs['submission_id'], self.identifier)
-        self.assertEqual(shlex.split(kwargs['entrypoint']), [sys.executable, '-m', 'uenv.bridge.integrations.verl.jobs', 'driver', '--directory', str(root), '--mode', 'sync'])
+        self.assertEqual(shlex.split(kwargs['entrypoint']), [sys.executable, '-m', 'uenv.bridge.training_jobs', 'driver', '--directory', str(root), '--mode', 'sync', '--framework', 'verl'])
         cfg = yaml.safe_load((root / 'train.yaml').read_text())
         self.assertEqual(cfg['data']['train_files'], [str(root / 'input/samples.jsonl')])
         self.assertEqual(cfg['data']['val_files'], [str(root / 'validation/samples.jsonl')])

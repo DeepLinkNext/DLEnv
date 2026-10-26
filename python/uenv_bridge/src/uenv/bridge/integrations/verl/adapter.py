@@ -1,4 +1,4 @@
-"""Conversion boundary for VeRL v0.7.1 AgentLoopOutput.
+"""Conversion boundary for VeRL v0.9.0 AgentLoopOutput.
 
 The caller first validates records with TrainingSampleBuilder. The ordinary
 VeRL algorithm consumes the episode reward; process scores remain unchanged in

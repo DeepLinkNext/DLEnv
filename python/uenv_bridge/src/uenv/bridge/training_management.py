@@ -23,9 +23,10 @@ def register_training(client, hub, identifier, body, *, submitted_at_ms=None):
     registration = {
         "training_id": identifier, "name": body.get("name", ""), "mode": body["mode"],
         "dataset_package": run["dataset_package"], "datasets": [dataset],
-        "fingerprint": fingerprint(body), "backend_id": identifier,
+        "fingerprint": fingerprint(body), "backend_id": identifier, "framework": body.get("framework", "verl"),
     }
-    steps = body.get("trainer", {}).get("trainer", {}).get("total_training_steps")
+    from .integrations import get_framework
+    steps = get_framework(body.get("framework", "verl")).total_steps(body.get("trainer", {}))
     if submitted_at_ms is not None:
         registration["submitted_at_ms"] = submitted_at_ms
     if type(steps) is int and steps > 0:
@@ -33,14 +34,9 @@ def register_training(client, hub, identifier, body, *, submitted_at_ms=None):
     return client.management.register_training(registration)
 
 
-def metric_summary(row):
-    """Preserve VeRL metric meaning; no guessed pass/fail threshold."""
-    summary = {"step": row["step"]}
-    for source, target in (("critic/rewards/mean", "mean_reward"), ("actor/pg_loss", "loss")):
-        value = row["data"].get(source)
-        if type(value) in (int, float) and math.isfinite(value):
-            summary[target] = value
-    return summary
+def metric_summary(row, framework="verl"):
+    from .integrations import get_framework
+    return get_framework(framework).metric_summary(row)
 
 
 def training_snapshot(record):
@@ -56,8 +52,9 @@ def training_snapshot(record):
             "end_time_ms": observation.get("finished_at_ms"),
             "stop_requested": record["stop_requested"],
         }
-        if "sampling_cancelled" in observation:
-            value["job"]["sampling_cancelled"] = observation["sampling_cancelled"]
+        for key in ("sampling_cancelled", "resources_released"):
+            if key in observation:
+                value["job"][key] = observation[key]
     stale = state not in _TERMINAL and time.time_ns() // 1_000_000 - (record.get("observed_at_ms") or 0) > 60000
     if observation.get("error") or stale:
         value["observation_error"] = observation.get("error") or "TRAINING_OBSERVATION_STALE"
@@ -91,18 +88,21 @@ class TrainingCollector:
                 else:
                     status = self.training_call("status", identifier)
                 observation["state"] = _STATES[status["state"]]
-                if "sampling_cancelled" in status:
-                    observation["sampling_cancelled"] = status["sampling_cancelled"]
+                for key in ("sampling_cancelled", "resources_released"):
+                    if key in status:
+                        observation[key] = status[key]
                 for source, target in (("start_time_ms", "started_at_ms"), ("end_time_ms", "finished_at_ms")):
                     if type(status.get(source)) is int and status[source] > 0:
                         observation[target] = status[source]
                 page = self.training_call("metrics", identifier, {"offset": cursor, "limit": 100})
                 if page["records"]:
                     latest = max(page["records"], key=lambda row: row["step"])
-                    if latest["step"] >= previous.get("metrics", {}).get("step", -1):
-                        observation["metrics"] = metric_summary(latest)
+                    summary = metric_summary(latest, record.get("training", {}).get("framework", "verl"))
+                    if summary["step"] >= previous.get("metrics", {}).get("step", -1):
+                        observation["metrics"] = summary
                 cursor = page["next_offset"]
-                complete = observation["state"] in _TERMINAL and not page.get("has_more") and not page.get("incomplete")
+                complete = (observation["state"] in _TERMINAL and status.get("resources_released", True)
+                            and not page.get("has_more") and not page.get("incomplete"))
                 observation["outputs_complete"] = complete
             except Exception:
                 # Never leak model text, URLs or credentials in stored read failures.

@@ -46,6 +46,8 @@ class SubmissionJournal:
             page_size = self._db.execute("PRAGMA page_size").fetchone()[0]
             self._db.execute(f"PRAGMA max_page_count={256 * 1024 * 1024 // page_size}")
             with self._db:
+                self._db.execute("""CREATE TABLE IF NOT EXISTS training_environments (
+                    id TEXT PRIMARY KEY, configuration TEXT NOT NULL)""")
                 self._db.execute("CREATE TABLE IF NOT EXISTS endpoint (origin TEXT NOT NULL)")
                 row = self._db.execute("SELECT origin FROM endpoint").fetchone()
                 if row and row[0] != endpoint:
@@ -242,7 +244,7 @@ class SubmissionJournal:
                 # The original authored request is private journal state, never
                 # a browser projection. Fix the run identity before preparation.
                 intent = json.loads(json.dumps(intent, allow_nan=False))
-                if set(intent) - {"run", "samples", "batch_size", "model_session_id", "training_id", "training_attempt_id"} or not isinstance(intent.get("run"), dict):
+                if set(intent) - {"run", "samples", "batch_size", "seed", "model_session_id", "training_id", "training_attempt_id"} or not isinstance(intent.get("run"), dict):
                     raise ValueError("INVALID_SUBMISSION_INTENT")
                 run_id = intent["run"].get("run_id") or str(uuid4())
                 if not isinstance(run_id, str) or not 1 <= len(run_id) <= 256:
@@ -378,10 +380,32 @@ class SubmissionJournal:
         """The same journal cannot silently switch deployment or Ray targets."""
         with self._lock, self._db:
             self._db.execute("CREATE TABLE IF NOT EXISTS management_binding (identity TEXT NOT NULL)")
+            # Execution defaults may change; each accepted training owns its binding.
+            identity = json.loads(json.dumps(identity))
             encoded = json.dumps(identity, sort_keys=True, allow_nan=False)
             row = self._db.execute("SELECT identity FROM management_binding").fetchone()
             if row and row[0] != encoded:
-                raise ValueError("Use a separate Web state directory for different management targets")
+                previous = json.loads(row[0])
+                legacy_training = previous.get("settings", {}).pop("training", None)
+                comparable = json.loads(json.dumps(identity))
+                comparable.get("settings", {}).pop("training", None)
+                if previous != comparable:
+                    raise ValueError("Use a separate Web state directory for different management targets")
+                if legacy_training is not None:
+                    from .training_settings import load_training_settings, select_environment
+                    training = load_training_settings(legacy_training, self.directory)
+                    server = self._db.execute("SELECT origin FROM endpoint").fetchone()[0]
+                    for operation in self._db.execute("SELECT id,request FROM operations WHERE kind='training'").fetchall():
+                        if self.training_environment(operation["id"]) is not None:
+                            continue
+                        request = json.loads(operation["request"])
+                        control, target = select_environment(training, request.get("framework", "verl"))
+                        binding = {**target, "control_python": control, "server": server,
+                                   "hub": identity["hub"],
+                                   "release_directory": identity["settings"]["release_directory"]}
+                        self._db.execute("INSERT OR IGNORE INTO training_environments VALUES (?,?)",
+                                         (operation["id"], json.dumps(binding)))
+                self._db.execute("UPDATE management_binding SET identity=?", (encoded,))
             if not row:
                 self._db.execute("INSERT INTO management_binding VALUES (?)", (encoded,))
 
@@ -406,8 +430,13 @@ class SubmissionJournal:
                 old["settings"].pop(field)
                 new["settings"].pop(field)
         if "training" in old["settings"] and "training" in new["settings"]:
-            old["settings"]["training"].pop("python")
-            new["settings"]["training"].pop("python")
+            from .training_settings import load_training_settings
+            for value in (old, new):
+                training = load_training_settings(value["settings"]["training"], self.directory)
+                training.pop("control_python")
+                for target in training["environments"].values():
+                    target.pop("python")
+                value["settings"]["training"] = training
         if old != new:
             raise ValueError("CONSOLE_RELOCATION_TARGET_CHANGED")
         settings = replacement["settings"]
@@ -418,7 +447,8 @@ class SubmissionJournal:
                 if not path.is_absolute() or not valid:
                     raise ValueError("CONSOLE_RELOCATION_PATH_INVALID")
         if "training" in settings:
-            path = Path(settings["training"]["python"])
+            from .training_settings import load_training_settings
+            path = Path(load_training_settings(settings["training"], self.directory)["control_python"])
             if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
                 raise ValueError("CONSOLE_RELOCATION_PATH_INVALID")
         with self._lock, self._db:
@@ -427,7 +457,13 @@ class SubmissionJournal:
                 if cluster_targets.get('server') != endpoint:
                     raise ValueError('CONSOLE_CLUSTER_ATTACHMENT_TARGET_CHANGED')
             row = self._db.execute("SELECT identity FROM management_binding").fetchone()
-            if row is None or row[0] != before:
+            def comparable_binding(value):
+                value = json.loads(value)
+                if "training" in value["settings"]:
+                    from .training_settings import load_training_settings
+                    value["settings"]["training"] = load_training_settings(value["settings"]["training"], self.directory)
+                return value
+            if row is None or comparable_binding(row[0]) != comparable_binding(before):
                 raise ValueError("CONSOLE_RELOCATION_BINDING_CHANGED")
             pending = (
                 "SELECT 1 FROM submissions WHERE state IN ('preparing','submitting','unknown') LIMIT 1",
@@ -450,7 +486,12 @@ class SubmissionJournal:
             result["result"] = json.loads(row["result"])
         return result
 
-    def begin_operation(self, identifier, kind, fingerprint, request):
+    def training_environment(self, identifier):
+        with self._lock:
+            row = self._db.execute("SELECT configuration FROM training_environments WHERE id=?", (identifier,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def begin_operation(self, identifier, kind, fingerprint, request, *, training_environment=None):
         self.validate_id(identifier)
         if kind not in {"package_validate", "package_publish", "dataset_publish", "resource_enable", "credential_register", "training", "local_training", "image_import"}:
             raise ValueError("Unsupported operation kind")
@@ -460,12 +501,26 @@ class SubmissionJournal:
         with self._lock, self._db:
             row = self._db.execute("SELECT * FROM operations WHERE id=?", (identifier,)).fetchone()
             if row:
-                if row["kind"] != kind or row["fingerprint"] != fingerprint:
+                same_request = row["fingerprint"] == fingerprint
+                if not same_request and row["kind"] == kind and kind in {"training", "local_training"}:
+                    previous = json.loads(row["request"])
+                    comparable = dict(request)
+                    # These historical endpoints selected only VeRL. An upgraded
+                    # caller may make that choice explicit on an otherwise exact
+                    # retry; keep the original request and fingerprint unchanged.
+                    if "framework" not in previous and comparable.pop("framework", None) == "verl":
+                        same_request = comparable == previous
+                if row["kind"] != kind or not same_request:
                     raise FileExistsError("IDEMPOTENCY_CONFLICT")
                 return self.operation_public(row), False
             now = time.time_ns() // 1_000_000
             self._db.execute("INSERT INTO operations VALUES(?,?,?,?,?,'received',?,?,NULL,NULL)",
                              (identifier, kind, fingerprint, encoded, "running", now, now))
+            if training_environment is not None:
+                if kind != "training":
+                    raise ValueError("NOT_A_TRAINING_OPERATION")
+                self._db.execute("INSERT INTO training_environments VALUES (?,?)",
+                                 (identifier, json.dumps(training_environment, allow_nan=False)))
             if kind == "training":
                 # The collector must discover the intent even if the process
                 # exits before the background submission starts.

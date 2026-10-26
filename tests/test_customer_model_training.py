@@ -24,7 +24,8 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.fixture = training_fixtures.TrainingConsumerTests(); self.fixture.setUp()
-        self.client = Mock(registry=self.fixture.registry)
+        self.client = Mock(registry=self.fixture.registry, index={
+            'schemas':list(self.fixture.registry.extensions.values())})
         self.client.__enter__ = Mock(return_value=self.client); self.client.__exit__ = Mock(return_value=False)
         self.records = {}
         self.batches = {}
@@ -56,6 +57,8 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
             return batch
         self.client.prepare_hub.side_effect = prepare
         self.client.run_spec.side_effect = lambda id:deepcopy(self.batches[id]['run_spec'])
+        self.client.run_status.side_effect = lambda id: {
+            'run_id':id,'cancellation_requested':False,'counts':[]}
         self.operator_token='operator_'+'x'*40; self.worker_token='worker_'+'w'*40
         for name,value in [('operator',self.operator_token),('worker',self.worker_token)]:
             path=self.root/name; path.write_text(value); path.chmod(0o600)
@@ -107,6 +110,26 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
             model_session_id=session.descriptor['session_id'],training_id=training_id,training_attempt_id=self.records[training_id]["current_attempt_id"] if training_id else None)
         await asyncio.to_thread(self.manager.wait_submission,operation)
         return operation
+
+    async def test_slime_personal_registration_uses_same_public_projection_and_identity(self):
+        from uenv.bridge.integrations.slime.configuration import load_template as slime_template
+        self.run['model']['model_id']='/models/qwen'
+        cfg=slime_template('sync')
+        cfg['slime']['hf_checkpoint']=self.run['model']['model_id']
+        cfg['slime']['rollout_max_response_len']=max(self.run['model']['generation']['max_output_tokens'],self.run['limits']['max_total_output_tokens'])
+        validation=deepcopy(self.run); validation['dataset']['split']='validation'
+        cfg['uenv']['validation_run']=validation
+        response=await self.http.post('/api/local-trainings',headers={
+            'Authorization':'Bearer '+self.token,'Idempotency-Key':'slime-local-public'},
+            json={'run':self.run,'trainer':cfg,'mode':'sync','framework':'slime','launch_id':'slime-attempt-001'})
+        self.assertEqual(response.status,201,await response.text())
+        registered=await response.json()
+        record=self.records[registered['training_id']]
+        self.assertEqual(record['training']['framework'],'slime')
+        projection=await self.http.get('/api/local-trainings/'+registered['training_id']+'/inputs/train',
+            headers={'Authorization':'Bearer '+self.token})
+        self.assertEqual(projection.status,200,await projection.text())
+        self.assertTrue(all(set(row)=={'task'} for row in (await projection.json())['samples']))
 
     async def test_self_submission_outbound_chunked_result_and_no_replay(self):
         async with OutboundModelSession(self.manager,str(self.model.make_url('/v1'))) as session:
@@ -204,6 +227,37 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(cancelled.is_set())
             self.assertEqual(self.calls,[])
 
+    async def test_local_held_out_samples_in_same_partition_keep_selection_and_config_checks(self):
+        trainer = load_template('sync')
+        trainer['actor_rollout_ref']['model']['path'] = self.run['model']['model_id']
+        train = deepcopy(self.run)
+        train['dataset']['sample_ids'] = ['training-only']
+        validation = deepcopy(self.run)
+        validation['dataset']['sample_ids'] = [self.fixture.identity['sample_id']]
+        trainer['uenv']['validation_run'] = validation
+        response = await self.http.post('/api/local-trainings', headers={
+            **self.headers, 'Idempotency-Key': 'same-partition-validation'}, json={
+                'run': train, 'trainer': trainer, 'mode': 'sync', 'launch_id': 'native-attempt'})
+        self.assertEqual(response.status, 201, await response.text())
+        identifier = (await response.json())['training_id']
+        async with OutboundModelSession(self.manager, str(self.model.make_url('/v1'))) as session:
+            self.run = validation
+            operation = await self.submit(session, training_id=identifier)
+            self.assertEqual(self.records[operation['run_id']]['run']['training_id'], identifier)
+        for mutate, reason in (
+            (lambda run: run['dataset'].update(sample_ids=['unselected']), 'TRAINING_SAMPLE_NOT_SELECTED'),
+            (lambda run: run['limits'].update(max_tool_calls=100), 'TRAINING_ROLLOUT_CONFIG_CHANGED'),
+        ):
+            async with OutboundModelSession(self.manager, str(self.model.make_url('/v1'))) as session:
+                run = deepcopy(validation)
+                mutate(run)
+                response = await self.http.post('/api/runs', headers={
+                    **self.headers, 'Idempotency-Key': reason.lower()}, json={
+                        'run': run, 'model_session_id': session.descriptor['session_id'],
+                        'training_id': identifier, 'training_attempt_id': 'native-attempt'})
+                self.assertEqual(response.status, 403, await response.text())
+                self.assertEqual((await response.json())['error'], reason)
+
     async def test_local_two_yaml_projection_registration_and_rollout_binding(self):
         trainer=load_template('sync'); trainer['actor_rollout_ref']['model']['path']=self.run['model']['model_id']
         validation=deepcopy(self.run); validation['dataset']['split']='test'
@@ -246,13 +300,27 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
             return manifest,events
         self.client.results.side_effect=results
         self.client.load_trajectory.side_effect=trajectory
+        from tests.test_gateway_results import MissingRun
+        status_reads = []
+        def initial_status(identifier):
+            status_reads.append(identifier)
+            if len(status_reads) == 1:
+                raise MissingRun()
+            return {'run_id':identifier,'cancellation_requested':False,'counts':[]}
+        def ready_configuration(identifier):
+            self.assertGreater(len(status_reads), 1)
+            return deepcopy(self.batches[identifier]['run_spec'])
+        self.client.run_status.side_effect = initial_status
+        self.client.run_spec.side_effect = ready_configuration
         async with OutboundModelSession(self.manager,str(self.model.make_url('/v1'))) as session:
             transport=GatewayTrainingClient(load_client_settings(profile,allow_platform=True),
                 session_id=session.descriptor['session_id'],training_id=identifier,training_attempt_id=self.records[identifier]["current_attempt_id"])
-            plan=await asyncio.to_thread(transport.submit_training,self.run,[{'task':self.fixture.batch['episodes'][0]['task']}])
+            plan=await asyncio.to_thread(transport.submit_training,self.run,[{'task':self.fixture.batch['episodes'][0]['task']}],seed=271828)
+            self.assertEqual(self.client.prepare_hub.call_args.kwargs['seed'],271828)
             values=await asyncio.to_thread(lambda:list(transport.training_results(plan,tokenizer=self.fixture.component,timeout=2)))
             self.assertEqual(len(values),1)
             self.assertEqual(values[0][1][0]['output_token_ids'],self.fixture.events[0]['payload']['output_token_ids'])
+            self.assertEqual(len(status_reads), 2)
         response=await self.http.get('/api/trainings/'+identifier,headers=self.headers)
         self.assertEqual(response.status,200,await response.text())
         self.assertTrue((await response.json())['local_execution'])
@@ -309,6 +377,48 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LocalLauncherTests(unittest.TestCase):
+    def test_failed_native_process_disposes_actors_before_owned_runtime_closes(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from uenv.bridge import training_local as local
+        from uenv.bridge.platform_quota import DEFAULT
+        events = []
+
+        @contextmanager
+        def runtime(root):
+            events.append('runtime-start')
+            try:
+                yield {'RAY_ADDRESS': '127.0.0.1:12345'}
+            finally:
+                events.append('runtime-stop')
+
+        def cleanup(root):
+            self.assertEqual(events, ['runtime-start'])
+            events.append('actor-disposal')
+
+        adapter = SimpleNamespace(preflight=lambda: None, local_runtime=runtime, cleanup_local=cleanup)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'registration.json').write_text(json.dumps({'training_attempt_id': 'attempt'}))
+            manager = Mock()
+            manager.request.side_effect = lambda path,*a,**k: (
+                {'pending_runs':0,'queued_episodes':0,'policy':DEFAULT}
+                if path=='/quota' else {'stop_requested':False})
+            process = Mock(pid=1234, returncode=1)
+            process.poll.return_value = 1
+            with patch.object(local, 'get_framework', return_value=adapter), \
+                 patch.object(local, 'prepare', return_value=(root, 'registered-training')), \
+                 patch.object(local.subprocess, 'Popen', return_value=process) as launch:
+                with self.assertRaisesRegex(RuntimeError, 'LOCAL_TRAINING_FAILED'):
+                    local.start(manager, 'request', {}, {}, directory=root, framework='slime')
+            self.assertEqual(launch.call_args.kwargs['env']['RAY_ADDRESS'], '127.0.0.1:12345')
+            self.assertEqual(events, ['runtime-start', 'actor-disposal', 'runtime-stop'])
+            self.assertEqual(json.loads((root/'local-outcome.json').read_text()),
+                             {'state':'failed','reporting_confirmed':True})
+            observation = manager.request.call_args.args[1]
+            self.assertEqual(observation['state'], 'failed')
+            self.assertTrue(observation['resources_released'])
+
     def test_outbound_session_settings_do_not_replace_management_targets(self):
         from uenv.bridge.web import management_identity
         before={'training':{'ray_address':'http://ray'},'publication_enabled':True}
@@ -317,7 +427,7 @@ class LocalLauncherTests(unittest.TestCase):
         self.assertNotEqual(management_identity(after,'http://hub'),management_identity(after,'http://other-hub'))
 
     def test_native_driver_lifecycle_preserves_latest_metric(self):
-        from uenv.bridge.integrations.verl import local
+        from uenv.bridge import training_local as local
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             (root/'metrics.jsonl').write_text(json.dumps({'step':7,'data':{'critic/rewards/mean':0.75}})+'\n')
@@ -332,13 +442,13 @@ class LocalLauncherTests(unittest.TestCase):
                 result=local.start(manager,'request',{}, {},directory=root)
             self.assertEqual(result['state'],'completed')
             self.assertIn('import torch, verl, vllm, ray',preflight.call_args.args[0][-1])
-            self.assertEqual(launch.call_args.args[0][1:4],['-m','uenv.bridge.integrations.verl.jobs','driver'])
+            self.assertEqual(launch.call_args.args[0][1:4],['-m','uenv.bridge.training_jobs','driver'])
             observations=[call.args[1] for call in manager.request.call_args_list if call.args[0].endswith('/observe')]
             self.assertEqual([row['state'] for row in observations],['running','running','completed'])
             self.assertTrue(all(row['metrics']=={'step':7,'mean_reward':0.75} for row in observations))
 
     def test_input_failure_reports_registered_launch_without_starting_driver(self):
-        from uenv.bridge.integrations.verl import local
+        from uenv.bridge import training_local as local
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)/'new-output'
             manager=Mock()
