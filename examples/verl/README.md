@@ -11,14 +11,14 @@
 
 仓库和发行包根目录已经提供这两份文件，无需先导出。两份训练配置相互独立，只需修改和使用所选的一份。UEnv 采样插件的注册配置由 Bridge 包自动提供，无需导出或维护额外文件。
 
-当前原生配方接受 PlainAgent、文本消息与 `max_generations: 1`。无工具行为不变；配置工具时，使用模型对应的 `actor_rollout_ref.rollout.multi_turn.format: qwen3_coder` 解析同一次真实生成中的调用，再由 Worker 校验和执行。截断或未闭合的工具输出不执行。工具结果可以作为最终产物，但不替换生成 token/logprob。尚不接受多轮生成或多模态输入。
+当前原生配方提供 PlainAgent 单轮文本；OpenHands 多轮文本使用 VeRL 0.9 的原生连续 token 构建器，配置见 [SWE-Smith 示例](../datasets/swe_smith/README.md)。配置工具时，使用模型对应的 `actor_rollout_ref.rollout.multi_turn.format: qwen3_coder` 解析实际生成中的调用，再由 Worker 校验和执行。截断或未闭合的工具输出不执行。工具结果不替换生成 token/logprob；多模态输入尚未开放。
 
 ## 准备与运行
 
-在匹配 CUDA、Torch 与 vLLM 的 Linux GPU 训练环境中安装 UEnv SDK/Bridge wheel。VeRL 固定为 `v0.7.1`，提交 `bec9ef74768dd201881cd4e54cd0385e87caae27`：
+在匹配 CUDA、Torch 与 vLLM 的 Linux GPU 训练环境中安装 UEnv SDK/Bridge wheel。VeRL 固定为 `v0.9.0`，提交 `483b8a009ba3a97563edee3a19887e4862b8094a`：
 
 ```bash
-git clone --branch v0.7.1 --depth 1 https://github.com/volcengine/verl.git verl-source
+git clone --branch v0.9.0 --depth 1 https://github.com/volcengine/verl.git verl-source
 python -m pip install -e './verl-source[vllm]' -c deploy/training/verl-requirements.txt
 python -m pip install --no-build-isolation -r deploy/training/verl-requirements.txt
 python -m uenv.bridge.integrations.verl.setup --source ./verl-source
@@ -48,7 +48,7 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
 
 VeRL 专用代码集中在 `python/uenv_bridge/src/uenv/bridge/integrations/verl/`：`agent_loop.py` 提交并回收任务，`sampling.py` 对接原生采样管理器，`adapter.py` 转换结果，`dataset.py` 读取已准备的标准样本。通用的任务准备、提交、模型网关与记录校验留在 Bridge 原有模块，本目录只保存配置和使用命令。
 
-`setup` 修正 VeRL 0.7.1 的 AgentLoop 选择、异步定期检查点及在途样本恢复。它核对固定源码摘要，支持从上一版 UEnv 适配升级，拒绝其他源码改动。修复位于 VeRL 原生 rollouter、trainer 和消息队列中，不增加另一套训练器。
+`setup` 核对 VeRL 0.9.0 的固定源码摘要，统一应用 AgentLoop 选择、异步检查点、在途样本恢复和尾批适配；拒绝其他源码改动。VeRL 0.7.1 环境需重新按上述版本准备，不能在原依赖环境只替换版本名称。配方默认丢弃不足整批的尾批；设置 `data.drop_last: false` 后，原生训练器保留真实样本，通信填充位置的损失为零。修复位于 VeRL 原生实现中，不增加另一套训练器。
 
 异步检查点在完成参数同步的优化步骤边界保存：包含数据读取进度、尚未完成生成的输入和已经生成但未训练的结果。恢复时，已生成结果保留原 token、logprob 和参数版本，未完成的生成重新执行，已被优化器消费的样本不再加入队列。旧版只保存数据游标的异步检查点会明确报错，需从头训练；不能安全补回其中丢失的在途数据。队列满时会报错，不再静默删除未训练样本。
 
