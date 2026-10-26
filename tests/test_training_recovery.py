@@ -92,6 +92,63 @@ class TrainingRecoveryTests(unittest.TestCase):
             self.assertEqual(manager.request.call_args_list[0].args[0],'/local-trainings/stable/resume')
 
 
+    def test_preparation_failure_can_reuse_only_its_committed_recovery_point(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);owner=root/'owner';previous=root/'preparing'
+            owner.mkdir();previous.mkdir()
+            checkpoint=owner/'checkpoints/global_step_2';checkpoint.mkdir(parents=True)
+            (owner/'checkpoints/latest_checkpointed_iteration.txt').write_text('2')
+            request={'launch_id':'owner','run':{'model':'original'},'trainer':{'lr':.001},'validation_run':{},'mode':'sync'}
+            configuration={k:v for k,v in request.items() if k!='launch_id'}
+            (owner/'registration.json').write_text(json.dumps({'training_id':'stable','training_attempt_id':'owner'}))
+            (owner/'registration-intent.json').write_text(json.dumps({'request':request}))
+            (owner/'process.json').write_text(json.dumps({'pid':123456}))
+            (previous/'registration.json').write_text(json.dumps({'training_id':'stable','training_attempt_id':'preparing'}))
+            recovery={'checkpoint_path':str(checkpoint),'checkpoint_step':2,'configuration':configuration,'previous_attempt_id':'owner'}
+            intent={'request':{**request,'launch_id':'preparing'},'recovery':recovery}
+            (previous/'registration-intent.json').write_text(json.dumps(intent))
+            outcome={'state':'failed','stage':'preparation','reporting_confirmed':True}
+            (previous/'local-outcome.json').write_text(json.dumps(outcome))
+            manager=Mock();manager.request.return_value={'current_attempt_id':'preparing','observation':{'state':'failed'}}
+            with patch.object(local.os,'killpg',side_effect=ProcessLookupError()),patch.object(local,'start') as start:
+                local.resume(manager,previous,checkpoint,directory=root/'new')
+                self.assertEqual(start.call_args.kwargs['recovery']['previous_attempt_id'],'preparing')
+                self.assertEqual(start.call_args.kwargs['recovery']['checkpoint_path'],str(checkpoint))
+                self.assertEqual(start.call_args.kwargs['recovery']['configuration'],configuration)
+                manager.request.return_value={'current_attempt_id':'someone-else'}
+                with self.assertRaisesRegex(ValueError,'STALE_TRAINING_ATTEMPT'):
+                    local.resume(manager,previous,checkpoint,directory=root/'new')
+                manager.request.return_value={'current_attempt_id':'preparing','observation':{'state':'failed'}}
+                (owner/'registration.json').write_text(json.dumps({'training_id':'foreign','training_attempt_id':'owner'}))
+                with self.assertRaisesRegex(ValueError,'CHECKPOINT_RECOVERY_IDENTITY_MISMATCH'):
+                    local.resume(manager,previous,checkpoint,directory=root/'new')
+                (owner/'registration.json').write_text(json.dumps({'training_id':'stable','training_attempt_id':'owner'}))
+                recovery['checkpoint_step']=3
+                (previous/'registration-intent.json').write_text(json.dumps(intent))
+                with self.assertRaisesRegex(ValueError,'CHECKPOINT_RECOVERY_STEP_MISMATCH'):
+                    local.resume(manager,previous,checkpoint,directory=root/'new')
+                recovery['checkpoint_step']=2
+                recovery['configuration']={**configuration,'mode':'async'}
+                (previous/'registration-intent.json').write_text(json.dumps(intent))
+                with self.assertRaisesRegex(ValueError,'CHECKPOINT_RECOVERY_IDENTITY_MISMATCH'):
+                    local.resume(manager,previous,checkpoint,directory=root/'new')
+                recovery['configuration']=configuration
+                (previous/'registration-intent.json').write_text(json.dumps(intent))
+                (previous/'launch-intent.json').write_text('{}')
+                with self.assertRaisesRegex(ValueError,'CHECKPOINT_OUTSIDE_TRAINING_DIRECTORY'):
+                    local.resume(manager,previous,checkpoint,directory=root/'new')
+                (previous/'launch-intent.json').unlink()
+                outcome['reporting_confirmed']=False
+                (previous/'local-outcome.json').write_text(json.dumps(outcome))
+                with self.assertRaisesRegex(ValueError,'CHECKPOINT_OUTSIDE_TRAINING_DIRECTORY'):
+                    local.resume(manager,previous,checkpoint,directory=root/'new')
+                outcome['reporting_confirmed']=True
+                (previous/'local-outcome.json').write_text(json.dumps(outcome))
+                with patch.object(local.os,'killpg',return_value=None):
+                    with self.assertRaisesRegex(ValueError,'PREVIOUS_TRAINING_PROCESS_STILL_PRESENT'):
+                        local.resume(manager,previous,checkpoint,directory=root/'new')
+
+
 class ServiceInstallationTests(unittest.TestCase):
     def test_installer_drain_carries_credentials_over_the_real_rpc(self):
         import concurrent.futures
@@ -187,7 +244,7 @@ class ReadReconnectTests(unittest.TestCase):
         with patch.object(manager.opener, 'open', side_effect=open_request), \
              patch.object(time, 'monotonic', side_effect=lambda: now[0]), \
              patch.object(time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0]+delay)):
-            self.assertEqual(manager.request('/runs/one/results?after_sequence=7', timeout=30), [])
+            self.assertEqual(manager.request('/runs/one/results?after_sequence=7', timeout=30, attempt_timeout=10), [])
         self.assertEqual(len(seen), 2)
         self.assertEqual(seen[0][:2], seen[1][:2])
         self.assertLess(now[0], 30)
@@ -207,10 +264,41 @@ class ReadReconnectTests(unittest.TestCase):
              patch.object(time, 'monotonic', side_effect=lambda: now[0]), \
              patch.object(time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0]+delay)):
             with self.assertRaises(URLError):
-                manager.request('/runs/one/results?after_sequence=7', timeout=25)
+                manager.request('/runs/one/results?after_sequence=7', timeout=25, attempt_timeout=10)
         self.assertGreater(len(timeouts), 1)
         self.assertAlmostEqual(now[0], 25)
         self.assertLess(timeouts[-1], timeouts[0])
+
+
+    def test_slow_preparation_keeps_original_read_budget(self):
+        import io
+        from uenv.bridge.management_gateway import ManagementGatewayClient
+        manager = ManagementGatewayClient('http://127.0.0.1')
+        def open_request(request, *, timeout):
+            if timeout < 12:
+                raise TimeoutError('preparation response needs twelve seconds')
+            return io.BytesIO(b'{"offset":0,"next_offset":128}')
+        with patch.object(manager.opener, 'open', side_effect=open_request) as call:
+            self.assertEqual(manager.request('/local-trainings/one/inputs/train?offset=0&limit=128')['next_offset'],128)
+        self.assertEqual(call.call_count,1)
+        self.assertGreater(call.call_args.kwargs['timeout'],100)
+
+    def test_result_poll_selects_bounded_attempts_without_changing_cursor(self):
+        from uenv.bridge.management_gateway import ManagementGatewayClient
+        manager = ManagementGatewayClient('http://127.0.0.1',registry=Mock())
+        with patch.object(manager,'request',return_value=[]) as request:
+            self.assertEqual(manager.results('run-one',after_sequence=7,timeout=30),[])
+        self.assertIn('after_sequence=7',request.call_args.args[0])
+        self.assertEqual(request.call_args.kwargs,{'timeout':30,'attempt_timeout':10})
+
+    def test_attempt_budget_rejects_invalid_values_and_mutations(self):
+        from uenv.bridge.management_gateway import ManagementGatewayClient
+        manager=ManagementGatewayClient('http://127.0.0.1')
+        with patch.object(manager,'_open') as call:
+            for value in [0,-1,True,float('nan'),float('inf'),'10']:
+                with self.assertRaises(ValueError): manager.request('/runs',attempt_timeout=value)
+            with self.assertRaises(ValueError): manager.request('/runs',{},attempt_timeout=10)
+            call.assert_not_called()
 
 
 class ModelReconnectExpiryTests(unittest.IsolatedAsyncioTestCase):

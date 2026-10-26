@@ -83,20 +83,23 @@ class ManagementGatewayClient:
                 pass
             raise GatewayError(error.code, code) from None
 
-    def request(self, path, body=None, *, identifier=None, timeout=None):
+    def request(self, path, body=None, *, identifier=None, timeout=None, attempt_timeout=None):
         # Read-only polling resumes from the caller's unchanged cursor. Mutating
         # requests retain the original explicit idempotency/recovery protocols.
-        # A stalled connection must leave time for another read within the budget.
+        # Short polling reads may reserve time for retries; preparation keeps its full budget.
         import time
         from urllib.error import URLError
         from http.client import IncompleteRead
         if timeout is not None and (type(timeout) not in (int,float) or not math.isfinite(timeout) or timeout <= 0):
             raise ValueError("RPC timeout override must be positive and finite")
+        if attempt_timeout is not None:
+            if body is not None or type(attempt_timeout) not in (int,float) or not math.isfinite(attempt_timeout) or attempt_timeout <= 0:
+                raise ValueError("INVALID_READ_ATTEMPT_TIMEOUT")
         deadline = time.monotonic() + (120 if timeout is None else timeout)
         while True:
             try:
                 with self._open(path, body, identifier=identifier,
-                                timeout=timeout if body is not None else min(10,max(.001,deadline-time.monotonic()))) as response:
+                                timeout=timeout if body is not None else min(attempt_timeout or 120,max(.001,deadline-time.monotonic()))) as response:
                     data = response.read(16 * 1024 * 1024 + 1)
                     if len(data) > 16 * 1024 * 1024:
                         raise ValueError("MANAGEMENT_RESPONSE_TOO_LARGE")
@@ -132,7 +135,7 @@ class ManagementGatewayClient:
             query["episode_id"] = episode_id
         self.registry.validate("CursorRequest", query)
         del query["run_id"]
-        values = self.request("/runs/" + quote(run_id, safe="") + "/results?" + urlencode(query), timeout=timeout)
+        values = self.request("/runs/" + quote(run_id, safe="") + "/results?" + urlencode(query), timeout=timeout, attempt_timeout=10)
         if not isinstance(values, list) or len(values) > limit:
             raise ValueError("Invalid result page")
         cursor = after_sequence

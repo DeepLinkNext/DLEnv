@@ -183,29 +183,58 @@ def report(manager,prefix,observation,attempt,timeout,process):
 def resume(manager,previous,checkpoint,*,directory,config=None,reconnect_timeout=120):
     previous=Path(previous).expanduser().resolve(strict=True)
     checkpoint=Path(checkpoint).expanduser().resolve(strict=True)
-    if not checkpoint.is_relative_to(previous/'checkpoints'): raise ValueError('CHECKPOINT_OUTSIDE_TRAINING_DIRECTORY')
-    candidates=jobs.checkpoints(previous)['checkpoints']
+    registered=json.loads((previous/'registration.json').read_text())
+    intent=json.loads((previous/'registration-intent.json').read_text())
+    request=intent['request']
+    configuration={k:v for k,v in request.items() if k!='launch_id'}
+    outcome_path=previous/'local-outcome.json'
+    outcome=json.loads(outcome_path.read_text()) if outcome_path.is_file() else {}
+    preparation_failed=(outcome.get('state')=='failed' and outcome.get('stage')=='preparation'
+                        and outcome.get('reporting_confirmed') is True
+                        and not (previous/'launch-intent.json').exists()
+                        and not (previous/'process.json').exists())
+    owner=previous
+    if not checkpoint.is_relative_to(previous/'checkpoints'):
+        # Preparation can fail before the new attempt has a driver/checkpoint.
+        # Only its already-recorded recovery point may be reused, with the same
+        # training identity, configuration, committed step and stopped owner.
+        recovery=intent.get('recovery') or {}
+        if not preparation_failed or recovery.get('checkpoint_path')!=str(checkpoint):
+            raise ValueError('CHECKPOINT_OUTSIDE_TRAINING_DIRECTORY')
+        owner=checkpoint.parent.parent
+        owner_registered=json.loads((owner/'registration.json').read_text())
+        owner_request=json.loads((owner/'registration-intent.json').read_text())['request']
+        if (checkpoint.parent!=owner/'checkpoints'
+                or owner_registered['training_id']!=registered['training_id']
+                or recovery.get('configuration')!=configuration
+                or {k:v for k,v in owner_request.items() if k!='launch_id'}!=configuration):
+            raise ValueError('CHECKPOINT_RECOVERY_IDENTITY_MISMATCH')
+    candidates=jobs.checkpoints(owner)['checkpoints']
     selected=next((item for item in candidates if Path(item['path'])==checkpoint),None)
     if selected is None: raise ValueError('CHECKPOINT_NOT_COMMITTED')
+    if owner!=previous and selected['step']!=intent['recovery'].get('checkpoint_step'):
+        raise ValueError('CHECKPOINT_RECOVERY_STEP_MISMATCH')
     import fcntl
-    with (previous/'process.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        registered=json.loads((previous/'registration.json').read_text())
-        process_record=previous/'process.json'
-        if not process_record.is_file(): raise ValueError('PREVIOUS_PROCESS_IDENTITY_UNKNOWN')
-        pid=json.loads(process_record.read_text())['pid']
-        if type(pid) is not int or pid<=1: raise ValueError('INVALID_PREVIOUS_PROCESS_ID')
-        try: os.killpg(pid,0)
-        except ProcessLookupError: pass
-        else: raise ValueError('PREVIOUS_TRAINING_PROCESS_STILL_PRESENT')
+    from contextlib import ExitStack
+    with ExitStack() as locks:
+        for root in sorted({previous,owner}):
+            lock=locks.enter_context((root/'process.lock').open('a'))
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            process_record=root/'process.json'
+            if not process_record.is_file():
+                if root==previous and preparation_failed: continue
+                raise ValueError('PREVIOUS_PROCESS_IDENTITY_UNKNOWN')
+            pid=json.loads(process_record.read_text())['pid']
+            if type(pid) is not int or pid<=1: raise ValueError('INVALID_PREVIOUS_PROCESS_ID')
+            try: os.killpg(pid,0)
+            except ProcessLookupError: pass
+            else: raise ValueError('PREVIOUS_TRAINING_PROCESS_STILL_PRESENT')
         prefix='/local-trainings/'+quote(registered['training_id'],safe='')
         record=manager.request(prefix)
         if record.get('current_attempt_id')!=registered['training_attempt_id']: raise ValueError('STALE_TRAINING_ATTEMPT')
         if record.get('observation',{}).get('state') not in {'completed','failed','cancelled'}:
             manager.request(prefix+'/stop',{'training_attempt_id':registered['training_attempt_id']})
             report(manager,prefix,{'state':'failed'},registered['training_attempt_id'],reconnect_timeout,None)
-        request=json.loads((previous/'registration-intent.json').read_text())['request']
-        configuration={k:v for k,v in request.items() if k!='launch_id'}
         recovery={'previous_attempt_id':registered['training_attempt_id'],'checkpoint_path':str(checkpoint),
                   'checkpoint_step':selected['step'],'configuration':configuration}
         return start(manager,registered['training_id'],request['run'],request['trainer'],mode=request['mode'],
