@@ -16,8 +16,11 @@ use uenv_contracts::ControlError;
 use uenv_contracts::Result;
 use uenv_contracts::string;
 use uenv_contracts::u64_field;
-use uenv_runtime::env_gateway::{EnvGatewayClient, InstanceHandle, InstanceInteractionSupervisor};
+use uenv_runtime::env_gateway::{
+    EnvGatewayClient, InstanceHandle, InstanceInteractionSupervisor, InstanceSessionBackend,
+};
 use uenv_runtime::event_spool::EventSpool;
+use uenv_runtime::local_instance::{LocalDockerClient, LocalDockerConfig};
 
 pub struct WorkerEpisodeService {
     schema: Arc<ContractSchema>,
@@ -29,6 +32,7 @@ pub struct WorkerEpisodeService {
     cleanup_gate: Mutex<()>,
     checkpoints: Option<Arc<crate::application::checkpoint::CheckpointStore>>,
     instance_supervisors: Mutex<BTreeMap<(String, u64), Arc<InstanceInteractionSupervisor>>>,
+    local_docker: Option<LocalDockerConfig>,
 }
 impl WorkerEpisodeService {
     pub fn new(
@@ -50,7 +54,14 @@ impl WorkerEpisodeService {
             cleanup_gate: Mutex::new(()),
             checkpoints: None,
             instance_supervisors: Mutex::new(BTreeMap::new()),
+            local_docker: None,
         })
+    }
+
+    /// Enable Worker-local Docker instance sessions (default instance path).
+    pub fn with_local_docker(mut self, config: LocalDockerConfig) -> Self {
+        self.local_docker = Some(config);
+        self
     }
 
     pub fn with_checkpoint_store(
@@ -135,26 +146,21 @@ impl WorkerEpisodeService {
             .filter(|value| !value.is_null())
             .cloned()
             .ok_or_else(|| ControlError::new("INSTANCE_HANDLE_MISSING"))?;
-        let client_url = std::env::var("UENV_ENV_GATEWAY_URL")
-            .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
-        let token = std::env::var("UENV_ENV_GATEWAY_TOKEN")
-            .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
-        let client = EnvGatewayClient::new(&client_url, token, Duration::from_secs(30))?;
-        let supervisor = self
-            .instance_supervisors
-            .lock()
-            .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?
-            .entry((episode_id.clone(), attempt_id))
-            .or_insert_with(|| {
-                Arc::new(InstanceInteractionSupervisor::new(
-                    client,
-                    InstanceHandle {
-                        env_id: handle["env_id"].as_str().unwrap_or_default().to_owned(),
-                        url: handle["url"].as_str().unwrap_or_default().to_owned(),
-                    },
-                ))
-            })
-            .clone();
+        let supervisor = {
+            let mut guards = self
+                .instance_supervisors
+                .lock()
+                .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
+            if let Some(existing) = guards.get(&(episode_id.clone(), attempt_id)) {
+                existing.clone()
+            } else {
+                let parsed = InstanceHandle::from_json(&handle)?;
+                let backend = self.instance_backend_for_handle(&parsed)?;
+                let created = Arc::new(InstanceInteractionSupervisor::new(backend, parsed));
+                guards.insert((episode_id.clone(), attempt_id), created.clone());
+                created
+            }
+        };
         let result = match kind {
             "health" => supervisor.health(),
             "exec" => supervisor.exec(&request["payload"]),
@@ -269,22 +275,9 @@ impl WorkerEpisodeService {
         } else if let Some(saved) = self.instance_state(&episode_id, attempt_id)?
             && saved["state"] == "ready"
         {
-            let control_url = std::env::var("UENV_ENV_GATEWAY_URL")
-                .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
-            let token = std::env::var("UENV_ENV_GATEWAY_TOKEN")
-                .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
-            let client = EnvGatewayClient::new(&control_url, token, Duration::from_secs(30))?;
-            let handle = InstanceHandle {
-                env_id: saved["handle"]["env_id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                url: saved["handle"]["url"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-            };
-            if client.close(&handle, 3).is_err() {
+            let handle = InstanceHandle::from_json(&saved["handle"])?;
+            let backend = self.instance_backend_for_handle(&handle)?;
+            if backend.close(&handle, 3).is_err() {
                 remote_cleanup_state = "orphan_pending";
                 self.ledger
                     .lock()
@@ -395,19 +388,42 @@ impl WorkerEpisodeService {
             return Ok(None);
         }
         if plan["execution_kind"] == "instance_interaction" {
+            let episode_id = string(plan, "episode_id")?.to_owned();
+            let attempt_id = u64_field(plan, "attempt_id")?;
             ledger.save_instance_state(
-                string(plan, "episode_id")?,
-                u64_field(plan, "attempt_id")?,
+                &episode_id,
+                attempt_id,
                 "pending",
                 None,
                 SystemClock.unix_time_ms(),
             )?;
             drop(ledger);
-            self.open_instance(plan)?;
-            // Instance sessions are owned by the supervisor and remain
-            // available for ProxyInstanceInteraction until CloseInstance.
-            // They must not enter the ordinary Agent supervisor.
-            return Ok(None);
+            match self.open_instance(plan) {
+                Ok(()) => {
+                    // Instance sessions are owned by the supervisor and remain
+                    // available for ProxyInstanceInteraction until CloseInstance.
+                    // They must not enter the ordinary Agent supervisor.
+                    return Ok(None);
+                }
+                Err(error) => {
+                    // Keep the attempt open so Server can still pull/report
+                    // InstanceState(error) under the active lease. CloseInstance
+                    // finishes the episode; do not fake a successful terminal.
+                    let now = SystemClock.unix_time_ms();
+                    let error_code = error.code.clone();
+                    self.ledger
+                        .lock()
+                        .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+                        .save_instance_state(
+                            &episode_id,
+                            attempt_id,
+                            "error",
+                            Some(&serde_json::json!({"error": error_code})),
+                            now,
+                        )?;
+                    return Ok(None);
+                }
+            }
         }
         drop(ledger); // Never hold a database lock across model or tool I/O.
         let execution = run(&mut files);
@@ -511,23 +527,71 @@ impl WorkerEpisodeService {
     }
 
     fn open_instance(&self, plan: &Value) -> Result<()> {
-        let control_url = std::env::var("UENV_ENV_GATEWAY_URL")
-            .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
-        let token = std::env::var("UENV_ENV_GATEWAY_TOKEN")
-            .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
-        let client = EnvGatewayClient::new(&control_url, token, Duration::from_secs(30))?;
         let timeout = u64_field(&plan["instance"], "session_timeout_ms")?;
-        let handle = client.open(&plan["instance"], Duration::from_millis(timeout))?;
+        let budget = Duration::from_millis(timeout);
+        let (handle, backend) = match instance_provider_mode() {
+            InstanceProviderMode::Local => {
+                let config = self
+                    .local_docker
+                    .clone()
+                    .ok_or_else(|| ControlError::new("LOCAL_INSTANCE_DOCKER_NOT_CONFIGURED"))?;
+                let client = LocalDockerClient::new(config);
+                let handle = client.open(&plan["instance"], budget)?;
+                let backend: Arc<dyn InstanceSessionBackend> = Arc::new(client);
+                (handle, backend)
+            }
+            InstanceProviderMode::EnvGateway => {
+                let control_url = std::env::var("UENV_ENV_GATEWAY_URL")
+                    .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
+                let token = std::env::var("UENV_ENV_GATEWAY_TOKEN").unwrap_or_default();
+                let client = EnvGatewayClient::new(&control_url, token, Duration::from_secs(30))?;
+                let handle = client.open(&plan["instance"], budget)?;
+                let backend: Arc<dyn InstanceSessionBackend> = Arc::new(client);
+                (handle, backend)
+            }
+        };
+        let episode_id = string(plan, "episode_id")?.to_owned();
+        let attempt_id = u64_field(plan, "attempt_id")?;
         self.ledger
             .lock()
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
             .save_instance_state(
-                string(plan, "episode_id")?,
-                u64_field(plan, "attempt_id")?,
+                &episode_id,
+                attempt_id,
                 "ready",
-                Some(&serde_json::json!({"env_id": handle.env_id, "url": handle.url})),
+                Some(&handle.to_json()),
                 SystemClock.unix_time_ms(),
-            )
+            )?;
+        self.instance_supervisors
+            .lock()
+            .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?
+            .insert(
+                (episode_id, attempt_id),
+                Arc::new(InstanceInteractionSupervisor::new(backend, handle)),
+            );
+        Ok(())
+    }
+
+    fn instance_backend_for_handle(
+        &self,
+        handle: &InstanceHandle,
+    ) -> Result<Arc<dyn InstanceSessionBackend>> {
+        let local = handle.container_id.is_some() || handle.url.starts_with("docker://");
+        if local || instance_provider_mode() == InstanceProviderMode::Local {
+            let config = self
+                .local_docker
+                .clone()
+                .ok_or_else(|| ControlError::new("LOCAL_INSTANCE_DOCKER_NOT_CONFIGURED"))?;
+            return Ok(Arc::new(LocalDockerClient::new(config)));
+        }
+        let control_url = std::env::var("UENV_ENV_GATEWAY_URL")
+            .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
+        let token = std::env::var("UENV_ENV_GATEWAY_TOKEN").unwrap_or_default();
+        Ok(Arc::new(EnvGatewayClient::new(
+            &control_url,
+            token,
+            Duration::from_secs(30),
+        )?))
     }
     pub fn abort_unclaimed(&self, dispatch: &Value) -> Result<bool> {
         self.ledger
@@ -559,19 +623,12 @@ impl WorkerEpisodeService {
         if candidates.is_empty() {
             return Ok(());
         }
-        let control_url = std::env::var("UENV_ENV_GATEWAY_URL")
-            .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
-        let token = std::env::var("UENV_ENV_GATEWAY_TOKEN")
-            .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
-        let client = EnvGatewayClient::new(&control_url, token, Duration::from_secs(30))?;
         for (dispatch, handle, _attempts) in candidates {
             let episode_id = string(&dispatch["plan"], "episode_id")?;
             let attempt_id = u64_field(&dispatch["plan"], "attempt_id")?;
-            let remote = InstanceHandle {
-                env_id: string(&handle, "env_id")?.to_owned(),
-                url: string(&handle, "url")?.to_owned(),
-            };
-            if client.close(&remote, 1).is_ok() {
+            let remote = InstanceHandle::from_json(&handle)?;
+            let backend = self.instance_backend_for_handle(&remote)?;
+            if backend.close(&remote, 1).is_ok() {
                 self.ledger
                     .lock()
                     .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
@@ -757,4 +814,36 @@ impl WorkerEpisodeService {
             serde_json::json!({"worker_id":self.registration["worker_id"],"timestamp_ms":SystemClock.unix_time_ms(),"active_leases":unfinished.iter().map(|d|d["lease"]["lease_id"].clone()).collect::<Vec<_>>(),"available_slots":u64_field(&self.registration,"capacity")?.saturating_sub(unfinished.len() as u64),"draining":false,"preparation_ready":true}),
         )
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InstanceProviderMode {
+    /// Default: open instances with the Worker's configured Docker engine.
+    Local,
+    /// Explicit legacy path: `UENV_INSTANCE_PROVIDER=env_gateway` plus gateway URL.
+    EnvGateway,
+}
+
+/// Provider selection. Local is default whenever Docker is the intended path.
+/// External env-gateway is never chosen implicitly from URL alone.
+fn instance_provider_mode() -> InstanceProviderMode {
+    match std::env::var("UENV_INSTANCE_PROVIDER")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "env_gateway" | "gateway" | "remote" => InstanceProviderMode::EnvGateway,
+        _ => InstanceProviderMode::Local,
+    }
+}
+
+/// True when this Worker should advertise local instance placement capability.
+pub fn local_instance_capability_enabled(docker_configured: bool) -> bool {
+    docker_configured && instance_provider_mode() == InstanceProviderMode::Local
+}
+
+/// True when the explicit legacy remote gateway provider is active.
+pub fn env_gateway_capability_enabled() -> bool {
+    instance_provider_mode() == InstanceProviderMode::EnvGateway
+        && std::env::var_os("UENV_ENV_GATEWAY_URL").is_some()
 }

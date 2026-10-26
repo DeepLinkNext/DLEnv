@@ -2,7 +2,7 @@
 use crate::application::episode_service::WorkerEpisodeService;
 use crate::application::ports::{AttemptExecutor, WorkerServer};
 use futures::{StreamExt, stream};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -497,7 +497,15 @@ impl WorkerCoordinator {
                         "updated_at_ms": state["updated_at_ms"].clone(),
                     });
                     if let Some(error) = state.get("error") {
-                        report["error"] = error.clone();
+                        // InstanceStateReport.error is a string code.
+                        report["error"] = match error {
+                            Value::String(code) => json!(code),
+                            Value::Object(object) => object
+                                .get("code")
+                                .cloned()
+                                .unwrap_or_else(|| json!("INSTANCE_ERROR")),
+                            _ => json!("INSTANCE_ERROR"),
+                        };
                     }
                     let _ = tokio::runtime::Handle::current()
                         .block_on(this.server.report_instance_state(&report));

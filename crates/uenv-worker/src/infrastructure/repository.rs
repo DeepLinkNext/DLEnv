@@ -360,7 +360,28 @@ impl WorkerLedger {
                 let state: String = row.get(0)?;
                 let handle: Option<String> = row.get(1)?;
                 let updated: u64 = row.get(2)?;
-                Ok(json!({"state":state,"handle":handle.map(decode).transpose().map_err(|_| rusqlite::Error::InvalidQuery)?,"updated_at_ms":updated}))
+                let handle = handle
+                    .map(decode)
+                    .transpose()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let mut value = json!({
+                    "state": state,
+                    "handle": handle,
+                    "updated_at_ms": updated
+                });
+                // Open failures store `{"error":"<code>"}` in the handle column
+                // while state=error; surface the stable code for Server reports.
+                if value["state"] == "error" {
+                    if let Some(code) = value
+                        .pointer("/handle/error")
+                        .and_then(Value::as_str)
+                        .filter(|code| !code.is_empty())
+                    {
+                        value["error"] = json!(code);
+                        value["handle"] = Value::Null;
+                    }
+                }
+                Ok(value)
             },
         ).optional().map_err(db_error)
     }

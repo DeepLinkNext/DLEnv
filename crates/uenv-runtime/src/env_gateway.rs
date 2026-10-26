@@ -25,20 +25,77 @@ pub struct EnvGatewayClient {
 pub struct InstanceHandle {
     pub env_id: String,
     pub url: String,
+    /// Present for Worker-local Docker sessions (`provider=local_docker`).
+    pub container_id: Option<String>,
 }
 
-/// Serializes operations for one remote instance. remote-exec-server executes
-/// /exec synchronously per instance; the queue therefore belongs here.
+impl InstanceHandle {
+    pub fn to_json(&self) -> Value {
+        let mut value = json!({
+            "env_id": self.env_id,
+            "url": self.url,
+        });
+        if let Some(container_id) = &self.container_id {
+            value["container_id"] = json!(container_id);
+            value["provider"] = json!("local_docker");
+        }
+        value
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self> {
+        let env_id = value
+            .get("env_id")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| ControlError::new("INSTANCE_HANDLE_INVALID"))?
+            .to_owned();
+        let url = value
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let container_id = value
+            .get("container_id")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                url.strip_prefix("docker://")
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            });
+        Ok(Self {
+            env_id,
+            url,
+            container_id,
+        })
+    }
+}
+
+/// Shared open/exec/file/close surface for remote gateway and local Docker.
+pub trait InstanceSessionBackend: Send + Sync {
+    fn health(&self, handle: &InstanceHandle) -> Result<Value>;
+    fn exec(&self, handle: &InstanceHandle, operation: &Value) -> Result<Value>;
+    fn upload(&self, handle: &InstanceHandle, target_path: &str, content: &[u8]) -> Result<Value>;
+    fn download(&self, handle: &InstanceHandle, source_path: &str) -> Result<Vec<u8>>;
+    fn download_dir(&self, handle: &InstanceHandle, source_path: &str) -> Result<Vec<u8>>;
+    fn close(&self, handle: &InstanceHandle, attempts: usize) -> Result<()>;
+}
+
+/// Serializes operations for one instance session (remote gateway or local Docker).
 pub struct InstanceInteractionSupervisor {
-    client: EnvGatewayClient,
+    backend: std::sync::Arc<dyn InstanceSessionBackend>,
     handle: InstanceHandle,
     operation_lock: Mutex<()>,
 }
 
 impl InstanceInteractionSupervisor {
-    pub fn new(client: EnvGatewayClient, handle: InstanceHandle) -> Self {
+    pub fn new(
+        backend: std::sync::Arc<dyn InstanceSessionBackend>,
+        handle: InstanceHandle,
+    ) -> Self {
         Self {
-            client,
+            backend,
             handle,
             operation_lock: Mutex::new(()),
         }
@@ -49,7 +106,7 @@ impl InstanceInteractionSupervisor {
             .operation_lock
             .lock()
             .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
-        self.client.health(&self.handle)
+        self.backend.health(&self.handle)
     }
 
     pub fn exec(&self, operation: &Value) -> Result<Value> {
@@ -57,7 +114,7 @@ impl InstanceInteractionSupervisor {
             .operation_lock
             .lock()
             .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
-        self.client.exec(&self.handle, operation)
+        self.backend.exec(&self.handle, operation)
     }
 
     pub fn upload(&self, path: &str, content: &[u8]) -> Result<Value> {
@@ -65,7 +122,7 @@ impl InstanceInteractionSupervisor {
             .operation_lock
             .lock()
             .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
-        self.client.upload(&self.handle, path, content)
+        self.backend.upload(&self.handle, path, content)
     }
 
     pub fn download(&self, path: &str) -> Result<Vec<u8>> {
@@ -73,7 +130,7 @@ impl InstanceInteractionSupervisor {
             .operation_lock
             .lock()
             .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
-        self.client.download(&self.handle, path)
+        self.backend.download(&self.handle, path)
     }
 
     pub fn download_dir(&self, path: &str) -> Result<Vec<u8>> {
@@ -81,7 +138,7 @@ impl InstanceInteractionSupervisor {
             .operation_lock
             .lock()
             .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
-        self.client.download_dir(&self.handle, path)
+        self.backend.download_dir(&self.handle, path)
     }
 
     pub fn close(&self, attempts: usize) -> Result<()> {
@@ -89,7 +146,11 @@ impl InstanceInteractionSupervisor {
             .operation_lock
             .lock()
             .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
-        self.client.close(&self.handle, attempts)
+        self.backend.close(&self.handle, attempts)
+    }
+
+    pub fn handle_json(&self) -> Value {
+        self.handle.to_json()
     }
 }
 
@@ -163,74 +224,6 @@ impl EnvGatewayClient {
 
     /// DELETE is bounded and idempotent at the adapter boundary. Unknown
     /// transport outcomes remain errors so cleanup cannot be reported complete.
-    pub fn close(&self, handle: &InstanceHandle, attempts: usize) -> Result<()> {
-        let mut last_error = None;
-        for _ in 0..attempts.max(1) {
-            match self.delete(&handle.env_id) {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    last_error = Some(error);
-                    thread::sleep(Duration::from_millis(100));
-                }
-            }
-        }
-        Err(last_error.unwrap_or_else(|| ControlError::new("ENV_GATEWAY_DELETE_FAILED")))
-    }
-
-    pub fn health(&self, handle: &InstanceHandle) -> Result<Value> {
-        self.request(self.client.get(instance_endpoint(&handle.url, "/health")?))
-    }
-
-    pub fn exec(&self, handle: &InstanceHandle, operation: &Value) -> Result<Value> {
-        let body = gateway_exec_body(operation)?;
-        let response = self.request(
-            self.client
-                .post(instance_endpoint(&handle.url, "/exec")?)
-                .json(&body),
-        )?;
-        Ok(normalize_exec_response(response))
-    }
-
-    pub fn upload(
-        &self,
-        handle: &InstanceHandle,
-        target_path: &str,
-        content: &[u8],
-    ) -> Result<Value> {
-        if content.len() > MAX_BODY {
-            return Err(ControlError::new("RESOURCE_EXHAUSTED"));
-        }
-        let body = json!({
-            "target_path": target_path,
-            "content_b64": base64::engine::general_purpose::STANDARD.encode(content),
-        });
-        self.request(
-            self.client
-                .post(instance_endpoint(&handle.url, "/upload")?)
-                .json(&body),
-        )
-    }
-
-    pub fn download(&self, handle: &InstanceHandle, source_path: &str) -> Result<Vec<u8>> {
-        let body = json!({"source_path": source_path});
-        let response = self.request(
-            self.client
-                .post(instance_endpoint(&handle.url, "/download")?)
-                .json(&body),
-        )?;
-        decode_b64_field(&response, &["content_b64", "content"])
-    }
-
-    pub fn download_dir(&self, handle: &InstanceHandle, source_path: &str) -> Result<Vec<u8>> {
-        let body = json!({"source_dir": source_path});
-        let response = self.request(
-            self.client
-                .post(instance_endpoint(&handle.url, "/download_dir")?)
-                .json(&body),
-        )?;
-        decode_b64_field(&response, &["content_b64", "content"])
-    }
-
     fn request(&self, request: reqwest::blocking::RequestBuilder) -> Result<Value> {
         let request = if self.bearer.is_empty() {
             request
@@ -255,6 +248,107 @@ impl EnvGatewayClient {
         }
         serde_json::from_slice(&bytes)
             .map_err(|_| ControlError::new("ENV_GATEWAY_RESPONSE_INVALID"))
+    }
+}
+
+impl InstanceSessionBackend for EnvGatewayClient {
+    fn health(&self, handle: &InstanceHandle) -> Result<Value> {
+        self.request(self.client.get(instance_endpoint(&handle.url, "/health")?))
+    }
+
+    fn exec(&self, handle: &InstanceHandle, operation: &Value) -> Result<Value> {
+        let body = gateway_exec_body(operation)?;
+        let response = self.request(
+            self.client
+                .post(instance_endpoint(&handle.url, "/exec")?)
+                .json(&body),
+        )?;
+        Ok(normalize_exec_response(response))
+    }
+
+    fn upload(
+        &self,
+        handle: &InstanceHandle,
+        target_path: &str,
+        content: &[u8],
+    ) -> Result<Value> {
+        if content.len() > MAX_BODY {
+            return Err(ControlError::new("RESOURCE_EXHAUSTED"));
+        }
+        let body = json!({
+            "target_path": target_path,
+            "content_b64": base64::engine::general_purpose::STANDARD.encode(content),
+        });
+        self.request(
+            self.client
+                .post(instance_endpoint(&handle.url, "/upload")?)
+                .json(&body),
+        )
+    }
+
+    fn download(&self, handle: &InstanceHandle, source_path: &str) -> Result<Vec<u8>> {
+        let body = json!({"source_path": source_path});
+        let response = self.request(
+            self.client
+                .post(instance_endpoint(&handle.url, "/download")?)
+                .json(&body),
+        )?;
+        decode_b64_field(&response, &["content_b64", "content"])
+    }
+
+    fn download_dir(&self, handle: &InstanceHandle, source_path: &str) -> Result<Vec<u8>> {
+        let body = json!({"source_dir": source_path});
+        let response = self.request(
+            self.client
+                .post(instance_endpoint(&handle.url, "/download_dir")?)
+                .json(&body),
+        )?;
+        decode_b64_field(&response, &["content_b64", "content"])
+    }
+
+    fn close(&self, handle: &InstanceHandle, attempts: usize) -> Result<()> {
+        let mut last_error = None;
+        for _ in 0..attempts.max(1) {
+            match self.delete(&handle.env_id) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    last_error = Some(error);
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| ControlError::new("ENV_GATEWAY_DELETE_FAILED")))
+    }
+}
+
+impl EnvGatewayClient {
+    pub fn health(&self, handle: &InstanceHandle) -> Result<Value> {
+        InstanceSessionBackend::health(self, handle)
+    }
+
+    pub fn exec(&self, handle: &InstanceHandle, operation: &Value) -> Result<Value> {
+        InstanceSessionBackend::exec(self, handle, operation)
+    }
+
+    pub fn upload(
+        &self,
+        handle: &InstanceHandle,
+        target_path: &str,
+        content: &[u8],
+    ) -> Result<Value> {
+        InstanceSessionBackend::upload(self, handle, target_path, content)
+    }
+
+    pub fn download(&self, handle: &InstanceHandle, source_path: &str) -> Result<Vec<u8>> {
+        InstanceSessionBackend::download(self, handle, source_path)
+    }
+
+    pub fn download_dir(&self, handle: &InstanceHandle, source_path: &str) -> Result<Vec<u8>> {
+        InstanceSessionBackend::download_dir(self, handle, source_path)
+    }
+
+    pub fn close(&self, handle: &InstanceHandle, attempts: usize) -> Result<()> {
+        InstanceSessionBackend::close(self, handle, attempts)
     }
 }
 
@@ -344,6 +438,7 @@ fn parse_create_handle(response: &Value) -> Result<InstanceHandle> {
     Ok(InstanceHandle {
         env_id: env_id.to_owned(),
         url: validate_instance_url(url)?,
+        container_id: None,
     })
 }
 
@@ -356,7 +451,7 @@ fn gateway_status(state: &Value) -> Option<String> {
 }
 
 /// Maps a UEnv instance_interaction exec payload to remote-exec-server `/exec`.
-fn gateway_exec_body(operation: &Value) -> Result<Value> {
+pub(crate) fn gateway_exec_body(operation: &Value) -> Result<Value> {
     let command = if let Some(command) = operation.get("command").and_then(Value::as_str) {
         if command.is_empty() {
             return Err(ControlError::new("ENV_GATEWAY_EXEC_COMMAND_MISSING"));
@@ -384,7 +479,7 @@ fn gateway_exec_body(operation: &Value) -> Result<Value> {
     Ok(body)
 }
 
-fn command_from_argv(argv: &[Value]) -> Result<String> {
+pub(crate) fn command_from_argv(argv: &[Value]) -> Result<String> {
     let parts: Vec<&str> = argv
         .iter()
         .map(|value| value.as_str())
@@ -420,7 +515,7 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-fn normalize_exec_response(mut response: Value) -> Value {
+pub(crate) fn normalize_exec_response(mut response: Value) -> Value {
     if response.get("exit_code").is_none() {
         if let Some(return_code) = response.get("return_code").cloned() {
             response

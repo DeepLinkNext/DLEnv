@@ -150,7 +150,7 @@ fn instance_plan_reserves_without_dataset_or_backend() {
         "purpose": "trajectory_collection", "execution_kind": "instance_interaction",
         "seed": 0, "instance": batch["run_spec"]["instance"],
         "limits": batch["run_spec"]["limits"], "tools": [],
-        "required_capabilities": ["env_gateway.v1"], "internet_access": false,
+        "required_capabilities": ["local_instance.v1"], "internet_access": false,
         "attempt_id": 1, "deadline_at_ms": 1_600_000,
         "scheduling_resources": batch["run_spec"]["instance"]["resources"]
     });
@@ -159,7 +159,7 @@ fn instance_plan_reserves_without_dataset_or_backend() {
     let plan_for_resolve = plan.clone();
     repo.submit(&batch, &schema(), &|_, _| Ok(plan_for_resolve.clone()))
         .unwrap();
-    // A worker without the env-gateway capability must not be selected,
+    // A worker without the local-instance capability must not be selected,
     // even though instance plans need no datasets or components.
     let plain = json!({
         "worker_id": "w0", "endpoint": "http://127.0.0.1:19101", "capacity": 1,
@@ -171,10 +171,10 @@ fn instance_plan_reserves_without_dataset_or_backend() {
     repo.reserve_waiting(Strategy::LeastLoaded, false, true, 1, 1_000_000, 1000)
         .unwrap();
     assert!(repo.assigned("w0").unwrap().is_empty());
-    // A gateway-capable worker with no datasets and no components is eligible.
+    // A local-instance-capable worker with no datasets and no components is eligible.
     let worker = json!({
         "worker_id": "w1", "endpoint": "http://127.0.0.1:19100", "capacity": 1,
-        "capabilities": ["exec.v1", "env_gateway.v1"], "datasets": [], "components": [],
+        "capabilities": ["exec.v1", "local_instance.v1"], "datasets": [], "components": [],
         "resource_capacity": resources(16.0, 17179869184u64)
     });
     repo.register_worker(&worker).unwrap();
