@@ -86,6 +86,7 @@ class ManagementGatewayClient:
     def request(self, path, body=None, *, identifier=None, timeout=None):
         # Read-only polling resumes from the caller's unchanged cursor. Mutating
         # requests retain the original explicit idempotency/recovery protocols.
+        # A stalled connection must leave time for another read within the budget.
         import time
         from urllib.error import URLError
         from http.client import IncompleteRead
@@ -95,7 +96,7 @@ class ManagementGatewayClient:
         while True:
             try:
                 with self._open(path, body, identifier=identifier,
-                                timeout=timeout if body is not None else max(.001,deadline-time.monotonic())) as response:
+                                timeout=timeout if body is not None else min(10,max(.001,deadline-time.monotonic()))) as response:
                     data = response.read(16 * 1024 * 1024 + 1)
                     if len(data) > 16 * 1024 * 1024:
                         raise ValueError("MANAGEMENT_RESPONSE_TOO_LARGE")

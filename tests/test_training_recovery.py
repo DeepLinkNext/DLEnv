@@ -80,8 +80,8 @@ class TrainingRecoveryTests(unittest.TestCase):
             recovery={'previous_attempt_id':'old','checkpoint_path':'/local/global_step_10','checkpoint_step':10,'configuration':body}
             manager=Mock()
             manager.request.side_effect=[{'training_id':'stable','training_attempt_id':'new'},
-                {'run':{},'samples':[{'task':{'sample_id':'train'}}]},
-                {'run':{},'samples':[{'task':{'sample_id':'heldout'}}]}]
+                {'run':{},'offset':0,'next_offset':None,'samples':[{'task':{'sample_id':'train','dataset':{'id':'set'}}}]},
+                {'run':{},'offset':0,'next_offset':None,'samples':[{'task':{'sample_id':'heldout','dataset':{'id':'set'}}}]}]
             cfg={'uenv':{},'trainer':{}}
             with patch.object(local,'launch_request',return_value=body),patch.object(local.jobs,'validate_config',return_value=cfg),\
                  patch.object(local.jobs,'_sample_identities',side_effect=[{'train'},{'heldout'}]),patch.object(local.jobs,'configure_recipe') as configure:
@@ -169,6 +169,48 @@ class ReadReconnectTests(unittest.TestCase):
         with patch.object(manager,'_open',side_effect=GatewayError(401)) as call:
             with self.assertRaises(GatewayError): manager.request('/runs')
             self.assertEqual(call.call_count,1)
+
+    def test_connect_timeout_preserves_time_to_retry_the_same_read(self):
+        import io
+        import time
+        from urllib.error import URLError
+        from uenv.bridge.management_gateway import ManagementGatewayClient
+        manager = ManagementGatewayClient('http://127.0.0.1', token='test_' + 'x' * 40)
+        now = [0.0]
+        seen = []
+        def open_request(request, *, timeout):
+            seen.append((request.full_url, request.get_header('Authorization'), timeout))
+            if len(seen) == 1:
+                now[0] += timeout
+                raise URLError(TimeoutError('connect timed out'))
+            return io.BytesIO(b'[]')
+        with patch.object(manager.opener, 'open', side_effect=open_request), \
+             patch.object(time, 'monotonic', side_effect=lambda: now[0]), \
+             patch.object(time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0]+delay)):
+            self.assertEqual(manager.request('/runs/one/results?after_sequence=7', timeout=30), [])
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][:2], seen[1][:2])
+        self.assertLess(now[0], 30)
+
+    def test_read_retry_cannot_extend_the_original_deadline(self):
+        import time
+        from urllib.error import URLError
+        from uenv.bridge.management_gateway import ManagementGatewayClient
+        manager = ManagementGatewayClient('http://127.0.0.1')
+        now = [0.0]
+        timeouts = []
+        def open_request(request, *, timeout):
+            timeouts.append(timeout)
+            now[0] += timeout
+            raise URLError(TimeoutError('still unreachable'))
+        with patch.object(manager.opener, 'open', side_effect=open_request), \
+             patch.object(time, 'monotonic', side_effect=lambda: now[0]), \
+             patch.object(time, 'sleep', side_effect=lambda delay: now.__setitem__(0, now[0]+delay)):
+            with self.assertRaises(URLError):
+                manager.request('/runs/one/results?after_sequence=7', timeout=25)
+        self.assertGreater(len(timeouts), 1)
+        self.assertAlmostEqual(now[0], 25)
+        self.assertLess(timeouts[-1], timeouts[0])
 
 
 class ModelReconnectExpiryTests(unittest.IsolatedAsyncioTestCase):
