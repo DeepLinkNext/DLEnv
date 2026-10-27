@@ -9,7 +9,7 @@ description = "Unified UEnv submission client"
 requires-python = ">=3.11"
 dependencies = ["uenv-sdk[grpc]==0.1.5", "grpcio>=1.80,<2", "PyYAML>=6,<7", "aiohttp>=3.12,<4"]
 
-readme = { text = "UEnv client for evaluation, trajectory collection, environment publishing and training integration. Install with `python -m pip install -U uenv-bridge`, then run `uenv --help`. For local training, install in your existing PyTorch, VeRL and vLLM environment. GPU training frameworks and model weights are prepared separately. Documentation: https://uenv.io", content-type = "text/markdown" }
+readme = { text = "UEnv client for evaluation, trajectory collection, environment publishing and training integration. Install with `python -m pip install -U uenv-bridge`, then run `uenv --help`. For local training, install in your existing verl or slime training environment. GPU training frameworks and model weights are prepared separately. Documentation: https://uenv.io", content-type = "text/markdown" }
 
 [project.urls]
 Documentation = "https://uenv.io"
@@ -19,6 +19,7 @@ Repository = "https://github.com/DeepLinkNext/DLEnv"
 # Empty aliases keep existing released installers working. New installs use the base package.
 web = []
 training = []
+control = ["ray[default]>=2.55.1,<3", "tensorboard>=2.20,<3"]
 
 [project.scripts]
 uenv = "uenv.bridge.commands:main"
@@ -32,3 +33,5 @@ where = ["src"]
 [tool.setuptools.package-data]
 "uenv.bridge" = ["web_assets/*"]
 "uenv.bridge.integrations.verl" = ["compat.json", "recipes/*.yaml"]
+
+"uenv.bridge.integrations.slime" = ["compat.json", "recipes/*.yaml"]

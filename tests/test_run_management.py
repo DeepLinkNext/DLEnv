@@ -115,6 +115,23 @@ class RunManagementTests(unittest.TestCase):
         self.assertEqual(value["error"],"TRAINING_OBSERVATION_UNAVAILABLE")
         self.assertNotIn("private",json.dumps(value))
 
+    def test_slime_same_native_step_revision_updates_completed_step_summary(self):
+        journal = Mock()
+        self.client.management.claim.return_value = {"epoch": 1}
+        self.client.management.get.return_value = {
+            "training": {"framework": "slime"},
+            "observation": {"sequence": 2, "metrics": {"step": 4, "mean_reward": 0.125}},
+        }
+        def read(action, _identifier, body=None):
+            if action == "status": return {"state": "SUCCEEDED", "resources_released": True}
+            return {"records": [{"step": 3, "data": {
+                "rollout/raw_reward": 0.25, "rollout/rewards": 0.0,
+                "train/grad_norm": 2.0, "train/pg_loss": -1e-8,
+            }}], "next_offset": 88, "has_more": False}
+        TrainingCollector(journal, lambda: self.client, read).poll({"id": "train-1", "cursor": 0})
+        value = self.client.management.observe.call_args.args[0]
+        self.assertEqual(value["metrics"], {"step": 4, "mean_reward": 0.25, "loss": -1e-8})
+
     def test_cli_uses_management_and_wait_never_submits(self):
         from uenv.bridge.cli import main
         config=Path(self.temp.name)/"client.yaml"
@@ -168,6 +185,26 @@ class RunManagementTests(unittest.TestCase):
         with self.assertRaisesRegex(InterruptedError,"Managed run stopped"):
             observe_prepared(self.client,self.prepared)
         self.client.submit_prepared.assert_not_called()
+
+    def test_terminal_training_keeps_polling_until_native_resources_are_released(self):
+        self.journal.begin_operation("training-01", "training", "fingerprint", {})
+        self.client.management.claim.return_value = {"epoch": 1}
+        self.client.management.get.return_value = {"stop_requested": False}
+        released = False
+        def read(action, identifier, body=None):
+            if action == "status":
+                return {"state": "FAILED", "resources_released": released}
+            return {"records": [], "next_offset": 0, "has_more": False}
+        collector = TrainingCollector(self.journal, lambda: self.client, read)
+        collector.poll(self.journal.collection_page()[0])
+        observation = self.client.management.observe.call_args.args[0]
+        self.assertFalse(observation["resources_released"])
+        self.assertFalse(observation["outputs_complete"])
+        self.assertEqual(len(self.journal.collection_page()), 1)
+        released = True
+        collector.poll(self.journal.collection_page()[0])
+        self.assertTrue(self.client.management.observe.call_args.args[0]["resources_released"])
+        self.assertEqual(self.journal.collection_page(), [])
 
     def test_completed_history_migration_is_previewable_and_keeps_original_time(self):
         from uenv.bridge.management_migration import migrate_training

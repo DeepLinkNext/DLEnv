@@ -492,9 +492,15 @@ export function TrainingDetail({ id }: { id: string }) {
     !detail?.status_error &&
     !!detail?.job &&
     ["PENDING", "RUNNING"].includes(detail.job.state);
+  const slime = detail?.framework === "slime";
+  const cleanupPending = !detail?.local_execution && detail?.job?.resources_released === false;
+  const slimeConfig = object(detail?.execution_config?.trainer.slime);
   const latest = metrics[metrics.length - 1],
-    reward = latest?.data["critic/rewards/mean"];
-  const target = object(
+    reward = latest?.data[slime ? "rollout/raw_reward" : "critic/rewards/mean"];
+  const progressStep = latest && (slime && !detail?.local_execution
+    ? Math.max(-1, ...metrics.filter(row => finite(row.data["train/grad_norm"])).map(row => row.step)) + 1
+    : latest.step);
+  const target = slime ? slimeConfig.num_rollout : object(
     detail?.execution_config?.trainer.trainer,
   ).total_training_steps;
   const total = finite(target) && target > 0 ? target : undefined;
@@ -504,9 +510,9 @@ export function TrainingDetail({ id }: { id: string }) {
       object(detail?.execution_config?.trainer.actor_rollout_ref).model,
     );
   const modelPath = String(
-    model.path || object(detail?.run.model).model_id || "未记录模型",
+    (slime ? slimeConfig.hf_checkpoint : model.path) || object(detail?.run.model).model_id || "未记录模型",
   );
-  const algorithm = object(
+  const algorithm = slime ? slimeConfig.advantage_estimator : object(
     detail?.execution_config?.trainer.algorithm,
   ).adv_estimator;
   const names = [
@@ -534,6 +540,7 @@ export function TrainingDetail({ id }: { id: string }) {
         返回运行列表
       </button>
       {detail?.local_execution && <Notice>训练在你的 GPU 机器上运行。平台显示状态、最近一次指标和采样结果；完整日志与检查点保存在本机输出目录，轨迹可从采样记录逐项导出。</Notice>}
+      {detail?.local_execution && detail.job?.resources_released === false && <Notice tone="red">本机资源尚未确认释放，请在训练机器查看输出目录中的清理错误。</Notice>}
       {detail?.local_execution && !!detail.attempts?.length && <section className="panel">
         <h3>执行尝试</h3>
         <table><thead><tr><th>尝试</th><th>恢复起点</th><th>最近上报步数</th><th>状态</th></tr></thead>
@@ -542,8 +549,8 @@ export function TrainingDetail({ id }: { id: string }) {
             <td>{a.request.checkpoint_step === undefined ? "首次启动" : `检查点 ${a.request.checkpoint_step}`}</td>
             <td>{a.observation?.metrics?.step ?? "尚未上报"}</td><td>{stateNames[a.observation?.state || "unknown"] || "待确认"}</td>
           </tr>)}</tbody></table>
-        <p className="muted">原进程结束后，在 GPU 机器上用原输出目录和检查点恢复；每次恢复使用新的输出目录。</p>
-        <code>uenv training resume --from-directory ./results/previous --checkpoint ./results/previous/checkpoints/global_step_10 --output ./results/resumed</code>
+        {!slime && <><p className="muted">原进程结束后，在 GPU 机器上用原输出目录和检查点恢复；每次恢复使用新的输出目录。</p>
+        <code>uenv training resume --from-directory ./results/previous --checkpoint ./results/previous/checkpoints/global_step_10 --output ./results/resumed</code></>}
       </section>}
       {detail && !detail.local_execution && !detail.execution_config && (
         <Notice tone="orange">
@@ -567,12 +574,12 @@ export function TrainingDetail({ id }: { id: string }) {
           <Button disabled={!outputsReady || detail?.local_execution} onClick={() => setShowExport(true)}>
             导出轨迹
           </Button>
-          {active && (
+          {(active || cleanupPending) && (
             <Button
-              disabled={busy || detail?.job?.stop_requested}
+              disabled={busy || (detail?.job?.stop_requested && !cleanupPending)}
               onClick={() => setShowStop(true)}
             >
-              {detail?.job?.stop_requested ? "停止中…" : "停止训练"}
+              {cleanupPending && !active ? "清理所属资源" : detail?.job?.stop_requested ? "停止中…" : "停止训练"}
             </Button>
           )}
         </div>
@@ -618,14 +625,14 @@ export function TrainingDetail({ id }: { id: string }) {
                 label="训练进度"
                 value={
                   latest
-                    ? `${latest.step}${total ? ` / ${total}` : ""} 步`
+                    ? `${progressStep}${total ? ` / ${total}` : ""} 步`
                     : metricsLoaded
                       ? "尚无步数"
                       : "读取中…"
                 }
                 sub={
                   latest && total ? (
-                    <Progress value={latest.step} total={total} label={false} />
+                    <Progress value={progressStep!} total={total} label={false} />
                   ) : (
                     "按训练指标记录"
                   )
@@ -854,6 +861,7 @@ export function TrainingDetail({ id }: { id: string }) {
                   </dd>
                   <dt>数据版本</dt>
                   <dd>{String(dataset.revision || "未记录")}</dd>
+                  <dt>训练框架</dt><dd>{detail.framework || "历史未记录"}</dd>
                   <dt>算法</dt>
                   <dd>{String(algorithm || "未记录")}</dd>
                   <dt>目标步数</dt>
@@ -861,14 +869,14 @@ export function TrainingDetail({ id }: { id: string }) {
                   <dt>训练批量</dt>
                   <dd>
                     {String(
-                      object(detail.execution_config?.trainer.data)
-                        .train_batch_size ?? "未记录",
+                      (slime ? slimeConfig.global_batch_size : object(detail.execution_config?.trainer.data)
+                        .train_batch_size) ?? "未记录",
                     )}
                   </dd>
                   <dt>学习率</dt>
                   <dd>
                     {String(
-                      (object(
+                      (slime ? slimeConfig.lr : object(
                         object(
                           detail.execution_config?.trainer.actor_rollout_ref,
                         ).actor,
@@ -912,7 +920,7 @@ export function TrainingDetail({ id }: { id: string }) {
       )}
       {showStop && (
         <Modal
-          title="停止训练"
+          title={cleanupPending && !active ? "清理所属资源" : "停止训练"}
           onClose={() => !busy && setShowStop(false)}
           footer={
             <>

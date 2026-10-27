@@ -1,6 +1,6 @@
 # UEnv Console
 
-`frontend/` 是 React 控制台。“创建运行”提供安装、连接与执行命令；用户按手册编写 YAML，由现有 UEnv CLI 提交。取消、结果和轨迹导出，代码与数据发布，Worker 资源启用，模型凭据交付，以及 Ray／VeRL 训练管理继续调用真实后端。操作中心读取服务端持久记录，连接失败和未配置能力均明确显示。
+`frontend/` 是 React 控制台。“创建运行”提供安装、连接与执行命令；用户按手册编写 YAML，由现有 UEnv CLI 提交。取消、结果和轨迹导出，代码与数据发布，Worker 资源启用，模型凭据交付，以及 Ray／训练框架 训练管理继续调用真实后端。操作中心读取服务端持久记录，连接失败和未配置能力均明确显示。
 
 ## 构建与启动
 
@@ -34,18 +34,23 @@ python -c 'import secrets; print(secrets.token_urlsafe(48))' \
 ```yaml
 token_file: ./admin.token
 publication_enabled: true
-# 完整发行目录或本版本源码目录，含 deploy/installer 和 examples/verl。
+# 完整发行目录或本版本源码目录，含 deploy/installer 和 examples。
 release_directory: /opt/uenv-release
 # 已完成部署且由现有安装器管理的集群配置。
 cluster_config: /opt/uenv-release/deploy/config/cluster-local.yaml
 # 已装好现有安装器依赖的 Python，不由浏览器指定。
 deployment_python: /opt/uenv-controller/bin/python
 training:
-  # 已按 examples/verl/README.md 准备的训练环境。
-  python: /opt/verl-env/bin/python
-  ray_endpoint: http://127.0.0.1:8265
-  # 管理进程和训练节点必须以相同路径、兼容用户权限访问它。
-  shared_directory: /shared/uenv-console-training
+  control_python: /opt/uenv-control/bin/python  # 安装 Bridge[control]
+  environments:
+    verl:
+      python: /opt/verl-env/bin/python
+      ray_endpoint: http://verl-ray.internal:8265
+      shared_directory: /shared/uenv-training/verl
+    slime:
+      python: /opt/slime-env/bin/python
+      ray_endpoint: http://slime-ray.internal:8265
+      shared_directory: /shared/uenv-training/slime
 ```
 
 运行 HTTP 服务；以下端口来自仓库单机配置：
@@ -72,7 +77,7 @@ uenv-web --endpoint http://127.0.0.1:19100 \
 
 运行页每次只请求 `GET /api/run-catalog` 的当前页；筛选、排序、分页、采样归属和评分摘要由 Server 查询完成。浏览器不再遍历历史 Run、补读每条配置或扫描全部训练指标。普通任务的执行计数来自现有 Episode 表，训练状态来自后台持久化的 Ray 观测；读取异常与结束原因分别呈现。
 
-训练的正式记录与采样关系保存在 Server。Bridge 管理端复用现有 VeRL 适配器，按租约收集未完成的观测，增量读取指标并保存游标，重启后继续。训练详情读取相同观测，日志、检查点、原始指标按需加载。历史索引只供显式迁移，不再用作前端隐藏记录的依据。
+训练的正式记录与采样关系保存在 Server。Bridge 管理端复用公共训练管理与平级的 verl/slime 适配器，按租约收集未完成的观测，增量读取指标并保存游标，重启后继续。训练详情读取相同观测，日志、检查点、原始指标按需加载。历史索引只供显式迁移，不再用作前端隐藏记录的依据。
 
 CLI 与 Python 的默认受管入口连接同一个管理端；普通任务窗口由私有状态目录恢复推进，`accepted` 表示管理端已保存请求，不代表首批完成。旧 Server 不支持 `RunManagementService` 时明确报错。本次变更需要匹配版本的 SDK、Server、Bridge 和前端，不能只替换静态页面。
 
@@ -112,23 +117,23 @@ ZIP 导出复用已有导出器，可选包含授权附件；部分轨迹或附�
 
 ### 训练
 
-训练环境按 [VeRL 接入指南](../examples/verl/README.md) 准备，Ray 集群由管理员启动。训练 Python 中的 SDK／Bridge 也需更新到本次代码；同版本 wheel 更新时须确认实际重装，而不是被 pip 当作已安装跳过。普通 Web 环境不安装 Torch、vLLM 或另一份 Ray。
+训练环境按 [VeRL 示例](../examples/verl/README.md) 或 [slime 示例](../examples/slime/README.md) 分别准备，Ray 集群由管理员启动。训练 Python 中的 SDK／Bridge 也需更新到本次代码；同版本 wheel 更新时须确认实际重装，而不是被 pip 当作已安装跳过。Web 不加载 Torch 或训练框架；托管控制解释器安装 Bridge[control]，通过 Ray Jobs 访问各自独立集群。环境路径及配置迁移见[部署配置](../docs/user/02-安装部署与环境准备/2.5-部署配置.md)。
 
-在运行页选择“创建运行 → 训练”，按手册编写 UEnv 任务 YAML 与现有同步／全异步 VeRL 配方，再复制命令到终端执行。`trainer.yaml` 的 `uenv.validation_run` 携带完整验证任务，由共享 `configuration.launch_request()` 提取给原准备流程；实际准备仍核对样本不重叠。现有 `POST /api/trainings/validate` 等后端接口保留。
+在运行页选择“创建运行 → 训练”，按手册编写 UEnv 任务 YAML 与对应框架配方（verl 同步／全异步，slime 同步），再复制命令到终端执行。`trainer.yaml` 的 `uenv.validation_run` 携带完整验证任务，由共享 `training_configuration.launch_request()` 提取给原准备流程；实际准备仍核对样本不重叠。现有 `POST /api/trainings/validate` 等后端接口保留。
 
 命令引导根据既有能力显示个人本机训练或内部受管 Ray 命令，复用 `api.createRequestId()` 为当前训练生成固定 ID。内部受管训练要求模型与输出路径从 Ray 节点可达；个人本机训练在用户 GPU 上执行。账号角色与服务端能力继续决定权限，切换凭据清空旧页面数据。接入说明见 [平台身份与客户端接入](../docs/development/platform_access.md)。
 
-终端运行训练命令后，后端用 `prepare_training()` 分别准备训练和验证输入，使用固定提交 ID 调用 Ray Jobs，并启动原 VeRL 入口。提交操作完成只表示 Ray 接纳，不表示训练完成；回执丢失时查询原 ID，已经记录提交意图而 Ray 记录缺失时保持待核对，不自动再启动 GPU 作业。浏览器打开或刷新命令引导不会提交或重启训练。
+终端运行训练命令后，后端用 `prepare_training()` 分别准备训练和验证输入，使用固定提交 ID 调用 Ray Jobs，并启动所选框架的原生入口。提交操作完成只表示 Ray 接纳，不表示训练完成；回执丢失时查询原 ID，已经记录提交意图而 Ray 记录缺失时保持待核对，不自动再启动 GPU 作业。浏览器打开或刷新命令引导不会提交或重启训练。
 
 训练详情与运行详情采用一致的概览卡片和标签导航。概览集中展示真实训练步数、耗时、采样奖励和已保存检查点；模型、数据集和算法来自当前任务配置。奖励与损失曲线并排展示，窄屏自动改为单列；采样记录、检查点、日志和配置沿用现有入口。
 
-详情读取 Ray 状态、VeRL 原生文件指标和驱动日志，以增量游标读取，残缺末行等待后续写入。缺失指标不补零或生成曲线。采样批次来自 AgentLoop 的 `run-*.json`；检查点受 VeRL 保存完成标记约束，下载元数据只包含真实位置，不复制模型权重。
+详情读取 Ray 状态、框架原生结构化指标和驱动日志，以增量游标读取，残缺末行等待后续写入。缺失指标不补零或生成曲线。采样批次关联复用公共运行索引；检查点受所属框架保存完成标记约束，下载元数据只包含真实位置，不复制模型权重。
 
 停止请求由 Ray 执行，并等待实际终态。勾选同时取消采样后，后端在训练停止产生新索引后核对采样 Run 并请求取消；该流程不依赖浏览器保持打开。训练轨迹导出与 CLI 共享索引读取和已有结果导出器。
 
 ## 状态归属、恢复与资源约束
 
-Server 持有任务与执行状态，Hub 持有发布，Worker 上报资源准备，安装器持有配置与恢复，Ray／VeRL 持有训练进程和输出。控制台 SQLite 只记录幂等请求、必要关联、上传及操作结果，不复制调度账本或模型库存。
+Server 持有任务与执行状态，Hub 持有发布，Worker 上报资源准备，安装器持有配置与恢复，Ray／训练框架 持有训练进程和输出。控制台 SQLite 只记录幂等请求、必要关联、上传及操作结果，不复制调度账本或模型库存。
 
 工作目录默认 `~/.local/state/uenv/web`，权限 0700，数据库权限 0600。一个目录只运行一个 Web 实例，并绑定 Server、Hub、部署和训练目标。变更目标使用新的工作目录，不通过删除旧记录解决未知操作。确认任务接纳后清除数据库中的 prepared 样本正文；成功发布的暂存产物清理，未确认操作保留固定产物用于重试。
 
@@ -186,7 +191,7 @@ training_gateways:
 平台 Hub 目录提供“公共 Hub / 我的环境”两个标签，默认展示公共 Hub，沿用既有目录和固定版本接口，并由 Web 身份生成权限范围。个人用户通过 CLI 自助发布；网页运维上传按钮仅按原 publication 能力展示。详细权限、CLI 查询和内部服务边界见 `docs/development/platform_access.md`。
 
 
-个人平台能力由 Web capabilities 驱动：submissions 展示评测／采集命令，local_training 展示本机 VeRL 命令，environment_publication 展示原 CLI 发布指引。页面只展示执行命令，不远程启动客户 GPU。个人训练复用 TrainingDetail，展示最新观测与关联采样；完整日志、检查点保留本机，隐藏相应远端读取与整训练导出按钮。依赖、模型会话和发布配置见 docs/development/platform_access.md。
+个人平台能力由 Web capabilities 驱动：submissions 展示评测／采集命令，local_training 展示本机训练命令，environment_publication 展示原 CLI 发布指引。页面只展示执行命令，不远程启动客户 GPU。个人训练复用 TrainingDetail，展示最新观测与关联采样；完整日志、检查点保留本机，隐藏相应远端读取与整训练导出按钮。依赖、模型会话和发布配置见 docs/development/platform_access.md。
 
 页面文案面向用户的操作与结果，不展示“真实后端”或内部状态读取链路。普通平台账户不显示集群、管理操作中心；集群直达路由也按现有 management 能力限制。节点部署入口及目标查询沿用 deployment 能力，发布完成不会自动读取无权访问的节点。内部控制台保留原集群查看方式；服务端授权仍是权限边界。
 

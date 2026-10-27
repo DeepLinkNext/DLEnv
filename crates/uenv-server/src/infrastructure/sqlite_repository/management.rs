@@ -214,7 +214,18 @@ impl RunManagementRepository for SqliteEpisodeRepository {
             }
         }
         if let Some((previous, true)) = &previous {
-            if decode(previous.clone())? != *registration {
+            let previous = decode(previous.clone())?;
+            let mut comparable = registration.clone();
+            // Before framework selection existed, this registration endpoint
+            // was owned by the fixed VeRL launcher. Preserve its saved record
+            // and fingerprint on retries from the upgraded launcher.
+            if kind == "training"
+                && previous.get("framework").is_none()
+                && comparable["framework"] == "verl"
+            {
+                comparable.as_object_mut().unwrap().remove("framework");
+            }
+            if previous != comparable {
                 return Err(ControlError::new("MANAGEMENT_IDEMPOTENCY_CONFLICT"));
             }
         } else {

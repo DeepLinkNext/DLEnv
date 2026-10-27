@@ -1246,6 +1246,7 @@ export interface Capabilities {
   github_login?: boolean;
   session_authenticated?: boolean;
   local_training?: boolean;
+  training_frameworks?: Record<string, string[]>;
   environment_publication?: boolean;
   submissions: boolean;
   management: boolean;
@@ -1342,6 +1343,7 @@ export interface TrainingJob {
   end_time_ms: number | null;
   stop_requested?: boolean;
   sampling_cancelled?: boolean;
+  resources_released?: boolean;
 }
 interface OperationFields {
   id: string;
@@ -1367,6 +1369,7 @@ export interface OperationPage {
   next_offset?: number;
 }
 export interface TrainingSummary {
+  framework?: "verl" | "slime";
   operation: Operation & { kind: "training" };
   name: string;
   mode: "sync" | "async";
@@ -1453,6 +1456,7 @@ function trainingJob(value: unknown, id: string): TrainingJob {
     ...(v.stop_requested === undefined
       ? {}
       : { stop_requested: boolean(v.stop_requested) }),
+    ...(v.resources_released === undefined ? {} : { resources_released: boolean(v.resources_released) }),
     ...(v.sampling_cancelled === undefined
       ? {}
       : { sampling_cancelled: boolean(v.sampling_cancelled) }),
@@ -1562,6 +1566,7 @@ export async function getCapabilities(
 ): Promise<Capabilities> {
   const v = object(await request("/capabilities", signal));
   return {
+    training_frameworks: v.training_frameworks === undefined ? { verl: ["sync", "async"] } : Object.fromEntries(Object.entries(object(v.training_frameworks)).map(([name, modes]) => [name, array(modes, item => text(item))])),
     submissions: boolean(v.submissions),
     management: boolean(v.management),
     publication: boolean(v.publication),
@@ -1806,9 +1811,10 @@ export async function retryOperation(id: string): Promise<Operation> {
 export async function getTrainingTemplate(
   mode: "sync" | "async",
   signal?: AbortSignal,
+  framework: "verl" | "slime" = "verl",
 ): Promise<JsonObject> {
   return jsonObject(
-    object(await request("/trainings/templates?mode=" + mode, signal)).trainer,
+    object(await request("/trainings/templates?mode=" + mode + "&framework=" + framework, signal)).trainer,
   );
 }
 export async function createTraining(
@@ -1818,6 +1824,7 @@ export async function createTraining(
     trainer: JsonObject;
     mode: "sync" | "async";
     validation_run?: JsonObject;
+    framework?: "verl" | "slime";
   },
   key: string,
 ): Promise<Operation> {
@@ -1825,6 +1832,7 @@ export async function createTraining(
 }
 export async function validateTraining(body: {
   run: JsonObject; trainer: JsonObject; mode: "sync" | "async";
+  framework?: "verl" | "slime";
 }): Promise<void> {
   const value = object(await request("/trainings/validate", undefined, body));
   if (value.valid !== true) invalid();
@@ -1847,6 +1855,7 @@ export async function getTraining(
   return {
     operation,
     name: text(v.name, true),
+    framework: v.framework === undefined ? undefined : (["verl", "slime"].includes(text(v.framework)) ? text(v.framework) as "verl" | "slime" : invalid()),
     mode: mode as "sync" | "async",
     run: jsonObject(v.run),
     trainer: jsonObject(v.trainer),

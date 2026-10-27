@@ -39,14 +39,18 @@ export function CommandGuide({ initialPurpose = "evaluation", dataset }: {
 }) {
   const [purpose, setPurpose] = useState<Purpose>(initialPurpose);
   const [trainingId] = useState(createRequestId);
+  const [requestedFramework, setFramework] = useState("verl");
   const { capabilities } = useStore();
+  const frameworks = capabilities?.training_frameworks || {verl: ["sync", "async"]};
+  const framework = Object.hasOwn(frameworks, requestedFramework)
+    ? requestedFramework : Object.keys(frameworks)[0] || "verl";
   const platform = capabilities?.platform === true;
   const localTraining = capabilities?.local_training === true;
   const filename = taskFiles[purpose];
   const internalTraining = !platform && capabilities?.training === true;
   const command = purpose === "training"
     ? (localTraining || internalTraining
-      ? `uenv ${localTraining ? "" : "--config managed-client.yaml "}training start ${localTraining ? "--execution local " : ""}--id ${trainingId} --run train.yaml --trainer trainer.yaml --mode sync` : "")
+      ? `uenv ${localTraining ? "" : "--config managed-client.yaml "}training start ${localTraining ? "--execution local " : ""}--framework ${framework} --id ${trainingId} --run train.yaml --trainer trainer.yaml --mode sync` : "")
     : platform && !capabilities?.submissions ? ""
       : `uenv ${platform ? "" : "--config managed-client.yaml "}run --run ${filename} --wait --batch-size 10`;
   return <div className="command-guide">
@@ -58,7 +62,7 @@ export function CommandGuide({ initialPurpose = "evaluation", dataset }: {
       <h3>1. 安装客户端</h3>
       <p>在 Python 3.11 或更高版本的环境中执行：</p>
         <CopyCommand command={'python -m pip install -U uenv-bridge'} />
-        {purpose === "training" && <p className="muted">训练请在已准备好 PyTorch、VeRL 和 vLLM 的 Python 环境中安装；GPU 驱动和模型权重按训练手册准备。</p>}
+        {purpose === "training" && <p className="muted">训练请在已准备好所选框架及其采样后端的 Python 环境中安装；GPU 驱动和模型权重按训练手册准备。</p>}
     </section>
     <section>
       <h3>2. 连接平台</h3>
@@ -69,6 +73,11 @@ export function CommandGuide({ initialPurpose = "evaluation", dataset }: {
     </section>
     <section>
       <h3>3. 配置并执行命令</h3>
+      {purpose === "training" && <>
+        <Tabs value={framework} onChange={setFramework} items={Object.keys(frameworks).map(name => ({id: name, label: name}))} />
+        <p>导出所选框架的配方，填写后保存为 trainer.yaml：</p>
+        <CopyCommand command={`python -m uenv.bridge.integrations.${framework}.configuration --output ./training-templates`} />
+      </>}
       <p>{purpose === "training"
         ? "准备 train.yaml 和 trainer.yaml，填写训练节点可达的模型、GPU、训练参数与独立验证集。"
         : `准备 ${filename}，填写有权使用的固定环境版本、数据、智能体和模型地址。`}</p>

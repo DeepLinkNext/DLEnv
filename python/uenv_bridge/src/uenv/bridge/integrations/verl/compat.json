@@ -1,25 +1,21 @@
 {
-  "version": "0.7.1",
-  "commit": "bec9ef74768dd201881cd4e54cd0385e87caae27",
+  "version": "0.9.0",
+  "commit": "483b8a009ba3a97563edee3a19887e4862b8094a",
   "files": {
     "verl/experimental/fully_async_policy/detach_utils.py": {
-      "before_sha256": "506951ce9e0030bb581db08dec2d49da7e191002a9b8e8f4b50b134461b7fa60",
-      "after_sha256": "9dbc7925e65203c281fe5abd31f411795f74e12f86f3328409fb5c2e7b0009f1",
+      "before_sha256": "31a10345d9db0b6700387e0f30497c1bbbd495fa69c7910d00c239704046e98d",
+      "after_sha256": "7832e6dc9fb682620800b114805f25d518701765c922c25469aa73b748cfa242",
       "replacements": [
         [
-          "    if config.actor_rollout_ref.rollout.multi_turn.enable:\n        full_batch.non_tensor_batch[\"agent_name\"] = np.array([\"tool_agent\"] * len(full_batch), dtype=object)\n    else:\n        full_batch.non_tensor_batch[\"agent_name\"] = np.array([\"single_turn_agent\"] * len(full_batch), dtype=object)",
-          "    if \"agent_name\" not in full_batch.non_tensor_batch:\n        agent_name = config.actor_rollout_ref.rollout.agent.default_agent_loop\n        full_batch.non_tensor_batch[\"agent_name\"] = np.array([agent_name] * len(full_batch), dtype=object)"
+          "    # Setting selected agent, that supports partial\n    if not config.actor_rollout_ref.rollout.multi_turn.enable:\n        full_batch.non_tensor_batch[\"agent_name\"] = np.array([\"single_turn_agent\"] * len(full_batch), dtype=object)",
+          "    # Preserve explicit per-row plugins; otherwise use the configured default.\n    if \"agent_name\" not in full_batch.non_tensor_batch:\n        default_agent_loop = config.actor_rollout_ref.rollout.agent.default_agent_loop\n        full_batch.non_tensor_batch[\"agent_name\"] = np.array([default_agent_loop] * len(full_batch), dtype=object)"
         ]
       ]
     },
     "verl/experimental/fully_async_policy/fully_async_trainer.py": {
-      "before_sha256": "03f5c0c13d9e0a8077c1525a3abb0c9dcf8b633901ebc7bb9156ff257738f3d6",
-      "after_sha256": "1d26985e959f6fe0ee79b62c7eb5929ef46b3db5db73e526244748d318065086",
+      "before_sha256": "9bfa8d4e50f0822afcbf1f5a5092a332cf42951853af057dc2929b85377c4ec4",
+      "after_sha256": "2b4e875c8a5ce8db8ac249f8484a6c1c4d1138ff7647e6346443d2d13bc33c7e",
       "replacements": [
-        [
-          "            force and self.current_param_version % self.config.trainer.save_freq == 0 or esi_close_to_expiration",
-          "            force or self.current_param_version % self.config.trainer.save_freq == 0 or esi_close_to_expiration"
-        ],
         [
           "        queue_samples = [ray.cloudpickle.loads(x) for x in queue_samples]",
           "        queue_samples = [ray.cloudpickle.loads(x) for x in queue_samples]\n        self.optimizer_sample_ids = [sample.sample_id for sample in queue_samples]"
@@ -36,14 +32,11 @@
           "        with open(local_latest_checkpointed_iteration, \"w\") as f:\n            f.write(str(self.current_param_version))",
           "        temporary = local_latest_checkpointed_iteration + \".tmp\"\n        with open(temporary, \"w\") as f:\n            f.write(str(self.current_param_version))\n        os.replace(temporary, local_latest_checkpointed_iteration)"
         ]
-      ],
-      "previous_replacements": {
-        "bbfc5aa0361454496f68fb2fa1a730f300365b6d6405de622f92025c86289be7": 1
-      }
+      ]
     },
     "verl/experimental/fully_async_policy/fully_async_rollouter.py": {
-      "before_sha256": "8869a91fa003a872c6fe3591fcd0db322e7afa91eecfb7d88f74a46e4b1762ce",
-      "after_sha256": "a0e902de729aeac00e8d4f8dc966f081fcda9c40ffcb107ddb5b37128df9b251",
+      "before_sha256": "b9b612f4161a177055b490382fc2d763f2ffb897e9860e333032ab3d88c74a7f",
+      "after_sha256": "c0b6134514f3eeaeb57d46752ede17b96aff6116225fc5bad8d7113c8ff852d6",
       "replacements": [
         [
           "        self.pending_queue = asyncio.Queue(maxsize=128)",
@@ -80,8 +73,8 @@
       ]
     },
     "verl/experimental/fully_async_policy/message_queue.py": {
-      "before_sha256": "5954351516315a2d589318a501b70114560901b572acb6c8f58cfd93632aa4be",
-      "after_sha256": "eb5b0a451376a8c1912e16041e1f55ffe9de65f03bc77cfff593da9a8bcc6d32",
+      "before_sha256": "e26e8144427a18f396be7d23c38b0afdab7b6f728905b6a4c06bcaf891c84791",
+      "after_sha256": "1f722b30e3e8156b72f2c532ee3babd487165617854d341126dee6e25814759d",
       "replacements": [
         [
           "            # If queue is full, remove the oldest sample (rarely happens)\n            is_drop = False\n            if len(self.queue) >= self.max_queue_size:\n                self.queue.popleft()\n                self.dropped_samples += 1\n                is_drop = True\n                logger.warning(\"Queue full, dropped sample\")",
@@ -90,6 +83,44 @@
         [
           "            if is_drop:\n                return False\n            return True",
           "            return True"
+        ]
+      ]
+    },
+    "verl/trainer/ppo/ray_trainer.py": {
+      "before_sha256": "32b2fd1a6700d2490dc16f9f1e55413c4ab5207c54ee4584c48fd1d4e0add45e",
+      "after_sha256": "a3c9e210ab8cb47cf7b90f7cb805f73025843373e52018377c69473d28378d07",
+      "replacements": [
+        [
+          "    return data\n\n\n@deprecated(\"Legacy trainer is deprecated, and wil be removed in v0.9.0. Please use `trainer.use_v1=True` instead.\")\nclass RayPPOTrainer:\n    \"\"\"Distributed PPO trainer using Ray for scalable reinforcement learning.\n",
+          "    return data\n\n\ndef _pad_actor_compute_batch(batch, dp_size):\n    \"\"\"Use transport padding with zero loss, keeping every real sample once.\"\"\"\n    size = len(batch)\n    if size % dp_size == 0:\n        return batch, None\n    if size < dp_size:\n        raise ValueError(\"Actor batch must contain at least one real sample per DP rank\")\n    padded, pad_size = pad_dataproto_to_divisor(batch, dp_size)\n    padded.batch[\"response_mask\"][-pad_size:] = 0\n    # Place padding at the end of each rank, so no rank is wholly masked.\n    per_rank = len(padded) // dp_size\n    quotient, remainder = divmod(size, dp_size)\n    order, real_positions = [], []\n    real_index, pad_index = 0, size\n    for rank in range(dp_size):\n        valid_count = quotient + (rank < remainder)\n        real_positions.extend(range(len(order), len(order) + valid_count))\n        order.extend(range(real_index, real_index + valid_count))\n        real_index += valid_count\n        order.extend(range(pad_index, pad_index + per_rank - valid_count))\n        pad_index += per_rank - valid_count\n    return padded.select_idxs(order), real_positions\n\n\n@deprecated(\"Legacy trainer is deprecated, and wil be removed in v0.9.0. Please use `trainer.use_v1=True` instead.\")\nclass RayPPOTrainer:\n    \"\"\"Distributed PPO trainer using Ray for scalable reinforcement learning.\n"
+        ],
+        [
+          "\n        num_workers = self.config.data[\"dataloader_num_workers\"]\n\n        self.train_dataloader = StatefulDataLoader(\n            dataset=self.train_dataset,\n            batch_size=self.config.data.get(\"gen_batch_size\", None) or self.config.data.train_batch_size,\n            num_workers=num_workers,\n            drop_last=True,\n            collate_fn=collate_fn,\n            sampler=train_sampler,\n        )\n",
+          "\n        num_workers = self.config.data[\"dataloader_num_workers\"]\n\n        drop_last = self.config.data.get(\"drop_last\", True)\n        if type(drop_last) is not bool:\n            raise TypeError(\"data.drop_last must be a boolean\")\n        self.train_dataloader = StatefulDataLoader(\n            dataset=self.train_dataset,\n            batch_size=self.config.data.get(\"gen_batch_size\", None) or self.config.data.train_batch_size,\n            num_workers=num_workers,\n            drop_last=drop_last,\n            collate_fn=collate_fn,\n            sampler=train_sampler,\n        )\n"
+        ],
+        [
+          "        return values\n\n    def _compute_ref_log_prob(self, batch: DataProto) -> DataProto:\n        # step 1: convert dataproto to tensordict.\n        batch_td = batch.to_tensordict()\n        # step 2: convert from padding to nopadding\n",
+          "        return values\n\n    def _compute_ref_log_prob(self, batch: DataProto) -> DataProto:\n        batch, real_positions = _pad_actor_compute_batch(batch, self._get_dp_size(self.actor_rollout_wg if self.ref_in_actor else self.ref_policy_wg, \"actor\" if self.ref_in_actor else \"ref\"))\n        # step 1: convert dataproto to tensordict.\n        batch_td = batch.to_tensordict()\n        # step 2: convert from padding to nopadding\n"
+        ],
+        [
+          "        ref_log_prob = tu.get_tensordict({\"ref_log_prob\": log_probs.float()})\n        ref_log_prob = DataProto.from_tensordict(ref_log_prob)\n\n        return ref_log_prob\n\n    def _compute_old_log_prob(self, batch: DataProto):\n        # TODO: remove step 1, 2, 4 after we make the whole training tensordict and padding free\n        # step 1: convert dataproto to tensordict.\n        batch_td = batch.to_tensordict()\n        # step 2: convert from padding to nopadding\n",
+          "        ref_log_prob = tu.get_tensordict({\"ref_log_prob\": log_probs.float()})\n        ref_log_prob = DataProto.from_tensordict(ref_log_prob)\n\n        if real_positions is not None:\n            ref_log_prob = ref_log_prob.select_idxs(real_positions)\n        return ref_log_prob\n\n    def _compute_old_log_prob(self, batch: DataProto):\n        # TODO: remove step 1, 2, 4 after we make the whole training tensordict and padding free\n        batch, real_positions = _pad_actor_compute_batch(batch, self._get_dp_size(self.actor_rollout_wg, \"actor\"))\n        # step 1: convert dataproto to tensordict.\n        batch_td = batch.to_tensordict()\n        # step 2: convert from padding to nopadding\n"
+        ],
+        [
+          "            result[\"sum_pi_squared\"] = sum_pi_squared.float()\n        old_log_prob = tu.get_tensordict(result)\n        old_log_prob = DataProto.from_tensordict(old_log_prob)\n        return old_log_prob, old_log_prob_mfu\n\n    def _update_actor(self, batch: DataProto) -> DataProto:\n",
+          "            result[\"sum_pi_squared\"] = sum_pi_squared.float()\n        old_log_prob = tu.get_tensordict(result)\n        old_log_prob = DataProto.from_tensordict(old_log_prob)\n        if real_positions is not None:\n            old_log_prob = old_log_prob.select_idxs(real_positions)\n        return old_log_prob, old_log_prob_mfu\n\n    def _update_actor(self, batch: DataProto) -> DataProto:\n"
+        ],
+        [
+          "        # TODO: Make \"temperature\" single source of truth from generation.\n        batch.meta_info[\"temperature\"] = rollout_config.temperature\n        # update actor\n        batch_td = batch.to_tensordict()\n        # step 2: convert from padding to no-padding\n        batch_td = left_right_2_no_padding(batch_td)\n",
+          "        # TODO: Make \"temperature\" single source of truth from generation.\n        batch.meta_info[\"temperature\"] = rollout_config.temperature\n        # update actor\n        real_batch_size = len(batch)\n        batch, _ = _pad_actor_compute_batch(batch, self._get_dp_size(self.actor_rollout_wg, \"actor\"))\n        batch_td = batch.to_tensordict()\n        # step 2: convert from padding to no-padding\n        batch_td = left_right_2_no_padding(batch_td)\n"
+        ],
+        [
+          "            )\n        ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size\n        ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n\n        ppo_epochs = self.config.actor_rollout_ref.actor.ppo_epochs\n        seed = self.config.actor_rollout_ref.actor.data_loader_seed\n        shuffle = self.config.actor_rollout_ref.actor.shuffle\n",
+          "            )\n        ppo_mini_batch_size = self.config.actor_rollout_ref.actor.ppo_mini_batch_size\n        ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n\n        real_mini_batch_size = min(real_batch_size, ppo_mini_batch_size)\n        if len(batch) < ppo_mini_batch_size:\n            ppo_mini_batch_size = len(batch)\n        ppo_epochs = self.config.actor_rollout_ref.actor.ppo_epochs\n        seed = self.config.actor_rollout_ref.actor.data_loader_seed\n        shuffle = self.config.actor_rollout_ref.actor.shuffle\n"
+        ],
+        [
+          "            calculate_entropy=calculate_entropy,\n            distillation_use_topk=distillation_use_topk,\n            distillation_only=distillation_only,\n            global_batch_size=ppo_mini_batch_size,\n            mini_batch_size=ppo_mini_batch_size,\n            epochs=ppo_epochs,\n            seed=seed,\n",
+          "            calculate_entropy=calculate_entropy,\n            distillation_use_topk=distillation_use_topk,\n            distillation_only=distillation_only,\n            global_batch_size=real_mini_batch_size,\n            mini_batch_size=ppo_mini_batch_size,\n            epochs=ppo_epochs,\n            seed=seed,\n"
         ]
       ]
     }

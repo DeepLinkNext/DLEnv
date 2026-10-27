@@ -1,6 +1,7 @@
 # UEnv 代码示例
 
 - [数据集示例](datasets/README.md)：按原始训练/评测划分使用完整数据。
+- [slime 训练入口](slime/README.md)：原生同步训练、正式 UEnv 评分与独立验证。
 - [VeRL 训练入口](verl/README.md)：真实模型采样、UEnv 评分与参数更新，默认完整 epoch。
 - `quickstart/`：评测、轨迹采集和训练的配置模板，数据身份需填写实际准备结果。
 - `tutorial_qa/`：数据集开发模板，`code_package/` 放代码与测试，`data_package/` 放数据与附件。

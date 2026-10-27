@@ -32,7 +32,7 @@ class GatewayResultsTests(unittest.IsolatedAsyncioTestCase):
         fixture = fixtures.TrainingConsumerTests()
         fixture.setUp()
         self.fixture = fixture
-        self.client = Mock(registry=fixture.registry)
+        self.client = Mock(registry=fixture.registry, index={})
         self.client.__enter__ = Mock(return_value=self.client)
         self.client.__exit__ = Mock(return_value=False)
         self.client.management.get.return_value = {"target":{"kind":"run","id":fixture.identity["run_id"]},
@@ -72,6 +72,26 @@ class GatewayResultsTests(unittest.IsolatedAsyncioTestCase):
         self.client.load_trajectory.side_effect=Expired()
         report=await asyncio.to_thread(export_results,self.manager,[self.fixture.result],self.root/'expired-export')
         self.assertNotEqual(report['exit_code'],0)
+
+    async def test_run_configuration_transfers_selected_package_schemas_to_a_fresh_client(self):
+        from uenv.sdk import SchemaRegistry
+        spec = deepcopy(self.fixture.run)
+        config = spec['agent']['config']
+        schema = deepcopy(self.fixture.registry.extensions[config['schema_ref']])
+        schema['$id'] = 'uenv://packages/agents/published/1.0.0/AgentConfig'
+        config['schema_ref'] = schema['$id']
+        self.client.index = {'schemas':[schema]}
+        self.client.run_spec.return_value = spec
+        client = ManagementGatewayClient(self.manager.origin, registry=SchemaRegistry.bundled())
+        with self.assertRaises(Exception):
+            client.registry.validate('RunSpec', spec)
+        self.assertEqual(await asyncio.to_thread(client.run_spec, spec['run_id']), spec)
+        client.registry.validate('RunSpec', spec)
+        # The ordinary schema owner still rejects a conflicting definition.
+        changed = deepcopy(schema); changed['description'] = 'changed content'
+        self.client.index = {'schemas':[changed]}
+        with self.assertRaisesRegex(ValueError, 'different content'):
+            await asyncio.to_thread(client.run_spec, spec['run_id'])
 
     async def test_scoped_result_cursor_and_file_integrity(self):
         run_id, episode = self.fixture.identity["run_id"], self.fixture.identity["episode_id"]

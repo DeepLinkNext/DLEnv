@@ -42,6 +42,7 @@ def main(argv=None):
     start.add_argument("--trainer", required=True, type=Path)
     start.add_argument("--mode", choices=["sync", "async"], default="sync")
     start.add_argument("--name", default="")
+    start.add_argument("--framework", choices=["verl", "slime"], default="verl")
     start.add_argument("--execution",choices=['local','managed'],default=None)
     start.add_argument("--output",type=Path)
     start.add_argument('--reconnect-timeout',type=int,default=120,help='Bounded observation reconnect wait in seconds (1..900)')
@@ -238,17 +239,20 @@ def main(argv=None):
             from uenv.sdk.package_loader import load_yaml
             connection = load_client_settings(args.config,allow_platform=True)
             manager = ManagementGatewayClient(connection.management, token_file=connection.management_token_file)
+            if args.operation == 'start':
+                from .training_configuration import load_training_files
+                run, trainer = load_training_files(args.run, args.trainer, framework=args.framework)
             if connection.platform:
                 if args.operation == 'migrate':
                     parser.error('Historical migration is an operator action')
                 if args.operation == 'resume':
-                    from .integrations.verl.local import resume as resume_local
+                    from .training_local import resume as resume_local
                     result=resume_local(manager,args.from_directory,args.checkpoint,directory=args.output,config=args.config,reconnect_timeout=args.reconnect_timeout)
                 elif args.operation == 'start':
                     if args.execution == 'managed': parser.error('Personal training runs on your local GPU')
-                    from .integrations.verl.local import start as start_local
-                    result = start_local(manager,args.id,load_yaml(args.run),load_yaml(args.trainer),
-                        mode=args.mode,name=args.name,directory=args.output,config=args.config,reconnect_timeout=args.reconnect_timeout)
+                    from .training_local import start as start_local
+                    result = start_local(manager,args.id,run,trainer,
+                        mode=args.mode,name=args.name,directory=args.output,config=args.config,reconnect_timeout=args.reconnect_timeout,framework=args.framework)
                 else:
                     from urllib.parse import quote
                     path = '/local-trainings/'+quote(args.id,safe='')
@@ -262,7 +266,7 @@ def main(argv=None):
             elif args.operation == "resume":
                 parser.error("Local recovery requires a personal platform login")
             elif args.operation == "start":
-                result = manager.create_training(args.id, load_yaml(args.run), load_yaml(args.trainer), mode=args.mode, name=args.name)
+                result = manager.create_training(args.id, run, trainer, mode=args.mode, name=args.name, framework=args.framework)
             else:
                 from urllib.parse import quote
                 path = "/trainings/" + quote(args.id, safe="")

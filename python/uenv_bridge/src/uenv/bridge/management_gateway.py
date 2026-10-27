@@ -120,7 +120,11 @@ class ManagementGatewayClient:
 
     def run_spec(self, run_id):
         self.registry.validate("RunQuery", {"run_id": run_id})
-        result = self.request("/runs/" + quote(run_id, safe="") + "/config")["run_spec"]
+        response = self.request("/runs/" + quote(run_id, safe="") + "/config")
+        for schema in response.get('schemas', []):
+            self.registry.register(schema)
+        result = response["run_spec"]
+        self.registry.validate('RunSpec', result)
         if result.get("run_id") != run_id:
             raise ValueError("Run configuration identity mismatch")
         return result
@@ -173,7 +177,9 @@ class ManagementGatewayClient:
 
     def submit_run(self, run, *, identifier, name="", batch_size=100, seed=0, model_session_id=None, training_id=None, training_attempt_id=None):
         """Send authored configuration; only Web prepares private Hub samples."""
-        body = {"run": run, "name": name, "batch_size": batch_size, "seed": seed}
+        body = {"run": run, "name": name, "batch_size": batch_size}
+        if type(seed) is not int or seed != 0:
+            body["seed"] = seed
         if model_session_id is not None:
             body["model_session_id"] = model_session_id
         if training_id is not None:
@@ -223,10 +229,10 @@ class ManagementGatewayClient:
             (stop_event.wait if stop_event is not None else time.sleep)(0.2)
             operation = self.submission(identifier)
 
-    def create_training(self, identifier, run, trainer, *, mode="sync", name=""):
-        from .integrations.verl.configuration import launch_request
+    def create_training(self, identifier, run, trainer, *, mode="sync", name="", framework="verl"):
+        from .training_configuration import launch_request
         body = launch_request(run, trainer, mode=mode)
-        return self.request("/trainings", {**body, "name": name}, identifier=identifier)
+        return self.request("/trainings", {**body, "name": name, "framework": framework}, identifier=identifier)
 
 
 class _GatewayManagement:

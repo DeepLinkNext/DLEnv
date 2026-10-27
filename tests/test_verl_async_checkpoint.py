@@ -98,6 +98,7 @@ class NativeCheckpointTests(unittest.IsolatedAsyncioTestCase):
         obj.dataloader_lock = asyncio.Lock()
         obj.pending_queue = asyncio.Queue(maxsize=128)
         obj.total_generated_samples = obj.dropped_stale_samples = obj.processed_sample_count = 0
+        obj._step_generated_samples = 0
         obj.staleness_samples = 0
         return obj
 
@@ -137,7 +138,10 @@ class NativeCheckpointTests(unittest.IsolatedAsyncioTestCase):
                                ["_get_samples_from_queue"], time=time)()
         queue = iter([(item, 0) for item in remaining] + [(None, 0)])
         trainer.required_samples = 90
-        trainer.message_queue_client = SimpleNamespace(get_sample_sync=lambda: next(queue))
+        trainer.dynamic_schedule_enabled = False
+        async def get_sample():
+            return next(queue)
+        trainer.message_queue_client = SimpleNamespace(get_sample=get_sample)
         self.assertEqual(await trainer._get_samples_from_queue(), (None, None))
 
     async def test_checkpoint_sample_identity_mismatch_does_not_restore_loader(self):
@@ -238,13 +242,13 @@ class NativeCheckpointTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_completed_before_queue_put_ack_cannot_race_checkpoint(self):
         obj = self.rollouter(1)
-        sample = SimpleNamespace(sample_id="sample_0_1", full_batch=SimpleNamespace(), rollout_status={})
-        obj.pending_samples[sample.sample_id] = pickle.dumps(sample)
         entered, release = asyncio.Event(), asyncio.Event()
         class Batch:
             non_tensor_batch = {}
             def __len__(self):
                 return 1
+        sample = SimpleNamespace(sample_id="sample_0_1", full_batch=Batch(), rollout_status={})
+        obj.pending_samples[sample.sample_id] = b'pending'
         async def generate(_):
             return Batch()
         async def stats():
@@ -261,7 +265,7 @@ class NativeCheckpointTests(unittest.IsolatedAsyncioTestCase):
         obj.get_statistics = stats
         obj.message_queue_client = SimpleNamespace(put_sample=put)
         task = asyncio.create_task(obj._process_single_sample_streaming(sample))
-        await entered.wait()
+        await asyncio.wait_for(entered.wait(), 2)
         self.assertNotIn(sample.sample_id, obj.pending_samples)
         self.assertIn(sample.sample_id, obj.completed_samples)
         obj.acknowledge_samples([sample.sample_id])
@@ -343,6 +347,7 @@ class NativeCheckpointTests(unittest.IsolatedAsyncioTestCase):
         obj = klass()
         obj.message_queue_client = object()
         obj.lock = asyncio.Lock()
+        obj._resume_event = asyncio.Event()
         cancelled = asyncio.Event()
         async def fail():
             await asyncio.sleep(0)
@@ -368,10 +373,16 @@ class NativeCheckpointTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_optimizer_ack_precedes_checkpoint_and_failure_does_not_ack(self):
         klass = self.methods("fully_async_trainer.py", "FullyAsyncTrainer", ["fit_step"],
-                             marked_timer=lambda *args, **kwargs: nullcontext())
+                             marked_timer=lambda *args, **kwargs: nullcontext(), time=time)
         calls = []
         obj = klass()
         obj.global_steps = obj.epoch = 0
+        obj.current_param_version = 0
+        obj.config = SimpleNamespace(global_profiler=SimpleNamespace(steps=None))
+        obj.timing_raw = {}
+        obj.dynamic_resource_controller = None
+        obj.dynamic_schedule_enabled = False
+        obj._record_train_resource_utilization = lambda **kwargs: None
         obj.optimizer_sample_ids = ["sample-1"]
         obj.rollouter = SimpleNamespace(acknowledge_samples=SimpleNamespace(remote=lambda ids: calls.append(("ack", ids))))
         async def generate(_):
@@ -383,7 +394,7 @@ class NativeCheckpointTests(unittest.IsolatedAsyncioTestCase):
         for name in ("compute_reward", "compute_log_prob", "compute_ref_log_prob", "compute_critic", "compute_advantage", "update_critic", "dump_data", "collect_metrics"):
             setattr(obj, "_fit_" + name, lambda batch: batch)
         for name in ("start_profile", "update_local_step", "stop_profile", "torch_memory", "postprocess_step"):
-            setattr(obj, "_fit_" + name, lambda: None)
+            setattr(obj, "_fit_" + name, lambda **kwargs: None)
         obj._fit_update_actor = lambda batch: (calls.append("optimizer"), batch)[1]
         obj._fit_save_checkpoint = lambda: calls.append("checkpoint")
         await obj.fit_step()
