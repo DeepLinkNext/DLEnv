@@ -80,7 +80,9 @@ class TrainingRecoveryTests(unittest.TestCase):
             recovery={'previous_attempt_id':'old','checkpoint_path':'/local/global_step_10','checkpoint_step':10,'configuration':body}
             manager=Mock()
             manager.request.side_effect=[{'training_id':'stable','training_attempt_id':'new'},
+                {'current_attempt_id':'new','stop_requested':False},
                 {'run':{},'offset':0,'next_offset':None,'samples':[{'task':{'sample_id':'train','dataset':{'id':'set'}}}]},
+                {'current_attempt_id':'new','stop_requested':False},
                 {'run':{},'offset':0,'next_offset':None,'samples':[{'task':{'sample_id':'heldout','dataset':{'id':'set'}}}]}]
             cfg={'uenv':{},'trainer':{}}
             with patch.object(local,'launch_request',return_value=body),patch.object(local.jobs,'validate_config',return_value=cfg),\
@@ -115,6 +117,12 @@ class TrainingRecoveryTests(unittest.TestCase):
                 self.assertEqual(start.call_args.kwargs['recovery']['previous_attempt_id'],'preparing')
                 self.assertEqual(start.call_args.kwargs['recovery']['checkpoint_path'],str(checkpoint))
                 self.assertEqual(start.call_args.kwargs['recovery']['configuration'],configuration)
+                outcome['state']='cancelled'
+                (previous/'local-outcome.json').write_text(json.dumps(outcome))
+                local.resume(manager,previous,checkpoint,directory=root/'cancelled-retry')
+                self.assertEqual(start.call_args.kwargs['recovery']['checkpoint_path'],str(checkpoint))
+                outcome['state']='failed'
+                (previous/'local-outcome.json').write_text(json.dumps(outcome))
                 manager.request.return_value={'current_attempt_id':'someone-else'}
                 with self.assertRaisesRegex(ValueError,'STALE_TRAINING_ATTEMPT'):
                     local.resume(manager,previous,checkpoint,directory=root/'new')

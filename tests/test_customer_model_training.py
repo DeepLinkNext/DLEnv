@@ -381,6 +381,55 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LocalLauncherTests(unittest.TestCase):
+    def test_stop_during_input_export_prevents_next_page_and_driver(self):
+        from uenv.bridge.integrations.verl import local
+        from uenv.bridge.platform_quota import DEFAULT
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/'training'; pages=[]; stopped=[False]
+            def request(path,*args,**kwargs):
+                if path=='/quota':return {'pending_runs':0,'queued_episodes':0,'policy':DEFAULT}
+                if path=='/local-trainings':return {'training_id':'training','training_attempt_id':'attempt'}
+                if path=='/local-trainings/training':return {'current_attempt_id':'attempt','stop_requested':stopped[0]}
+                if '/inputs/' in path:
+                    pages.append(path);stopped[0]=True
+                    return {'run':{},'offset':0,'next_offset':1,'samples':[{'task':{'dataset':{'id':'data'},'sample_id':'first'}}]}
+                return {}
+            manager=Mock();manager.request.side_effect=request
+            with patch.object(local,'launch_request',return_value={}),patch.object(local.jobs,'validate_config',return_value={}), \
+                 patch.object(local.subprocess,'run'),patch.object(local.subprocess,'Popen') as launch:
+                result=local.start(manager,'key',{}, {},directory=root)
+            self.assertEqual(result['state'],'cancelled');launch.assert_not_called()
+            self.assertEqual(len(pages),1)
+            self.assertEqual(len((root/'train/samples.jsonl').read_text().splitlines()),1)
+            self.assertFalse((root/'process.json').exists())
+            self.assertEqual(json.loads((root/'local-outcome.json').read_text()),
+                             {'state':'cancelled','stage':'preparation','reporting_confirmed':True})
+            manager.request.assert_any_call('/local-trainings/training/observe',{'state':'cancelled','training_attempt_id':'attempt'})
+
+    def test_stop_after_export_fences_native_launch(self):
+        from uenv.bridge.integrations.verl import local
+        from uenv.bridge.platform_quota import DEFAULT
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            (root/'registration.json').write_text(json.dumps({'training_id':'training','training_attempt_id':'attempt'}))
+            def request(path,*args,**kwargs):
+                if path=='/quota':return {'pending_runs':0,'queued_episodes':0,'policy':DEFAULT}
+                return {'current_attempt_id':'attempt','stop_requested':True}
+            manager=Mock();manager.request.side_effect=request
+            with patch.object(local,'prepare',return_value=(root,'training')),patch.object(local.subprocess,'run'), \
+                 patch.object(local.subprocess,'Popen') as launch:
+                result=local.start(manager,'key',{}, {},directory=root)
+            self.assertEqual(result['state'],'cancelled');launch.assert_not_called()
+            self.assertEqual(json.loads((root/'local-outcome.json').read_text()),{'state':'cancelled','reporting_confirmed':True})
+
+    def test_preparation_status_requires_current_attempt_and_explicit_stop_flag(self):
+        from uenv.bridge.integrations.verl import local
+        for record,error in [({'current_attempt_id':'other','stop_requested':False},'STALE_TRAINING_ATTEMPT'),
+                             ({'current_attempt_id':'attempt'},'INVALID_TRAINING_STOP_STATUS')]:
+            with self.subTest(record=record):
+                manager=Mock();manager.request.return_value=record
+                with self.assertRaisesRegex(ValueError,error):local._check_preparation_status(manager,'training','attempt')
+
     def test_invalid_input_pages_fail_preparation_and_report_same_training(self):
         from uenv.bridge.integrations.verl import local
         sample={'task':{'dataset':{'id':'data','revision':'fixed','split':'train','subset':''},'sample_id':'a'}}
@@ -389,6 +438,7 @@ class LocalLauncherTests(unittest.TestCase):
                 calls=[]
                 def request(path,*args,**kwargs):
                     if path=='/local-trainings':return {'training_id':'training','training_attempt_id':'attempt'}
+                    if path=='/local-trainings/training':return {'current_attempt_id':'attempt','stop_requested':False}
                     if '/inputs/' not in path:return {}
                     calls.append(path);offset=0 if len(calls)==1 else 1
                     page={'run':{},'samples':[deepcopy(sample)],'offset':offset,'next_offset':1 if offset==0 else None}
@@ -417,7 +467,7 @@ class LocalLauncherTests(unittest.TestCase):
             (root/'metrics.jsonl').write_text(json.dumps({'step':7,'data':{'critic/rewards/mean':0.75}})+'\n')
             (root/'registration.json').write_text(json.dumps({'training_id':'registered-training','training_attempt_id':'attempt-1'}))
             from uenv.bridge.platform_quota import DEFAULT
-            manager=Mock(); manager.request.side_effect=lambda path,*args,**kwargs: {'pending_runs':0,'queued_episodes':0,'policy':DEFAULT} if path=='/quota' else {'stop_requested':False}
+            manager=Mock(); manager.request.side_effect=lambda path,*args,**kwargs: {'pending_runs':0,'queued_episodes':0,'policy':DEFAULT} if path=='/quota' else {'stop_requested':False,'current_attempt_id':'attempt-1'}
             process=Mock(pid=1234); process.poll.side_effect=[None,None,0,0]; process.returncode=0
             with patch.object(local,'prepare',return_value=(root,'registered-training')), \
                  patch.object(local.subprocess,'run') as preflight, \
@@ -438,6 +488,7 @@ class LocalLauncherTests(unittest.TestCase):
             manager=Mock()
             def request(path,*args,**kwargs):
                 if path=='/local-trainings': return {'training_id':'registered-training','training_attempt_id':'attempt-1'}
+                if path=='/local-trainings/registered-training':return {'current_attempt_id':'attempt-1','stop_requested':False}
                 if '/inputs/' in path: raise ValueError('PREPARATION_FAILED')
                 return {}
             manager.request.side_effect=request

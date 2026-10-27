@@ -13,6 +13,20 @@ from .configuration import launch_request
 from ...client_settings import default_config_path
 
 
+class _TrainingCancelled(RuntimeError):
+    pass
+
+
+def _check_preparation_status(manager, training_id, attempt):
+    record = manager.request('/local-trainings/'+quote(training_id,safe=''))
+    if record.get('current_attempt_id') != attempt:
+        raise ValueError('STALE_TRAINING_ATTEMPT')
+    if type(record.get('stop_requested')) is not bool:
+        raise ValueError('INVALID_TRAINING_STOP_STATUS')
+    if record['stop_requested']:
+        raise _TrainingCancelled('LOCAL_TRAINING_CANCELLED')
+
+
 def prepare(manager, identifier, run, trainer, *, mode, name, directory, config, recovery=None):
     body = launch_request(run,trainer,mode=mode,validation_run=recovery["configuration"].get("validation_run") if recovery else None)
     cfg = jobs.validate_config({},body)
@@ -41,6 +55,7 @@ def prepare(manager, identifier, run, trainer, *, mode, name, directory, config,
             with os.fdopen(fd,'w',encoding='utf-8') as stream:
                 offset, resolved, seen = 0, None, set()
                 while True:
+                    _check_preparation_status(manager,training_id,registered['training_attempt_id'])
                     projection = manager.request('/local-trainings/'+quote(training_id,safe='')+
                         '/inputs/'+partition+'?offset='+str(offset)+'&limit=128')
                     if projection.get('offset') != offset or 'next_offset' not in projection:
@@ -72,12 +87,13 @@ def prepare(manager, identifier, run, trainer, *, mode, name, directory, config,
         cfg['uenv'].update(listen_host='127.0.0.1',advertise_host='127.0.0.1',tls=None)
         jobs.configure_recipe(cfg,root,root/'train',root/'validation',
             Path(config or default_config_path()).expanduser().absolute(),training_id)
-    except BaseException:
-        outcome = {'state':'failed','stage':'preparation','reporting_confirmed':False}
+    except BaseException as error:
+        state = 'cancelled' if isinstance(error,_TrainingCancelled) else 'failed'
+        outcome = {'state':state,'stage':'preparation','reporting_confirmed':False}
         jobs._write(root/'local-outcome.json',outcome)
         try:
             manager.request('/local-trainings/'+quote(training_id,safe='')+'/stop',{'training_attempt_id':registered['training_attempt_id']})
-            manager.request('/local-trainings/'+quote(training_id,safe='')+'/observe',{'state':'failed','training_attempt_id':registered['training_attempt_id']})
+            manager.request('/local-trainings/'+quote(training_id,safe='')+'/observe',{'state':state,'training_attempt_id':registered['training_attempt_id']})
             outcome['reporting_confirmed'] = True
             jobs._write(root/'local-outcome.json',outcome)
         except Exception:
@@ -96,7 +112,12 @@ def start(manager, identifier, run, trainer, *, mode='sync',name='',directory=No
     # installer, ssh or process manager is involved on the customer's machine.
     subprocess.run([sys.executable,'-c','import torch, verl, vllm, ray; assert torch.cuda.is_available(), "CUDA_REQUIRED"'],check=True)
     directory = directory or Path('results')/identifier
-    root,training_id = prepare(manager,identifier,run,trainer,mode=mode,name=name,directory=directory,config=config,recovery=recovery)
+    try:
+        root,training_id = prepare(manager,identifier,run,trainer,mode=mode,name=name,directory=directory,config=config,recovery=recovery)
+    except _TrainingCancelled:
+        root = Path(directory).expanduser().absolute()
+        registered = json.loads((root/'registration.json').read_text())
+        return {'training_id':registered['training_id'],'state':'cancelled','directory':str(root)}
     attempt=json.loads((root/'registration.json').read_text())['training_attempt_id']
     prefix = '/local-trainings/'+quote(training_id,safe='')
     jobs._write(root/'launch-intent.json',{'training_id':training_id})
@@ -108,6 +129,8 @@ def start(manager, identifier, run, trainer, *, mode='sync',name='',directory=No
     cursor = 0
     latest_metrics = None
     try:
+        # Input export may take hours; a stop received meanwhile must fence launch.
+        _check_preparation_status(manager,training_id,attempt)
         # The existing driver starts the existing native sync/async VeRL module.
         process = subprocess.Popen([sys.executable,'-m','uenv.bridge.integrations.verl.jobs',
                                     'driver','--directory',str(root),'--mode',mode],start_new_session=True)
@@ -128,6 +151,8 @@ def start(manager, identifier, run, trainer, *, mode='sync',name='',directory=No
             time.sleep(2)
         else:
             state = 'completed' if process.returncode==0 else 'failed'
+    except _TrainingCancelled:
+        state = 'cancelled'
     except KeyboardInterrupt:
         state = 'cancelled'
         raise
@@ -189,7 +214,7 @@ def resume(manager,previous,checkpoint,*,directory,config=None,reconnect_timeout
     configuration={k:v for k,v in request.items() if k!='launch_id'}
     outcome_path=previous/'local-outcome.json'
     outcome=json.loads(outcome_path.read_text()) if outcome_path.is_file() else {}
-    preparation_failed=(outcome.get('state')=='failed' and outcome.get('stage')=='preparation'
+    preparation_failed=(outcome.get('state') in {'failed','cancelled'} and outcome.get('stage')=='preparation'
                         and outcome.get('reporting_confirmed') is True
                         and not (previous/'launch-intent.json').exists()
                         and not (previous/'process.json').exists())
