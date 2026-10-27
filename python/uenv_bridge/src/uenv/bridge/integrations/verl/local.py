@@ -1,11 +1,14 @@
 """Launch the installed native VeRL driver on the customer's GPU machine."""
 from copy import deepcopy
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
+import stat
 from uuid import uuid4
 from urllib.parse import quote
 from . import jobs
@@ -25,9 +28,78 @@ def _check_preparation_status(manager, training_id, attempt):
         raise ValueError('INVALID_TRAINING_STOP_STATUS')
     if record['stop_requested']:
         raise _TrainingCancelled('LOCAL_TRAINING_CANCELLED')
+    if (record.get('observation') or {}).get('state') in {'completed','failed','cancelled'}:
+        raise ValueError('TRAINING_ALREADY_TERMINAL')
 
 
-def prepare(manager, identifier, run, trainer, *, mode, name, directory, config, recovery=None):
+_PREPARED_FILES = ('registration-intent.json','registration.json','train.yaml',
+                   'train/train.yaml','train/samples.jsonl',
+                   'validation/train.yaml','validation/samples.jsonl')
+
+
+def _private_root(directory):
+    root = Path(directory).expanduser().absolute()
+    if root.resolve(strict=True)!=root or root.stat().st_mode & 0o077 or root.stat().st_uid!=os.getuid():
+        raise ValueError('TRAINING_DIRECTORY_MUST_BE_PRIVATE')
+    return root
+
+
+def _prepared_hashes(root):
+    hashes = {}
+    for name in _PREPARED_FILES:
+        path = root/name
+        if path.resolve(strict=True)!=path:
+            raise ValueError('PREPARED_TRAINING_SYMLINK')
+        fd = os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+        with os.fdopen(fd,'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid!=os.getuid():
+                raise ValueError('PREPARED_TRAINING_FILE_MUST_BE_PRIVATE')
+            digest = hashlib.sha256()
+            for block in iter(lambda:stream.read(1024*1024),b''):digest.update(block)
+            hashes[name] = digest.hexdigest()
+    return hashes
+
+
+def _client_config(config):
+    return str(Path(config or default_config_path()).expanduser().absolute())
+
+
+def _load_prepared(manager,root,identifier,run,trainer,mode,name,config):
+    marker = root/'prepared.json'
+    if marker.is_symlink() or marker.stat().st_mode & 0o077 or marker.stat().st_uid!=os.getuid():
+        raise ValueError('PREPARED_TRAINING_FILE_MUST_BE_PRIVATE')
+    receipt = json.loads(marker.read_text())
+    if receipt.get('version')!=1 or receipt.get('directory')!=str(root) or receipt.get('client_config')!=_client_config(config):
+        raise ValueError('PREPARED_TRAINING_CONTEXT_CHANGED')
+    if receipt.get('sha256')!=_prepared_hashes(root):
+        raise ValueError('PREPARED_TRAINING_FILES_CHANGED')
+    registered = json.loads((root/'registration.json').read_text())
+    if receipt.get('registration')!=registered:
+        raise ValueError('PREPARED_TRAINING_IDENTITY_CHANGED')
+    intent = json.loads((root/'registration-intent.json').read_text())
+    body = launch_request(run,trainer,mode=mode)
+    jobs.validate_config({},body)
+    expected = {**body,'name':name,'launch_id':intent['request']['launch_id']}
+    if intent.get('idempotency_key')!=identifier or intent['request']!=expected or 'recovery' in intent:
+        raise ValueError('PREPARED_TRAINING_CONFIGURATION_CHANGED')
+    # The formal status endpoint checks the logged-in owner as well as the attempt.
+    _check_preparation_status(manager,registered['training_id'],registered['training_attempt_id'])
+    return registered['training_id']
+
+
+@contextmanager
+def _process_lease(root):
+    import fcntl
+    fd = os.open(root/'process.lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'a') as lease:
+        fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if any(os.path.lexists(root/name) for name in ('launch-intent.json','process.json','local-outcome.json')):
+            raise ValueError('LOCAL_TRAINING_ALREADY_LAUNCHED_OR_TERMINAL')
+        yield
+
+
+def prepare(manager, identifier, run, trainer, *, mode, name, directory, config, recovery=None, staged=False):
     body = launch_request(run,trainer,mode=mode,validation_run=recovery["configuration"].get("validation_run") if recovery else None)
     cfg = jobs.validate_config({},body)
     root = Path(directory).expanduser().absolute()
@@ -87,6 +159,11 @@ def prepare(manager, identifier, run, trainer, *, mode, name, directory, config,
         cfg['uenv'].update(listen_host='127.0.0.1',advertise_host='127.0.0.1',tls=None)
         jobs.configure_recipe(cfg,root,root/'train',root/'validation',
             Path(config or default_config_path()).expanduser().absolute(),training_id)
+        if staged:
+            _check_preparation_status(manager,training_id,registered['training_attempt_id'])
+            jobs._write(root/'prepared.json',{'version':1,'directory':str(root),
+                'client_config':_client_config(config),'registration':registered,
+                'sha256':_prepared_hashes(root)})
     except BaseException as error:
         state = 'cancelled' if isinstance(error,_TrainingCancelled) else 'failed'
         outcome = {'state':state,'stage':'preparation','reporting_confirmed':False}
@@ -102,28 +179,46 @@ def prepare(manager, identifier, run, trainer, *, mode, name, directory, config,
     return root,training_id
 
 
-def start(manager, identifier, run, trainer, *, mode='sync',name='',directory=None,config=None,recovery=None,reconnect_timeout=120):
+def start(manager, identifier, run, trainer, *, mode='sync',name='',directory=None,config=None,recovery=None,reconnect_timeout=120,prepare_only=False,prepared=False):
     if not 1 <= reconnect_timeout <= 900: raise ValueError('INVALID_RECONNECT_TIMEOUT')
+    if (prepare_only and prepared) or (recovery is not None and (prepare_only or prepared)):
+        raise ValueError('INVALID_STAGED_TRAINING_MODE')
     # Quota preflight happens before loading the model and is not a reservation.
     quota=manager.request('/quota')
     if quota['pending_runs']>=quota['policy']['max_pending_runs'] or quota['queued_episodes']>=quota['policy']['max_queued_episodes']:
         raise ValueError('WORKSPACE_QUOTA_EXCEEDED')
     # Check the same installed interpreter before registering GPU work. No remote
     # installer, ssh or process manager is involved on the customer's machine.
-    subprocess.run([sys.executable,'-c','import torch, verl, vllm, ray; assert torch.cuda.is_available(), "CUDA_REQUIRED"'],check=True)
     directory = directory or Path('results')/identifier
+    if prepared:
+        root = _private_root(directory)
+        with _process_lease(root):
+            training_id = _load_prepared(manager,root,identifier,run,trainer,mode,name,config)
+            _runtime_preflight()
+            return _launch(manager,root,training_id,mode,reconnect_timeout)
+    if not prepare_only:_runtime_preflight()
     try:
-        root,training_id = prepare(manager,identifier,run,trainer,mode=mode,name=name,directory=directory,config=config,recovery=recovery)
+        staging = {'staged':True} if prepare_only else {}
+        root,training_id = prepare(manager,identifier,run,trainer,mode=mode,name=name,directory=directory,config=config,recovery=recovery,**staging)
     except _TrainingCancelled:
         root = Path(directory).expanduser().absolute()
         registered = json.loads((root/'registration.json').read_text())
         return {'training_id':registered['training_id'],'state':'cancelled','directory':str(root)}
+    if prepare_only:
+        return {'training_id':training_id,'state':'prepared','directory':str(root)}
+    with _process_lease(root):
+        return _launch(manager,root,training_id,mode,reconnect_timeout)
+
+
+def _runtime_preflight():
+    subprocess.run([sys.executable,'-c','import torch, verl, vllm, ray; assert torch.cuda.is_available(), "CUDA_REQUIRED"'],check=True)
+
+
+def _launch(manager,root,training_id,mode,reconnect_timeout):
+    """One driver/report/stop lifecycle for immediate and staged local starts."""
     attempt=json.loads((root/'registration.json').read_text())['training_attempt_id']
     prefix = '/local-trainings/'+quote(training_id,safe='')
     jobs._write(root/'launch-intent.json',{'training_id':training_id})
-    lease=(root/'process.lock').open('a')
-    import fcntl
-    fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
     process = None
     state = 'failed'
     cursor = 0
@@ -177,11 +272,8 @@ def start(manager, identifier, run, trainer, *, mode='sync',name='',directory=No
             cursor = page['next_offset']
         if latest_metrics is not None:
             observation['metrics'] = latest_metrics
-        try:
-            report(manager,prefix,observation,attempt,reconnect_timeout,None)
-            jobs._write(root/'local-outcome.json',{'state':state,'reporting_confirmed':True})
-        finally:
-            lease.close()
+        report(manager,prefix,observation,attempt,reconnect_timeout,None)
+        jobs._write(root/'local-outcome.json',{'state':state,'reporting_confirmed':True})
     if state=='failed': raise RuntimeError('LOCAL_VERL_TRAINING_FAILED')
     return {'training_id':training_id,'state':state,'directory':str(root)}
 

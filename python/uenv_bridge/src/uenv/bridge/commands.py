@@ -44,6 +44,9 @@ def main(argv=None):
     start.add_argument("--name", default="")
     start.add_argument("--execution",choices=['local','managed'],default=None)
     start.add_argument("--output",type=Path)
+    stages = start.add_mutually_exclusive_group()
+    stages.add_argument('--prepare-only',action='store_true',help='Prepare public local inputs without importing CUDA or starting a model')
+    stages.add_argument('--prepared',action='store_true',help='Start the unchanged completed preparation in --output; do not register or export again')
     start.add_argument('--reconnect-timeout',type=int,default=120,help='Bounded observation reconnect wait in seconds (1..900)')
     resume=training_ops.add_parser('resume',help='Resume the same local training from a committed native VeRL checkpoint')
     resume.add_argument('--from-directory',required=True,type=Path)
@@ -248,7 +251,8 @@ def main(argv=None):
                     if args.execution == 'managed': parser.error('Personal training runs on your local GPU')
                     from .integrations.verl.local import start as start_local
                     result = start_local(manager,args.id,load_yaml(args.run),load_yaml(args.trainer),
-                        mode=args.mode,name=args.name,directory=args.output,config=args.config,reconnect_timeout=args.reconnect_timeout)
+                        mode=args.mode,name=args.name,directory=args.output,config=args.config,reconnect_timeout=args.reconnect_timeout,
+                        **({'prepare_only':args.prepare_only,'prepared':args.prepared} if args.prepare_only or args.prepared else {}))
                 else:
                     from urllib.parse import quote
                     path = '/local-trainings/'+quote(args.id,safe='')
@@ -257,6 +261,8 @@ def main(argv=None):
                 return 0
             if args.operation=='start' and (args.execution=='local' or args.output is not None):
                 parser.error('Local execution requires a personal platform login')
+            if args.operation=='start' and (args.prepare_only or args.prepared):
+                parser.error('Staged local training requires a personal platform login')
             if args.operation == "migrate":
                 result = manager.request("/management/migrate-training", {"training_id": args.id, "apply": args.apply})
             elif args.operation == "resume":
