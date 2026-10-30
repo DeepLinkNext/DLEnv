@@ -30,7 +30,7 @@ pub(super) fn assign(db: &mut Connection, now: u64) -> Result<()> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error)?;
     let workers = worker_snapshots_in(&tx)?;
-    tx.execute("DELETE FROM preparation_waiters WHERE episode_id NOT IN (SELECT episode_id FROM episodes WHERE state IN ('queued','resuming') AND json_extract(plan,'$.deadline_at_ms')>?)",[now]).map_err(db_error)?;
+    tx.execute("DELETE FROM preparation_waiters WHERE episode_id NOT IN (SELECT episode_id FROM episodes WHERE state IN ('queued','resuming','dispatched') AND json_extract(plan,'$.deadline_at_ms')>?)",[now]).map_err(db_error)?;
     // A process restart invalidates readiness, not immutable downloaded objects.
     tx.execute("DELETE FROM preparation_waiters WHERE EXISTS(SELECT 1 FROM preparations p LEFT JOIN workers w ON w.worker_id=p.worker_id WHERE p.preparation_id=preparation_waiters.preparation_id AND p.worker_id=preparation_waiters.worker_id AND (w.worker_id IS NULL OR p.worker_instance<>json_extract(w.registration,'$.instance_id') OR w.seen_at_ms+15000<? OR p.state='cancelled'))",[now]).map_err(db_error)?;
     // Only transient failures retry, with a bounded count and backoff. Fixed
@@ -40,9 +40,12 @@ pub(super) fn assign(db: &mut Connection, now: u64) -> Result<()> {
         WHERE p.preparation_id=preparation_waiters.preparation_id AND p.worker_id=preparation_waiters.worker_id
         AND p.state='failed' AND p.error_code IN ('RESOURCE_CACHE_INVALIDATED','IMAGE_PREPARATION_FAILED','IMAGE_INSPECTION_FAILED','COMPONENT_METADATA_UNAVAILABLE')
         AND (p.error_code='RESOURCE_CACHE_INVALIDATED' OR COALESCE(r.failures,0)<3) AND p.updated_at_ms+1000<=?)",[now]).map_err(db_error)?;
-    let queued: Vec<String> = tx.prepare("SELECT e.plan FROM episodes e LEFT JOIN managed_records m ON m.kind='run' AND m.id=e.run_id LEFT JOIN workspace_turns t ON t.workspace_id=COALESCE(json_extract(m.registration,'$.workspace_id'),'') WHERE e.state IN ('queued','resuming') AND json_extract(e.plan,'$.deadline_at_ms')>? AND NOT EXISTS(SELECT 1 FROM preparation_waiters w JOIN preparations p ON p.preparation_id=w.preparation_id AND p.worker_id=w.worker_id WHERE w.episode_id=e.episode_id AND p.state<>'failed') ORDER BY COALESCE(t.turn,0),e.rowid LIMIT 256")
-        .map_err(db_error)?.query_map([now],|r|r.get(0)).map_err(db_error)?.collect::<std::result::Result<_,_>>().map_err(db_error)?;
-    for raw in queued {
+    let demand: Vec<(String, Option<String>)> = tx.prepare("SELECT e.plan,CASE WHEN e.state='dispatched' THEN e.worker_id ELSE NULL END FROM episodes e LEFT JOIN managed_records m ON m.kind='run' AND m.id=e.run_id LEFT JOIN workspace_turns t ON t.workspace_id=COALESCE(json_extract(m.registration,'$.workspace_id'),'') WHERE e.state IN ('queued','resuming','dispatched') AND json_extract(e.plan,'$.deadline_at_ms')>? AND NOT EXISTS(SELECT 1 FROM preparation_waiters w JOIN preparations p ON p.preparation_id=w.preparation_id AND p.worker_id=w.worker_id WHERE w.episode_id=e.episode_id AND p.state<>'failed') ORDER BY COALESCE(t.turn,0),e.rowid LIMIT 256")
+        .map_err(db_error)?.query_map([now],|r|Ok((r.get(0)?,r.get(1)?))).map_err(db_error)?.collect::<std::result::Result<_,_>>().map_err(db_error)?;
+    // Dispatch reserves a lease before Worker admission. A cache invalidation
+    // must retain preparation demand on that owner until cancellation/terminal
+    // state, without moving the lease or creating another execution attempt.
+    for (raw, reserved_worker) in demand {
         let plan = decode(raw)?;
         let Some(selection) = uenv_common::preparation::selection(&plan)? else {
             continue;
@@ -72,6 +75,9 @@ pub(super) fn assign(db: &mut Connection, now: u64) -> Result<()> {
                 continue;
             }
             let id = string(worker, "worker_id")?;
+            if reserved_worker.as_deref().is_some_and(|owner| owner != id) {
+                continue;
+            }
             let old: Option<(String,String,u64)> = tx.query_row("SELECT state,worker_instance,generation FROM preparations WHERE preparation_id=? AND worker_id=?",params![key,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db_error)?;
             let same = old.as_ref().is_some_and(|(_, i, _)| i == instance);
             let state = old.as_ref().filter(|_| same).map(|(s, _, _)| s.as_str());
@@ -127,7 +133,7 @@ pub(super) fn assign(db: &mut Connection, now: u64) -> Result<()> {
         WHERE EXISTS(SELECT 1 FROM workers w WHERE w.worker_id=preparations.worker_id AND json_extract(w.registration,'$.instance_id') IS NOT NULL AND json_extract(w.registration,'$.instance_id')<>preparations.worker_instance)
         AND EXISTS(SELECT 1 FROM resource_warmup_dependencies d JOIN resource_warmups r ON r.intent_id=d.intent_id WHERE d.preparation_id=preparations.preparation_id AND d.worker_id=preparations.worker_id AND r.deadline_at_ms>?)",params![now,now]).map_err(db_error)?;
     tx.execute("UPDATE preparations SET generation=generation+1,request=json_set(request,'$.generation',generation+1),state='waiting',error_code=NULL,updated_at_ms=?
-        WHERE state='failed' AND error_code IN ('IMAGE_PREPARATION_FAILED','IMAGE_INSPECTION_FAILED','COMPONENT_METADATA_UNAVAILABLE') AND updated_at_ms+1000<=?
+        WHERE state='failed' AND error_code IN ('RESOURCE_CACHE_INVALIDATED','IMAGE_PREPARATION_FAILED','IMAGE_INSPECTION_FAILED','COMPONENT_METADATA_UNAVAILABLE') AND updated_at_ms+1000<=?
         AND (error_code='RESOURCE_CACHE_INVALIDATED' OR COALESCE((SELECT failures FROM preparation_retries r WHERE r.preparation_id=preparations.preparation_id AND r.worker_id=preparations.worker_id AND r.worker_instance=preparations.worker_instance),0)<3)
         AND EXISTS(SELECT 1 FROM resource_warmup_dependencies d JOIN resource_warmups r ON r.intent_id=d.intent_id WHERE d.preparation_id=preparations.preparation_id AND d.worker_id=preparations.worker_id AND r.deadline_at_ms>?)",params![now,now,now]).map_err(db_error)?;
     // Warmup is a bounded dependency in the same queue, after queued task demand.
@@ -237,8 +243,8 @@ pub(super) fn warmup_status(db: &Connection, intent: &str) -> Result<Value> {
         return Err(ControlError::new("WARMUP_NOT_FOUND"));
     }
     let mut statement=db.prepare("SELECT p.request,CASE WHEN p.state NOT IN ('ready','failed','cancelled') AND r.deadline_at_ms<=? THEN 'cancelled'
-        WHEN p.state='failed' AND r.deadline_at_ms>? AND p.error_code IN ('IMAGE_PREPARATION_FAILED','IMAGE_INSPECTION_FAILED','COMPONENT_METADATA_UNAVAILABLE')
-        AND COALESCE((SELECT failures FROM preparation_retries t WHERE t.preparation_id=p.preparation_id AND t.worker_id=p.worker_id AND t.worker_instance=p.worker_instance),0)<3 THEN 'pending'
+        WHEN p.state='failed' AND r.deadline_at_ms>? AND p.error_code IN ('RESOURCE_CACHE_INVALIDATED','IMAGE_PREPARATION_FAILED','IMAGE_INSPECTION_FAILED','COMPONENT_METADATA_UNAVAILABLE')
+        AND (p.error_code='RESOURCE_CACHE_INVALIDATED' OR COALESCE((SELECT failures FROM preparation_retries t WHERE t.preparation_id=p.preparation_id AND t.worker_id=p.worker_id AND t.worker_instance=p.worker_instance),0)<3) THEN 'pending'
         ELSE p.state END,p.error_code FROM resource_warmup_dependencies d JOIN resource_warmups r ON r.intent_id=d.intent_id JOIN preparations p ON p.preparation_id=d.preparation_id AND p.worker_id=d.worker_id WHERE d.intent_id=? ORDER BY p.worker_id,p.preparation_id").map_err(db_error)?;
     let rows = statement
         .query_map(

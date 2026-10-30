@@ -392,7 +392,10 @@ impl PrewarmManager {
             .get(&key)
             .cloned()
             .ok_or_else(|| ControlError::new("RESOURCES_NOT_PREPARED"))?;
-        if snapshot.verify(&AtomicBool::new(false)).is_err() {
+        if let Err(error) = snapshot.verify(&AtomicBool::new(false)) {
+            // Keep the admission gate and invalidation report unchanged, but
+            // retain the fixed error code that caused verification to fail.
+            eprintln!("Preparation snapshot validation failed: {}", error.code);
             self.evict(&key);
             return Err(ControlError::new("RESOURCES_NOT_PREPARED"));
         }
