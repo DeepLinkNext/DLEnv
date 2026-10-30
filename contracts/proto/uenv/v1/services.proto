@@ -4,6 +4,7 @@ import "uenv/v1/common.proto";
 import "uenv/v1/annotations.proto";
 import "uenv/v1/execution.proto";
 import "uenv/v1/run.proto";
+import "uenv/v1/management.proto";
 
 // 本文件功能：服务接口：定义 Bridge、Server 和 Worker 之间唯一有效的 gRPC 调用路径。
 // 面向 Bridge 和 SDK 的任务入口。所有提交、查询、取消和结果读取都经过 Server。
@@ -38,9 +39,11 @@ service EpisodeService {
 }
 
 // Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
-// 请求以 x-uenv-worker-id-bin metadata 声明节点 ID，不使用通信令牌或调用方鉴权。
+// 请求以 x-uenv-worker-id-bin 声明节点 ID，并由 server.control 凭据绑定该身份。
 // 节点 ID 用于匹配注册、派发、文件和结果；不是秘密凭据。
 service ControlPlaneService {
+  // Worker 仅为自身申请预热；复用 Server 的资源准备状态与派发流程。
+  rpc WarmResources(ResourceWarmupRequest) returns (ResourceWarmupStatus);
   rpc ReportPreparation(PreparationReport) returns (Ack);
   // Worker 按原派发租约读取该计划引用的输入文件。
   rpc ReadInputFile(AttemptFileRequest) returns (stream FileChunk);

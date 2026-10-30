@@ -646,7 +646,7 @@ async fn worker_registers_without_preprovisioned_credentials() {
     .await
     .unwrap();
     let plan = fixture("execution_plan");
-    let registration = json!({"worker_id":"新节点-worker","endpoint":"http://127.0.0.1:19110","capacity":1,
+    let registration = json!({"worker_id":"新节点-worker","instance_id":"boot-1","preparation_slots":1,"endpoint":"http://127.0.0.1:19110","capacity":1,
         "capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],
         "components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],
         "resource_capacity":plan["backend"]["resources"]});
@@ -670,6 +670,25 @@ async fn worker_registers_without_preprovisioned_credentials() {
         plane.registry.snapshots().unwrap()[0]["registration"]["worker_id"],
         "新节点-worker"
     );
+    // Startup warmup shares the management preparation owner but can target
+    // only the caller. The existing multi-Worker management RPC is separate.
+    let selection = uenv_common::preparation::selection(&plan).unwrap().unwrap();
+    for (ids, expected) in [
+        (json!(["other-worker"]), Some(tonic::Code::PermissionDenied)),
+        (json!(["新节点-worker", "other-worker"]), Some(tonic::Code::PermissionDenied)),
+        (json!(["新节点-worker"]), None),
+        (json!(["新节点-worker"]), None),
+    ] {
+        let value = json!({"intent_id":"own-startup", "worker_ids":ids, "selections":[selection.clone()]});
+        let mut request = Request::new(wire::from_json("ResourceWarmupRequest", &value, &app.schema).unwrap());
+        request.metadata_mut().insert_bin("x-uenv-worker-id-bin",
+            tonic::metadata::MetadataValue::from_bytes("新节点-worker".as_bytes()));
+        let result = client.warm_resources(request).await;
+        match expected {
+            Some(code) => assert_eq!(result.unwrap_err().code(), code),
+            None => assert_eq!(result.unwrap().into_inner().intent_id.as_deref(), Some("own-startup")),
+        }
+    }
     server.abort();
 }
 

@@ -982,7 +982,7 @@ def check_roles(home, state, selected=None):
     report = {"services": "passed", "roles": roles}
     if 'worker' in roles:
         report['worker_registration'] = 'passed'
-        metadata = content(release, "components", {"config": configs["worker"], "installation_root": str(home)})
+        metadata = content(release, "platform", {"config": configs["worker"], "installation_root": str(home)})
         report["verified_worker"] = {"worker_id": configs["worker"]["worker_id"],
             "endpoint": configs["worker"]["endpoint"], "components": [item["component"] for item in metadata["components"]]}
     return report

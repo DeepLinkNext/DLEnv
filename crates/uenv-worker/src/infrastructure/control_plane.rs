@@ -21,18 +21,7 @@ impl ControlPlaneClient {
     }
     /// Startup configuration is an ordinary warmup intent, never a local queue.
     pub async fn warm_resources(&self, request: &Value) -> Result<()> {
-        let channel = uenv_common::configuration::grpc_endpoint(self.endpoint.clone())
-            .map_err(|_| ControlError::new("INVALID_SERVER_ENDPOINT"))?
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(5))
-            .connect()
-            .await
-            .map_err(|_| ControlError::new("SERVER_UNAVAILABLE"))?;
-        let mut client =
-            pb::run_management_service_client::RunManagementServiceClient::with_interceptor(
-                channel,
-                uenv_common::service_auth::Outgoing(self.endpoint.clone()),
-            );
+        let mut client = self.connect().await?;
         client
             .warm_resources(self.request(wire::from_json(
                 "ResourceWarmupRequest",

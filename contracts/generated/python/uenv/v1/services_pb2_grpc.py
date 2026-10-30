@@ -5,6 +5,7 @@ import warnings
 
 from uenv.v1 import common_pb2 as uenv_dot_v1_dot_common__pb2
 from uenv.v1 import execution_pb2 as uenv_dot_v1_dot_execution__pb2
+from uenv.v1 import management_pb2 as uenv_dot_v1_dot_management__pb2
 from uenv.v1 import run_pb2 as uenv_dot_v1_dot_run__pb2
 from uenv.v1 import services_pb2 as uenv_dot_v1_dot_services__pb2
 
@@ -724,7 +725,7 @@ class EpisodeService(object):
 
 class ControlPlaneServiceStub(object):
     """Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
-    请求以 x-uenv-worker-id-bin metadata 声明节点 ID，不使用通信令牌或调用方鉴权。
+    请求以 x-uenv-worker-id-bin 声明节点 ID，并由 server.control 凭据绑定该身份。
     节点 ID 用于匹配注册、派发、文件和结果；不是秘密凭据。
     """
 
@@ -734,6 +735,11 @@ class ControlPlaneServiceStub(object):
         Args:
             channel: A grpc.Channel.
         """
+        self.WarmResources = channel.unary_unary(
+                '/uenv.v1.ControlPlaneService/WarmResources',
+                request_serializer=uenv_dot_v1_dot_management__pb2.ResourceWarmupRequest.SerializeToString,
+                response_deserializer=uenv_dot_v1_dot_management__pb2.ResourceWarmupStatus.FromString,
+                _registered_method=True)
         self.ReportPreparation = channel.unary_unary(
                 '/uenv.v1.ControlPlaneService/ReportPreparation',
                 request_serializer=uenv_dot_v1_dot_execution__pb2.PreparationReport.SerializeToString,
@@ -793,9 +799,16 @@ class ControlPlaneServiceStub(object):
 
 class ControlPlaneServiceServicer(object):
     """Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
-    请求以 x-uenv-worker-id-bin metadata 声明节点 ID，不使用通信令牌或调用方鉴权。
+    请求以 x-uenv-worker-id-bin 声明节点 ID，并由 server.control 凭据绑定该身份。
     节点 ID 用于匹配注册、派发、文件和结果；不是秘密凭据。
     """
+
+    def WarmResources(self, request, context):
+        """Worker 仅为自身申请预热；复用 Server 的资源准备状态与派发流程。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
 
     def ReportPreparation(self, request, context):
         """Missing associated documentation comment in .proto file."""
@@ -874,6 +887,11 @@ class ControlPlaneServiceServicer(object):
 
 def add_ControlPlaneServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
+            'WarmResources': grpc.unary_unary_rpc_method_handler(
+                    servicer.WarmResources,
+                    request_deserializer=uenv_dot_v1_dot_management__pb2.ResourceWarmupRequest.FromString,
+                    response_serializer=uenv_dot_v1_dot_management__pb2.ResourceWarmupStatus.SerializeToString,
+            ),
             'ReportPreparation': grpc.unary_unary_rpc_method_handler(
                     servicer.ReportPreparation,
                     request_deserializer=uenv_dot_v1_dot_execution__pb2.PreparationReport.FromString,
@@ -939,9 +957,36 @@ def add_ControlPlaneServiceServicer_to_server(servicer, server):
  # This class is part of an EXPERIMENTAL API.
 class ControlPlaneService(object):
     """Worker 调用的 Server 控制面。Server 在这里登记 Worker、接收心跳、结果和清理确认。
-    请求以 x-uenv-worker-id-bin metadata 声明节点 ID，不使用通信令牌或调用方鉴权。
+    请求以 x-uenv-worker-id-bin 声明节点 ID，并由 server.control 凭据绑定该身份。
     节点 ID 用于匹配注册、派发、文件和结果；不是秘密凭据。
     """
+
+    @staticmethod
+    def WarmResources(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/uenv.v1.ControlPlaneService/WarmResources',
+            uenv_dot_v1_dot_management__pb2.ResourceWarmupRequest.SerializeToString,
+            uenv_dot_v1_dot_management__pb2.ResourceWarmupStatus.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
 
     @staticmethod
     def ReportPreparation(request,

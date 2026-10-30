@@ -40,6 +40,27 @@ impl ControlGrpc {
 }
 #[tonic::async_trait]
 impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
+    async fn warm_resources(
+        &self,
+        request: Request<pb::ResourceWarmupRequest>,
+    ) -> Result<Response<pb::ResourceWarmupStatus>, Status> {
+        let worker = self.0.worker_id(request.metadata())?;
+        let application = self.0.application.clone();
+        tokio::task::spawn_blocking(move || {
+            let app = crate::application::run_management::RunManagementApplication::new(
+                application.schema.clone(), application.repository.clone(),
+            );
+            let value = wire::to_json("ResourceWarmupRequest", request.get_ref(), &app.schema)
+                .map_err(status)?;
+            let result = app.warm_worker_resources(&worker, &value, SystemClock.unix_time_ms())
+                .map_err(|error| if error.code == "WORKER_IDENTITY_MISMATCH" {
+                    Status::permission_denied(error.code)
+                } else { status(error) })?;
+            application.changed.notify_one();
+            wire::from_json("ResourceWarmupStatus", &result, &app.schema)
+                .map(Response::new).map_err(status)
+        }).await.map_err(|_| Status::internal("MANAGEMENT_TASK_FAILED"))?
+    }
     async fn report_preparation(
         &self,
         request: Request<pb::PreparationReport>,
