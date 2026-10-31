@@ -77,6 +77,18 @@ impl DeploymentSettings {
             resolve(root, &mut tls.certificate);
             resolve(root, &mut tls.private_key);
         }
+        if let Some(rest) = &mut self.rest
+            && let Some(map) = &mut rest.instance_image_map
+        {
+            if let Some(path) = &mut map.catalog_path {
+                resolve(root, path);
+            }
+            if let Some(hub) = &mut map.hub
+                && let Some(path) = &mut hub.token_file
+            {
+                resolve(root, path);
+            }
+        }
     }
 
     pub fn validate_unified(&self) -> Result<(), String> {
@@ -98,6 +110,37 @@ impl DeploymentSettings {
                 && !(base.starts_with("https://") || base.starts_with("http://"))
             {
                 return Err("rest.public_base_url must be an http(s) URL".into());
+            }
+            if let Some(map) = &rest.instance_image_map
+                && map.enabled
+            {
+                if map.match_prefixes.is_empty() {
+                    return Err(
+                        "rest.instance_image_map.enabled requires non-empty match_prefixes".into(),
+                    );
+                }
+                let on_miss = map.on_miss.as_deref().unwrap_or("reject");
+                if crate::domain::instance_image_map::OnMiss::parse(on_miss).is_none() {
+                    return Err(
+                        "rest.instance_image_map.on_miss must be \"official\" or \"reject\"".into(),
+                    );
+                }
+                let hub = map.hub.as_ref();
+                let has_resolve = hub
+                    .and_then(|h| h.resolve_url.as_ref())
+                    .is_some_and(|url| !url.trim().is_empty());
+                let has_ensure = hub
+                    .and_then(|h| h.ensure_url.as_ref())
+                    .is_some_and(|url| !url.trim().is_empty())
+                    || has_resolve;
+                let has_supply = map.catalog_path.is_some() || has_resolve || has_ensure;
+                // reject needs a lookup/ensure source; official may rewrite without Hub.
+                if on_miss == "reject" && !has_supply {
+                    return Err(
+                        "rest.instance_image_map.on_miss=reject requires catalog_path or hub.resolve_url/ensure_url"
+                            .into(),
+                    );
+                }
             }
         }
         if self.scheduler.schedule_retry_interval_ms == 0 {
@@ -138,6 +181,60 @@ pub struct RestSettings {
     /// Defaults applied to gateway-shaped create requests that omit fields.
     #[serde(default)]
     pub defaults: RestDefaults,
+    /// Optional inbound image dialect → Hub digest mapping for
+    /// `instance_interaction`. Disabled unless `enabled: true`.
+    #[serde(default)]
+    pub instance_image_map: Option<InstanceImageMapSettings>,
+}
+
+/// Recognize structured external SWE Verified image names and resolve them
+/// via Hub DatasetImage (`registry_image@sha256`), or rewrite to the official
+/// image name when `on_miss` is `official`. See `domain::instance_image_map`.
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstanceImageMapSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Only refs starting with one of these prefixes are candidates; the tag
+    /// must still match `tag_pattern`. Empty prefixes mean tag-only matching
+    /// (still restricted to the SWE dialect tag).
+    #[serde(default)]
+    pub match_prefixes: Vec<String>,
+    #[serde(default)]
+    pub tag_pattern: Option<String>,
+    #[serde(default)]
+    pub official_image_template: Option<String>,
+    #[serde(default = "default_true")]
+    pub require_digest: bool,
+    /// `official` | `reject`. When structure hits but catalog/Hub miss:
+    /// rewrite to official image name, or fail create. Default `reject`.
+    #[serde(default)]
+    pub on_miss: Option<String>,
+    #[serde(default)]
+    pub hub: Option<InstanceImageMapHubSettings>,
+    /// Transitional DatasetImage catalog JSON (array or `{images:[…]}`).
+    #[serde(default)]
+    pub catalog_path: Option<std::path::PathBuf>,
+}
+
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstanceImageMapHubSettings {
+    /// Full URL to Hub `POST /api/v1/images/resolve`.
+    #[serde(default)]
+    pub resolve_url: Option<String>,
+    /// Full URL to Hub `POST /api/v1/images/ensure`. When omitted but
+    /// `resolve_url` ends with `/images/resolve`, Server derives `/images/ensure`.
+    #[serde(default)]
+    pub ensure_url: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// Optional bearer token file (Hub admin / service token).
+    #[serde(default)]
+    pub token_file: Option<std::path::PathBuf>,
+    /// Optional PEM CA for Hub HTTPS (Hub deployment CA; may differ from Server TLS CA).
+    #[serde(default)]
+    pub ca_file: Option<std::path::PathBuf>,
 }
 
 /// Defaults for gateway-shaped REST creates. Fields stay unset when the

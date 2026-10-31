@@ -1,6 +1,7 @@
 use serde_json::Value;
 use serde_json::json;
 use std::path::Path;
+use std::sync::Arc;
 use uenv_common::ports::FileStore;
 use uenv_common::storage::LocalFileStore;
 use uenv_contracts::ContractSchema;
@@ -274,6 +275,255 @@ fn late_owned_report_survives_cancel_race_and_outbox_replay() {
     let mut forged = report;
     forged["lease"]["worker_id"] = json!("forged");
     assert!(server.accept_result(&forged, &schema, now + 301).is_err());
+}
+
+#[test]
+fn late_report_heals_cancelled_episode_missing_result() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let plan = fixture("execution_plan");
+    let id = plan["episode_id"].as_str().unwrap();
+    let run = plan["run_id"].as_str().unwrap();
+    let path = temp.path().join("server.db");
+    let mut server = EpisodeRepository::open(&path, 10).unwrap();
+    server
+        .submit(&fixture("batch_request"), &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
+    let dispatch = server.dispatch(id, &worker, 1, now, 100).unwrap();
+    let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
+    assert!(ledger.claim(&dispatch, &schema, "w1", 1, now, 1).unwrap());
+    let result = json!({"run_id":run,"episode_id":id,"attempt_id":1,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":now+200,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":5}});
+    ledger.finish(&result, &schema).unwrap();
+    let report = ledger.pending_reports().unwrap().remove(0);
+    drop(server);
+    // Reproduce the observed anomaly: terminal cancel without a stored result.
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE episodes SET state='cancelled', result=NULL WHERE episode_id=?",
+            [id],
+        )
+        .unwrap();
+    }
+    let mut server = EpisodeRepository::open(&path, 10).unwrap();
+    server.accept_result(&report, &schema, now + 201).unwrap();
+    server.accept_result(&report, &schema, now + 300).unwrap();
+    let rows = server
+        .result_events(&json!({"run_id":run,"limit":10}))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["result"]["execution_status"], "cancelled");
+    assert_eq!(rows[0]["result"]["usage"], result["usage"]);
+    assert!(server.assigned("w1").unwrap().is_empty());
+}
+
+#[test]
+fn instance_open_prepare_failure_finishes_and_releases_server_reservation() {
+    use uenv_common::ports::{Clock, SystemClock};
+    use uenv_worker::application::episode_service::WorkerEpisodeService;
+    let temp = tempfile::tempdir().unwrap();
+    let schema = Arc::new(schema());
+    let instance = json!({
+        "image":"img:1", "cluster_name":"dbox", "ttl_seconds":600,
+        "user":"alice", "project":"p", "credential_ref":"credential",
+        "network_policy":"restricted", "session_timeout_ms":600000,
+        "resources":{"cpu_cores":1,"memory_bytes":1073741824,"process_limit":64,"disk_bytes":1073741824}
+    });
+    let limits = json!({"total_timeout_ms":600000,"finalize_reserve_ms":30000});
+    let now = SystemClock.unix_time_ms();
+    let plan = uenv_common::validation::seal_plan(&json!({
+        "episode_id":"instance-open-fail","run_id":"instance-run","attempt_id":1,
+        "purpose":"trajectory_collection","execution_kind":"instance_interaction",
+        "seed":0,"instance":instance,"limits":limits,"tools":[],
+        "required_capabilities":["local_instance.v1"],"internet_access":false,
+        "deadline_at_ms": now + 600_000,"scheduling_resources":instance["resources"]
+    }))
+    .unwrap();
+    let lease = uenv_server::application::lease::issue("w1", 1, now + 600_000).unwrap();
+    let dispatch = json!({"plan":plan,"lease":lease,"remaining_timeout_ms":600000,
+        "consumed_usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+    let registration = json!({
+        "worker_id":"w1","endpoint":"http://127.0.0.1:19100","capacity":1,
+        "capabilities":["local_instance.v1"],"datasets":[],"components":[],
+        "resource_capacity":instance["resources"]
+    });
+    let ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
+    // Local provider without docker config → permanent prepare failure.
+    let service = WorkerEpisodeService::new(
+        schema.clone(),
+        registration,
+        1,
+        ledger,
+        temp.path().join("files"),
+    )
+    .unwrap();
+    let result = service
+        .execute(
+            &dispatch,
+            &schema,
+            |_files| unreachable!("instance open must not reach agent execution"),
+            |_| Ok(()),
+        )
+        .unwrap()
+        .expect("prepare failure must finish");
+    assert_eq!(result["execution_status"], "failed");
+    assert_eq!(result["cleanup_status"], "completed");
+    assert_eq!(result["error"]["code"], "LOCAL_INSTANCE_DOCKER_NOT_CONFIGURED");
+    assert!(service.pending_reports().unwrap().len() == 1);
+
+    let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
+    let batch = json!({
+        "run_spec":{"schema_version":"vnext.3","run_id":"instance-run",
+            "purpose":"trajectory_collection","execution_kind":"instance_interaction",
+            "instance":instance,"limits":limits,"trajectory_retention_days":7,
+            "retry":{"max_attempts":1,"initial_backoff_ms":500,"max_backoff_ms":5000}},
+        "batch_id":"instance-batch","episodes":[{"episode_id":"instance-open-fail",
+            "request_id":"instance-request","batch_id":"instance-batch","sample_index":0,"seed":0}]
+    });
+    server
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let worker = json!({"worker_id":"w1","endpoint":"http://127.0.0.1:19100",
+        "capacity":1,"capabilities":["local_instance.v1"],"datasets":[],"components":[],
+        "resource_capacity":instance["resources"]});
+    server.register_worker(&worker).unwrap();
+    let report = service.pending_reports().unwrap().remove(0);
+    {
+        let db = rusqlite::Connection::open(temp.path().join("server.db")).unwrap();
+        db.execute(
+            "INSERT INTO dispatches(episode_id,attempt_id,worker_id,payload) VALUES(?,?,?,?)",
+            rusqlite::params!["instance-open-fail", 1i64, "w1", dispatch.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE episodes SET state='dispatched', lease=?, worker_id=? WHERE episode_id=?",
+            rusqlite::params![lease.to_string(), "w1", "instance-open-fail"],
+        )
+        .unwrap();
+    }
+    server.accept_result(&report, &schema, now + 20).unwrap();
+    let released: Option<u64> = {
+        let db = rusqlite::Connection::open(temp.path().join("server.db")).unwrap();
+        db.query_row(
+            "SELECT released_at_ms FROM dispatches WHERE episode_id=?",
+            ["instance-open-fail"],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert!(released.is_some(), "prepare failure must release capacity");
+    assert!(
+        service
+            .heartbeat()
+            .unwrap()["available_slots"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+}
+
+#[test]
+fn instance_restart_without_handle_completes_cleanup_and_releases_capacity() {
+    use uenv_worker::application::recovery::recover_interrupted;
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let instance = json!({
+        "image":"img:1", "cluster_name":"dbox", "ttl_seconds":600,
+        "user":"alice", "project":"p", "credential_ref":"credential",
+        "network_policy":"restricted", "session_timeout_ms":600000,
+        "resources":{"cpu_cores":1,"memory_bytes":1073741824,"process_limit":64,"disk_bytes":1073741824}
+    });
+    let limits = json!({"total_timeout_ms":600000,"finalize_reserve_ms":30000});
+    let plan = uenv_common::validation::seal_plan(&json!({
+        "episode_id":"instance-restart","run_id":"instance-run","attempt_id":1,
+        "purpose":"trajectory_collection","execution_kind":"instance_interaction",
+        "seed":0,"instance":instance,"limits":limits,"tools":[],
+        "required_capabilities":["local_instance.v1"],"internet_access":false,
+        "deadline_at_ms":1_600_000,"scheduling_resources":instance["resources"]
+    }))
+    .unwrap();
+    let now = 1_599_000u64;
+    let lease = uenv_server::application::lease::issue("w1", 1, now + 1000).unwrap();
+    let dispatch = json!({"plan":plan,"lease":lease,"remaining_timeout_ms":1000,
+        "consumed_usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+    let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
+    assert!(ledger.claim(&dispatch, &schema, "w1", 1, now, 1).unwrap());
+    // No durable handle: restart must not leave pending cleanup that wedges slots.
+    let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
+    assert_eq!(
+        recover_interrupted(
+            &mut ledger,
+            &schema,
+            &mut files,
+            &uenv_worker::application::recovery::spool_directory(&temp.path().join("files"))
+                .unwrap(),
+            now + 10,
+            &std::collections::BTreeSet::new(),
+            |_| Ok(()),
+        )
+        .unwrap(),
+        1
+    );
+    let report = ledger.pending_reports().unwrap().remove(0);
+    assert_eq!(report["result"]["cleanup_status"], "completed");
+    assert_eq!(report["result"]["error"]["code"], "WORKER_RESTART");
+    assert!(ledger.instance_orphan_retries().unwrap().is_empty());
+    // completed cleanup is what Server accept_result uses to release capacity;
+    // the abort/close paths already cover that release contract end-to-end.
+}
+
+#[test]
+fn instance_restart_with_handle_keeps_pending_orphan_for_retry() {
+    use uenv_worker::application::recovery::recover_interrupted;
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let instance = json!({
+        "image":"img:1", "cluster_name":"dbox", "ttl_seconds":600,
+        "user":"alice", "project":"p", "credential_ref":"credential",
+        "network_policy":"restricted", "session_timeout_ms":600000,
+        "resources":{"cpu_cores":1,"memory_bytes":1073741824,"process_limit":64,"disk_bytes":1073741824}
+    });
+    let limits = json!({"total_timeout_ms":600000,"finalize_reserve_ms":30000});
+    let plan = uenv_common::validation::seal_plan(&json!({
+        "episode_id":"instance-orphan","run_id":"instance-run","attempt_id":1,
+        "purpose":"trajectory_collection","execution_kind":"instance_interaction",
+        "seed":0,"instance":instance,"limits":limits,"tools":[],
+        "required_capabilities":["local_instance.v1"],"internet_access":false,
+        "deadline_at_ms":1_600_000,"scheduling_resources":instance["resources"]
+    }))
+    .unwrap();
+    let now = 1_599_000u64;
+    let lease = uenv_server::application::lease::issue("w1", 1, now + 1000).unwrap();
+    let dispatch = json!({"plan":plan,"lease":lease,"remaining_timeout_ms":1000,
+        "consumed_usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
+    let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
+    assert!(ledger.claim(&dispatch, &schema, "w1", 1, now, 1).unwrap());
+    let handle = json!({"env_id":"env-1","url":"docker://abc123","container_id":"abc123","provider":"local_docker"});
+    ledger
+        .save_instance_state("instance-orphan", 1, "ready", Some(&handle), now)
+        .unwrap();
+    let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
+    assert_eq!(
+        recover_interrupted(
+            &mut ledger,
+            &schema,
+            &mut files,
+            &uenv_worker::application::recovery::spool_directory(&temp.path().join("files"))
+                .unwrap(),
+            now + 10,
+            &std::collections::BTreeSet::new(),
+            |_| Ok(()),
+        )
+        .unwrap(),
+        1
+    );
+    let report = ledger.pending_reports().unwrap().remove(0);
+    assert_eq!(report["result"]["cleanup_status"], "pending");
+    let retries = ledger.instance_orphan_retries().unwrap();
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0].1, handle);
 }
 
 #[test]

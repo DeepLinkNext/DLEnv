@@ -195,6 +195,84 @@ impl Registry {
             image_import_slots: Arc::new(Semaphore::new(16)),
         })
     }
+    /// Read-only DatasetImage lookup. Accepts pinned `repo@sha256:…` or floating
+    /// `repo:tag`. Floating refs prefer: exact pin after inspect when possible is
+    /// done by `ensure_image`; resolve uses exact key, else unique same-repo row.
+    pub async fn resolve_image(&self, request: &Value) -> Result<Value> {
+        let image = request
+            .get("image")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid("IMAGE_REQUIRED"))?;
+        let platform = request
+            .get("platform")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("linux/amd64");
+        if let Some(hit) = self.match_stored_image(image, platform).await? {
+            return Ok(hit);
+        }
+        Err(HubError::NotFound {
+            kind: "image",
+            id: format!("{image}@{platform}"),
+        })
+    }
+
+    /// Highest-confidence Hub hit for a pinned or floating image ref.
+    async fn match_stored_image(&self, image_ref: &str, platform: &str) -> Result<Option<Value>> {
+        if crate::infrastructure::images::is_pinned(image_ref) {
+            return repository::image(&self.pool, image_ref, platform).await;
+        }
+        let repository = crate::infrastructure::images::repository_name(image_ref)?;
+        let rows = repository::images_for_repository(&self.pool, repository, platform).await?;
+        match rows.len() {
+            0 => Ok(None),
+            1 => Ok(rows.into_iter().next()),
+            _ => {
+                // Multiple digests for one repo: only exact pin is safe on resolve.
+                Ok(None)
+            }
+        }
+    }
+
+    /// Pin floating tags if needed, reuse Hub inventory when possible, else import.
+    pub async fn ensure_image(
+        &self,
+        request: &Value,
+        config: &crate::config::ImagesConfig,
+    ) -> Result<Value> {
+        contract("HubImageEnsure", request)?;
+        crate::infrastructure::images::validate_config(config)?;
+        let image_ref = request["ref"].as_str().unwrap().trim();
+        let platform = request
+            .get("platform")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(config.platform.as_str());
+        if platform != config.platform {
+            return Err(invalid("IMAGE_PLATFORM_MISMATCH"));
+        }
+        // Prefer already-stored unique same-repo mapping before network pin.
+        if let Some(hit) = self.match_stored_image(image_ref, platform).await? {
+            return Ok(hit);
+        }
+        let pinned = crate::infrastructure::images::pin_reference(config, image_ref).await?;
+        if let Some(hit) = repository::image(&self.pool, &pinned, platform).await? {
+            return Ok(hit);
+        }
+        let mut import = json!({"image": pinned});
+        if let Some(storage) = request.get("storage") {
+            import
+                .as_object_mut()
+                .unwrap()
+                .insert("storage".to_owned(), storage.clone());
+        }
+        self.import_image(&import, config).await
+    }
+
     pub async fn import_image(
         &self,
         request: &Value,

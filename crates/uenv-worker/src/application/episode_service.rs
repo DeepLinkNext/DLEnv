@@ -406,22 +406,51 @@ impl WorkerEpisodeService {
                     return Ok(None);
                 }
                 Err(error) => {
-                    // Keep the attempt open so Server can still pull/report
-                    // InstanceState(error) under the active lease. CloseInstance
-                    // finishes the episode; do not fake a successful terminal.
+                    // Open never created a session. Leaving the claim open for a
+                    // later CloseInstance wedges Worker capacity until deadline
+                    // whenever the client abandons a permanent prepare failure
+                    // (e.g. LOCAL_INSTANCE_IMAGE_PULL_FAILED). Finish as failed
+                    // with completed cleanup so Server releases the reservation;
+                    // InstanceState(error) is still reported before the result.
                     let now = SystemClock.unix_time_ms();
                     let error_code = error.code.clone();
-                    self.ledger
+                    let result = serde_json::json!({
+                        "run_id": plan["run_id"],
+                        "episode_id": episode_id,
+                        "attempt_id": attempt_id,
+                        "execution_kind": "instance_interaction",
+                        "execution_status": "failed",
+                        "final_answer": [],
+                        "termination_reason": "environment_truncated",
+                        "cleanup_status": "completed",
+                        "finished_at_ms": now,
+                        "usage": {
+                            "generation_count": 0,
+                            "tool_call_count": 0,
+                            "output_token_count": 0
+                        },
+                        "error": {
+                            "code": error_code,
+                            "phase": "prepare",
+                            "message": error_code,
+                            "retryable": false
+                        }
+                    });
+                    let mut ledger = self
+                        .ledger
                         .lock()
-                        .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-                        .save_instance_state(
-                            &episode_id,
-                            attempt_id,
-                            "error",
-                            Some(&serde_json::json!({"error": error_code})),
-                            now,
-                        )?;
-                    return Ok(None);
+                        .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
+                    ledger.save_instance_state(
+                        &episode_id,
+                        attempt_id,
+                        "error",
+                        Some(&serde_json::json!({"error": error_code})),
+                        now,
+                    )?;
+                    ledger.finish(&result, schema)?;
+                    drop(ledger);
+                    self.after_finish(&result);
+                    return Ok(Some(result));
                 }
             }
         }

@@ -1840,14 +1840,21 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         if lease.map(decode).transpose()?.as_ref() != Some(&report["lease"]) {
             return Err(ControlError::new("STALE_RESULT_LEASE"));
         }
+        let previous_value = previous
+            .as_ref()
+            .map(|raw| decode(raw.clone()))
+            .transpose()?;
+        // Deadline/cancel can close the episode before Worker finishes. The same
+        // lease may still deliver cleanup (and heal a terminal row that never
+        // received a result). Do not reopen or emit a second notification when a
+        // terminal result is already published.
         let server_closed = matches!(state.as_str(), "timeout" | "cancelled")
-            && previous
-                .as_ref()
-                .map(|raw| decode(raw.clone()))
-                .transpose()?
-                .is_some_and(|v| v["error"]["code"] == "WORKER_RESULT_TIMEOUT");
-        if let Some(previous) = previous.filter(|_| !server_closed) {
-            return if uenv_contracts::same_json(&decode(previous)?, result)? {
+            && previous_value.as_ref().is_none_or(|value| {
+                value["error"]["code"] == "WORKER_RESULT_TIMEOUT"
+                    || value["cleanup_status"] == "pending"
+            });
+        if let Some(previous) = previous_value.as_ref().filter(|_| !server_closed) {
+            return if uenv_contracts::same_json(previous, result)? {
                 Ok(())
             } else {
                 Err(ControlError::new("RESULT_ALREADY_ACCEPTED"))
@@ -1886,6 +1893,32 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         // Late reports supply real usage, evidence and cleanup, but cannot reopen
         // a terminal episode or publish a second terminal notification.
         if server_closed {
+            if previous_value.is_none() {
+                let mut terminal = result.clone();
+                if state == "cancelled" {
+                    terminal["execution_status"] = json!("cancelled");
+                }
+                let encoded = encode(&terminal)?;
+                tx.execute(
+                    "UPDATE episodes SET result=? WHERE episode_id=? AND result IS NULL",
+                    params![encoded, episode_id],
+                )
+                .map_err(db_error)?;
+                let notified: i64 = tx
+                    .query_row(
+                        "SELECT count(*) FROM notifications WHERE episode_id=?",
+                        [episode_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_error)?;
+                if notified == 0 {
+                    tx.execute(
+                        "INSERT INTO notifications(episode_id,payload) VALUES(?,?)",
+                        params![episode_id, encoded],
+                    )
+                    .map_err(db_error)?;
+                }
+            }
             return tx.commit().map_err(db_error);
         }
         record_memory_sample(&tx, &plan, result, now, invalid_telemetry)?;

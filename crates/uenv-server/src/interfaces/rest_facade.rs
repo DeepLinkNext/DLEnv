@@ -121,13 +121,21 @@ type RestResult<T> = Result<T, RestError>;
 
 fn control_error(error: ControlError) -> RestError {
     let code = error.code;
-    let status = if code == "EPISODE_NOT_FOUND" || code.ends_with("_NOT_FOUND") {
+    let status = if code == "INSTANCE_IMAGE_MAPPING_NOT_FOUND" {
+        // Must precede the generic *_NOT_FOUND branch (mapping miss is a client
+        // content error, not a missing resource).
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else if code == "EPISODE_NOT_FOUND" || code.ends_with("_NOT_FOUND") {
         StatusCode::NOT_FOUND
     } else if code == "RUN_ACCESS_DENIED" {
         StatusCode::FORBIDDEN
     } else if code == "RUN_OWNER_CONFLICT" {
         StatusCode::CONFLICT
     } else if code == "SUBMISSION_CAPACITY" {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if code == "INSTANCE_IMAGE_MAPPING_UNAVAILABLE"
+        || code == "INSTANCE_IMAGE_MAP_CATALOG_UNAVAILABLE"
+    {
         StatusCode::SERVICE_UNAVAILABLE
     } else if code.starts_with("DATABASE_") {
         StatusCode::INTERNAL_SERVER_ERROR
