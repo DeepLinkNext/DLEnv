@@ -489,10 +489,22 @@ async fn get_env(
     })
     .await
     .map_err(|_| RestError::new(StatusCode::INTERNAL_SERVER_ERROR, "STATE_TASK_FAILED"))??;
+    // UEnv is the ubox/provider backend behind env-gateway. The gateway provider
+    // client requires `{ok, env}` on GET (error text: "ubox get response missing
+    // env"); create already uses the same envelope. The sandbox guide's flat GET
+    // body is what gateway exposes to end clients, not the provider wire shape.
     match resolve_state(&state.application, &env_id, &caller).await? {
         Resolved::Pending => Ok(axum::Json(json!({
             "ok": true,
-            "env": env_body(&state, &env_id, Some(&context.run_id), Some(&context.run_spec), "pending", None, None),
+            "env": env_body(
+                &state,
+                &env_id,
+                Some(&context.run_id),
+                Some(&context.run_spec),
+                "pending",
+                None,
+                None,
+            ),
         }))
         .into_response()),
         Resolved::Live { dispatch, state: live } => {

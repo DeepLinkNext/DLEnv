@@ -156,7 +156,11 @@ async fn rest_facade_enforces_auth_ownership_and_pending_semantics() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert_eq!(body(response).await["env"]["status"], "pending");
+    // GET matches create / ubox provider: `{ok, env}` with status under env.
+    let got = body(response).await;
+    assert_eq!(got["ok"], true);
+    assert_eq!(got["env"]["status"], "pending");
+    assert_eq!(got["env"]["env_id"], env_id);
     let response = http
         .get(format!("{}/envs/{env_id}", harness.base))
         .bearer_auth(OTHER_TOKEN)
