@@ -121,13 +121,21 @@ type RestResult<T> = Result<T, RestError>;
 
 fn control_error(error: ControlError) -> RestError {
     let code = error.code;
-    let status = if code == "EPISODE_NOT_FOUND" || code.ends_with("_NOT_FOUND") {
+    let status = if code == "INSTANCE_IMAGE_MAPPING_NOT_FOUND" {
+        // Must precede the generic *_NOT_FOUND branch (mapping miss is a client
+        // content error, not a missing resource).
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else if code == "EPISODE_NOT_FOUND" || code.ends_with("_NOT_FOUND") {
         StatusCode::NOT_FOUND
     } else if code == "RUN_ACCESS_DENIED" {
         StatusCode::FORBIDDEN
     } else if code == "RUN_OWNER_CONFLICT" {
         StatusCode::CONFLICT
     } else if code == "SUBMISSION_CAPACITY" {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else if code == "INSTANCE_IMAGE_MAPPING_UNAVAILABLE"
+        || code == "INSTANCE_IMAGE_MAP_CATALOG_UNAVAILABLE"
+    {
         StatusCode::SERVICE_UNAVAILABLE
     } else if code.starts_with("DATABASE_") {
         StatusCode::INTERNAL_SERVER_ERROR
@@ -489,10 +497,22 @@ async fn get_env(
     })
     .await
     .map_err(|_| RestError::new(StatusCode::INTERNAL_SERVER_ERROR, "STATE_TASK_FAILED"))??;
+    // UEnv is the ubox/provider backend behind env-gateway. The gateway provider
+    // client requires `{ok, env}` on GET (error text: "ubox get response missing
+    // env"); create already uses the same envelope. The sandbox guide's flat GET
+    // body is what gateway exposes to end clients, not the provider wire shape.
     match resolve_state(&state.application, &env_id, &caller).await? {
         Resolved::Pending => Ok(axum::Json(json!({
             "ok": true,
-            "env": env_body(&state, &env_id, Some(&context.run_id), Some(&context.run_spec), "pending", None, None),
+            "env": env_body(
+                &state,
+                &env_id,
+                Some(&context.run_id),
+                Some(&context.run_spec),
+                "pending",
+                None,
+                None,
+            ),
         }))
         .into_response()),
         Resolved::Live { dispatch, state: live } => {

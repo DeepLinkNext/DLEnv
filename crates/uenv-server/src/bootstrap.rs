@@ -149,6 +149,68 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let installed = InstalledCatalog::default();
     let (schema, catalog) = installed.resolve()?;
     let datasets = installed.dataset_catalog(&schema, &catalog)?;
+    let instance_image_map = match config
+        .rest
+        .as_ref()
+        .and_then(|rest| rest.instance_image_map.clone())
+    {
+        Some(settings) if settings.enabled => {
+            let on_miss = crate::domain::instance_image_map::OnMiss::parse(
+                settings.on_miss.as_deref().unwrap_or("reject"),
+            )
+            .ok_or("rest.instance_image_map.on_miss must be \"official\" or \"reject\"")?;
+            let mut map = crate::domain::instance_image_map::InstanceImageMapConfig {
+                enabled: true,
+                match_prefixes: settings.match_prefixes,
+                tag_pattern: settings
+                    .tag_pattern
+                    .unwrap_or_else(|| {
+                        crate::domain::instance_image_map::DEFAULT_TAG_PATTERN.to_owned()
+                    }),
+                official_image_template: settings.official_image_template.unwrap_or_else(|| {
+                    "swebench/sweb.eval.x86_64.{left}_1776_{right}:latest".to_owned()
+                }),
+                require_digest: settings.require_digest,
+                on_miss,
+                hub_resolve_url: None,
+                hub_ensure_url: None,
+                hub_platform: "linux/amd64".to_owned(),
+                hub_bearer_token: None,
+                hub_ca_pem: None,
+                catalog_path: settings.catalog_path,
+            };
+            if let Some(hub) = settings.hub {
+                map.hub_resolve_url = hub.resolve_url.clone();
+                map.hub_ensure_url = hub.ensure_url.or_else(|| {
+                    hub.resolve_url.as_ref().and_then(|resolve| {
+                        resolve
+                            .strip_suffix("/images/resolve")
+                            .map(|base| format!("{base}/images/ensure"))
+                    })
+                });
+                if let Some(platform) = hub.platform {
+                    map.hub_platform = platform;
+                }
+                if let Some(token_file) = hub.token_file {
+                    map.hub_bearer_token = Some(
+                        std::fs::read_to_string(&token_file)
+                            .map_err(|error| {
+                                format!("instance_image_map hub.token_file: {error}")
+                            })?
+                            .trim()
+                            .to_owned(),
+                    );
+                }
+                if let Some(ca_file) = hub.ca_file {
+                    map.hub_ca_pem = Some(std::fs::read(&ca_file).map_err(|error| {
+                        format!("instance_image_map hub.ca_file: {error}")
+                    })?);
+                }
+            }
+            Some(crate::domain::instance_image_map::InstanceImageMapper::from_config(map)?)
+        }
+        _ => None,
+    };
     let app = Arc::new(
         EpisodeApplication::new(
             Arc::new(schema),
@@ -159,7 +221,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             config.files,
         )?
         .with_metadata(config.metadata.clone())
-        .with_model_services(config.model_services.clone())?,
+        .with_model_services(config.model_services.clone())?
+        .with_instance_image_map(instance_image_map),
     );
     let control = Arc::new(ControlPlane::new(
         app.clone(),

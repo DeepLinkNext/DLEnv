@@ -319,6 +319,37 @@ pub async fn image(pool: &SqlitePool, image: &str, platform: &str) -> Result<Opt
     body.map(|text| serde_json::from_str(&text).map_err(Into::into))
         .transpose()
 }
+
+/// Bodies whose `image` key is `repository@sha256:…` for the platform.
+pub async fn images_for_repository(
+    pool: &SqlitePool,
+    repository: &str,
+    platform: &str,
+) -> Result<Vec<Value>> {
+    let prefix = format!("{repository}@sha256:");
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT body FROM unified_registry_images WHERE platform=? AND reclaimed=0 AND image LIKE ? ESCAPE '\\'",
+    )
+    .bind(platform)
+    .bind(format!(
+        "{}%",
+        prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    ))
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for text in rows {
+        let body: Value = serde_json::from_str(&text)?;
+        if body
+            .get("image")
+            .and_then(Value::as_str)
+            .is_some_and(|image| image.starts_with(&prefix))
+        {
+            out.push(body);
+        }
+    }
+    Ok(out)
+}
 pub async fn store_image(
     pool: &SqlitePool,
     reference: &str,

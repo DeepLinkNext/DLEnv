@@ -39,6 +39,73 @@ pub fn reference(config: &ImagesConfig, image: &str) -> Result<String> {
         digest
     ))
 }
+
+/// Digest-pinned HubImageImport / DatasetImage identity.
+pub fn is_pinned(image: &str) -> bool {
+    image
+        .rsplit_once("@sha256:")
+        .is_some_and(|(name, hash)| {
+            !name.is_empty()
+                && hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+/// Repository portion of `repo@sha256:…` or `repo:tag` (no digest/tag suffix).
+pub fn repository_name(image: &str) -> Result<&str> {
+    let image = image.trim();
+    if image.is_empty() {
+        return Err(invalid("IMAGE_REQUIRED"));
+    }
+    if let Some((repo, _)) = image.rsplit_once("@sha256:") {
+        if repo.is_empty() {
+            return Err(invalid("IMAGE_REQUIRED"));
+        }
+        return Ok(repo);
+    }
+    if let Some((repo, tag)) = image.rsplit_once(':') {
+        if repo.is_empty() || tag.is_empty() || tag.contains('/') {
+            return Err(invalid("IMAGE_REF_INVALID"));
+        }
+        return Ok(repo);
+    }
+    Err(invalid("IMAGE_REF_INVALID"))
+}
+
+/// Resolve a floating `repo:tag` (or already-pinned ref) to `repo@sha256:…`.
+pub async fn pin_reference(config: &ImagesConfig, image_ref: &str) -> Result<String> {
+    validate_config(config)?;
+    let image_ref = image_ref.trim();
+    if is_pinned(image_ref) {
+        return Ok(image_ref.to_owned());
+    }
+    let repository = repository_name(image_ref)?;
+    let (os, arch) = config
+        .platform
+        .split_once('/')
+        .ok_or_else(|| invalid("IMAGE_PLATFORM_REQUIRES_LINUX_AMD64_OR_ARM64"))?;
+    let raw = command(
+        &[
+            "--override-os",
+            os,
+            "--override-arch",
+            arch,
+            "inspect",
+            &format!("docker://{image_ref}"),
+        ],
+        120,
+    )
+    .await?;
+    let value: Value = serde_json::from_slice(&raw).map_err(|e| invalid(e.to_string()))?;
+    let digest = value
+        .get("Digest")
+        .and_then(Value::as_str)
+        .filter(|d| d.starts_with("sha256:") && d.len() == 71)
+        .ok_or_else(|| invalid("IMAGE_DIGEST_UNAVAILABLE"))?;
+    Ok(format!("{repository}@{digest}"))
+}
 async fn bounded(mut reader: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     (&mut reader)

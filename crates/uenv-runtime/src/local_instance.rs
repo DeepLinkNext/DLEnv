@@ -92,6 +92,31 @@ impl LocalDockerClient {
     }
 
     fn ensure_image(&self, image: &str, timeout_ms: u64) -> Result<()> {
+        // Digest-pinned refs reuse the shared immutable preparation path on
+        // Linux Workers. Floating tags keep the lightweight instance-only pull.
+        #[cfg(target_os = "linux")]
+        if image.contains("@sha256:") {
+            let engine = crate::backends::Engine::Docker {
+                executable: self.config.executable.clone(),
+                socket: self.config.socket.clone(),
+                // Isolation is unused by image pull; placeholders satisfy Engine.
+                isolation: crate::backends::HostIsolation {
+                    bubblewrap: PathBuf::from("/bin/true"),
+                    cgroup_parent: PathBuf::from("/sys/fs/cgroup"),
+                },
+            };
+            let started = Instant::now();
+            let remaining = || -> Result<u64> {
+                let used = started.elapsed().as_millis() as u64;
+                if used >= timeout_ms {
+                    return Err(ControlError::new("LOCAL_INSTANCE_IMAGE_PULL_FAILED"));
+                }
+                Ok((timeout_ms - used).max(1))
+            };
+            crate::images::prepare(&engine, image, None, remaining)
+                .map_err(|_| ControlError::new("LOCAL_INSTANCE_IMAGE_PULL_FAILED"))?;
+            return Ok(());
+        }
         let inspect = run_command_allow_failure(
             self.docker_command()
                 .args(["image", "inspect", "--format", "{{.Id}}", image]),

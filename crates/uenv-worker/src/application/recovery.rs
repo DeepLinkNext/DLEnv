@@ -33,17 +33,33 @@ pub fn recover_interrupted(
         let selected_schema = ledger.execution_schema(&dispatch["plan"], schema)?;
         let schema = &selected_schema;
         if dispatch["plan"]["execution_kind"] == "instance_interaction" {
+            // Preserve any durable handle before overwriting session state.
+            // Orphan retries require a handle; pending cleanup without one can
+            // never complete and permanently occupies Server capacity.
             let plan = &dispatch["plan"];
-            ledger.record_instance_orphan(
-                plan["episode_id"].as_str().unwrap_or_default(),
-                plan["attempt_id"].as_u64().unwrap_or(0),
-                None,
-                now,
-            )?;
+            let episode_id = plan["episode_id"].as_str().unwrap_or_default();
+            let attempt_id = plan["attempt_id"].as_u64().unwrap_or(0);
+            let saved_handle = ledger.instance_state(episode_id, attempt_id)?.and_then(
+                |state| match &state["handle"] {
+                    Value::Null | Value::Bool(_) => None,
+                    handle if handle.get("error").is_some() => None,
+                    handle => Some(handle.clone()),
+                },
+            );
+            let cleanup_status = if let Some(handle) = saved_handle.as_ref() {
+                ledger.record_instance_orphan(episode_id, attempt_id, Some(handle), now)?;
+                "pending"
+            } else {
+                "completed"
+            };
             ledger.save_instance_state(
-                plan["episode_id"].as_str().unwrap_or_default(),
-                plan["attempt_id"].as_u64().unwrap_or(0),
-                "unknown",
+                episode_id,
+                attempt_id,
+                if cleanup_status == "completed" {
+                    "closed"
+                } else {
+                    "unknown"
+                },
                 None,
                 now,
             )?;
@@ -51,7 +67,7 @@ pub fn recover_interrupted(
                 "run_id": plan["run_id"], "episode_id": plan["episode_id"],
                 "attempt_id": plan["attempt_id"], "execution_kind":"instance_interaction",
                 "execution_status":"failed", "final_answer":[],
-                "termination_reason":"environment_truncated", "cleanup_status":"pending",
+                "termination_reason":"environment_truncated", "cleanup_status":cleanup_status,
                 "finished_at_ms":now,
                 "usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0},
                 "error":{"code":"WORKER_RESTART","phase":"cleanup","message":"WORKER_RESTART","retryable":false}

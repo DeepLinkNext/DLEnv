@@ -25,6 +25,14 @@ struct PreparationJob {
     stop: Arc<AtomicBool>,
     deadline: Arc<AtomicU64>,
 }
+
+fn permanent_result_reject(error: &ControlError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "INVALID_EPISODE_STATE" | "STALE_RESULT_LEASE" | "RESULT_ALREADY_ACCEPTED"
+    )
+}
+
 #[derive(Clone)]
 pub struct WorkerCoordinator {
     service: Arc<WorkerEpisodeService>,
@@ -333,12 +341,27 @@ impl WorkerCoordinator {
             })
             .buffer_unordered(4);
         while let Some((report, outcome)) = deliveries.next().await {
-            if let Err(error) = outcome {
-                eprintln!(
-                    "Result report deferred for {} attempt {}: {}",
-                    report["result"]["episode_id"], report["result"]["attempt_id"], error
-                );
-                first_error.get_or_insert(error);
+            match outcome {
+                Ok(()) => {}
+                Err(error) if permanent_result_reject(&error) => {
+                    // Server already closed this attempt (cancel/timeout race or
+                    // foreign lease). Keep retrying only for transport/transient
+                    // failures; otherwise the outbox wedges Worker forever.
+                    eprintln!(
+                        "Result report discarded for {} attempt {}: {}",
+                        report["result"]["episode_id"], report["result"]["attempt_id"], error
+                    );
+                    if let Err(ack_error) = self.service.acknowledge(&report) {
+                        first_error.get_or_insert(ack_error);
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "Result report deferred for {} attempt {}: {}",
+                        report["result"]["episode_id"], report["result"]["attempt_id"], error
+                    );
+                    first_error.get_or_insert(error);
+                }
             }
         }
         first_error.map_or(Ok(()), Err)
@@ -502,6 +525,7 @@ impl WorkerCoordinator {
                             Value::String(code) => json!(code),
                             Value::Object(object) => object
                                 .get("code")
+                                .or_else(|| object.get("error"))
                                 .cloned()
                                 .unwrap_or_else(|| json!("INSTANCE_ERROR")),
                             _ => json!("INSTANCE_ERROR"),
