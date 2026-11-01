@@ -651,11 +651,21 @@ impl EpisodeApplication {
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
             .report_instance_operation(worker_id, value, now)
     }
-    pub fn instance_state_projection(&self, episode_id: &str, attempt_id: u64) -> Result<Option<Value>> {
-        self.repository
+    /// State reported for the authorized dispatch. Until its first report,
+    /// the Server knows only that this attempt is pending, not ready.
+    /// Both public transports use this projection instead of racing the
+    /// Worker's private session record while it is being opened.
+    pub fn instance_state_projection(&self, episode_id: &str, attempt_id: u64) -> Result<Value> {
+        use uenv_common::ports::{Clock, SystemClock};
+        let state = self.repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .instance_state_projection(episode_id, attempt_id)
+            .instance_state_projection(episode_id, attempt_id)?;
+        Ok(state.unwrap_or_else(|| serde_json::json!({
+            "episode_id": episode_id,
+            "state": "pending",
+            "updated_at_ms": SystemClock.unix_time_ms(),
+        })))
     }
     pub fn instance_operation_projection(&self, episode_id: &str, attempt_id: u64, operation_id: &str) -> Result<Option<Value>> {
         self.repository

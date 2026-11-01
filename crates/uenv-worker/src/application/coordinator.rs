@@ -241,8 +241,20 @@ impl WorkerCoordinator {
             && !self.service.has_pending_cleanup()?)
     }
 
+    /// Public projection; the service's session handle is private backend
+    /// state required by exec/close and must never cross the RPC boundary.
     pub fn instance_state(&self, episode_id: &str, attempt_id: u64) -> Result<Option<Value>> {
-        self.service.instance_state(episode_id, attempt_id)
+        Ok(self.service.instance_state(episode_id, attempt_id)?.map(|session| {
+            let mut state = json!({
+                "episode_id": episode_id,
+                "state": session["state"],
+                "updated_at_ms": session["updated_at_ms"],
+            });
+            if let Some(error) = session.get("error") {
+                state["error"] = error.clone();
+            }
+            state
+        }))
     }
 
     pub fn instance_operation(

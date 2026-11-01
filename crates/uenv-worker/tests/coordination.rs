@@ -420,3 +420,35 @@ async fn slow_outbox_delivery_is_bounded_without_duplicate_or_lost_acknowledgmen
     assert!(service.pending_reports().unwrap().is_empty());
     assert_eq!(server.calls.lock().unwrap().len(), 9);
 }
+
+#[tokio::test]
+async fn instance_state_rpc_projects_private_sessions_and_validates_the_contract() {
+    use uenv_contracts::{protocol as pb, wire};
+    use pb::worker_service_server::WorkerService;
+    use uenv_worker::interfaces::worker_grpc::WorkerGrpc;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, coordinator, _, _) = setup(tmp.path());
+    let schema = Arc::new(contract_schema());
+    let rpc = WorkerGrpc::new(Arc::new(coordinator), schema.clone());
+    let ledger = WorkerLedger::open(&tmp.path().join("worker.db")).unwrap();
+    let query = |attempt| tonic::Request::new(pb::InstanceRequest {
+        episode_id: Some("instance-a".into()), attempt_id: Some(attempt),
+    });
+    assert_eq!(rpc.get_instance_state(query(1)).await.unwrap_err().code(), tonic::Code::NotFound);
+    for state in ["pending", "ready", "closing", "closed", "error"] {
+        let handle = if state == "error" { json!({"error":"OPEN_FAILED"}) }
+            else { json!({"backend_session":"private-session", "private_data":"not-public"}) };
+        ledger.save_instance_state("instance-a", 1, state, Some(&handle), 123).unwrap();
+        let value = wire::to_json("InstanceState", &rpc.get_instance_state(query(1)).await.unwrap().into_inner(), &schema).unwrap();
+        assert_eq!(value["episode_id"], "instance-a");
+        assert_eq!(value["state"], state);
+        assert_eq!(value["updated_at_ms"], 123);
+        assert!(value.get("handle").is_none());
+        assert!(!value.to_string().contains("private-session"));
+        if state == "error" { assert_eq!(value["error"], "OPEN_FAILED"); }
+        else { assert!(value.get("error").is_none()); }
+        assert_eq!(rpc.get_instance_state(query(2)).await.unwrap_err().code(), tonic::Code::NotFound);
+    }
+    ledger.save_instance_state("instance-a", 1, "invalid-state", None, 124).unwrap();
+    assert_eq!(rpc.get_instance_state(query(1)).await.unwrap_err().message(), "INVALID_CONTRACT:InstanceState");
+}

@@ -82,21 +82,6 @@ async fn connect(
     )
 }
 
-pub async fn instance_state(
-    endpoint: &str,
-    request: &Value,
-    schema: &ContractSchema,
-) -> Result<Value, Status> {
-    let value = wire::from_json("InstanceRequest", request, schema)
-        .map_err(|e| Status::invalid_argument(e.code))?;
-    let mut client = connect(endpoint).await?;
-    let response = client
-        .get_instance_state(Request::new(value))
-        .await?
-        .into_inner();
-    wire::to_json("InstanceState", &response, schema).map_err(|e| Status::internal(e.code))
-}
-
 pub async fn instance_operation(
     endpoint: &str,
     request: &Value,

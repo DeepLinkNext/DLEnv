@@ -1,8 +1,7 @@
 //! HTTP-level tests for the REST façade: authentication and ownership come
 //! from the same service-credential/principal path as gRPC, and lifecycle
-//! calls land on the same application services. Worker-proxy behaviour past
-//! dispatch is covered by the deployed smoke flow; here instances stay
-//! undispatched, so state reads exercise the pending branch.
+//! calls land on the same application services. State reads cover queued and
+//! dispatched attempts before and after Worker reports, on both REST and gRPC.
 
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -16,6 +15,7 @@ const OTHER_TOKEN: &str = "other-token-0123456789-abcdefghijklmnop";
 
 struct Harness {
     base: String,
+    application: Arc<EpisodeApplication>,
     _temp: tempfile::TempDir,
 }
 
@@ -76,7 +76,7 @@ async fn harness() -> Harness {
         },
         instance_image_map: None,
     };
-    let router = uenv_server::interfaces::rest_facade::router(application, &settings, true);
+    let router = uenv_server::interfaces::rest_facade::router(application.clone(), &settings, true);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -84,6 +84,7 @@ async fn harness() -> Harness {
     });
     Harness {
         base: format!("http://{address}"),
+        application,
         _temp: temp,
     }
 }
@@ -282,6 +283,7 @@ async fn rest_facade_enforces_auth_ownership_and_pending_semantics() {
         .unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(body(response).await["deleted"], true);
+    dispatched_state_uses_reports_on_both_transports(&harness).await;
 }
 
 #[test]
@@ -391,4 +393,61 @@ fn rest_settings_parse_and_validate() {
     let config: uenv_server::config::DeploymentSettings =
         serde_yaml::from_str(&clash).unwrap();
     assert!(config.validate_unified().is_err());
+}
+
+async fn dispatched_state_uses_reports_on_both_transports(harness: &Harness) {
+    use uenv_common::ports::{Clock, SystemClock};
+    use uenv_contracts::{protocol as pb, wire};
+    use uenv_server::interfaces::episode_grpc::EpisodeGrpc;
+    let http = client();
+    let created = body(http.post(format!("{}/envs", harness.base)).bearer_auth(OWNER_TOKEN)
+        .json(&json!({"env":"img:1","user":"alice","cluster_name":"dbox","ttl_seconds":600}))
+        .send().await.unwrap()).await;
+    let episode = created["env"]["env_id"].as_str().unwrap();
+    // No Worker listens here: a startup read must not race its private RPC.
+    let worker = json!({"worker_id":"state-worker","endpoint":"http://127.0.0.1:1","capacity":2,
+        "capabilities":["local_instance.v1"],"datasets":[],"components":[],
+        "resource_capacity":{"cpu_cores":2,"memory_bytes":2147483648u64,"disk_bytes":2147483648u64,"process_limit":128}});
+    let now = SystemClock.unix_time_ms();
+    use uenv_server::domain::ports::EpisodeRepository as _;
+    use uenv_server::domain::placement_policy::PlacementStrategy;
+    let mut repository = SqliteEpisodeRepository::open_with_instance_capacity(&harness._temp.path().join("server.db"), 16, 4).unwrap();
+    repository.register_worker(&worker).unwrap();
+    repository.heartbeat_worker(&json!({"worker_id":"state-worker","available_slots":2,"active_leases":[],"draining":false,"preparation_ready":true,"timestamp_ms":now}), now).unwrap();
+    repository.reserve_waiting(PlacementStrategy::LeastLoaded, false, true, 1, now, 600000).unwrap();
+    let dispatch = repository.assigned("state-worker").unwrap().into_iter()
+        .map(|entry| entry.0).find(|entry| entry["plan"]["episode_id"] == episode).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let service = EpisodeGrpc::new(harness.application.clone());
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder().add_service(service.into_service())
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)).await.unwrap();
+    });
+    let mut grpc = pb::episode_service_client::EpisodeServiceClient::connect(format!("http://{address}")).await.unwrap();
+    let query = |token: &str, id: &str| {
+        let mut request = tonic::Request::new(pb::InstanceQuery {episode_id:Some(id.into())});
+        request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        request
+    };
+    for (index, state) in ["pending", "ready", "error", "closed"].into_iter().enumerate() {
+        if index > 0 {
+            let mut report = json!({"episode_id":episode,"attempt_id":1,"lease":dispatch["lease"],"state":state,"updated_at_ms":now+index as u64});
+            if state == "error" { report["error"] = json!("OPEN_FAILED"); }
+            assert!(harness.application.report_instance_state("wrong-worker", &report, now+index as u64).is_err());
+            harness.application.report_instance_state("state-worker", &report, now+index as u64).unwrap();
+        }
+        let value = wire::to_json("InstanceState", &grpc.get_instance_state(query(OWNER_TOKEN, episode)).await.unwrap().into_inner(), &harness.application.schema).unwrap();
+        assert_eq!(value["state"], state);
+        assert_eq!(value["episode_id"], episode);
+        if state == "error" { assert_eq!(value["error"], "OPEN_FAILED"); }
+        let response = http.get(format!("{}/envs/{episode}", harness.base)).bearer_auth(OWNER_TOKEN).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body = body(response).await;
+        assert_eq!(body["env"]["uenv_state"]["state"], state);
+        assert_eq!(body["env"]["status"], if state == "closed" { "deleted" } else { state });
+        assert_eq!(grpc.get_instance_state(query(OTHER_TOKEN, episode)).await.unwrap_err().code(), tonic::Code::PermissionDenied);
+    }
+    assert!(grpc.get_instance_state(query(OWNER_TOKEN, "missing-episode")).await.is_err());
+    server.abort();
 }

@@ -442,26 +442,9 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         let dispatch = app
             .instance_dispatch(&episode_id, &caller)
             .map_err(status)?;
-        let endpoint = dispatch["worker"]["endpoint"]
-            .as_str()
-            .or_else(|| dispatch["worker_endpoint"].as_str())
-            .ok_or_else(|| Status::failed_precondition("WORKER_ENDPOINT_MISSING"))?
-            .to_owned();
-        let request = serde_json::json!({
-            "episode_id": episode_id,
-            "attempt_id": dispatch["plan"]["attempt_id"],
-        });
-        if let Some(state) = app
+        let state = app
             .instance_state_projection(&episode_id, dispatch["plan"]["attempt_id"].as_u64().unwrap())
-            .map_err(status)?
-        {
-            return wire::from_json("InstanceState", &state, &app.schema)
-                .map(Response::new)
-                .map_err(status);
-        }
-        let state =
-            crate::infrastructure::worker_client::instance_state(&endpoint, &request, &app.schema)
-                .await?;
+            .map_err(status)?;
         wire::from_json("InstanceState", &state, &app.schema)
             .map(Response::new)
             .map_err(status)

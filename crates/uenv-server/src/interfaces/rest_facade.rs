@@ -214,7 +214,11 @@ enum Resolved {
     },
 }
 
-fn state_request(app: &EpisodeApplication, episode_id: &str, principal: &str) -> RestResult<Resolved> {
+async fn resolve_state(
+    app: &EpisodeApplication,
+    episode_id: &str,
+    principal: &str,
+) -> RestResult<Resolved> {
     let dispatch = match app.instance_dispatch(episode_id, principal) {
         Ok(dispatch) => dispatch,
         Err(error) if error.code == "INSTANCE_ATTEMPT_NOT_ACTIVE" => {
@@ -223,60 +227,10 @@ fn state_request(app: &EpisodeApplication, episode_id: &str, principal: &str) ->
         Err(error) => return Err(control_error(error)),
     };
     let attempt_id = dispatch["plan"]["attempt_id"].as_u64().unwrap_or(0);
-    if let Some(state) = app
+    let state = app
         .instance_state_projection(episode_id, attempt_id)
-        .map_err(control_error)?
-    {
-        return Ok(Resolved::Live { dispatch, state });
-    }
-    Ok(Resolved::Live {
-        dispatch,
-        state: Value::Null,
-    })
-}
-
-async fn resolve_state(
-    app: &EpisodeApplication,
-    episode_id: &str,
-    principal: &str,
-) -> RestResult<Resolved> {
-    match state_request(app, episode_id, principal)? {
-        Resolved::Live { dispatch, state } if !state.is_null() => {
-            Ok(Resolved::Live { dispatch, state })
-        }
-        Resolved::Live { dispatch, .. } => {
-            let endpoint = dispatch["worker"]["endpoint"]
-                .as_str()
-                .or_else(|| dispatch["worker_endpoint"].as_str())
-                .ok_or_else(|| {
-                    RestError::new(StatusCode::FAILED_DEPENDENCY, "WORKER_ENDPOINT_MISSING")
-                })?
-                .to_owned();
-            let request = json!({
-                "episode_id": episode_id,
-                "attempt_id": dispatch["plan"]["attempt_id"],
-            });
-            let state =
-                match crate::infrastructure::worker_client::instance_state(&endpoint, &request, &app.schema)
-                    .await
-                {
-                    Ok(state) => state,
-                    // The Worker has no instance state yet (dispatch not
-                    // picked up or the instance is still opening): that is
-                    // the pending phase, not a missing episode.
-                    Err(status) if status.message() == "INSTANCE_STATE_NOT_FOUND" => {
-                        json!({
-                            "episode_id": episode_id,
-                            "state": "pending",
-                            "updated_at_ms": SystemClock.unix_time_ms(),
-                        })
-                    }
-                    Err(status) => return Err(status_error(status)),
-                };
-            Ok(Resolved::Live { dispatch, state })
-        }
-        pending => Ok(pending),
-    }
+        .map_err(control_error)?;
+    Ok(Resolved::Live { dispatch, state })
 }
 
 /// Map a native UEnv instance state onto the gateway status vocabulary.
