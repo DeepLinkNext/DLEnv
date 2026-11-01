@@ -277,3 +277,37 @@ fn trajectory_read_recover_benchmark() {
         );
     }
 }
+
+#[test]
+fn failed_trajectory_transfers_declared_diagnostics_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut files = LocalFileStore::open(temp.path()).unwrap();
+    let schema = ContractSchema::bundled();
+    let diagnostic = files.put_bytes(b"repository preparation failed", "text/plain").unwrap();
+    let failure = json!({"code":"REPOSITORY_PREPARATION_FAILED","phase":"environment","message":"repository preparation failed","retryable":false,"diagnostic_ref":diagnostic});
+    for terminal_only in [false, true] {
+        let mut terminal = event(if terminal_only { 0 } else { 1 });
+        terminal["event_id"] = json!("terminal");
+        terminal["payload"]["execution_status"] = json!("failed");
+        terminal["payload"]["error"] = failure.clone();
+        let mut events = Vec::new();
+        if !terminal_only {
+            let mut error = event(0);
+            error["kind"] = json!("error");
+            error["payload"] = failure.clone();
+            events.push(error);
+        }
+        events.push(terminal);
+        let root = publish(&mut files, &events, "final_complete", events.len());
+        let mut result = identity();
+        result["trajectory_ref"] = root.clone();
+        let references = trajectory::result_references(&result, &files, &schema).unwrap();
+        assert_eq!(references.iter().filter(|r| **r == diagnostic).count(), 1);
+        assert!(references.contains(&root));
+        assert_eq!(references.len(), 3); // Manifest, event segment, diagnostic.
+    }
+    // Untrusted evidence fields do not become artifact declarations.
+    assert!(trajectory::event_references("error", &json!({"message":diagnostic})).is_empty());
+    assert!(trajectory::event_references("tool_call", &json!({"arguments":{"diagnostic_ref":diagnostic}})).is_empty());
+    assert!(trajectory::event_references("terminal", &json!({"error":{"details":diagnostic}})).is_empty());
+}

@@ -109,6 +109,8 @@ pub fn event_references(kind: &str, payload: &Value) -> BTreeSet<Vec<u8>> {
             collect(&payload["raw_output_ref"], &mut references);
         }
         "score" => collect(&payload["evidence"], &mut references),
+        "error" => collect(&payload["diagnostic_ref"], &mut references),
+        "terminal" => collect(&payload["error"]["diagnostic_ref"], &mut references),
         _ => (),
     }
     references
