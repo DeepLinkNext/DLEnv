@@ -462,6 +462,86 @@ fn reservation_uses_persisted_online_profile_after_trust_threshold() {
     assert_eq!(dispatch["plan"]["backend"]["resources"]["memory_bytes"], 12);
 }
 
+// A legacy 1-GiB profile seed must not reserve twice a 512-MiB hard
+// limit when no observation or declared prior supports that larger budget.
+// Exercise the real transactional placement path, including the 33rd task.
+fn bounded_profile_dispatch_count(lower: u64, peak: u64, frozen: bool, prior: bool) -> usize {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("bounded-profile.db");
+    let mut repo = EpisodeRepository::open(&path, 64).unwrap();
+    let mut plans = enqueue(&mut repo, 33);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for plan in &mut plans {
+        plan["backend"]["resources"] = json!({"cpu_cores":0.125,"memory_bytes":536870912u64,"disk_bytes":536870912u64,"process_limit":32});
+        if prior {
+            plan["scheduling_prior"] = plan["backend"]["resources"].clone();
+            plan["scheduling_prior"]["memory_bytes"] = json!(1073741824u64);
+        }
+        plan.as_object_mut().unwrap().remove("plan_digest");
+        plan["plan_digest"] = json!(uenv_contracts::digest(plan).unwrap());
+        db.execute(
+            "UPDATE episodes SET plan=? WHERE episode_id=?",
+            rusqlite::params![plan.to_string(), plan["episode_id"].as_str().unwrap()],
+        )
+        .unwrap();
+    }
+    let key = uenv_server::domain::resource_estimate::profile_key(&plans[0]).unwrap();
+    db.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,failure_lower_bound_memory_bytes,observed_peak_memory_bytes,frozen) VALUES(?,32,1073741824,?,33,1,?,?,?)", rusqlite::params![key,peak,lower,peak,frozen]).unwrap();
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let mut registration = worker(&plans[0], "w1", 33);
+    registration["resource_capacity"] = json!({"cpu_cores":4,"memory_bytes":17179869184u64,"disk_bytes":17179869184u64,"process_limit":1024});
+    repo.register_worker(&registration).unwrap();
+    repo.heartbeat_worker(&hb("w1", 33), now).unwrap();
+    complete_preparations(&mut repo, now);
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+        .unwrap();
+    let assigned = repo.assigned("w1").unwrap();
+    for (dispatch, _, _) in &assigned {
+        assert_eq!(
+            dispatch["plan"]["backend"]["resources"],
+            plans[0]["backend"]["resources"]
+        );
+    }
+    // A projection must not rewrite historical profile evidence.
+    let retained: u64 = db
+        .query_row(
+            "SELECT effective_memory_bytes FROM online_profiles WHERE profile_key=?",
+            [key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, 1073741824);
+    assigned.len()
+}
+
+#[test]
+fn legacy_profile_seed_respects_acknowledged_budget_without_overbooking() {
+    assert_eq!(
+        bounded_profile_dispatch_count(0, 65_000_000, false, false),
+        32
+    );
+}
+
+#[test]
+fn profile_budget_projection_preserves_risk_freeze_and_explicit_prior() {
+    assert_eq!(
+        bounded_profile_dispatch_count(1073741824, 65_000_000, false, false),
+        16
+    );
+    assert_eq!(
+        bounded_profile_dispatch_count(0, 1073741824, false, false),
+        16
+    );
+    assert_eq!(
+        bounded_profile_dispatch_count(0, 65_000_000, true, false),
+        16
+    );
+    assert_eq!(
+        bounded_profile_dispatch_count(0, 65_000_000, false, true),
+        16
+    );
+}
+
 #[test]
 fn provisional_profile_reserves_from_observed_peak_before_trust_threshold() {
     let tmp = tempfile::tempdir().unwrap();

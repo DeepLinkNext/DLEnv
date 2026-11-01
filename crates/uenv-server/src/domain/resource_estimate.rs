@@ -47,6 +47,24 @@ pub fn scheduling_estimate_ceiling(plan: &Value) -> Option<u64> {
     Some(ceiling)
 }
 
+/// Bound a profile prediction by the Plan's acknowledged budget without
+/// erasing contradictory observations, failure lower bounds, or freezes.
+/// Old databases may contain a fixed 1-GiB seed for a smaller hard limit;
+/// this projection corrects admission without rewriting those records.
+/// Estimates within the budget keep the existing slow-down/canary policy.
+pub fn bounded_profile_memory(
+    memory: u64,
+    ceiling: u64,
+    observed_peak: u64,
+    lower_bound: u64,
+    frozen: bool,
+) -> u64 {
+    if frozen || memory <= ceiling {
+        return memory.max(lower_bound);
+    }
+    ceiling.max(observed_peak).max(lower_bound)
+}
+
 /// Provisional memory estimate from not-yet-trusted evidence.
 ///
 /// `observed_peak` is the largest *complete* observed peak (a truncated,
@@ -90,7 +108,9 @@ pub fn platform_default(plan: &Value) -> Result<Value> {
         .pointer("/backend/resources")
         .cloned()
         .ok_or_else(|| ControlError::new("MISSING_EXECUTION_RESOURCES"))?;
-    resources["memory_bytes"] = json!(1073741824u64);
+    let ceiling = scheduling_estimate_ceiling(plan)
+        .ok_or_else(|| ControlError::new("MISSING_EXECUTION_RESOURCES"))?;
+    resources["memory_bytes"] = json!(1073741824u64.min(ceiling));
     Ok(resources)
 }
 
@@ -217,7 +237,7 @@ mod tests {
         let plan = json!({"episode_id":"private-episode","dataset_package":{"id":"pkg","version":"1","digest":"sha256:x"},"backend":{"implementation":{"id":"container"},"resources":{"memory_bytes":9}}});
         let estimate = resolve_estimate(&plan, true).unwrap();
         assert_eq!(estimate.source, "platform_default");
-        assert_eq!(estimate.resources["memory_bytes"], 1073741824u64);
+        assert_eq!(estimate.resources["memory_bytes"], 9);
         assert_eq!(
             estimate.resources["cpu_cores"],
             plan["backend"]["resources"]["cpu_cores"]
@@ -228,6 +248,15 @@ mod tests {
                 .unwrap()
                 .starts_with("resource-v2:sha256:")
         );
+    }
+
+    #[test]
+    fn profile_budget_bound_preserves_observations_freezes_and_canaries() {
+        assert_eq!(bounded_profile_memory(1024, 512, 64, 0, false), 512);
+        assert_eq!(bounded_profile_memory(1024, 512, 768, 0, false), 768);
+        assert_eq!(bounded_profile_memory(1024, 512, 64, 1536, false), 1536);
+        assert_eq!(bounded_profile_memory(1024, 512, 64, 0, true), 1024);
+        assert_eq!(bounded_profile_memory(256, 512, 300, 0, false), 256);
     }
 
     #[test]

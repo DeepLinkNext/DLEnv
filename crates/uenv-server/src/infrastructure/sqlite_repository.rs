@@ -229,6 +229,10 @@ fn record_memory_sample(
         return Ok(());
     }
     let profile_key = crate::domain::resource_estimate::profile_key(plan)?;
+    let initial_memory = crate::domain::resource_estimate::resolve_estimate(plan, true)?.resources
+        ["memory_bytes"]
+        .as_u64()
+        .ok_or_else(|| ControlError::new("MISSING_EXECUTION_RESOURCES"))?;
     let episode_id = string(result, "episode_id")?;
     let attempt_id = u64_field(result, "attempt_id")?;
     record_cohort_health(tx, &profile_key, result, now)?;
@@ -379,13 +383,13 @@ fn record_memory_sample(
     if matches!(memory_dim.0, "censored" | "risk_only")
         && let Some(observed) = peak
     {
-        tx.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,failure_lower_bound_memory_bytes) VALUES(?,0,1073741824,0,1,?,?) ON CONFLICT(profile_key) DO UPDATE SET failure_lower_bound_memory_bytes=MAX(online_profiles.failure_lower_bound_memory_bytes,excluded.failure_lower_bound_memory_bytes),version=online_profiles.version+1,updated_at_ms=excluded.updated_at_ms", params![profile_key,now,observed]).map_err(db_error)?;
+        tx.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,failure_lower_bound_memory_bytes) VALUES(?,0,?,0,1,?,?) ON CONFLICT(profile_key) DO UPDATE SET failure_lower_bound_memory_bytes=MAX(online_profiles.failure_lower_bound_memory_bytes,excluded.failure_lower_bound_memory_bytes),version=online_profiles.version+1,updated_at_ms=excluded.updated_at_ms", params![profile_key,initial_memory,now,observed]).map_err(db_error)?;
     }
     // Only a trusted (complete) peak may feed the provisional margin base.
     if memory_dim.0 == "trusted"
         && let Some(observed) = peak
     {
-        tx.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,observed_peak_memory_bytes) VALUES(?,0,1073741824,0,1,?,?) ON CONFLICT(profile_key) DO UPDATE SET observed_peak_memory_bytes=MAX(online_profiles.observed_peak_memory_bytes,excluded.observed_peak_memory_bytes),updated_at_ms=excluded.updated_at_ms", params![profile_key,now,observed]).map_err(db_error)?;
+        tx.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,observed_peak_memory_bytes) VALUES(?,0,?,0,1,?,?) ON CONFLICT(profile_key) DO UPDATE SET observed_peak_memory_bytes=MAX(online_profiles.observed_peak_memory_bytes,excluded.observed_peak_memory_bytes),updated_at_ms=excluded.updated_at_ms", params![profile_key,initial_memory,now,observed]).map_err(db_error)?;
     }
     let trusted = |dimension: &str| {
         dimensions
@@ -510,8 +514,8 @@ fn record_memory_sample(
         // Only non-memory dimensions contributed trusted values: refresh
         // their observation statistics without touching memory estimate
         // state, trusted count, canary or freeze state.
-        tx.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,p95_cpu_millis,p95_processes,p95_disk_bytes,trusted_cpu_count,trusted_process_count,trusted_disk_count) VALUES(?,0,1073741824,0,1,?,?,?,?,?,?,?) ON CONFLICT(profile_key) DO UPDATE SET updated_at_ms=excluded.updated_at_ms,p95_cpu_millis=excluded.p95_cpu_millis,p95_processes=excluded.p95_processes,p95_disk_bytes=excluded.p95_disk_bytes,trusted_cpu_count=excluded.trusted_cpu_count,trusted_process_count=excluded.trusted_process_count,trusted_disk_count=excluded.trusted_disk_count",
-            params![profile_key,now,p95_cpu_millis,p95_processes,p95_disk_bytes,trusted_cpu_count,trusted_process_count,trusted_disk_count]).map_err(db_error)?;
+        tx.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,p95_cpu_millis,p95_processes,p95_disk_bytes,trusted_cpu_count,trusted_process_count,trusted_disk_count) VALUES(?,0,?,0,1,?,?,?,?,?,?,?) ON CONFLICT(profile_key) DO UPDATE SET updated_at_ms=excluded.updated_at_ms,p95_cpu_millis=excluded.p95_cpu_millis,p95_processes=excluded.p95_processes,p95_disk_bytes=excluded.p95_disk_bytes,trusted_cpu_count=excluded.trusted_cpu_count,trusted_process_count=excluded.trusted_process_count,trusted_disk_count=excluded.trusted_disk_count",
+            params![profile_key,initial_memory,now,p95_cpu_millis,p95_processes,p95_disk_bytes,trusted_cpu_count,trusted_process_count,trusted_disk_count]).map_err(db_error)?;
         tx.execute("DELETE FROM resource_samples WHERE profile_key=? AND rowid NOT IN (SELECT rowid FROM resource_samples WHERE profile_key=? ORDER BY created_at_ms DESC,episode_id DESC,attempt_id DESC LIMIT 1000)", params![profile_key,profile_key]).map_err(db_error)?;
         return Ok(());
     }
@@ -524,7 +528,7 @@ fn record_memory_sample(
     let count = previous
         .as_ref()
         .map_or(1, |value| value.0.saturating_add(1));
-    let prior = previous.as_ref().map_or(1073741824u64, |value| value.1);
+    let prior = previous.as_ref().map_or(initial_memory, |value| value.1);
     let lower_bound: u64 = tx
         .query_row(
             "SELECT failure_lower_bound_memory_bytes FROM online_profiles WHERE profile_key=?",
@@ -2794,15 +2798,25 @@ fn estimate_in(
     let mut estimate = crate::domain::resource_estimate::resolve_estimate(plan, enabled)?;
     if enabled && estimate.source != "request_spec" {
         let key = crate::domain::resource_estimate::profile_key(plan)?;
-        let profile: Option<(u64, u64, u64, u64, u64, bool)> = tx.query_row(
-            "SELECT trusted_count,effective_memory_bytes,version,failure_lower_bound_memory_bytes,observed_peak_memory_bytes,frozen FROM online_profiles WHERE profile_key=?",
-            [&key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+        let profile: Option<(u64, u64, u64, u64, u64, bool, u64)> = tx.query_row(
+            "SELECT trusted_count,effective_memory_bytes,version,failure_lower_bound_memory_bytes,observed_peak_memory_bytes,frozen,p95_memory_bytes FROM online_profiles WHERE profile_key=?",
+            [&key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
         ).optional().map_err(db_error)?;
-        if let Some((trusted_count, memory, version, lower_bound, observed_peak, frozen)) = profile
+        if let Some((trusted_count, memory, version, lower_bound, observed_peak, frozen, p95)) =
+            profile
         {
             if trusted_count >= crate::domain::resource_estimate::ONLINE_PROFILE_MIN_TRUSTED_SAMPLES
             {
-                estimate.resources["memory_bytes"] = json!(memory.max(lower_bound));
+                let ceiling = crate::domain::resource_estimate::scheduling_estimate_ceiling(plan)
+                    .ok_or_else(|| ControlError::new("MISSING_EXECUTION_RESOURCES"))?;
+                estimate.resources["memory_bytes"] =
+                    json!(crate::domain::resource_estimate::bounded_profile_memory(
+                        memory,
+                        ceiling,
+                        observed_peak.max(p95),
+                        lower_bound,
+                        frozen,
+                    ));
                 estimate.source = "online_profile";
                 estimate.profile_version = version;
             } else if !frozen
@@ -3226,6 +3240,38 @@ mod monitoring_tests {
         let metrics = repository.scheduling_metrics().unwrap();
         assert_eq!(metrics.reserved_attempts, 0);
         assert_eq!(metrics.pending_cleanup, 0);
+    }
+
+    #[test]
+    fn small_hard_limit_does_not_jump_to_legacy_seed_at_trust_threshold() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repository =
+            SqliteEpisodeRepository::open(&temp.path().join("small-profile.db"), 10).unwrap();
+        let tx = repository
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":0.125,"memory_bytes":536870912u64,"disk_bytes":536870912u64,"process_limit":32}}});
+        assert_eq!(
+            estimate_in(&tx, &plan, true).unwrap().resources["memory_bytes"],
+            536870912u64
+        );
+        for index in 0..12 {
+            let result = json!({"episode_id":format!("small-{index}"),"attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":100,"memory_peak_bytes":64000000u64,"oom_killed":false}});
+            record_memory_sample(&tx, &plan, &result, index, false).unwrap();
+            let estimate = estimate_in(&tx, &plan, true).unwrap();
+            assert!(estimate.resources["memory_bytes"].as_u64().unwrap() <= 536870912);
+            assert!(estimate.resources["memory_bytes"].as_u64().unwrap() >= 64000000);
+        }
+        let key = crate::domain::resource_estimate::profile_key(&plan).unwrap();
+        let retained: u64 = tx
+            .query_row(
+                "SELECT effective_memory_bytes FROM online_profiles WHERE profile_key=?",
+                [key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, 536870912);
     }
 
     #[test]
