@@ -27,6 +27,7 @@ pub struct EpisodeApplication {
     metadata_cache: MetadataCache,
     profiles: BTreeMap<(String, String), AgentToolProfile>,
     model_services: crate::domain::model_service::ModelServiceCatalog,
+    instance_image_map: Option<crate::domain::instance_image_map::InstanceImageMapper>,
     pub(crate) repository: SharedEpisodeRepository,
     pub changed: Arc<tokio::sync::Notify>,
     pub(crate) files: PathBuf,
@@ -59,6 +60,7 @@ impl EpisodeApplication {
             datasets,
             profiles: indexed,
             model_services: Default::default(),
+            instance_image_map: None,
             repository: Arc::new(Mutex::new(Box::new(repository))),
             changed: Arc::new(tokio::sync::Notify::new()),
             files,
@@ -75,6 +77,13 @@ impl EpisodeApplication {
     ) -> Result<Self> {
         self.model_services = crate::domain::model_service::ModelServiceCatalog::new(pools)?;
         Ok(self)
+    }
+    pub fn with_instance_image_map(
+        mut self,
+        mapper: Option<crate::domain::instance_image_map::InstanceImageMapper>,
+    ) -> Self {
+        self.instance_image_map = mapper;
+        self
     }
     pub fn acquire_model_permit(
         &self,
@@ -322,6 +331,10 @@ impl EpisodeApplication {
     }
 
     pub fn submit_as(&self, batch: &Value, now: u64, principal: &str) -> Result<Value> {
+        let mut batch = batch.clone();
+        if let Some(mapper) = &self.instance_image_map {
+            mapper.apply_batch(&mut batch)?;
+        }
         let run = &batch["run_spec"];
         if run["execution_kind"] == "instance_interaction" {
             let run_id = string(run, "run_id")?;
@@ -336,7 +349,7 @@ impl EpisodeApplication {
                 return Err(ControlError::new("RUN_OWNER_CONFLICT"));
             }
         }
-        let receipt = self.submit(batch, now)?;
+        let receipt = self.submit(&batch, now)?;
         if run["execution_kind"] == "instance_interaction" {
             self.repository
                 .lock()

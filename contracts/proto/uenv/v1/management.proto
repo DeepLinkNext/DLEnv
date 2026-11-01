@@ -62,6 +62,7 @@ message TrainingRegistration {
   optional string workspace_id = 10 [(field_rule) = "{\"description\":\"【功能：平台权限】由可信管理网关注入的工作空间身份；内部历史记录省略\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
   optional string submitted_by = 11 [(field_rule) = "{\"description\":\"【功能：平台权限】由可信管理网关注入的提交人身份；内部历史记录省略\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
   optional string execution = 12 [(field_rule) = "{\"description\":\"【功能：平台运行控制】execution\",\"enum\":[\"local\",\"ray\"]}"];
+  optional string framework = 13 [(field_rule) = "{\"description\":\"【功能：训练框架接入】训练框架身份；历史记录允许省略，新训练登记显式提供\",\"enum\":[\"verl\",\"slime\"]}"];
 }
 
 message ManagedQuery {
@@ -106,6 +107,7 @@ message ManagementObservation {
   optional bool outputs_complete = 9 [(field_rule) = "{\"description\":\"【功能：运行管理】输出同步完成\"}"];
   optional bool sampling_cancelled = 10 [(field_rule) = "{\"description\":\"【功能：运行管理】训练后端确认关联采样取消完毕\"}"];
   optional string training_attempt_id = 11 [(field_rule) = "{\"description\":\"【功能：平台运行控制】training_attempt_id\",\"minLength\":1,\"maxLength\":256}"];
+  optional bool resources_released = 12 [(field_rule) = "{\"description\":\"【功能：训练生命周期】所属框架资源释放已确认；false 表示尚未确认，省略表示未知\"}"];
 }
 
 message ManagedRecord {

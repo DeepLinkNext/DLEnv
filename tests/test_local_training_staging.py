@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
-from uenv.bridge.integrations.verl import local
+from uenv.bridge import training_local as local
 from uenv.bridge.platform_quota import DEFAULT
 
 
@@ -142,7 +142,7 @@ class StagedCommandTests(unittest.TestCase):
         for flag,key in [('--prepare-only','prepare_only'),('--prepared','prepared')]:
             with patch.object(commands,'load_client_settings',return_value=Mock(platform=True)), \
                  patch('uenv.bridge.management_gateway.ManagementGatewayClient'), \
-                 patch('uenv.sdk.package_loader.load_yaml',return_value={}), \
+                 patch('uenv.bridge.training_configuration.load_training_files',return_value=({},{})), \
                  patch.object(local,'start',return_value={}) as start,patch('sys.stdout',new_callable=io.StringIO):
                 self.assertEqual(commands.main(args+[flag]),0)
                 self.assertTrue(start.call_args.kwargs[key])
@@ -152,10 +152,76 @@ class StagedCommandTests(unittest.TestCase):
     def test_internal_managed_path_rejects_staged_flags(self):
         from uenv.bridge import commands
         with patch.object(commands,'load_client_settings',return_value=Mock(platform=False)), \
+             patch('uenv.bridge.training_configuration.load_training_files',return_value=({},{})), \
              patch('uenv.bridge.management_gateway.ManagementGatewayClient') as manager, \
              patch('sys.stderr',new_callable=io.StringIO),self.assertRaises(SystemExit):
             commands.main(['training','start','--id','key','--run','run.yaml','--trainer','trainer.yaml','--prepared'])
         manager.return_value.create_training.assert_not_called()
+
+
+class LegacyVerlStagingTests(LocalStagingTests):
+    def test_pre_framework_receipt_keeps_existing_verl_preparation(self):
+        self.prepare()
+        intent = json.loads((self.root/'registration-intent.json').read_text())
+        intent['request'].pop('framework')
+        local.jobs._write(self.root/'registration-intent.json', intent)
+        marker = json.loads((self.root/'prepared.json').read_text())
+        marker['sha256'] = local._prepared_hashes(self.root)
+        local.jobs._write(self.root/'prepared.json', marker)
+        calls = len(self.manager.request.call_args_list)
+        self.assertEqual(self.start(prepared=True)['state'], 'completed')
+        self.assertFalse(any('/inputs/' in c.args[0] or c.args[0]=='/local-trainings'
+                             for c in self.manager.request.call_args_list[calls:]))
+
+
+class SlimeStagingTests(LocalStagingTests):
+    """Exercise the same staging lifecycle with the real Slime recipe writer."""
+    def setUp(self):
+        super().setUp()
+        self.adapter = local.get_framework('slime')
+        self.stack.enter_context(patch.object(local.jobs, 'validate_config', side_effect=lambda *a:
+            {'uenv': {}, 'data': {}, 'trainer': {}, 'slime': {'rollout_max_prompt_len': 1024}}))
+        self.preflight = self.stack.enter_context(patch.object(self.adapter, 'preflight'))
+        self.runtime = self.stack.enter_context(patch.object(self.adapter, 'local_runtime', return_value=ExitStack()))
+        self.stack.enter_context(patch.object(self.adapter, 'cleanup_local'))
+        self.stack.enter_context(patch.object(self.adapter, 'refresh_metrics'))
+        # Runtime ownership is separately covered by the native lifecycle tests.
+        from contextlib import nullcontext
+        self.runtime.return_value = nullcontext({})
+
+    def start(self, **kw):
+        kw.setdefault('framework', 'slime')
+        return super().start(**kw)
+
+    def test_stop_after_preflight_does_not_open_or_clean_a_runtime(self):
+        self.prepare()
+        self.preflight.side_effect = lambda: self.status.update(stop_requested=True)
+        self.assertEqual(self.start(prepared=True)['state'], 'cancelled')
+        self.runtime.assert_not_called()
+        self.adapter.cleanup_local.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_framework_recipe_and_projection_hashes_are_bound(self):
+        self.prepare()
+        for name in self.adapter.prepared_files:
+            with self.subTest(file=name):
+                path = self.root / name
+                original = path.read_bytes()
+                path.write_bytes(original + b' ')
+                with self.assertRaisesRegex(ValueError, 'FILES_CHANGED'):
+                    self.start(prepared=True)
+                path.write_bytes(original)
+        self.preflight.assert_not_called()
+        self.runtime.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_prepared_launch_selects_original_framework_and_shared_driver(self):
+        self.prepare()
+        self.start(prepared=True)
+        argv = self.launch.call_args.args[0]
+        self.assertIn('uenv.bridge.training_jobs', argv)
+        self.assertEqual(argv[argv.index('--framework') + 1], 'slime')
+        self.adapter.cleanup_local.assert_called_once_with(self.root)
 
 
 if __name__=='__main__':unittest.main()

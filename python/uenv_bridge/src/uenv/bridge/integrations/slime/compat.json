@@ -1,0 +1,18 @@
+{
+  "version": "0.4.0",
+  "commit": "0b0c277d5b4cc66efc3b6db269e2e5184e8f3b1e",
+  "reason": "Reserve node-local engine ports across concurrently preparing Ray actors until their owning process exits.",
+  "exit_condition": "Remove when a new pinned slime version owns equivalent cross-job port reservations and passes concurrent startup/cancellation acceptance.",
+  "files": {
+    "slime/ray/ray_actor.py": {
+      "before_sha256": "4850b94683590d7e2248789e6a2ab271080cdbdbc98db8b8842ddfffc25f0556",
+      "after_sha256": "939cf3f91efe1455b90b3bfc6efdd763c3e598eceffc77af042f02a02a457ce2",
+      "replacements": [
+        [
+          "from slime.utils.misc import get_current_node_ip, get_free_port\n\n\nclass RayActor:\n    @staticmethod\n    def _get_current_node_ip_and_free_port(start_port=10000, consecutive=1):\n        return get_current_node_ip(), get_free_port(start_port=start_port, consecutive=consecutive)\n\n    def get_master_addr_and_port(self):\n        return self.master_addr, self.master_port\n",
+          "import fcntl\nimport os\nfrom pathlib import Path\nimport tempfile\nimport threading\n\nfrom slime.utils.http_utils import is_port_available\nfrom slime.utils.misc import get_current_node_ip\n\n\n# Reservations belong to this actor process. Closing the process releases its\n# advisory locks, including after a crash. Socket probes alone cannot reserve a\n# port during the gap between engine preparation and its HTTP/NCCL bind.\n_port_reservations: list[int] = []\n_port_reservation_lock = threading.Lock()\n\n\nclass RayActor:\n    @staticmethod\n    def _get_current_node_ip_and_free_port(start_port=10000, consecutive=1):\n        if not 0 < start_port < 65536 or not 0 < consecutive < 65536:\n            raise ValueError(\"Invalid port reservation range\")\n        directory = Path(tempfile.gettempdir()) / f\"slime-port-reservations-{os.getuid()}\"\n        directory.mkdir(mode=0o700, exist_ok=True)\n        if directory.is_symlink() or directory.stat().st_uid != os.getuid():\n            raise ValueError(\"Invalid port reservation directory\")\n        with _port_reservation_lock:\n            while start_port + consecutive <= 65536:\n                handles = []\n                try:\n                    for port in range(start_port, start_port + consecutive):\n                        fd = os.open(directory / str(port), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)\n                        handles.append(fd)\n                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n                    if all(is_port_available(port) for port in range(start_port, start_port + consecutive)):\n                        _port_reservations.extend(handles)\n                        handles = []\n                        return get_current_node_ip(), start_port\n                except BlockingIOError:\n                    pass\n                finally:\n                    for fd in handles:\n                        os.close(fd)\n                start_port += 1\n        raise RuntimeError(\"No available consecutive ports\")\n\n    def get_master_addr_and_port(self):\n        return self.master_addr, self.master_port\n"
+        ]
+      ]
+    }
+  }
+}

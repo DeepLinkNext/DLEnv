@@ -7,6 +7,7 @@ export const sources = source as unknown as {
   examples: Record<string, Config>;
   configs: Record<string, Config>;
   verl: Record<string, Config>;
+  slime: Record<string, Config>;
   plainSchema: Config;
   agents: Record<string, Config>;
   tools: Record<string, Config>;

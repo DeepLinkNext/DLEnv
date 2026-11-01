@@ -150,7 +150,7 @@ fn instance_plan_reserves_without_dataset_or_backend() {
         "purpose": "trajectory_collection", "execution_kind": "instance_interaction",
         "seed": 0, "instance": batch["run_spec"]["instance"],
         "limits": batch["run_spec"]["limits"], "tools": [],
-        "required_capabilities": ["env_gateway.v1"], "internet_access": false,
+        "required_capabilities": ["local_instance.v1"], "internet_access": false,
         "attempt_id": 1, "deadline_at_ms": 1_600_000,
         "scheduling_resources": batch["run_spec"]["instance"]["resources"]
     });
@@ -159,7 +159,7 @@ fn instance_plan_reserves_without_dataset_or_backend() {
     let plan_for_resolve = plan.clone();
     repo.submit(&batch, &schema(), &|_, _| Ok(plan_for_resolve.clone()))
         .unwrap();
-    // A worker without the env-gateway capability must not be selected,
+    // A worker without the local-instance capability must not be selected,
     // even though instance plans need no datasets or components.
     let plain = json!({
         "worker_id": "w0", "endpoint": "http://127.0.0.1:19101", "capacity": 1,
@@ -171,10 +171,10 @@ fn instance_plan_reserves_without_dataset_or_backend() {
     repo.reserve_waiting(Strategy::LeastLoaded, false, true, 1, 1_000_000, 1000)
         .unwrap();
     assert!(repo.assigned("w0").unwrap().is_empty());
-    // A gateway-capable worker with no datasets and no components is eligible.
+    // A local-instance-capable worker with no datasets and no components is eligible.
     let worker = json!({
         "worker_id": "w1", "endpoint": "http://127.0.0.1:19100", "capacity": 1,
-        "capabilities": ["exec.v1", "env_gateway.v1"], "datasets": [], "components": [],
+        "capabilities": ["exec.v1", "local_instance.v1"], "datasets": [], "components": [],
         "resource_capacity": resources(16.0, 17179869184u64)
     });
     repo.register_worker(&worker).unwrap();
@@ -460,6 +460,86 @@ fn reservation_uses_persisted_online_profile_after_trust_threshold() {
     );
     assert_eq!(dispatch["scheduling_estimate"]["profile_version"], 4);
     assert_eq!(dispatch["plan"]["backend"]["resources"]["memory_bytes"], 12);
+}
+
+// A legacy 1-GiB profile seed must not reserve twice a 512-MiB hard
+// limit when no observation or declared prior supports that larger budget.
+// Exercise the real transactional placement path, including the 33rd task.
+fn bounded_profile_dispatch_count(lower: u64, peak: u64, frozen: bool, prior: bool) -> usize {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("bounded-profile.db");
+    let mut repo = EpisodeRepository::open(&path, 64).unwrap();
+    let mut plans = enqueue(&mut repo, 33);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for plan in &mut plans {
+        plan["backend"]["resources"] = json!({"cpu_cores":0.125,"memory_bytes":536870912u64,"disk_bytes":536870912u64,"process_limit":32});
+        if prior {
+            plan["scheduling_prior"] = plan["backend"]["resources"].clone();
+            plan["scheduling_prior"]["memory_bytes"] = json!(1073741824u64);
+        }
+        plan.as_object_mut().unwrap().remove("plan_digest");
+        plan["plan_digest"] = json!(uenv_contracts::digest(plan).unwrap());
+        db.execute(
+            "UPDATE episodes SET plan=? WHERE episode_id=?",
+            rusqlite::params![plan.to_string(), plan["episode_id"].as_str().unwrap()],
+        )
+        .unwrap();
+    }
+    let key = uenv_server::domain::resource_estimate::profile_key(&plans[0]).unwrap();
+    db.execute("INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,failure_lower_bound_memory_bytes,observed_peak_memory_bytes,frozen) VALUES(?,32,1073741824,?,33,1,?,?,?)", rusqlite::params![key,peak,lower,peak,frozen]).unwrap();
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let mut registration = worker(&plans[0], "w1", 33);
+    registration["resource_capacity"] = json!({"cpu_cores":4,"memory_bytes":17179869184u64,"disk_bytes":17179869184u64,"process_limit":1024});
+    repo.register_worker(&registration).unwrap();
+    repo.heartbeat_worker(&hb("w1", 33), now).unwrap();
+    complete_preparations(&mut repo, now);
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+        .unwrap();
+    let assigned = repo.assigned("w1").unwrap();
+    for (dispatch, _, _) in &assigned {
+        assert_eq!(
+            dispatch["plan"]["backend"]["resources"],
+            plans[0]["backend"]["resources"]
+        );
+    }
+    // A projection must not rewrite historical profile evidence.
+    let retained: u64 = db
+        .query_row(
+            "SELECT effective_memory_bytes FROM online_profiles WHERE profile_key=?",
+            [key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, 1073741824);
+    assigned.len()
+}
+
+#[test]
+fn legacy_profile_seed_respects_acknowledged_budget_without_overbooking() {
+    assert_eq!(
+        bounded_profile_dispatch_count(0, 65_000_000, false, false),
+        32
+    );
+}
+
+#[test]
+fn profile_budget_projection_preserves_risk_freeze_and_explicit_prior() {
+    assert_eq!(
+        bounded_profile_dispatch_count(1073741824, 65_000_000, false, false),
+        16
+    );
+    assert_eq!(
+        bounded_profile_dispatch_count(0, 1073741824, false, false),
+        16
+    );
+    assert_eq!(
+        bounded_profile_dispatch_count(0, 65_000_000, true, false),
+        16
+    );
+    assert_eq!(
+        bounded_profile_dispatch_count(0, 65_000_000, false, true),
+        16
+    );
 }
 
 #[test]
@@ -1069,6 +1149,90 @@ fn restarted_worker_cannot_become_ready_from_a_previous_instance_report() {
     assert!(reserve(&mut repo, "e-0", now + 2).is_none());
     complete_preparations(&mut repo, now + 3);
     assert!(reserve(&mut repo, "e-0", now + 3).is_some());
+}
+
+#[test]
+fn dispatched_preparation_invalidation_recovers_on_the_reserved_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("dispatched-preparation.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plan = enqueue(&mut repo, 1).remove(0);
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
+    repo.register_worker(&worker(&plan, "w", 1)).unwrap();
+    repo.heartbeat_worker(&hb("w", 1), now).unwrap();
+    repo.prepare_waiting(now).unwrap();
+    let mut report = repo.preparation_commands("w").unwrap()[0].0.clone();
+    report.as_object_mut().unwrap().remove("selection");
+    report.as_object_mut().unwrap().remove("deadline_at_ms");
+    report["state"] = json!("ready");
+    repo.report_preparation("w", &report, now).unwrap();
+    assert!(reserve(&mut repo, "e-0", now).is_some());
+    let assigned = repo.assigned("w").unwrap();
+    assert_eq!(assigned.len(), 1);
+    // A free alternative must not take over an existing reservation.
+    repo.register_worker(&worker(&plan, "a", 1)).unwrap();
+    repo.heartbeat_worker(&hb("a", 1), now).unwrap();
+    repo.prepare_waiting(now + 1).unwrap();
+    report["state"] = json!("failed");
+    report["error_code"] = json!("RESOURCE_CACHE_INVALIDATED");
+    repo.report_preparation("w", &report, now + 2).unwrap();
+    drop(repo);
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    repo.prepare_waiting(now + 1001).unwrap();
+    assert!(repo.preparation_commands("w").unwrap().is_empty());
+    repo.prepare_waiting(now + 1002).unwrap();
+    let commands = repo.preparation_commands("w").unwrap();
+    assert_eq!(commands.len(), 1);
+    assert!(!commands[0].1);
+    assert_eq!(commands[0].0["generation"].as_u64().unwrap(), report["generation"].as_u64().unwrap() + 1);
+    assert_eq!(commands[0].0["deadline_at_ms"], plan["deadline_at_ms"]);
+    assert!(repo.preparation_commands("a").unwrap().is_empty());
+    report["state"] = json!("ready");
+    report.as_object_mut().unwrap().remove("error_code");
+    repo.report_preparation("w", &report, now + 1003).unwrap();
+    assert_eq!(repo.preparation_commands("w").unwrap(), commands);
+    complete_preparations(&mut repo, now + 1004);
+    assert!(repo.preparation_commands("w").unwrap().is_empty());
+    assert_eq!(repo.assigned("w").unwrap(), assigned);
+    assert!(repo.assigned("a").unwrap().is_empty());
+    // Cancellation removes demand; it must not trigger another preparation.
+    report["generation"] = commands[0].0["generation"].clone();
+    report["state"] = json!("failed");
+    report["error_code"] = json!("RESOURCE_CACHE_INVALIDATED");
+    repo.report_preparation("w", &report, now + 1005).unwrap();
+    repo.cancel_episode(&json!({"episode_id":"e-0","reason":"user"}), now + 1006).unwrap();
+    repo.prepare_waiting(now + 2006).unwrap();
+    assert!(repo.preparation_commands("w").unwrap().is_empty());
+}
+
+#[test]
+fn warmup_cache_invalidation_reuses_the_generation_fenced_queue() {
+    use uenv_common::ports::{Clock, SystemClock};
+    let now = SystemClock.unix_time_ms();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = EpisodeRepository::open(&tmp.path().join("warm-invalidation.db"), 10).unwrap();
+    let plan = fixture("execution_plan");
+    repo.register_worker(&worker(&plan, "w", 1)).unwrap();
+    repo.heartbeat_worker(&hb("w", 0), now).unwrap();
+    let selection = uenv_common::preparation::selection(&plan).unwrap().unwrap();
+    repo.warm_resources(&json!({"intent_id":"cache-invalidation","worker_ids":["w"],"selections":[selection]}), now).unwrap();
+    repo.prepare_waiting(now).unwrap();
+    let mut report = repo.preparation_commands("w").unwrap()[0].0.clone();
+    report.as_object_mut().unwrap().remove("selection");
+    report.as_object_mut().unwrap().remove("deadline_at_ms");
+    report["state"] = json!("ready");
+    repo.report_preparation("w", &report, now).unwrap();
+    report["state"] = json!("failed");
+    report["error_code"] = json!("RESOURCE_CACHE_INVALIDATED");
+    repo.report_preparation("w", &report, now + 1).unwrap();
+    assert_eq!(repo.warmup_status("cache-invalidation").unwrap()["preparations"][0]["state"], "pending");
+    repo.prepare_waiting(now + 1000).unwrap();
+    assert!(repo.preparation_commands("w").unwrap().is_empty());
+    repo.prepare_waiting(now + 1001).unwrap();
+    let commands = repo.preparation_commands("w").unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].0["generation"].as_u64().unwrap(), report["generation"].as_u64().unwrap() + 1);
+    assert!(repo.assigned("w").unwrap().is_empty());
 }
 
 #[test]

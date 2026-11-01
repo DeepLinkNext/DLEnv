@@ -5,11 +5,33 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from uenv.bridge.integrations.verl import local
+from uenv.bridge import training_local as local
 from uenv.bridge.management_gateway import GatewayError
 
 
 class TrainingRecoveryTests(unittest.TestCase):
+    def test_native_cleanup_failure_is_reported_without_claiming_resource_release(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'registration.json').write_text(json.dumps({'training_attempt_id':'attempt-one'}))
+            manager = Mock()
+            manager.request.side_effect = lambda path, *args, **kwargs: (
+                {'pending_runs':0,'queued_episodes':0,'policy':{'max_pending_runs':4,'max_queued_episodes':8}}
+                if path=='/quota' else {'current_attempt_id':'attempt-one','stop_requested':False})
+            adapter = SimpleNamespace(preflight=Mock(), cleanup_local=Mock(side_effect=RuntimeError('private detail')))
+            process = Mock(returncode=0); process.poll.return_value = 0
+            with patch.object(local,'get_framework',return_value=adapter), \
+                 patch.object(local,'prepare',return_value=(root,'training-one')), \
+                 patch.object(local.subprocess,'Popen',return_value=process):
+                with self.assertRaisesRegex(RuntimeError,'TRAINING_RESOURCE_CLEANUP_FAILED'):
+                    local.start(manager,'training-one',{}, {},framework='slime')
+            observation = next(c.args[1] for c in manager.request.call_args_list if c.args[0].endswith('/observe'))
+            self.assertEqual(observation['state'],'failed')
+            self.assertFalse(observation['resources_released'])
+            self.assertEqual(observation['error'],'TRAINING_RESOURCE_CLEANUP_FAILED')
+            self.assertNotIn('private',json.dumps(observation))
+
     def test_transient_observation_retry_preserves_attempt_and_never_retries_auth(self):
         manager=Mock()
         manager.request.side_effect=[TimeoutError(),{'stop_requested':False}]
@@ -79,14 +101,15 @@ class TrainingRecoveryTests(unittest.TestCase):
             body={'run':{},'trainer':{},'validation_run':{},'mode':'sync','name':'original'}
             recovery={'previous_attempt_id':'old','checkpoint_path':'/local/global_step_10','checkpoint_step':10,'configuration':body}
             manager=Mock()
+            dataset={'id':'data','revision':'fixed','split':'train','subset':''}
             manager.request.side_effect=[{'training_id':'stable','training_attempt_id':'new'},
                 {'current_attempt_id':'new','stop_requested':False},
-                {'run':{},'offset':0,'next_offset':None,'samples':[{'task':{'sample_id':'train','dataset':{'id':'set'}}}]},
+                {'run':{},'samples':[{'task':{'dataset':dataset,'sample_id':'train'}}],'offset':0,'next_offset':None},
                 {'current_attempt_id':'new','stop_requested':False},
-                {'run':{},'offset':0,'next_offset':None,'samples':[{'task':{'sample_id':'heldout','dataset':{'id':'set'}}}]}]
+                {'run':{},'samples':[{'task':{'dataset':dataset,'sample_id':'heldout'}}],'offset':0,'next_offset':None}]
             cfg={'uenv':{},'trainer':{}}
             with patch.object(local,'launch_request',return_value=body),patch.object(local.jobs,'validate_config',return_value=cfg),\
-                 patch.object(local.jobs,'_sample_identities',side_effect=[{'train'},{'heldout'}]),patch.object(local.jobs,'configure_recipe') as configure:
+                 patch.object(local.jobs,'_sample_identities',side_effect=[{'train'},{'heldout'}]),patch.object(local.get_framework('verl'),'configure_recipe') as configure:
                 local.prepare(manager,'stable',{}, {},mode='sync',name='original',directory=root,config=None,recovery=recovery)
             self.assertEqual(configure.call_args.args[0]['uenv']['training_attempt_id'],'new')
             self.assertEqual(cfg['trainer'],{'resume_mode':'resume_path','resume_from_path':'/local/global_step_10','del_local_ckpt_after_load':False})

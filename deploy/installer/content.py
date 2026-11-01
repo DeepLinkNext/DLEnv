@@ -148,7 +148,7 @@ def verify_workers(metrics, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("components", "hub", "drain", "configurations", "read-yaml", "health", "workers"))
+    parser.add_argument("operation", choices=("components", "platform", "hub", "drain", "configurations", "read-yaml", "health", "workers"))
     args = parser.parse_args()
     request = json.load(sys.stdin)
     if args.operation == "workers":
@@ -165,7 +165,7 @@ def main():
             raise ValueError("Each service configuration must be a YAML mapping")
     elif args.operation == "read-yaml":
         result = yaml.safe_load(Path(request["path"]).read_text(encoding="utf-8"))
-    elif args.operation == "components":
+    elif args.operation in {"components", "platform"}:
         # Inspect the current declaration without downloads or stale probe reports.
         config = request["config"]
         runtime = config["runtime"]
@@ -173,7 +173,10 @@ def main():
         names = (["process"] if runtime.get("process_profiles") else []) + [name for name in ("docker", "podman") if runtime.get(name)]
         from uenv.sdk.component_registry import builtin_backends, installed_components
         backend = builtin_backends(names)
-        result = installed_components(config["components"], root / runtime["platform_rootfs"], backend)["metadata"]
+        # Normal Worker registration advertises platform backends. Task packages
+        # retain their complete integrity/probe checks in resource preparation.
+        result = (backend if args.operation == "platform" else
+                  installed_components(config["components"], root / runtime["platform_rootfs"], backend)["metadata"])
     elif args.operation == "hub":
         result = initialize_hub(Path(request["release"]), request["endpoint"],
             publish=request.get("publish", False), components=request["components"], installation_root=request.get("installation_root"))

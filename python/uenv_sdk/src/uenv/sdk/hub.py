@@ -274,6 +274,25 @@ class HubClient:
             raise ValueError("Hub image identity mismatch")
         return result
 
+    def ensure_image(self, ref, *, platform=None, storage=None):
+        """Match or import an image by floating tag or pinned digest; return DatasetImage."""
+        request = {"ref": ref}
+        if platform is not None:
+            request["platform"] = platform
+        if storage is not None:
+            request["storage"] = deepcopy(storage)
+        self._registry.validate("HubImageEnsure", request)
+        result = self._json("/images/ensure", request, timeout=max(self.publication_timeout, 3700))
+        self._registry.validate("DatasetImage", result)
+        return result
+
+    def resolve_image(self, image, *, platform="linux/amd64"):
+        """Read-only DatasetImage lookup (pinned key or unique same-repo floating match)."""
+        request = {"image": image, "platform": platform}
+        result = self._json("/images/resolve", request)
+        self._registry.validate("DatasetImage", result)
+        return result
+
     def publish_data_manifest(self, manifest):
         self._registry.validate("HubDataManifest", manifest)
         result = self._json("/data/publish", manifest, timeout=self.publication_timeout)

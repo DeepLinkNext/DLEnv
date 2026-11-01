@@ -35,6 +35,8 @@ pub fn router(state: AppState) -> Router {
         .route("/packages/resolve", post(package))
         .route("/data/publish", post(publish_data))
         .route("/images/import", post(import_image))
+        .route("/images/ensure", post(ensure_image))
+        .route("/images/resolve", post(resolve_image))
         .route("/images/storage", post(image_storage))
         .route("/data/resolve", post(data))
         .route("/data/samples", post(samples))
@@ -84,6 +86,12 @@ async fn image_storage(State(s): State<AppState>, Json(v): Json<Value>) -> ApiRe
 }
 async fn import_image(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
     Ok(Json(s.registry.import_image(&v, &s.config.images).await?))
+}
+async fn ensure_image(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+    Ok(Json(s.registry.ensure_image(&v, &s.config.images).await?))
+}
+async fn resolve_image(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
+    Ok(Json(s.registry.resolve_image(&v).await?))
 }
 async fn publish_data(State(s): State<AppState>, Json(v): Json<Value>) -> ApiResult<Json<Value>> {
     Ok(Json(s.registry.publish_data(v).await?))
@@ -177,8 +185,24 @@ async fn archive_package(
 
 async fn service_auth(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let path = request.uri().path();
-    let read = ["/packages/list","/packages/catalog","/releases/list","/data/list","/data/catalog","/data/versions","/packages/resolve","/data/resolve","/data/samples","/files/read"];
-    let scope = if read.contains(&path.trim_start_matches("/api/v1")) { "hub.read" } else { "hub.write" };
+    let read = [
+        "/packages/list",
+        "/packages/catalog",
+        "/releases/list",
+        "/data/list",
+        "/data/catalog",
+        "/data/versions",
+        "/packages/resolve",
+        "/data/resolve",
+        "/data/samples",
+        "/files/read",
+        "/images/resolve",
+    ];
+    let scope = if read.contains(&path.trim_start_matches("/api/v1")) {
+        "hub.read"
+    } else {
+        "hub.write"
+    };
     match uenv_common::service_auth::authorize(request.headers().get("authorization").and_then(|v| v.to_str().ok()), scope, None) {
         Ok(()) => next.run(request).await,
         Err(e) => (if e.message()=="SERVICE_SCOPE_DENIED" { axum::http::StatusCode::FORBIDDEN } else { axum::http::StatusCode::UNAUTHORIZED }, Json(serde_json::json!({"error":{"message":e.message()}}))).into_response(),

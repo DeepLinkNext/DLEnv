@@ -1,0 +1,81 @@
+model_recipe: qwen2.5-0.5B
+slime:
+  hf_checkpoint: /models/Qwen2.5-0.5B-Instruct
+  actor_num_nodes: 1
+  actor_num_gpus_per_node: 1
+  rollout_num_gpus: 1
+  rollout_num_gpus_per_engine: 1
+  tensor_model_parallel_size: 1
+  pipeline_model_parallel_size: 1
+  context_parallel_size: 1
+  num_rollout: 2491
+  rollout_batch_size: 3
+  n_samples_per_prompt: 4
+  global_batch_size: 12
+  rollout_max_prompt_len: 2048
+  rollout_max_response_len: 256
+  rollout_temperature: 1.0
+  rollout_top_p: 1.0
+  advantage_estimator: grpo
+  optimizer: adam
+  lr: 1.0e-06
+  attention_backend: flash
+  sglang_mem_fraction_static: 0.3
+  sglang_max_total_tokens: 8192
+  eval_interval: 100
+  save_interval: 100
+uenv:
+  timeout: 960
+  listen_host: 127.0.0.1
+  advertise_host: 127.0.0.1
+  tls: null
+  validation_run:
+    purpose: training
+    dataset:
+      id: full-gsm8k
+      revision: REPLACE_WITH_PUBLISHED_REVISION
+      split: test
+      subset: ''
+    agent:
+      implementation:
+        id: agents/plain
+        version: 1.0.3
+      config:
+        history_policy: full
+        system_prompt: ''
+    tools: []
+    scoring:
+      enabled: true
+    backend:
+      implementation:
+        id: backends/process
+        version: 1.0.0
+      resources:
+        cpu_cores: 1
+        memory_bytes: 2147483648
+        process_limit: 128
+        disk_bytes: 2147483648
+    model:
+      endpoint: http://127.0.0.1:9001/v1
+      model_id: /models/Qwen2.5-0.5B-Instruct
+      credential_ref: ''
+      source: real
+      generation:
+        temperature: 1
+        top_p: 1
+        max_output_tokens: 256
+        stop: []
+      max_transport_retries: 0
+    limits:
+      total_timeout_ms: 900000
+      finalize_reserve_ms: 240000
+      max_generations: 1
+      max_tool_calls: 0
+      max_total_output_tokens: 256
+    retry:
+      max_attempts: 1
+      initial_backoff_ms: 500
+      max_backoff_ms: 5000
+    trajectory_retention_days: 7
+    training:
+      require_token_trace: true

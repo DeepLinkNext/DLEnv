@@ -200,7 +200,7 @@ class DeploymentBoundaries(unittest.TestCase):
         # Exercise the real interpreter reader and preserve authored YAML bytes.
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
-            release, generation = home / "release", home / "generation"
+            release, generation = home / "release", home / "generations/test"
             release.mkdir()
             (release / "venv").symlink_to(sys.prefix, target_is_directory=True)
             (release / "deploy/installer").mkdir(parents=True)
@@ -231,7 +231,7 @@ class DeploymentBoundaries(unittest.TestCase):
             credential.write_text('{"model": "test-key-after-install"}')
             # Model key changes are not service-configuration changes.
             self.assertEqual(deploy.configuration_hashes(generation), configuration_hashes)
-            next_generation = home / "next-generation"
+            next_generation = home / "generations/next"
             deploy.build_configuration(home, release, next_generation, settings, identities)
             self.assertEqual(json.loads(credential.read_text()), {"model": "test-key-after-install"})
             self.assertEqual(
@@ -361,14 +361,14 @@ class DeploymentBoundaries(unittest.TestCase):
             state = {"settings": {"mode":"worker"}, "units":{"worker":"test"},
                      "active":{"release":"/release", "generation":str(home)}}
             configs = {"worker":{"worker_id":"worker-1", "endpoint":"http://127.0.0.1:19110"}}
-            with patch.object(deploy, "active", return_value=True), patch.object(deploy, "content", side_effect=lambda r,op,q: {"components": []} if op == "components" else configs), patch.object(deploy, "run") as run:
+            with patch.object(deploy, "active", return_value=True), patch.object(deploy, "content", side_effect=lambda r,op,q: {"components": []} if op == "platform" else configs), patch.object(deploy, "run") as run:
                 deploy.check_services(home, state)
             self.assertEqual(run.call_args.args[0][2], home / "config/worker.yaml")
 
     def test_both_entrypoints_use_the_same_registration_verifier(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
-            component = {"id":"agents/plain", "version":"1.0.1", "digest":"sha256:" + "a"*64}
+            component = {"id":"backends/process", "version":"1.0.1", "digest":"sha256:" + "a"*64}
             # A stale installation probe must not decide current component identities.
             deploy.write_json(home / "probe.json", {"registration_components":[]})
             configs = {"server":{"metrics":{"listen":"127.0.0.1:19130"}},
@@ -378,7 +378,7 @@ class DeploymentBoundaries(unittest.TestCase):
                          "active":{"release":"/release","generation":str(home)}}
                 checks = []
                 def content(release, operation, request, **kw):
-                    if operation == "components":
+                    if operation == "platform":
                         return {"components": [{"component": component}]}
                     if operation == "workers":
                         checks.append(request)
@@ -718,7 +718,7 @@ class DeploymentBoundaries(unittest.TestCase):
             def content(release, operation, request):
                 return original(ROOT, operation, request)
             with patch.object(deploy, "content", side_effect=content):
-                deploy.build_configuration(root / "owned", ROOT, root / "owned/generation", settings, {})
+                deploy.build_configuration(root / "owned", ROOT, root / "owned/generations/test", settings, {})
             credentials = root / "owned/credentials"
             self.assertEqual([path.name for path in credentials.iterdir()], ["model-credentials.json"])
             self.assertEqual(json.loads((credentials / "model-credentials.json").read_text()), {})
@@ -740,7 +740,7 @@ class DeploymentBoundaries(unittest.TestCase):
             def content(release, operation, request):
                 return original(ROOT, operation, request)
             with patch.object(deploy, "content", side_effect=content):
-                deploy.build_configuration(root / "owned", ROOT, root / "owned/generation", settings, {})
+                deploy.build_configuration(root / "owned", ROOT, root / "owned/generations/test", settings, {})
             credentials = root / "owned/credentials/worker"
             self.assertEqual({p.name for p in credentials.iterdir()}, {"tls.crt", "tls.key"})
             self.assertEqual((credentials / "tls.crt").read_bytes(), certificate.read_bytes())

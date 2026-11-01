@@ -77,7 +77,6 @@ algorithm:
 trainer:
   use_v1: false  # Preserve the installed VeRL 0.9 worker path.
   del_local_ckpt_after_load: false  # Retain local checkpoint evidence after loading.
-  use_legacy_worker_impl: disable  # Forward the actual parameter version to each rollout.
   nnodes: 1
   n_gpus_per_node: 1
   total_epochs: 1

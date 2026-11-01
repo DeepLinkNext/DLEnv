@@ -15,7 +15,7 @@ class GatewayTrainingClient(ManagementGatewayClient):
 
     def submit_training(self, run, samples, *, seed=0, stop_event=None):
         if len(samples)!=1 or set(samples[0]) != {'task'}:
-            raise ValueError('ONE_PUBLIC_VERL_TASK_REQUIRED')
+            raise ValueError('ONE_PUBLIC_TRAINING_TASK_REQUIRED')
         task = samples[0]['task']
         authored = deepcopy(run); authored.pop('run_id',None)
         authored['dataset'] = {**task['dataset'],'sample_ids':[task['sample_id']]}

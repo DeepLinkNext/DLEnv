@@ -1709,7 +1709,9 @@
         "platform_rootfs": "config/../rootfs",
         "session_directory": "state/worker/sessions",
         "preparation": {
-          "mode": "eager"
+          "min_free_bytes": 1073741824,
+          "reserve_bytes_per_preparation": 268435456,
+          "concurrency": 4
         },
         "default_process_profile": "tutorial",
         "process_profiles": {
@@ -1721,6 +1723,43 @@
         }
       },
       "tls": null
+    }
+  },
+  "slime": {
+    "sync": {
+      "model_recipe": "qwen2.5-0.5B",
+      "slime": {
+        "hf_checkpoint": "???",
+        "actor_num_nodes": 1,
+        "actor_num_gpus_per_node": 1,
+        "rollout_num_gpus": 1,
+        "rollout_num_gpus_per_engine": 1,
+        "tensor_model_parallel_size": 1,
+        "pipeline_model_parallel_size": 1,
+        "context_parallel_size": 1,
+        "num_rollout": 4,
+        "rollout_batch_size": 2,
+        "n_samples_per_prompt": 4,
+        "global_batch_size": 8,
+        "rollout_max_prompt_len": 2048,
+        "rollout_max_response_len": 256,
+        "rollout_temperature": 1,
+        "rollout_top_p": 1,
+        "advantage_estimator": "grpo",
+        "optimizer": "adam",
+        "lr": 0.000001,
+        "attention_backend": "flash",
+        "sglang_mem_fraction_static": 0.3,
+        "sglang_max_total_tokens": 8192,
+        "eval_interval": 1,
+        "save_interval": 1
+      },
+      "uenv": {
+        "timeout": 960,
+        "listen_host": "127.0.0.1",
+        "advertise_host": "127.0.0.1",
+        "tls": null
+      }
     }
   },
   "verl": {
@@ -1828,7 +1867,6 @@
       "trainer": {
         "use_v1": false,
         "del_local_ckpt_after_load": false,
-        "use_legacy_worker_impl": "disable",
         "nnodes": 1,
         "n_gpus_per_node": 1,
         "total_epochs": 1,
@@ -1940,7 +1978,6 @@
         }
       },
       "trainer": {
-        "use_legacy_worker_impl": "disable",
         "nnodes": 1,
         "n_gpus_per_node": 1,
         "total_epochs": 1,

@@ -37,3 +37,48 @@ def prepare_training(run, output, *, config=None):
                 record['private_data'] = episode['private_data']
             stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False)+'\n')
     return {'samples':len(prepared['episodes']), 'output':str(destination)}
+
+
+class PreparedTrainingInput:
+    """Indexed canonical input shared by framework datasets and projections."""
+
+    def __init__(self, paths, *, max_samples=-1):
+        import hashlib
+        self.records = []
+        self.digests = {}
+        self.file_states = {}
+        paths = [paths] if isinstance(paths, (str, Path)) else paths
+        for filename in paths:
+            path = Path(filename).resolve()
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                while True:
+                    offset = stream.tell()
+                    line = stream.readline()
+                    if not line:
+                        break
+                    digest.update(line)
+                    if line.strip() and (max_samples <= 0 or len(self.records) < max_samples):
+                        self.records.append((str(path), offset))
+            self.digests[str(path)] = "sha256:" + digest.hexdigest()
+            stat = path.stat()
+            self.file_states[str(path)] = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            if max_samples > 0 and len(self.records) >= max_samples:
+                break
+        if not self.records:
+            raise ValueError("Nonempty prepared UEnv training samples required")
+
+    def __len__(self):
+        return len(self.records)
+
+    def __getitem__(self, index):
+        filename, offset = self.records[index]
+        stat = Path(filename).stat()
+        if (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) != self.file_states[filename]:
+            raise ValueError("UENV_PREPARED_INPUT_CHANGED")
+        with open(filename, "rb") as stream:
+            stream.seek(offset)
+            row = json.loads(stream.readline())
+        if not isinstance(row, dict) or "task" not in row or row.keys() - {"task", "private_data"}:
+            raise ValueError("Expected a prepared UEnv task/private_data record")
+        return row

@@ -4,6 +4,7 @@ pub mod resource_estimate;
 pub mod resource_fit;
 pub mod run_management;
 
+pub mod instance_image_map;
 pub mod model_service;
 pub mod monitoring;
 

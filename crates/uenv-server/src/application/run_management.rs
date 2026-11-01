@@ -19,6 +19,15 @@ impl RunManagementApplication {
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
             .warm_resources(request, now)
     }
+    /// A control-plane credential may prepare only its own registered Worker.
+    /// Management callers retain their existing multi-Worker operation.
+    pub fn warm_worker_resources(&self, worker: &str, request: &Value, now: u64) -> Result<Value> {
+        self.schema.validate("ResourceWarmupRequest", request)?;
+        if request["worker_ids"] != serde_json::json!([worker]) {
+            return Err(ControlError::new("WORKER_IDENTITY_MISMATCH"));
+        }
+        self.warm_resources(request, now)
+    }
     pub fn warmup_status(&self, query: &Value) -> Result<Value> {
         self.schema.validate("ResourceWarmupQuery", query)?;
         self.repository

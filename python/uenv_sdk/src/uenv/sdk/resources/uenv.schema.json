@@ -3828,6 +3828,34 @@
         "image"
       ]
     },
+    "HubImageEnsure": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：Hub 按需镜像就绪】接受浮动 tag 或已钉死引用；Hub 先按仓库/digest 匹配已入库记录，未命中则钉死并导入内部 Registry",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "description": "【功能：Hub 按需镜像就绪】上游镜像引用：repo:tag 或 repo@sha256:…"
+        },
+        "platform": {
+          "type": "string",
+          "enum": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "description": "【功能：Hub 按需镜像就绪】目标平台；省略时使用 Hub images.platform"
+        },
+        "storage": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/HubImageStoragePolicy",
+          "description": "【功能：存储管理】storage"
+        }
+      },
+      "required": [
+        "ref"
+      ]
+    },
     "DatasetImage": {
       "type": "object",
       "additionalProperties": false,
@@ -4655,6 +4683,14 @@
             "local",
             "ray"
           ]
+        },
+        "framework": {
+          "type": "string",
+          "description": "【功能：训练框架接入】训练框架身份；历史记录允许省略，新训练登记显式提供",
+          "enum": [
+            "verl",
+            "slime"
+          ]
         }
       },
       "required": [
@@ -4848,6 +4884,10 @@
           "description": "【功能：平台运行控制】training_attempt_id",
           "minLength": 1,
           "maxLength": 256
+        },
+        "resources_released": {
+          "type": "boolean",
+          "description": "【功能：训练生命周期】所属框架资源释放已确认；false 表示尚未确认，省略表示未知"
         }
       },
       "required": [

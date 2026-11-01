@@ -19,7 +19,7 @@ from uenv.bridge.client_settings import ClientSettings
 def extract(test, relative, name, namespace, owner=None, source=None):
     root = os.environ.get("UENV_VERL_SOURCE")
     if not root:
-        test.skipTest("Set UENV_VERL_SOURCE to pinned VeRL v0.7.1")
+        test.skipTest("Set UENV_VERL_SOURCE to pinned VeRL v0.9.0")
     path = Path(root)/relative
     tree = ast.parse(source if source is not None else path.read_text(encoding="utf-8"))
     scope = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == owner).body if owner else tree.body
@@ -42,16 +42,17 @@ class NativeSourceTests(unittest.IsolatedAsyncioTestCase):
                 self.num_preempted,self.stop_reason=num_preempted,stop_reason
                 self.extra_fields,self.routed_experts=extra_fields or {},None
         class Base:
-            def __init__(self):
+            def __init__(self, **kwargs):
                 self.config=NS(async_training=NS(partial_rollout=True));self.requests=[]
                 self.segments=[Output([11],[-.1],stop_reason="aborted",extra_fields={"global_steps":4}),
                     Output([12],[-.2],stop_reason="completed",extra_fields={"global_steps":5})]
             async def generate(self, request_id, **kwargs):
                 self.requests.append((list(kwargs["prompt_ids"]),dict(kwargs["sampling_params"])))
                 return self.segments.pop(0)
-        cls=extract(self,"verl/experimental/fully_async_policy/agent_loop/agent_loop.py",
-            "FullyAsyncLLMServerManager",{"AsyncLLMServerManager":Base,"TokenOutput":Output})
-        manager=cls()
+        cls=extract(self,"verl/workers/rollout/llm_server.py",
+            "FullyAsyncLLMServerClient",{"LLMServerClient":Base,"TokenOutput":Output,
+            "normalize_token_ids":list,"asyncio":asyncio})
+        manager=cls(config=NS())
         actual=await manager.generate("task",prompt_ids=[10],sampling_params={"max_tokens":10})
         self.assertEqual((actual.token_ids,actual.log_probs),([11,12],[-.1,-.2]))
         self.assertEqual(actual.extra_fields,{"global_steps":5,"min_global_steps":4,"max_global_steps":5})
@@ -68,12 +69,13 @@ class NativeSourceTests(unittest.IsolatedAsyncioTestCase):
             injected.update(kwargs);return Plugin()
         method=extract(self,"verl/experimental/agent_loop/agent_loop.py","_run_agent_loop",{
             "rollout_trace_attr":lambda **kw:nullcontext(),"_agent_loop_registry":{"uenv":{"_target_":"plugin"}},
-            "hydra":NS(utils=NS(instantiate=instantiate)),"DictConfigWrap":lambda config:config},owner="AgentLoopWorker")
-        worker=NS(config=NS(data={}),server_manager=object(),tokenizer=object(),processor=None,dataset_cls=object)
-        worker._agent_loop_postprocess=AsyncMock(side_effect=lambda output,**kw:output)
+            "hydra":NS(utils=NS(instantiate=instantiate)),"DictConfigWrap":lambda config:config,
+            "ToolListWrap":list},owner="AgentLoopWorker")
+        worker=NS(config=NS(data={}),llm_client=object(),tokenizer=object(),processor=None,dataset_cls=object,tools=[])
+        worker._agent_loop_postprocess=AsyncMock(side_effect=lambda output,*args,**kw:output)
         actual=await method(worker,{},dict(step=0,sample_index=0,rollout_n=0,validate=False),agent_name="uenv",task="sample")
         self.assertIs(actual,result)
-        self.assertIs(injected["server_manager"],worker.server_manager)
+        self.assertIs(injected["server_manager"],worker.llm_client)
 
     def test_dispatch_fix_preserves_explicit_and_default_plugins(self):
         from importlib.resources import files

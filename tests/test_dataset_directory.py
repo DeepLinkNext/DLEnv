@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DatasetDirectoryTests(unittest.TestCase):
-    def test_each_integrated_adapter_builds_a_directory_from_its_published_wheel(self):
+    def test_published_wheels_build_demo_data_or_reject_unpinned_v2(self):
         import shutil
         from tests.fixtures.manual_examples.scripts.make_swe_demo import create
         with tempfile.TemporaryDirectory() as temporary:
@@ -44,6 +44,13 @@ class DatasetDirectoryTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, "-c",
                         "import sys; from uenv.sdk.data_publication import build_dataset_directory; build_dataset_directory(*sys.argv[1:])",
                         str(data), str(release), str(output)], capture_output=True, text=True)
+                    if name == "swe_pro":
+                        # V2 accepts only pinned official bytes. The synthetic demo
+                        # must fail provenance validation, even from a built wheel.
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("SWE_PRO_V2_PARQUET_HASH_MISMATCH", result.stderr)
+                        self.assertFalse((output / "0/dataset-release.json").exists())
+                        continue
                     self.assertEqual(result.returncode, 0, result.stderr)
                     snapshot = json.loads((output / "0/dataset-release.json").read_bytes())
                     self.assertEqual(snapshot["manifest"]["dataset_package"], component)

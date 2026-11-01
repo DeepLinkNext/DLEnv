@@ -213,10 +213,9 @@ async fn serve(
     if config.runtime.podman.is_some() {
         names.push("podman");
     }
-    // EnvGateway is enabled only when the Worker has an explicitly configured
-    // gateway endpoint and credential source; it is a remote execution adapter
-    // and therefore is not included in local image-driver probing.
-    if std::env::var_os("UENV_ENV_GATEWAY_URL").is_some() {
+    // Local instance sessions reuse the Docker engine; the legacy remote
+    // env-gateway adapter is only probed when explicitly selected.
+    if uenv_worker::application::episode_service::env_gateway_capability_enabled() {
         names.push("env-gateway");
     }
     for dataset in &config.components.datasets {
@@ -352,11 +351,16 @@ async fn serve(
             return Err("Agent package missing".into());
         }
     }
-    // The env-gateway capability is derived from the actual adapter
-    // configuration, never from the free-form deployment capability list:
-    // Server instance placement requires `env_gateway.v1`.
+    // Instance placement capabilities are derived from the actual provider
+    // configuration, never from the free-form deployment capability list.
+    // Server instance plans require `local_instance.v1` (local Docker).
     let mut advertised_capabilities = config.capabilities.clone();
-    if std::env::var_os("UENV_ENV_GATEWAY_URL").is_some() {
+    if uenv_worker::application::episode_service::local_instance_capability_enabled(
+        config.runtime.docker.is_some(),
+    ) {
+        advertised_capabilities.insert("local_instance.v1".to_owned());
+    }
+    if uenv_worker::application::episode_service::env_gateway_capability_enabled() {
         advertised_capabilities.insert("env_gateway.v1".to_owned());
     }
     let instance_id = format!(
@@ -420,6 +424,11 @@ async fn serve(
         }
     }
     for dispatch in &remaining {
+        // Instance sessions are reconciled by recover_interrupted (orphan /
+        // WORKER_RESTART). ManagedExecutor.recover expects dataset/agent plans.
+        if dispatch["plan"]["execution_kind"] == "instance_interaction" {
+            continue;
+        }
         executor.recover(&dispatch["plan"])?;
     }
     let mut files = uenv_common::storage::LocalFileStore::open(&config.files)?;
@@ -477,16 +486,23 @@ async fn serve(
             return Ok(());
         }
     }
-    let service = Arc::new(
-        WorkerEpisodeService::new(
-            schema.clone(),
-            registration,
-            config.epoch,
-            ledger,
-            config.files.clone(),
-        )?
-        .with_checkpoint_store(checkpoints.clone()),
-    );
+    let mut episode_service = WorkerEpisodeService::new(
+        schema.clone(),
+        registration,
+        config.epoch,
+        ledger,
+        config.files.clone(),
+    )?
+    .with_checkpoint_store(checkpoints.clone());
+    if let Some(docker) = &executor.settings.docker {
+        episode_service = episode_service.with_local_docker(
+            uenv_runtime::local_instance::LocalDockerConfig {
+                executable: docker.executable.clone(),
+                socket: docker.socket.clone(),
+            },
+        );
+    }
+    let service = Arc::new(episode_service);
 
     let (health, health_service) = tonic_health::server::health_reporter();
     let control_plane = Arc::new(ControlPlaneClient::new(

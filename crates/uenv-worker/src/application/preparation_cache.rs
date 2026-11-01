@@ -373,7 +373,9 @@ mod tests {
         settings.preparation.min_free_bytes = 0;
         let (_, free) = uenv_runtime::backends::storage_capacity(root.path()).unwrap();
         assert!(free > 1024);
-        settings.preparation.reserve_bytes_per_preparation = free / 2 + 1;
+        // Leave headroom for ordinary free-space changes between live probes.
+        // Two reservations still exceed capacity by a substantial margin.
+        settings.preparation.reserve_bytes_per_preparation = free / 4 * 3;
         let first = cache.reserve(&settings, root.path()).unwrap();
         assert!(cache.reserve(&settings, root.path()).is_err());
         drop(first);

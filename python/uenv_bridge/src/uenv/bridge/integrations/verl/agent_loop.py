@@ -83,7 +83,7 @@ class _WorkerPreparation:
             raise
 
 
-# VeRL 0.7.1 constructs an AgentLoop per sample, but injects the same native
+# VeRL 0.9.0 constructs an AgentLoop per sample, but injects the same native
 # server manager throughout one worker's lifetime, in sync and fully async mode.
 # Weak keys bound reuse to that owner; values never reference the manager.
 _worker_preparations = WeakKeyDictionary()
