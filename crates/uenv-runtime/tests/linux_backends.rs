@@ -52,7 +52,10 @@ fn real_fixture(
                 profile_id: "test".into(),
                 rootfs: base.join(if online { "rootfs-python" } else { "rootfs" }),
                 bubblewrap: base.join("tools/usr/bin/bwrap"),
-                cgroup_parent: PathBuf::from("/sys/fs/cgroup"),
+                cgroup_parent: PathBuf::from(
+                    std::env::var("UENV_BACKEND_TEST_CGROUP")
+                        .expect("dedicated delegated test cgroup"),
+                ),
             },
             "backends/process",
             None,
@@ -66,7 +69,9 @@ fn real_fixture(
                 socket: base.join("dkr/docker.sock"),
                 isolation: HostIsolation {
                     bubblewrap: base.join("tools/usr/bin/bwrap"),
-                    cgroup_parent: "/sys/fs/cgroup".into(),
+                    cgroup_parent: std::env::var("UENV_BACKEND_TEST_CGROUP")
+                        .expect("dedicated delegated test cgroup")
+                        .into(),
                 },
             },
             "backends/docker",
@@ -77,7 +82,9 @@ fn real_fixture(
                 executable: base.join("pdm/podman"),
                 isolation: HostIsolation {
                     bubblewrap: base.join("tools/usr/bin/bwrap"),
-                    cgroup_parent: "/sys/fs/cgroup".into(),
+                    cgroup_parent: std::env::var("UENV_BACKEND_TEST_CGROUP")
+                        .expect("dedicated delegated test cgroup")
+                        .into(),
                 },
             },
             "backends/podman",
@@ -204,11 +211,13 @@ fn grading_files_are_private_bounded_and_cleaned_on_failure() {
     let data = vec![b'x'; 256 * 1024];
     for index in 0..36 {
         backend
-            .scoring_write("request.bin", index * data.len() as u64, &data)
+            .scoring_write("request.bin", index * data.len() as u64, &data, 10000)
             .unwrap();
     }
     assert_eq!(backend.scoring_read("request.bin", 0).unwrap(), data);
-    backend.scoring_write("editable.txt", 0, b"before").unwrap();
+    backend
+        .scoring_write("editable.txt", 0, b"before", 10000)
+        .unwrap();
     let mut command = backend
         .role_command(
             "sandbox",
@@ -274,7 +283,10 @@ fn real_backends_isolate_files_network_processes_and_freeze() {
         .unwrap();
     assert_eq!(run(&mut role, command_timeout, 4096).unwrap().exit_code, 0);
     if mode == "process" {
-        let group = PathBuf::from("/sys/fs/cgroup").join(session["session_id"].as_str().unwrap());
+        let group = PathBuf::from(
+            std::env::var("UENV_BACKEND_TEST_CGROUP").expect("dedicated delegated test cgroup"),
+        )
+        .join(session["session_id"].as_str().unwrap());
         for (field, expected) in [
             ("cpu.max", "50000 100000"),
             ("memory.max", "134217728"),
@@ -509,7 +521,7 @@ fn unavailable_podman_is_rejected_before_starting_resources() {
                 executable: PathBuf::from("/nonexistent/podman"),
                 isolation: HostIsolation {
                     bubblewrap: "/nonexistent/bwrap".into(),
-                    cgroup_parent: "/sys/fs/cgroup".into(),
+                    cgroup_parent: "/nonexistent/cgroup".into(),
                 },
             },
             &parent,
@@ -576,7 +588,9 @@ fn recovery_removes_private_grading_mount_after_interruption() {
         profile_id: "test".into(),
         rootfs: base.join("rootfs"),
         bubblewrap: base.join("tools/usr/bin/bwrap"),
-        cgroup_parent: "/sys/fs/cgroup".into(),
+        cgroup_parent: std::env::var("UENV_BACKEND_TEST_CGROUP")
+            .expect("dedicated delegated test cgroup")
+            .into(),
     };
     let plan = json!({"plan_digest":"grading-recovery-test","attempt_id":1});
     let mut backend = LinuxBackend::for_attempt(engine(), &parent, &plan).unwrap();
@@ -726,4 +740,132 @@ print("role-network-checked")
         );
     }
     backend.close().unwrap();
+}
+
+#[test]
+fn supervised_file_transfer_handles_large_input_and_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = std::fs::File::create(dir.path().join("out")).unwrap();
+    let bytes = vec![42; 2 * 1024 * 1024];
+    let mut command = Command::new("/bin/cat");
+    uenv_runtime::process::write_to_file(&mut command, file, &bytes, 10000).unwrap();
+    assert_eq!(std::fs::read(dir.path().join("out")).unwrap(), bytes);
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "sleep 30"]);
+    let file = std::fs::File::create(dir.path().join("blocked")).unwrap();
+    assert_eq!(
+        uenv_runtime::process::write_to_file(&mut command, file, &bytes, 50)
+            .unwrap_err()
+            .code,
+        "PROCESS_TIMEOUT"
+    );
+}
+
+#[test]
+#[ignore = "requires Linux sandbox tools and a dedicated test cgroup"]
+fn workspace_restore_and_scoring_pages_share_attempt_memory() {
+    let (base, mode, mut backend, mut spec, runtime) = real_fixture(false);
+    spec["resources"]["disk_bytes"] = json!(64 * 1024 * 1024);
+    let session = backend.open(&spec, runtime.as_ref(), false, 10000).unwrap();
+    let root = base
+        .join(if mode == "docker" {
+            "docker-sessions"
+        } else {
+            "sessions"
+        })
+        .join(session["session_id"].as_str().unwrap());
+    let cgroup = PathBuf::from(std::env::var("UENV_BACKEND_TEST_CGROUP").unwrap())
+        .join(session["session_id"].as_str().unwrap());
+    let shmem = || -> u64 {
+        std::fs::read_to_string(cgroup.join("memory.stat"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("shmem ").map(|n| n.parse().unwrap()))
+            .unwrap()
+    };
+    let baseline = shmem();
+    // Actual backend execution writes the ordinary workspace.
+    let result = backend
+        .execute(
+            &[
+                "/usr/bin/python3".into(),
+                "-c".into(),
+                "open('/workspace/task.bin', 'wb').write(b'x' * (4 * 1024 * 1024))".into(),
+            ],
+            10000,
+        )
+        .unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert!(shmem() >= baseline + 4 * 1024 * 1024);
+    let archive_root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        archive_root.path().join("restored.bin"),
+        vec![42; 4 * 1024 * 1024],
+    )
+    .unwrap();
+    let archive = uenv_runtime::checkpoint::archive_directory(archive_root.path()).unwrap();
+    backend.restore_workspace(&archive, 10000).unwrap();
+    assert!(shmem() >= baseline + 8 * 1024 * 1024);
+    backend.freeze(10000).unwrap();
+    backend.prepare_scoring(10000).unwrap();
+    let chunk = vec![17; 256 * 1024];
+    for index in 0..16 {
+        backend
+            .scoring_write("score.bin", index * chunk.len() as u64, &chunk, 10000)
+            .unwrap();
+    }
+    assert!(shmem() >= baseline + 12 * 1024 * 1024);
+    assert_eq!(
+        std::fs::metadata(root.join("scoring/score.bin"))
+            .unwrap()
+            .len(),
+        4 * 1024 * 1024
+    );
+    // A late allocation after an earlier observation must appear in the final sample.
+    let earlier = backend.resource_sample().unwrap()["memory_peak_bytes"]
+        .as_u64()
+        .unwrap();
+    for index in 0..48 {
+        backend
+            .scoring_write("late.bin", index * chunk.len() as u64, &chunk, 10000)
+            .unwrap();
+    }
+    backend.close().unwrap();
+    let final_sample = backend.resource_sample().unwrap();
+    assert!(final_sample["memory_peak_bytes"].as_u64().unwrap() >= 24 * 1024 * 1024);
+    assert!(final_sample["memory_peak_bytes"].as_u64().unwrap() >= earlier);
+    assert_eq!(
+        final_sample["workspace_memory_accounting"],
+        "task_cgroup_v1"
+    );
+    assert!(!cgroup.exists());
+    assert!(!root.exists());
+}
+
+#[test]
+#[ignore = "requires Linux sandbox tools and a dedicated test cgroup"]
+fn scoring_upload_cannot_escape_task_memory_limit() {
+    let (_, _, mut backend, mut spec, runtime) = real_fixture(false);
+    spec["resources"]["memory_bytes"] = json!(16 * 1024 * 1024);
+    spec["resources"]["disk_bytes"] = json!(64 * 1024 * 1024);
+    backend.open(&spec, runtime.as_ref(), false, 10000).unwrap();
+    backend.freeze(10000).unwrap();
+    backend.prepare_scoring(10000).unwrap();
+    let bytes = vec![0; 256 * 1024];
+    let mut rejected = false;
+    for index in 0..128 {
+        if backend
+            .scoring_write("bounded.bin", index * bytes.len() as u64, &bytes, 10000)
+            .is_err()
+        {
+            rejected = true;
+            break;
+        }
+    }
+    assert!(
+        rejected,
+        "32 MiB of uploaded files must not fit into 16 MiB of task RAM"
+    );
+    backend.close().unwrap();
+    assert_eq!(backend.resource_sample().unwrap()["oom_killed"], true);
 }

@@ -4,6 +4,24 @@ use uenv_contracts::ControlError;
 use uenv_contracts::Result;
 use uenv_contracts::canonical_bytes;
 
+/// Project physical capacity charges without changing execution/file quotas.
+/// Only upgraded built-in tmpfs backends include workspace pages in task RAM.
+/// Instances, unknown storage backends and old Workers retain disk admission.
+pub fn allocation(worker: &Value, plan: &Value, resources: &Value) -> Value {
+    let mut charged = resources.clone();
+    if worker["workspace_memory_accounting"] == "task_cgroup_v1"
+        && matches!(
+            plan.pointer("/backend/implementation/id")
+                .and_then(Value::as_str),
+            Some("backends/process" | "backends/docker" | "backends/podman")
+        )
+        && plan["execution_kind"] != "instance_interaction"
+    {
+        charged["disk_bytes"] = serde_json::json!(0);
+    }
+    charged
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Natural(Vec<u8>);
 
@@ -427,6 +445,37 @@ pub fn compatible(worker: &Value, plan: &Value) -> bool {
 mod available_capacity_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tmpfs_is_charged_once_only_on_accounting_capable_workers() {
+        let worker = json!({"workspace_memory_accounting":"task_cgroup_v1"});
+        let plan = json!({"backend":{"implementation":{"id":"backends/process"}}});
+        let resources =
+            json!({"cpu_cores":1,"memory_bytes":100,"disk_bytes":9999,"process_limit":8});
+        let charged = allocation(&worker, &plan, &resources);
+        assert_eq!(charged["disk_bytes"], 0);
+        assert_eq!(charged["memory_bytes"], 100);
+        let capacity = json!({"cpu_cores":2,"memory_bytes":200,"disk_bytes":1,"process_limit":16});
+        assert!(fits(&capacity, &[charged.clone(), charged.clone()]).unwrap());
+        assert!(!fits(&capacity, &[charged.clone(), charged.clone(), charged]).unwrap());
+        assert_eq!(allocation(&json!({}), &plan, &resources), resources);
+        assert_eq!(
+            allocation(
+                &worker,
+                &json!({"backend":{"implementation":{"id":"external/disk"}}}),
+                &resources
+            ),
+            resources
+        );
+        assert_eq!(
+            allocation(
+                &worker,
+                &json!({"execution_kind":"instance_interaction"}),
+                &resources
+            ),
+            resources
+        );
+    }
 
     #[test]
     fn clamp_adds_known_reservations_back_and_preserves_untrusted_dimensions() {

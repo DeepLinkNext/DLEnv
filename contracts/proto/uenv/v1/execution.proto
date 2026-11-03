@@ -151,6 +151,7 @@ message ResourceSample {
   optional string cpu_status = 14 [json_name = "cpu_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】CPU 维度采样状态；与内存维度独立\"}"];
   optional string process_status = 15 [json_name = "process_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】进程维度采样状态；与内存维度独立\"}"];
   optional string disk_status = 16 [json_name = "disk_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】磁盘维度采样状态；与内存维度独立\"}"];
+  optional string workspace_memory_accounting = 17 [json_name = "workspace_memory_accounting", (field_rule) = "{\"enum\":[\"task_cgroup_v1\"],\"description\":\"【功能：统一内存记账】内置后端的任务与评分 tmpfs 写入计入任务 cgroup；缺失表示旧版记账，不用于统一内存调度\"}"];
 }
 
 message WorkerRegistration {
@@ -166,6 +167,7 @@ message WorkerRegistration {
   optional string instance_id = 8 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u52a8\u6001\u51c6\u5907\u8282\u70b9\u8eab\u4efd\u3011instance_id\", \"minLength\": 1}"];
   optional int64 preparation_slots = 9 [(field_rule) = "{\"description\": \"\u3010\u529f\u80fd\uff1a\u52a8\u6001\u51c6\u5907\u8282\u70b9\u8eab\u4efd\u3011preparation_slots\", \"minimum\": 1, \"maximum\": 32}"];
 
+  optional string workspace_memory_accounting = 10 [json_name = "workspace_memory_accounting", (field_rule) = "{\"enum\":[\"task_cgroup_v1\"],\"description\":\"【功能：统一内存记账】内置后端的任务与评分 tmpfs 写入计入任务 cgroup；缺失表示旧版记账，不用于统一内存调度\"}"];
 }
 
 message AvailableResources {

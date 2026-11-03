@@ -1,6 +1,6 @@
 //! Linux process supervision. Namespace/cgroup isolation belongs to Backend;
 //! a process group alone is not a sandbox.
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -34,16 +34,53 @@ pub fn run_checked(
     output_limit: usize,
     check: impl Fn() -> Result<()>,
 ) -> Result<CommandOutput> {
+    run_io(command, timeout_ms, output_limit, check, None)
+}
+
+/// Stream bytes to an already validated destination through a supervised
+/// command. The caller places that command in the owning task cgroup.
+pub fn write_to_file(
+    command: &mut Command,
+    destination: std::fs::File,
+    input: &[u8],
+    timeout_ms: u64,
+) -> Result<()> {
+    let output = run_io(
+        command,
+        timeout_ms,
+        4096,
+        || Ok(()),
+        Some((destination, input)),
+    )?;
+    if output.exit_code != 0 {
+        return Err(ControlError::new("WORKSPACE_WRITE_FAILED"));
+    }
+    Ok(())
+}
+
+fn run_io(
+    command: &mut Command,
+    timeout_ms: u64,
+    output_limit: usize,
+    check: impl Fn() -> Result<()>,
+    transfer: Option<(std::fs::File, &[u8])>,
+) -> Result<CommandOutput> {
     check()?;
     if timeout_ms == 0 || output_limit == 0 {
         return Err(ControlError::new("INVALID_PROCESS_LIMIT"));
     }
     let started = Instant::now();
-    command
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let transferring = transfer.is_some();
+    command.process_group(0).stderr(Stdio::piped());
+    let mut input = if let Some((destination, input)) = transfer {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(destination));
+        input
+    } else {
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        &[]
+    };
     let mut child = command.spawn().map_err(|error| {
         // Diagnose launch limits without logging commands, bootstrap, or secrets.
         eprintln!(
@@ -57,7 +94,8 @@ pub fn run_checked(
         );
         ControlError::new("PROCESS_START_FAILED")
     })?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take().expect("piped stderr");
     let mut output = CommandOutput {
         exit_code: -1,
@@ -65,7 +103,12 @@ pub fn run_checked(
         stderr: vec![],
     };
     let result = (|| {
-        for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
+        for fd in stdout
+            .iter()
+            .map(AsRawFd::as_raw_fd)
+            .chain(stdin.iter().map(AsRawFd::as_raw_fd))
+            .chain([stderr.as_raw_fd()])
+        {
             // Linux F_SETFL / O_NONBLOCK; only these newly created pipes.
             if unsafe { fcntl(fd, 4, 2048) } < 0 {
                 return Err(ControlError::new("PROCESS_PIPE_FAILED"));
@@ -73,10 +116,26 @@ pub fn run_checked(
         }
         loop {
             check()?;
-            for (reader, bytes) in [
-                (&mut stdout as &mut dyn Read, &mut output.stdout),
-                (&mut stderr as &mut dyn Read, &mut output.stderr),
-            ] {
+            let mut progressed = false;
+            if input.is_empty() {
+                stdin.take();
+            } else if let Some(writer) = stdin.as_mut() {
+                match writer.write(&input[..input.len().min(65536)]) {
+                    Ok(0) => return Err(ControlError::new("PROCESS_PIPE_FAILED")),
+                    Ok(n) => {
+                        input = &input[n..];
+                        progressed = true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => return Err(ControlError::new("PROCESS_PIPE_FAILED")),
+                }
+            }
+            for (reader, bytes) in stdout
+                .as_mut()
+                .map(|reader| (reader as &mut dyn Read, &mut output.stdout))
+                .into_iter()
+                .chain([(&mut stderr as &mut dyn Read, &mut output.stderr)])
+            {
                 for _ in 0..8 {
                     let mut chunk = [0; 8192];
                     match reader.read(&mut chunk) {
@@ -99,13 +158,18 @@ pub fn run_checked(
                 .try_wait()
                 .map_err(|_| ControlError::new("PROCESS_WAIT_FAILED"))?
             {
+                if !input.is_empty() {
+                    return Err(ControlError::new("PROCESS_PIPE_FAILED"));
+                }
                 output.exit_code = status.code().unwrap_or(-1);
                 // Drain already buffered output after exit, without waiting for
                 // descendants that illegally retained stdout/stderr.
-                for (reader, bytes) in [
-                    (&mut stdout as &mut dyn Read, &mut output.stdout),
-                    (&mut stderr as &mut dyn Read, &mut output.stderr),
-                ] {
+                for (reader, bytes) in stdout
+                    .as_mut()
+                    .map(|reader| (reader as &mut dyn Read, &mut output.stdout))
+                    .into_iter()
+                    .chain([(&mut stderr as &mut dyn Read, &mut output.stderr)])
+                {
                     loop {
                         let mut chunk = [0; 8192];
                         match reader.read(&mut chunk) {
@@ -123,7 +187,9 @@ pub fn run_checked(
                 }
                 return Ok(output);
             }
-            std::thread::sleep(Duration::from_millis(5));
+            if !progressed {
+                std::thread::sleep(Duration::from_millis(if transferring { 1 } else { 5 }));
+            }
         }
     })();
     // Also remove ordinary background descendants after a successful command.

@@ -1,8 +1,10 @@
 """Opt-in tests of the actual default binaries; only the LLM is simulated.
 
-Provision UENV_SERVICE_TEST_ROOT/rootfs-python with Python, the SDK and the
-GSM8K package first. Service cases use ephemeral ports and dedicated processes.
-Server and Worker files are separate.
+Provision UENV_SERVICE_TEST_ROOT/rootfs-python with Python and installed
+SDK/Worker wheels first. DSCodeBench also needs joblib in the task interpreter.
+UENV_SERVICE_TEST_CGROUP must be an exclusively delegated, memory-bounded task
+pool with room for both a task and preparation page cache. Service cases use
+ephemeral ports and dedicated processes; Server and Worker files are separate.
 """
 
 from copy import deepcopy
@@ -1436,7 +1438,12 @@ class UnifiedServices(unittest.TestCase):
                         "internet_access.v1",
                         "companion_container.v1",
                     ],
-                    "resource_capacity": plan["backend"]["resources"],
+                    # Advertise the delegated pool, not a single task's hard
+                    # limit. Preparation can leave charged page cache in the pool.
+                    "resource_capacity": {
+                        **plan["backend"]["resources"],
+                        "memory_bytes": int((Path(os.environ["UENV_SERVICE_TEST_CGROUP"]) / "memory.max").read_text()),
+                    },
                     "tls": None,
                     "runtime": {
                         "python": sys.executable,
@@ -1450,7 +1457,7 @@ class UnifiedServices(unittest.TestCase):
                             "example-only": {
                                 "rootfs": str(test_root / "rootfs-python"),
                                 "bubblewrap": str(TOOLS / "usr/bin/bwrap"),
-                                "cgroup_parent": "/sys/fs/cgroup",
+                                "cgroup_parent": os.environ["UENV_SERVICE_TEST_CGROUP"],
                             }
                         },
                         "model_credentials_file": None,
@@ -1469,7 +1476,7 @@ class UnifiedServices(unittest.TestCase):
                     "executable": str(TOOLS / "docker/docker"),
                     "socket": str(test_root / "dkr/docker.sock"),
                     "bubblewrap": str(TOOLS / "usr/bin/bwrap"),
-                    "cgroup_parent": "/sys/fs/cgroup",
+                    "cgroup_parent": os.environ["UENV_SERVICE_TEST_CGROUP"],
                 }
                 Path(worker_config).write_text(json.dumps(settings))
             if podman:
@@ -1479,7 +1486,7 @@ class UnifiedServices(unittest.TestCase):
                         "UENV_PODMAN_TEST_EXECUTABLE", str(test_root / "pdm/podman")
                     ),
                     "bubblewrap": str(TOOLS / "usr/bin/bwrap"),
-                    "cgroup_parent": "/sys/fs/cgroup",
+                    "cgroup_parent": os.environ["UENV_SERVICE_TEST_CGROUP"],
                 }
                 Path(worker_config).write_text(json.dumps(settings))
             if portable:
@@ -1999,6 +2006,9 @@ class UnifiedServices(unittest.TestCase):
                 self.assertIn("uenv_pending_cleanup 0", metrics)
                 self.assertNotIn(result["episode_id"], metrics)
                 self.assertEqual(result["cleanup_status"], "completed", result)
+                if not (cancel or restart or expire_episode):
+                    self.assertEqual(result["resource_sample"]["workspace_memory_accounting"], "task_cgroup_v1")
+                    self.assertGreater(result["resource_sample"]["memory_peak_bytes"], 0)
                 if cancel or restart or expire_episode:
                     self.assertNotIn("score", result)
                 else:
@@ -2487,6 +2497,14 @@ class UnifiedServices(unittest.TestCase):
 
             except Exception:
                 print("model calls:", len(calls))
+                with sqlite3.connect(directory / "server.db") as diagnostic_db:
+                    print("placement memory:", diagnostic_db.execute(
+                        "SELECT json_extract(registration,'$.resource_capacity.memory_bytes'), "
+                        "json_extract(heartbeat,'$.available_resources.memory_bytes') FROM workers").fetchall())
+                    print("preparation state:", diagnostic_db.execute(
+                        "SELECT state,error_code FROM preparations").fetchall())
+                    print("placement decisions:", diagnostic_db.execute(
+                        "SELECT static_rejection,estimate_rejection,clamp_only FROM placement_shadow_observations").fetchall())
                 for path in (directory / "files").rglob("*"):
                     if path.is_file() and path.stat().st_size < 200000:
                         try:

@@ -1368,3 +1368,47 @@ fn queue_timeout_preserves_the_preparation_failure() {
     assert_eq!(result["execution_status"], "timeout");
     assert_eq!(result["usage"]["generation_count"], 0);
 }
+
+#[test]
+fn upgraded_tmpfs_workers_admit_by_memory_without_rewriting_file_limits() {
+    for upgraded in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut repo = EpisodeRepository::open(&tmp.path().join("tmpfs.db"), 10).unwrap();
+        let plans = enqueue(&mut repo, 3);
+        assert_eq!(
+            plans[0]["backend"]["implementation"]["id"],
+            "backends/process"
+        );
+        let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+        let mut w = worker(&plans[0], "w1", 3);
+        w["resource_capacity"] = resources(16.0, 30);
+        w["resource_capacity"]["disk_bytes"] = json!(1);
+        w["resource_capacity"]["process_limit"] = json!(4096);
+        if upgraded {
+            w["workspace_memory_accounting"] = json!("task_cgroup_v1");
+        }
+        schema().validate("WorkerRegistration", &w).unwrap();
+        repo.register_worker(&w).unwrap();
+        repo.heartbeat_worker(&hb("w1", 3), now).unwrap();
+        complete_preparations(&mut repo, now);
+        repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+            .unwrap();
+        let assigned = repo.assigned("w1").unwrap();
+        assert_eq!(assigned.len(), if upgraded { 2 } else { 0 });
+        for (dispatch, _, _) in assigned {
+            assert_eq!(
+                dispatch["plan"]["backend"]["resources"]["disk_bytes"],
+                10000000000u64
+            );
+            assert_eq!(
+                dispatch["scheduling_estimate"]["resources"]["disk_bytes"],
+                10000000000u64
+            );
+            assert_eq!(
+                dispatch["scheduling_estimate"]["resources"]["memory_bytes"],
+                12
+            );
+            uenv_common::lease::verify("w1", &dispatch, 1, now).unwrap();
+        }
+    }
+}

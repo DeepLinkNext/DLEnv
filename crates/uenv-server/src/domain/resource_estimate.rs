@@ -215,7 +215,9 @@ pub fn profile_key(plan: &Value) -> Result<String> {
         "schema": 2
     });
     let digest = uenv_contracts::digest(&identity)?;
-    Ok(format!("resource-v2:{digest}"))
+    // v2 samples could omit Worker-written tmpfs pages. Keep their history
+    // separate; new estimates learn only complete task-cgroup observations.
+    Ok(format!("resource-v3:{digest}"))
 }
 
 #[cfg(test)]
@@ -246,7 +248,7 @@ mod tests {
         assert!(
             profile_key(&plan)
                 .unwrap()
-                .starts_with("resource-v2:sha256:")
+                .starts_with("resource-v3:sha256:")
         );
     }
 

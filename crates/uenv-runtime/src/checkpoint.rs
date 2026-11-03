@@ -14,7 +14,6 @@ use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
 use std::io::Read;
-use std::io::Write;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -132,8 +131,8 @@ pub fn archive_directory(root: &Path) -> Result<Vec<u8>> {
             .strip_prefix(root)
             .map_err(|_| ControlError::new("WORKSPACE_SNAPSHOT_FAILED"))?;
         let name = relative.to_string_lossy().replace('\\', "/");
-        let metadata = std::fs::metadata(&path)
-            .map_err(|_| ControlError::new("WORKSPACE_SNAPSHOT_FAILED"))?;
+        let metadata =
+            std::fs::metadata(&path).map_err(|_| ControlError::new("WORKSPACE_SNAPSHOT_FAILED"))?;
         if metadata.is_dir() {
             write_header(&mut out, &format!("{name}/"), 0, b'5')?;
             continue;
@@ -172,7 +171,11 @@ fn write_header(out: &mut Vec<u8>, name: &str, size: u64, kind: u8) -> Result<()
     Ok(())
 }
 
-pub fn extract_archive(bytes: &[u8], root: &Path) -> Result<()> {
+pub fn extract_archive(
+    bytes: &[u8],
+    root: &Path,
+    mut write: impl FnMut(std::fs::File, &[u8]) -> Result<()>,
+) -> Result<()> {
     std::fs::create_dir_all(root).map_err(|_| ControlError::new("WORKSPACE_RESTORE_FAILED"))?;
     let mut offset = 0usize;
     while offset + 512 <= bytes.len() {
@@ -210,10 +213,9 @@ pub fn extract_archive(bytes: &[u8], root: &Path) -> Result<()> {
             if end > bytes.len() {
                 return Err(ControlError::new("WORKSPACE_RESTORE_FAILED"));
             }
-            let mut file = std::fs::File::create(&target)
+            let file = std::fs::File::create(&target)
                 .map_err(|_| ControlError::new("WORKSPACE_RESTORE_FAILED"))?;
-            file.write_all(&bytes[offset..end])
-                .map_err(|_| ControlError::new("WORKSPACE_RESTORE_FAILED"))?;
+            write(file, &bytes[offset..end])?;
         } else {
             return Err(ControlError::new("WORKSPACE_RESTORE_FAILED"));
         }
@@ -243,12 +245,20 @@ mod tests {
         std::fs::write(dir.path().join("top.bin"), [0u8, 1, 2]).unwrap();
         let bytes = archive_directory(dir.path()).unwrap();
         let out = tempfile::tempdir().unwrap();
-        extract_archive(&bytes, out.path()).unwrap();
+        extract_archive(&bytes, out.path(), |mut file, bytes| {
+            use std::io::Write;
+            file.write_all(bytes)
+                .map_err(|_| ControlError::new("WORKSPACE_RESTORE_FAILED"))
+        })
+        .unwrap();
         assert_eq!(
             std::fs::read(out.path().join("a/b/f.txt")).unwrap(),
             b"hello"
         );
-        assert_eq!(std::fs::read(out.path().join("top.bin")).unwrap(), [0, 1, 2]);
+        assert_eq!(
+            std::fs::read(out.path().join("top.bin")).unwrap(),
+            [0, 1, 2]
+        );
     }
 
     #[test]

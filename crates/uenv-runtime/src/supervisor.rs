@@ -271,7 +271,6 @@ impl<'a> EpisodeSupervisor<'a> {
             }
         };
 
-        let execution_finished_at_ms = self.clock.unix_time_ms();
         let _ = trajectory.record(
             "state",
             json!({"phase": "cleaning"}),
@@ -290,8 +289,6 @@ impl<'a> EpisodeSupervisor<'a> {
         } else {
             None
         };
-        // Read attempt-scoped telemetry before Backend::close removes its cgroup.
-        let observed_resource_sample = backend.resource_sample();
         let scorer_cleanup = match scorer_host.as_mut() {
             Some(host) => host.close(),
             None => Ok(()),
@@ -300,6 +297,9 @@ impl<'a> EpisodeSupervisor<'a> {
         let tool_cleanup = tool_host.close();
         let environment_cleanup = environment_host.close();
         let backend_cleanup = backend.close();
+        // LinuxBackend captures the final peak after stopping processes and
+        // before removing its cgroup, including role/container cleanup.
+        let observed_resource_sample = backend.resource_sample();
         let cleanup_status = if scorer_cleanup.is_ok()
             && agent_cleanup.is_ok()
             && environment_cleanup.is_ok()
@@ -341,7 +341,7 @@ impl<'a> EpisodeSupervisor<'a> {
         {
             object.insert(
                 "duration_ms".to_owned(),
-                json!(execution_finished_at_ms.saturating_sub(started_at_ms)),
+                json!(finished_at_ms.saturating_sub(started_at_ms)),
             );
             result.insert("resource_sample".to_owned(), sample);
         }
@@ -448,7 +448,7 @@ impl<'a> EpisodeSupervisor<'a> {
                     .read(reference)
                     .map_err(|error| error.in_phase("prepare"))?;
                 backend
-                    .restore_workspace(&bytes)
+                    .restore_workspace(&bytes, budget.remaining_interaction_ms(self.clock)?)
                     .map_err(|error| error.in_phase("prepare"))?;
             }
             trajectory

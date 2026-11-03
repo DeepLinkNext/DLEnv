@@ -295,6 +295,7 @@ fn record_memory_sample(
         Some(observed) if resource_limit.is_some_and(|limit| observed > limit) => {
             ("quarantined", "peak_exceeds_execution_limit")
         }
+        Some(_) if sample["workspace_memory_accounting"] != "task_cgroup_v1" => ("missing", "workspace_accounting_incomplete"),
         Some(_) if completed && oom_killed => ("quarantined", "oom_conflicts_with_success"),
         Some(_) if oom_killed => ("censored", "oom_kill"),
         Some(_) if incomplete => ("risk_only", "incomplete_attempt"),
@@ -2677,11 +2678,11 @@ fn dispatch_in(
     let allocations = active
         .iter()
         .map(|d| {
-            d.pointer("/scheduling_estimate/resources")
-                .cloned()
-                .unwrap_or_else(|| d["plan"]["backend"]["resources"].clone())
+            crate::domain::resource_fit::allocation(worker, &d["plan"],
+                d.pointer("/scheduling_estimate/resources")
+                    .unwrap_or(&d["plan"]["backend"]["resources"]))
         })
-        .chain([proposed.clone()])
+        .chain([crate::domain::resource_fit::allocation(worker, &plan, &proposed)])
         .collect::<Vec<_>>();
     if !crate::domain::resource_fit::fits(&worker["resource_capacity"], &allocations)? {
         return Err(ControlError::new("WORKER_RESOURCES_EXCEEDED"));
@@ -2974,14 +2975,14 @@ fn reserve_in(
             &worker["resource_capacity"]
         };
         let mut static_allocations = base_allocations.clone();
-        static_allocations.push(plan_resources.clone());
+        static_allocations.push(resource_fit::allocation(worker, &plan, &plan_resources));
         let static_fit = resource_fit::fits(&worker["resource_capacity"], &static_allocations)?;
         let estimate_resources = shadow
             .as_ref()
             .map(|value| value.resources.clone())
             .unwrap_or_else(|| estimate.resources.clone());
         let mut estimate_allocations = base_allocations.clone();
-        estimate_allocations.push(estimate_resources.clone());
+        estimate_allocations.push(resource_fit::allocation(worker, &plan, &estimate_resources));
         let estimate_fit = resource_fit::fits(&estimate_capacity, &estimate_allocations)?;
         if let Some(key) = &profile_key {
             // Record why each view rejected (or that it fit) so bottleneck
@@ -3006,11 +3007,11 @@ fn reserve_in(
             tx.execute("INSERT INTO placement_shadow_observations(episode_id,attempt_id,worker_id,profile_key,static_fit,estimate_fit,static_resources,estimate_resources,static_rejection,estimate_rejection,estimate_clamped,clamp_only,dominant_dimension,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(episode_id,attempt_id,worker_id) DO UPDATE SET profile_key=excluded.profile_key,static_fit=excluded.static_fit,estimate_fit=excluded.estimate_fit,static_resources=excluded.static_resources,estimate_resources=excluded.estimate_resources,static_rejection=excluded.static_rejection,estimate_rejection=excluded.estimate_rejection,estimate_clamped=excluded.estimate_clamped,clamp_only=excluded.clamp_only,dominant_dimension=excluded.dominant_dimension,selected=0,actual_memory_peak_bytes=NULL,actual_disposition=NULL,created_at_ms=excluded.created_at_ms", params![episode_id,u64_field(&plan,"attempt_id")?,string(worker,"worker_id")?,key,static_fit,estimate_fit,encode(&plan_resources)?,encode(&estimate_resources)?,static_rejection,estimate_rejection,estimate_clamped,clamp_only,dominant,now]).map_err(db_error)?;
         }
         let mut allocations = base_allocations;
-        allocations.push(if use_resource_estimate {
-            estimate.resources.clone()
+        allocations.push(resource_fit::allocation(worker, &plan, if use_resource_estimate {
+            &estimate.resources
         } else {
-            plan_resources.clone()
-        });
+            &plan_resources
+        }));
         if !resource_fit::fits(placement_capacity, &allocations)? {
             continue;
         }
@@ -3132,6 +3133,25 @@ fn worker_snapshots_in(db: &Connection) -> Result<Vec<Value>> {
 mod monitoring_tests {
     use super::*;
     use crate::domain::ports::EpisodeRepository;
+
+
+    #[test]
+    fn legacy_workspace_samples_cannot_lower_new_memory_estimates() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut repository = SqliteEpisodeRepository::open(&temp.path().join("legacy.db"), 10).unwrap();
+        let tx = repository.db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},
+            "backend":{"implementation":{"id":"backends/process"},"resources":
+            {"cpu_cores":1,"memory_bytes":1073741824u64,"disk_bytes":1073741824u64,"process_limit":64}}});
+        let result = json!({"episode_id":"legacy","attempt_id":1,"execution_status":"completed",
+            "cleanup_status":"completed","resource_sample":{"duration_ms":100,"memory_peak_bytes":1048576}});
+        record_memory_sample(&tx, &plan, &result, 1, false).unwrap();
+        let key = crate::domain::resource_estimate::profile_key(&plan).unwrap();
+        let trusted: u64 = tx.query_row("SELECT COUNT(*) FROM resource_samples WHERE profile_key=? AND memory_trusted=1",
+            [&key], |r| r.get(0)).unwrap();
+        assert_eq!(trusted, 0);
+        assert_eq!(estimate_in(&tx, &plan, true).unwrap().resources["memory_bytes"], 1073741824u64);
+    }
 
     #[test]
     fn run_owner_binding_is_idempotent_and_conflict_safe() {
@@ -3290,7 +3310,7 @@ mod monitoring_tests {
             536870912u64
         );
         for index in 0..12 {
-            let result = json!({"episode_id":format!("small-{index}"),"attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":100,"memory_peak_bytes":64000000u64,"oom_killed":false}});
+            let result = json!({"episode_id":format!("small-{index}"),"attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":100,"memory_peak_bytes":64000000u64,"oom_killed":false}});
             record_memory_sample(&tx, &plan, &result, index, false).unwrap();
             let estimate = estimate_in(&tx, &plan, true).unwrap();
             assert!(estimate.resources["memory_bytes"].as_u64().unwrap() <= 536870912);
@@ -3317,7 +3337,7 @@ mod monitoring_tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":1073741824u64,"process_limit":64}}});
-        let failed = json!({"episode_id":"failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"memory_peak_bytes":2147483648u64,"oom_killed":true}});
+        let failed = json!({"episode_id":"failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":25,"memory_peak_bytes":2147483648u64,"oom_killed":true}});
         record_memory_sample(&tx, &plan, &failed, 0, false).unwrap();
         let failure_floor = estimate_in(&tx, &plan, true).unwrap();
         // OOM evidence is provisional-stage: it only proves a lower bound.
@@ -3326,13 +3346,13 @@ mod monitoring_tests {
         for index in 0..10 {
             let result = json!({"episode_id":format!("episode-{index}"),"attempt_id":1,
                 "execution_status":"completed","cleanup_status":"completed",
-                "resource_sample":{"duration_ms":25,"memory_peak_bytes":2147483648u64,"oom_killed":false,"cpu_usage_usec":50000,"pids_peak":7,"disk_used_bytes":512,"disk_quota_bytes":4096,"disk_quota_hit":false}});
+                "resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":25,"memory_peak_bytes":2147483648u64,"oom_killed":false,"cpu_usage_usec":50000,"pids_peak":7,"disk_used_bytes":512,"disk_quota_bytes":4096,"disk_quota_hit":false}});
             record_memory_sample(&tx, &plan, &result, index, false).unwrap();
         }
         // Replayed report for the same attempt does not increment trusted_count.
         let repeated = json!({"episode_id":"episode-0","attempt_id":1,
             "execution_status":"completed","cleanup_status":"completed",
-            "resource_sample":{"duration_ms":25,"memory_peak_bytes":2147483648u64,"oom_killed":false,"cpu_usage_usec":50000,"pids_peak":7,"disk_used_bytes":512,"disk_quota_bytes":4096,"disk_quota_hit":false}});
+            "resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":25,"memory_peak_bytes":2147483648u64,"oom_killed":false,"cpu_usage_usec":50000,"pids_peak":7,"disk_used_bytes":512,"disk_quota_bytes":4096,"disk_quota_hit":false}});
         record_memory_sample(&tx, &plan, &repeated, 20, false).unwrap();
         let key = crate::domain::resource_estimate::profile_key(&plan).unwrap();
         let profile: (u64,u64,u64,u64) = tx.query_row(
@@ -3392,7 +3412,7 @@ mod monitoring_tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":1073741824u64,"process_limit":64}}});
-        let failed = json!({"episode_id":"pids-failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"oom_killed":false,"pids_limit_hit":true}});
+        let failed = json!({"episode_id":"pids-failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":25,"oom_killed":false,"pids_limit_hit":true}});
         record_memory_sample(&tx, &plan, &failed, 1, false).unwrap();
         let failed_reason: String = tx
             .query_row(
@@ -3412,7 +3432,7 @@ mod monitoring_tests {
             .unwrap();
         assert_eq!(memory_floor, None);
 
-        let contradicted = json!({"episode_id":"pids-success","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"memory_peak_bytes":2147483648u64,"oom_killed":false,"pids_peak":65}});
+        let contradicted = json!({"episode_id":"pids-success","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":25,"memory_peak_bytes":2147483648u64,"oom_killed":false,"pids_peak":65}});
         record_memory_sample(&tx, &plan, &contradicted, 2, false).unwrap();
         let success_reason: String = tx
             .query_row(
@@ -3453,7 +3473,7 @@ mod monitoring_tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":4096u64,"process_limit":64}}});
-        let failed = json!({"episode_id":"disk-failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"oom_killed":false,"disk_used_bytes":4096,"disk_quota_bytes":4096,"disk_quota_hit":true}});
+        let failed = json!({"episode_id":"disk-failed","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":25,"oom_killed":false,"disk_used_bytes":4096,"disk_quota_bytes":4096,"disk_quota_hit":true}});
         record_memory_sample(&tx, &plan, &failed, 1, false).unwrap();
         let disposition: (String, String) = tx.query_row("SELECT disposition,reason FROM resource_dimension_events WHERE episode_id='disk-failed' AND dimension='disk'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
         assert_eq!(disposition, ("censored".into(), "disk_quota".into()));
@@ -3479,7 +3499,7 @@ mod monitoring_tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":4096u64,"process_limit":64}}});
-        let result = json!({"episode_id":"disk-contradiction","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":25,"memory_peak_bytes":1024u64,"oom_killed":false,"disk_used_bytes":4097u64,"disk_quota_bytes":4096u64,"disk_quota_hit":false}});
+        let result = json!({"episode_id":"disk-contradiction","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":25,"memory_peak_bytes":1024u64,"oom_killed":false,"disk_used_bytes":4097u64,"disk_quota_bytes":4096u64,"disk_quota_hit":false}});
         record_memory_sample(&tx, &plan, &result, 1, false).unwrap();
 
         let key = crate::domain::resource_estimate::profile_key(&plan).unwrap();
@@ -3538,7 +3558,7 @@ mod monitoring_tests {
         for index in 0..1000 {
             tx.execute("INSERT INTO resource_samples(profile_key,episode_id,attempt_id,memory_peak_bytes,duration_ms,cpu_usage_usec,pids_peak,disk_used_bytes,disk_quota_bytes,created_at_ms) VALUES(?,?,1,1024,1000,1000,2,10,100,?)", params![key,format!("old-{index}"),index]).unwrap();
         }
-        let incomplete = json!({"episode_id":"new-attempt","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":0,"memory_peak_bytes":2048u64,"oom_killed":false,"cpu_usage_usec":1000,"disk_used_bytes":10}});
+        let incomplete = json!({"episode_id":"new-attempt","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":0,"memory_peak_bytes":2048u64,"oom_killed":false,"cpu_usage_usec":1000,"disk_used_bytes":10}});
         record_memory_sample(&tx, &plan, &incomplete, 2000, false).unwrap();
         let counts: (u64,u64,u64) = tx.query_row("SELECT trusted_cpu_count,trusted_process_count,trusted_disk_count FROM online_profiles WHERE profile_key=?", [&key], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
         assert_eq!(counts, (999, 999, 999));
@@ -3553,7 +3573,7 @@ mod monitoring_tests {
             .unwrap();
         assert_eq!(window, 1000);
 
-        let replay = json!({"episode_id":"new-attempt","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":1000,"memory_peak_bytes":2048u64,"oom_killed":false,"cpu_usage_usec":1000,"pids_peak":3,"disk_used_bytes":20,"disk_quota_bytes":100,"disk_quota_hit":false}});
+        let replay = json!({"episode_id":"new-attempt","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":1000,"memory_peak_bytes":2048u64,"oom_killed":false,"cpu_usage_usec":1000,"pids_peak":3,"disk_used_bytes":20,"disk_quota_bytes":100,"disk_quota_hit":false}});
         record_memory_sample(&tx, &plan, &replay, 2001, false).unwrap();
         let after_replay: (u64,u64,u64) = tx.query_row("SELECT trusted_cpu_count,trusted_process_count,trusted_disk_count FROM online_profiles WHERE profile_key=?", [&key], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
         assert_eq!(after_replay, counts);
@@ -3570,7 +3590,7 @@ mod monitoring_tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":4096u64,"process_limit":64}}});
-        let result = json!({"episode_id":"hit-success","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":1000,"memory_peak_bytes":1024u64,"oom_killed":false,"cpu_usage_usec":5000,"cpu_throttled":true,"pids_peak":7,"pids_limit_hit":true,"disk_used_bytes":4096,"disk_quota_bytes":4096,"disk_quota_hit":true}});
+        let result = json!({"episode_id":"hit-success","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":1000,"memory_peak_bytes":1024u64,"oom_killed":false,"cpu_usage_usec":5000,"cpu_throttled":true,"pids_peak":7,"pids_limit_hit":true,"disk_used_bytes":4096,"disk_quota_bytes":4096,"disk_quota_hit":true}});
         record_memory_sample(&tx, &plan, &result, 1, false).unwrap();
         let events: Vec<(String, String)> = tx
             .prepare(
@@ -3615,7 +3635,7 @@ mod monitoring_tests {
         let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":1073741824u64,"process_limit":64}}});
         let result = json!({"episode_id":"pids-incomplete","attempt_id":1,
             "execution_status":"completed","cleanup_status":"completed",
-            "resource_sample":{"duration_ms":25,"memory_peak_bytes":2147483648u64,
+            "resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":25,"memory_peak_bytes":2147483648u64,
                 "oom_killed":false,"cpu_usage_usec":50000,"pids_peak":7,
                 "process_status":"read_error","disk_used_bytes":512,
                 "disk_quota_bytes":4096,"disk_quota_hit":false}});
@@ -3652,7 +3672,7 @@ mod monitoring_tests {
         for index in 0..3 {
             let result = json!({"episode_id":format!("prov-{index}"),"attempt_id":1,
                 "execution_status":"completed","cleanup_status":"completed",
-                "resource_sample":{"duration_ms":25,"memory_peak_bytes":800000000u64,
+                "resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":25,"memory_peak_bytes":800000000u64,
                     "oom_killed":false,"cpu_usage_usec":50000,"pids_peak":7,
                     "disk_used_bytes":512,"disk_quota_bytes":4096,"disk_quota_hit":false}});
             record_memory_sample(&tx, &plan, &result, index, false).unwrap();
@@ -3667,7 +3687,7 @@ mod monitoring_tests {
         // reservation must not fall below it.
         let failed = json!({"episode_id":"prov-failed","attempt_id":1,
             "execution_status":"failed","cleanup_status":"completed",
-            "resource_sample":{"duration_ms":25,"memory_peak_bytes":2000000000u64,"oom_killed":false}});
+            "resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":25,"memory_peak_bytes":2000000000u64,"oom_killed":false}});
         record_memory_sample(&tx, &plan, &failed, 9, false).unwrap();
         let estimate = estimate_in(&tx, &plan, true).unwrap();
         assert_eq!(estimate.source, "online_profile_provisional");
@@ -3685,7 +3705,7 @@ mod monitoring_tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":4294967296u64,"disk_bytes":4096u64,"process_limit":64}}});
-        let result = json!({"episode_id":"partial","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":1000,"cpu_usage_usec":5000,"pids_peak":7}});
+        let result = json!({"episode_id":"partial","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":1000,"cpu_usage_usec":5000,"pids_peak":7}});
         record_memory_sample(&tx, &plan, &result, 1, false).unwrap();
         let key = crate::domain::resource_estimate::profile_key(&plan).unwrap();
         let memory_event: (String, String) = tx
@@ -3720,7 +3740,7 @@ mod monitoring_tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let plan = json!({"execution_kind":"instance_interaction","episode_id":"inst-1"});
-        let result = json!({"episode_id":"inst-1","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":10,"memory_peak_bytes":1024,"oom_killed":false}});
+        let result = json!({"episode_id":"inst-1","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":10,"memory_peak_bytes":1024,"oom_killed":false}});
         record_memory_sample(&tx, &plan, &result, 1, false).unwrap();
         let events: u64 = tx
             .query_row(
@@ -3789,7 +3809,7 @@ mod monitoring_tests {
             (1, "system".into(), "cohort_health_error_rate".into())
         );
 
-        let healthy_sample = json!({"episode_id":"fast-up-after-freeze","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":1000,"memory_peak_bytes":3221225472u64,"oom_killed":false}});
+        let healthy_sample = json!({"episode_id":"fast-up-after-freeze","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":1000,"memory_peak_bytes":3221225472u64,"oom_killed":false}});
         record_memory_sample(&tx, &plan, &healthy_sample, 201, false).unwrap();
         let effective: u64 = tx
             .query_row(
@@ -3865,13 +3885,13 @@ mod monitoring_tests {
             tx.execute("INSERT INTO resource_samples(profile_key,episode_id,attempt_id,memory_peak_bytes,duration_ms,created_at_ms) VALUES(?,?,1,1073741824,10,?)", params![key,format!("prior-{index}"),index]).unwrap();
         }
         for index in 0..201 {
-            let result = json!({"episode_id":format!("slow-{index}"),"attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":10,"memory_peak_bytes":1073741824u64,"oom_killed":false}});
+            let result = json!({"episode_id":format!("slow-{index}"),"attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":10,"memory_peak_bytes":1073741824u64,"oom_killed":false}});
             record_memory_sample(&tx, &plan, &result, 100 + index, false).unwrap();
         }
         let state: (u64,u64,Option<u64>,u64) = tx.query_row("SELECT effective_memory_bytes,low_windows,canary_target_memory_bytes,canary_remaining FROM online_profiles WHERE profile_key=?", [&key], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();
         assert_eq!(state, (8589934592, 0, Some(7730941133), 10));
         for index in 0..10 {
-            let result = json!({"episode_id":format!("canary-{index}"),"attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":10,"memory_peak_bytes":1073741824u64,"oom_killed":false}});
+            let result = json!({"episode_id":format!("canary-{index}"),"attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":10,"memory_peak_bytes":1073741824u64,"oom_killed":false}});
             record_memory_sample(&tx, &plan, &result, 500 + index, false).unwrap();
         }
         let effective: u64 = tx
@@ -3894,7 +3914,7 @@ mod monitoring_tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let plan = json!({"dataset_package":{"id":"pkg","version":"1","digest":"sha256:a"},"backend":{"implementation":{"id":"backend"},"resources":{"cpu_cores":1,"memory_bytes":1073741824u64,"disk_bytes":1073741824u64,"process_limit":64}}});
-        let result = json!({"episode_id":"bad","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":10,"memory_peak_bytes":2147483648u64,"oom_killed":false}});
+        let result = json!({"episode_id":"bad","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":10,"memory_peak_bytes":2147483648u64,"oom_killed":false}});
         record_memory_sample(&tx, &plan, &result, 1, false).unwrap();
         let key = crate::domain::resource_estimate::profile_key(&plan).unwrap();
         let frozen: (bool, String) = tx
@@ -3933,7 +3953,7 @@ mod monitoring_tests {
     #[test]
     fn malformed_optional_telemetry_is_removed_without_dropping_the_result() {
         let schema = ContractSchema::bundled();
-        let report = json!({"lease":{},"result":{"episode_id":"e","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"duration_ms":-1,"memory_peak_bytes":0,"oom_killed":"unknown"}}});
+        let report = json!({"lease":{},"result":{"episode_id":"e","attempt_id":1,"execution_status":"failed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":-1,"memory_peak_bytes":0,"oom_killed":"unknown"}}});
         let (normalized, invalid) = normalize_resource_telemetry(&report, &schema);
         assert!(invalid);
         assert!(normalized["result"].get("resource_sample").is_none());
@@ -3943,7 +3963,7 @@ mod monitoring_tests {
     #[test]
     fn disk_resource_telemetry_matches_generated_contract() {
         let schema = ContractSchema::bundled();
-        let report = json!({"lease":{},"result":{"episode_id":"e","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"duration_ms":10,"memory_peak_bytes":4096,"oom_killed":false,"disk_used_bytes":4096,"disk_quota_bytes":4096,"disk_quota_hit":true}}});
+        let report = json!({"lease":{},"result":{"episode_id":"e","attempt_id":1,"execution_status":"completed","cleanup_status":"completed","resource_sample":{"workspace_memory_accounting":"task_cgroup_v1","duration_ms":10,"memory_peak_bytes":4096,"oom_killed":false,"disk_used_bytes":4096,"disk_quota_bytes":4096,"disk_quota_hit":true}}});
         let (normalized, invalid) = normalize_resource_telemetry(&report, &schema);
         assert!(!invalid);
         assert_eq!(

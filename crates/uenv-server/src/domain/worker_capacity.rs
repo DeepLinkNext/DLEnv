@@ -70,9 +70,12 @@ pub fn current_capacity(snapshot: &Value, now: u64) -> Result<Option<WorkerCapac
         allocations: reservations
             .iter()
             .map(|d| {
-                d.pointer("/scheduling_estimate/resources")
-                    .cloned()
-                    .unwrap_or_else(|| d["plan"]["backend"]["resources"].clone())
+                super::resource_fit::allocation(
+                    registration,
+                    &d["plan"],
+                    d.pointer("/scheduling_estimate/resources")
+                        .unwrap_or(&d["plan"]["backend"]["resources"]),
+                )
             })
             .collect(),
     }))

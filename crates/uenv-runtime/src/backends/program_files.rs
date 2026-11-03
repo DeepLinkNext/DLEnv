@@ -1,7 +1,7 @@
 //! Descriptor-relative exchange with a scoring workspace. Never follow candidate links.
 use crate::{ControlError, Result};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -84,6 +84,7 @@ pub fn write_chunk(
     offset: u64,
     content: &[u8],
     owner: (u32, u32),
+    write: impl FnOnce(File, &[u8]) -> Result<()>,
 ) -> Result<()> {
     if content.len() > CHUNK_SIZE
         || offset
@@ -127,12 +128,24 @@ pub fn write_chunk(
         return Err(ControlError::new("WORKSPACE_REGULAR_FILE_REQUIRED_OFFSET"));
     }
     file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-    file.write_all(content).map_err(io_error)
+    write(file, content)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    fn write_chunk(
+        root: &Path,
+        path: &str,
+        offset: u64,
+        content: &[u8],
+        owner: (u32, u32),
+    ) -> Result<()> {
+        super::write_chunk(root, path, offset, content, owner, |mut file, bytes| {
+            file.write_all(bytes).map_err(io_error)
+        })
+    }
     use std::fs;
     use std::os::unix::fs::symlink;
     #[test]

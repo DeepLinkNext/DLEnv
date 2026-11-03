@@ -17,7 +17,7 @@ pub trait Backend {
         request: &ScoringSandboxRequest,
         timeout_ms: u64,
     ) -> Result<Value>;
-    /// Optional per-attempt telemetry while the isolated backend is still alive.
+    /// Optional per-attempt telemetry, retained after close when supported.
     /// Missing or unreadable telemetry must not be treated as zero usage.
     fn resource_sample(&self) -> Option<Value> {
         None
@@ -33,7 +33,7 @@ pub trait Backend {
     /// Restore workspace contents from an archive produced by
     /// `checkpoint::archive_directory`. Called on a freshly opened backend
     /// before the environment is prepared.
-    fn restore_workspace(&mut self, _archive: &[u8]) -> Result<()> {
+    fn restore_workspace(&mut self, _archive: &[u8], _timeout_ms: u64) -> Result<()> {
         Err(crate::ControlError::new("WORKSPACE_RESTORE_UNSUPPORTED"))
     }
     fn close(&mut self) -> Result<()>;

@@ -307,6 +307,7 @@ pub struct LinuxBackend {
     /// unmounted. The final resource sample prefers these over a late
     /// statvfs that would miss the already-unmounted scoring space.
     workspace_disk_boundary: Option<(u64, u64)>,
+    final_resource_sample: Option<Value>,
     scoring_disk_boundary: Option<(u64, u64)>,
 }
 
@@ -475,6 +476,7 @@ impl LinuxBackend {
             scoring_internet_access: false,
             prepared_images: vec![],
             workspace_disk_boundary: None,
+            final_resource_sample: None,
             scoring_disk_boundary: None,
         })
     }
@@ -520,6 +522,7 @@ impl LinuxBackend {
             scoring_internet_access,
             prepared_images: vec![],
             workspace_disk_boundary: None,
+            final_resource_sample: None,
             scoring_disk_boundary: None,
         })
     }
@@ -671,6 +674,7 @@ impl LinuxBackend {
             scoring_internet_access: false,
             prepared_images: vec![],
             workspace_disk_boundary: None,
+            final_resource_sample: None,
             scoring_disk_boundary: None,
         };
         backend.close()
@@ -1596,12 +1600,33 @@ impl LinuxBackend {
     pub fn scoring_read(&self, path: &str, offset: u64) -> Result<Vec<u8>> {
         program_files::read_chunk(&self.root.join("scoring"), path, offset)
     }
-    pub fn scoring_write(&self, path: &str, offset: u64, content: &[u8]) -> Result<()> {
+    pub fn scoring_write(
+        &self,
+        path: &str,
+        offset: u64,
+        content: &[u8],
+        timeout_ms: u64,
+    ) -> Result<()> {
         let owner = match self.engine {
             Engine::Process { .. } => (unsafe { libc::geteuid() }, unsafe { libc::getegid() }),
             Engine::Docker { .. } | Engine::Podman { .. } => (65534, 65534),
         };
-        program_files::write_chunk(&self.root.join("scoring"), path, offset, content, owner)
+        program_files::write_chunk(
+            &self.root.join("scoring"),
+            path,
+            offset,
+            content,
+            owner,
+            |file, bytes| self.write_workspace_file(file, bytes, timeout_ms),
+        )
+    }
+
+    /// Keep path/link validation in the trusted Worker, but allocate tmpfs
+    /// pages in the attempt. Passing an open descriptor avoids path races;
+    /// never move the multithreaded Worker into a task's cgroup.
+    fn write_workspace_file(&self, file: fs::File, bytes: &[u8], timeout_ms: u64) -> Result<()> {
+        let mut command = self.managed_command(&["/bin/cat".into()])?;
+        crate::process::write_to_file(&mut command, file, bytes, timeout_ms)
     }
 
     fn execute_in(
@@ -1740,6 +1765,7 @@ impl LinuxBackend {
         if self.resources.is_some() {
             return Err(ControlError::new("BACKEND_ALREADY_OPEN"));
         }
+        self.final_resource_sample = None;
         let started = Instant::now();
         let remaining = || {
             timeout_ms
@@ -1922,13 +1948,24 @@ impl Backend for LinuxBackend {
         }
     }
 
-    fn restore_workspace(&mut self, archive: &[u8]) -> Result<()> {
-        crate::checkpoint::extract_archive(archive, &self.root.join("workspace"))
+    fn restore_workspace(&mut self, archive: &[u8], timeout_ms: u64) -> Result<()> {
+        let started = Instant::now();
+        crate::checkpoint::extract_archive(archive, &self.root.join("workspace"), |file, bytes| {
+            self.write_workspace_file(
+                file,
+                bytes,
+                timeout_ms.saturating_sub(started.elapsed().as_millis() as u64),
+            )
+        })
     }
 
     fn resource_sample(&self) -> Option<Value> {
+        if let Some(sample) = &self.final_resource_sample {
+            return Some(sample.clone());
+        }
         let group = self.cgroup.as_ref()?;
         let mut sample = read_cgroup_resource_sample(group)?;
+        sample["workspace_memory_accounting"] = json!("task_cgroup_v1");
         let workspace = self.root.join("workspace");
         if !self.mounted.iter().any(|path| path == &workspace) {
             sample["disk_status"] = json!("missing");
@@ -1967,6 +2004,18 @@ impl Backend for LinuxBackend {
             if group.join("cgroup.kill").exists() {
                 fs::write(group.join("cgroup.kill"), "1").map_err(io_error)?;
             }
+            let stopped = Instant::now();
+            while match fs::read_to_string(group.join("cgroup.events")) {
+                Ok(events) => events.lines().any(|line| line == "populated 1"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(io_error(error)),
+            } {
+                if stopped.elapsed() >= Duration::from_secs(2) {
+                    return Err(ControlError::new("CGROUP_CLEANUP_FAILED"));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.final_resource_sample = self.resource_sample();
             remove_cgroup(group)?;
             self.cgroup = None;
         }

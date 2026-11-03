@@ -370,7 +370,7 @@ async fn serve(
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
     );
-    let registration = json!({"instance_id":instance_id,"preparation_slots":config.runtime.preparation.concurrency,"worker_id":config.worker_id,"endpoint":config.endpoint,"capacity":config.capacity,"capabilities":advertised_capabilities,"components":installation.components.iter().map(|c|c.component.clone()).collect::<Vec<_>>(),"resource_capacity":config.resource_capacity,"datasets":datasets.identities()?});
+    let registration = json!({"workspace_memory_accounting":"task_cgroup_v1","instance_id":instance_id,"preparation_slots":config.runtime.preparation.concurrency,"worker_id":config.worker_id,"endpoint":config.endpoint,"capacity":config.capacity,"capabilities":advertised_capabilities,"components":installation.components.iter().map(|c|c.component.clone()).collect::<Vec<_>>(),"resource_capacity":config.resource_capacity,"datasets":datasets.identities()?});
     let mut ledger = WorkerLedger::open(&config.database)?;
     let preparation = Arc::new(uenv_worker::application::prewarm::PrewarmManager::new(
         config.runtime.clone(),

@@ -14,13 +14,18 @@ fn control_budget_scales_without_host_sized_thread_pools() {
 }
 
 #[test]
-fn scoring_tmpfs_is_reserved_in_the_daemon_budget() {
-    let baseline = control_resources(1).unwrap()["memory_bytes"].as_u64().unwrap();
+fn scoring_tmpfs_does_not_duplicate_the_task_memory_budget() {
+    let baseline = control_resources(1).unwrap()["memory_bytes"]
+        .as_u64()
+        .unwrap();
     let disk = 32 * 1024 * 1024 * 1024;
     assert_eq!(
         control_resources_with_workspace(1, disk).unwrap()["memory_bytes"],
-        baseline + disk
+        baseline
     );
     assert!(control_resources_with_workspace(1, 0).is_err());
-    assert!(control_resources_with_workspace(1, u64::MAX).is_err());
+    assert_eq!(
+        control_resources_with_workspace(1, u64::MAX).unwrap()["memory_bytes"],
+        baseline
+    );
 }

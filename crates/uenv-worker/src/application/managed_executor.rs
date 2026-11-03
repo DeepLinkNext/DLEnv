@@ -499,7 +499,7 @@ impl Backend for RoleBackend {
                 content,
                 ..
             } => {
-                self.backend.scoring_write(path, *offset, content)?;
+                self.backend.scoring_write(path, *offset, content, remaining()?)?;
                 return Ok(Value::Null);
             }
             _ => {}
@@ -516,8 +516,8 @@ impl Backend for RoleBackend {
     fn workspace_dir(&self) -> Option<std::path::PathBuf> {
         self.backend.workspace_dir()
     }
-    fn restore_workspace(&mut self, archive: &[u8]) -> Result<()> {
-        self.backend.restore_workspace(archive)
+    fn restore_workspace(&mut self, archive: &[u8], timeout_ms: u64) -> Result<()> {
+        self.backend.restore_workspace(archive, timeout_ms)
     }
     fn close(&mut self) -> Result<()> {
         // The backend owns container/cgroup revocation; reap RPC transports
