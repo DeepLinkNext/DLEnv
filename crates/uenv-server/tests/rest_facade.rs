@@ -142,8 +142,10 @@ async fn rest_facade_enforces_auth_ownership_and_pending_semantics() {
     assert_eq!(env["project"], "demo-project");
     assert_eq!(
         env["url"],
-        format!("http://rest.test/instances/{env_id}/")
+        // TEMPORARY(2026-11-02): userinfo carries env_id for root `/health` aliases.
+        format!("http://{env_id}@rest.test/instances/{env_id}/")
     );
+    assert_eq!(env["host"], "rest.test");
     assert!(env["created_at"].as_f64().unwrap() > 0.0);
     assert_eq!(
         env["expires_at"].as_f64().unwrap() - env["created_at"].as_f64().unwrap(),

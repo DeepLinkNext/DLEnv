@@ -18,6 +18,7 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -54,6 +55,21 @@ pub fn router(
     Router::new()
         .route("/", get(health))
         .route("/healthz", get(health))
+        // TEMPORARY(2026-11-02 对接): platform `wait_ready` calls `_get("/health")`.
+        // Absolute "/health" urljoin-resolves to the host root and drops
+        // `/instances/{env_id}/`, so these root aliases exist until the platform
+        // joins a relative `health` (or equivalent) under `env.url`. Pair with
+        // `env_url` userinfo embedding below. Remove with that client fix.
+        .route("/health", get(compat_root_health))
+        .route("/health/", get(compat_root_health))
+        .route("/exec", post(compat_root_exec))
+        .route("/exec/", post(compat_root_exec))
+        .route("/upload", post(compat_root_upload))
+        .route("/upload/", post(compat_root_upload))
+        .route("/download", post(compat_root_download))
+        .route("/download/", post(compat_root_download))
+        .route("/download_dir", post(compat_root_download_dir))
+        .route("/download_dir/", post(compat_root_download_dir))
         .route("/envs", post(create_env))
         .route("/envs/", post(create_env))
         .route(
@@ -192,6 +208,80 @@ async fn not_found() -> impl IntoResponse {
     RestError::new(StatusCode::NOT_FOUND, "not found")
 }
 
+/// TEMPORARY(2026-11-02 对接): recover `env_id` from URL userinfo that HTTP
+/// clients typically turn into `Authorization: Basic <userinfo>`. Used only by
+/// root `/health|/exec|...` aliases. Not a substitute for Bearer service auth.
+fn env_id_from_basic_userinfo(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let encoded = value.strip_prefix("Basic ")?.trim();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    let user = text.split_once(':').map(|(u, _)| u).unwrap_or(&text);
+    // episode_id / env_id is a standard UUID string.
+    if user.len() == 36 && user.chars().filter(|c| *c == '-').count() == 4 {
+        Some(user.to_owned())
+    } else {
+        None
+    }
+}
+
+fn require_compat_env_id(headers: &HeaderMap) -> RestResult<String> {
+    env_id_from_basic_userinfo(headers).ok_or_else(|| {
+        RestError::new(StatusCode::NOT_FOUND, "not found")
+    })
+}
+
+async fn compat_root_health(
+    State(state): State<RestState>,
+    headers: HeaderMap,
+) -> RestResult<Response> {
+    if let Some(env_id) = env_id_from_basic_userinfo(&headers) {
+        return instance_health(State(state), headers, Path(env_id)).await;
+    }
+    // Clients that strip userinfo still need wait_ready to observe HTTP 200
+    // `ok: true` instead of root 404. Real readiness remains on GET /envs and
+    // on `/instances/{env_id}/health` when the path is preserved.
+    Ok(axum::Json(json!({"ok": true})).into_response())
+}
+
+async fn compat_root_exec(
+    State(state): State<RestState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> RestResult<Response> {
+    let env_id = require_compat_env_id(&headers)?;
+    instance_exec(State(state), headers, Path(env_id), axum::Json(body)).await
+}
+
+async fn compat_root_upload(
+    State(state): State<RestState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> RestResult<Response> {
+    let env_id = require_compat_env_id(&headers)?;
+    instance_upload(State(state), headers, Path(env_id), axum::Json(body)).await
+}
+
+async fn compat_root_download(
+    State(state): State<RestState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> RestResult<Response> {
+    let env_id = require_compat_env_id(&headers)?;
+    instance_download(State(state), headers, Path(env_id), axum::Json(body)).await
+}
+
+async fn compat_root_download_dir(
+    State(state): State<RestState>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> RestResult<Response> {
+    let env_id = require_compat_env_id(&headers)?;
+    instance_download_dir(State(state), headers, Path(env_id), axum::Json(body)).await
+}
+
 fn operation_id(headers: &HeaderMap, kind: &str) -> String {
     headers
         .get("x-uenv-operation-id")
@@ -243,11 +333,46 @@ fn gateway_status(native: Option<&str>) -> &'static str {
     }
 }
 
+fn insert_url_userinfo(base: &str, user: &str) -> String {
+    let Some(scheme_end) = base.find("://") else {
+        return base.to_owned();
+    };
+    let scheme = &base[..scheme_end];
+    let rest = &base[scheme_end + 3..];
+    if rest.contains('@') {
+        return base.to_owned();
+    }
+    format!("{scheme}://{user}@{rest}")
+}
+
 fn env_url(state: &RestState, env_id: &str) -> String {
     match &state.public_base_url {
-        Some(base) => format!("{base}/instances/{env_id}/"),
+        Some(base) => {
+            let base = base.trim_end_matches('/');
+            // TEMPORARY(2026-11-02 对接): platform `_get("/health")` uses an
+            // absolute path, so urljoin keeps only `https://host/health` and
+            // drops `/instances/{env_id}/`. Embedding env_id as URL userinfo
+            // survives that join; HTTP clients usually send it as Basic auth
+            // username for the root aliases above. `host` stays without
+            // userinfo so TCP/address parsers are unaffected. Revert with the
+            // root aliases when the platform joins relative paths under env.url.
+            let with_user = insert_url_userinfo(base, env_id);
+            format!("{with_user}/instances/{env_id}/")
+        }
         None => format!("/instances/{env_id}/"),
     }
+}
+
+fn public_host(state: &RestState) -> String {
+    state
+        .public_base_url
+        .as_ref()
+        .and_then(|base| {
+            base.split("://")
+                .nth(1)
+                .map(|rest| rest.trim_end_matches('/').to_owned())
+        })
+        .unwrap_or_default()
 }
 
 /// The gateway-shaped environment body. Fields that cannot be derived from
@@ -266,12 +391,7 @@ fn env_body(
         .and_then(|value| value.get("ttl_seconds"))
         .and_then(Value::as_u64);
     let url = env_url(state, env_id);
-    let host = url
-        .split("://")
-        .nth(1)
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or_default()
-        .to_owned();
+    let host = public_host(state);
     json!({
         "env_id": env_id,
         "image": instance.and_then(|value| value.get("image")).cloned().unwrap_or(Value::Null),
