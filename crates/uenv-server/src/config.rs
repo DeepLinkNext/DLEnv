@@ -187,17 +187,19 @@ pub struct RestSettings {
     pub instance_image_map: Option<InstanceImageMapSettings>,
 }
 
-/// Recognize structured external SWE Verified image names and resolve them
-/// via Hub DatasetImage (`registry_image@sha256`), or rewrite to the official
-/// image name when `on_miss` is `official`. See `domain::instance_image_map`.
+/// Recognize external eval-registry image refs (pjlab namespaces etc.) and
+/// resolve them via Hub DatasetImage (`registry_image@sha256`), or rewrite to
+/// the official SWE image name when `on_miss` is `official`. See
+/// `domain::instance_image_map`.
 #[derive(Clone, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstanceImageMapSettings {
     #[serde(default)]
     pub enabled: bool,
-    /// Only refs starting with one of these prefixes are candidates; the tag
-    /// must still match `tag_pattern`. Empty prefixes mean tag-only matching
-    /// (still restricted to the SWE dialect tag).
+    /// Refs starting with any of these prefixes enter mapping. SWE dialect
+    /// tags rewrite to the official Hub key; other `{benchmark}:{tag}` refs
+    /// under a matched prefix try Hub lookup by several candidate keys.
+    /// Empty prefixes mean SWE tag-only matching (no generic benchmark path).
     #[serde(default)]
     pub match_prefixes: Vec<String>,
     #[serde(default)]
