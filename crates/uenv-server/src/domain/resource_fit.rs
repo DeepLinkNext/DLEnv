@@ -1,5 +1,5 @@
 //! Pure resource arithmetic. Integer resources never pass through f64.
-use serde_json::Value;
+use serde_json::{Value, json};
 use uenv_contracts::ControlError;
 use uenv_contracts::Result;
 use uenv_contracts::canonical_bytes;
@@ -138,6 +138,23 @@ impl Ratio {
             .multiply(&other.denominator)
             .cmp(&other.numerator.multiply(&self.denominator))
     }
+}
+
+/// Shrink registered **memory** capacity by an exploration reserve ratio.
+/// Used only for cold/provisional admissions while `resource_estimate` is on.
+/// Only memory is taxed: it is the dynamically profiled dimension. CPU/disk/
+/// process stay on the full registered advertisement (still subject to clamp).
+pub fn apply_exploration_reserve(capacity: &Value, ratio: f64) -> Result<Value> {
+    if !(ratio.is_finite() && ratio > 0.0) {
+        return Ok(capacity.clone());
+    }
+    let keep = (1.0 - ratio.min(0.95)).max(0.05);
+    let mut out = capacity.clone();
+    if let Some(limit) = capacity.get("memory_bytes").and_then(Value::as_u64) {
+        let scaled = ((limit as f64) * keep).floor() as u64;
+        out["memory_bytes"] = json!(scaled.max(1).min(limit));
+    }
+    Ok(out)
 }
 
 /// Highest projected utilization among CPU, memory, disk and process capacity.
@@ -561,6 +578,18 @@ mod available_capacity_tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn exploration_reserve_scales_memory_only() {
+        let capacity =
+            json!({"cpu_cores":10.0,"memory_bytes":1000,"disk_bytes":2000,"process_limit":100});
+        let scaled = apply_exploration_reserve(&capacity, 0.2).unwrap();
+        assert_eq!(scaled["memory_bytes"], 800);
+        assert_eq!(scaled["disk_bytes"], 2000);
+        assert_eq!(scaled["process_limit"], 100);
+        assert_eq!(scaled["cpu_cores"], 10.0);
+        assert_eq!(apply_exploration_reserve(&capacity, 0.0).unwrap(), capacity);
     }
 
     #[test]

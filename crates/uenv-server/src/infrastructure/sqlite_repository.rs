@@ -223,16 +223,23 @@ fn record_memory_sample(
     now: u64,
     invalid_telemetry: bool,
 ) -> Result<()> {
-    // Instance interactions have no dataset/backend workload identity, just as
-    // their placement path does not use dataset resource profiles.
-    if plan["execution_kind"] == "instance_interaction" {
+    let profile_key = match crate::domain::resource_estimate::scheduling_profile_key(plan) {
+        Ok(key) => key,
+        // Incomplete instance plans (no image) cannot join the global image
+        // profile; skip quietly rather than failing result acceptance.
+        Err(error) if error.code == "MISSING_INSTANCE_IMAGE" => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let initial_memory = if plan["execution_kind"] == "instance_interaction" {
+        crate::domain::resource_estimate::scheduling_estimate_ceiling(plan).unwrap_or(0)
+    } else {
+        crate::domain::resource_estimate::resolve_estimate(plan, true)?.resources["memory_bytes"]
+            .as_u64()
+            .ok_or_else(|| ControlError::new("MISSING_EXECUTION_RESOURCES"))?
+    };
+    if initial_memory == 0 {
         return Ok(());
     }
-    let profile_key = crate::domain::resource_estimate::profile_key(plan)?;
-    let initial_memory = crate::domain::resource_estimate::resolve_estimate(plan, true)?.resources
-        ["memory_bytes"]
-        .as_u64()
-        .ok_or_else(|| ControlError::new("MISSING_EXECUTION_RESOURCES"))?;
     let episode_id = string(result, "episode_id")?;
     let attempt_id = u64_field(result, "attempt_id")?;
     record_cohort_health(tx, &profile_key, result, now)?;
@@ -1255,6 +1262,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             "execution_resources",
             0,
             None,
+            true,
         )?;
         tx.commit().map_err(db_error)?;
         Ok(dispatch)
@@ -1274,7 +1282,16 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             .map_err(db_error)?;
         let snapshots = worker_snapshots_in(&tx)?;
         let dispatch = reserve_in(
-            &tx, episode_id, &snapshots, strategy, false, false, epoch, now, lease_ms,
+            &tx,
+            episode_id,
+            &snapshots,
+            strategy,
+            false,
+            false,
+            0.0,
+            epoch,
+            now,
+            lease_ms,
         )?;
         tx.commit().map_err(db_error)?;
         Ok(dispatch)
@@ -1343,6 +1360,9 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
             )
             .map_err(db_error)?;
         let worker = decode(registration)?;
+        // Validates Worker self-reported slot ledger only. Dynamic estimate
+        // admission no longer uses these fields; Workers may still advertise
+        // capacity/available_slots for metrics and static-mode compatibility.
         if u64_field(hb, "available_slots")? > u64_field(&worker, "capacity")? {
             return Err(ControlError::new("INVALID_REPORTED_CAPACITY"));
         }
@@ -1404,6 +1424,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         strategy: crate::domain::placement_policy::PlacementStrategy,
         resource_estimate: bool,
         resource_shadow: bool,
+        exploration_reserve_ratio: f64,
         epoch: u64,
         now: u64,
         lease_ms: u64,
@@ -1426,16 +1447,22 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
         }
         let mut snapshots = worker_snapshots_in(&tx)?;
         for id in ids {
-            let mut slots = false;
+            let mut admits = false;
             for snapshot in &snapshots {
                 if let Some(capacity) =
                     crate::domain::worker_capacity::current_capacity(snapshot, now)?
                 {
-                    slots |=
-                        capacity.effective_load < u64_field(capacity.registration, "capacity")?;
+                    admits |= if resource_estimate {
+                        // Estimate mode: any ready Worker may still fit by
+                        // residual resources; do not stop on slot exhaustion.
+                        true
+                    } else {
+                        capacity.effective_load
+                            < u64_field(capacity.registration, "capacity")?
+                    };
                 }
             }
-            if !slots {
+            if !admits {
                 break;
             }
             if let Some(dispatch) = reserve_in(
@@ -1445,6 +1472,7 @@ impl crate::domain::ports::EpisodeRepository for SqliteEpisodeRepository {
                 strategy,
                 resource_estimate,
                 resource_shadow,
+                exploration_reserve_ratio,
                 epoch,
                 now,
                 lease_ms,
@@ -2634,6 +2662,7 @@ fn dispatch_in(
     estimate_source: &'static str,
     profile_version: u64,
     shadow: Option<(Value, &'static str, u64)>,
+    enforce_slot_capacity: bool,
 ) -> Result<Value> {
     let (plan, state): (String, String) = tx
         .query_row(
@@ -2671,7 +2700,7 @@ fn dispatch_in(
         .map_err(db_error)?
         .map(|v| decode(v.map_err(db_error)?))
         .collect::<Result<Vec<_>>>()?;
-    if active.len() as u64 >= u64_field(worker, "capacity")? {
+    if enforce_slot_capacity && active.len() as u64 >= u64_field(worker, "capacity")? {
         return Err(ControlError::new("WORKER_CAPACITY_EXCEEDED"));
     }
     let proposed = scheduling_resources.unwrap_or_else(|| plan["backend"]["resources"].clone());
@@ -2829,49 +2858,84 @@ fn estimate_in(
     plan: &Value,
     enabled: bool,
 ) -> Result<crate::domain::resource_estimate::ResourceEstimate> {
-    let mut estimate = crate::domain::resource_estimate::resolve_estimate(plan, enabled)?;
-    if enabled && estimate.source != "request_spec" {
-        let key = crate::domain::resource_estimate::profile_key(plan)?;
-        let profile: Option<(u64, u64, u64, u64, u64, bool, u64)> = tx.query_row(
-            "SELECT trusted_count,effective_memory_bytes,version,failure_lower_bound_memory_bytes,observed_peak_memory_bytes,frozen,p95_memory_bytes FROM online_profiles WHERE profile_key=?",
-            [&key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
-        ).optional().map_err(db_error)?;
-        if let Some((trusted_count, memory, version, lower_bound, observed_peak, frozen, p95)) =
-            profile
-        {
-            if trusted_count >= crate::domain::resource_estimate::ONLINE_PROFILE_MIN_TRUSTED_SAMPLES
+    let instance = plan["execution_kind"] == "instance_interaction";
+    let mut estimate = if instance && enabled {
+        let resources = plan
+            .get("scheduling_resources")
+            .cloned()
+            .or_else(|| plan.pointer("/instance/resources").cloned())
+            .ok_or_else(|| ControlError::new("MISSING_EXECUTION_RESOURCES"))?;
+        crate::domain::resource_estimate::ResourceEstimate {
+            resources,
+            source: "request_spec",
+            profile_version: 0,
+        }
+    } else {
+        crate::domain::resource_estimate::resolve_estimate(plan, enabled)?
+    };
+    // Instance starts as request_spec (acknowledged budget) then overlays
+    // global image-profile evidence. Non-instance keeps skipping overlay when
+    // the caller already supplied an explicit request_spec override.
+    let allow_profile_overlay = enabled
+        && (instance
+            || estimate.source != "request_spec");
+    if allow_profile_overlay {
+        let key = match crate::domain::resource_estimate::scheduling_profile_key(plan) {
+            Ok(key) => Some(key),
+            // Incomplete instance plans cannot join the global image profile;
+            // keep the acknowledged budget and fall through to cold-source remap.
+            Err(error) if error.code == "MISSING_INSTANCE_IMAGE" => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(key) = key {
+            let profile: Option<(u64, u64, u64, u64, u64, bool, u64)> = tx.query_row(
+                "SELECT trusted_count,effective_memory_bytes,version,failure_lower_bound_memory_bytes,observed_peak_memory_bytes,frozen,p95_memory_bytes FROM online_profiles WHERE profile_key=?",
+                [&key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+            ).optional().map_err(db_error)?;
+            if let Some((trusted_count, memory, version, lower_bound, observed_peak, frozen, p95)) =
+                profile
             {
-                let ceiling = crate::domain::resource_estimate::scheduling_estimate_ceiling(plan)
-                    .ok_or_else(|| ControlError::new("MISSING_EXECUTION_RESOURCES"))?;
-                estimate.resources["memory_bytes"] =
-                    json!(crate::domain::resource_estimate::bounded_profile_memory(
-                        memory,
-                        ceiling,
-                        observed_peak.max(p95),
+                if trusted_count
+                    >= crate::domain::resource_estimate::ONLINE_PROFILE_MIN_TRUSTED_SAMPLES
+                {
+                    let ceiling =
+                        crate::domain::resource_estimate::scheduling_estimate_ceiling(plan)
+                            .ok_or_else(|| ControlError::new("MISSING_EXECUTION_RESOURCES"))?;
+                    estimate.resources["memory_bytes"] =
+                        json!(crate::domain::resource_estimate::bounded_profile_memory(
+                            memory,
+                            ceiling,
+                            observed_peak.max(p95),
+                            lower_bound,
+                            frozen,
+                        ));
+                    estimate.source = "online_profile";
+                    estimate.profile_version = version;
+                } else if !frozen
+                    && let Some(ceiling) =
+                        crate::domain::resource_estimate::scheduling_estimate_ceiling(plan)
+                    && let Some(value) = crate::domain::resource_estimate::provisional_memory(
+                        observed_peak,
                         lower_bound,
-                        frozen,
-                    ));
-                estimate.source = "online_profile";
-                estimate.profile_version = version;
-            } else if !frozen
-                && let Some(ceiling) =
-                    crate::domain::resource_estimate::scheduling_estimate_ceiling(plan)
-                && let Some(value) = crate::domain::resource_estimate::provisional_memory(
-                    observed_peak,
-                    lower_bound,
-                    ceiling,
-                )
-            {
-                // Provisional stage: the profile has observations but is not
-                // trusted yet. Dispatch from the observed peak with margin
-                // (bounded by the acknowledged budget, never below the
-                // observed lower bound) instead of waiting for a global
-                // sample threshold; checkpoint resume covers underestimates.
-                estimate.resources["memory_bytes"] = json!(value);
-                estimate.source = "online_profile_provisional";
-                estimate.profile_version = version;
+                        ceiling,
+                    )
+                {
+                    // Provisional stage: the profile has observations but is not
+                    // trusted yet. Dispatch from the observed peak with margin
+                    // (bounded by the acknowledged budget, never below the
+                    // observed lower bound) instead of waiting for a global
+                    // sample threshold; checkpoint resume covers underestimates.
+                    estimate.resources["memory_bytes"] = json!(value);
+                    estimate.source = "online_profile_provisional";
+                    estimate.profile_version = version;
+                }
             }
         }
+    }
+    // Instance cold / empty-profile admissions keep scheduling_resources as the
+    // acknowledged budget but must pay exploration tax (docs/worker/261106 §4.3).
+    if instance && enabled && estimate.source == "request_spec" {
+        estimate.source = "platform_default";
     }
     Ok(estimate)
 }
@@ -2883,12 +2947,13 @@ fn reserve_in(
     strategy: crate::domain::placement_policy::PlacementStrategy,
     resource_estimate: bool,
     resource_shadow: bool,
+    exploration_reserve_ratio: f64,
     epoch: u64,
     now: u64,
     lease_ms: u64,
 ) -> Result<Option<Value>> {
     let shadow_started = std::time::Instant::now();
-    use crate::domain::placement_policy::{Candidate, rank_candidates};
+    use crate::domain::placement_policy::{Candidate, rank_candidates_with_slot_load};
     use crate::domain::resource_fit;
     let raw: Option<String> = tx
         .query_row(
@@ -2905,43 +2970,50 @@ fn reserve_in(
         return Ok(None);
     }
     // Estimate use is progressive per profile (cold start on the acknowledged
-    // budget, provisional on observed peaks, trusted after enough samples);
-    // it is not gated on a global sample threshold. The shadow gate remains a
-    // monitoring projection only. The `resource_estimate` switch is an
-    // operator kill switch: when off, reservations fall back to static
-    // resources while shadow observations continue.
-    // Instance plans sit outside the estimate/shadow system: they have no
-    // backend or dataset to profile, and their reservation is exactly the
-    // requested instance resources recorded as `scheduling_resources`.
+    // budget, provisional on observed peaks, trusted after enough samples).
+    // When enabled, capacity slot gates are off; admission is residual
+    // resources plus optional exploration reserve (docs/worker/261106).
     let instance = plan["execution_kind"] == "instance_interaction";
-    let use_resource_estimate = !instance && resource_estimate;
-    let estimate = if instance {
+    let use_resource_estimate = resource_estimate;
+    let estimate = if use_resource_estimate {
+        estimate_in(tx, &plan, true)?
+    } else if instance {
+        // Static mode: instance reservation is exactly scheduling_resources.
         crate::domain::resource_estimate::ResourceEstimate {
-            resources: plan["scheduling_resources"].clone(),
+            resources: plan
+                .get("scheduling_resources")
+                .cloned()
+                .or_else(|| plan.pointer("/instance/resources").cloned())
+                .ok_or_else(|| ControlError::new("MISSING_EXECUTION_RESOURCES"))?,
             source: "request_spec",
             profile_version: 0,
         }
     } else {
-        estimate_in(tx, &plan, use_resource_estimate)?
+        estimate_in(tx, &plan, false)?
     };
-    let shadow = if instance {
-        None
+    let shadow = if resource_shadow {
+        Some(estimate_in(tx, &plan, true)?)
     } else {
-        resource_shadow
-            .then(|| estimate_in(tx, &plan, true))
-            .transpose()?
+        None
     };
     if u64_field(&plan, "deadline_at_ms")? <= now {
         return Ok(None);
     }
     let mut candidates = Vec::new();
-    let profile_key = if resource_shadow && !instance {
-        Some(crate::domain::resource_estimate::profile_key(&plan)?)
+    let profile_key = if resource_shadow {
+        match crate::domain::resource_estimate::scheduling_profile_key(&plan) {
+            Ok(key) => Some(key),
+            Err(error) if error.code == "MISSING_INSTANCE_IMAGE" => None,
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
     let plan_resources = if instance {
-        plan["scheduling_resources"].clone()
+        plan.get("scheduling_resources")
+            .cloned()
+            .or_else(|| plan.pointer("/instance/resources").cloned())
+            .ok_or_else(|| ControlError::new("MISSING_EXECUTION_RESOURCES"))?
     } else {
         plan["backend"]["resources"].clone()
     };
@@ -2952,7 +3024,12 @@ fn reserve_in(
         let worker = current.registration;
         let hb = &snapshot["heartbeat"];
         let effective = current.effective_load;
-        if !resource_fit::compatible(worker, &plan) || effective >= u64_field(worker, "capacity")? {
+        if !resource_fit::compatible(worker, &plan) {
+            continue;
+        }
+        // Static mode keeps the historical slot gate. Estimate mode never
+        // rejects solely because capacity/available_slots are exhausted.
+        if !use_resource_estimate && effective >= u64_field(worker, "capacity")? {
             continue;
         }
         let base_allocations = current.allocations;
@@ -2960,7 +3037,7 @@ fn reserve_in(
         // reported by the Worker. Static mode deliberately keeps its original
         // registration-capacity behavior. Reservations are added back by the
         // clamp because they are charged exactly once in `allocations` below.
-        let estimate_capacity = if resource_shadow || use_resource_estimate {
+        let mut estimate_capacity = if resource_shadow || use_resource_estimate {
             resource_fit::clamp_to_available(
                 &worker["resource_capacity"],
                 hb.get("available_resources"),
@@ -2969,6 +3046,14 @@ fn reserve_in(
         } else {
             worker["resource_capacity"].clone()
         };
+        if use_resource_estimate
+            && crate::domain::resource_estimate::pays_exploration_reserve(estimate.source)
+        {
+            estimate_capacity = resource_fit::apply_exploration_reserve(
+                &estimate_capacity,
+                exploration_reserve_ratio,
+            )?;
+        }
         let placement_capacity = if use_resource_estimate {
             &estimate_capacity
         } else {
@@ -3018,13 +3103,17 @@ fn reserve_in(
         if !preparation::ready(tx, &plan, worker)? {
             continue;
         }
+        let projected = resource_fit::dominant_utilization(placement_capacity, &allocations)?;
+        // Estimate mode ranks by resource pressure; slot effective_load is unused.
+        let load = if use_resource_estimate {
+            0
+        } else {
+            effective
+        };
         candidates.push(Candidate {
             registration: worker.clone(),
-            effective_load: effective,
-            projected_resource_utilization: resource_fit::dominant_utilization(
-                placement_capacity,
-                &allocations,
-            )?,
+            effective_load: load,
+            projected_resource_utilization: projected,
             preparation_ready: true,
         });
     }
@@ -3036,7 +3125,12 @@ fn reserve_in(
         )
         .optional()
         .map_err(db_error)?;
-    let ranked = rank_candidates(&candidates, strategy, after.as_deref());
+    let ranked = rank_candidates_with_slot_load(
+        &candidates,
+        strategy,
+        after.as_deref(),
+        !use_resource_estimate,
+    );
     let Some(id) = ranked.first() else {
         if resource_shadow {
             finish_shadow_observations(
@@ -3074,6 +3168,7 @@ fn reserve_in(
         source,
         estimate.profile_version,
         shadow.map(|v| (v.resources, v.source, v.profile_version)),
+        !use_resource_estimate,
     )?;
     if resource_shadow {
         tx.execute("UPDATE placement_shadow_observations SET selected=1 WHERE episode_id=? AND attempt_id=? AND worker_id=?", params![episode_id,u64_field(&plan,"attempt_id")?,id]).map_err(db_error)?;
@@ -3731,7 +3826,9 @@ mod monitoring_tests {
     }
 
     #[test]
-    fn instance_results_skip_local_profile_without_dataset_identity() {
+    fn instance_results_without_image_skip_profile_sampling() {
+        // Incomplete instance plans lack an image identity for instance-image-v1;
+        // sampling must skip rather than fail result acceptance.
         let temp = tempfile::tempdir().unwrap();
         let mut repository =
             SqliteEpisodeRepository::open(&temp.path().join("instance-skip.db"), 10).unwrap();

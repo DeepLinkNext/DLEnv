@@ -22,6 +22,7 @@ impl ControlPlane {
         strategy: PlacementStrategy,
         resource_estimate: bool,
         resource_shadow: bool,
+        exploration_reserve_ratio: f64,
     ) -> Result<Self, Status> {
         if epoch == 0 {
             return Err(Status::invalid_argument("INVALID_SERVER_EPOCH"));
@@ -36,6 +37,7 @@ impl ControlPlane {
             strategy,
             resource_estimate,
             resource_shadow,
+            exploration_reserve_ratio,
             epoch,
         );
         Ok(Self {

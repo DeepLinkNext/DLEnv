@@ -8,7 +8,7 @@ pub struct PlacementScheduler {
     strategy: PlacementStrategy,
     resource_estimate: bool,
     resource_shadow: bool,
-
+    exploration_reserve_ratio: f64,
     epoch: u64,
 }
 impl PlacementScheduler {
@@ -17,7 +17,7 @@ impl PlacementScheduler {
         strategy: PlacementStrategy,
         resource_estimate: bool,
         resource_shadow: bool,
-
+        exploration_reserve_ratio: f64,
         epoch: u64,
     ) -> Self {
         Self {
@@ -25,7 +25,7 @@ impl PlacementScheduler {
             strategy,
             resource_estimate,
             resource_shadow,
-
+            exploration_reserve_ratio,
             epoch,
         }
     }
@@ -33,6 +33,14 @@ impl PlacementScheduler {
         self.repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .reserve_waiting(self.strategy, self.resource_estimate, self.resource_shadow, self.epoch, now, u64::MAX)
+            .reserve_waiting(
+                self.strategy,
+                self.resource_estimate,
+                self.resource_shadow,
+                self.exploration_reserve_ratio,
+                self.epoch,
+                now,
+                u64::MAX,
+            )
     }
 }

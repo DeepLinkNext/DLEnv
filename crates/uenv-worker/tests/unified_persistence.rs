@@ -1000,6 +1000,7 @@ fn instance_abort_before_claim_reports_and_releases_without_dataset_identity() {
                 uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
                 false,
                 false,
+                0.15,
                 1,
                 1599000,
                 100,

@@ -49,9 +49,17 @@ pub struct PlacementSettings {
     /// shadow gate no longer blocks placement; it is an alerting projection.
     #[serde(default = "default_true")]
     pub resource_shadow: bool,
+    /// Fraction of registered `resource_capacity` held back for cold/provisional
+    /// admissions while `resource_estimate` is on. Trusted / request_spec
+    /// admissions pack against full capacity. See docs/worker/261106.
+    #[serde(default = "default_exploration_reserve_ratio")]
+    pub exploration_reserve_ratio: f64,
 }
 fn default_true() -> bool {
     true
+}
+fn default_exploration_reserve_ratio() -> f64 {
+    0.15
 }
 fn default_schedule_retry_interval() -> u64 {
     500
@@ -63,6 +71,7 @@ impl Default for PlacementSettings {
             schedule_retry_interval_ms: 500,
             resource_estimate: true,
             resource_shadow: true,
+            exploration_reserve_ratio: 0.15,
         }
     }
 }
@@ -148,6 +157,14 @@ impl DeploymentSettings {
         }
         if self.scheduler.resource_estimate && !self.scheduler.resource_shadow {
             return Err("scheduler.resource_estimate requires scheduler.resource_shadow so estimate observations continue".into());
+        }
+        if !(self.scheduler.exploration_reserve_ratio.is_finite()
+            && self.scheduler.exploration_reserve_ratio >= 0.0
+            && self.scheduler.exploration_reserve_ratio < 1.0)
+        {
+            return Err(
+                "scheduler.exploration_reserve_ratio must be in [0, 1)".into(),
+            );
         }
         crate::domain::model_service::ModelServiceCatalog::new(self.model_services.clone())
             .map_err(|error| error.code.to_owned())?;
@@ -329,6 +346,13 @@ mod tests {
         let defaults: DeploymentSettings = serde_yaml::from_str(YAML).unwrap();
         assert!(defaults.scheduler.resource_estimate);
         assert!(defaults.scheduler.resource_shadow);
+        assert_eq!(defaults.scheduler.exploration_reserve_ratio, 0.15);
+        let bad_ratio = serde_yaml::from_str::<DeploymentSettings>(&YAML.replace(
+            "schedule_retry_interval_ms: 250",
+            "schedule_retry_interval_ms: 250\n  exploration_reserve_ratio: 1.0",
+        ))
+        .unwrap();
+        assert!(bad_ratio.validate_unified().is_err());
     }
 
     #[test]

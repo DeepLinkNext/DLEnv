@@ -1,4 +1,9 @@
-//! Trusted current capacity used by task placement.
+//! Trusted current Worker readiness used by task placement.
+//!
+//! `registration.capacity` / heartbeat `available_slots` remain part of the
+//! snapshot for static (`resource_estimate=false`) slot admission and metrics.
+//! When dynamic estimates are enabled, placement ignores slot exhaustion and
+//! packs against `resource_capacity` (see docs/worker/261106).
 use serde_json::Value;
 use uenv_contracts::{Result, u64_field};
 

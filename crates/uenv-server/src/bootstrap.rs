@@ -230,6 +230,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         config.scheduler.strategy,
         config.scheduler.resource_estimate,
         config.scheduler.resource_shadow,
+        config.scheduler.exploration_reserve_ratio,
     )?);
     let management = Arc::new(
         crate::application::run_management::RunManagementApplication::new(

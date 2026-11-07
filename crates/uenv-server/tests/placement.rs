@@ -168,7 +168,7 @@ fn instance_plan_reserves_without_dataset_or_backend() {
     });
     repo.register_worker(&plain).unwrap();
     repo.heartbeat_worker(&hb("w0", 1), 1_000_000).unwrap();
-    repo.reserve_waiting(Strategy::LeastLoaded, false, true, 1, 1_000_000, 1000)
+    repo.reserve_waiting(Strategy::LeastLoaded, false, true, 0.15, 1, 1_000_000, 1000)
         .unwrap();
     assert!(repo.assigned("w0").unwrap().is_empty());
     // A local-instance-capable worker with no datasets and no components is eligible.
@@ -179,14 +179,14 @@ fn instance_plan_reserves_without_dataset_or_backend() {
     });
     repo.register_worker(&worker).unwrap();
     repo.heartbeat_worker(&hb("w1", 1), 1_000_000).unwrap();
-    // Shadow mode stays on, as in production; instance plans skip profiling.
-    repo.reserve_waiting(Strategy::LeastLoaded, false, true, 1, 1_000_000, 1000)
+    // Static mode keeps capacity slots; shadow may still observe instance keys.
+    repo.reserve_waiting(Strategy::LeastLoaded, false, true, 0.15, 1, 1_000_000, 1000)
         .unwrap();
     let assigned = repo.assigned("w1").unwrap();
     assert_eq!(assigned.len(), 1);
     assert_eq!(assigned[0].0["plan"]["episode_id"], episode_id);
     // A later tick must keep succeeding instead of wedging on the instance.
-    repo.reserve_waiting(Strategy::LeastLoaded, false, true, 1, 1_000_001, 1000)
+    repo.reserve_waiting(Strategy::LeastLoaded, false, true, 0.15, 1, 1_000_001, 1000)
         .unwrap();
 }
 
@@ -204,7 +204,7 @@ fn dispatch_budget_is_bounded_when_submission_follows_the_scheduling_timestamp()
             let now = accepted.checked_add_signed(elapsed).unwrap();
             register(&mut repo, &plans[0], "w1", 1, now);
             let dispatch = if batched {
-                repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000)
+                repo.reserve_waiting(Strategy::LeastLoaded, false, false, 0.15, 1, now, 1000)
                     .unwrap();
                 repo.assigned("w1").unwrap()[0].0.clone()
             } else {
@@ -240,19 +240,19 @@ fn scheduling_pass_skips_incompatible_head_and_preserves_resource_reservations()
         [unsupported.to_string()],
     )
     .unwrap();
-    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000)
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 0.15, 1, now, 1000)
         .unwrap();
     // The supported task behind an incompatible head runs. The third does not
     // fit remaining memory, despite the Worker advertising four slots.
     let commands = repo.assigned("w1").unwrap();
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].0["plan"]["episode_id"], "e-1");
-    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000)
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 0.15, 1, now, 1000)
         .unwrap();
     assert_eq!(repo.assigned("w1").unwrap().len(), 1);
     drop(repo);
     let mut repo = EpisodeRepository::open(&path, 10).unwrap();
-    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000)
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 0.15, 1, now, 1000)
         .unwrap();
     assert_eq!(repo.assigned("w1").unwrap().len(), 1);
 }
@@ -285,7 +285,7 @@ fn dynamic_estimate_is_reserved_without_changing_worker_execution_limit() {
     repo.heartbeat_worker(&hb("w1", 1), now).unwrap();
     complete_preparations(&mut repo, now);
 
-    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 0.15, 1, now, 1000)
         .unwrap();
     let dispatch = repo.assigned("w1").unwrap().remove(0).0;
     assert_eq!(
@@ -296,6 +296,211 @@ fn dynamic_estimate_is_reserved_without_changing_worker_execution_limit() {
     assert_eq!(dispatch["plan"]["backend"]["resources"]["memory_bytes"], 12);
     assert_eq!(dispatch["scheduling_estimate"]["profile_version"], 0);
     schema().validate("DispatchRequest", &dispatch).unwrap();
+}
+
+#[test]
+fn estimate_mode_ignores_slot_capacity_and_packs_by_resources() {
+    // capacity=1 would block the second episode in static mode; with estimates
+    // enabled the Worker must accept both when resource_capacity fits.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("estimate-no-slot.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plans = enqueue(&mut repo, 2);
+    pass_shadow_gate(&path);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let mut w = worker(&plans[0], "w1", 1);
+    // Disk must fit two plan allocations; slot capacity stays at 1 on purpose.
+    w["resource_capacity"] = json!({
+        "cpu_cores": 4.0,
+        "memory_bytes": 4_000_000_000u64,
+        "disk_bytes": 100_000_000_000u64,
+        "process_limit": 4096
+    });
+    repo.register_worker(&w).unwrap();
+    repo.heartbeat_worker(&hb("w1", 1), now).unwrap();
+    complete_preparations(&mut repo, now);
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 0.0, 1, now, 1000)
+        .unwrap();
+    assert_eq!(repo.assigned("w1").unwrap().len(), 2);
+}
+
+#[test]
+fn static_mode_still_enforces_slot_capacity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("static-slot.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plans = enqueue(&mut repo, 2);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let mut w = worker(&plans[0], "w1", 1);
+    w["resource_capacity"] = json!({
+        "cpu_cores": 4.0,
+        "memory_bytes": 4_000_000_000u64,
+        "disk_bytes": 100_000_000_000u64,
+        "process_limit": 4096
+    });
+    repo.register_worker(&w).unwrap();
+    repo.heartbeat_worker(&hb("w1", 1), now).unwrap();
+    complete_preparations(&mut repo, now);
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 0.15, 1, now, 1000)
+        .unwrap();
+    assert_eq!(repo.assigned("w1").unwrap().len(), 1);
+}
+
+#[test]
+fn exploration_reserve_taxes_cold_but_not_request_spec() {
+    // Worker memory=2000; each cold platform_default estimate is 1000. With
+    // 15% exploration tax the packing window is 1700, so only one cold task
+    // fits. The same physical free headroom admits two explicit request_spec
+    // reservations because they do not pay the tax.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("exploration-tax.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plans = enqueue(&mut repo, 2);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for plan in &plans {
+        let mut updated = plan.clone();
+        updated["backend"]["resources"] = resources(1.0, 1_000_000_000);
+        updated.as_object_mut().unwrap().remove("plan_digest");
+        updated["plan_digest"] = json!(uenv_contracts::digest(&updated).unwrap());
+        db.execute(
+            "UPDATE episodes SET plan=? WHERE episode_id=?",
+            rusqlite::params![
+                serde_json::to_string(&updated).unwrap(),
+                updated["episode_id"].as_str().unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    let mut w = worker(&plans[0], "w1", 4);
+    w["resource_capacity"] = json!({
+        "cpu_cores": 4.0,
+        "memory_bytes": 2_000_000_000u64,
+        "disk_bytes": 100_000_000_000u64,
+        "process_limit": 4096
+    });
+    repo.register_worker(&w).unwrap();
+    repo.heartbeat_worker(&hb("w1", 4), now).unwrap();
+    complete_preparations(&mut repo, now);
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 0.15, 1, now, 1000)
+        .unwrap();
+    assert_eq!(repo.assigned("w1").unwrap().len(), 1);
+    assert_eq!(
+        repo.assigned("w1").unwrap()[0].0["scheduling_estimate"]["source"],
+        "platform_default"
+    );
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let path2 = tmp2.path().join("request-spec-full.db");
+    let mut repo2 = EpisodeRepository::open(&path2, 10).unwrap();
+    let plans2 = enqueue(&mut repo2, 2);
+    let now2 = plans2[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let db2 = rusqlite::Connection::open(&path2).unwrap();
+    for plan in &plans2 {
+        let mut updated = plan.clone();
+        updated["backend"]["resources"] = resources(1.0, 1_000_000_000);
+        updated["scheduling_resources"] = resources(1.0, 1_000_000_000);
+        updated.as_object_mut().unwrap().remove("plan_digest");
+        updated["plan_digest"] = json!(uenv_contracts::digest(&updated).unwrap());
+        db2.execute(
+            "UPDATE episodes SET plan=? WHERE episode_id=?",
+            rusqlite::params![
+                serde_json::to_string(&updated).unwrap(),
+                updated["episode_id"].as_str().unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    let mut w2 = worker(&plans2[0], "w1", 4);
+    w2["resource_capacity"] = json!({
+        "cpu_cores": 4.0,
+        "memory_bytes": 2_000_000_000u64,
+        "disk_bytes": 100_000_000_000u64,
+        "process_limit": 4096
+    });
+    repo2.register_worker(&w2).unwrap();
+    repo2.heartbeat_worker(&hb("w1", 4), now2).unwrap();
+    complete_preparations(&mut repo2, now2);
+    repo2
+        .reserve_waiting(Strategy::LeastLoaded, true, true, 0.15, 1, now2, 1000)
+        .unwrap();
+    assert_eq!(repo2.assigned("w1").unwrap().len(), 2);
+    assert_eq!(
+        repo2.assigned("w1").unwrap()[0].0["scheduling_estimate"]["source"],
+        "request_spec"
+    );
+}
+
+#[test]
+fn instance_estimate_uses_shared_image_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("instance-profile.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let run_id = "instance-profile-run";
+    let episode_id = "instance-profile-episode";
+    let instance = json!({
+        "image": "registry.example/img:1",
+        "extra_params": {"official_image": "swebench/sweb.eval.x86_64.x:latest"},
+        "cluster_name": "dbox", "ttl_seconds": 600,
+        "user": "alice", "project": "p", "credential_ref": "c",
+        "network_policy": "restricted", "session_timeout_ms": 600000,
+        "resources": {"cpu_cores": 1, "memory_bytes": 2_000_000_000u64, "process_limit": 64, "disk_bytes": 1073741824u64}
+    });
+    let batch = json!({
+        "run_spec": {
+            "schema_version": "vnext.3", "run_id": run_id,
+            "purpose": "trajectory_collection", "execution_kind": "instance_interaction",
+            "instance": instance,
+            "limits": {"total_timeout_ms": 600000, "finalize_reserve_ms": 30000},
+            "retry": {"max_attempts": 1, "initial_backoff_ms": 500, "max_backoff_ms": 5000},
+            "trajectory_retention_days": 7
+        },
+        "batch_id": "instance-profile-batch",
+        "episodes": [{
+            "request_id": "instance-profile-request", "episode_id": episode_id,
+            "batch_id": "instance-profile-batch", "sample_index": 0, "seed": 0
+        }]
+    });
+    let mut plan = json!({
+        "episode_id": episode_id, "run_id": run_id,
+        "purpose": "trajectory_collection", "execution_kind": "instance_interaction",
+        "seed": 0, "instance": batch["run_spec"]["instance"],
+        "limits": batch["run_spec"]["limits"], "tools": [],
+        "required_capabilities": ["local_instance.v1"], "internet_access": false,
+        "attempt_id": 1, "deadline_at_ms": 1_600_000,
+        "scheduling_resources": batch["run_spec"]["instance"]["resources"]
+    });
+    plan.as_object_mut().unwrap().remove("plan_digest");
+    plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
+    let plan_for_resolve = plan.clone();
+    repo.submit(&batch, &schema(), &|_, _| Ok(plan_for_resolve.clone()))
+        .unwrap();
+    let key = uenv_server::domain::resource_estimate::instance_image_profile_key(&plan).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,observed_peak_memory_bytes) VALUES(?,3,1073741824,0,2,1,800000000)",
+            [key],
+        )
+        .unwrap();
+    let worker = json!({
+        "worker_id": "w1", "endpoint": "http://127.0.0.1:19100", "capacity": 1,
+        "capabilities": ["exec.v1", "local_instance.v1"], "datasets": [], "components": [],
+        "resource_capacity": resources(16.0, 17179869184u64)
+    });
+    repo.register_worker(&worker).unwrap();
+    repo.heartbeat_worker(&hb("w1", 1), 1_000_000).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 0.15, 1, 1_000_000, 1000)
+        .unwrap();
+    let dispatch = repo.assigned("w1").unwrap().remove(0).0;
+    assert_eq!(
+        dispatch["scheduling_estimate"]["source"],
+        "online_profile_provisional"
+    );
+    assert_eq!(
+        dispatch["scheduling_estimate"]["resources"]["memory_bytes"],
+        1_000_000_000u64
+    );
 }
 
 #[test]
@@ -340,7 +545,7 @@ fn dynamic_placement_reselects_worker_using_available_memory_clamp() {
             )
             .unwrap();
     }
-    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 0.15, 1, now, 1000)
         .unwrap();
     let assigned = repo.assigned("w1").unwrap();
     assert!(assigned.is_empty());
@@ -408,7 +613,7 @@ fn shadow_degradation_does_not_block_estimate_reservation() {
     heartbeat["available_resources"] = json!({"memory_bytes":100});
     repo.heartbeat_worker(&heartbeat, now).unwrap();
     complete_preparations(&mut repo, now);
-    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 0.15, 1, now, 1000)
         .unwrap();
     // With estimates on, the 1.5 GB request estimate does not fit the
     // worker's 100-byte available memory, so the episode stays queued:
@@ -422,7 +627,7 @@ fn shadow_degradation_does_not_block_estimate_reservation() {
     let now2 = plans2[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
     register(&mut repo2, &plans2[0], "w1", 1, now2);
     repo2
-        .reserve_waiting(Strategy::LeastLoaded, false, true, 1, now2, 1000)
+        .reserve_waiting(Strategy::LeastLoaded, false, true, 0.15, 1, now2, 1000)
         .unwrap();
     let dispatch2 = repo2.assigned("w1").unwrap().remove(0).0;
     assert_eq!(
@@ -450,7 +655,7 @@ fn reservation_uses_persisted_online_profile_after_trust_threshold() {
     complete_preparations(&mut repo, now);
     pass_shadow_gate(&path);
 
-    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 0.15, 1, now, 1000)
         .unwrap();
     let dispatch = repo.assigned("w1").unwrap().remove(0).0;
     assert_eq!(dispatch["scheduling_estimate"]["source"], "online_profile");
@@ -493,7 +698,7 @@ fn bounded_profile_dispatch_count(lower: u64, peak: u64, frozen: bool, prior: bo
     repo.register_worker(&registration).unwrap();
     repo.heartbeat_worker(&hb("w1", 33), now).unwrap();
     complete_preparations(&mut repo, now);
-    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 0.15, 1, now, 1000)
         .unwrap();
     let assigned = repo.assigned("w1").unwrap();
     for (dispatch, _, _) in &assigned {
@@ -571,7 +776,7 @@ fn provisional_profile_reserves_from_observed_peak_before_trust_threshold() {
     repo.heartbeat_worker(&hb("w1", 1), now).unwrap();
     complete_preparations(&mut repo, now);
 
-    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+    repo.reserve_waiting(Strategy::LeastLoaded, true, true, 0.15, 1, now, 1000)
         .unwrap();
     let dispatch = repo.assigned("w1").unwrap().remove(0).0;
     // 800 MB fully observed peak + 25% margin, below the 2 GB ceiling.
@@ -608,7 +813,7 @@ fn concurrent_scheduling_passes_do_not_overreserve_resources() {
             let barrier = barrier.clone();
             std::thread::spawn(move || {
                 barrier.wait();
-                db.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 1000)
+                db.reserve_waiting(Strategy::LeastLoaded, false, false, 0.15, 1, now, 1000)
                     .unwrap();
             })
         })
@@ -1018,7 +1223,7 @@ fn workspace_queue_is_transactional_and_dispatch_is_fair() {
     repo.register_worker(&w).unwrap();
     repo.heartbeat_worker(&hb("shared", 2), 1).unwrap();
     complete_preparations(&mut repo, 1);
-    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, 2, 10000)
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 0.15, 1, 2, 10000)
         .unwrap();
     for space in ["a", "b"] {
         assert_eq!(
@@ -1075,12 +1280,12 @@ fn workspace_preparation_budget_defers_cold_work_until_worker_reports_ready() {
             .unwrap(),
         1
     );
-    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now, 10000)
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 0.15, 1, now, 10000)
         .unwrap();
     assert!(repo.assigned("worker").unwrap().is_empty());
     complete_preparations(&mut repo, now + 1);
     repo.prepare_waiting(now + 1).unwrap();
-    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 1, now + 1, 10000)
+    repo.reserve_waiting(Strategy::LeastLoaded, false, false, 0.15, 1, now + 1, 10000)
         .unwrap();
     assert_eq!(repo.assigned("worker").unwrap().len(), 2);
 }
@@ -1391,7 +1596,7 @@ fn upgraded_tmpfs_workers_admit_by_memory_without_rewriting_file_limits() {
         repo.register_worker(&w).unwrap();
         repo.heartbeat_worker(&hb("w1", 3), now).unwrap();
         complete_preparations(&mut repo, now);
-        repo.reserve_waiting(Strategy::LeastLoaded, true, true, 1, now, 1000)
+        repo.reserve_waiting(Strategy::LeastLoaded, true, true, 0.15, 1, now, 1000)
             .unwrap();
         let assigned = repo.assigned("w1").unwrap();
         assert_eq!(assigned.len(), if upgraded { 2 } else { 0 });

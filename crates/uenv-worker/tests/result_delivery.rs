@@ -235,6 +235,7 @@ async fn missing_result_file_does_not_block_other_reports() {
         uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
         false,
         false,
+        0.15,
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -383,6 +384,7 @@ async fn compressed_parallel_result_files_preserve_large_and_empty_content() {
         uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
         false,
         false,
+        0.15,
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

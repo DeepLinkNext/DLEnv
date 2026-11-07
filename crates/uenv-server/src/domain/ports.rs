@@ -121,6 +121,7 @@ pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagement
         strategy: crate::domain::placement_policy::PlacementStrategy,
         resource_estimate: bool,
         resource_shadow: bool,
+        exploration_reserve_ratio: f64,
         epoch: u64,
         now: u64,
         lease_ms: u64,

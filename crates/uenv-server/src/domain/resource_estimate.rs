@@ -37,6 +37,15 @@ pub const PROVISIONAL_MEMORY_MARGIN_PERCENT: u64 = 125;
 /// this Plan. A package prior is floored at the execution resources first, so
 /// the ceiling never sits below the declared execution resources.
 pub fn scheduling_estimate_ceiling(plan: &Value) -> Option<u64> {
+    if plan.get("execution_kind").and_then(Value::as_str) == Some("instance_interaction") {
+        return plan
+            .pointer("/scheduling_resources/memory_bytes")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                plan.pointer("/instance/resources/memory_bytes")
+                    .and_then(Value::as_u64)
+            });
+    }
     let execution = plan
         .pointer("/backend/resources/memory_bytes")
         .and_then(Value::as_u64)?;
@@ -45,6 +54,43 @@ pub fn scheduling_estimate_ceiling(plan: &Value) -> Option<u64> {
         .and_then(Value::as_u64)
         .map_or(execution, |prior| prior.max(execution));
     Some(ceiling)
+}
+
+/// Cold/provisional admissions pay the machine exploration reserve; trusted
+/// online profiles and explicit request overrides pack against full capacity.
+pub fn pays_exploration_reserve(source: &str) -> bool {
+    !matches!(source, "online_profile" | "request_spec")
+}
+
+/// Stable instance profile key: mapped official image when present, else the
+/// Plan image. Shared globally across Workers (see docs/worker/261106).
+pub fn instance_image_profile_key(plan: &Value) -> Result<String> {
+    let image = plan
+        .pointer("/instance/extra_params/official_image")
+        .and_then(Value::as_str)
+        .or_else(|| plan.pointer("/instance/image").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ControlError::new("MISSING_INSTANCE_IMAGE"))?;
+    let platform = plan
+        .pointer("/instance/platform")
+        .and_then(Value::as_str)
+        .unwrap_or("linux/amd64");
+    let identity = json!({
+        "image": image,
+        "platform": platform,
+        "schema": 1
+    });
+    let digest = uenv_contracts::digest(&identity)?;
+    Ok(format!("instance-image-v1:{digest}"))
+}
+
+/// Profile key used for estimate lookup and sample write-back.
+pub fn scheduling_profile_key(plan: &Value) -> Result<String> {
+    if plan.get("execution_kind").and_then(Value::as_str) == Some("instance_interaction") {
+        instance_image_profile_key(plan)
+    } else {
+        profile_key(plan)
+    }
 }
 
 /// Bound a profile prediction by the Plan's acknowledged budget without
@@ -349,6 +395,35 @@ mod tests {
         assert_eq!(provisional_memory(800, 2_000, 900), Some(2_000));
         // Lower-bound-only evidence (e.g. OOM) dispatches at the bound.
         assert_eq!(provisional_memory(0, 700, 10_000), Some(700));
+    }
+
+    #[test]
+    fn pays_exploration_reserve_by_source() {
+        assert!(pays_exploration_reserve("platform_default"));
+        assert!(pays_exploration_reserve("online_profile_provisional"));
+        assert!(pays_exploration_reserve("hub_prior"));
+        assert!(!pays_exploration_reserve("online_profile"));
+        assert!(!pays_exploration_reserve("request_spec"));
+    }
+
+    #[test]
+    fn instance_image_profile_key_is_stable_for_same_image() {
+        let plan = json!({
+            "execution_kind": "instance_interaction",
+            "instance": {
+                "image": "registry.example/img:1",
+                "extra_params": {"official_image": "swebench/sweb.eval.x86_64.x:latest"}
+            },
+            "scheduling_resources": {"memory_bytes": 1073741824u64, "cpu_cores": 1, "process_limit": 64, "disk_bytes": 1073741824u64}
+        });
+        let a = instance_image_profile_key(&plan).unwrap();
+        let b = scheduling_profile_key(&plan).unwrap();
+        assert_eq!(a, b);
+        assert!(a.starts_with("instance-image-v1:"));
+        assert_eq!(
+            scheduling_estimate_ceiling(&plan),
+            Some(1073741824u64)
+        );
     }
 
     #[test]

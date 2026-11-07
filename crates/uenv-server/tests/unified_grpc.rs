@@ -400,7 +400,7 @@ async fn attempt_files_require_exact_lease_and_complete_bytes_before_result_ack(
         },
     );
     let plane =
-        ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded, false, false).unwrap();
+        ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded, false, false, 0.15).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, wait) = tokio::sync::oneshot::channel();
@@ -628,7 +628,7 @@ async fn worker_registers_without_preprovisioned_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let app = application(&dir.path().join("server.db"));
     let plane = Arc::new(
-        ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded, false, false).unwrap(),
+        ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded, false, false, 0.15).unwrap(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -731,7 +731,7 @@ async fn model_permit_grpc_uses_worker_identity_locked_plan_and_shared_capacity(
     let dispatch = app.dispatch(episode_id, &worker, 1, now, 120_000).unwrap();
 
     let plane = Arc::new(
-        ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded, false, false).unwrap(),
+        ControlPlane::new(app.clone(), 1, PlacementStrategy::LeastLoaded, false, false, 0.15).unwrap(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
