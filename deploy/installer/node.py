@@ -931,14 +931,27 @@ def relocate_uninstaller(home, config_dir=None):
     argv = ["--action", "uninstall", "--prefix", str(home), "--yes"]
     if config_dir is not None:
         argv += ["--config-dir", str(config_dir.resolve(strict=True))]
-    temporary = Path(tempfile.mkdtemp(prefix="uenv-uninstall-"))
+    # TMPDIR may point into the owned release, even the interpreter being
+    # copied. Use Linux /tmp only after checking its real external location.
+    temporary_root = Path("/tmp").resolve(strict=True)
+    if (temporary_root.is_relative_to(home.resolve())
+            or temporary_root.is_relative_to(Path(sys.base_prefix).resolve())):
+        raise ValueError("No safe external temporary directory for uninstall")
+    temporary = Path(tempfile.mkdtemp(prefix="uenv-uninstall-", dir=temporary_root))
     try:
         shutil.copytree(Path(sys.base_prefix), temporary / "python", symlinks=False)
         deployment = temporary / "deploy"
         deployment.mkdir()
         shutil.copy2(ROOT / "deploy/__init__.py", deployment / "__init__.py")
-        shutil.copytree(ROOT / "deploy/installer", deployment / "installer",
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        # The installer reuses runtime preparation helpers while importing its
+        # release module. Preserve that dependency after leaving the release.
+        for module in ("installer", "runtime"):
+            shutil.copytree(ROOT / "deploy" / module, deployment / module,
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        from deploy.installer.content import pyyaml_wheel
+        wheels = temporary / "wheels"
+        wheels.mkdir()
+        shutil.copy2(pyyaml_wheel(ROOT), wheels)
         # Replace this process so it no longer maps the owned interpreter. The
         # shell cleans the temporary interpreter only after its child exits.
         os.chdir(temporary.parent)

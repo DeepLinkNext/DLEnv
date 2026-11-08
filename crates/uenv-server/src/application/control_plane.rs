@@ -95,27 +95,31 @@ impl ControlPlane {
                 .map_err(status)?;
             deliveries.push((
                 w["endpoint"].as_str().unwrap().to_owned(),
+                crate::domain::worker_capacity::checkpoint_supported(w),
                 commands,
                 preparations,
             ));
         }
         stream::iter(deliveries)
-            .map(|(endpoint, commands, preparations)| async move {
-                worker_client::deliver_preparations(
-                    &endpoint,
-                    preparations,
-                    &self.application.schema,
-                )
-                .await?;
-                let app = self.application.clone();
-                let schema_commands = commands.clone();
-                let schema =
-                    tokio::task::spawn_blocking(move || app.dispatch_schema(&schema_commands))
+            .map(
+                |(endpoint, checkpoint_supported, commands, preparations)| async move {
+                    worker_client::deliver_preparations(
+                        &endpoint,
+                        preparations,
+                        &self.application.schema,
+                    )
+                    .await?;
+                    let app = self.application.clone();
+                    let schema_commands = commands.clone();
+                    let schema =
+                        tokio::task::spawn_blocking(move || app.dispatch_schema(&schema_commands))
+                            .await
+                            .map_err(|_| Status::internal("METADATA_TASK_FAILED"))?
+                            .map_err(status)?;
+                    worker_client::deliver(&endpoint, checkpoint_supported, commands, &schema, now)
                         .await
-                        .map_err(|_| Status::internal("METADATA_TASK_FAILED"))?
-                        .map_err(status)?;
-                worker_client::deliver(&endpoint, commands, &schema, now).await
-            })
+                },
+            )
             .buffer_unordered(32)
             .for_each(|result| async {
                 if let Err(error) = result {

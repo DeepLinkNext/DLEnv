@@ -5,7 +5,7 @@
     "purpose": "evaluation",
     "dataset_package": {
       "id": "datasets/gsm8k",
-      "version": "1.0.4"
+      "version": "1.0.8"
     },
     "scoring": {
       "enabled": true
@@ -78,18 +78,18 @@
         },
         "sample_id": "demo-gsm8k",
         "input": {
-          "schema_ref": "uenv://packages/datasets/gsm8k/1.0.4/Gsm8kInput",
+          "schema_ref": "uenv://packages/datasets/gsm8k/1.0.8/Gsm8kInput",
           "data": {
             "instruction": "There are 2 apples and 3 more arrive. How many apples?"
           }
         },
-        "input_digest": "sha256:ee7c227e74420fabe71394e7400284df44c7e9b7f937ec653e3d4c1c6917dfed"
+        "input_digest": "sha256:1269972c761b64703006aafec1c4fcfb7fb0df291490caa55c0317a19a7f3477"
       },
       "seed": 0,
       "sample_index": 0,
       "batch_id": "batch-gsm8k",
       "private_data": {
-        "schema_ref": "uenv://packages/datasets/gsm8k/1.0.4/Gsm8kPrivateData",
+        "schema_ref": "uenv://packages/datasets/gsm8k/1.0.8/Gsm8kPrivateData",
         "data": {
           "answer": "5"
         }
@@ -101,7 +101,7 @@
           "split": "example",
           "subset": ""
         },
-        "manifest_digest": "sha256:0bcdee1d79ef6cc71b01dacec720577b21b29845a258950523add89cbd932b16"
+        "manifest_digest": "sha256:7ca9c2d3548207c3959b8add8e3e7e82190e0b79717fe92f8ec7a76ad16298ce"
       }
     }
   ]

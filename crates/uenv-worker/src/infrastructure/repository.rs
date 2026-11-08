@@ -544,7 +544,11 @@ impl WorkerLedger {
                 |r| r.get(0),
             )
             .map_err(db_error)?;
-        if active >= capacity {
+        let resource_admission = dispatch["admission_mode"] == "resources";
+        if resource_admission && dispatch.get("scheduling_estimate").is_none() {
+            return Err(ControlError::new("MISSING_SCHEDULING_ESTIMATE"));
+        }
+        if !resource_admission && active >= capacity {
             return Err(ControlError::new("WORKER_CAPACITY_EXCEEDED"));
         }
         tx.execute(
@@ -768,22 +772,30 @@ impl WorkerLedger {
             })
             .collect()
     }
-    pub fn acknowledge(&mut self, report: &Value) -> Result<()> {
+    pub fn validate_acknowledgement(&self, report: &Value) -> Result<()> {
         let result = &report["result"];
-        let dispatch: String = self
+        let (dispatch, stored_result): (String, Option<String>) = self
             .db
             .query_row(
-                "SELECT dispatch FROM executions WHERE episode_id=? AND attempt_id=?",
+                "SELECT dispatch,result FROM executions WHERE episode_id=? AND attempt_id=?",
                 params![
                     string(result, "episode_id")?,
                     u64_field(result, "attempt_id")?
                 ],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(db_error)?;
         if decode(dispatch)?["lease"] != report["lease"] {
             return Err(ControlError::new("ACK_LEASE_MISMATCH"));
         }
+        if stored_result.as_deref() != Some(encode(result)?.as_str()) {
+            return Err(ControlError::new("ACK_RESULT_MISMATCH"));
+        }
+        Ok(())
+    }
+    pub fn acknowledge(&mut self, report: &Value) -> Result<()> {
+        self.validate_acknowledgement(report)?;
+        let result = &report["result"];
         let changed = self
             .db
             .execute(

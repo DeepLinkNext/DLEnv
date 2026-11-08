@@ -101,17 +101,28 @@ fn probe_container_engines(
     Ok(())
 }
 
-fn probe(
+/// Recover short-lived probes before startup or explicit deployment probing.
+pub fn recover_probes(
+    settings: &crate::application::managed_executor::RuntimeSettings,
+) -> Result<()> {
+    let engines = if settings.process_profiles.is_empty()
+        && settings.docker.is_none()
+        && settings.podman.is_none()
+    {
+        Vec::new()
+    } else {
+        vec![
+            probe_engine(settings, false)?,
+            probe_engine(settings, true)?,
+        ]
+    };
+    uenv_runtime::backends::LinuxBackend::recover_probes(engines, &settings.session_directory)
+}
+
+fn probe_engine(
     settings: &crate::application::managed_executor::RuntimeSettings,
     network: bool,
-    remaining: &dyn Fn() -> Result<u64>,
-) -> Result<()> {
-    crate::application::package_installation::verified_packages(
-        &settings.platform_rootfs,
-        &settings.component_packages,
-    )?;
-    use uenv_runtime::backends::{Engine, LinuxBackend};
-    use uenv_runtime::ports::Backend;
+) -> Result<uenv_runtime::backends::Engine> {
     let profile = if settings.process_profiles.is_empty() {
         None
     } else {
@@ -136,17 +147,31 @@ fn probe(
         })
     })
     .ok_or_else(|| ControlError::new("COMPONENT_PROBE_ISOLATION_REQUIRED"))?;
-    let mut backend = LinuxBackend::new(
-        Engine::Process {
-            profile_id: "tutorial".into(),
-            rootfs: if network {
-                profile.rootfs.clone()
-            } else {
-                settings.platform_rootfs.clone()
-            },
-            bubblewrap: profile.bubblewrap.clone(),
-            cgroup_parent: profile.cgroup_parent.clone(),
+    Ok(uenv_runtime::backends::Engine::Process {
+        profile_id: "tutorial".into(),
+        rootfs: if network {
+            profile.rootfs
+        } else {
+            settings.platform_rootfs.clone()
         },
+        bubblewrap: profile.bubblewrap,
+        cgroup_parent: profile.cgroup_parent,
+    })
+}
+
+fn probe(
+    settings: &crate::application::managed_executor::RuntimeSettings,
+    network: bool,
+    remaining: &dyn Fn() -> Result<u64>,
+) -> Result<()> {
+    crate::application::package_installation::verified_packages(
+        &settings.platform_rootfs,
+        &settings.component_packages,
+    )?;
+    use uenv_runtime::backends::LinuxBackend;
+    use uenv_runtime::ports::Backend;
+    let mut backend = LinuxBackend::for_probe(
+        probe_engine(settings, network)?,
         &settings.session_directory,
     )?;
     let result = (|| {

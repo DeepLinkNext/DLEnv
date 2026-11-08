@@ -39,7 +39,7 @@ uenv:
     agent:
       implementation:
         id: agents/plain
-        version: 1.0.3
+        version: 1.0.4
       config:
         history_policy: full
         system_prompt: ''

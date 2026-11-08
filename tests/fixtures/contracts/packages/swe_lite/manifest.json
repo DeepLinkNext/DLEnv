@@ -1,14 +1,12 @@
 {
   "id": "datasets/swe-lite",
-  "version": "1.0.1",
+  "version": "1.0.3",
   "entrypoints": {
     "dataset_adapter": "swe_lite.dataset_adapter:SweLiteAdapter",
     "environment": "swe_lite.environment:SweLiteEnvironment",
     "scorer": "swe_lite.scorer:SweLiteScorer"
   },
-  "task_schema": "uenv://packages/datasets/swe-lite/1.0.1/SweLiteInput",
   "config_schemas": {},
-  "internet_access": false,
   "required_capabilities": [
     "exec.v1",
     "filesystem.v1"
@@ -18,16 +16,18 @@
   "schemas": [
     {
       "uri": "schemas/SweLiteInput.schema.json",
-      "digest": "sha256:c6e01d2e567f921479c784c4fa959026276677ad8143f83baea89a238dc7a39f",
-      "size_bytes": 1083,
+      "digest": "sha256:5772a580c36de8b8f73d0955d8a4376fd83a4d545c611eb46c8ae725d80497f1",
+      "size_bytes": 1331,
       "media_type": "application/schema+json"
     },
     {
       "uri": "schemas/SweLitePrivateData.schema.json",
-      "digest": "sha256:ec384ccd151034ae6f36de92266afc70b7c790cc11206ac830b0deb0ad23b33b",
+      "digest": "sha256:bd052811851a048a18006abac5f4d407cd284412842ac44363ef4ab8daafa9e0",
       "size_bytes": 1258,
       "media_type": "application/schema+json"
     }
   ],
-  "private_schema": "uenv://packages/datasets/swe-lite/1.0.1/SweLitePrivateData"
+  "task_schema": "uenv://packages/datasets/swe-lite/1.0.3/SweLiteInput",
+  "internet_access": true,
+  "private_schema": "uenv://packages/datasets/swe-lite/1.0.3/SweLitePrivateData"
 }

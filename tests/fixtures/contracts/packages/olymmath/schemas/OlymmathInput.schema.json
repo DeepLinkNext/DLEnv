@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/olymmath/1.0.1/OlymmathInput",
+  "$id": "uenv://packages/datasets/olymmath/1.0.2/OlymmathInput",
   "title": "OlymmathInput",
   "description": "Model-visible OlymMATH problem.",
   "type": "object",
@@ -11,31 +11,45 @@
       "minLength": 1
     },
     "language": {
-      "type": "string",
-      "enum": [
-        "en",
-        "zh"
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "en",
+            "zh"
+          ]
+        },
+        {
+          "type": "null"
+        }
       ],
-      "description": "Problem language"
+      "description": "Optional source language; absent in original rows",
+      "default": null
     },
     "difficulty": {
-      "type": "string",
-      "enum": [
-        "easy",
-        "hard"
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "easy",
+            "hard"
+          ]
+        },
+        {
+          "type": "null"
+        }
       ],
-      "description": "Problem difficulty"
+      "description": "Optional source difficulty; absent in original rows",
+      "default": null
     },
     "subject": {
       "type": "string",
-      "description": "Math subject"
+      "description": "Math subject",
+      "default": ""
     }
   },
   "required": [
-    "instruction",
-    "language",
-    "difficulty",
-    "subject"
+    "instruction"
   ],
   "additionalProperties": false
 }

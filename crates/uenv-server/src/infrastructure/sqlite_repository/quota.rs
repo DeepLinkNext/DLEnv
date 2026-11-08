@@ -19,8 +19,8 @@ pub(super) fn policy(db: &Connection, workspace: &str) -> Result<Value> {
     .and_then(decode)
 }
 pub(super) fn usage(db: &Connection, workspace: &str) -> Result<Value> {
-    let pending:u64=db.query_row("SELECT count(*) FROM managed_records m WHERE kind='run' AND stop_requested=0 AND json_extract(registration,'$.workspace_id')=? AND (SELECT count(*) FROM episodes e WHERE e.run_id=m.id AND e.state NOT IN ('queued','dispatched','cancel_requested')) < json_extract(registration,'$.planned_episodes')",[workspace],|r|r.get(0)).map_err(db_error)?;
-    let queued:u64=db.query_row("SELECT count(*) FROM episodes e JOIN managed_records m ON m.kind='run' AND m.id=e.run_id WHERE e.state='queued' AND json_extract(m.registration,'$.workspace_id')=?",[workspace],|r|r.get(0)).map_err(db_error)?;
+    let pending:u64=db.query_row("SELECT count(*) FROM managed_records m WHERE kind='run' AND stop_requested=0 AND json_extract(registration,'$.workspace_id')=? AND (SELECT count(*) FROM episodes e WHERE e.run_id=m.id AND e.state IN ('completed','failed','cancelled','timeout')) < json_extract(registration,'$.planned_episodes')",[workspace],|r|r.get(0)).map_err(db_error)?;
+    let queued:u64=db.query_row("SELECT count(*) FROM episodes e JOIN managed_records m ON m.kind='run' AND m.id=e.run_id WHERE e.state IN ('queued','resuming') AND json_extract(m.registration,'$.workspace_id')=?",[workspace],|r|r.get(0)).map_err(db_error)?;
     let running:u64=db.query_row("SELECT count(*) FROM dispatches d JOIN episodes e ON e.episode_id=d.episode_id JOIN managed_records m ON m.kind='run' AND m.id=e.run_id WHERE d.released_at_ms IS NULL AND json_extract(m.registration,'$.workspace_id')=?",[workspace],|r|r.get(0)).map_err(db_error)?;
     Ok(
         json!({"workspace_id":workspace,"policy":policy(db,workspace)?,"pending_runs":pending,"queued_episodes":queued,"running_episodes":running}),

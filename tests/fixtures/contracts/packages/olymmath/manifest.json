@@ -1,30 +1,30 @@
 {
   "id": "datasets/olymmath",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "entrypoints": {
     "dataset_adapter": "olymmath.dataset_adapter:OlymmathAdapter",
     "environment": "olymmath.environment:OlymmathEnvironment",
     "scorer": "olymmath.scorer:OlymmathScorer"
   },
-  "task_schema": "uenv://packages/datasets/olymmath/1.0.1/OlymmathInput",
   "config_schemas": {},
-  "internet_access": false,
   "required_capabilities": [],
   "artifacts": [],
   "provided_tools": [],
   "schemas": [
     {
       "uri": "schemas/OlymmathInput.schema.json",
-      "digest": "sha256:c6540c2fdd684c4427429b713713fbd9e8ebde447e27331a74b486e571fb61a1",
-      "size_bytes": 857,
+      "digest": "sha256:5f3d74891d288d9f26198a8810ca67a61cfac861aa5c537cfa00f2f78587dd61",
+      "size_bytes": 1163,
       "media_type": "application/schema+json"
     },
     {
       "uri": "schemas/OlymmathPrivateData.schema.json",
-      "digest": "sha256:d617398636d8fb5e7a77fe55aa84f687145a468162cae8f5ce3ba527bec4faed",
+      "digest": "sha256:3ea8c11130e6a4b4083c7c0f7cbd8eb87ebd1010d303781923c35e81d0f06267",
       "size_bytes": 447,
       "media_type": "application/schema+json"
     }
   ],
-  "private_schema": "uenv://packages/datasets/olymmath/1.0.1/OlymmathPrivateData"
+  "task_schema": "uenv://packages/datasets/olymmath/1.0.2/OlymmathInput",
+  "internet_access": true,
+  "private_schema": "uenv://packages/datasets/olymmath/1.0.2/OlymmathPrivateData"
 }

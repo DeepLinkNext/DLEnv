@@ -9,14 +9,14 @@
     },
     "dataset_package": {
       "id": "datasets/scitab",
-      "version": "1.0.1",
-      "digest": "sha256:89fe8425d40274cbe0b278d8315e3e9ba36be76d850cf761a32ad0b66758dd0c"
+      "version": "1.0.2",
+      "digest": "sha256:fbc0fcfd30fe0b6ece2eb8a3e041e7c96a8cd29f51bb7be9a6508cbc558786bb"
     },
     "files": [
       {
         "uri": "fixture.json",
-        "digest": "sha256:5c38ffba779bc3b23641e19fab6c8afe8441b7b41f956627d8ebd3a49e138dfe",
-        "size_bytes": 473,
+        "digest": "sha256:4f25b3cafad1427c48ebfbbb146faa4ef71a296d98f2c171b84d50bc804c80dc",
+        "size_bytes": 601,
         "media_type": "application/json"
       }
     ],
@@ -24,7 +24,7 @@
     "artifacts": [],
     "execution_index": {
       "uri": "fixture.json",
-      "digest": "sha256:e762714ffca78aa94fd2e707aeb475b8d6310c9e92fec1a73f29feffb851ff4d",
+      "digest": "sha256:872cfcba2c4dae35c993d04abb9936248f854d1b72d9db212c0a7d7797492de4",
       "size_bytes": 220,
       "media_type": "application/json"
     }
@@ -33,8 +33,8 @@
     "samples": [
       {
         "sample_id": "demo-scitab",
-        "task_digest": "sha256:5c38ffba779bc3b23641e19fab6c8afe8441b7b41f956627d8ebd3a49e138dfe",
-        "private_digest": "sha256:e1c93ff15d5c6d350d0f99fd151224e96cbc42cfc9a1c25633f77a26242a21c0"
+        "task_digest": "sha256:5754d5616aac1cb2ec4a6d82d37c2e0e79de076a09e9e5e7e5e736bd61488fd6",
+        "private_digest": "sha256:2c75114878d62a90b3d21e4d4aa60de8d4bdea1e320dd19e3fa4c75810ddedb5"
       }
     ]
   }

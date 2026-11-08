@@ -25,8 +25,8 @@ pub const ONLINE_PROFILE_MIN_TRUSTED_SAMPLES: u64 = 10;
 pub const MEMORY_SLOWDOWN_WINDOW_SAMPLES: u64 = 100;
 pub const MEMORY_SLOWDOWN_LOW_P90_PERCENT: u64 = 70;
 pub const MEMORY_SLOWDOWN_REQUIRED_WINDOWS: u64 = 3;
-pub const MEMORY_CANARY_TARGET_PERCENT: u64 = 90;
-pub const MEMORY_CANARY_SAMPLES: u64 = 10;
+pub const MEMORY_CANDIDATE_TARGET_PERCENT: u64 = 90;
+pub const MEMORY_CANDIDATE_SAMPLES: u64 = 10;
 const FAST_UP_NUMERATOR: u64 = 110;
 const FAST_UP_DENOMINATOR: u64 = 100;
 /// Safety margin applied to the largest fully observed memory peak while a
@@ -97,7 +97,7 @@ pub fn scheduling_profile_key(plan: &Value) -> Result<String> {
 /// erasing contradictory observations, failure lower bounds, or freezes.
 /// Old databases may contain a fixed 1-GiB seed for a smaller hard limit;
 /// this projection corrects admission without rewriting those records.
-/// Estimates within the budget keep the existing slow-down/canary policy.
+/// Estimates within the budget keep the existing slow-down/candidate-observation policy.
 pub fn bounded_profile_memory(
     memory: u64,
     ceiling: u64,
@@ -135,8 +135,8 @@ pub fn provisional_memory(observed_peak: u64, lower_bound: u64, ceiling: u64) ->
 }
 
 /// Increase memory estimates quickly after a sufficiently supported high-water sample.
-/// This first implementation deliberately has no automatic downward transition; canary
-/// evaluation and the shadow rollout gate must be implemented before reductions are safe.
+/// Reductions are handled separately by the repository's conservative candidate
+/// observation window; this upward-only helper never lowers an estimate.
 pub fn apply_memory_fast_up(trusted_count: u64, effective: u64, p95: u64) -> u64 {
     if trusted_count >= ONLINE_PROFILE_MIN_TRUSTED_SAMPLES
         && p95.saturating_mul(FAST_UP_DENOMINATOR) > effective.saturating_mul(FAST_UP_NUMERATOR)
@@ -248,7 +248,8 @@ pub fn profile_key(plan: &Value) -> Result<String> {
             "split": plan.pointer("/task/dataset/split"),
             "subset": plan.pointer("/task/dataset/subset")
         },
-        "runtime_image": plan.pointer("/task/runtime/image"),
+        "runtime": uenv_common::preparation::runtime(plan, None),
+        "scoring_enabled": plan.pointer("/scoring/enabled").and_then(Value::as_bool).unwrap_or(false),
         "agent": plan.pointer("/agent/implementation"),
         "backend": backend,
         "backend_resources": plan.pointer("/backend/resources"),
@@ -258,12 +259,12 @@ pub fn profile_key(plan: &Value) -> Result<String> {
             "source": plan.pointer("/model/source"),
             "generation": plan.pointer("/model/generation")
         },
-        "schema": 2
+        "schema": 3
     });
     let digest = uenv_contracts::digest(&identity)?;
-    // v2 samples could omit Worker-written tmpfs pages. Keep their history
-    // separate; new estimates learn only complete task-cgroup observations.
-    Ok(format!("resource-v3:{digest}"))
+    // v3 could mix overridden images and scored/unscored work. Preserve its
+    // history, but never use that mixed evidence for the corrected identity.
+    Ok(format!("resource-v4:{digest}"))
 }
 
 #[cfg(test)]
@@ -294,7 +295,7 @@ mod tests {
         assert!(
             profile_key(&plan)
                 .unwrap()
-                .starts_with("resource-v3:sha256:")
+                .starts_with("resource-v4:sha256:")
         );
     }
 
@@ -378,6 +379,23 @@ mod tests {
             profile_key(&first).unwrap(),
             profile_key(&different).unwrap()
         );
+    }
+
+    #[test]
+    fn profile_identity_follows_effective_runtime_and_scoring_workload() {
+        let mut plan = json!({"dataset_package":{"id":"pkg","digest":"sha256:a"},
+            "backend":{"implementation":{"id":"backends/docker"},"resources":{"memory_bytes":100}},
+            "task":{"runtime":{"image":"task@sha256:a"}},"scoring":{"enabled":false}});
+        let task_key = profile_key(&plan).unwrap();
+        plan["runtime"] = plan["task"]["runtime"].clone();
+        assert_eq!(profile_key(&plan).unwrap(), task_key);
+        plan["runtime"]["image"] = json!("override@sha256:b");
+        let override_key = profile_key(&plan).unwrap();
+        assert_ne!(override_key, task_key);
+        plan["task"]["runtime"]["image"] = json!("ignored@sha256:c");
+        assert_eq!(profile_key(&plan).unwrap(), override_key);
+        plan["scoring"]["enabled"] = json!(true);
+        assert_ne!(profile_key(&plan).unwrap(), override_key);
     }
 
     #[test]

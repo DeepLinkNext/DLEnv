@@ -3,7 +3,7 @@
   "purpose": "evaluation",
   "dataset_package": {
     "id": "datasets/swe-smith",
-    "version": "1.0.2"
+    "version": "1.0.30"
   },
   "scoring": {
     "enabled": true

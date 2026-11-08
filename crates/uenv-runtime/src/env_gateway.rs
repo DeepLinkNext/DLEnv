@@ -7,7 +7,11 @@
 use base64::Engine as _;
 use reqwest::blocking::Client;
 use serde_json::{Map, Value, json};
-use std::sync::Mutex;
+use std::io::Read;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 use std::time::Duration;
 use uenv_contracts::{ControlError, Result};
@@ -79,7 +83,15 @@ pub trait InstanceSessionBackend: Send + Sync {
     fn upload(&self, handle: &InstanceHandle, target_path: &str, content: &[u8]) -> Result<Value>;
     fn download(&self, handle: &InstanceHandle, source_path: &str) -> Result<Vec<u8>>;
     fn download_dir(&self, handle: &InstanceHandle, source_path: &str) -> Result<Vec<u8>>;
+    /// Nonblocking revocation before close waits for an in-flight operation.
+    /// Actual resource deletion still belongs to close and must be confirmed.
+    fn request_cancel(&self) {}
     fn close(&self, handle: &InstanceHandle, attempts: usize) -> Result<()>;
+    /// Samples remain available after successful close; unsupported remote
+    /// providers return None instead of a fabricated zero.
+    fn resource_sample(&self, _handle: &InstanceHandle) -> Option<Value> {
+        None
+    }
 }
 
 /// Serializes operations for one instance session (remote gateway or local Docker).
@@ -87,6 +99,7 @@ pub struct InstanceInteractionSupervisor {
     backend: std::sync::Arc<dyn InstanceSessionBackend>,
     handle: InstanceHandle,
     operation_lock: Mutex<()>,
+    closing: AtomicBool,
 }
 
 impl InstanceInteractionSupervisor {
@@ -98,6 +111,7 @@ impl InstanceInteractionSupervisor {
             backend,
             handle,
             operation_lock: Mutex::new(()),
+            closing: AtomicBool::new(false),
         }
     }
 
@@ -106,6 +120,7 @@ impl InstanceInteractionSupervisor {
             .operation_lock
             .lock()
             .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
+        self.check_open()?;
         self.backend.health(&self.handle)
     }
 
@@ -114,6 +129,7 @@ impl InstanceInteractionSupervisor {
             .operation_lock
             .lock()
             .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
+        self.check_open()?;
         self.backend.exec(&self.handle, operation)
     }
 
@@ -122,6 +138,7 @@ impl InstanceInteractionSupervisor {
             .operation_lock
             .lock()
             .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
+        self.check_open()?;
         self.backend.upload(&self.handle, path, content)
     }
 
@@ -130,6 +147,7 @@ impl InstanceInteractionSupervisor {
             .operation_lock
             .lock()
             .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
+        self.check_open()?;
         self.backend.download(&self.handle, path)
     }
 
@@ -138,10 +156,15 @@ impl InstanceInteractionSupervisor {
             .operation_lock
             .lock()
             .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
+        self.check_open()?;
         self.backend.download_dir(&self.handle, path)
     }
 
     pub fn close(&self, attempts: usize) -> Result<()> {
+        // Revoke before waiting: the running command owns operation_lock and
+        // must observe cancellation to release it promptly.
+        self.closing.store(true, Ordering::SeqCst);
+        self.backend.request_cancel();
         let _guard = self
             .operation_lock
             .lock()
@@ -149,8 +172,20 @@ impl InstanceInteractionSupervisor {
         self.backend.close(&self.handle, attempts)
     }
 
+    fn check_open(&self) -> Result<()> {
+        if self.closing.load(Ordering::SeqCst) {
+            Err(ControlError::new("EPISODE_CANCELLED"))
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn handle_json(&self) -> Value {
         self.handle.to_json()
+    }
+
+    pub fn resource_sample(&self) -> Option<Value> {
+        self.backend.resource_sample(&self.handle)
     }
 }
 
@@ -179,18 +214,31 @@ impl EnvGatewayClient {
         parse_create_handle(&response)
     }
 
-    /// Creates an instance and waits for the provider's ready state before
-    /// exposing the handle to the interaction supervisor.
-    pub fn open(&self, spec: &Value, wait_timeout: Duration) -> Result<InstanceHandle> {
-        let handle = self.create(spec)?;
+    /// The Worker persists the confirmed create handle before polling. A
+    /// readiness failure must never discard the identity needed by close.
+    pub fn wait_ready(
+        &self,
+        handle: &InstanceHandle,
+        wait_timeout: Duration,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
         let started = std::time::Instant::now();
         loop {
+            check()?;
+            if started.elapsed() >= wait_timeout {
+                return Err(ControlError::new("ENV_GATEWAY_READY_TIMEOUT"));
+            }
             let state = self.get(&handle.env_id)?;
+            check()?;
             match gateway_status(&state).as_deref() {
                 Some("ready") => {
-                    let health = self.health(&handle)?;
+                    let health = self.health(handle)?;
+                    check()?;
+                    if started.elapsed() >= wait_timeout {
+                        return Err(ControlError::new("ENV_GATEWAY_READY_TIMEOUT"));
+                    }
                     if health["ok"] == true {
-                        return Ok(handle);
+                        return Ok(());
                     }
                     return Err(ControlError::new("ENV_GATEWAY_HEALTH_FAILED"));
                 }
@@ -237,8 +285,13 @@ impl EnvGatewayClient {
             .send()
             .map_err(|_| ControlError::new("ENV_GATEWAY_REQUEST_UNKNOWN"))?;
         let status = response.status();
-        let bytes = response
-            .bytes()
+        let mut bytes = Vec::new();
+        // Bound the read itself: a provider may stream indefinitely or declare
+        // a body larger than the Worker can retain. One extra byte distinguishes
+        // an exact-limit response from an oversized one without waiting for EOF.
+        response
+            .take((MAX_BODY + 1) as u64)
+            .read_to_end(&mut bytes)
             .map_err(|_| ControlError::new("ENV_GATEWAY_RESPONSE_INVALID"))?;
         if bytes.len() > MAX_BODY {
             return Err(ControlError::new("RESOURCE_EXHAUSTED"));
@@ -266,12 +319,7 @@ impl InstanceSessionBackend for EnvGatewayClient {
         Ok(normalize_exec_response(response))
     }
 
-    fn upload(
-        &self,
-        handle: &InstanceHandle,
-        target_path: &str,
-        content: &[u8],
-    ) -> Result<Value> {
+    fn upload(&self, handle: &InstanceHandle, target_path: &str, content: &[u8]) -> Result<Value> {
         if content.len() > MAX_BODY {
             return Err(ControlError::new("RESOURCE_EXHAUSTED"));
         }
@@ -667,6 +715,62 @@ mod tests {
     }
 
     #[test]
+    fn oversized_http_response_is_rejected_before_body_completion() {
+        for chunked in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                    assert!(request.len() < 16384);
+                }
+                assert!(request.starts_with(b"GET /envs/env-large HTTP/1.1\r\n"));
+                if chunked {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                        MAX_BODY * 4
+                    )
+                    .unwrap();
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        MAX_BODY * 4
+                    )
+                    .unwrap();
+                }
+                stream.write_all(&vec![b'x'; MAX_BODY + 1]).unwrap();
+                stream.flush().unwrap();
+                // Do not finish the declared body or send a terminal chunk.
+                // The size error must not depend on EOF or the request timeout.
+                finished_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+            });
+            let client = EnvGatewayClient::new(
+                &format!("http://{address}"),
+                String::new(),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let result = client.get("env-large");
+            finished_tx.send(()).unwrap();
+            server.join().unwrap();
+            assert_eq!(result.unwrap_err().code, "RESOURCE_EXHAUSTED");
+        }
+    }
+
+    #[test]
     fn adapter_runs_the_complete_instance_http_lifecycle() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -756,15 +860,15 @@ mod tests {
         )
         .unwrap();
         let handle = client
-            .open(
-                &json!({
-                    "image": "sandbox:latest",
-                    "user": "alice",
-                    "cluster_name": "pbox",
-                    "ttl_seconds": 1800
-                }),
-                Duration::from_secs(2),
-            )
+            .create(&json!({
+                "image": "sandbox:latest",
+                "user": "alice",
+                "cluster_name": "pbox",
+                "ttl_seconds": 1800
+            }))
+            .unwrap();
+        client
+            .wait_ready(&handle, Duration::from_secs(2), || Ok(()))
             .unwrap();
         let exec = client
             .exec(

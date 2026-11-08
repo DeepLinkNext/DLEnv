@@ -56,6 +56,9 @@ class ToolDefinition:
     native_factory: object | None = None
     config_model: type[UEnvModel] | None = None
     companion: dict | None = None
+    # True only when replaying the result plus the restored workspace suffices;
+    # no executor memory, external session or background process is required.
+    checkpoint_replay_safe: bool = False
 
 
 def tool(
@@ -66,6 +69,7 @@ def tool(
     side_effect="non_idempotent",
     config_model=None,
     companion=None,
+    checkpoint_replay_safe=False,
 ):
     """Declare a tool returning Observation; context is injected by the Host."""
     if function is None:
@@ -76,6 +80,7 @@ def tool(
             side_effect=side_effect,
             config_model=config_model,
             companion=companion,
+            checkpoint_replay_safe=checkpoint_replay_safe,
         )
     if execution_scope not in ("sandbox", "agent_state", "external_service"):
         raise ValueError("INVALID_TOOL_EXECUTION_SCOPE")
@@ -93,6 +98,8 @@ def tool(
         not isinstance(config_model, type) or not issubclass(config_model, UEnvModel)
     ):
         raise TypeError("Tool config_model must inherit UEnvModel")
+    if type(checkpoint_replay_safe) is not bool:
+        raise TypeError("checkpoint_replay_safe must be bool")
     signature = inspect.signature(function)
     hints = get_type_hints(function, include_extras=True)
     annotations, defaults = {}, {}
@@ -147,4 +154,5 @@ def tool(
         side_effect,
         config_model=config_model,
         companion=deepcopy(companion),
+        checkpoint_replay_safe=checkpoint_replay_safe,
     )

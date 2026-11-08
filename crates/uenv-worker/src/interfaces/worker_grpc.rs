@@ -83,7 +83,11 @@ impl pb::worker_service_server::WorkerService for WorkerGrpc {
         request: Request<pb::DispatchRequest>,
     ) -> std::result::Result<Response<pb::Ack>, Status> {
         let dispatch = wire::decode_json("DispatchRequest", request.get_ref()).map_err(status)?;
-        self.coordinator.abort_dispatch(&dispatch).map_err(status)?;
+        let coordinator = self.coordinator.clone();
+        tokio::task::spawn_blocking(move || coordinator.abort_dispatch(&dispatch))
+            .await
+            .map_err(|_| Status::internal("WORKER_ABORT_TASK_FAILED"))?
+            .map_err(status)?;
         Ok(ack())
     }
     async fn drain_worker(
@@ -117,19 +121,23 @@ impl pb::worker_service_server::WorkerService for WorkerGrpc {
     ) -> std::result::Result<Response<pb::Ack>, Status> {
         let value =
             wire::to_json("CancelRequest", request.get_ref(), &self.schema).map_err(status)?;
-        self.coordinator
-            .cancel_episode(value["episode_id"].as_str().unwrap())
-            .map_err(status)?;
+        let coordinator = self.coordinator.clone();
+        tokio::task::spawn_blocking(move || {
+            coordinator.cancel_episode(value["episode_id"].as_str().unwrap())
+        })
+        .await
+        .map_err(|_| Status::internal("WORKER_CANCEL_TASK_FAILED"))?
+        .map_err(status)?;
         Ok(ack())
     }
     async fn pause_episode(
         &self,
-        request: Request<pb::CancelRequest>,
+        request: Request<pb::DispatchRequest>,
     ) -> std::result::Result<Response<pb::Ack>, Status> {
-        let value =
-            wire::to_json("CancelRequest", request.get_ref(), &self.schema).map_err(status)?;
+        let value = wire::decode_json("DispatchRequest", request.get_ref()).map_err(status)?;
         self.coordinator
-            .pause_episode(value["episode_id"].as_str().unwrap())
+            .pause_episode(value)
+            .await
             .map_err(status)?;
         Ok(ack())
     }

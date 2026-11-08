@@ -5,7 +5,7 @@
     "purpose": "evaluation",
     "dataset_package": {
       "id": "datasets/dscodebench",
-      "version": "1.0.1"
+      "version": "1.0.14"
     },
     "scoring": {
       "enabled": true
@@ -81,14 +81,14 @@
         },
         "sample_id": "demo-dscodebench",
         "input": {
-          "schema_ref": "uenv://packages/datasets/dscodebench/1.0.1/DscodebenchInput",
+          "schema_ref": "uenv://packages/datasets/dscodebench/1.0.14/DscodebenchInput",
           "data": {
             "instruction": "Return x + 1.",
             "library": "python",
             "entry_point": "solve"
           }
         },
-        "input_digest": "sha256:b42e90c749c9ba37d787fad8ec36702d6f6c1949ac9ce8fb75f9d866ecc0ea53",
+        "input_digest": "sha256:4fd053a32981919261497f519fa6a4ff58c0af77d2b0e5d10adf4970f7989504",
         "runtime": {
           "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
         }
@@ -97,7 +97,7 @@
       "sample_index": 0,
       "batch_id": "batch-dscodebench",
       "private_data": {
-        "schema_ref": "uenv://packages/datasets/dscodebench/1.0.1/DscodebenchPrivateData",
+        "schema_ref": "uenv://packages/datasets/dscodebench/1.0.14/DscodebenchPrivateData",
         "data": {
           "tests": {
             "uri": "reference/fixtures/tests.json",
@@ -125,7 +125,7 @@
           "split": "example",
           "subset": ""
         },
-        "manifest_digest": "sha256:58ee1e5c29607b30c4abd1aa3a35d2a0c108b600a8fec25f14fba1d6a94183ce"
+        "manifest_digest": "sha256:39851b155e8d0dc7895cbc429f377c5a86b7b8a7e96750137889fdf9b1a939ae"
       }
     }
   ]

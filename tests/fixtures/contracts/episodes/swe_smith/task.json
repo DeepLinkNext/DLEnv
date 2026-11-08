@@ -8,7 +8,7 @@
   },
   "sample_id": "demo-swe_smith",
   "input": {
-    "schema_ref": "uenv://packages/datasets/swe-smith/1.0.2/SweSmithInput",
+    "schema_ref": "uenv://packages/datasets/swe-smith/1.0.30/SweSmithInput",
     "data": {
       "instruction": "Synthetic repository repair task.",
       "repo": "example/repo",
@@ -24,7 +24,7 @@
       ]
     }
   },
-  "input_digest": "sha256:89ab8908a8c1e79cfd84d6c76a8ccad41a81036aac88825c414fd4038e8d2f6c",
+  "input_digest": "sha256:f0b6830bfcda1be239c2decd8a6a1af996eb6ab07e25f628497b38f8a2930107",
   "runtime": {
     "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
   }

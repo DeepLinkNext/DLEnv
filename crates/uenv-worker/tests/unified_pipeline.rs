@@ -3,6 +3,7 @@
 use serde_json::Value;
 use serde_json::json;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
@@ -77,13 +78,13 @@ fn run_episode(with_tools: bool, scope: &str) {
     // This direct Worker fixture bypasses Server-side schema defaulting.
     // Keep it aligned with the current PlainAgentConfig default.
     plan["agent"]["config"]["data"]["final_answer_tool"] = json!("");
-    plan["agent"]["implementation"]["version"] = json!("1.0.3");
+    plan["agent"]["implementation"]["version"] = json!("1.0.4");
     plan["agent"]["config"]["schema_ref"] =
-        json!("uenv://packages/agents/plain/1.0.3/PlainAgentConfig");
-    plan["dataset_package"]["version"] = json!("1.0.7");
-    plan["task"]["input"]["schema_ref"] = json!("uenv://packages/datasets/gsm8k/1.0.7/Gsm8kInput");
+        json!("uenv://packages/agents/plain/1.0.4/PlainAgentConfig");
+    plan["dataset_package"]["version"] = json!("1.0.8");
+    plan["task"]["input"]["schema_ref"] = json!("uenv://packages/datasets/gsm8k/1.0.8/Gsm8kInput");
     plan["private_data"]["schema_ref"] =
-        json!("uenv://packages/datasets/gsm8k/1.0.7/Gsm8kPrivateData");
+        json!("uenv://packages/datasets/gsm8k/1.0.8/Gsm8kPrivateData");
     plan["task"]["input_digest"] = json!(uenv_contracts::digest(&plan["task"]["input"]).unwrap());
     let mut python_paths = vec![
         root.join("python/uenv_sdk/src"),
@@ -169,7 +170,11 @@ fn run_episode(with_tools: bool, scope: &str) {
     let readable_artifacts = Rc::new(RefCell::new(Default::default()));
 
     let mut tools = RpcToolHost::with_artifact_access(agent.clone(), readable_artifacts.clone());
-    let mut registration = json!({"worker_id":"worker-test","endpoint":"http://127.0.0.1:1","capacity":1,"capabilities":[],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    // These trusted fixture subprocesses use the host network. Advertise that
+    // capability explicitly, matching the current package's locked network
+    // requirement; this remains an RPC test, not network-isolation evidence.
+    let capabilities = BTreeSet::from(["internet_access.v1".to_owned()]);
+    let mut registration = json!({"worker_id":"worker-test","endpoint":"http://127.0.0.1:1","capacity":1,"capabilities":capabilities,"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
     for tool in plan["tools"].as_array().unwrap() {
         registration["components"]
             .as_array_mut()
@@ -189,7 +194,7 @@ fn run_episode(with_tools: bool, scope: &str) {
             &dispatch,
             &schema,
             |files| {
-                EpisodeSupervisor::new(&schema, &SystemClock, Default::default())
+                EpisodeSupervisor::new(&schema, &SystemClock, capabilities.clone())
                     .with_spool(&uenv_worker::application::recovery::spool_directory(
                         &store_path,
                     )?)

@@ -165,9 +165,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Build the runtime after cgroup delegation, using the daemon CPU budget
     // instead of creating one Tokio thread per physical host CPU.
     let threads = control["cpu_cores"].as_u64().unwrap() as usize;
+    // Leave process slots for RPC/control threads and short-lived helpers.
+    // Bound the pool by the enforced daemon budget, not legacy episode slots.
+    let blocking_threads = control["process_limit"].as_u64().unwrap()
+        .saturating_sub(64 + threads as u64).clamp(1, 512) as usize;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
-        .max_blocking_threads((capacity.saturating_mul(4).saturating_add(16)).min(512) as usize)
+        // Blocking execution is admitted by Server resources, independently of
+        // the optional legacy slot capacity. Tokio's bounded execution pool
+        // remains a control-plane thread safeguard, not a workload slot gate.
+        .max_blocking_threads(blocking_threads)
         .enable_all()
         .build()?
         .block_on(serve(config, health_check, check_config, probe))
@@ -256,6 +263,7 @@ async fn serve(
             .map_err(|_| "Worker database is already owned by another process")?;
         Some(file)
     };
+    uenv_worker::bootstrap::recover_probes(&config.runtime)?;
     let metadata = if probe {
         uenv_common::catalog_loader::metadata_request(
             &config.runtime.python,
@@ -355,6 +363,9 @@ async fn serve(
     // configuration, never from the free-form deployment capability list.
     // Server instance plans require `local_instance.v1` (local Docker).
     let mut advertised_capabilities = config.capabilities.clone();
+    advertised_capabilities.insert("resource_admission.v1".to_owned());
+    // Portable checkpoint v2 and attempt/lease-fenced PauseEpisode wire format.
+    advertised_capabilities.insert("checkpoint.v2".to_owned());
     if uenv_worker::application::episode_service::local_instance_capability_enabled(
         config.runtime.docker.is_some(),
     ) {
@@ -391,13 +402,13 @@ async fn serve(
         model_admission: Arc::new(std::sync::RwLock::new(None)),
         checkpoints: Some(checkpoints.clone()),
     });
-    // Partition interrupted attempts: resumable checkpoints keep their
-    // backend session and are re-executed from the checkpoint after the
+    // Partition interrupted attempts: resumable checkpoints restore their
+    // owned workspace into a clean backend after the
     // coordinator is up; unknown-operation attempts are closed out with an
     // explicit non-retryable code instead of blindly re-running side effects;
     // everything else keeps the existing restart recovery.
     let mut resumable: Vec<(Value, Value)> = Vec::new();
-    let mut blocked: Vec<Value> = Vec::new();
+    let mut blocked: Vec<(Value,uenv_contracts::ControlError)> = Vec::new();
     let mut remaining: Vec<Value> = Vec::new();
     for dispatch in ledger.unfinished()? {
         if dispatch["plan"]["execution_kind"] == "instance_interaction" {
@@ -414,13 +425,18 @@ async fn serve(
                     .unknown_operations(&episode_id, &candidate.epoch)?
                     .is_empty() =>
             {
+                // A checkpoint contains a consistent workspace snapshot.
+                // Reap the old owned processes/mounts before opening the same
+                // stable attempt identity; never leave the old writers alive.
+                executor.recover(&dispatch["plan"])?;
                 resumable.push((
                     dispatch,
                     json!({"manifest": candidate.manifest, "state": candidate.state}),
                 ));
             }
-            Ok(Some(_)) => blocked.push(dispatch),
-            _ => remaining.push(dispatch),
+            Ok(Some(_)) => blocked.push((dispatch,uenv_contracts::ControlError::new("CHECKPOINT_OPERATION_UNKNOWN"))),
+            Err(error) => blocked.push((dispatch,error)),
+            Ok(None) => remaining.push(dispatch),
         }
     }
     for dispatch in &remaining {
@@ -434,7 +450,7 @@ async fn serve(
     let mut files = uenv_common::storage::LocalFileStore::open(&config.files)?;
     use uenv_common::ports::Clock;
     let now = uenv_common::ports::SystemClock.unix_time_ms();
-    for dispatch in &blocked {
+    for (dispatch,failure) in &blocked {
         let selected_schema = ledger.execution_schema(&dispatch["plan"], &schema)?;
         let result = uenv_worker::application::recovery::recover_claimed_attempt(
             &selected_schema,
@@ -442,13 +458,13 @@ async fn serve(
             &uenv_worker::application::recovery::spool_directory(&config.files)?,
             dispatch,
             now,
-            uenv_contracts::ControlError::new("CHECKPOINT_OPERATION_UNKNOWN"),
+            uenv_contracts::ControlError::new(&failure.code),
             |plan| executor.recover(plan),
         )?;
         ledger.finish(&result, &selected_schema)?;
         eprintln!(
-            "Checkpoint resume blocked for {}: unknown operation state",
-            dispatch["plan"]["episode_id"]
+            "Checkpoint resume blocked for {}: {}",
+            dispatch["plan"]["episode_id"], failure.code
         );
     }
     let skip_episodes: std::collections::BTreeSet<String> = resumable
@@ -499,6 +515,11 @@ async fn serve(
             uenv_runtime::local_instance::LocalDockerConfig {
                 executable: docker.executable.clone(),
                 socket: docker.socket.clone(),
+                isolation: uenv_runtime::backends::HostIsolation {
+                    bubblewrap: docker.bubblewrap.clone(),
+                    cgroup_parent: docker.cgroup_parent.clone(),
+                },
+                session_directory: executor.settings.session_directory.clone(),
             },
         );
     }

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/swe-lite/1.0.1/SweLiteInput",
+  "$id": "uenv://packages/datasets/swe-lite/1.0.3/SweLiteInput",
   "title": "SweLiteInput",
   "description": "Model-visible SWE-bench Lite task.",
   "type": "object",
@@ -24,6 +24,17 @@
       "type": "string",
       "description": "Sandbox workspace path",
       "minLength": 1
+    },
+    "setup_argv": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "description": "Source repository setup before Agent execution",
+      "default": []
     },
     "runtime_assets": {
       "type": "array",

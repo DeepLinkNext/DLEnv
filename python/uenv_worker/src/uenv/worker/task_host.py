@@ -75,6 +75,7 @@ class TaskHost:
             "agent.run": self.run_agent,
             "tools.validate": self.validate_tool,
             "tools.freeze": self.freeze_tools,
+            "tools.checkpoint": self.checkpoint_capability,
             "host.close": self.close,
         }
 
@@ -190,6 +191,21 @@ class TaskHost:
         finally:
             self._tool_deadline = 0.0
 
+    def checkpoint_capability(self, params):
+        environment = getattr(self.environment_host, "environment", None)
+        declared = (
+            getattr(self.agent, "checkpoint_replay_safe", False) is True
+            and getattr(environment, "checkpoint_replay_safe", False) is True
+            and all(definition.checkpoint_replay_safe is True
+                    for definition in self.definitions.values())
+        )
+        # These are additional refusal signals, not proof that no guest process
+        # exists. Backend freezes the complete task cgroup before reading files;
+        # the component declaration owns the promise about hidden live state.
+        background = (any(not task.done() for task in tuple(self.host._background_tasks))
+                      or any(thread.is_alive() for thread in tuple(self.host._background_threads)))
+        return {"replay_safe": bool(declared and not background)}
+
     def freeze_tools(self, params):
         with self._mcp_lock:
             self._tools_frozen = True
@@ -285,6 +301,7 @@ def main():
         factory = getattr(importlib.import_module(module_name), function)
         component = factory()
         handlers.update(component.bind(peer))
+        handlers["host.ready"] = lambda _: {}
         peer.start()
         peer.wait()
     finally:

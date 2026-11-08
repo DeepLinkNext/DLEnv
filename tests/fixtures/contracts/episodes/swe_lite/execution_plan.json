@@ -1,217 +1,90 @@
 {
-  "run_id": "demo-swe_lite",
-  "episode_id": "episode-swe_lite",
-  "task": {
-    "schema_version": "vnext.3",
-    "dataset": {
-      "id": "swe-lite",
-      "revision": "synthetic-design-fixture-v1",
-      "split": "example",
-      "subset": ""
-    },
-    "sample_id": "demo-swe_lite",
-    "input": {
-      "schema_ref": "uenv://packages/datasets/swe-lite/1.0.1/SweLiteInput",
+  "agent": {
+    "config": {
       "data": {
-        "instruction": "Synthetic repository repair task.",
-        "repo": "example/repo",
-        "base_commit": "1111111111111111111111111111111111111111",
-        "workspace_path": "/workspace",
-        "runtime_assets": [
-          {
-            "uri": "reference/fixtures/tests.json",
-            "digest": "sha256:708e62980f6134fdfc5feb7754006c2a9639083fc33458d94cc8c6c4b88bdf6c",
-            "size_bytes": 73,
-            "media_type": "application/json"
-          }
-        ]
-      }
+        "system_prompt": ""
+      },
+      "schema_ref": "uenv://packages/agents/openhands/1.0.0/OpenHandsAgentConfig"
     },
-    "input_digest": "sha256:666c8d0d2c5f9ef14e29a48b86e433f17f4570abd49db80c2fe8ab9b859df9da",
-    "runtime": {
-      "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    "implementation": {
+      "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258",
+      "id": "agents/openhands",
+      "version": "1.0.0"
     }
   },
-  "seed": 0,
+  "attempt_id": 1,
+  "backend": {
+    "implementation": {
+      "digest": "sha256:51126d6e85c3ad8ebd334135da7161c933f5517946e609cd656f38ee77f4490f",
+      "id": "backends/docker",
+      "version": "1.0.0"
+    },
+    "resources": {
+      "cpu_cores": 1,
+      "disk_bytes": 1073741824,
+      "memory_bytes": 1073741824,
+      "process_limit": 64
+    }
+  },
+  "dataset_package": {
+    "digest": "sha256:667ae456190807128c83576daa9f8846352fe721254324b4be20f36553bbe5a1",
+    "id": "datasets/swe-lite",
+    "version": "1.0.3"
+  },
+  "deadline_at_ms": 1800000300000,
+  "episode_id": "episode-swe_lite",
+  "internet_access": true,
+  "limits": {
+    "finalize_reserve_ms": 120000,
+    "max_generations": 30,
+    "max_tool_calls": 60,
+    "max_total_output_tokens": 32768,
+    "total_timeout_ms": 300000
+  },
+  "model": {
+    "credential_ref": "",
+    "endpoint": "http://localhost:9000/v1",
+    "generation": {
+      "max_output_tokens": 1024,
+      "stop": [],
+      "temperature": 0,
+      "top_p": 1
+    },
+    "max_transport_retries": 0,
+    "model_id": "example",
+    "source": "simulated"
+  },
+  "plan_digest": "sha256:7ecc5fdf58733ce19a95ddd27197ea43d21f7597dcdbe9a5c006bef9cac9dbd5",
   "private_data": {
-    "schema_ref": "uenv://packages/datasets/swe-lite/1.0.1/SweLitePrivateData",
     "data": {
-      "test_patch": {
-        "uri": "reference/fixtures/tests.json",
-        "digest": "sha256:708e62980f6134fdfc5feb7754006c2a9639083fc33458d94cc8c6c4b88bdf6c",
-        "size_bytes": 73,
-        "media_type": "application/json"
-      },
-      "reference_patch": null,
-      "fail_to_pass": [
-        "test_example"
-      ],
-      "pass_to_pass": [],
       "evaluation_plan": {
+        "cwd": "/workspace",
         "setup_argv": [],
         "test_argv": [
           "fixture-tests"
         ],
-        "cwd": "/workspace",
         "timeout_ms": 120000
+      },
+      "fail_to_pass": [
+        "test_example"
+      ],
+      "pass_to_pass": [],
+      "reference_patch": null,
+      "test_patch": {
+        "digest": "sha256:708e62980f6134fdfc5feb7754006c2a9639083fc33458d94cc8c6c4b88bdf6c",
+        "media_type": "application/json",
+        "size_bytes": 73,
+        "uri": "reference/fixtures/tests.json"
       }
-    }
+    },
+    "schema_ref": "uenv://packages/datasets/swe-lite/1.0.3/SweLitePrivateData"
   },
   "purpose": "evaluation",
-  "model": {
-    "endpoint": "http://localhost:9000/v1",
-    "model_id": "example",
-    "source": "simulated",
-    "credential_ref": "",
-    "generation": {
-      "temperature": 0,
-      "top_p": 1,
-      "max_output_tokens": 1024,
-      "stop": []
-    },
-    "max_transport_retries": 0
-  },
-  "limits": {
-    "total_timeout_ms": 300000,
-    "finalize_reserve_ms": 120000,
-    "max_generations": 30,
-    "max_tool_calls": 60,
-    "max_total_output_tokens": 32768
-  },
-  "scoring": {
-    "enabled": true
-  },
-  "dataset_package": {
-    "id": "datasets/swe-lite",
-    "version": "1.0.1",
-    "digest": "sha256:3ee84776363f206453ef2d1e61fd122c4c15f937a1669a7f4c95df26671a810e"
-  },
-  "agent": {
-    "implementation": {
-      "id": "agents/openhands",
-      "version": "1.0.0",
-      "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258"
-    },
-    "config": {
-      "schema_ref": "uenv://packages/agents/openhands/1.0.0/OpenHandsAgentConfig",
-      "data": {
-        "system_prompt": ""
-      }
-    }
-  },
-  "backend": {
-    "implementation": {
-      "id": "backends/docker",
-      "version": "1.0.0",
-      "digest": "sha256:51126d6e85c3ad8ebd334135da7161c933f5517946e609cd656f38ee77f4490f"
-    },
-    "resources": {
-      "cpu_cores": 1,
-      "memory_bytes": 1073741824,
-      "process_limit": 64,
-      "disk_bytes": 1073741824
-    }
-  },
-  "tools": [
-    {
-      "name": "terminal",
-      "implementation": {
-        "id": "agents/openhands/tools/terminal",
-        "version": "1.0.0",
-        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258"
-      },
-      "config": {
-        "schema_ref": "uenv://schemas/vnext/ToolConfig",
-        "data": {
-          "timeout_ms": 30000,
-          "max_preview_bytes": 8192
-        }
-      },
-      "execution_scope": "sandbox",
-      "required_capabilities": [
-        "exec.v1",
-        "filesystem.v1"
-      ],
-      "native_agent": {
-        "id": "agents/openhands",
-        "version": "1.0.0",
-        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258"
-      }
-    },
-    {
-      "name": "file_editor",
-      "implementation": {
-        "id": "agents/openhands/tools/file-editor",
-        "version": "1.0.0",
-        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258"
-      },
-      "config": {
-        "schema_ref": "uenv://schemas/vnext/ToolConfig",
-        "data": {
-          "timeout_ms": 30000,
-          "max_preview_bytes": 8192
-        }
-      },
-      "execution_scope": "sandbox",
-      "required_capabilities": [
-        "exec.v1",
-        "filesystem.v1"
-      ],
-      "native_agent": {
-        "id": "agents/openhands",
-        "version": "1.0.0",
-        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258"
-      }
-    },
-    {
-      "name": "task_tracker",
-      "implementation": {
-        "id": "agents/openhands/tools/task-tracker",
-        "version": "1.0.0",
-        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258"
-      },
-      "config": {
-        "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-        "data": {}
-      },
-      "execution_scope": "agent_state",
-      "required_capabilities": [],
-      "native_agent": {
-        "id": "agents/openhands",
-        "version": "1.0.0",
-        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258"
-      }
-    },
-    {
-      "name": "finish",
-      "implementation": {
-        "id": "agents/openhands/tools/finish",
-        "version": "1.0.0",
-        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258"
-      },
-      "config": {
-        "schema_ref": "uenv://schemas/vnext/EmptyConfig",
-        "data": {}
-      },
-      "execution_scope": "agent_state",
-      "required_capabilities": [],
-      "native_agent": {
-        "id": "agents/openhands",
-        "version": "1.0.0",
-        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258"
-      }
-    }
-  ],
-  "runtime": {
-    "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-  },
-  "attempt_id": 1,
   "required_capabilities": [
     "exec.v1",
-    "filesystem.v1"
+    "filesystem.v1",
+    "internet_access.v1"
   ],
-  "internet_access": false,
-  "deadline_at_ms": 1800000300000,
   "resolved_dataset": {
     "dataset": {
       "id": "swe-lite",
@@ -219,7 +92,135 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:5b130d1b31795a3b60d3485784b88d6dfa23aca928f0faa11a61d98b6433d7ca"
+    "manifest_digest": "sha256:b841f06543b8af0ad2ba82849f17183b882ad3632e7b55e9cc7b00e3feb7e101"
   },
-  "plan_digest": "sha256:353506054487fdac018fc9074b8f4b83248cdb5774eccb8d3b39fd614e16b50d"
+  "run_id": "demo-swe_lite",
+  "runtime": {
+    "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "scoring": {
+    "enabled": true
+  },
+  "seed": 0,
+  "task": {
+    "dataset": {
+      "id": "swe-lite",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "input": {
+      "data": {
+        "base_commit": "1111111111111111111111111111111111111111",
+        "instruction": "Synthetic repository repair task.",
+        "repo": "example/repo",
+        "runtime_assets": [
+          {
+            "digest": "sha256:708e62980f6134fdfc5feb7754006c2a9639083fc33458d94cc8c6c4b88bdf6c",
+            "media_type": "application/json",
+            "size_bytes": 73,
+            "uri": "reference/fixtures/tests.json"
+          }
+        ],
+        "workspace_path": "/workspace"
+      },
+      "schema_ref": "uenv://packages/datasets/swe-lite/1.0.3/SweLiteInput"
+    },
+    "input_digest": "sha256:8e921588c527e0bfc2ef547d4ae90b438e07ad326cf7a86816bece4fd3f28023",
+    "runtime": {
+      "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "sample_id": "demo-swe_lite",
+    "schema_version": "vnext.3"
+  },
+  "tools": [
+    {
+      "config": {
+        "data": {
+          "max_preview_bytes": 8192,
+          "timeout_ms": 30000
+        },
+        "schema_ref": "uenv://schemas/vnext/ToolConfig"
+      },
+      "execution_scope": "sandbox",
+      "implementation": {
+        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258",
+        "id": "agents/openhands/tools/terminal",
+        "version": "1.0.0"
+      },
+      "name": "terminal",
+      "native_agent": {
+        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258",
+        "id": "agents/openhands",
+        "version": "1.0.0"
+      },
+      "required_capabilities": [
+        "exec.v1",
+        "filesystem.v1"
+      ]
+    },
+    {
+      "config": {
+        "data": {
+          "max_preview_bytes": 8192,
+          "timeout_ms": 30000
+        },
+        "schema_ref": "uenv://schemas/vnext/ToolConfig"
+      },
+      "execution_scope": "sandbox",
+      "implementation": {
+        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258",
+        "id": "agents/openhands/tools/file-editor",
+        "version": "1.0.0"
+      },
+      "name": "file_editor",
+      "native_agent": {
+        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258",
+        "id": "agents/openhands",
+        "version": "1.0.0"
+      },
+      "required_capabilities": [
+        "exec.v1",
+        "filesystem.v1"
+      ]
+    },
+    {
+      "config": {
+        "data": {},
+        "schema_ref": "uenv://schemas/vnext/EmptyConfig"
+      },
+      "execution_scope": "agent_state",
+      "implementation": {
+        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258",
+        "id": "agents/openhands/tools/task-tracker",
+        "version": "1.0.0"
+      },
+      "name": "task_tracker",
+      "native_agent": {
+        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258",
+        "id": "agents/openhands",
+        "version": "1.0.0"
+      },
+      "required_capabilities": []
+    },
+    {
+      "config": {
+        "data": {},
+        "schema_ref": "uenv://schemas/vnext/EmptyConfig"
+      },
+      "execution_scope": "agent_state",
+      "implementation": {
+        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258",
+        "id": "agents/openhands/tools/finish",
+        "version": "1.0.0"
+      },
+      "name": "finish",
+      "native_agent": {
+        "digest": "sha256:e6c3c001ccb048dd47a172e4ae3bcf91594c06482b3afe4486aff6390265e258",
+        "id": "agents/openhands",
+        "version": "1.0.0"
+      },
+      "required_capabilities": []
+    }
+  ]
 }

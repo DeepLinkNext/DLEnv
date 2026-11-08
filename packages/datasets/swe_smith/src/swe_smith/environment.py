@@ -23,6 +23,8 @@ Source blocks below are excerpts; their line labels are metadata, not source tex
 
 class SweSmithEnvironment(Environment):
     """Prepare the original repository for the agent's independent workspace."""
+    checkpoint_replay_safe = True
+
     def reset(self, task: TaskSpec, *, seed: int) -> Observation:
         prepare_repository(task, self.workspace, self.artifacts.copy_artifact)
         context = repository_context(task, self.workspace)

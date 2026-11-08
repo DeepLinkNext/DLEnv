@@ -38,6 +38,7 @@ fn original_image_installed_scorer_executes_original_verifier() {
     let cancellation = RpcCancellation::default();
     let mut backend = RoleBackend {
         backend: linux,
+        files_root: files.clone(),
         settings,
         bootstrap: case["bootstrap"].clone(),
         slots: BTreeMap::new(),

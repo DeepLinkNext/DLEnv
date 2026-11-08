@@ -522,6 +522,7 @@ const CATALOG: &str = "
  SELECT run_id, count(*) accepted,
  sum(state IN ('completed','failed','cancelled','timeout')) ended,
  sum(state='dispatched') dispatched, sum(state='queued') queued,
+ sum(state='pause_requested') pausing, sum(state='paused') paused, sum(state='resuming') resuming,
  sum(state='cancel_requested') cancelling, sum(state='failed') failed,
  sum(state='timeout') timeout, sum(state='cancelled') cancelled,
  sum(json_extract(result,'$.score.status')='ok') scored,
@@ -538,7 +539,9 @@ const CATALOG: &str = "
    CASE WHEN m.stop_requested=1 AND coalesce(json_extract(m.observation,'$.state'),'unknown') NOT IN ('completed','failed','cancelled')
      THEN 'cancel_requested' ELSE coalesce(json_extract(m.observation,'$.state'),'unknown') END
  ELSE CASE WHEN coalesce(c.cancelling,0)>0 THEN 'cancel_requested'
-   WHEN coalesce(c.dispatched,0)>0 THEN 'dispatched' WHEN coalesce(c.queued,0)>0 THEN 'queued'
+   WHEN coalesce(c.pausing,0)>0 THEN 'pause_requested'
+   WHEN coalesce(c.dispatched,0)>0 THEN 'dispatched' WHEN coalesce(c.resuming,0)>0 THEN 'resuming'
+   WHEN coalesce(c.queued,0)>0 THEN 'queued' WHEN coalesce(c.paused,0)>0 THEN 'paused'
    WHEN m.stop_requested=1 AND NOT (
      coalesce(c.accepted,0)>0 AND coalesce(c.accepted,0)>=json_extract(m.registration,'$.planned_episodes')
      AND coalesce(c.ended,0)=coalesce(c.accepted,0)) THEN 'cancelled'
@@ -716,7 +719,7 @@ fn cancel_training_sampling(tx: &rusqlite::Transaction<'_>, id: &str, now: u64) 
             [&run],
         )
         .map_err(db_error)?;
-        let rows:Vec<(String,String,String)>=tx.prepare("SELECT episode_id,state,plan FROM episodes WHERE run_id=? AND state IN ('queued','dispatched')").map_err(db_error)?.query_map([&run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(db_error)?.collect::<std::result::Result<_,_>>().map_err(db_error)?;
+        let rows:Vec<(String,String,String)>=tx.prepare("SELECT episode_id,state,plan FROM episodes WHERE run_id=? AND state IN ('queued','dispatched','pause_requested','paused','resuming')").map_err(db_error)?.query_map([&run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).map_err(db_error)?.collect::<std::result::Result<_,_>>().map_err(db_error)?;
         for (episode, state, plan) in rows {
             cancel_in_transaction(&tx, &episode, &state, plan, now)?;
         }

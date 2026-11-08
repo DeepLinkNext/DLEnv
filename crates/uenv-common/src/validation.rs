@@ -8,6 +8,16 @@ use uenv_contracts::digest;
 use uenv_contracts::object;
 use uenv_contracts::string;
 use uenv_contracts::u64_field;
+
+/// Checkpoints resume Agent operations; interactive instance sessions have no
+/// operation checkpoint boundary and cannot accept a pause intent.
+pub fn validate_checkpoint_execution(plan: &Value) -> Result<()> {
+    if plan["execution_kind"] == "instance_interaction" {
+        return Err(ControlError::new("CHECKPOINT_EXECUTION_UNSUPPORTED"));
+    }
+    Ok(())
+}
+
 pub fn seal_plan(plan: &Value) -> Result<Value> {
     let mut object = object(plan, "ExecutionPlan")?.clone();
     object.remove("plan_digest");

@@ -44,7 +44,7 @@ tools:
 - name: submit_patch
   implementation:
     id: tools/workspace/tools/export_git_diff
-    version: 1.0.3
+    version: 1.0.5
   config: {}
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: true  # true 启用评分；false 只采集轨迹

@@ -223,7 +223,9 @@ export function RunProgressOverview({ status }: { status: RunStatus }) {
       status.counts.map((entry) => [entry.state, entry.episode_count]),
     ),
     count = (state: api.RunState) => counts.get(state) || 0,
-    cancelling = count("cancel_requested");
+    cancelling = count("cancel_requested"),
+    pausing = count("pause_requested"),
+    resuming = count("resuming");
   return (
     <Panel className="run-overview">
       <div className="run-overview-heading">
@@ -234,23 +236,24 @@ export function RunProgressOverview({ status }: { status: RunStatus }) {
         <div className="run-progress-total">
           <Badge value={progress.state} />
           <span>总计 <b>{progress.total}</b> 个 Episode</span>
+          {count("paused") > 0 && <span>已暂停 <b>{count("paused")}</b> 个 Episode</span>}
         </div>
       </div>
       <div className="run-stages">
-        <div className={`run-stage ${count("queued") > 0 ? "has-active" : ""}`}>
-          <div className="run-stage-top"><span className="run-stage-number">01</span><strong>{count("queued")}</strong></div>
+        <div className={`run-stage ${count("queued") + resuming > 0 ? "has-active" : ""}`}>
+          <div className="run-stage-top"><span className="run-stage-number">01</span><strong>{count("queued") + resuming}</strong></div>
           <h3>排队</h3>
-          <p>{(status.preparation_counts || []).map(entry => (
+          <p>{resuming > 0 && <span style={{display: "block"}}>其中恢复中 {resuming}</span>}{(status.preparation_counts || []).map(entry => (
             <span key={`${entry.state}:${entry.error_code || ""}`} style={{display: "block"}}>
               {{waiting:"等待准备", preparing:"准备环境", ready:"等待执行", failed:"环境准备失败"}[entry.state]} {entry.episode_count}
               {entry.error_code && <details><summary>查看原因</summary><span>{preparationFailureText(entry.error_code)}（此类准备最多失败 {entry.failure_count || 1} 次）</span></details>}
             </span>
           ))}</p>
         </div>
-        <div className={`run-stage ${count("dispatched") + cancelling > 0 ? "has-active" : ""}`}>
-          <div className="run-stage-top"><span className="run-stage-number">02</span><strong>{count("dispatched") + cancelling}</strong></div>
+        <div className={`run-stage ${count("dispatched") + cancelling + pausing > 0 ? "has-active" : ""}`}>
+          <div className="run-stage-top"><span className="run-stage-number">02</span><strong>{count("dispatched") + cancelling + pausing}</strong></div>
           <h3>已派发</h3>
-          <p>已分配执行节点{cancelling > 0 && <span className="run-cancelling">其中取消中 {cancelling}</span>}</p>
+          <p>已分配执行节点{cancelling > 0 && <span className="run-cancelling">其中取消中 {cancelling}</span>}{pausing > 0 && <span className="run-cancelling">其中暂停中 {pausing}</span>}</p>
         </div>
         <div className="run-stage">
           <div className="run-stage-top"><span className="run-stage-number">03</span><strong>{progress.ended}</strong></div>

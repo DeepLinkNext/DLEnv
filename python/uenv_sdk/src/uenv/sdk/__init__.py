@@ -165,6 +165,11 @@ class Observation:
 
 
 class Environment(ABC):
+    # Opt in only when reset(task, seed) reconstructs all component state and
+    # later mutations are confined to the Worker-owned workspace. Live sessions,
+    # background jobs and mutable Python fields need an actual restore adapter.
+    checkpoint_replay_safe = False
+
     def __init__(self, *, workspace: Workspace, artifacts: ArtifactStore):
         # 系统创建环境时提供执行能力；每道任务的数据在 reset(task, seed=...) 中传入。
         # 这里不保存 task、seed 或截止时间；它们属于每一次调用。
@@ -249,6 +254,10 @@ class AgentContext(ABC):
 
 
 class AgentRunner(ABC):
+    # Re-driving the exact recorded model/tool prefix must reconstruct the
+    # Agent without time/random/external inputs or unrecorded side effects.
+    checkpoint_replay_safe = False
+
     def __init__(self, config: dict):
         if not isinstance(config, dict):
             raise TypeError("AgentRunner config must be an object")

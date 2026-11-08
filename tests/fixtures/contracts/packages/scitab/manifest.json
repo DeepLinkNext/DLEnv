@@ -1,30 +1,30 @@
 {
   "id": "datasets/scitab",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "entrypoints": {
     "dataset_adapter": "scitab.dataset_adapter:ScitabAdapter",
     "environment": "scitab.environment:ScitabEnvironment",
     "scorer": "scitab.scorer:ScitabScorer"
   },
-  "task_schema": "uenv://packages/datasets/scitab/1.0.1/ScitabInput",
   "config_schemas": {},
-  "internet_access": false,
   "required_capabilities": [],
   "artifacts": [],
   "provided_tools": [],
   "schemas": [
     {
       "uri": "schemas/ScitabInput.schema.json",
-      "digest": "sha256:50803e1292e0b5d5ecd680c3f1034b24da283efb9910a5c3adba15b57434a739",
+      "digest": "sha256:344fb4a59b0b772ac081eb59ba45ab0057995919d1ac314c305eaafb0e53a889",
       "size_bytes": 1195,
       "media_type": "application/schema+json"
     },
     {
       "uri": "schemas/ScitabPrivateData.schema.json",
-      "digest": "sha256:7956318f01cb8ef17ebcb1a2c233b4de808b95ce0f9571fffb72d31d6332a77b",
+      "digest": "sha256:cdf60ad28f71e696be6de33021ec5ab456b70934ac49040ca9419943b7e4f379",
       "size_bytes": 427,
       "media_type": "application/schema+json"
     }
   ],
-  "private_schema": "uenv://packages/datasets/scitab/1.0.1/ScitabPrivateData"
+  "task_schema": "uenv://packages/datasets/scitab/1.0.2/ScitabInput",
+  "internet_access": true,
+  "private_schema": "uenv://packages/datasets/scitab/1.0.2/ScitabPrivateData"
 }

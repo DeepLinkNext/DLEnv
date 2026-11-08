@@ -1,14 +1,12 @@
 {
   "id": "datasets/swe-pro",
-  "version": "1.0.1",
+  "version": "1.0.8",
   "entrypoints": {
     "dataset_adapter": "swe_pro.dataset_adapter:SweProAdapter",
     "environment": "swe_pro.environment:SweProEnvironment",
     "scorer": "swe_pro.scorer:SweProScorer"
   },
-  "task_schema": "uenv://packages/datasets/swe-pro/1.0.1/SweProInput",
   "config_schemas": {},
-  "internet_access": false,
   "required_capabilities": [
     "exec.v1",
     "filesystem.v1"
@@ -18,16 +16,19 @@
   "schemas": [
     {
       "uri": "schemas/SweProInput.schema.json",
-      "digest": "sha256:5e04733264a336e82074d44aa0a2c26707e825ff460de6da721f1d8341af57d7",
-      "size_bytes": 1079,
+      "digest": "sha256:56ba9c9c8799ecacd2cf3cfe92fe1938347b896462d12dabcd811585c00bfc02",
+      "size_bytes": 1494,
       "media_type": "application/schema+json"
     },
     {
       "uri": "schemas/SweProPrivateData.schema.json",
-      "digest": "sha256:de79fc22888039e6e375509ab08ba74576a4f48ebb47ce57804ab52cf29978fc",
-      "size_bytes": 1254,
+      "digest": "sha256:7cc8e75d5fd2b00b7636e3cd0164a3c891ce2b1e6655708d026ef0c550b2495f",
+      "size_bytes": 2574,
       "media_type": "application/schema+json"
     }
   ],
-  "private_schema": "uenv://packages/datasets/swe-pro/1.0.1/SweProPrivateData"
+  "task_schema": "uenv://packages/datasets/swe-pro/1.0.8/SweProInput",
+  "internet_access": false,
+  "scoring_internet_access": true,
+  "private_schema": "uenv://packages/datasets/swe-pro/1.0.8/SweProPrivateData"
 }

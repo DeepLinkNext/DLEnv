@@ -77,8 +77,9 @@ service WorkerService {
   rpc Dispatch(DispatchRequest) returns (Ack);
   // Server 要求 Worker 停止一个已经派发的 episode。
   rpc CancelEpisode(CancelRequest) returns (Ack);
-  // Server 要求 Worker 在下一个安全边界为该 episode 提交检查点并暂停；Worker 以 paused 结果上报后才确认。
-  rpc PauseEpisode(CancelRequest) returns (Ack);
+  // checkpoint.v2: Server 按原派发的 attempt 和租约要求暂停；迟到请求不得作用于新 attempt。
+  // Worker 复用 Dispatch 接管尚未到达的派发，在安全边界提交检查点并以 paused 结果上报。
+  rpc PauseEpisode(DispatchRequest) returns (Ack);
   rpc GetInstanceState(InstanceRequest) returns (InstanceState);
   rpc GetInstanceOperation(InstanceOperationRequest) returns (InstanceOperation);
   rpc ProxyInstanceInteraction(InstanceInteractionRequest) returns (InstanceInteractionResponse);

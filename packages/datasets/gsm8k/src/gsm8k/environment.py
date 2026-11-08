@@ -7,6 +7,8 @@ from uenv.sdk import Environment, Observation, TaskSpec
 
 class Gsm8kEnvironment(Environment):
     """Dataset-specific initial observation."""
+    checkpoint_replay_safe = True
+
 
     def reset(self, task: TaskSpec, *, seed: int) -> Observation:
         # task/seed 均由 Worker 传入，数据集作者只需实现函数体。

@@ -25,10 +25,7 @@ pub fn select_runtime(
         }
         return Ok(None);
     }
-    let runtime = plan
-        .get("runtime")
-        .or_else(|| plan["task"].get("runtime"))
-        .or_else(|| manifest.get("runtime"))
+    let runtime = uenv_common::preparation::runtime(plan, Some(manifest))
         .ok_or_else(|| ControlError::new("MISSING_IMAGE"))?;
     ContractSchema::bundled().validate("RuntimeSpec", runtime)?;
     Ok(Some(runtime.clone()))

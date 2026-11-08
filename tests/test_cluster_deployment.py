@@ -18,7 +18,8 @@ sys.path.insert(0, str(ROOT))
 from deploy.installer.topology import load_cluster, effective_configs
 from deploy.installer.content import yaml
 from deploy.installer.tls import certificates
-from deploy.installer.ssh import password, sudo_command
+from deploy.installer.ssh import LocalConnection, password, sudo_command
+from deploy.installer.release_files import verify_checksums, write_checksums
 import deploy.installer.node as deploy
 
 
@@ -226,6 +227,42 @@ class ClusterTests(unittest.TestCase):
             raw['hosts']['server']['staging_directory'] = value
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'staging directory'):
                 self.load(raw)
+
+    def test_release_staging_isolated_from_previous_and_legacy_payloads(self):
+        raw = deepcopy(self.raw)
+        raw["tls"]["mode"] = "disabled"
+        raw["hosts"]["server"]["staging_directory"] = str(self.folder.resolve() / "staging")
+        cluster = self.load(raw)
+        node = next(n for n in cluster.nodes if n.name == "server")
+        client = LocalConnection()
+        archives, identities = [], []
+        for version, wheel in [("old", "obsolete.whl"), ("new", "current.whl")]:
+            source = self.folder / version
+            (source / "wheels").mkdir(parents=True)
+            (source / "install.sh").write_text(version)
+            (source / "wheels" / wheel).write_text(version)
+            write_checksums(source)
+            archive = self.folder / (version + ".tar.gz")
+            cluster_entry.pack_release(source, archive)
+            archives.append(archive)
+            identities.append(cluster_entry.file_digest(source / "SHA256SUMS"))
+        old_stage = cluster_entry.stage_path(client, cluster, node, identities[0])
+        legacy_stage = cluster_entry.stage_path(client, cluster, node)
+        for stage in (old_stage, legacy_stage):
+            cluster_entry.upload_node(client, node, stage, cluster, archives[0], self.folder)
+        new_stage = cluster_entry.stage_path(client, cluster, node, identities[1])
+        self.assertNotIn(new_stage, (old_stage, legacy_stage))
+        for _ in range(2):
+            self.assertEqual(cluster_entry.stage_path(client, cluster, node, identities[1]), new_stage)
+            cluster_entry.upload_node(client, node, new_stage, cluster, archives[1], self.folder)
+            payload = Path(new_stage) / "release"
+            self.assertEqual(set(verify_checksums(payload)), {"install.sh", "wheels/current.whl"})
+            self.assertFalse((payload / "wheels/obsolete.whl").exists())
+        self.assertTrue((Path(old_stage) / "release/wheels/obsolete.whl").is_file())
+        self.assertTrue((Path(legacy_stage) / "release/wheels/obsolete.whl").is_file())
+        (payload / "wheels/unexpected.whl").write_text("unlisted")
+        with self.assertRaisesRegex(ValueError, "file set"):
+            verify_checksums(payload, allow_config_edits=True)
 
     def test_staging_uses_target_cache_and_retains_ownership_checks(self):
         cluster = self.load()
@@ -603,7 +640,7 @@ class ClusterTests(unittest.TestCase):
                 "installed_configuration": configuration,
                 "file_digest": lambda *a: "test-release",
                 "host_inventory": lambda client, node: (node.address, node.install_dir, 64, 128 * 2**30),
-                "stage_path": lambda *a: "/stage",
+                "stage_path": lambda client, cluster, node, release_identity: "/stage",
                 "certificates": lambda *a: None,
                 "pack_release": lambda *a: None,
                 "upload_node": lambda *a: None,
@@ -1128,8 +1165,9 @@ class ClusterTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text())["paused_workers"],[])
 
     def test_configuration_updates_select_roles_and_coordinate_server_dependencies(self):
-        for role in ("worker", "server", "hub"):
-            with self.subTest(role=role):
+        for role, server_queue in (("worker", None), ("server", "queue_capacity"),
+                                   ("server", "instance_interaction_queue_capacity"), ("hub", None)):
+            with self.subTest(role=role, server_queue=server_queue):
                 cluster = self.load()
                 before = {n.name: effective_configs(cluster, n) for n in cluster.nodes}
                 target = next(n for n in cluster.nodes if role in n.roles)
@@ -1137,7 +1175,7 @@ class ClusterTests(unittest.TestCase):
                     target.configs[role]["components"]["tools"] = []
                     target.configs[role]["capacity"] = 2
                 elif role == "server":
-                    target.configs[role]["queue_capacity"] = 50
+                    target.configs[role][server_queue] = 50
                 else:
                     target.configs[role]["rate_limit"]["burst"] = 20
                 installed_configs = deepcopy(before)

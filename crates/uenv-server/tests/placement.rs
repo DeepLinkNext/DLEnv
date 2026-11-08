@@ -73,7 +73,9 @@ fn enqueue(repo: &mut EpisodeRepository, n: usize) -> Vec<Value> {
     plans
 }
 fn worker(plan: &Value, id: &str, capacity: u64) -> Value {
-    json!({"instance_id":format!("{id}-boot"),"preparation_slots":2,"worker_id":id,"endpoint":"http://127.0.0.1:19100","capacity":capacity,"capabilities":plan["required_capabilities"],"datasets":[],"components":[plan["backend"]["implementation"]],"resource_capacity":resources(16.0,16)})
+    let mut capabilities = plan["required_capabilities"].as_array().unwrap().clone();
+    capabilities.push(json!("resource_admission.v1"));
+    json!({"instance_id":format!("{id}-boot"),"preparation_slots":2,"worker_id":id,"endpoint":"http://127.0.0.1:19100","capacity":capacity,"capabilities":capabilities,"datasets":[],"components":[plan["backend"]["implementation"]],"resource_capacity":resources(16.0,16)})
 }
 fn hb(id: &str, slots: u64) -> Value {
     json!({"worker_id":id,"timestamp_ms":0,"available_slots":slots,"preparation_ready":true,"active_leases":[],"draining":false})
@@ -174,7 +176,7 @@ fn instance_plan_reserves_without_dataset_or_backend() {
     // A local-instance-capable worker with no datasets and no components is eligible.
     let worker = json!({
         "worker_id": "w1", "endpoint": "http://127.0.0.1:19100", "capacity": 1,
-        "capabilities": ["exec.v1", "local_instance.v1"], "datasets": [], "components": [],
+        "capabilities": ["exec.v1", "local_instance.v1", "checkpoint.v2"], "datasets": [], "components": [],
         "resource_capacity": resources(16.0, 17179869184u64)
     });
     repo.register_worker(&worker).unwrap();
@@ -185,6 +187,35 @@ fn instance_plan_reserves_without_dataset_or_backend() {
     let assigned = repo.assigned("w1").unwrap();
     assert_eq!(assigned.len(), 1);
     assert_eq!(assigned[0].0["plan"]["episode_id"], episode_id);
+    assert_eq!(
+        repo.pause_episode(
+            &json!({"request_id":"instance-pause","episode_id":episode_id}),
+            1_000_000
+        )
+        .unwrap_err()
+        .code,
+        "CHECKPOINT_EXECUTION_UNSUPPORTED"
+    );
+    assert_eq!(repo.assigned("w1").unwrap(), assigned);
+    assert_eq!(repo.statuses(run_id).unwrap()[0].1, "dispatched");
+    // A database upgraded from the old episode-only pause implementation may
+    // already contain this state; repeated pause must still reject it.
+    rusqlite::Connection::open(tmp.path().join("instance.db"))
+        .unwrap()
+        .execute(
+            "UPDATE episodes SET state='pause_requested' WHERE episode_id=?",
+            [episode_id],
+        )
+        .unwrap();
+    assert_eq!(
+        repo.pause_episode(
+            &json!({"request_id":"instance-pause-again","episode_id":episode_id}),
+            1_000_000
+        )
+        .unwrap_err()
+        .code,
+        "CHECKPOINT_EXECUTION_UNSUPPORTED"
+    );
     // A later tick must keep succeeding instead of wedging on the instance.
     repo.reserve_waiting(Strategy::LeastLoaded, false, true, 0.15, 1, 1_000_001, 1000)
         .unwrap();
@@ -320,6 +351,71 @@ fn estimate_mode_ignores_slot_capacity_and_packs_by_resources() {
     repo.heartbeat_worker(&hb("w1", 1), now).unwrap();
     complete_preparations(&mut repo, now);
     repo.reserve_waiting(Strategy::LeastLoaded, true, true, 0.0, 1, now, 1000)
+        .unwrap();
+    assert_eq!(repo.assigned("w1").unwrap().len(), 2);
+    assert!(
+        repo.assigned("w1")
+            .unwrap()
+            .iter()
+            .all(|d| d.0["admission_mode"] == "resources")
+    );
+}
+
+#[test]
+fn estimate_mode_keeps_slots_for_workers_without_resource_admission_capability() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = EpisodeRepository::open(&tmp.path().join("legacy-slots.db"), 10).unwrap();
+    let plans = enqueue(&mut repo, 2);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let mut w = worker(&plans[0], "legacy", 1);
+    w["capabilities"] = plans[0]["required_capabilities"].clone();
+    w["resource_capacity"] = json!({"cpu_cores":16,"memory_bytes":100,"disk_bytes":100000000000u64,"process_limit":4096});
+    repo.register_worker(&w).unwrap();
+    repo.heartbeat_worker(&hb("legacy", 1), now).unwrap();
+    complete_preparations(&mut repo, now);
+    repo.reserve_waiting(Strategy::LeastLoaded, true, false, 0.0, 1, now, 1000)
+        .unwrap();
+    let assigned = repo.assigned("legacy").unwrap();
+    assert_eq!(assigned.len(), 1);
+    assert!(assigned[0].0.get("admission_mode").is_none());
+}
+
+#[test]
+fn headroom_charges_unobserved_reservations_across_ticks_and_repository_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("headroom.db");
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    let plans = enqueue(&mut repo, 2);
+    let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let mut w = worker(&plans[0], "w1", 1);
+    w["resource_capacity"] = json!({"cpu_cores":16,"memory_bytes":100,"disk_bytes":100000000000u64,"process_limit":4096});
+    repo.register_worker(&w).unwrap();
+    let mut heartbeat = hb("w1", 1);
+    heartbeat["available_resources"] = json!({"memory_bytes":20});
+    repo.heartbeat_worker(&heartbeat, now).unwrap();
+    complete_preparations(&mut repo, now);
+    // Each task needs 12; the same free 20 must not admit both in one tick.
+    repo.reserve_waiting(Strategy::LeastLoaded, true, false, 0.0, 1, now, 1000)
+        .unwrap();
+    assert_eq!(repo.assigned("w1").unwrap().len(), 1);
+    drop(repo);
+    let mut repo = EpisodeRepository::open(&path, 10).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, true, false, 0.0, 1, now + 1, 1000)
+        .unwrap();
+    let first = repo.assigned("w1").unwrap();
+    assert_eq!(first.len(), 1);
+    // A fresh heartbeat still missing the lease must not reset pending debt.
+    repo.heartbeat_worker(&heartbeat, now + 2).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, true, false, 0.0, 1, now + 2, 1000)
+        .unwrap();
+    assert_eq!(repo.assigned("w1").unwrap().len(), 1);
+    // Once measured active, that reservation is already represented in the
+    // new free-space sample and is credited exactly once.
+    heartbeat["active_leases"] = json!([first[0].0["lease"]["lease_id"]]);
+    heartbeat["available_slots"] = json!(0);
+    heartbeat["timestamp_ms"] = json!(1);
+    repo.heartbeat_worker(&heartbeat, now + 3).unwrap();
+    repo.reserve_waiting(Strategy::LeastLoaded, true, false, 0.0, 1, now + 3, 1000)
         .unwrap();
     assert_eq!(repo.assigned("w1").unwrap().len(), 2);
 }
@@ -760,10 +856,16 @@ fn provisional_profile_reserves_from_observed_peak_before_trust_threshold() {
     plan["backend"]["resources"] = resources(1.0, 2_000_000_000);
     plan.as_object_mut().unwrap().remove("plan_digest");
     plan["plan_digest"] = json!(uenv_contracts::digest(&plan).unwrap());
-    rusqlite::Connection::open(&path).unwrap().execute(
-        "UPDATE episodes SET plan=? WHERE episode_id=?",
-        rusqlite::params![serde_json::to_string(&plan).unwrap(), plan["episode_id"].as_str().unwrap()],
-    ).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE episodes SET plan=? WHERE episode_id=?",
+            rusqlite::params![
+                serde_json::to_string(&plan).unwrap(),
+                plan["episode_id"].as_str().unwrap()
+            ],
+        )
+        .unwrap();
     let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
     let key = uenv_server::domain::resource_estimate::profile_key(&plan).unwrap();
     rusqlite::Connection::open(&path).unwrap().execute(
@@ -1389,7 +1491,10 @@ fn dispatched_preparation_invalidation_recovers_on_the_reserved_worker() {
     let commands = repo.preparation_commands("w").unwrap();
     assert_eq!(commands.len(), 1);
     assert!(!commands[0].1);
-    assert_eq!(commands[0].0["generation"].as_u64().unwrap(), report["generation"].as_u64().unwrap() + 1);
+    assert_eq!(
+        commands[0].0["generation"].as_u64().unwrap(),
+        report["generation"].as_u64().unwrap() + 1
+    );
     assert_eq!(commands[0].0["deadline_at_ms"], plan["deadline_at_ms"]);
     assert!(repo.preparation_commands("a").unwrap().is_empty());
     report["state"] = json!("ready");
@@ -1405,7 +1510,8 @@ fn dispatched_preparation_invalidation_recovers_on_the_reserved_worker() {
     report["state"] = json!("failed");
     report["error_code"] = json!("RESOURCE_CACHE_INVALIDATED");
     repo.report_preparation("w", &report, now + 1005).unwrap();
-    repo.cancel_episode(&json!({"episode_id":"e-0","reason":"user"}), now + 1006).unwrap();
+    repo.cancel_episode(&json!({"episode_id":"e-0","reason":"user"}), now + 1006)
+        .unwrap();
     repo.prepare_waiting(now + 2006).unwrap();
     assert!(repo.preparation_commands("w").unwrap().is_empty());
 }
@@ -1420,7 +1526,11 @@ fn warmup_cache_invalidation_reuses_the_generation_fenced_queue() {
     repo.register_worker(&worker(&plan, "w", 1)).unwrap();
     repo.heartbeat_worker(&hb("w", 0), now).unwrap();
     let selection = uenv_common::preparation::selection(&plan).unwrap().unwrap();
-    repo.warm_resources(&json!({"intent_id":"cache-invalidation","worker_ids":["w"],"selections":[selection]}), now).unwrap();
+    repo.warm_resources(
+        &json!({"intent_id":"cache-invalidation","worker_ids":["w"],"selections":[selection]}),
+        now,
+    )
+    .unwrap();
     repo.prepare_waiting(now).unwrap();
     let mut report = repo.preparation_commands("w").unwrap()[0].0.clone();
     report.as_object_mut().unwrap().remove("selection");
@@ -1430,13 +1540,19 @@ fn warmup_cache_invalidation_reuses_the_generation_fenced_queue() {
     report["state"] = json!("failed");
     report["error_code"] = json!("RESOURCE_CACHE_INVALIDATED");
     repo.report_preparation("w", &report, now + 1).unwrap();
-    assert_eq!(repo.warmup_status("cache-invalidation").unwrap()["preparations"][0]["state"], "pending");
+    assert_eq!(
+        repo.warmup_status("cache-invalidation").unwrap()["preparations"][0]["state"],
+        "pending"
+    );
     repo.prepare_waiting(now + 1000).unwrap();
     assert!(repo.preparation_commands("w").unwrap().is_empty());
     repo.prepare_waiting(now + 1001).unwrap();
     let commands = repo.preparation_commands("w").unwrap();
     assert_eq!(commands.len(), 1);
-    assert_eq!(commands[0].0["generation"].as_u64().unwrap(), report["generation"].as_u64().unwrap() + 1);
+    assert_eq!(
+        commands[0].0["generation"].as_u64().unwrap(),
+        report["generation"].as_u64().unwrap() + 1
+    );
     assert!(repo.assigned("w").unwrap().is_empty());
 }
 
@@ -1468,11 +1584,17 @@ fn admin_warmup_shares_queue_and_restarts_with_the_registered_process() {
     let db = rusqlite::Connection::open(tmp.path().join("warmup.db")).unwrap();
     let mut query = db.prepare("EXPLAIN QUERY PLAN SELECT 1 FROM resource_warmup_dependencies d JOIN resource_warmups r ON r.intent_id=d.intent_id WHERE d.preparation_id=? AND d.worker_id=? AND r.deadline_at_ms>?").unwrap();
     let plan = query
-        .query_map(rusqlite::params!["preparation", "w", 3], |r| r.get::<_, String>(3))
+        .query_map(rusqlite::params!["preparation", "w", 3], |r| {
+            r.get::<_, String>(3)
+        })
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert!(plan.iter().any(|step| step.contains("SEARCH d USING COVERING INDEX")), "{plan:?}");
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("SEARCH d USING COVERING INDEX")),
+        "{plan:?}"
+    );
     registration["instance_id"] = json!("replacement");
     repo.register_worker(&registration).unwrap();
     repo.heartbeat_worker(&hb("w", 0), 3).unwrap();

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/dscodebench/1.0.1/DscodebenchInput",
+  "$id": "uenv://packages/datasets/dscodebench/1.0.14/DscodebenchInput",
   "title": "DscodebenchInput",
   "description": "Model-visible DSCodeBench problem.",
   "type": "object",
@@ -16,7 +16,7 @@
     },
     "entry_point": {
       "type": "string",
-      "description": "Required callable entry point"
+      "description": "Callable entry point when specified in the source; empty when unspecified"
     }
   },
   "required": [

@@ -1,91 +1,71 @@
 {
-  "run_id": "demo-gsm8k_collection_scored",
-  "episode_id": "episode-gsm8k_collection_scored",
-  "task": {
-    "schema_version": "vnext.3",
-    "dataset": {
-      "id": "gsm8k",
-      "revision": "synthetic-design-fixture-v1",
-      "split": "example",
-      "subset": ""
-    },
-    "sample_id": "demo-gsm8k",
-    "input": {
-      "schema_ref": "uenv://packages/datasets/gsm8k/1.0.4/Gsm8kInput",
-      "data": {
-        "instruction": "There are 2 apples and 3 more arrive. How many apples?"
-      }
-    },
-    "input_digest": "sha256:ee7c227e74420fabe71394e7400284df44c7e9b7f937ec653e3d4c1c6917dfed"
-  },
-  "seed": 0,
-  "private_data": {
-    "schema_ref": "uenv://packages/datasets/gsm8k/1.0.4/Gsm8kPrivateData",
-    "data": {
-      "answer": "5"
-    }
-  },
-  "purpose": "trajectory_collection",
-  "model": {
-    "endpoint": "http://localhost:9000/v1",
-    "model_id": "example",
-    "source": "simulated",
-    "credential_ref": "",
-    "generation": {
-      "temperature": 0,
-      "top_p": 1,
-      "max_output_tokens": 1024,
-      "stop": []
-    },
-    "max_transport_retries": 0
-  },
-  "limits": {
-    "total_timeout_ms": 300000,
-    "finalize_reserve_ms": 120000,
-    "max_generations": 1,
-    "max_tool_calls": 0,
-    "max_total_output_tokens": 32768
-  },
-  "scoring": {
-    "enabled": true
-  },
-  "dataset_package": {
-    "id": "datasets/gsm8k",
-    "version": "1.0.4",
-    "digest": "sha256:7db1bbf435d0a116154dfada2ec2ef116b5c17fc767b8de02bdcef33a2cb0002"
-  },
   "agent": {
-    "implementation": {
-      "id": "agents/plain",
-      "version": "1.0.0",
-      "digest": "sha256:d2a3763c366a1567bdb13711c7b81c46f94e18ad78c3e6edca263269c0b15fc2"
-    },
     "config": {
-      "schema_ref": "uenv://schemas/vnext/PlainAgentConfig",
       "data": {
         "history_policy": "full",
         "system_prompt": ""
-      }
+      },
+      "schema_ref": "uenv://schemas/vnext/PlainAgentConfig"
+    },
+    "implementation": {
+      "digest": "sha256:d2a3763c366a1567bdb13711c7b81c46f94e18ad78c3e6edca263269c0b15fc2",
+      "id": "agents/plain",
+      "version": "1.0.0"
     }
   },
+  "attempt_id": 1,
   "backend": {
     "implementation": {
+      "digest": "sha256:23dca42547883e3b7762c4668be3b5c53009e8451f6df863159710e5101696d0",
       "id": "backends/process",
-      "version": "1.0.0",
-      "digest": "sha256:23dca42547883e3b7762c4668be3b5c53009e8451f6df863159710e5101696d0"
+      "version": "1.0.0"
     },
     "resources": {
       "cpu_cores": 1,
+      "disk_bytes": 1073741824,
       "memory_bytes": 1073741824,
-      "process_limit": 64,
-      "disk_bytes": 1073741824
+      "process_limit": 64
     }
   },
-  "tools": [],
-  "attempt_id": 1,
-  "required_capabilities": [],
-  "internet_access": false,
+  "dataset_package": {
+    "digest": "sha256:edfc5e86b8ff8d83dee5b13d2010fec868948dcc75c9ef80ebf5e120c6b94ce7",
+    "id": "datasets/gsm8k",
+    "version": "1.0.8"
+  },
   "deadline_at_ms": 1800000300000,
+  "episode_id": "episode-gsm8k_collection_scored",
+  "internet_access": true,
+  "limits": {
+    "finalize_reserve_ms": 120000,
+    "max_generations": 1,
+    "max_tool_calls": 0,
+    "max_total_output_tokens": 32768,
+    "total_timeout_ms": 300000
+  },
+  "model": {
+    "credential_ref": "",
+    "endpoint": "http://localhost:9000/v1",
+    "generation": {
+      "max_output_tokens": 1024,
+      "stop": [],
+      "temperature": 0,
+      "top_p": 1
+    },
+    "max_transport_retries": 0,
+    "model_id": "example",
+    "source": "simulated"
+  },
+  "plan_digest": "sha256:689617fea7c8c146b4ac07f390b56f5e934849fdca9e9edf88b5c603bd01b265",
+  "private_data": {
+    "data": {
+      "answer": "5"
+    },
+    "schema_ref": "uenv://packages/datasets/gsm8k/1.0.8/Gsm8kPrivateData"
+  },
+  "purpose": "trajectory_collection",
+  "required_capabilities": [
+    "internet_access.v1"
+  ],
   "resolved_dataset": {
     "dataset": {
       "id": "gsm8k",
@@ -93,7 +73,29 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:0bcdee1d79ef6cc71b01dacec720577b21b29845a258950523add89cbd932b16"
+    "manifest_digest": "sha256:7ca9c2d3548207c3959b8add8e3e7e82190e0b79717fe92f8ec7a76ad16298ce"
   },
-  "plan_digest": "sha256:86dec53ee6e0f2d575429df75b53f189cd077a34e57a902fd1f21f638b9a1f51"
+  "run_id": "demo-gsm8k_collection_scored",
+  "scoring": {
+    "enabled": true
+  },
+  "seed": 0,
+  "task": {
+    "dataset": {
+      "id": "gsm8k",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "input": {
+      "data": {
+        "instruction": "There are 2 apples and 3 more arrive. How many apples?"
+      },
+      "schema_ref": "uenv://packages/datasets/gsm8k/1.0.8/Gsm8kInput"
+    },
+    "input_digest": "sha256:1269972c761b64703006aafec1c4fcfb7fb0df291490caa55c0317a19a7f3477",
+    "sample_id": "demo-gsm8k",
+    "schema_version": "vnext.3"
+  },
+  "tools": []
 }

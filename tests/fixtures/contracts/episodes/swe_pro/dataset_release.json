@@ -1,6 +1,18 @@
 {
+  "execution_index": {
+    "samples": [
+      {
+        "private_digest": "sha256:568753c625e84366de8876d03b43affe6dd34a497575bd89a7af10ebd9c7f49b",
+        "runtime": {
+          "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "sample_id": "demo-swe_pro",
+        "task_digest": "sha256:eaedd522c6cda8aaeb2d7cb6d0aee67361f1723dcf653c72bade8e36cc7f0543"
+      }
+    ]
+  },
   "manifest": {
-    "release_format": "dataset.v1",
+    "artifacts": [],
     "dataset": {
       "id": "swe-pro",
       "revision": "synthetic-design-fixture-v1",
@@ -8,37 +20,25 @@
       "subset": ""
     },
     "dataset_package": {
+      "digest": "sha256:ed281c9925b00ea17bff83afca40699ef7c3e33fc6f29ee8feba869ad681d06e",
       "id": "datasets/swe-pro",
-      "version": "1.0.1",
-      "digest": "sha256:920e87f4c469d9756fc0bf57d9245f3d349615128ec71e512010adb7b2a338f8"
+      "version": "1.0.8"
+    },
+    "execution_index": {
+      "digest": "sha256:a75641f5c359922bca7ea84ab57348407151937b887ada6f26b65a6dfc7415dd",
+      "media_type": "application/json",
+      "size_bytes": 339,
+      "uri": "fixture.json"
     },
     "files": [
       {
-        "uri": "fixture.json",
-        "digest": "sha256:2529db7e32f35fd792f2da6e04a21325a5733e7fb63b335ac39609334f6e351b",
-        "size_bytes": 794,
-        "media_type": "application/json"
+        "digest": "sha256:7887693b91096a6bced0099b1465070151729483e7004006e70c039d7e298610",
+        "media_type": "application/json",
+        "size_bytes": 2665,
+        "uri": "fixture.json"
       }
     ],
-    "schemas": [],
-    "artifacts": [],
-    "execution_index": {
-      "uri": "fixture.json",
-      "digest": "sha256:e10f363ac3f170d1baa32f21b3e1b31d5ad2e88095fb8d268c28e1f6cdef24ef",
-      "size_bytes": 339,
-      "media_type": "application/json"
-    }
-  },
-  "execution_index": {
-    "samples": [
-      {
-        "sample_id": "demo-swe_pro",
-        "task_digest": "sha256:2529db7e32f35fd792f2da6e04a21325a5733e7fb63b335ac39609334f6e351b",
-        "private_digest": "sha256:60f926f650b9629f0386d8b8062235b4c8dcb9ba677a47c5473277c8652a620d",
-        "runtime": {
-          "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-        }
-      }
-    ]
+    "release_format": "dataset.v1",
+    "schemas": []
   }
 }

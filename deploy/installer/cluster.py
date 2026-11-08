@@ -426,7 +426,7 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True, nodes=
             if pending:
                 certificates(cluster, state_dir / "certificates")
                 for node in pending:
-                    stages[node.name] = stage_path(clients[node.name], cluster, node)
+                    stages[node.name] = stage_path(clients[node.name], cluster, node, file_digest(source / "SHA256SUMS"))
                 archive = state_dir / "release.tar.gz"
                 pack_release(source, archive)
                 for node in pending:

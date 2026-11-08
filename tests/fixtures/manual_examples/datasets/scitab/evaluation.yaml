@@ -7,7 +7,7 @@ dataset:
 agent:
   implementation:
     id: agents/plain
-    version: 1.0.2
+    version: 1.0.4
   config:
     history_policy: full
     system_prompt: 依据表格，只回答 supports、refutes 或 not enough info。

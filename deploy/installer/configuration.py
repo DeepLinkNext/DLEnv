@@ -43,7 +43,7 @@ def configuration_changes(before, after, *, additive_process_profile=False):
     if set(before) != set(after):
         raise ValueError("Changing installed service roles requires migration")
     mutable = {
-        "server": [("queue_capacity",)],
+        "server": [("queue_capacity",), ("instance_interaction_queue_capacity",)],
         "worker": [("components",), ("capacity",), ("capabilities",), ("resource_capacity",),
                    ("runtime", "model_credentials_file"), ("runtime", "preparation")],
         "hub": [("rate_limit",), ("cors",), ("database", "max_connections")],

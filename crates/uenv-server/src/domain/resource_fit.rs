@@ -284,14 +284,14 @@ pub fn fits(capacity: &Value, allocations: &[Value]) -> Result<bool> {
 }
 
 /// Apply a conservative host-availability cap to dimensions with a trustworthy
-/// heartbeat signal. Known reservations are added back because they are also
-/// charged below by `fits`; the cap can therefore reflect external host usage
-/// without double-counting this Server's leases. Missing dimensions retain the
-/// registered capacity. CPU and process capacity intentionally remain static.
+/// heartbeat signal. Only reservations observed in that heartbeat are added
+/// back, because `fits` also charges them. A pending/new dispatch must remain
+/// charged against the reported headroom, including across scheduler ticks.
+/// Missing dimensions retain registered capacity; CPU/process stay static.
 pub fn clamp_to_available(
     registered: &Value,
     available: Option<&Value>,
-    reservations: &[Value],
+    observed_reservations: &[Value],
 ) -> Result<Value> {
     let Some(available) = available else {
         return Ok(registered.clone());
@@ -301,7 +301,7 @@ pub fn clamp_to_available(
         let Some(reported) = available.get(field).and_then(Value::as_u64) else {
             continue;
         };
-        let reserved = reservations.iter().try_fold(0u64, |total, item| {
+        let reserved = observed_reservations.iter().try_fold(0u64, |total, item| {
             total
                 .checked_add(
                     item.get(field)
@@ -431,6 +431,11 @@ fn decimal_sum_fits(limit: &Value, values: &[&Value]) -> Result<bool> {
 }
 
 pub fn compatible(worker: &Value, plan: &Value) -> bool {
+    if plan.get("checkpoint_resume").is_some_and(|v| !v.is_null())
+        && !super::worker_capacity::checkpoint_supported(worker)
+    {
+        return false;
+    }
     // Instance plans carry no dataset or catalog components; only the
     // plan's explicit capabilities constrain placement. The env-gateway
     // backend is a Worker runtime capability, not a catalog item.
@@ -462,6 +467,20 @@ pub fn compatible(worker: &Value, plan: &Value) -> bool {
 mod available_capacity_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn checkpoint_resume_requires_v2_without_restricting_ordinary_work() {
+        let mut worker = json!({"capabilities":[],"components":[{"id":"backend"}]});
+        let mut plan =
+            json!({"required_capabilities":[],"backend":{"implementation":{"id":"backend"}}});
+        assert!(compatible(&worker, &plan));
+        plan["checkpoint_resume"] = json!({"state":{"version":2}});
+        assert!(!compatible(&worker, &plan));
+        worker["capabilities"] = json!(["checkpoint.v1"]);
+        assert!(!compatible(&worker, &plan));
+        worker["capabilities"] = json!(["checkpoint.v2"]);
+        assert!(compatible(&worker, &plan));
+    }
 
     #[test]
     fn tmpfs_is_charged_once_only_on_accounting_capable_workers() {

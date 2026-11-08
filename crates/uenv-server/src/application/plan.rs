@@ -408,11 +408,12 @@ impl PlanResolver<'_> {
 pub fn retry_execution_plan(
     plan: &Value,
     schema: &ContractSchema,
+    failed_attempts: u64,
     max_attempts: u64,
 ) -> Result<Value> {
     validate_execution_plan(plan, schema)?;
     let attempt_id = u64_field(plan, "attempt_id")?;
-    if attempt_id >= max_attempts {
+    if failed_attempts >= max_attempts {
         return Err(ControlError::new("MAX_ATTEMPTS_REACHED"));
     }
     let mut next = object(plan, "ExecutionPlan")?.clone();

@@ -74,7 +74,7 @@ dataset:  # 选择已发布的数据；不填写 sample_ids，使用该划分的
 agent:  # 执行本次任务的智能体
   implementation:
     id: agents/plain  # PlainAgent：根据下面的提示词调用模型和已配置工具
-    version: 1.0.2  # 使用已发布的智能体版本
+    version: 1.0.4  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
     system_prompt: 只返回完整 Python 代码，遵循题目指定的函数名称、参数和输出要求，不使用 Markdown 围栏。  # 不同题目有不同入口函数
@@ -129,7 +129,7 @@ dataset:  # 选择已发布的数据；不填写 sample_ids，使用该划分的
 agent:  # 执行本次任务的智能体
   implementation:
     id: agents/plain  # PlainAgent：根据下面的提示词调用模型和已配置工具
-    version: 1.0.2  # 使用已发布的智能体版本
+    version: 1.0.4  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
     system_prompt: 只返回完整 Python 代码，遵循题目指定的函数名称、参数和输出要求，不使用 Markdown 围栏。  # 不同题目有不同入口函数

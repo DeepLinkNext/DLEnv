@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/scitab/1.0.1/ScitabPrivateData",
+  "$id": "uenv://packages/datasets/scitab/1.0.2/ScitabPrivateData",
   "title": "ScitabPrivateData",
   "description": "Scorer-only SciTab label.",
   "type": "object",

@@ -1,105 +1,71 @@
 {
-  "run_id": "demo-scitab",
-  "episode_id": "episode-scitab",
-  "task": {
-    "schema_version": "vnext.3",
-    "dataset": {
-      "id": "scitab",
-      "revision": "synthetic-design-fixture-v1",
-      "split": "example",
-      "subset": ""
-    },
-    "sample_id": "demo-scitab",
-    "input": {
-      "schema_ref": "uenv://packages/datasets/scitab/1.0.1/ScitabInput",
-      "data": {
-        "claim": "A exceeds B.",
-        "paper": "Synthetic paper",
-        "paper_id": "paper-1",
-        "table_id": "table-1",
-        "caption": "Values",
-        "columns": [
-          "A",
-          "B"
-        ],
-        "rows": [
-          [
-            "2",
-            "1"
-          ]
-        ]
-      }
-    },
-    "input_digest": "sha256:86df9177cf646a70a48038ffaf712d134424ee58493d6684d76d5275e64e2ce3"
-  },
-  "seed": 0,
-  "private_data": {
-    "schema_ref": "uenv://packages/datasets/scitab/1.0.1/ScitabPrivateData",
-    "data": {
-      "answer": "supports"
-    }
-  },
-  "purpose": "evaluation",
-  "model": {
-    "endpoint": "http://localhost:9000/v1",
-    "model_id": "example",
-    "source": "simulated",
-    "credential_ref": "",
-    "generation": {
-      "temperature": 0,
-      "top_p": 1,
-      "max_output_tokens": 1024,
-      "stop": []
-    },
-    "max_transport_retries": 0
-  },
-  "limits": {
-    "total_timeout_ms": 300000,
-    "finalize_reserve_ms": 120000,
-    "max_generations": 1,
-    "max_tool_calls": 0,
-    "max_total_output_tokens": 32768
-  },
-  "scoring": {
-    "enabled": true
-  },
-  "dataset_package": {
-    "id": "datasets/scitab",
-    "version": "1.0.1",
-    "digest": "sha256:89fe8425d40274cbe0b278d8315e3e9ba36be76d850cf761a32ad0b66758dd0c"
-  },
   "agent": {
-    "implementation": {
-      "id": "agents/plain",
-      "version": "1.0.0",
-      "digest": "sha256:d2a3763c366a1567bdb13711c7b81c46f94e18ad78c3e6edca263269c0b15fc2"
-    },
     "config": {
-      "schema_ref": "uenv://schemas/vnext/PlainAgentConfig",
       "data": {
         "history_policy": "full",
         "system_prompt": ""
-      }
+      },
+      "schema_ref": "uenv://schemas/vnext/PlainAgentConfig"
+    },
+    "implementation": {
+      "digest": "sha256:d2a3763c366a1567bdb13711c7b81c46f94e18ad78c3e6edca263269c0b15fc2",
+      "id": "agents/plain",
+      "version": "1.0.0"
     }
   },
+  "attempt_id": 1,
   "backend": {
     "implementation": {
+      "digest": "sha256:23dca42547883e3b7762c4668be3b5c53009e8451f6df863159710e5101696d0",
       "id": "backends/process",
-      "version": "1.0.0",
-      "digest": "sha256:23dca42547883e3b7762c4668be3b5c53009e8451f6df863159710e5101696d0"
+      "version": "1.0.0"
     },
     "resources": {
       "cpu_cores": 1,
+      "disk_bytes": 1073741824,
       "memory_bytes": 1073741824,
-      "process_limit": 64,
-      "disk_bytes": 1073741824
+      "process_limit": 64
     }
   },
-  "tools": [],
-  "attempt_id": 1,
-  "required_capabilities": [],
-  "internet_access": false,
+  "dataset_package": {
+    "digest": "sha256:fbc0fcfd30fe0b6ece2eb8a3e041e7c96a8cd29f51bb7be9a6508cbc558786bb",
+    "id": "datasets/scitab",
+    "version": "1.0.2"
+  },
   "deadline_at_ms": 1800000300000,
+  "episode_id": "episode-scitab",
+  "internet_access": true,
+  "limits": {
+    "finalize_reserve_ms": 120000,
+    "max_generations": 1,
+    "max_tool_calls": 0,
+    "max_total_output_tokens": 32768,
+    "total_timeout_ms": 300000
+  },
+  "model": {
+    "credential_ref": "",
+    "endpoint": "http://localhost:9000/v1",
+    "generation": {
+      "max_output_tokens": 1024,
+      "stop": [],
+      "temperature": 0,
+      "top_p": 1
+    },
+    "max_transport_retries": 0,
+    "model_id": "example",
+    "source": "simulated"
+  },
+  "plan_digest": "sha256:9f249ba6425577f2a7b4be6ab531735b5e1f40f293c498e219a33c911f36e144",
+  "private_data": {
+    "data": {
+      "answer": "supports"
+    },
+    "schema_ref": "uenv://packages/datasets/scitab/1.0.2/ScitabPrivateData"
+  },
+  "purpose": "evaluation",
+  "required_capabilities": [
+    "internet_access.v1"
+  ],
   "resolved_dataset": {
     "dataset": {
       "id": "scitab",
@@ -107,7 +73,43 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:f41137d3d612ff81a7f456b1398beff125b4d8f3ecb10841acb2c588012ddf7f"
+    "manifest_digest": "sha256:ddf13ae8a9ffda9efd872667126abdbb47adfabf232f41a4d616bddbab57a802"
   },
-  "plan_digest": "sha256:38cc66004213a8910bc637e7d223e0430aae16ea34c20ce3f41317f42882990c"
+  "run_id": "demo-scitab",
+  "scoring": {
+    "enabled": true
+  },
+  "seed": 0,
+  "task": {
+    "dataset": {
+      "id": "scitab",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "input": {
+      "data": {
+        "caption": "Values",
+        "claim": "A exceeds B.",
+        "columns": [
+          "A",
+          "B"
+        ],
+        "paper": "Synthetic paper",
+        "paper_id": "paper-1",
+        "rows": [
+          [
+            "2",
+            "1"
+          ]
+        ],
+        "table_id": "table-1"
+      },
+      "schema_ref": "uenv://packages/datasets/scitab/1.0.2/ScitabInput"
+    },
+    "input_digest": "sha256:7a10573c695422dae2e3dbc982f2d308cfe3732033f6c0a95c93bdc7543f750a",
+    "sample_id": "demo-scitab",
+    "schema_version": "vnext.3"
+  },
+  "tools": []
 }

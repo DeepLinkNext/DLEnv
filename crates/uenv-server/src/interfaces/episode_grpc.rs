@@ -516,7 +516,7 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         forwarded["attempt_id"] = dispatch["plan"]["attempt_id"].clone();
         forwarded["lease"] = dispatch["lease"].clone();
         let response =
-            crate::infrastructure::worker_client::proxy_instance(endpoint, &forwarded, &app.schema)
+            crate::infrastructure::worker_client::proxy_instance(endpoint, &forwarded, &dispatch["plan"], &app.schema)
                 .await?;
         wire::from_json("InstanceInteractionResponse", &response, &app.schema)
             .map(Response::new)

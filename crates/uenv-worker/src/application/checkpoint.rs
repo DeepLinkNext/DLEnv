@@ -9,6 +9,7 @@
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
+use rusqlite::TransactionBehavior;
 use rusqlite::params;
 use serde_json::Value;
 use serde_json::json;
@@ -54,13 +55,43 @@ fn encode(value: &Value) -> Result<String> {
 }
 
 fn decode(raw: String) -> Result<Value> {
-    serde_json::from_slice(raw.as_bytes())
-        .map_err(|_| ControlError::new(CHECKPOINT_STATE_INVALID))
+    serde_json::from_slice(raw.as_bytes()).map_err(|_| ControlError::new(CHECKPOINT_STATE_INVALID))
+}
+
+/// Snapshot bytes use the existing preparation free-space floor. Checking
+/// every bounded write prevents one large workspace from filling the store;
+/// the same storage-capacity reader is shared with preparation admission.
+/// This guard is not a filesystem quota and never deletes shared CAS objects.
+pub(super) struct SnapshotStorageGuard<'a> {
+    pub files: &'a mut dyn FileStore,
+    pub root: &'a Path,
+    pub min_free_bytes: u64,
+}
+impl FileStore for SnapshotStorageGuard<'_> {
+    fn put_bytes(&mut self, content: &[u8], media_type: &str) -> Result<Value> {
+        let (_, available) = uenv_runtime::backends::storage_capacity(self.root)
+            .map_err(|_| ControlError::new("WORKSPACE_SNAPSHOT_STORAGE_FULL"))?;
+        if available
+            < self
+                .min_free_bytes
+                .saturating_add((content.len() as u64).saturating_mul(2))
+        {
+            return Err(ControlError::new("WORKSPACE_SNAPSHOT_STORAGE_FULL"));
+        }
+        self.files.put_bytes(content, media_type)
+    }
+    fn read(&self, reference: &Value) -> Result<Vec<u8>> {
+        self.files.read(reference)
+    }
+    fn open_reader(&self, reference: &Value) -> Result<Box<dyn std::io::Read>> {
+        self.files.open_reader(reference)
+    }
 }
 
 pub struct CheckpointStore {
     db: Mutex<Connection>,
     files_root: PathBuf,
+    live_claims: Mutex<std::collections::BTreeSet<(String, String, u64)>>,
 }
 
 /// A committed checkpoint that recovery may resume from.
@@ -91,12 +122,33 @@ impl CheckpointStore {
                attempt_id INTEGER NOT NULL, claimed_at_ms INTEGER NOT NULL,
                PRIMARY KEY(episode_id, epoch, generation));
              CREATE TABLE IF NOT EXISTS pause_requests(
-               episode_id TEXT PRIMARY KEY, requested_at_ms INTEGER NOT NULL);",
+               episode_id TEXT PRIMARY KEY, requested_at_ms INTEGER NOT NULL,
+               attempt_id INTEGER NOT NULL, lease_id TEXT NOT NULL);",
         )
         .map_err(db_error)?;
+        let columns = db
+            .prepare("PRAGMA table_info(pause_requests)")
+            .map_err(db_error)?
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(db_error)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        if !columns.iter().any(|column| column == "attempt_id") {
+            // The Server owns durable pause_requested and will redeliver it.
+            // Old episode-only intents have no safe attempt/lease attribution.
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                ALTER TABLE pause_requests ADD COLUMN attempt_id INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE pause_requests ADD COLUMN lease_id TEXT NOT NULL DEFAULT '';
+                DELETE FROM pause_requests;
+                COMMIT;",
+            )
+            .map_err(db_error)?;
+        }
         Ok(Arc::new(Self {
             db: Mutex::new(db),
             files_root: files_root.to_path_buf(),
+            live_claims: Mutex::new(Default::default()),
         }))
     }
 
@@ -106,11 +158,7 @@ impl CheckpointStore {
             .map_err(|_| ControlError::new("CHECKPOINT_STORE_LOCK_POISONED"))
     }
 
-    pub fn ledger(
-        self: &Arc<Self>,
-        episode_id: &str,
-        epoch: &str,
-    ) -> Box<dyn OperationLedger> {
+    pub fn ledger(self: &Arc<Self>, episode_id: &str, epoch: &str) -> Box<dyn OperationLedger> {
         Box::new(LedgerHandle {
             store: self.clone(),
             episode_id: episode_id.to_owned(),
@@ -122,11 +170,15 @@ impl CheckpointStore {
         self: &Arc<Self>,
         episode_id: &str,
         epoch: &str,
+        attempt_id: u64,
+        lease_id: &str,
     ) -> Box<dyn CheckpointSink> {
         Box::new(SinkHandle {
             store: self.clone(),
             episode_id: episode_id.to_owned(),
             epoch: epoch.to_owned(),
+            attempt_id,
+            lease_id: lease_id.to_owned(),
         })
     }
 
@@ -150,17 +202,108 @@ impl CheckpointStore {
         // The object must verify locally; a manifest whose object is missing
         // or corrupt is not a resume candidate (orphan/mismatch handling).
         let files = LocalFileStore::open(&self.files_root)?;
+        if u64_field(&manifest["state_ref"], "size_bytes")?
+            > uenv_runtime::checkpoint::CHECKPOINT_STATE_MAX_BYTES as u64
+        {
+            return Err(ControlError::new(CHECKPOINT_STATE_INVALID));
+        }
         let bytes = files.read(&manifest["state_ref"])?;
         let state: Value = serde_json::from_slice(&bytes)
             .map_err(|_| ControlError::new(CHECKPOINT_STATE_INVALID))?;
         if sha256_hex(&bytes) != string(&manifest["state_ref"], "digest")? {
             return Err(ControlError::new(CHECKPOINT_STATE_INVALID));
         }
+        if state.get("version").and_then(Value::as_u64)
+            != Some(uenv_runtime::checkpoint::CHECKPOINT_STATE_VERSION)
+        {
+            return Err(ControlError::new(
+                uenv_runtime::checkpoint::CHECKPOINT_VERSION_UNSUPPORTED,
+            ));
+        }
+        uenv_runtime::checkpoint::read_operation_log(&state, &files)?;
         Ok(Some(ResumeCandidate {
             epoch,
             manifest,
             state,
         }))
+    }
+
+    /// Import a digest-verified checkpoint into this Worker's authoritative
+    /// ledger. The complete prefix is required even when this is a fresh
+    /// Worker; no missing row may silently become a fresh operation.
+    pub fn import_resume(&self, plan: &Value) -> Result<()> {
+        let state = uenv_runtime::checkpoint::validate_resume(plan)?;
+        let manifest = &plan["checkpoint_resume"]["manifest"];
+        let episode = string(&state, "episode_id")?;
+        let epoch = string(&state, "epoch")?;
+        let files = LocalFileStore::open(&self.files_root)?;
+        let expanded = uenv_runtime::checkpoint::read_operation_log(&state, &files)?;
+        let operations = uenv_runtime::checkpoint::validate_operations(&expanded)?;
+        for reference in uenv_runtime::checkpoint::replay_artifact_references(&state)? {
+            files.open_reader(&reference)?;
+        }
+        if let Some(reference) = state.get("workspace_snapshot_ref").filter(|v| !v.is_null()) {
+            files.open_reader(reference)?;
+        }
+        for reference in state
+            .get("workspace_chunks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            files.open_reader(reference)?;
+        }
+        let mut db = self.lock()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        for operation in operations {
+            let id = string(operation, "operation_id")?;
+            let previous: Option<(String,String,String,Option<String>)> = tx.query_row(
+                "SELECT kind,request_digest,state,result FROM episode_operations WHERE episode_id=? AND epoch=? AND operation_id=?",
+                params![episode,epoch,id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+            ).optional().map_err(db_error)?;
+            if let Some((kind, digest, status, result)) = previous {
+                if kind != string(operation, "kind")?
+                    || digest != string(operation, "request_digest")?
+                    || status != "completed"
+                    || result.map(decode).transpose()?.as_ref() != operation.get("result")
+                {
+                    return Err(ControlError::new(CHECKPOINT_DIVERGED));
+                }
+            } else {
+                tx.execute("INSERT INTO episode_operations(episode_id,epoch,operation_id,kind,request_digest,state,result,updated_at_ms) VALUES(?,?,?,?,?,'completed',?,?)",
+                    params![episode,epoch,id,string(operation,"kind")?,string(operation,"request_digest")?,encode(&operation["result"])?,u64_field(manifest,"created_at_ms")?]).map_err(db_error)?;
+            }
+        }
+        // Atomic commit prevents a completed operation beyond the imported
+        // boundary. Accepted tools still block; an unknown model may be retried.
+        let mut q = tx.prepare("SELECT operation_id,kind,state FROM episode_operations WHERE episode_id=? AND epoch=?").map_err(db_error)?;
+        let rows = q
+            .query_map(params![episode, epoch], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(db_error)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        drop(q);
+        let count = u64_field(&state, "next_operation_seq")?;
+        for (id, kind, status) in rows {
+            let seq = id
+                .strip_prefix(&format!("{episode}:op:"))
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| ControlError::new(CHECKPOINT_STATE_INVALID))?;
+            if seq >= count && (status == "completed" || kind != "model") {
+                return Err(ControlError::new(CHECKPOINT_OPERATION_UNKNOWN));
+            }
+        }
+        tx.execute("INSERT OR IGNORE INTO checkpoints(episode_id,epoch,generation,manifest,created_at_ms) VALUES(?,?,?,?,?)",
+            params![episode,epoch,u64_field(manifest,"generation")?,encode(manifest)?,u64_field(manifest,"created_at_ms")?]).map_err(db_error)?;
+        tx.commit().map_err(db_error)
     }
 
     /// Operations admitted but never completed in this epoch whose effects
@@ -187,7 +330,9 @@ impl CheckpointStore {
     }
 
     /// Atomically claim one checkpoint generation for a resuming attempt.
-    /// A second claim (any attempt) is fenced out and returns false.
+    /// Reclaiming the same attempt after process recovery is idempotent.
+    /// Another attempt cannot consume that generation. The Worker admission
+    /// gate and durable dispatch claim prevent concurrent same-attempt runs.
     pub fn claim_resume(
         &self,
         episode_id: &str,
@@ -196,33 +341,61 @@ impl CheckpointStore {
         attempt_id: u64,
         now: u64,
     ) -> Result<bool> {
+        // Worker main holds the existing exclusive database ownership lock
+        // before opening this store. Only a new daemon incarnation may reclaim
+        // its durable attempt; duplicate execution in this process is fenced.
+        let mut live = self
+            .live_claims
+            .lock()
+            .map_err(|_| ControlError::new("CHECKPOINT_STORE_LOCK_POISONED"))?;
+        let key = (episode_id.to_owned(), epoch.to_owned(), generation);
+        if live.contains(&key) {
+            return Ok(false);
+        }
         let db = self.lock()?;
         let inserted = db
             .execute(
-                "INSERT OR IGNORE INTO resume_claims(episode_id,epoch,generation,attempt_id,claimed_at_ms) VALUES(?,?,?,?,?)",
+                "INSERT INTO resume_claims(episode_id,epoch,generation,attempt_id,claimed_at_ms) VALUES(?,?,?,?,?) \
+                 ON CONFLICT(episode_id,epoch,generation) DO UPDATE SET claimed_at_ms=excluded.claimed_at_ms \
+                 WHERE resume_claims.attempt_id=excluded.attempt_id",
                 params![episode_id, epoch, generation, attempt_id, now],
             )
             .map_err(db_error)?;
+        if inserted == 1 {
+            live.insert(key);
+        }
         Ok(inserted == 1)
     }
 
-    pub fn request_pause(&self, episode_id: &str, now: u64) -> Result<()> {
+    pub fn request_pause(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+        lease_id: &str,
+        now: u64,
+    ) -> Result<()> {
         let db = self.lock()?;
         db.execute(
-            "INSERT INTO pause_requests(episode_id,requested_at_ms) VALUES(?,?) \
-             ON CONFLICT(episode_id) DO NOTHING",
-            params![episode_id, now],
+            "INSERT INTO pause_requests(episode_id,requested_at_ms,attempt_id,lease_id) VALUES(?,?,?,?) \
+             ON CONFLICT(episode_id) DO UPDATE SET requested_at_ms=excluded.requested_at_ms,attempt_id=excluded.attempt_id,lease_id=excluded.lease_id \
+             WHERE pause_requests.attempt_id!=excluded.attempt_id OR pause_requests.lease_id!=excluded.lease_id",
+            params![episode_id, now, attempt_id, lease_id],
         )
         .map_err(db_error)?;
         Ok(())
     }
 
-    pub fn pause_requested(&self, episode_id: &str) -> Result<bool> {
+    pub fn pause_requested(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+        lease_id: &str,
+    ) -> Result<bool> {
         let db = self.lock()?;
         let found: Option<i64> = db
             .query_row(
-                "SELECT requested_at_ms FROM pause_requests WHERE episode_id=?",
-                params![episode_id],
+                "SELECT requested_at_ms FROM pause_requests WHERE episode_id=? AND attempt_id=? AND lease_id=?",
+                params![episode_id, attempt_id, lease_id],
                 |row| row.get(0),
             )
             .optional()
@@ -230,11 +403,11 @@ impl CheckpointStore {
         Ok(found.is_some())
     }
 
-    pub fn clear_pause(&self, episode_id: &str) -> Result<()> {
+    pub fn clear_pause(&self, episode_id: &str, attempt_id: u64) -> Result<()> {
         let db = self.lock()?;
         db.execute(
-            "DELETE FROM pause_requests WHERE episode_id=?",
-            params![episode_id],
+            "DELETE FROM pause_requests WHERE episode_id=? AND attempt_id=?",
+            params![episode_id, attempt_id],
         )
         .map_err(db_error)?;
         Ok(())
@@ -243,27 +416,29 @@ impl CheckpointStore {
     /// Remove ledger/checkpoint rows for an episode whose rollout is over.
     /// Called when a terminal result is durable; keeps the store bounded.
     pub fn forget_episode(&self, episode_id: &str) -> Result<()> {
-        let db = self.lock()?;
-        db.execute(
-            "DELETE FROM episode_operations WHERE episode_id=?",
-            params![episode_id],
-        )
-        .map_err(db_error)?;
-        db.execute(
-            "DELETE FROM checkpoints WHERE episode_id=?",
-            params![episode_id],
-        )
-        .map_err(db_error)?;
-        db.execute(
-            "DELETE FROM resume_claims WHERE episode_id=?",
-            params![episode_id],
-        )
-        .map_err(db_error)?;
-        db.execute(
-            "DELETE FROM pause_requests WHERE episode_id=?",
-            params![episode_id],
-        )
-        .map_err(db_error)?;
+        // Match claim_resume's live -> database order.
+        let mut live = self
+            .live_claims
+            .lock()
+            .map_err(|_| ControlError::new("CHECKPOINT_STORE_LOCK_POISONED"))?;
+        let mut db = self.lock()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        for table in [
+            "episode_operations",
+            "checkpoints",
+            "resume_claims",
+            "pause_requests",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE episode_id=?"),
+                params![episode_id],
+            )
+            .map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)?;
+        live.retain(|(episode, _, _)| episode != episode_id);
         Ok(())
     }
 }
@@ -309,7 +484,7 @@ impl OperationLedger for LedgerHandle {
                 Ok(OperationAdmission::Execute)
             }
             Some((stored_kind, digest, state, result)) => {
-                if digest != request_digest {
+                if digest != request_digest || stored_kind != kind {
                     return Err(ControlError::new(CHECKPOINT_DIVERGED));
                 }
                 match state.as_str() {
@@ -331,102 +506,136 @@ impl OperationLedger for LedgerHandle {
             }
         }
     }
-
-    fn complete(&mut self, operation_id: &str, result: &Value) -> Result<()> {
-        let db = self.store.lock()?;
-        let existing: Option<(String, Option<String>)> = db
-            .query_row(
-                "SELECT state,result FROM episode_operations \
-                 WHERE episode_id=? AND epoch=? AND operation_id=?",
-                params![self.episode_id, self.epoch, operation_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(db_error)?;
-        match existing {
-            Some((state, previous)) if state == "completed" => {
-                // Idempotent completion (for example a replay confirmation)
-                // must carry the identical result.
-                let previous = previous
-                    .ok_or_else(|| ControlError::new(CHECKPOINT_STATE_INVALID))
-                    .and_then(decode)?;
-                if previous == *result {
-                    Ok(())
-                } else {
-                    Err(ControlError::new(CHECKPOINT_DIVERGED))
-                }
-            }
-            Some(_) => {
-                db.execute(
-                    "UPDATE episode_operations SET state='completed',result=?,updated_at_ms=? \
-                     WHERE episode_id=? AND epoch=? AND operation_id=?",
-                    params![
-                        encode(result)?,
-                        uenv_common::ports::SystemClock.unix_time_ms(),
-                        self.episode_id,
-                        self.epoch,
-                        operation_id
-                    ],
-                )
-                .map_err(db_error)?;
-                Ok(())
-            }
-            None => Err(ControlError::new(CHECKPOINT_STATE_INVALID)),
-        }
-    }
 }
 
 struct SinkHandle {
     store: Arc<CheckpointStore>,
     episode_id: String,
     epoch: String,
+    attempt_id: u64,
+    lease_id: String,
 }
 
 impl CheckpointSink for SinkHandle {
-    fn commit_checkpoint(&mut self, state: &Value) -> Result<Value> {
-        // Object first, verified by digest; only then the manifest row.
+    fn commit_checkpoint(
+        &mut self,
+        state: &Value,
+        completed: Option<(&str, &Value)>,
+    ) -> Result<Value> {
+        if let Some((_, result)) = completed {
+            if canonical_bytes(result)?.len()
+                > uenv_runtime::checkpoint::CHECKPOINT_LOG_MAX_BYTES / 2
+            {
+                return Err(ControlError::new("CHECKPOINT_STATE_TOO_LARGE"));
+            }
+        }
+        let mut db = self.store.lock()?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        if let Some((operation_id, result)) = completed {
+            let previous: Option<(String,Option<String>)> = tx.query_row(
+                "SELECT state,result FROM episode_operations WHERE episode_id=? AND epoch=? AND operation_id=?",
+                params![self.episode_id,self.epoch,operation_id], |r| Ok((r.get(0)?,r.get(1)?)),
+            ).optional().map_err(db_error)?;
+            match previous {
+                Some((status, prior)) if status == "completed" => {
+                    if prior.map(decode).transpose()?.as_ref() != Some(result) {
+                        return Err(ControlError::new(CHECKPOINT_DIVERGED));
+                    }
+                }
+                Some(_) => {
+                    tx.execute("UPDATE episode_operations SET state='completed',result=?,updated_at_ms=? WHERE episode_id=? AND epoch=? AND operation_id=?",
+                        params![encode(result)?,uenv_common::ports::SystemClock.unix_time_ms(),self.episode_id,self.epoch,operation_id]).map_err(db_error)?;
+                }
+                None => return Err(ControlError::new(CHECKPOINT_STATE_INVALID)),
+            }
+        }
+        let count = u64_field(state, "next_operation_seq")?;
+        let stored_bytes:u64=tx.query_row("SELECT COALESCE(SUM(length(CAST(result AS BLOB))),0) FROM episode_operations WHERE episode_id=? AND epoch=?",params![self.episode_id,self.epoch],|r|r.get(0)).map_err(db_error)?;
+        if count > uenv_runtime::checkpoint::CHECKPOINT_MAX_OPERATIONS
+            || stored_bytes > uenv_runtime::checkpoint::CHECKPOINT_LOG_MAX_BYTES as u64 / 2
+        {
+            return Err(ControlError::new("CHECKPOINT_STATE_TOO_LARGE"));
+        }
+        let mut operations = Vec::new();
+        for seq in 0..count {
+            let id = format!("{}:op:{seq}", self.episode_id);
+            let row: Option<(String,String,String,Option<String>)> = tx.query_row(
+                "SELECT kind,request_digest,state,result FROM episode_operations WHERE episode_id=? AND epoch=? AND operation_id=?",
+                params![self.episode_id,self.epoch,id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+            ).optional().map_err(db_error)?;
+            let (kind, digest, status, result) =
+                row.ok_or_else(|| ControlError::new(CHECKPOINT_STATE_INVALID))?;
+            if status != "completed" {
+                return Err(ControlError::new(CHECKPOINT_OPERATION_UNKNOWN));
+            }
+            operations.push(json!({"operation_id":id,"kind":kind,"request_digest":digest,
+                "result": result.map(decode).transpose()?.ok_or_else(|| ControlError::new(CHECKPOINT_STATE_INVALID))?}));
+        }
+        let mut state = state.clone();
+        state["operations"] = json!(operations);
+        uenv_runtime::checkpoint::validate_operations(&state)?;
+        // Write and verify every referenced object before committing the
+        // database transaction. A crash here rolls the operation back to
+        // accepted and leaves only an unreachable immutable object.
         let mut files = LocalFileStore::open(&self.store.files_root)?;
-        let reference = files.put_json(state)?;
+        state["replay_artifacts"] = json!(uenv_runtime::checkpoint::operation_artifact_references(
+            &state
+        )?);
+        let operations = state.as_object_mut().unwrap().remove("operations").unwrap();
+        let log_bytes = canonical_bytes(&operations)?;
+        if log_bytes.len() > uenv_runtime::checkpoint::CHECKPOINT_LOG_MAX_BYTES {
+            return Err(ControlError::new("CHECKPOINT_STATE_TOO_LARGE"));
+        }
+        state["operation_log_ref"] = files.put_bytes(&log_bytes, "application/json")?;
+        for reference in uenv_runtime::checkpoint::replay_artifact_references(&state)? {
+            files.open_reader(&reference)?;
+        }
+        if let Some(reference) = state.get("workspace_snapshot_ref").filter(|v| !v.is_null()) {
+            files.open_reader(reference)?;
+        }
+        if canonical_bytes(&state)?.len() > uenv_runtime::checkpoint::CHECKPOINT_STATE_MAX_BYTES {
+            return Err(ControlError::new("CHECKPOINT_STATE_TOO_LARGE"));
+        }
+        let reference = files.put_json(&state)?;
         let bytes = files.read(&reference)?;
         if sha256_hex(&bytes) != string(&reference, "digest")? {
             return Err(ControlError::new(CHECKPOINT_STATE_INVALID));
         }
         let now = uenv_common::ports::SystemClock.unix_time_ms();
-        let db = self.store.lock()?;
-        let generation: u64 = db
-            .query_row(
-                "SELECT COALESCE(MAX(generation),0)+1 FROM checkpoints WHERE episode_id=? AND epoch=?",
-                params![self.episode_id, self.epoch],
-                |row| row.get(0),
-            )
-            .map_err(db_error)?;
-        let manifest = json!({
-            "checkpoint_id": format!("{}:{}:g{}", self.episode_id, self.epoch, generation),
-            "episode_id": self.episode_id,
-            "epoch": self.epoch,
-            "generation": generation,
-            "attempt_id": u64_field(state, "attempt_id")?,
-            "state_ref": reference,
-            "plan_digest": string(state, "plan_digest")?,
-            "next_operation_seq": u64_field(state, "next_operation_seq")?,
-            "created_at_ms": now,
+        let generation: u64 = tx.query_row("SELECT COALESCE(MAX(generation),0)+1 FROM checkpoints WHERE episode_id=? AND epoch=?",
+            params![self.episode_id,self.epoch], |r| r.get(0)).map_err(db_error)?;
+        let mut manifest = json!({
+            "checkpoint_id":format!("{}:{}:g{}",self.episode_id,self.epoch,generation),
+            "episode_id":self.episode_id,"epoch":self.epoch,"generation":generation,
+            "attempt_id":u64_field(&state,"attempt_id")?,"state_ref":reference,
+            "plan_digest":string(&state,"plan_digest")?,"next_operation_seq":count,"created_at_ms":now,
         });
-        db.execute(
-            "INSERT INTO checkpoints(episode_id,epoch,generation,manifest,created_at_ms) VALUES(?,?,?,?,?)",
-            params![
-                self.episode_id,
-                self.epoch,
-                generation,
-                encode(&manifest)?,
-                now
-            ],
-        )
-        .map_err(db_error)?;
+        if let Some(reference) = state.get("workspace_snapshot_ref").filter(|v| !v.is_null()) {
+            manifest["workspace_snapshot_ref"] = reference.clone();
+        }
+        tx.execute("INSERT INTO checkpoints(episode_id,epoch,generation,manifest,created_at_ms) VALUES(?,?,?,?,?)",
+            params![self.episode_id,self.epoch,generation,encode(&manifest)?,now]).map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
         Ok(manifest)
     }
 
+    fn invalidate(&mut self) -> Result<()> {
+        self.store
+            .lock()?
+            .execute(
+                "DELETE FROM checkpoints WHERE episode_id=? AND epoch=?",
+                params![self.episode_id, self.epoch],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
     fn pause_requested(&mut self) -> bool {
-        self.store.pause_requested(&self.episode_id).unwrap_or(false)
+        self.store
+            .pause_requested(&self.episode_id, self.attempt_id, &self.lease_id)
+            .unwrap_or(false)
     }
 
     fn last_manifest(&self) -> Option<Value> {

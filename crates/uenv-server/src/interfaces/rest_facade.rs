@@ -743,6 +743,7 @@ async fn interact(
     let response = crate::infrastructure::worker_client::proxy_instance(
         &endpoint,
         &forwarded,
+        &dispatch["plan"],
         &state.application.schema,
     )
     .await

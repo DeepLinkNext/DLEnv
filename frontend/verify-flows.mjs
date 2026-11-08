@@ -29,7 +29,7 @@ const React = {
       slots[i] = typeof initial === "function" ? initial() : initial;
     return [
       slots[i],
-      (v) => (slots[i] = typeof v === "function" ? v(slots[i]) : v),
+      (v) => { slots[i] = typeof v === "function" ? v(slots[i]) : v; },
     ];
   },
   useRef(initial) {
@@ -678,6 +678,10 @@ assert.equal(
   }).status,
   "cancel_requested",
 );
+assert.deepEqual(
+  JSON.parse(JSON.stringify(d.trainingStatus({...trainingDetail,job:{...trainingDetail.job,state:"STOPPED"}}))),
+  {status:"cancelled",statusLabel:"已停止"},
+);
 
 const statusFor = (id) => ({
   run_id: id,
@@ -766,6 +770,29 @@ const evalCatalog = {
 const evalItem = runList.catalogItem(evalCatalog);
 assert.ok(evalItem.outcome.includes("80 / 100"));
 assert.equal(evalItem.time, undefined, "missing history time is not invented");
+for (const [state,label] of [["pause_requested","暂停中"],["paused","已暂停"],["resuming","恢复中"]]) {
+  const item = runList.catalogItem({...evalCatalog,state,phase:state,ended:20});
+  assert.equal(item.status,state);
+  assert.equal(item.statusLabel,label);
+  assert.equal(item.progress.value,20);
+  assert.equal(d.stateNames[state],label);
+}
+const runCatalogQueries = [];
+const savedListCatalog = runApi.listCatalog;
+runApi.listCatalog = async query => {runCatalogQueries.push(query);return {items:[],total:0};};
+reset();
+tree = render(runList.RunList,{trainingEnabled:true,tokenRevision:0,revision:0});
+await settle();
+for (const state of ["pause_requested","paused","resuming"]) {
+  const select = nodes(tree,node=>node.type==="select" && node.props["aria-label"]==="执行状态")[0];
+  assert.equal(nodes(select,node=>node.type==="option" && node.props.value===state).length,1);
+  select.props.onChange({target:{value:state}});
+  tree = render(runList.RunList,{trainingEnabled:true,tokenRevision:0,revision:0});
+  await settle();
+  assert.equal(runCatalogQueries.at(-1).state,state,"state filter is sent to the authoritative catalog");
+}
+reset();
+runApi.listCatalog = savedListCatalog;
 const orphanItem = runList.catalogItem({
   ...evalCatalog,
   purpose: "training",
@@ -892,6 +919,19 @@ assert.ok(
     .length,
 );
 reset();
+tree = render(runs.RunProgressOverview, {status:{
+  ...mixedProgress,cancellation_requested:false,
+  counts:[{state:"queued",episode_count:2},{state:"resuming",episode_count:3},
+    {state:"dispatched",episode_count:4},{state:"pause_requested",episode_count:5},
+    {state:"paused",episode_count:6},{state:"completed",episode_count:1}],
+}});
+assert.equal(phaseValues(tree).排队,5);
+assert.equal(phaseValues(tree).已派发,9);
+assert.equal(phaseValues(tree).执行结束,1);
+assert.ok(progressText(tree).includes("其中恢复中 3"));
+assert.ok(progressText(tree).includes("其中暂停中 5"));
+assert.ok(progressText(tree).includes("已暂停 6 个 Episode"));
+reset();
 tree = render(runs.RunProgressOverview, {
   status: {
     ...mixedProgress,
@@ -1010,6 +1050,26 @@ assert.equal(
   text(nodes(scoreRows[4], (node) => node.type === "td")[2]),
   "未评分",
 );
+const savedRunIdentity = context.identity;
+const savedRunConfiguration = runApi.getRunConfiguration;
+context.identity = {workspace_id:"paused-run-owner"};
+runApi.getRunConfiguration = async id => ({...(await savedRunConfiguration(id)),can_cancel:true});
+for (const state of ["pause_requested","paused","resuming"]) {
+  reset();
+  runApi.getRun = async () => ({...mixedProgress,cancellation_requested:false,counts:[{state,episode_count:1}]});
+  tree = render(runs.RunDetail,{id:mixedProgress.run_id});
+  await settle();
+  tree = render(runs.RunDetail,{id:mixedProgress.run_id});
+  assert.equal(Boolean(button(tree,"取消运行").disabled),false,"unfinished paused runs can still be cancelled");
+}
+reset();
+runApi.getRunConfiguration = async id => ({...(await savedRunConfiguration(id)),can_cancel:false});
+tree = render(runs.RunDetail,{id:mixedProgress.run_id});
+await settle();
+tree = render(runs.RunDetail,{id:mixedProgress.run_id});
+assert.equal(button(tree,"取消运行").disabled,true,"resume states do not bypass Server cancellation authorization");
+context.identity = savedRunIdentity;
+runApi.getRunConfiguration = savedRunConfiguration;
 reset();
 
 effectsEnabled = false;

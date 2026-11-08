@@ -331,6 +331,31 @@ class DeploymentBoundaries(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "resource_capacity"):
                 deploy.configuration_settings(ROOT, root / "install", settings)
 
+    def test_instance_queue_budget_updates_preserve_server_migration_boundaries(self):
+        initial = {"server": yaml.safe_load((ROOT / "deploy/config/server.yaml").read_text())}
+        enabled = deepcopy(initial)
+        enabled["server"]["instance_interaction_queue_capacity"] = 8
+        resized = deepcopy(enabled)
+        resized["server"]["instance_interaction_queue_capacity"] = 16
+        for before, after in ((initial, enabled), (enabled, resized), (resized, initial)):
+            with self.subTest(before=before["server"].get("instance_interaction_queue_capacity"),
+                              after=after["server"].get("instance_interaction_queue_capacity")):
+                original = deepcopy(before)
+                self.assertEqual(deploy.configuration_changes(before, after), ["server"])
+                self.assertEqual(before, original)
+                self.assertEqual(deploy.configuration_changes(after, after), [])
+        for field, value in (("database", "state/server/another.db"), ("listen", "127.0.0.1:29900"),
+                             ("epoch", 2), ("tls", {"certificate": "different.pem", "private_key": "different.key"})):
+            changed = deepcopy(enabled)
+            changed["server"][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "require migration"):
+                deploy.configuration_changes(initial, changed)
+        worker = {"worker": yaml.safe_load((ROOT / "deploy/config/worker.yaml").read_text())}
+        changed = deepcopy(worker)
+        changed["worker"]["runtime"]["python"] = "/different/python"
+        with self.assertRaisesRegex(ValueError, "require migration"):
+            deploy.configuration_changes(worker, changed)
+
     def test_prepared_paths_cannot_escape_through_symlink_ancestors(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
@@ -784,6 +809,94 @@ class DeploymentBoundaries(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "User-modified"):
                 deploy.check_configuration(state)
 
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux deployment command")
+class RelocatedUninstallerTests(unittest.TestCase):
+    def test_rejects_external_temporary_path_resolving_into_owned_runtime(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary) / "installation"
+            runtime = home / "releases/current/runtime/python"
+            resolve = Path.resolve
+
+            def resolve_path(path, *args, **kwargs):
+                return runtime if str(path) == "/tmp" else resolve(path, *args, **kwargs)
+
+            with patch.object(deploy.sys, "executable", str(runtime / "bin/python3")), \
+                 patch.object(deploy.sys, "base_prefix", str(runtime)), \
+                 patch.object(Path, "resolve", resolve_path), \
+                 patch.object(deploy.tempfile, "mkdtemp") as create, \
+                 patch.object(deploy.shutil, "copytree") as copy:
+                with self.assertRaisesRegex(ValueError, "No safe external temporary"):
+                    deploy.relocate_uninstaller(home)
+                create.assert_not_called()
+                copy.assert_not_called()
+
+    def test_relocated_cli_has_complete_dependencies_and_cleans_temporary_runtime(self):
+        import shlex
+        import subprocess
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / "installation"
+            release = home / "releases/current"
+            runtime = release / "runtime/python"
+            (runtime / "bin").mkdir(parents=True)
+            python = runtime / "bin/python3"
+            # Keep the fixture small; execute the copied installer in a fresh
+            # interpreter without allowing source-tree imports to hide omissions.
+            python.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + ' -S "$@"\n')
+            python.chmod(0o755)
+            shutil.copytree(ROOT / "deploy", release / "deploy",
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            (release / "wheels").mkdir()
+            # Use real installed PyYAML sources as the offline wheel payload;
+            # -S above ensures the new interpreter must import this copied wheel.
+            yaml_source = Path(yaml.__file__).parent
+            with zipfile.ZipFile(release / "wheels/PyYAML-0-py3-none-any.whl", "w") as wheel:
+                for path in yaml_source.rglob("*.py"):
+                    wheel.write(path, str(Path("yaml") / path.relative_to(yaml_source)))
+            config = root / "config"
+            config.mkdir()
+            deploy.write_json(home / "deployment-state.json", {
+                "format": 1, "home": str(home), "uninstalled": True,
+                "settings": {"mode": "local", "hub_endpoint": ""},
+            })
+            handed_off = []
+            copytree = shutil.copytree
+
+            def copy_without_recursion(source, destination, *args, **kwargs):
+                # Fail before copying if TMPDIR could make relocation copy the
+                # interpreter into itself; do not exercise recursive growth.
+                self.assertFalse(Path(destination).resolve().is_relative_to(Path(source).resolve()))
+                return copytree(source, destination, *args, **kwargs)
+
+            def execute(path, argv):
+                relocated = Path(argv[4])
+                self.assertEqual(argv[5:], ["--action", "uninstall", "--prefix",
+                    str(home), "--yes", "--config-dir", str(config)])
+                self.assertFalse(relocated.is_relative_to(home))
+                environment = {key: value for key, value in os.environ.items()
+                               if key not in {"PYTHONPATH", "PYTHONHOME"}}
+                completed = subprocess.run([path, *argv[1:]], cwd=root,
+                    env=environment, capture_output=True, text=True, timeout=30)
+                handed_off.append((relocated, completed))
+
+            with patch.object(deploy.sys, "executable", str(python)), \
+                 patch.object(deploy.sys, "base_prefix", str(runtime)), \
+                 patch.object(deploy, "ROOT", release), \
+                 patch.object(deploy.tempfile, "tempdir", str(runtime)), \
+                 patch.object(deploy.shutil, "copytree", side_effect=copy_without_recursion), \
+                 patch.object(deploy.os, "chdir"), \
+                 patch.object(deploy.os, "execv", side_effect=execute):
+                deploy.relocate_uninstaller(home, config)
+            self.assertEqual(len(handed_off), 1)
+            relocated, completed = handed_off[0]
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertIn("Already uninstalled", completed.stdout)
+            self.assertFalse(relocated.exists())
+            self.assertTrue(python.exists())
 
 
 class ProbeLifecycleTests(unittest.TestCase):

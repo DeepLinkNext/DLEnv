@@ -127,6 +127,34 @@ def build_host_runtime(stage, python_archive, python_sha256, bubblewrap):
             "bubblewrap_version": version}
 
 
+def build_openhands_default(source, stage):
+    """Inspect the optional component in its resolved role dependency environment."""
+    from packaging.utils import parse_wheel_filename
+
+    source, stage = Path(source).resolve(), Path(stage).resolve()
+    # SDK[build] needs setuptools, which is a build-only platform dependency.
+    # Do not expose the platform wheelhouse to the role resolver: its Bridge
+    # gRPC version intentionally differs from OpenHands/LiteLLM's requirement.
+    setuptools = [wheel for wheel in (stage / "wheels").glob("*.whl")
+                  if parse_wheel_filename(wheel.name)[0] == "setuptools"]
+    if len(setuptools) != 1:
+        raise ValueError("OpenHands default build requires one bundled setuptools wheel")
+    env = offline_install_env()
+    with tempfile.TemporaryDirectory(prefix="uenv-role-build-") as temporary:
+        python = Path(temporary) / "venv/bin/python"
+        subprocess.run([sys.executable, "-I", "-B", "-m", "venv", str(python.parent.parent)],
+                       env=env, cwd=temporary, check=True, timeout=120)
+        subprocess.run([str(python), "-I", "-B", "-m", "pip", "install", "--no-index", "--no-compile",
+                        "--only-binary=:all:", "--find-links", str(stage / "role-wheels"),
+                        str(setuptools[0]), "uenv-sdk[build]", "uenv-worker-python", "uenv-agent-openhands"],
+                       env=env, cwd=temporary, check=True, timeout=600)
+        subprocess.run([str(python), "-I", "-B", "-c",
+                        "import sys; from uenv.sdk.package_release import build_release; "
+                        "build_release(sys.argv[1], sys.argv[2])",
+                        str(source / "packages/agents/openhands"), str(stage / "defaults/optional/openhands")],
+                       env=env, cwd=temporary, check=True, timeout=300)
+
+
 
 def build_defaults(source, stage, python_archive, python_sha256, openhands=False, bubblewrap=None):
     from uenv.sdk.package_release import build_release, package_catalog, merge_catalogs
@@ -142,8 +170,7 @@ def build_defaults(source, stage, python_archive, python_sha256, openhands=False
     indexes.append(builtin_backends(["process"]))
     merge_catalogs(*indexes)  # Verify publication conflicts during release construction.
     if openhands:
-        directory = defaults / "optional/openhands"
-        build_release(source / "packages/agents/openhands", directory)
+        build_openhands_default(source, stage)
     runtime = stage / "runtime"
     runtime.mkdir()
     bubblewrap = Path(bubblewrap or shutil.which("bwrap") or "/usr/bin/bwrap").absolute()

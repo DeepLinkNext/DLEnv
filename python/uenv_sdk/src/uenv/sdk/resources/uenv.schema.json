@@ -976,17 +976,17 @@
         "user": {
           "type": "string",
           "minLength": 1,
-          "description": "【功能：环境实例交互】经 ACL 约束的 gateway 用户"
+          "description": "【功能：环境实例交互】透传给远端 gateway 的用户；本机 Docker 不读取，UEnv 访问由认证主体与 Run 归属校验"
         },
         "project": {
           "type": "string",
           "minLength": 1,
-          "description": "【功能：环境实例交互】经 ACL 约束的 gateway 项目"
+          "description": "【功能：环境实例交互】透传给远端 provider 的项目；本机 Docker 不读取"
         },
         "credential_ref": {
           "type": "string",
           "minLength": 1,
-          "description": "【功能：环境实例交互】Worker secret 引用"
+          "description": "【功能：环境实例交互】当前契约必填的保留字段，尚未实现凭据映射；远端 gateway 令牌由 Worker 部署配置提供，勿填真实密钥"
         },
         "network_policy": {
           "type": "string",
@@ -1003,7 +1003,7 @@
         },
         "resources": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/Resources",
-          "description": "【功能：环境实例交互】远端实例资源，由 gateway provider 校验"
+          "description": "【功能：环境实例交互】实例资源上限；本机 Docker 由 Worker 执行，远端由 gateway provider 校验"
         },
         "extra_params": {
           "type": "object",
@@ -2187,7 +2187,7 @@
         },
         "state_ref": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
-          "description": "【功能：断点续跑】内容寻址的状态对象引用；恢复前必须按摘要校验完整字节"
+          "description": "【功能：断点续跑】内容寻址的v2状态对象引用；操作日志与回放所需附件由状态显式引用，恢复前按摘要校验完整字节"
         },
         "plan_digest": {
           "type": "string",
@@ -2206,7 +2206,7 @@
         },
         "workspace_snapshot_ref": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
-          "description": "【功能：断点续跑】可选的工作区快照对象引用；后端不支持快照时省略，恢复同节点工作区或按后端契约处理"
+          "description": "【功能：断点续跑】工作区快照目录清单的内容寻址引用；v2状态另列内容块引用，恢复前完整校验。实际有工作区但无法快照时禁止发布可恢复检查点"
         }
       },
       "required": [
@@ -2231,7 +2231,7 @@
           "description": "【功能：断点续跑】待恢复的已提交检查点清单"
         },
         "state": {
-          "description": "【功能：断点续跑】检查点状态对象原文（JSON）；至少包含版本、操作游标、用量、当前 observation 与轨迹确认序号，凭据禁止写入"
+          "description": "【功能：断点续跑】检查点状态对象原文（JSON）；v2包含操作日志引用、完整回放附件和工作区块引用、游标、累计用量与当前observation；状态最多1MiB，凭据禁止写入"
         }
       },
       "required": [
@@ -2268,6 +2268,14 @@
         "shadow_estimate": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/SchedulingEstimate",
           "description": "【功能：内部调度观测】静态放置期间记录的预测值；不参与本次实际装箱和执行限制"
+        },
+        "admission_mode": {
+          "type": "string",
+          "enum": [
+            "slots",
+            "resources"
+          ],
+          "description": "【功能：Worker 准入协商】Server 仅向广告 resource_admission.v1 的 Worker 指定 resources，表示已通过统一资源预留；缺省或 slots 保留 capacity 准入。必须有 scheduling_estimate；不改变执行硬限制"
         }
       },
       "required": [
@@ -5042,6 +5050,9 @@
             "queued",
             "dispatched",
             "running",
+            "pause_requested",
+            "paused",
+            "resuming",
             "cancel_requested",
             "completed",
             "failed",
@@ -5146,6 +5157,9 @@
             "queued",
             "dispatched",
             "running",
+            "pause_requested",
+            "paused",
+            "resuming",
             "cancel_requested",
             "completed",
             "failed",
@@ -5185,6 +5199,9 @@
             "queued",
             "dispatched",
             "running",
+            "pause_requested",
+            "paused",
+            "resuming",
             "ended",
             "unknown"
           ]

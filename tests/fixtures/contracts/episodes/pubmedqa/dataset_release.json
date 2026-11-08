@@ -9,14 +9,14 @@
     },
     "dataset_package": {
       "id": "datasets/pubmedqa",
-      "version": "1.0.1",
-      "digest": "sha256:e116d67d0ea77822207c9499f1b3c2fbe4297f2b076228c08164b141a58ef0ac"
+      "version": "1.0.2",
+      "digest": "sha256:8f5ca5367581ec5ff3fdba58ec9a2e9a3ad3ae4575688a448b1f7eca4215cceb"
     },
     "files": [
       {
         "uri": "fixture.json",
-        "digest": "sha256:ef719133bfbffb8730e6b15856b36fa98889c3aa32b6e865ce75da5a060d1496",
-        "size_bytes": 461,
+        "digest": "sha256:7f1516c6920b3fbe7e5a6caf5be7d23abc703ec4442c50445e234aa63007aefd",
+        "size_bytes": 590,
         "media_type": "application/json"
       }
     ],
@@ -24,7 +24,7 @@
     "artifacts": [],
     "execution_index": {
       "uri": "fixture.json",
-      "digest": "sha256:a83db81ed20b48940e07f78ad226f98b83ca1a6e217e4b6a1501a7396d77ad87",
+      "digest": "sha256:7cf38ea46c2a7edae383adb8bd11b3cf8e11c0746559f024b86e61754a49fc4b",
       "size_bytes": 222,
       "media_type": "application/json"
     }
@@ -33,8 +33,8 @@
     "samples": [
       {
         "sample_id": "demo-pubmedqa",
-        "task_digest": "sha256:ef719133bfbffb8730e6b15856b36fa98889c3aa32b6e865ce75da5a060d1496",
-        "private_digest": "sha256:6f2b5793177154e44d601128db30aa46bcd5155ffb247d447760d3d0596d37fa"
+        "task_digest": "sha256:7a55cfc65733a811a49a900e11fd3193126e55dc857af5dfff5ac192a55feb05",
+        "private_digest": "sha256:c446d08d9f1f0285512d6d42b659ba12f2c0733612c8c06c9b8dd3090380debd"
       }
     ]
   }

@@ -9,14 +9,14 @@
     },
     "dataset_package": {
       "id": "datasets/swe-smith",
-      "version": "1.0.2",
-      "digest": "sha256:3cf7980b891059e654a519f3661eb917017039df4e58c0b257894b3d91a5b928"
+      "version": "1.0.30",
+      "digest": "sha256:3be8ba15dfa69b8472fd562d5884df5128535fa3a0ff822d35d86005196cf379"
     },
     "files": [
       {
         "uri": "fixture.json",
-        "digest": "sha256:166f272bc3480090a84348349f71d69527ce8c5f64357397ce513f7bbc539c1b",
-        "size_bytes": 802,
+        "digest": "sha256:88699e8bffa4bc9ffe2e98a374e921d907502ba44e4aae9ed48e53db9d49583f",
+        "size_bytes": 1279,
         "media_type": "application/json"
       }
     ],
@@ -24,7 +24,7 @@
     "artifacts": [],
     "execution_index": {
       "uri": "fixture.json",
-      "digest": "sha256:3f2e27ae21d919c774fa6edaeda8654d7feabef77c9a7a57ce8d629b23abcca2",
+      "digest": "sha256:02489b3c30d24119020b7137ab1531156e7d0a09ea931d9adde403c4bebced77",
       "size_bytes": 341,
       "media_type": "application/json"
     }
@@ -33,11 +33,11 @@
     "samples": [
       {
         "sample_id": "demo-swe_smith",
-        "task_digest": "sha256:166f272bc3480090a84348349f71d69527ce8c5f64357397ce513f7bbc539c1b",
-        "private_digest": "sha256:8193b2c2acb621a4aed73561516c24e6d97c9c26fdf4f4cd2d8821e971186484",
+        "task_digest": "sha256:af80c1e3e66c09bcc964e273b56b030a7b906c6ed04a1236ba2b1f687b14ece0",
         "runtime": {
           "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-        }
+        },
+        "private_digest": "sha256:90c447b8ae8c76ce07a0c78c89920040043629550da58f75a1f632f791d17fbc"
       }
     ]
   }

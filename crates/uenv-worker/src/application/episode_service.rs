@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use uenv_common::ports::Clock;
 use uenv_common::ports::SystemClock;
+use uenv_common::lease::instance_deadline;
 use uenv_common::storage::LocalFileStore;
 use uenv_contracts::ContractSchema;
 use uenv_contracts::ControlError;
@@ -21,6 +22,14 @@ use uenv_runtime::env_gateway::{
 };
 use uenv_runtime::event_spool::EventSpool;
 use uenv_runtime::local_instance::{LocalDockerClient, LocalDockerConfig};
+
+#[cfg(test)]
+#[path = "instance_lifecycle_tests.rs"]
+mod instance_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "checkpoint_pause_tests.rs"]
+mod checkpoint_pause_tests;
 
 pub struct WorkerEpisodeService {
     schema: Arc<ContractSchema>,
@@ -78,13 +87,41 @@ impl WorkerEpisodeService {
         self.checkpoints.as_ref()
     }
 
-    /// Record a pause request; the running attempt observes it at its next
-    /// safe checkpoint boundary and finishes with a `paused` result.
-    pub fn request_pause(&self, episode_id: &str) -> Result<()> {
-        match &self.checkpoints {
-            Some(store) => store.request_pause(episode_id, SystemClock.unix_time_ms()),
-            None => Err(ControlError::new("CHECKPOINT_NOT_CONFIGURED")),
+    /// Fence pause to the exact accepted command. Hold the same ledger lock
+    /// as finish + checkpoint cleanup so a late delivery cannot recreate state.
+    pub fn request_pause(&self, dispatch: &Value) -> Result<()> {
+        uenv_common::validation::validate_checkpoint_execution(&dispatch["plan"])?;
+        let store = self
+            .checkpoints
+            .as_ref()
+            .ok_or_else(|| ControlError::new("CHECKPOINT_NOT_CONFIGURED"))?;
+        uenv_common::lease::verify_ownership(
+            string(&self.registration, "worker_id")?,
+            dispatch,
+            self.epoch,
+        )?;
+        let episode_id = string(&dispatch["plan"], "episode_id")?;
+        let attempt_id = u64_field(&dispatch["plan"], "attempt_id")?;
+        let ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
+        let Some(active) = ledger.unfinished()?.into_iter().find(|accepted| {
+            accepted["plan"]["episode_id"] == episode_id
+                && accepted["plan"]["attempt_id"] == attempt_id
+        }) else {
+            // Unknown, paused and completed attempts never own a pause row.
+            return Ok(());
+        };
+        if !uenv_contracts::same_json(&active, dispatch)? {
+            return Err(ControlError::new("DISPATCH_IDENTITY_CONFLICT"));
         }
+        store.request_pause(
+            episode_id,
+            attempt_id,
+            string(&dispatch["lease"], "lease_id")?,
+            SystemClock.unix_time_ms(),
+        )
     }
 
     pub fn proxy_instance(&self, request: &Value) -> Result<Value> {
@@ -115,8 +152,17 @@ impl WorkerEpisodeService {
         if state["state"] != "ready" {
             return Err(ControlError::new("INSTANCE_NOT_READY"));
         }
-        let digest = uenv_contracts::digest(&request["payload"])?;
-        if let Some(saved) = self.instance_operation(&episode_id, attempt_id, operation_id)? {
+        // Operation identity includes its semantics, not just identically shaped
+        // payload bytes. Claim under the same ledger lock as the lookup: two
+        // callers must never both observe a missing ID and execute it.
+        let digest = uenv_contracts::digest(&serde_json::json!({
+            "kind": kind, "payload": request["payload"]
+        }))?;
+        let ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
+        if let Some(saved) = ledger.instance_operation(&episode_id, attempt_id, operation_id)? {
             if saved["payload_digest"] != digest {
                 return Err(ControlError::new("INSTANCE_OPERATION_ID_CONFLICT"));
             }
@@ -129,82 +175,102 @@ impl WorkerEpisodeService {
                 "payload": saved.get("response").cloned()
             }));
         }
-        self.ledger
-            .lock()
-            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-            .record_instance_operation(
-                &episode_id,
-                attempt_id,
-                operation_id,
-                &digest,
-                "in_progress",
-                None,
-                SystemClock.unix_time_ms(),
-            )?;
-        let handle = state
-            .get("handle")
-            .filter(|value| !value.is_null())
-            .cloned()
-            .ok_or_else(|| ControlError::new("INSTANCE_HANDLE_MISSING"))?;
-        let supervisor = {
-            let mut guards = self
-                .instance_supervisors
-                .lock()
-                .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
-            if let Some(existing) = guards.get(&(episode_id.clone(), attempt_id)) {
-                existing.clone()
-            } else {
-                let parsed = InstanceHandle::from_json(&handle)?;
-                let backend = self.instance_backend_for_handle(&parsed)?;
-                let created = Arc::new(InstanceInteractionSupervisor::new(backend, parsed));
-                guards.insert((episode_id.clone(), attempt_id), created.clone());
-                created
-            }
-        };
-        let result = match kind {
-            "health" => supervisor.health(),
-            "exec" => supervisor.exec(&request["payload"]),
-            "upload" => {
-                let path = request["payload"]["target_path"]
-                    .as_str()
-                    .ok_or_else(|| ControlError::new("INSTANCE_UPLOAD_PATH_MISSING"))?;
-                let encoded = request["payload"]["content"]
-                    .as_str()
-                    .or_else(|| request["payload"]["content_b64"].as_str())
-                    .ok_or_else(|| ControlError::new("INSTANCE_UPLOAD_CONTENT_MISSING"))?;
-                let content = base64::engine::general_purpose::STANDARD
-                    .decode(encoded)
-                    .map_err(|_| ControlError::new("INSTANCE_UPLOAD_CONTENT_INVALID"))?;
-                supervisor.upload(path, &content)
-            }
-            "download" => {
-                let path = request["payload"]["source_path"]
-                    .as_str()
-                    .or_else(|| request["payload"]["path"].as_str())
-                    .ok_or_else(|| ControlError::new("INSTANCE_DOWNLOAD_PATH_MISSING"))?;
-                supervisor.download(path).map(|content| {
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(content);
-                    serde_json::json!({
-                        "content": encoded,
-                        "content_b64": encoded,
+        ledger.record_instance_operation(
+            &episode_id,
+            attempt_id,
+            operation_id,
+            &digest,
+            "in_progress",
+            None,
+            SystemClock.unix_time_ms(),
+        )?;
+        drop(ledger);
+        // Once claimed, every known failure must become a durable operation
+        // result, including validation and concurrent session closure.
+        let result = (|| {
+            let handle = state
+                .get("handle")
+                .filter(|value| !value.is_null())
+                .cloned()
+                .ok_or_else(|| ControlError::new("INSTANCE_HANDLE_MISSING"))?;
+            let supervisor = {
+                let mut guards = self
+                    .instance_supervisors
+                    .lock()
+                    .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
+                if let Some(existing) = guards.get(&(episode_id.clone(), attempt_id)) {
+                    existing.clone()
+                } else {
+                    if self
+                        .instance_state(&episode_id, attempt_id)?
+                        .is_none_or(|state| state["state"] != "ready")
+                    {
+                        return Err(ControlError::new("INSTANCE_NOT_READY"));
+                    }
+                    let parsed = InstanceHandle::from_json(&handle)?;
+                    let backend = self.instance_backend_for_handle(&parsed, &active["plan"])?;
+                    let created = Arc::new(InstanceInteractionSupervisor::new(backend, parsed));
+                    guards.insert((episode_id.clone(), attempt_id), created.clone());
+                    created
+                }
+            };
+            match kind {
+                "health" => supervisor.health(),
+                "exec" => supervisor.exec(&request["payload"]),
+                "upload" => {
+                    let path = request["payload"]["target_path"]
+                        .as_str()
+                        .ok_or_else(|| ControlError::new("INSTANCE_UPLOAD_PATH_MISSING"))?;
+                    let encoded = request["payload"]["content"]
+                        .as_str()
+                        .or_else(|| request["payload"]["content_b64"].as_str())
+                        .ok_or_else(|| ControlError::new("INSTANCE_UPLOAD_CONTENT_MISSING"))?;
+                    let content = base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .map_err(|_| ControlError::new("INSTANCE_UPLOAD_CONTENT_INVALID"))?;
+                    supervisor.upload(path, &content)
+                }
+                "download" => {
+                    let path = request["payload"]["source_path"]
+                        .as_str()
+                        .or_else(|| request["payload"]["path"].as_str())
+                        .ok_or_else(|| ControlError::new("INSTANCE_DOWNLOAD_PATH_MISSING"))?;
+                    supervisor.download(path).map(|content| {
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(content);
+                        serde_json::json!({
+                            "content": encoded,
+                            "content_b64": encoded,
+                        })
                     })
-                })
-            }
-            "download_dir" => {
-                let path = request["payload"]["path"]
-                    .as_str()
-                    .or_else(|| request["payload"]["source_dir"].as_str())
-                    .ok_or_else(|| ControlError::new("INSTANCE_DOWNLOAD_DIR_PATH_MISSING"))?;
-                supervisor.download_dir(path).map(|content| {
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(content);
-                    serde_json::json!({
-                        "content": encoded,
-                        "content_b64": encoded,
+                }
+                "download_dir" => {
+                    let path = request["payload"]["path"]
+                        .as_str()
+                        .or_else(|| request["payload"]["source_dir"].as_str())
+                        .ok_or_else(|| ControlError::new("INSTANCE_DOWNLOAD_DIR_PATH_MISSING"))?;
+                    supervisor.download_dir(path).map(|content| {
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(content);
+                        serde_json::json!({
+                            "content": encoded,
+                            "content_b64": encoded,
+                        })
                     })
-                })
+                }
+                _ => Err(ControlError::new("INSTANCE_OPERATION_KIND_INVALID")),
             }
-            _ => Err(ControlError::new("INSTANCE_OPERATION_KIND_INVALID")),
-        };
+        })();
+        let fatal = result
+            .as_ref()
+            .err()
+            .filter(|error| {
+                matches!(
+                    error.code.as_str(),
+                    "LOCAL_INSTANCE_EXEC_TIMEOUT"
+                        | "LOCAL_INSTANCE_EXEC_OUTPUT_LIMIT"
+                        | "LOCAL_INSTANCE_EXEC_UNKNOWN"
+                )
+            })
+            .cloned();
         let (state, response) = match result {
             Ok(value) => ("completed", Some(value)),
             Err(error) => (
@@ -224,6 +290,15 @@ impl WorkerEpisodeService {
                 response.as_ref(),
                 SystemClock.unix_time_ms(),
             )?;
+        if let Some(error) = fatal {
+            // Stop the actual container, including detached descendants. A
+            // concurrent close may already have persisted its terminal result.
+            match self.finish_instance(request, Some(&error)) {
+                Ok(_) => {}
+                Err(error) if error.code == "INSTANCE_ATTEMPT_NOT_ACTIVE" => {}
+                Err(error) => return Err(error),
+            }
+        }
         Ok(serde_json::json!({
             "operation_id": operation_id,
             "state": state,
@@ -232,6 +307,16 @@ impl WorkerEpisodeService {
     }
 
     pub fn close_instance(&self, request: &Value) -> Result<Value> {
+        self.finish_instance(request, None)
+    }
+
+    /// Opening failures and fatal command failures use the same lifecycle as
+    /// explicit close. Unknown resource state is retained as an orphan.
+    fn finish_instance(&self, request: &Value, failure: Option<&ControlError>) -> Result<Value> {
+        let _cleanup = self
+            .cleanup_gate
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_CLEANUP_LOCK_POISONED"))?;
         let episode_id = string(request, "episode_id")?.to_owned();
         let attempt_id = u64_field(request, "attempt_id")?;
         let lease = request
@@ -254,74 +339,92 @@ impl WorkerEpisodeService {
             .instance_supervisors
             .lock()
             .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?
-            .remove(&(episode_id.clone(), attempt_id));
-        let saved_handle = self
-            .instance_state(&episode_id, attempt_id)?
-            .and_then(|state| state.get("handle").cloned());
-        let mut remote_cleanup_state = "completed";
-        if let Some(supervisor) = supervisor {
-            if supervisor.close(3).is_err() {
-                remote_cleanup_state = "orphan_pending";
-                self.ledger
-                    .lock()
-                    .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-                    .record_instance_orphan(
-                        &episode_id,
-                        attempt_id,
-                        saved_handle.as_ref(),
-                        SystemClock.unix_time_ms(),
-                    )?;
-            }
-        } else if let Some(saved) = self.instance_state(&episode_id, attempt_id)?
-            && saved["state"] == "ready"
-        {
-            let handle = InstanceHandle::from_json(&saved["handle"])?;
-            let backend = self.instance_backend_for_handle(&handle)?;
-            if backend.close(&handle, 3).is_err() {
-                remote_cleanup_state = "orphan_pending";
-                self.ledger
-                    .lock()
-                    .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-                    .record_instance_orphan(
-                        &episode_id,
-                        attempt_id,
-                        Some(&saved["handle"]),
-                        SystemClock.unix_time_ms(),
-                    )?;
-            }
-        }
-        let now = SystemClock.unix_time_ms();
+            .get(&(episode_id.clone(), attempt_id))
+            .cloned();
+        let saved_state = self.instance_state(&episode_id, attempt_id)?;
+        let creation_not_started = saved_state.as_ref().is_none_or(|state| {
+            state
+                .pointer("/handle/creation_state")
+                .and_then(Value::as_str)
+                == Some("not_started")
+        });
+        let saved_handle = saved_state
+            .and_then(|state| state.get("handle").cloned())
+            .filter(|v| {
+                !v.is_null() && v.get("error").is_none() && v["creation_state"] != "not_started"
+            })
+            .or_else(|| supervisor.as_ref().map(|s| s.handle_json()));
         self.ledger
             .lock()
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
             .save_instance_state(
                 &episode_id,
                 attempt_id,
-                if remote_cleanup_state == "completed" {
-                    "closed"
-                } else {
-                    "unknown"
-                },
-                None,
-                now,
+                "closing",
+                saved_handle.as_ref(),
+                SystemClock.unix_time_ms(),
             )?;
-        let result = serde_json::json!({
-            "run_id": dispatch["plan"]["run_id"],
-            "episode_id": episode_id,
-            "attempt_id": attempt_id,
-            "execution_kind": "instance_interaction",
-            "execution_status": "completed",
-            "final_answer": [],
-            "termination_reason": "environment_terminal",
-            "started_at_ms": now,
+        let (cleaned, sample) = if let Some(supervisor) = supervisor {
+            let cleaned = supervisor.close(3).is_ok();
+            (cleaned, supervisor.resource_sample())
+        } else if let Some(saved) = &saved_handle {
+            let handle = InstanceHandle::from_json(saved)?;
+            let backend = self.instance_backend_for_handle(&handle, &dispatch["plan"])?;
+            let cleaned = backend.close(&handle, 3).is_ok();
+            (cleaned, backend.resource_sample(&handle))
+        } else {
+            // Local open persists its deterministic handle before side effects.
+            // A legacy gateway transport failure cannot prove non-creation.
+            (creation_not_started, None)
+        };
+        let now = SystemClock.unix_time_ms();
+        let mut result = serde_json::json!({
+            "run_id": dispatch["plan"]["run_id"], "episode_id": episode_id,
+            "attempt_id": attempt_id, "execution_kind": "instance_interaction",
+            "execution_status": failure.map(|error| uenv_runtime::supervisor::execution_status_for(&error.code)).unwrap_or("completed"),
+            "final_answer": [], "termination_reason": if failure.is_some() { "environment_truncated" } else { "environment_terminal" },
             "finished_at_ms": now,
-            "usage": {"generation_count": 0, "tool_call_count": 0, "output_token_count": 0},
-            "cleanup_status": if remote_cleanup_state == "completed" { "completed" } else { "pending" }
+            "usage": {"generation_count":0,"tool_call_count":0,"output_token_count":0},
+            "cleanup_status": if cleaned { "completed" } else { "pending" }
         });
-        self.ledger
+        if let Some(sample) = sample {
+            result["resource_sample"] = sample;
+        }
+        if let Some(error) = failure {
+            result["error"] = serde_json::json!({"code":error.code,"phase":"environment","message":error.code,"retryable":false});
+        }
+        let mut ledger = self
+            .ledger
             .lock()
-            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-            .finish(&result, &self.schema)?;
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
+        if !cleaned {
+            ledger.record_instance_orphan(&episode_id, attempt_id, saved_handle.as_ref(), now)?;
+        }
+        let error_handle = failure.map(|error| serde_json::json!({"error":error.code}));
+        ledger.save_instance_state(
+            &episode_id,
+            attempt_id,
+            if !cleaned {
+                "unknown"
+            } else if failure.is_some() {
+                "error"
+            } else {
+                "closed"
+            },
+            if !cleaned {
+                saved_handle.as_ref()
+            } else {
+                error_handle.as_ref()
+            },
+            now,
+        )?;
+        ledger.finish(&result, &self.schema)?;
+        self.after_finish(&result);
+        drop(ledger);
+        self.instance_supervisors
+            .lock()
+            .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?
+            .remove(&(episode_id, attempt_id));
         Ok(result)
     }
 
@@ -394,7 +497,7 @@ impl WorkerEpisodeService {
                 &episode_id,
                 attempt_id,
                 "pending",
-                None,
+                Some(&serde_json::json!({"creation_state":"not_started"})),
                 SystemClock.unix_time_ms(),
             )?;
             drop(ledger);
@@ -406,51 +509,13 @@ impl WorkerEpisodeService {
                     return Ok(None);
                 }
                 Err(error) => {
-                    // Open never created a session. Leaving the claim open for a
-                    // later CloseInstance wedges Worker capacity until deadline
-                    // whenever the client abandons a permanent prepare failure
-                    // (e.g. LOCAL_INSTANCE_IMAGE_PULL_FAILED). Finish as failed
-                    // with completed cleanup so Server releases the reservation;
-                    // InstanceState(error) is still reported before the result.
-                    let now = SystemClock.unix_time_ms();
-                    let error_code = error.code.clone();
-                    let result = serde_json::json!({
-                        "run_id": plan["run_id"],
-                        "episode_id": episode_id,
-                        "attempt_id": attempt_id,
-                        "execution_kind": "instance_interaction",
-                        "execution_status": "failed",
-                        "final_answer": [],
-                        "termination_reason": "environment_truncated",
-                        "cleanup_status": "completed",
-                        "finished_at_ms": now,
-                        "usage": {
-                            "generation_count": 0,
-                            "tool_call_count": 0,
-                            "output_token_count": 0
-                        },
-                        "error": {
-                            "code": error_code,
-                            "phase": "prepare",
-                            "message": error_code,
-                            "retryable": false
-                        }
-                    });
-                    let mut ledger = self
-                        .ledger
-                        .lock()
-                        .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
-                    ledger.save_instance_state(
-                        &episode_id,
-                        attempt_id,
-                        "error",
-                        Some(&serde_json::json!({"error": error_code})),
-                        now,
-                    )?;
-                    ledger.finish(&result, schema)?;
-                    drop(ledger);
-                    self.after_finish(&result);
-                    return Ok(Some(result));
+                    let request = serde_json::json!({"episode_id":episode_id,"attempt_id":attempt_id,"lease":dispatch["lease"]});
+                    return match self.finish_instance(&request, Some(&error)) {
+                        Ok(result) => Ok(Some(result)),
+                        // An explicit close can settle an opening attempt first.
+                        Err(error) if error.code == "INSTANCE_ATTEMPT_NOT_ACTIVE" => Ok(None),
+                        Err(error) => Err(error),
+                    };
                 }
             }
         }
@@ -485,11 +550,16 @@ impl WorkerEpisodeService {
                     SystemClock.unix_time_ms(),
                 )?;
         }
-        self.ledger
-            .lock()
-            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-            .finish(&result, schema)?;
-        self.after_finish(&result);
+        {
+            let mut ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
+            ledger.finish(&result, schema)?;
+            // Report readers and a subsequent claim cannot pass this boundary
+            // before the prior attempt's checkpoint bookkeeping finishes.
+            self.after_finish(&result);
+        }
         Ok(Some(result))
     }
 
@@ -502,9 +572,19 @@ impl WorkerEpisodeService {
         };
         let episode_id = result["episode_id"].as_str().unwrap_or_default();
         if result["execution_status"] == "paused" {
-            let _ = store.clear_pause(episode_id);
+            if let Err(error) =
+                store.clear_pause(episode_id, result["attempt_id"].as_u64().unwrap_or(0))
+            {
+                eprintln!(
+                    "Checkpoint cleanup deferred until result acknowledgement: {episode_id}: {error}"
+                );
+            }
         } else {
-            let _ = store.forget_episode(episode_id);
+            if let Err(error) = store.forget_episode(episode_id) {
+                eprintln!(
+                    "Checkpoint cleanup deferred until result acknowledgement: {episode_id}: {error}"
+                );
+            }
         }
     }
 
@@ -547,71 +627,201 @@ impl WorkerEpisodeService {
                 cleanup,
             )?,
         };
-        self.ledger
-            .lock()
-            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-            .finish(&result, schema)?;
-        self.after_finish(&result);
+        {
+            let mut ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
+            ledger.finish(&result, schema)?;
+            // Report readers and a subsequent claim cannot pass this boundary
+            // before the prior attempt's checkpoint bookkeeping finishes.
+            self.after_finish(&result);
+        }
         Ok(Some(result))
     }
 
     fn open_instance(&self, plan: &Value) -> Result<()> {
-        let timeout = u64_field(&plan["instance"], "session_timeout_ms")?;
+        let timeout = instance_deadline(plan)?.saturating_sub(SystemClock.unix_time_ms());
+        if timeout == 0 {
+            return Err(ControlError::new("LOCAL_INSTANCE_READY_TIMEOUT"));
+        }
         let budget = Duration::from_millis(timeout);
-        let (handle, backend) = match instance_provider_mode() {
+        let episode_id = string(plan, "episode_id")?.to_owned();
+        let attempt_id = u64_field(plan, "attempt_id")?;
+        let handle = match instance_provider_mode() {
             InstanceProviderMode::Local => {
                 let config = self
                     .local_docker
                     .clone()
                     .ok_or_else(|| ControlError::new("LOCAL_INSTANCE_DOCKER_NOT_CONFIGURED"))?;
-                let client = LocalDockerClient::new(config);
-                let handle = client.open(&plan["instance"], budget)?;
-                let backend: Arc<dyn InstanceSessionBackend> = Arc::new(client);
-                (handle, backend)
+                let client = Arc::new(LocalDockerClient::new(config, plan.clone()));
+                let pending = client.pending_handle()?;
+                let opening = self
+                    .cleanup_gate
+                    .lock()
+                    .map_err(|_| ControlError::new("WORKER_CLEANUP_LOCK_POISONED"))?;
+                if self.is_attempt_cancelled(&episode_id, attempt_id)?
+                    || !self
+                        .ledger
+                        .lock()
+                        .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+                        .unfinished()?
+                        .iter()
+                        .any(|dispatch| {
+                            dispatch["plan"]["episode_id"] == episode_id
+                                && dispatch["plan"]["attempt_id"] == attempt_id
+                        })
+                {
+                    return Err(ControlError::new("EPISODE_CANCELLED"));
+                }
+                // The identity is durable before image preparation or Docker
+                // requests. Recovery can always reconcile the original attempt.
+                self.ledger
+                    .lock()
+                    .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+                    .save_instance_state(
+                        &episode_id,
+                        attempt_id,
+                        "pending",
+                        Some(&pending.to_json()),
+                        SystemClock.unix_time_ms(),
+                    )?;
+                self.instance_supervisors
+                    .lock()
+                    .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?
+                    .insert(
+                        (episode_id.clone(), attempt_id),
+                        Arc::new(InstanceInteractionSupervisor::new(client.clone(), pending)),
+                    );
+                drop(opening);
+                client.open(&plan["instance"], budget)?
             }
             InstanceProviderMode::EnvGateway => {
                 let control_url = std::env::var("UENV_ENV_GATEWAY_URL")
                     .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
                 let token = std::env::var("UENV_ENV_GATEWAY_TOKEN").unwrap_or_default();
-                let client = EnvGatewayClient::new(&control_url, token, Duration::from_secs(30))?;
-                let handle = client.open(&plan["instance"], budget)?;
-                let backend: Arc<dyn InstanceSessionBackend> = Arc::new(client);
-                (handle, backend)
+                let client = Arc::new(EnvGatewayClient::new(
+                    &control_url,
+                    token,
+                    Duration::from_secs(30),
+                )?);
+                self.open_gateway_instance(plan, client, budget)?
             }
         };
-        let episode_id = string(plan, "episode_id")?.to_owned();
-        let attempt_id = u64_field(plan, "attempt_id")?;
-        self.ledger
+        let _opening = self
+            .cleanup_gate
             .lock()
-            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-            .save_instance_state(
-                &episode_id,
+            .map_err(|_| ControlError::new("WORKER_CLEANUP_LOCK_POISONED"))?;
+        let ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
+        if !ledger.unfinished()?.iter().any(|dispatch| {
+            dispatch["plan"]["episode_id"] == episode_id
+                && dispatch["plan"]["attempt_id"] == attempt_id
+        }) {
+            return Err(ControlError::new("EPISODE_CANCELLED"));
+        }
+        ledger.save_instance_state(
+            &episode_id,
+            attempt_id,
+            "ready",
+            Some(&handle.to_json()),
+            SystemClock.unix_time_ms(),
+        )?;
+        Ok(())
+    }
+
+    fn open_gateway_instance(
+        &self,
+        plan: &Value,
+        client: Arc<EnvGatewayClient>,
+        budget: Duration,
+    ) -> Result<InstanceHandle> {
+        let episode_id = string(plan, "episode_id")?;
+        let attempt_id = u64_field(plan, "attempt_id")?;
+        let started = std::time::Instant::now();
+        // The provider cannot supply an identity before POST returns. Keep this
+        // short creation transaction in the existing cleanup domain so cancel
+        // cannot finish between remote creation and durable handle publication.
+        // It may delay other cleanup by the configured HTTP timeout (30s in
+        // production); readiness polling below holds no cleanup or ledger lock.
+        let opening = self
+            .cleanup_gate
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_CLEANUP_LOCK_POISONED"))?;
+        {
+            let ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
+            if ledger.is_attempt_cancelled(episode_id, attempt_id)?
+                || !ledger.unfinished()?.iter().any(|dispatch| {
+                    dispatch["plan"]["episode_id"] == episode_id
+                        && dispatch["plan"]["attempt_id"] == attempt_id
+                })
+            {
+                return Err(ControlError::new("EPISODE_CANCELLED"));
+            }
+            ledger.save_instance_state(
+                episode_id,
                 attempt_id,
-                "ready",
-                Some(&handle.to_json()),
+                "pending",
+                None,
                 SystemClock.unix_time_ms(),
             )?;
+        }
+        let handle = client.create(&plan["instance"])?;
         self.instance_supervisors
             .lock()
             .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?
             .insert(
-                (episode_id, attempt_id),
-                Arc::new(InstanceInteractionSupervisor::new(backend, handle)),
+                (episode_id.to_owned(), attempt_id),
+                Arc::new(InstanceInteractionSupervisor::new(
+                    client.clone(),
+                    handle.clone(),
+                )),
             );
-        Ok(())
+        self.ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+            .save_instance_state(
+                episode_id,
+                attempt_id,
+                "pending",
+                Some(&handle.to_json()),
+                SystemClock.unix_time_ms(),
+            )?;
+        drop(opening);
+        client.wait_ready(&handle, budget.saturating_sub(started.elapsed()), || {
+            if self.is_attempt_cancelled(episode_id, attempt_id)?
+                || self
+                    .instance_state(episode_id, attempt_id)?
+                    .is_none_or(|state| state["state"] != "pending")
+            {
+                Err(ControlError::new("EPISODE_CANCELLED"))
+            } else {
+                Ok(())
+            }
+        })?;
+        Ok(handle)
     }
 
     fn instance_backend_for_handle(
         &self,
         handle: &InstanceHandle,
+        plan: &Value,
     ) -> Result<Arc<dyn InstanceSessionBackend>> {
         let local = handle.container_id.is_some() || handle.url.starts_with("docker://");
-        if local || instance_provider_mode() == InstanceProviderMode::Local {
+        // Recovery follows the persisted resource owner. A deployment default
+        // only selects new instances and cannot turn an existing HTTP handle
+        // into a Docker container.
+        if local {
             let config = self
                 .local_docker
                 .clone()
                 .ok_or_else(|| ControlError::new("LOCAL_INSTANCE_DOCKER_NOT_CONFIGURED"))?;
-            return Ok(Arc::new(LocalDockerClient::new(config)));
+            return Ok(Arc::new(LocalDockerClient::new(config, plan.clone())));
         }
         let control_url = std::env::var("UENV_ENV_GATEWAY_URL")
             .map_err(|_| ControlError::new("ENV_GATEWAY_NOT_CONFIGURED"))?;
@@ -622,8 +832,11 @@ impl WorkerEpisodeService {
             Duration::from_secs(30),
         )?))
     }
-    pub fn abort_unclaimed(&self, dispatch: &Value) -> Result<bool> {
-        self.ledger
+    /// Abort exactly the authenticated assignment. Unclaimed work and instance
+    /// sessions finish here; an Agent runner still owns its asynchronous result.
+    pub fn abort_dispatch(&self, dispatch: &Value) -> Result<bool> {
+        let unclaimed = self
+            .ledger
             .lock()
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
             .abort_unclaimed(
@@ -632,7 +845,28 @@ impl WorkerEpisodeService {
                 string(&self.registration, "worker_id")?,
                 self.epoch,
                 SystemClock.unix_time_ms(),
-            )
+            )?;
+        if unclaimed {
+            return Ok(true);
+        }
+        if dispatch["plan"]["execution_kind"] != "instance_interaction" {
+            return Ok(false);
+        }
+        // The ledger has validated the complete dispatch and recorded an
+        // attempt-scoped cancellation before cleanup can race instance opening.
+        // Do not use request_cancel(id): a late command must not cancel a later
+        // attempt of this episode.
+        let request = serde_json::json!({
+            "episode_id": dispatch["plan"]["episode_id"],
+            "attempt_id": dispatch["plan"]["attempt_id"],
+            "lease": dispatch["lease"],
+        });
+        match self.finish_instance(&request, Some(&ControlError::new("EPISODE_CANCELLED"))) {
+            Ok(_) => Ok(true),
+            // Duplicate AbortDispatch, close or expiry may have settled it.
+            Err(error) if error.code == "INSTANCE_ATTEMPT_NOT_ACTIVE" => Ok(true),
+            Err(error) => Err(error),
+        }
     }
     pub fn has_pending_cleanup(&self) -> Result<bool> {
         Ok(!self
@@ -656,7 +890,7 @@ impl WorkerEpisodeService {
             let episode_id = string(&dispatch["plan"], "episode_id")?;
             let attempt_id = u64_field(&dispatch["plan"], "attempt_id")?;
             let remote = InstanceHandle::from_json(&handle)?;
-            let backend = self.instance_backend_for_handle(&remote)?;
+            let backend = self.instance_backend_for_handle(&remote, &dispatch["plan"])?;
             if backend.close(&remote, 1).is_ok() {
                 self.ledger
                     .lock()
@@ -727,12 +961,37 @@ impl WorkerEpisodeService {
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
             .pending_reports()
     }
-    /// The caller invokes this only after the matching report RPC succeeded.
+    /// Confirm paused and terminal reports only after their RPC succeeded.
+    /// Retry checkpoint cleanup before clearing the outbox, preserving any
+    /// already admitted successor attempt under the same ledger lock.
     pub fn acknowledge(&self, report: &Value) -> Result<()> {
-        self.ledger
-            .lock()
-            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-            .acknowledge(report)?;
+        {
+            let mut ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
+            ledger.validate_acknowledgement(report)?;
+            {
+                let episode_id = string(&report["result"], "episode_id")?;
+                // execute() persists claim under this same lock before it
+                // invokes ManagedExecutor/import_resume. A resume which won
+                // that race owns this prefix until its own finish; otherwise
+                // a later claim imports the portable state after this cleanup.
+                if !ledger
+                    .unfinished()?
+                    .iter()
+                    .any(|dispatch| dispatch["plan"]["episode_id"] == episode_id)
+                {
+                    if let Some(store) = &self.checkpoints {
+                        store.forget_episode(episode_id)?;
+                    }
+                }
+            }
+            // The Server already accepted the report after all portable
+            // files uploaded. Keep the outbox unacked if checkpoint cleanup
+            // fails so the existing reporting retry can finish this operation.
+            ledger.acknowledge(report)?;
+        }
         let _guard = self
             .cleanup_gate
             .lock()
@@ -816,10 +1075,74 @@ impl WorkerEpisodeService {
         &self.registration
     }
     pub fn request_cancel(&self, id: &str) -> Result<()> {
-        self.ledger
+        let instances = {
+            let mut ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
+            ledger.request_cancel(id)?;
+            ledger
+                .unfinished()?
+                .into_iter()
+                .filter(|dispatch| {
+                    dispatch["plan"]["episode_id"] == id
+                        && dispatch["plan"]["execution_kind"] == "instance_interaction"
+                })
+                .collect::<Vec<_>>()
+        };
+        for dispatch in instances {
+            let request = serde_json::json!({"episode_id":id,"attempt_id":dispatch["plan"]["attempt_id"],"lease":dispatch["lease"]});
+            match self.finish_instance(&request, Some(&ControlError::new("EPISODE_CANCELLED"))) {
+                Ok(_) => {}
+                Err(error) if error.code == "INSTANCE_ATTEMPT_NOT_ACTIVE" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Called by the existing Worker maintenance/report loop. Idle interactive
+    /// sessions still consume their absolute task/TTL budget.
+    pub fn expire_instances(&self, now: u64) -> Result<()> {
+        let dispatches = self
+            .ledger
             .lock()
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-            .request_cancel(id)
+            .unfinished()?;
+        for dispatch in dispatches {
+            let plan = &dispatch["plan"];
+            if plan["execution_kind"] != "instance_interaction" {
+                continue;
+            }
+            if now < instance_deadline(plan)? {
+                continue;
+            }
+            let request = serde_json::json!({"episode_id":plan["episode_id"],"attempt_id":plan["attempt_id"],"lease":dispatch["lease"]});
+            match self.finish_instance(
+                &request,
+                Some(&ControlError::new("INSTANCE_SESSION_TIMEOUT")),
+            ) {
+                Ok(_) => {}
+                Err(error) if error.code == "INSTANCE_ATTEMPT_NOT_ACTIVE" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+    pub fn cancel_instances(&self) -> Result<()> {
+        let ids = self
+            .ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+            .unfinished()?
+            .into_iter()
+            .filter(|dispatch| dispatch["plan"]["execution_kind"] == "instance_interaction")
+            .filter_map(|dispatch| dispatch["plan"]["episode_id"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.request_cancel(&id)?;
+        }
+        Ok(())
     }
     pub fn is_attempt_cancelled(&self, id: &str, attempt: u64) -> Result<bool> {
         self.ledger

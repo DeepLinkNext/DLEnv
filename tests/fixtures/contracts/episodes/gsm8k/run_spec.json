@@ -3,7 +3,7 @@
   "purpose": "evaluation",
   "dataset_package": {
     "id": "datasets/gsm8k",
-    "version": "1.0.4"
+    "version": "1.0.8"
   },
   "scoring": {
     "enabled": true

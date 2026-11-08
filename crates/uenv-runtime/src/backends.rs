@@ -9,6 +9,7 @@ use crate::process::run;
 use serde_json::Value;
 use serde_json::json;
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -19,6 +20,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 use uenv_contracts::u64_field;
+
+mod instance;
+mod probe;
 
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 
@@ -89,6 +93,43 @@ fn pids_subtree_limit_hit(group: &Path) -> Option<bool> {
         }
     }
     complete.then_some(hit)
+}
+
+fn checkpoint_process_tree(group: &Path) -> Result<std::collections::BTreeMap<u32, u64>> {
+    let unsupported = || ControlError::new("WORKSPACE_SNAPSHOT_UNSUPPORTED");
+    let mut result = std::collections::BTreeMap::new();
+    let mut stack = vec![group.to_path_buf()];
+    let mut visited = 0;
+    while let Some(path) = stack.pop() {
+        visited += 1;
+        if visited > 256 {
+            return Err(unsupported());
+        }
+        let pids = fs::read_to_string(path.join("cgroup.procs")).map_err(|_| unsupported())?;
+        for text in pids.split_whitespace() {
+            let pid: u32 = text.parse().map_err(|_| unsupported())?;
+            let stat =
+                fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|_| unsupported())?;
+            let (_, fields) = stat.rsplit_once(") ").ok_or_else(unsupported)?;
+            let started: u64 = fields
+                .split_whitespace()
+                .nth(19)
+                .ok_or_else(unsupported)?
+                .parse()
+                .map_err(|_| unsupported())?;
+            result.insert(pid, started);
+            if result.len() > 4096 {
+                return Err(unsupported());
+            }
+        }
+        for entry in fs::read_dir(path).map_err(|_| unsupported())? {
+            let entry = entry.map_err(|_| unsupported())?;
+            if entry.file_type().map_err(|_| unsupported())?.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn read_cgroup_resource_sample(group: &Path) -> Option<Value> {
@@ -267,6 +308,7 @@ pub struct HostIsolation {
 }
 
 /// Platform deployment inputs, never extra user fields in RunSpec.
+#[derive(Clone)]
 pub enum Engine {
     Process {
         profile_id: String,
@@ -309,6 +351,7 @@ pub struct LinuxBackend {
     workspace_disk_boundary: Option<(u64, u64)>,
     final_resource_sample: Option<Value>,
     scoring_disk_boundary: Option<(u64, u64)>,
+    checkpoint_processes: Option<std::collections::BTreeMap<u32, u64>>,
 }
 
 pub(crate) fn validate_image_platform(bytes: &[u8], architecture: &str) -> Result<()> {
@@ -342,6 +385,16 @@ fn checked(cmd: &mut Command, timeout_ms: u64) -> Result<CommandOutput> {
 }
 
 impl LinuxBackend {
+    /// Capture trusted role processes before prepare/reset/tool code executes.
+    /// The frozen checkpoint boundary must contain exactly these process
+    /// identities. Detached tool descendants are still in the task cgroup.
+    pub fn capture_checkpoint_processes(&mut self) {
+        self.checkpoint_processes = self
+            .cgroup
+            .as_ref()
+            .and_then(|group| checkpoint_process_tree(group).ok());
+    }
+
     // Full task networking deliberately uses the Worker's network namespace.
     // No proxy, domain/port filter or host firewall mutation is involved.
     fn enable_process_network(cmd: &mut Command, rootfs: &Path) -> Result<()> {
@@ -450,35 +503,9 @@ impl LinuxBackend {
         fs::create_dir(group.join("roles")).map_err(io_error)?;
         Ok(())
     }
+    /// Ad-hoc sessions use the same durable probe ownership as Worker probes.
     pub fn new(engine: Engine, session_parent: &Path) -> Result<Self> {
-        let parent = session_parent.canonicalize().map_err(io_error)?;
-        let session_id = format!(
-            "uenv-{}-{}",
-            std::process::id(),
-            SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let root = parent.join(&session_id);
-        fs::create_dir(&root).map_err(io_error)?; // Never adopt an existing directory.
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
-        Ok(Self {
-            engine,
-            root,
-            session_id,
-            scoring_generation: 0,
-            scoring_bindings: vec![],
-            cgroup: None,
-            mounted: vec![],
-            resources: None,
-            image: None,
-            frozen: false,
-            companion_name: None,
-            internet_access: false,
-            scoring_internet_access: false,
-            prepared_images: vec![],
-            workspace_disk_boundary: None,
-            final_resource_sample: None,
-            scoring_disk_boundary: None,
-        })
+        Self::for_probe(engine, session_parent)
     }
 
     /// Resource names derive from the admitted plan, including attempt_id.
@@ -496,12 +523,26 @@ impl LinuxBackend {
         let parent = parent.canonicalize().map_err(io_error)?;
         let session_id = Self::attempt_name(plan, &parent)?;
         let owner = Self::owner(&engine, plan)?;
+        Self::owned_session(engine, &parent, session_id, &owner, scoring_internet_access)
+    }
+
+    fn owned_session(
+        engine: Engine,
+        parent: &Path,
+        session_id: String,
+        owner: &Value,
+        scoring_internet_access: bool,
+    ) -> Result<Self> {
         let root = parent.join(&session_id);
-        fs::create_dir(&root).map_err(io_error)?;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+        // Set the private mode atomically with mkdir: a crash before writing
+        // ownership must never strand an otherwise empty mode-0755 directory.
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(io_error)?;
         uenv_common::storage::write_immutable(
             &root.join("owner.json"),
-            &uenv_contracts::canonical_bytes(&owner)?,
+            &uenv_contracts::canonical_bytes(owner)?,
         )?;
         fs::File::open(&parent)
             .and_then(|f| f.sync_all())
@@ -524,17 +565,28 @@ impl LinuxBackend {
             workspace_disk_boundary: None,
             final_resource_sample: None,
             scoring_disk_boundary: None,
+            checkpoint_processes: None,
         })
     }
 
     fn attempt_name(plan: &Value, parent: &Path) -> Result<String> {
+        let mut identity = plan.clone();
+        if let Some(object) = identity.as_object_mut() {
+            object.remove("checkpoint_resume");
+        }
         Ok(format!(
             "uenv-{}",
-            uenv_contracts::digest(&json!([parent, plan]))?.trim_start_matches("sha256:")
+            uenv_contracts::digest(&json!([parent, identity]))?.trim_start_matches("sha256:")
         ))
     }
 
     fn owner(engine: &Engine, plan: &Value) -> Result<Value> {
+        let mut owner = Self::driver_owner(engine)?;
+        owner["plan_digest"] = plan["plan_digest"].clone();
+        Ok(owner)
+    }
+
+    fn driver_owner(engine: &Engine) -> Result<Value> {
         let parent = Self::host_isolation(engine).1;
         let driver = match engine {
             Engine::Process {
@@ -557,7 +609,7 @@ impl LinuxBackend {
                 isolation,
             } => json!({"kind":"podman","executable":executable,"bubblewrap":isolation.bubblewrap}),
         };
-        Ok(json!({"plan_digest":plan["plan_digest"], "driver":driver,
+        Ok(json!({"driver":driver,
             "cgroup_parent":parent.canonicalize().map_err(io_error)?}))
     }
 
@@ -647,6 +699,15 @@ impl LinuxBackend {
         if actual != expected && !old_process_owner {
             return Err(ControlError::new("RESOURCE_OWNER_MISMATCH"));
         }
+        Self::recover_owned_session(engine, root, session_id, group)
+    }
+
+    fn recover_owned_session(
+        engine: Engine,
+        root: PathBuf,
+        session_id: String,
+        group: PathBuf,
+    ) -> Result<()> {
         let all = mounts_below(&root)?;
         let mut mounted = Vec::new();
         for name in ["workspace", "candidate", "scoring"] {
@@ -676,6 +737,7 @@ impl LinuxBackend {
             workspace_disk_boundary: None,
             final_resource_sample: None,
             scoring_disk_boundary: None,
+            checkpoint_processes: None,
         };
         backend.close()
     }
@@ -862,13 +924,30 @@ impl LinuxBackend {
     }
 
     fn create_container(&self, name: &str, cmd: &mut Command, timeout_ms: u64) -> Result<()> {
+        self.create_container_checked(name, cmd, timeout_ms, || Ok(()))
+    }
+
+    fn create_container_checked(
+        &self,
+        name: &str,
+        cmd: &mut Command,
+        timeout_ms: u64,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
         // Creation and starting are separate requests. If creation times out,
         // no later daemon completion can start task code.
         uenv_common::storage::write_immutable(
             &self.root.join(format!("create-{name}.pending")),
             name.as_bytes(),
         )?;
-        let created = match checked(cmd, timeout_ms) {
+        let created = match crate::process::run_checked(cmd, timeout_ms, OUTPUT_LIMIT, check)
+            .and_then(|output| {
+                if output.exit_code == 0 {
+                    Ok(output)
+                } else {
+                    Err(ControlError::new("BACKEND_COMMAND_FAILED"))
+                }
+            }) {
             Ok(created) => created,
             Err(error) => {
                 // spawn() failed before any engine executable ran. Unlike an
@@ -958,7 +1037,7 @@ impl LinuxBackend {
             else {
                 continue;
             };
-            let allowed = ["agent", "environment", "companion"]
+            let allowed = ["agent", "environment", "companion", "instance"]
                 .iter()
                 .any(|role| name == format!("{}-{role}", self.session_id))
                 || ["command", "sandbox"].iter().any(|role| {
@@ -1233,51 +1312,12 @@ impl LinuxBackend {
     }
 
     fn owned_container_id(&self, name: &str, timeout_ms: u64) -> Result<Option<String>> {
-        let started = Instant::now();
-        let remaining = || {
-            let left = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
-            if left == 0 {
-                Err(ControlError::new("PROCESS_TIMEOUT"))
-            } else {
-                Ok(left)
-            }
-        };
-        let listed = checked(
-            self.engine_command()?.args([
-                "container",
-                "ls",
-                "-aq",
-                "--no-trunc",
-                "--filter",
-                &format!("name=^/{name}$"),
-            ]),
-            remaining()?.min(30_000),
-        )?;
-        let id = std::str::from_utf8(&listed.stdout)
-            .map_err(|_| ControlError::new("CONTAINER_ID_INVALID"))?
-            .trim();
-        if id.is_empty() {
-            return Ok(None);
-        }
-        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(ControlError::new("CONTAINER_ID_INVALID"));
-        }
-        let inspected = checked(
-            self.engine_command()?.args([
-                "container",
-                "inspect",
-                id,
-                "--format",
-                "{{json .Config.Labels}}",
-            ]),
-            remaining()?.min(30_000),
-        )?;
-        let labels: Value = serde_json::from_slice(&inspected.stdout)
-            .map_err(|_| ControlError::new("CONTAINER_OWNER_INVALID"))?;
-        if labels["uenv.session_digest"].as_str() != Some(self.container_owner()?.as_str()) {
-            return Err(ControlError::new("CONTAINER_OWNER_MISMATCH"));
-        }
-        Ok(Some(id.to_owned()))
+        self.engine.owned_container_id(
+            name,
+            "uenv.session_digest",
+            &self.container_owner()?,
+            timeout_ms,
+        )
     }
 
     fn stop_owned_container(&self, name: &str, timeout_ms: u64) -> Result<()> {
@@ -1334,53 +1374,12 @@ impl LinuxBackend {
     }
 
     fn remove_owned_container(&self, name: &str, timeout_ms: u64) -> Result<bool> {
-        let started = Instant::now();
-        let Some(id) = self.owned_container_id(name, timeout_ms)? else {
-            return Ok(false);
-        };
-        // Delete the inspected immutable ID, never a name that could be reused.
-        let mut remove = self.engine_command()?;
-        remove.args(["rm", "-f"]);
-        if matches!(self.engine, Engine::Podman { .. }) {
-            // Podman defaults to a ten-second graceful stop even with -f.
-            // A tool deadline must revoke writes immediately, like Docker rm -f.
-            remove.args(["--time", "0"]);
-        }
-        // An engine request can finish after its client loses the reply. Keep
-        // the immutable ID and reconcile absence before releasing reservations.
-        let remaining_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
-        if remaining_ms == 0 {
-            return Err(ControlError::new("CONTAINER_CLEANUP_FAILED"));
-        }
-        let _removal = run(
-            remove.arg(&id),
-            (remaining_ms / 2).clamp(1, 30_000),
-            OUTPUT_LIMIT,
-        );
-        loop {
-            let remaining_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
-            if remaining_ms == 0 {
-                return Err(ControlError::new("CONTAINER_CLEANUP_FAILED"));
-            }
-            let remaining = checked(
-                self.engine_command()?.args([
-                    "container",
-                    "ls",
-                    "-aq",
-                    "--no-trunc",
-                    "--filter",
-                    &format!("id={id}"),
-                ]),
-                remaining_ms.min(5000),
-            );
-            match remaining {
-                Ok(result) if result.stdout.iter().all(u8::is_ascii_whitespace) => return Ok(true),
-                Ok(_) => {}
-                Err(error) if error.code == "PROCESS_TIMEOUT" => {}
-                Err(error) => return Err(error),
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100.min(remaining_ms)));
-        }
+        self.engine.remove_owned_container(
+            name,
+            "uenv.session_digest",
+            &self.container_owner()?,
+            timeout_ms,
+        )
     }
 
     fn engine_command(&self) -> Result<Command> {
@@ -1948,15 +1947,70 @@ impl Backend for LinuxBackend {
         }
     }
 
-    fn restore_workspace(&mut self, archive: &[u8], timeout_ms: u64) -> Result<()> {
+    fn snapshot_workspace(
+        &mut self,
+        files: &mut dyn uenv_common::ports::FileStore,
+        timeout_ms: u64,
+    ) -> Result<Option<Value>> {
+        let group = self
+            .cgroup
+            .as_ref()
+            .ok_or_else(|| ControlError::new("BACKEND_NOT_OPEN"))?;
         let started = Instant::now();
-        crate::checkpoint::extract_archive(archive, &self.root.join("workspace"), |file, bytes| {
-            self.write_workspace_file(
-                file,
-                bytes,
-                timeout_ms.saturating_sub(started.elapsed().as_millis() as u64),
-            )
-        })
+        fs::write(group.join("cgroup.freeze"), "1").map_err(io_error)?;
+        let captured = (|| {
+            loop {
+                if started.elapsed().as_millis() as u64 >= timeout_ms {
+                    return Err(ControlError::new("WORKSPACE_SNAPSHOT_TIMEOUT"));
+                }
+                let events = fs::read_to_string(group.join("cgroup.events")).map_err(io_error)?;
+                if events.lines().any(|line| line.trim() == "frozen 1") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let expected = self
+                .checkpoint_processes
+                .as_ref()
+                .ok_or_else(|| ControlError::new("WORKSPACE_SNAPSHOT_UNSUPPORTED"))?;
+            if &checkpoint_process_tree(group)? != expected {
+                return Err(ControlError::new("WORKSPACE_SNAPSHOT_UNSUPPORTED"));
+            }
+            let snapshot = crate::checkpoint::snapshot_directory(
+                &self.root.join("workspace"),
+                files,
+                started + Duration::from_millis(timeout_ms),
+            )?;
+            if started.elapsed().as_millis() as u64 >= timeout_ms {
+                return Err(ControlError::new("WORKSPACE_SNAPSHOT_TIMEOUT"));
+            }
+            Ok(Some(snapshot))
+        })();
+        let thawed = fs::write(group.join("cgroup.freeze"), "0").map_err(io_error);
+        thawed?;
+        captured
+    }
+
+    fn restore_workspace(
+        &mut self,
+        snapshot: &Value,
+        files: &dyn uenv_common::ports::FileStore,
+        timeout_ms: u64,
+    ) -> Result<()> {
+        let started = Instant::now();
+        crate::checkpoint::restore_directory(
+            snapshot,
+            files,
+            &self.root.join("workspace"),
+            started + Duration::from_millis(timeout_ms),
+            |file, bytes| {
+                self.write_workspace_file(
+                    file,
+                    bytes,
+                    timeout_ms.saturating_sub(started.elapsed().as_millis() as u64),
+                )
+            },
+        )
     }
 
     fn resource_sample(&self) -> Option<Value> {
@@ -2092,7 +2146,125 @@ fn remove_cgroup(group: &Path) -> Result<()> {
     }
 }
 
+fn container_identity_filter(name: &str) -> String {
+    if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("id={name}")
+    } else {
+        format!("name=^/{name}$")
+    }
+}
+
 impl Engine {
+    pub(crate) fn owned_container_id(
+        &self,
+        name: &str,
+        owner_label: &str,
+        owner_value: &str,
+        timeout_ms: u64,
+    ) -> Result<Option<String>> {
+        let started = Instant::now();
+        let remaining = || {
+            let left = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+            if left == 0 {
+                Err(ControlError::new("PROCESS_TIMEOUT"))
+            } else {
+                Ok(left)
+            }
+        };
+        let listed = checked(
+            self.command()?.args([
+                "container",
+                "ls",
+                "-aq",
+                "--no-trunc",
+                "--filter",
+                &container_identity_filter(name),
+            ]),
+            remaining()?.min(30_000),
+        )?;
+        let id = std::str::from_utf8(&listed.stdout)
+            .map_err(|_| ControlError::new("CONTAINER_ID_INVALID"))?
+            .trim();
+        if id.is_empty() {
+            return Ok(None);
+        }
+        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ControlError::new("CONTAINER_ID_INVALID"));
+        }
+        let inspected = checked(
+            self.command()?.args([
+                "container",
+                "inspect",
+                id,
+                "--format",
+                "{{json .Config.Labels}}",
+            ]),
+            remaining()?.min(30_000),
+        )?;
+        let labels: Value = serde_json::from_slice(&inspected.stdout)
+            .map_err(|_| ControlError::new("CONTAINER_OWNER_INVALID"))?;
+        if labels[owner_label].as_str() != Some(owner_value) {
+            return Err(ControlError::new("CONTAINER_OWNER_MISMATCH"));
+        }
+        Ok(Some(id.to_owned()))
+    }
+
+    pub(crate) fn remove_owned_container(
+        &self,
+        name: &str,
+        owner_label: &str,
+        owner_value: &str,
+        timeout_ms: u64,
+    ) -> Result<bool> {
+        let started = Instant::now();
+        let Some(id) = self.owned_container_id(name, owner_label, owner_value, timeout_ms)? else {
+            return Ok(false);
+        };
+        // Delete the inspected immutable ID, never a name that could be reused.
+        let mut remove = self.command()?;
+        remove.args(["rm", "-f"]);
+        if matches!(self, Engine::Podman { .. }) {
+            // Podman defaults to a ten-second graceful stop even with -f.
+            // A tool deadline must revoke writes immediately, like Docker rm -f.
+            remove.args(["--time", "0"]);
+        }
+        // An engine request can finish after its client loses the reply. Keep
+        // the immutable ID and reconcile absence before releasing reservations.
+        let remaining_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+        if remaining_ms == 0 {
+            return Err(ControlError::new("CONTAINER_CLEANUP_FAILED"));
+        }
+        let _removal = run(
+            remove.arg(&id),
+            (remaining_ms / 2).clamp(1, 30_000),
+            OUTPUT_LIMIT,
+        );
+        loop {
+            let remaining_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+            if remaining_ms == 0 {
+                return Err(ControlError::new("CONTAINER_CLEANUP_FAILED"));
+            }
+            let remaining = checked(
+                self.command()?.args([
+                    "container",
+                    "ls",
+                    "-aq",
+                    "--no-trunc",
+                    "--filter",
+                    &format!("id={id}"),
+                ]),
+                remaining_ms.min(5000),
+            );
+            match remaining {
+                Ok(result) if result.stdout.iter().all(u8::is_ascii_whitespace) => return Ok(true),
+                Ok(_) => {}
+                Err(error) if error.code == "PROCESS_TIMEOUT" => {}
+                Err(error) => return Err(error),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100.min(remaining_ms)));
+        }
+    }
+
     /// Validate engine constraints shared by startup probes and task execution.
     /// Does not pull images or create containers.
     pub fn validate_container_runtime(&self, timeout_ms: u64) -> Result<()> {
@@ -2827,7 +2999,7 @@ esac
         fs::write(root.join("platform"), platform).unwrap();
         let isolation = HostIsolation {
             bubblewrap: "/unused".into(),
-            cgroup_parent: "/unused".into(),
+            cgroup_parent: root.into(),
         };
         let engine = if docker {
             Engine::Docker {

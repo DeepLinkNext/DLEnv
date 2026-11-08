@@ -655,6 +655,9 @@ export async function getWorkerPage(
 export type RunState =
   | "queued"
   | "dispatched"
+  | "pause_requested"
+  | "paused"
+  | "resuming"
   | "cancel_requested"
   | "completed"
   | "failed"
@@ -663,6 +666,9 @@ export type RunState =
 const runStates: readonly RunState[] = [
   "queued",
   "dispatched",
+  "pause_requested",
+  "paused",
+  "resuming",
   "cancel_requested",
   "completed",
   "failed",
@@ -752,18 +758,21 @@ export function readRunStatus(value: unknown): RunStatus {
 export function runProgress(run: RunStatus) {
   const counts = new Map(run.counts.map((c) => [c.state, c.episode_count]));
   const total = run.counts.reduce((sum, c) => sum + c.episode_count, 0);
-  const active = ["queued", "dispatched", "cancel_requested"].reduce(
+  const ended = ["completed", "failed", "cancelled", "timeout"].reduce(
     (sum, state) => sum + (counts.get(state as RunState) || 0),
     0,
   );
-  const ended = total - active;
+  const active = total - ended;
+  // Match the Server catalog's priority without turning a pause into completion.
+  const activeStates: readonly RunState[] = [
+    "cancel_requested", "pause_requested", "dispatched", "resuming", "queued", "paused",
+  ];
+  const activeState = activeStates.find((state) => (counts.get(state) || 0) > 0);
   const state =
-    active > 0
-      ? run.cancellation_requested || (counts.get("cancel_requested") || 0) > 0
+    activeState
+      ? run.cancellation_requested
         ? "cancel_requested"
-        : (counts.get("dispatched") || 0) > 0
-          ? "dispatched"
-          : "queued"
+        : activeState
       : (counts.get("failed") || 0) > 0
         ? "failed"
         : (counts.get("timeout") || 0) > 0
@@ -963,6 +972,9 @@ function readCatalogItem(value: unknown): CatalogItem {
       "queued",
       "dispatched",
       "running",
+      "pause_requested",
+      "paused",
+      "resuming",
       "ended",
       "unknown",
     ].includes(phase) ||

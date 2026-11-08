@@ -6,6 +6,7 @@ from uenv.sdk.tools import tool
 
 
 @tool(
+    checkpoint_replay_safe=True,
     execution_scope="sandbox",
     side_effect="non_idempotent",
     required_capabilities=("exec.v1", "filesystem.v1"),
@@ -26,6 +27,7 @@ def terminal(argv: list[str], cwd: str, *, context) -> Observation:
 
 
 @tool(
+    checkpoint_replay_safe=True,
     execution_scope="sandbox",
     side_effect="read_only",
     required_capabilities=("filesystem.v1",),
@@ -36,6 +38,7 @@ def read_file(path: str, *, context) -> Observation:
 
 
 @tool(
+    checkpoint_replay_safe=True,
     execution_scope="sandbox",
     side_effect="idempotent",
     required_capabilities=("filesystem.v1",),
@@ -47,6 +50,7 @@ def write_file(path: str, content: str, *, context) -> Observation:
 
 
 @tool(
+    checkpoint_replay_safe=True,
     execution_scope="sandbox",
     side_effect="idempotent",
     required_capabilities=("filesystem.v1",),
@@ -58,6 +62,7 @@ def export_file(path: str, media_type: str, *, context) -> Observation:
 
 
 @tool(
+    checkpoint_replay_safe=True,
     execution_scope="sandbox",
     side_effect="non_idempotent",
     required_capabilities=("filesystem.v1",),
@@ -84,6 +89,7 @@ def _edit_file(path, old_text, new_text, context):
 
 
 @tool(
+    checkpoint_replay_safe=True,
     execution_scope="sandbox",
     side_effect="idempotent",
     required_capabilities=("exec.v1", "filesystem.v1"),
@@ -106,6 +112,7 @@ def _export_git_diff(cwd, context):
 
 
 @tool(
+    checkpoint_replay_safe=True,
     execution_scope="sandbox",
     side_effect="non_idempotent",
     required_capabilities=("exec.v1", "filesystem.v1"),

@@ -63,6 +63,15 @@ class ToolsTests(unittest.IsolatedAsyncioTestCase):
         await host.execute(valid)
         self.assertEqual(executed,[{"value":1}])
 
+    def test_checkpoint_replay_is_explicit_and_boolean(self):
+        def example() -> Observation:
+            return Observation([])
+        self.assertFalse(tool(example).checkpoint_replay_safe)
+        self.assertTrue(tool(checkpoint_replay_safe=True)(example).checkpoint_replay_safe)
+        for value in (1, "true", None):
+            with self.subTest(value=value), self.assertRaisesRegex(TypeError, "must be bool"):
+                tool(checkpoint_replay_safe=value)(example)
+
     def test_tool_declaration_requires_observation_return_annotation(self):
         def example():
             raise AssertionError("Declaration validation must not execute the tool")

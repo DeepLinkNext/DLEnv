@@ -3,7 +3,7 @@
     "gsm8k": {
       "package": {
         "id": "datasets/gsm8k",
-        "version": "1.0.7",
+        "version": "1.0.8",
         "entrypoints": {
           "dataset_adapter": "gsm8k.dataset_adapter:Gsm8kAdapter",
           "environment": "gsm8k.environment:Gsm8kEnvironment",
@@ -27,7 +27,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -39,7 +39,7 @@
             "name": "add",
             "implementation": {
               "id": "datasets/gsm8k/tools/add",
-              "version": "1.0.7"
+              "version": "1.0.8"
             },
             "config": {}
           },
@@ -47,7 +47,7 @@
             "name": "subtract",
             "implementation": {
               "id": "datasets/gsm8k/tools/subtract",
-              "version": "1.0.7"
+              "version": "1.0.8"
             },
             "config": {}
           },
@@ -55,7 +55,7 @@
             "name": "multiply",
             "implementation": {
               "id": "datasets/gsm8k/tools/multiply",
-              "version": "1.0.7"
+              "version": "1.0.8"
             },
             "config": {}
           },
@@ -63,7 +63,7 @@
             "name": "divide",
             "implementation": {
               "id": "datasets/gsm8k/tools/divide",
-              "version": "1.0.7"
+              "version": "1.0.8"
             },
             "config": {}
           }
@@ -121,7 +121,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -133,7 +133,7 @@
             "name": "add",
             "implementation": {
               "id": "datasets/gsm8k/tools/add",
-              "version": "1.0.7"
+              "version": "1.0.8"
             },
             "config": {}
           },
@@ -141,7 +141,7 @@
             "name": "subtract",
             "implementation": {
               "id": "datasets/gsm8k/tools/subtract",
-              "version": "1.0.7"
+              "version": "1.0.8"
             },
             "config": {}
           },
@@ -149,7 +149,7 @@
             "name": "multiply",
             "implementation": {
               "id": "datasets/gsm8k/tools/multiply",
-              "version": "1.0.7"
+              "version": "1.0.8"
             },
             "config": {}
           },
@@ -157,7 +157,7 @@
             "name": "divide",
             "implementation": {
               "id": "datasets/gsm8k/tools/divide",
-              "version": "1.0.7"
+              "version": "1.0.8"
             },
             "config": {}
           }
@@ -215,7 +215,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -272,7 +272,7 @@
     "pubmedqa": {
       "package": {
         "id": "datasets/pubmedqa",
-        "version": "1.0.1",
+        "version": "1.0.2",
         "entrypoints": {
           "dataset_adapter": "pubmedqa.dataset_adapter:PubmedqaAdapter",
           "environment": "pubmedqa.environment:PubmedqaEnvironment",
@@ -296,7 +296,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -357,7 +357,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -418,7 +418,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -475,7 +475,7 @@
     "olymmath": {
       "package": {
         "id": "datasets/olymmath",
-        "version": "1.0.1",
+        "version": "1.0.2",
         "entrypoints": {
           "dataset_adapter": "olymmath.dataset_adapter:OlymmathAdapter",
           "environment": "olymmath.environment:OlymmathEnvironment",
@@ -499,7 +499,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -560,7 +560,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -614,7 +614,7 @@
     "scitab": {
       "package": {
         "id": "datasets/scitab",
-        "version": "1.0.1",
+        "version": "1.0.2",
         "entrypoints": {
           "dataset_adapter": "scitab.dataset_adapter:ScitabAdapter",
           "environment": "scitab.environment:ScitabEnvironment",
@@ -638,7 +638,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -699,7 +699,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -753,7 +753,7 @@
     "dscodebench": {
       "package": {
         "id": "datasets/dscodebench",
-        "version": "1.0.13",
+        "version": "1.0.14",
         "entrypoints": {
           "dataset_adapter": "dscodebench.dataset_adapter:DscodebenchAdapter",
           "environment": "dscodebench.environment:DscodebenchEnvironment",
@@ -780,7 +780,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -841,7 +841,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -895,7 +895,7 @@
     "swe_verified": {
       "package": {
         "id": "datasets/swe-verified",
-        "version": "1.0.18",
+        "version": "1.0.19",
         "entrypoints": {
           "dataset_adapter": "swe_verified.dataset_adapter:SweVerifiedAdapter",
           "environment": "swe_verified.environment:SweVerifiedEnvironment",
@@ -922,7 +922,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -983,7 +983,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -1037,7 +1037,7 @@
     "swe_lite": {
       "package": {
         "id": "datasets/swe-lite",
-        "version": "1.0.2",
+        "version": "1.0.3",
         "entrypoints": {
           "dataset_adapter": "swe_lite.dataset_adapter:SweLiteAdapter",
           "environment": "swe_lite.environment:SweLiteEnvironment",
@@ -1064,7 +1064,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -1125,7 +1125,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -1179,7 +1179,7 @@
     "swe_pro": {
       "package": {
         "id": "datasets/swe-pro",
-        "version": "1.0.7",
+        "version": "1.0.8",
         "entrypoints": {
           "dataset_adapter": "swe_pro.dataset_adapter:SweProAdapter",
           "environment": "swe_pro.environment:SweProEnvironment",
@@ -1207,7 +1207,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -1268,7 +1268,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -1322,7 +1322,7 @@
     "swe_smith": {
       "package": {
         "id": "datasets/swe-smith",
-        "version": "1.0.28",
+        "version": "1.0.30",
         "entrypoints": {
           "dataset_adapter": "swe_smith.dataset_adapter:SweSmithAdapter",
           "environment": "swe_smith.environment:SweSmithEnvironment",
@@ -1350,7 +1350,7 @@
         "agent": {
           "implementation": {
             "id": "agents/plain",
-            "version": "1.0.2"
+            "version": "1.0.4"
           },
           "config": {
             "history_policy": "full",
@@ -1455,7 +1455,7 @@
             "name": "submit_patch",
             "implementation": {
               "id": "tools/workspace/tools/export_git_diff",
-              "version": "1.0.3"
+              "version": "1.0.5"
             },
             "config": {}
           }
@@ -1685,19 +1685,19 @@
         "agents": [
           {
             "id": "agents/plain",
-            "version": "1.0.3",
+            "version": "1.0.4",
             "source": "current/defaults/plain"
           }
         ],
         "tools": [
           {
             "id": "tools/arithmetic",
-            "version": "1.0.2",
+            "version": "1.0.3",
             "source": "current/defaults/arithmetic"
           },
           {
             "id": "tools/workspace",
-            "version": "1.0.4",
+            "version": "1.0.5",
             "source": "current/defaults/workspace"
           }
         ]
@@ -2045,7 +2045,7 @@
   "agents": {
     "plain": {
       "id": "agents/plain",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "entrypoints": {
         "agent": "uenv_plain_agent.agent:PlainAgent"
       },
@@ -2056,7 +2056,7 @@
     },
     "openhands": {
       "id": "agents/openhands",
-      "version": "1.0.9",
+      "version": "1.0.11",
       "entrypoints": {
         "agent": "uenv_openhands_agent.agent:OpenHandsAgent"
       },
@@ -2069,7 +2069,7 @@
   "tools": {
     "arithmetic": {
       "id": "tools/arithmetic",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "entrypoints": {
         "tools": "uenv_arithmetic.tools"
       },
@@ -2077,7 +2077,7 @@
     },
     "workspace": {
       "id": "tools/workspace",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "entrypoints": {
         "tools": "uenv_workspace_tools.tools"
       },

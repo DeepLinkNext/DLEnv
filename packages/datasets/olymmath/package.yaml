@@ -1,5 +1,5 @@
 id: datasets/olymmath
-version: 1.0.1
+version: 1.0.2
 entrypoints:
   dataset_adapter: olymmath.dataset_adapter:OlymmathAdapter
   environment: olymmath.environment:OlymmathEnvironment

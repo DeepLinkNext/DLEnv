@@ -19,8 +19,8 @@ from unittest.mock import patch
 import unittest
 
 from uenv.sdk.data_publication import build_dataset_release, dataset_catalog
-from uenv.sdk.data_preparation import validate_bound_sample, validate_dataset_releases
-from uenv.sdk.package_loader import load_yaml
+from uenv.sdk.data_preparation import normalize_rows, validate_bound_sample, validate_dataset_releases
+from uenv.sdk.package_loader import load_package, load_yaml
 from uenv.sdk.package_release import build_release, package_catalog, merge_catalogs
 from uenv.sdk.run_config import prepare_run
 from uenv.bridge.client import resolve_hub_run
@@ -34,6 +34,53 @@ def module(path):
     value=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(value)
     return value
+
+
+def normalized_pro_fixture(package, identity, row, output, image):
+    """Normalize original demo materials; this is not official V2 loading/scoring."""
+    loaded = load_package(package)
+    from swe_pro.v2_materials import DATASET_REVISION, FILES, SOURCE_COMMIT
+
+    # Reuse the tiny repository's real hidden patch and test names. The V2
+    # verifier/image fields below are explicit publication-only placeholders;
+    # accidental verifier execution must fail, never fabricate a passing score.
+    script = "#!/bin/sh\n# Synthetic publication fixture, not an official verifier.\nexit 1\n"
+    materials = {
+        "test_patch": row["test_patch"],
+        "verifier_script": script,
+        "test_script": script,
+        "test_parser": "raise RuntimeError('synthetic publication fixture is not a verifier')\n",
+        "verifier_config": json.dumps({
+            "fail_to_pass": row["FAIL_TO_PASS"],
+            "pass_to_pass": row["PASS_TO_PASS"],
+            "selected_test_files_to_run": ["test_calc.py"],
+        }),
+    }
+    original = {key: row[key] for key in (
+        "instance_id", "repo", "base_commit", "problem_statement", "FAIL_TO_PASS", "PASS_TO_PASS"
+    )}
+    original.update(materials, dataset_format="swe-pro-v2", source_commit=SOURCE_COMMIT,
+                    dataset_revision=DATASET_REVISION, repo_source_path="/testbed",
+                    runtime={"image": image},
+                    verifier_hashes={filename: hashlib.sha256(materials[key].encode()).hexdigest()
+                                     for key, filename in FILES.items()})
+    attachments = output / "attachments"
+    attachments.mkdir()
+    paths = {}
+
+    def upload(path, *, media_type):
+        content = Path(path).read_bytes()
+        digest = "sha256:" + hashlib.sha256(content).hexdigest()
+        target = attachments / digest.removeprefix("sha256:")
+        target.write_bytes(content)
+        paths[digest] = target
+        return {"uri": "uenv-hub-file://" + digest, "digest": digest,
+                "size_bytes": len(content), "media_type": media_type}
+
+    samples = list(normalize_rows(loaded, identity, [original], upload_file=upload))
+    source = output / "normalized.jsonl"
+    source.write_text("".join(json.dumps(sample, ensure_ascii=False) + "\n" for sample in samples))
+    return source, tuple(paths.values())
 
 
 class ManualExamplesTests(unittest.TestCase):
@@ -105,9 +152,13 @@ class ManualExamplesTests(unittest.TestCase):
         from uenv.bridge.integrations.verl.sampling import validate_run as validate_training
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp)
-            from tests.dataset_fixtures import publication_hub
+            from tests.dataset_fixtures import publication_hub, registry_transport_fixture
             from uenv.sdk.data_publication import publish_dataset_release
-            with publication_hub(root, hub_binary) as hub, patch("uenv.bridge.client_settings.load_client_settings", return_value=Namespace(hub=hub.origin.geturl(), server="http://localhost:1")):
+            registry = root / 'registry-transport-fixture'
+            image = registry_transport_fixture(registry)
+            # Real Hub publication with the existing deterministic Registry
+            # transport double; this does not validate a runnable Docker image.
+            with patch.dict(os.environ, {'PATH': str(registry) + os.pathsep + os.environ['PATH']}), publication_hub(root, hub_binary) as hub, patch("uenv.bridge.client_settings.load_client_settings", return_value=Namespace(hub=hub.origin.geturl(), server="http://localhost:1")):
                 agent=build_release(ROOT/'packages/agents/plain_agent',root/'agent')
                 agent_index=package_catalog(root/'agent',agent)
                 hub.publish_package(root/'agent',agent)
@@ -132,7 +183,16 @@ class ManualExamplesTests(unittest.TestCase):
                             # Run the exact assertion independently of pytest installation.
                             subprocess.run([sys.executable,'-B','-c','from test_calc import test_add; test_add()'],cwd=generated/'repository',check=True)
                         identity=load_yaml(example/'dataset-ref.json')
-                        release=build_dataset_release(package,identity,source,root/name,artifact_files=artifacts)
+                        normalized = name == 'swe_pro'
+                        if normalized:
+                            # The official source loader must continue rejecting
+                            # original JSONL. Test synthetic publication through
+                            # the public standardized-input path after the real
+                            # Adapter normalizes V2-shaped demo materials.
+                            with self.assertRaisesRegex(ValueError, 'SWE_PRO_V2_PARQUET_HASH_MISMATCH'):
+                                list(load_package(package)['adapter'].read_rows(source))
+                            source, artifacts = normalized_pro_fixture(package, identity, row, generated, image)
+                        release=build_dataset_release(package,identity,source,root/name,normalized=normalized,artifact_files=artifacts)
                         index=merge_catalogs(backends,agent_index,dataset_catalog(root/name))
                         samples=[json.loads(line) for line in (root/name/'samples.jsonl').read_text().splitlines()]
                         source_count=sum(bool(line.strip()) for line in source.read_text().splitlines())
@@ -147,7 +207,7 @@ class ManualExamplesTests(unittest.TestCase):
                             for answer,sample in zip(answers[name],samples,strict=True):
                                 self.assertEqual(score(answer,sample['private_data']['data']).reward,1)
                         # Build and publish use the same deterministic package identity.
-                        again=build_dataset_release(package,identity,source,root/(name+'-again'),artifact_files=artifacts)
+                        again=build_dataset_release(package,identity,source,root/(name+'-again'),normalized=normalized,artifact_files=artifacts)
                         self.assertEqual(release,again)
                         publish_dataset_release(hub, root/name)
                         args=Namespace(example=example,output=root/(name+'-experiment'),model_endpoint='http://127.0.0.1:9000/v1',model_id='example-model',credential_ref='',training_endpoint='http://127.0.0.1:9001/v1',training_credential_ref='training-model',backend='process',image=None)
@@ -161,7 +221,8 @@ class ManualExamplesTests(unittest.TestCase):
                         self.assertFalse((args.output/'config/selection.yaml').exists())
                         with self.assertRaises(FileExistsError):configure(args)
                         args.output=root/(name+'-docker');args.backend='docker';args.image='unfixed:latest'
-                        with self.assertRaisesRegex(ValueError,'actual repository'):configure(args)
+                        with self.assertRaisesRegex(ValueError, r'runtime\.image must contain a fixed @sha256: digest'):
+                            configure(args)
                         self.assertFalse(args.output.exists())
 
                         # Synthetic image digest is confined to this offline schema test.

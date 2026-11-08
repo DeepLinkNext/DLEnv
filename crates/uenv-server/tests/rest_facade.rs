@@ -10,6 +10,9 @@ use uenv_server::application::episode_service::EpisodeApplication;
 use uenv_server::config::{RestDefaults, RestSettings};
 use uenv_server::infrastructure::sqlite_repository::SqliteEpisodeRepository;
 
+#[path = "support/instance_forwarding.rs"]
+mod instance_forwarding;
+
 const OWNER_TOKEN: &str = "owner-token-0123456789-abcdefghijklmnop";
 const OTHER_TOKEN: &str = "other-token-0123456789-abcdefghijklmnop";
 
@@ -286,6 +289,7 @@ async fn rest_facade_enforces_auth_ownership_and_pending_semantics() {
     assert_eq!(response.status(), 200);
     assert_eq!(body(response).await["deleted"], true);
     dispatched_state_uses_reports_on_both_transports(&harness).await;
+    instance_forwarding::verify(&harness).await;
 }
 
 #[test]
