@@ -134,16 +134,35 @@ impl WorkerServer for ControlPlaneClient {
     }
     async fn heartbeat(&self, registration: &Value, heartbeat: &Value) -> Result<()> {
         let mut client = self.connect().await?;
-        client
+        let ack = client
             .register_worker(self.request(wire::from_json(
                 "WorkerRegistration",
                 registration,
                 &self.schema,
             )?))
             .await
-            .map_err(transport_error)?;
+            .map_err(transport_error)?
+            .into_inner();
+        let negotiated = ack.negotiated_capabilities;
+        let mut heartbeat = heartbeat.clone();
+        if !negotiated.iter().any(|c| c == "resource_observation.v1") {
+            heartbeat
+                .as_object_mut()
+                .unwrap()
+                .remove("resource_observation");
+        }
+        if !negotiated.iter().any(|c| c == "checkpoint_pressure.v1") {
+            heartbeat
+                .as_object_mut()
+                .unwrap()
+                .remove("checkpoint_candidates");
+            heartbeat
+                .as_object_mut()
+                .unwrap()
+                .remove("checkpoint_cost_samples");
+        }
         client
-            .worker_heartbeat(self.request(wire::from_json("Heartbeat", heartbeat, &self.schema)?))
+            .worker_heartbeat(self.request(wire::from_json("Heartbeat", &heartbeat, &self.schema)?))
             .await
             .map_err(transport_error)?;
         Ok(())

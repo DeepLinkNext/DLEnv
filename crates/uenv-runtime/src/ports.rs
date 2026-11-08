@@ -111,7 +111,12 @@ pub trait OperationLedger {
 /// Sink for durable checkpoint commits at safe boundaries (no operation in
 /// flight). `commit_checkpoint` returns the committed manifest; the caller
 /// treats a checkpoint as resumable only after this returns successfully.
+pub trait AttemptObserver {
+    fn phase(&self, phase: &'static str);
+}
 pub trait CheckpointSink {
+    /// Starts the whole snapshot + durable commit interval, not just SQL time.
+    fn checkpoint_started(&mut self) {}
     /// Commit the completed operation and this safe boundary atomically.
     /// The state object includes the complete verified replay prefix; no
     /// completed row may become durable without its corresponding usage.

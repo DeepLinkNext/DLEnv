@@ -639,6 +639,7 @@ class ClusterTests(unittest.TestCase):
                 "installed_node": installed,
                 "installed_configuration": configuration,
                 "file_digest": lambda *a: "test-release",
+                "worker_control_budgets": lambda cluster,*a: {n.name: {"cpu_cores":1,"memory_bytes":2**30} for n in cluster.nodes if "worker" in n.roles},
                 "host_inventory": lambda client, node: (node.address, node.install_dir, 64, 128 * 2**30),
                 "stage_path": lambda client, cluster, node, release_identity: "/stage",
                 "certificates": lambda *a: None,
@@ -927,20 +928,20 @@ class ClusterTests(unittest.TestCase):
         inventory = {n.name: (n.name, n.install_dir, 8, 32 * 2**30) for n in cluster.nodes}
         inventory['worker-2'] = inventory['worker-1']
         with self.assertRaisesRegex(ValueError, 'overlap'):
-            cluster_entry.check_hosts(cluster, inventory)
+            cluster_entry.check_hosts(cluster, inventory, {n.name: {"cpu_cores": 1, "memory_bytes": 2**30} for n in cluster.nodes if "worker" in n.roles})
         inventory['worker-2'] = ('worker-1', '/opt/second', 8, 32 * 2**30)
         second = next(n for n in cluster.nodes if n.name == 'worker-2')
         second.configs['worker']['listen'] = '127.0.0.1:19111'
         for n in cluster.nodes:
             if 'worker' in n.roles: n.configs['worker']['resource_capacity']['cpu_cores'] = 5
         with self.assertRaisesRegex(ValueError, 'Combined Worker CPU'):
-            cluster_entry.check_hosts(cluster, inventory)
+            cluster_entry.check_hosts(cluster, inventory, {n.name: {"cpu_cores": 1, "memory_bytes": 2**30} for n in cluster.nodes if "worker" in n.roles})
         for n in cluster.nodes:
             if 'worker' in n.roles:
                 n.configs['worker']['resource_capacity']['cpu_cores'] = 1
                 n.configs['worker']['resource_capacity']['memory_bytes'] = 20 * 2**30
         with self.assertRaisesRegex(ValueError, 'Combined Worker memory'):
-            cluster_entry.check_hosts(cluster, inventory)
+            cluster_entry.check_hosts(cluster, inventory, {n.name: {"cpu_cores": 1, "memory_bytes": 2**30} for n in cluster.nodes if "worker" in n.roles})
 
     def test_explicit_node_paths_are_relative_to_cluster_yaml_not_release(self):
         bundle = self.folder / "selected"
@@ -1197,6 +1198,7 @@ class ClusterTests(unittest.TestCase):
                     events.append(("resume" if kw.get("resume") else "pause", node.name))
                 with patch.object(cluster_entry, "connection", connect), \
                      patch.object(cluster_entry, "installed_node", installed), \
+                     patch.object(cluster_entry, "worker_control_budgets", lambda cluster,*a: {n.name:{"cpu_cores":1,"memory_bytes":2**30} for n in cluster.nodes if "worker" in n.roles}), \
                      patch.object(cluster_entry, "host_inventory", lambda c,n:(n.address,n.install_dir,64,128*2**30)), \
                      patch.object(cluster_entry, "file_digest", return_value="release"), \
                      patch.object(cluster_entry, "update_node_configuration", update), \

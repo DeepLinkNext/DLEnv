@@ -123,6 +123,97 @@ fn setup(
 }
 
 #[tokio::test]
+async fn startup_recovery_serializes_existing_claims_and_keeps_cancel_and_reporting_live() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, coordinator, server, first) = setup(tmp.path());
+    let mut second = first.clone();
+    second["plan"]["episode_id"] = json!("second-recovery");
+    second["plan"] = seal_plan(&second["plan"]).unwrap();
+    second["lease"] = uenv_server::application::lease::issue(
+        "w1",
+        1,
+        second["plan"]["deadline_at_ms"].as_u64().unwrap(),
+    )
+    .unwrap();
+    {
+        let mut ledger = WorkerLedger::open(&tmp.path().join("worker.db")).unwrap();
+        for dispatch in [&first, &second] {
+            assert!(
+                ledger
+                    .claim(
+                        dispatch,
+                        service.schema(),
+                        "w1",
+                        1,
+                        SystemClock.unix_time_ms(),
+                        2
+                    )
+                    .unwrap()
+            );
+        }
+    }
+    coordinator
+        .recover_interrupted(vec![
+            (first.clone(), json!({})),
+            (second.clone(), json!({})),
+        ])
+        .unwrap();
+    coordinator.dispatch(first.clone()).await.unwrap();
+    coordinator.pause_episode(first.clone()).await.unwrap();
+    assert!(
+        service
+            .checkpoint_store()
+            .unwrap()
+            .pause_requested(
+                first["plan"]["episode_id"].as_str().unwrap(),
+                1,
+                first["lease"]["lease_id"].as_str().unwrap()
+            )
+            .unwrap()
+    );
+    let mut unclaimed = first.clone();
+    unclaimed["plan"]["episode_id"] = json!("new-during-recovery");
+    unclaimed["plan"] = seal_plan(&unclaimed["plan"]).unwrap();
+    unclaimed["admission_mode"] = json!("resources");
+    unclaimed["scheduling_estimate"] = json!({"resources":first["plan"]["backend"]["resources"],"source":"request_spec","profile_version":0});
+    assert_eq!(
+        coordinator.dispatch(unclaimed).await.unwrap_err().code,
+        "WORKER_RECOVERING"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.downloads.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    coordinator.synchronize().await.unwrap();
+    assert_eq!(server.heartbeat.lock().unwrap()["draining"], true);
+    assert_eq!(server.downloads.load(Ordering::SeqCst), 1);
+    coordinator.abort_dispatch(&first).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.downloads.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(service.pending_reports().unwrap().len(), 1);
+    coordinator.abort_dispatch(&second).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !coordinator.is_serving().unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    server.accept.store(true, Ordering::SeqCst);
+    coordinator.report_results().await.unwrap();
+    assert!(service.pending_reports().unwrap().is_empty());
+    assert!(service.ready_to_stop().unwrap());
+}
+
+#[tokio::test]
 async fn pause_rpc_before_dispatch_uses_one_admission_and_fenced_intent() {
     use uenv_contracts::protocol::worker_service_server::WorkerService;
     let tmp = tempfile::tempdir().unwrap();

@@ -44,6 +44,18 @@ pub(super) fn snapshot(
             collect(&decode(raw.map_err(db_error)?)?)?;
         }
     }
+    let mut checkpoints = Vec::new();
+    let mut q=tx.prepare("SELECT checkpoint FROM episodes WHERE checkpoint IS NOT NULL AND state IN ('paused','queued','resuming') UNION ALL SELECT json_extract(plan,'$.checkpoint_resume.manifest') FROM episodes WHERE json_extract(plan,'$.checkpoint_resume.manifest') IS NOT NULL AND state IN ('queued','resuming')").map_err(db_error)?;
+    for raw in q
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(db_error)?
+    {
+        checkpoints.push(decode(raw.map_err(db_error)?)?);
+        if checkpoints.len() > 100_000 {
+            return Err(ControlError::new("MAINTENANCE_REFERENCE_LIMIT"));
+        }
+    }
+    drop(q);
     let mut files = Vec::new();
     if all_results {
         for (reference, expired) in result_storage::references(&tx, now)? {
@@ -105,5 +117,6 @@ pub(super) fn snapshot(
         protected_digests: protected,
         trajectories,
         files,
+        checkpoints,
     })
 }

@@ -209,7 +209,7 @@ const SNAPSHOT_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const SNAPSHOT_MAX_ENTRIES: usize = 100_000;
 const SNAPSHOT_MAX_CHUNKS: usize = 4_096;
 /// Leaves room for the locked Plan inside the Worker 2 MiB RPC envelope.
-pub const CHECKPOINT_STATE_MAX_BYTES: usize = 1024 * 1024;
+pub use uenv_common::validation::CHECKPOINT_STATE_MAX_BYTES;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

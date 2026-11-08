@@ -29,6 +29,25 @@ impl PlacementScheduler {
             epoch,
         }
     }
+    pub fn pressure_tick(
+        &self,
+        files: &dyn uenv_common::ports::FileStore,
+        schema: &uenv_contracts::ContractSchema,
+        now: u64,
+    ) -> Result<()> {
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .pressure_tick(
+                files,
+                schema,
+                now,
+                self.epoch,
+                self.strategy,
+                self.exploration_reserve_ratio,
+                self.resource_shadow,
+            )
+    }
     pub fn schedule_waiting(&self, now: u64) -> Result<()> {
         self.repository
             .lock()

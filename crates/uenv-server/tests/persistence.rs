@@ -1243,3 +1243,154 @@ fn late_stop_preserves_complete_terminal_outcomes_but_not_partial_windows() {
         assert_eq!(page["items"][0]["ended"], 1);
     }
 }
+
+#[test]
+fn automatic_resume_rolls_back_without_capacity_and_fences_manual_pause_generations() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let batch = fixture("batch_request");
+    let plan = fixture("execution_plan");
+    let id = plan["episode_id"].as_str().unwrap();
+    let run = plan["run_id"].as_str().unwrap();
+    let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
+    server
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let mut worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 100_000;
+
+    // Pause is only meaningful for a running episode.
+    assert_eq!(
+        server
+            .pause_episode(&json!({"request_id":"p0","episode_id":id}), now)
+            .unwrap_err()
+            .code,
+        "EPISODE_NOT_RUNNING"
+    );
+
+    worker["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("checkpoint.v2"));
+    worker["instance_id"] = json!("boot");
+    worker["preparation_slots"] = json!(1);
+    worker["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("resource_admission.v1"));
+    let budget = worker["resource_capacity"]["memory_bytes"]
+        .as_u64()
+        .unwrap();
+    worker["resource_capacity"]["memory_bytes"] = json!(budget * 4);
+    server.register_worker(&worker).unwrap();
+    server.heartbeat_worker(&json!({"worker_id":"w1","timestamp_ms":now,"available_slots":1,"preparation_ready":true,"active_leases":[],"draining":false}),now).unwrap();
+    server.prepare_waiting(now).unwrap();
+    for (mut report, cancel) in server.preparation_commands("w1").unwrap() {
+        assert!(!cancel);
+        report.as_object_mut().unwrap().remove("selection");
+        report.as_object_mut().unwrap().remove("deadline_at_ms");
+        report["state"] = json!("ready");
+        server.report_preparation("w1", &report, now).unwrap();
+    }
+    let first = server.dispatch(id, &worker, 1, now, 5000).unwrap();
+    server
+        .pause_episode(&json!({"request_id":"p1","episode_id":id}), now)
+        .unwrap();
+    // Repeating the request is a no-op.
+    server
+        .pause_episode(&json!({"request_id":"p2","episode_id":id}), now)
+        .unwrap();
+
+    let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
+    let trace = files.put_json(&json!({"fixture":"paused"})).unwrap();
+    let state = json!({"version":2,"episode_id":id,"epoch":"e:a1","plan_digest":format!("sha256:{}", "a".repeat(64)),"next_operation_seq":1});
+    let state_ref = files.put_json(&state).unwrap();
+    let manifest = json!({
+        "checkpoint_id": "c1", "episode_id": id, "epoch": "e:a1", "generation": 1,
+        "attempt_id": 1, "state_ref": state_ref, "plan_digest": format!("sha256:{}", "a".repeat(64)),
+        "next_operation_seq": 1, "created_at_ms": now,
+    });
+    let result = json!({"run_id":run,"episode_id":id,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"attempt_id":1,"execution_status":"paused","cleanup_status":"completed","trajectory_ref":trace,"started_at_ms":now,"finished_at_ms":now+1,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":1},"checkpoint":manifest});
+    let report = json!({"lease":first["lease"],"result":result});
+    server.accept_result(&report, &schema, now + 2).unwrap();
+
+    // Isolated repository fixture: construct the already-persisted policy
+    // intent/healthy window, then exercise the real resume + reserve transaction.
+    // This is not an end-to-end pressure sampling experiment.
+    let db = rusqlite::Connection::open(temp.path().join("server.db")).unwrap();
+    db.execute("INSERT INTO episode_pressure_actions(episode_id,attempt_id,worker_id,lease,requested_at_ms,pause_timeout_at_ms) VALUES(?,1,'w1',?,?,?)",rusqlite::params![id, first["lease"].to_string(),now,now+5000]).unwrap();
+    let healthy = now + 31_000;
+    db.execute(
+        "INSERT INTO worker_pressure_windows VALUES('w1','boot',?,?)",
+        rusqlite::params![healthy, now],
+    )
+    .unwrap();
+    let mut hb = json!({"worker_id":"w1","timestamp_ms":healthy,"available_slots":1,"active_leases":[],"preparation_ready":true,"draining":false,"available_resources":{"memory_bytes":0},"resource_observation":{"state":"normal","age_ms":0}});
+    db.execute(
+        "UPDATE workers SET heartbeat=?,seen_at_ms=?",
+        rusqlite::params![hb.to_string(), healthy],
+    )
+    .unwrap();
+    server
+        .pressure_tick(
+            &files,
+            &schema,
+            healthy,
+            1,
+            uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
+            0.15,
+            true,
+        )
+        .unwrap();
+    assert_eq!(server.statuses(run).unwrap()[0].1, "paused");
+    assert_eq!(server.paused_checkpoint(id).unwrap(), manifest);
+    assert!(server.assigned("w1").unwrap().is_empty());
+    hb["available_resources"]["memory_bytes"] = json!(budget * 4);
+    db.execute("UPDATE workers SET heartbeat=?", [hb.to_string()])
+        .unwrap();
+    // A later manually paused attempt must not match the older auto-pause.
+    db.execute("UPDATE episode_pressure_actions SET attempt_id=99", [])
+        .unwrap();
+    server
+        .pressure_tick(
+            &files,
+            &schema,
+            healthy,
+            1,
+            uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
+            0.15,
+            true,
+        )
+        .unwrap();
+    assert_eq!(server.statuses(run).unwrap()[0].1, "paused");
+    db.execute("UPDATE episode_pressure_actions SET attempt_id=1", [])
+        .unwrap();
+    server
+        .pressure_tick(
+            &files,
+            &schema,
+            healthy,
+            1,
+            uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
+            0.15,
+            true,
+        )
+        .unwrap();
+    let assigned = server.assigned("w1").unwrap();
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(assigned[0].0["plan"]["attempt_id"], 2);
+    assert_eq!(assigned[0].0["consumed_usage"], result["usage"]);
+    assert_eq!(
+        assigned[0].0["plan"]["deadline_at_ms"],
+        plan["deadline_at_ms"]
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT resumed_attempt_id FROM episode_pressure_actions",
+            [],
+            |r| r.get::<_, u64>(0)
+        )
+        .unwrap(),
+        2
+    );
+}

@@ -284,6 +284,10 @@ impl WorkerLedger {
         db.execute_batch("CREATE TABLE IF NOT EXISTS cancellations(episode_id TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS attempt_cancellations(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id));")
             .map_err(db_error)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS executions(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,dispatch TEXT NOT NULL,result TEXT,acked INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(episode_id,attempt_id));").map_err(db_error)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS worker_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL); INSERT INTO worker_metadata(key,value) VALUES('storage_identity',lower(hex(randomblob(32)))) ON CONFLICT DO NOTHING;").map_err(db_error)?;
+        if !db.prepare("SELECT name FROM pragma_table_info('executions') WHERE name='delivery_disposition'").map_err(db_error)?.exists([]).map_err(db_error)? {
+            db.execute_batch("ALTER TABLE executions ADD COLUMN delivery_disposition TEXT NOT NULL DEFAULT 'unknown';").map_err(db_error)?;
+        }
         db.execute_batch("CREATE TABLE IF NOT EXISTS instance_sessions(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,state TEXT NOT NULL,handle TEXT,updated_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id)); CREATE TABLE IF NOT EXISTS instance_operations(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,operation_id TEXT NOT NULL,payload_digest TEXT NOT NULL,state TEXT NOT NULL,response TEXT,updated_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id,operation_id)); CREATE TABLE IF NOT EXISTS instance_orphans(episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,orphan_id TEXT NOT NULL,handle TEXT,attempts INTEGER NOT NULL DEFAULT 0,remote_cleanup_state TEXT NOT NULL DEFAULT 'orphan_pending',updated_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id));").map_err(db_error)?;
         let orphan_columns: Vec<String> = db
             .prepare("PRAGMA table_info(instance_orphans)")
@@ -507,6 +511,27 @@ impl WorkerLedger {
         now: u64,
         capacity: u64,
     ) -> Result<bool> {
+        self.claim_checked(
+            dispatch,
+            schema,
+            worker_id,
+            epoch,
+            now,
+            capacity,
+            |_| Ok(()),
+        )
+    }
+
+    pub fn claim_checked(
+        &mut self,
+        dispatch: &Value,
+        schema: &ContractSchema,
+        worker_id: &str,
+        epoch: u64,
+        now: u64,
+        capacity: u64,
+        admit: impl FnOnce(&[Value]) -> Result<()>,
+    ) -> Result<bool> {
         schema.validate("DispatchRequest", dispatch)?;
         validate_execution_plan(&dispatch["plan"], schema)?;
         uenv_common::lease::verify(worker_id, dispatch, epoch, now)?;
@@ -533,7 +558,7 @@ impl WorkerLedger {
             }
             return Ok(false);
         }
-        let cleanup_pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM executions e LEFT JOIN resource_cleanup c ON c.episode_id=e.episode_id AND c.attempt_id=e.attempt_id WHERE json_extract(e.result,'$.cleanup_status')='failed' AND COALESCE(c.completed,0)=0)",[],|r|r.get(0)).map_err(db_error)?;
+        let cleanup_pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM executions e LEFT JOIN resource_cleanup c ON c.episode_id=e.episode_id AND c.attempt_id=e.attempt_id WHERE e.result IS NOT NULL AND json_extract(e.result,'$.cleanup_status')<>'completed' AND COALESCE(c.completed,0)=0)",[],|r|r.get(0)).map_err(db_error)?;
         if cleanup_pending {
             return Err(ControlError::new("WORKER_CLEANUP_PENDING"));
         }
@@ -550,6 +575,19 @@ impl WorkerLedger {
         }
         if !resource_admission && active >= capacity {
             return Err(ControlError::new("WORKER_CAPACITY_EXCEEDED"));
+        }
+        if resource_admission {
+            let mut query = tx
+                .prepare("SELECT dispatch FROM executions WHERE result IS NULL")
+                .map_err(db_error)?;
+            let active = query
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(db_error)?
+                .map(|r| decode(r.map_err(db_error)?))
+                .collect::<Result<Vec<_>>>()?;
+            admit(&active)?;
+        } else {
+            admit(&[])?;
         }
         tx.execute(
             "INSERT INTO executions(episode_id,attempt_id,dispatch) VALUES(?,?,?)",
@@ -794,13 +832,17 @@ impl WorkerLedger {
         Ok(())
     }
     pub fn acknowledge(&mut self, report: &Value) -> Result<()> {
+        self.acknowledge_delivery(report, true)
+    }
+    pub fn acknowledge_delivery(&mut self, report: &Value, accepted: bool) -> Result<()> {
         self.validate_acknowledgement(report)?;
         let result = &report["result"];
         let changed = self
             .db
             .execute(
-                "UPDATE executions SET acked=1 WHERE episode_id=? AND attempt_id=? AND result=?",
+                "UPDATE executions SET acked=1,delivery_disposition=CASE WHEN delivery_disposition='accepted' THEN delivery_disposition ELSE ? END WHERE episode_id=? AND attempt_id=? AND result=?",
                 params![
+                    if accepted { "accepted" } else { "obsolete" },
                     string(result, "episode_id")?,
                     u64_field(result, "attempt_id")?,
                     encode(result)?
@@ -811,6 +853,56 @@ impl WorkerLedger {
             return Err(ControlError::new("ACK_RESULT_MISMATCH"));
         }
         Ok(())
+    }
+    pub fn storage_identity(&self) -> Result<String> {
+        self.db
+            .query_row(
+                "SELECT value FROM worker_metadata WHERE key='storage_identity'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_error)
+    }
+    /// Export roots while the caller holds the daemon/database and store
+    /// maintenance locks. ACK alone is deliberately not an upload proof.
+    pub fn checkpoint_retention(
+        &self,
+    ) -> Result<(Vec<Value>, std::collections::BTreeSet<(String, u64)>)> {
+        let blocked:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM executions e WHERE result IS NULL OR acked=0 OR (json_extract(result,'$.cleanup_status')<>'completed' AND NOT EXISTS(SELECT 1 FROM resource_cleanup c WHERE c.episode_id=e.episode_id AND c.attempt_id=e.attempt_id AND c.completed=1 AND c.reported=1))) OR EXISTS(SELECT 1 FROM preparations WHERE acked=0 OR json_extract(report,'$.state')='preparing')",[],|r|r.get(0)).map_err(db_error)?;
+        if blocked {
+            return Err(ControlError::new("CHECKPOINT_MAINTENANCE_BUSY"));
+        }
+        let mut accepted = std::collections::BTreeSet::new();
+        let mut roots = Vec::new();
+        let mut q = self
+            .db
+            .prepare(
+                "SELECT episode_id,attempt_id,dispatch,result,delivery_disposition FROM executions",
+            )
+            .map_err(db_error)?;
+        let rows = q
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(db_error)?;
+        for row in rows {
+            let (episode, attempt, dispatch, result, disposition) = row.map_err(db_error)?;
+            if disposition == "accepted" {
+                accepted.insert((episode, attempt));
+            } else {
+                roots.push(json!({"dispatch":decode(dispatch)?,"result":decode(result)?}));
+            }
+            if roots.len() + accepted.len() > 1_000_000 {
+                return Err(ControlError::new("MAINTENANCE_REFERENCE_LIMIT"));
+            }
+        }
+        Ok((roots, accepted))
     }
     pub fn pending_spool_cleanup(&self, limit: usize) -> Result<Vec<Value>> {
         let mut query = self.db.prepare("SELECT dispatch FROM executions WHERE acked=1 AND spool_cleared=0 ORDER BY episode_id,attempt_id LIMIT ?").map_err(db_error)?;

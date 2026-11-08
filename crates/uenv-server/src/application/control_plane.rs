@@ -14,6 +14,7 @@ pub struct ControlPlane {
     pub application: Arc<EpisodeApplication>,
     pub registry: WorkerRegistry,
     placement: PlacementScheduler,
+    pressure_pause: bool,
 }
 impl ControlPlane {
     pub fn new(
@@ -44,7 +45,12 @@ impl ControlPlane {
             application,
             registry,
             placement,
+            pressure_pause: false,
         })
+    }
+    pub fn with_pressure_pause(mut self, enabled: bool) -> Self {
+        self.pressure_pause = enabled;
+        self
     }
     /// Node identity is declared by the caller; it is not an authentication credential.
     pub fn worker_id(&self, metadata: &tonic::metadata::MetadataMap) -> Result<String, Status> {
@@ -77,6 +83,16 @@ impl ControlPlane {
             .map_err(|_| Status::internal("DATABASE_LOCK_POISONED"))?
             .prepare_waiting(now)
             .map_err(status)?;
+        if self.pressure_pause {
+            let files = uenv_common::storage::LocalFileStore::open(&self.application.files)
+                .map_err(status)?;
+            if let Err(error) = self
+                .placement
+                .pressure_tick(&files, &self.application.schema, now)
+            {
+                eprintln!("Pressure policy deferred: {}", error.code);
+            }
+        }
         self.placement.schedule_waiting(now).map_err(status)?;
         let mut deliveries = Vec::new();
         for snapshot in self.registry.snapshots().map_err(status)? {
@@ -103,12 +119,12 @@ impl ControlPlane {
         stream::iter(deliveries)
             .map(
                 |(endpoint, checkpoint_supported, commands, preparations)| async move {
-                    worker_client::deliver_preparations(
+                    let preparation_result = worker_client::deliver_preparations(
                         &endpoint,
                         preparations,
                         &self.application.schema,
                     )
-                    .await?;
+                    .await;
                     let app = self.application.clone();
                     let schema_commands = commands.clone();
                     let schema =
@@ -116,8 +132,15 @@ impl ControlPlane {
                             .await
                             .map_err(|_| Status::internal("METADATA_TASK_FAILED"))?
                             .map_err(status)?;
-                    worker_client::deliver(&endpoint, checkpoint_supported, commands, &schema, now)
-                        .await
+                    let command_result = worker_client::deliver(
+                        &endpoint,
+                        checkpoint_supported,
+                        commands,
+                        &schema,
+                        now,
+                    )
+                    .await;
+                    preparation_result.and(command_result)
                 },
             )
             .buffer_unordered(32)

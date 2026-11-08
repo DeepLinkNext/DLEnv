@@ -7,6 +7,11 @@
 //! manifest always points at a verified object. Manifest rows are never
 //! updated; recovery reads the newest committed generation.
 
+#[path = "checkpoint_gc.rs"]
+mod maintenance;
+pub use maintenance::prune_checkpoints;
+#[path = "recovery_telemetry.rs"]
+mod telemetry;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::TransactionBehavior;
@@ -91,6 +96,7 @@ impl FileStore for SnapshotStorageGuard<'_> {
 pub struct CheckpointStore {
     db: Mutex<Connection>,
     files_root: PathBuf,
+    observations: Mutex<std::collections::BTreeMap<(String, u64), telemetry::Observation>>,
     live_claims: Mutex<std::collections::BTreeSet<(String, String, u64)>>,
 }
 
@@ -121,6 +127,15 @@ impl CheckpointStore {
                episode_id TEXT NOT NULL, epoch TEXT NOT NULL, generation INTEGER NOT NULL,
                attempt_id INTEGER NOT NULL, claimed_at_ms INTEGER NOT NULL,
                PRIMARY KEY(episode_id, epoch, generation));
+             CREATE TABLE IF NOT EXISTS checkpoint_costs(
+               episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,phase TEXT NOT NULL,
+               sample TEXT NOT NULL,created_at_ms INTEGER NOT NULL,PRIMARY KEY(episode_id,attempt_id,phase));
+             CREATE TABLE IF NOT EXISTS checkpoint_objects(
+               digest TEXT PRIMARY KEY,reference TEXT NOT NULL,kind TEXT NOT NULL,
+               first_seen_at_ms INTEGER NOT NULL,reclaimed_at_ms INTEGER);
+             CREATE TABLE IF NOT EXISTS checkpoint_object_uses(
+               digest TEXT NOT NULL,episode_id TEXT NOT NULL,attempt_id INTEGER NOT NULL,
+               PRIMARY KEY(digest,episode_id,attempt_id));
              CREATE TABLE IF NOT EXISTS pause_requests(
                episode_id TEXT PRIMARY KEY, requested_at_ms INTEGER NOT NULL,
                attempt_id INTEGER NOT NULL, lease_id TEXT NOT NULL);",
@@ -149,6 +164,7 @@ impl CheckpointStore {
             db: Mutex::new(db),
             files_root: files_root.to_path_buf(),
             live_claims: Mutex::new(Default::default()),
+            observations: Default::default(),
         }))
     }
 
@@ -468,6 +484,7 @@ impl OperationLedger for LedgerHandle {
             .map_err(db_error)?;
         match existing {
             None => {
+                self.store.new_operation(&self.episode_id);
                 db.execute(
                     "INSERT INTO episode_operations(episode_id,epoch,operation_id,kind,request_digest,state,result,updated_at_ms) \
                      VALUES(?,?,?,?,?,'accepted',NULL,?)",
@@ -500,7 +517,10 @@ impl OperationLedger for LedgerHandle {
                     // the row stays accepted until the new execution
                     // completes it. A tool call may already have mutated
                     // the environment: never blindly re-execute it.
-                    _ if stored_kind == "model" => Ok(OperationAdmission::Execute),
+                    _ if stored_kind == "model" => {
+                        self.store.new_operation(&self.episode_id);
+                        Ok(OperationAdmission::Execute)
+                    }
                     _ => Err(ControlError::new(CHECKPOINT_OPERATION_UNKNOWN)),
                 }
             }
@@ -517,6 +537,10 @@ struct SinkHandle {
 }
 
 impl CheckpointSink for SinkHandle {
+    fn checkpoint_started(&mut self) {
+        self.store.saving(&self.episode_id, self.attempt_id);
+    }
+
     fn commit_checkpoint(
         &mut self,
         state: &Value,
@@ -615,13 +639,35 @@ impl CheckpointSink for SinkHandle {
         if let Some(reference) = state.get("workspace_snapshot_ref").filter(|v| !v.is_null()) {
             manifest["workspace_snapshot_ref"] = reference.clone();
         }
+        // Only objects written by the checkpoint writer become GC candidates.
+        // Referenced user artifacts remain roots, never assumed exclusive.
+        let mut owned = vec![
+            (reference.clone(), "state"),
+            (state["operation_log_ref"].clone(), "log"),
+        ];
+        if let Some(workspace) = state.get("workspace_snapshot_ref").filter(|v| !v.is_null()) {
+            owned.push((workspace.clone(), "workspace"));
+        }
+        for chunk in state["workspace_chunks"].as_array().into_iter().flatten() {
+            owned.push((chunk.clone(), "chunk"));
+        }
+        for (object, kind) in owned {
+            let digest = string(&object, "digest")?;
+            files.open_reader(&object)?;
+            tx.execute("INSERT INTO checkpoint_objects(digest,reference,kind,first_seen_at_ms) VALUES(?,?,?,?) ON CONFLICT(digest) DO UPDATE SET reclaimed_at_ms=NULL",params![digest,encode(&object)?,kind,now]).map_err(db_error)?;
+            tx.execute("INSERT OR IGNORE INTO checkpoint_object_uses(digest,episode_id,attempt_id) VALUES(?,?,?)",params![digest,self.episode_id,self.attempt_id]).map_err(db_error)?;
+        }
         tx.execute("INSERT INTO checkpoints(episode_id,epoch,generation,manifest,created_at_ms) VALUES(?,?,?,?,?)",
             params![self.episode_id,self.epoch,generation,encode(&manifest)?,now]).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
+        drop(db);
+        self.store
+            .saved(&self.episode_id, self.attempt_id, &manifest);
         Ok(manifest)
     }
 
     fn invalidate(&mut self) -> Result<()> {
+        self.store.invalidated(&self.episode_id, self.attempt_id);
         self.store
             .lock()?
             .execute(

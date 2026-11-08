@@ -65,27 +65,39 @@ pub async fn deliver(
         channel,
         uenv_common::service_auth::Outgoing(endpoint.to_owned()),
     );
+    let mut delivery_error = None;
     for (dispatch, cancelled, pause) in commands {
-        let expired = dispatch["lease"]["expires_at_ms"].as_u64().unwrap_or(0) <= now;
-        if pause && !cancelled && !expired {
-            // Preserve the full accepted attempt, lease and budget identity.
-            let value = wire::from_json("DispatchRequest", &dispatch, schema)
-                .map_err(|e| Status::failed_precondition(e.code))?;
-            client.pause_episode(Request::new(value)).await?;
-            continue;
+        let delivered: std::result::Result<(), Status> = async {
+            let expired = dispatch["lease"]["expires_at_ms"].as_u64().unwrap_or(0) <= now;
+            if pause && !cancelled && !expired {
+                // Preserve the full accepted attempt, lease and budget identity.
+                let value = wire::from_json("DispatchRequest", &dispatch, schema)
+                    .map_err(|e| Status::failed_precondition(e.code))?;
+                client.pause_episode(Request::new(value)).await?;
+                return Ok(());
+            }
+            if cancelled || expired {
+                let value = wire::from_json("DispatchRequest", &dispatch, schema)
+                    .map_err(|e| Status::failed_precondition(e.code))?;
+                let request = Request::new(value);
+                client.abort_dispatch(request).await?;
+            } else {
+                let value = wire::from_json("DispatchRequest", &dispatch, schema)
+                    .map_err(|e| Status::failed_precondition(e.code))?;
+                let request = Request::new(value);
+                client.dispatch(request).await?;
+            }
+            Ok(())
         }
-        if cancelled || expired {
-            let value = wire::from_json("DispatchRequest", &dispatch, schema)
-                .map_err(|e| Status::failed_precondition(e.code))?;
-            let request = Request::new(value);
-            client.abort_dispatch(request).await?;
-        } else {
-            let value = wire::from_json("DispatchRequest", &dispatch, schema)
-                .map_err(|e| Status::failed_precondition(e.code))?;
-            let request = Request::new(value);
-            client.dispatch(request).await?;
+        .await;
+        if let Err(error) = delivered {
+            delivery_error.get_or_insert(error);
         }
     }
+    if let Some(error) = delivery_error {
+        return Err(error);
+    }
+
     pause_error.map_or(Ok(()), |error| Err(Status::failed_precondition(error.code)))
 }
 
@@ -223,8 +235,10 @@ pub async fn proxy_instance(
         .map_err(|e| Status::invalid_argument(e.code))?;
     let deadline = uenv_common::lease::instance_deadline(plan)
         .map_err(|e| Status::failed_precondition(e.code))?
-        .min(uenv_contracts::u64_field(&request["lease"], "expires_at_ms")
-            .map_err(|e| Status::failed_precondition(e.code))?);
+        .min(
+            uenv_contracts::u64_field(&request["lease"], "expires_at_ms")
+                .map_err(|e| Status::failed_precondition(e.code))?,
+        );
     let remaining = deadline.saturating_sub(SystemClock.unix_time_ms());
     if remaining == 0 {
         return Err(Status::deadline_exceeded("INSTANCE_SESSION_TIMEOUT"));

@@ -105,6 +105,7 @@ pub async fn upload_result(
             .map_err(|_| Status::internal("FILE_UPLOAD_FAILED"))?
             .map_err(status)?;
         Ok(Response::new(pb::Ack {
+            negotiated_capabilities: Vec::new(),
             accepted: Some(true),
             code: Some("OK".into()),
             message: Some(String::new()),

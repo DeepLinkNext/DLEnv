@@ -75,6 +75,8 @@ pub struct WorkerCoordinator {
     synchronized: Arc<AtomicBool>,
     admission: Arc<Mutex<()>>,
     inflight: Arc<AtomicUsize>,
+    recovering: Arc<AtomicUsize>,
+    recovery_serial: Arc<tokio::sync::Mutex<()>>,
 }
 impl WorkerCoordinator {
     pub fn new(
@@ -83,6 +85,7 @@ impl WorkerCoordinator {
         server: Arc<dyn WorkerServer>,
         preparation: Arc<super::prewarm::PrewarmManager>,
     ) -> Self {
+        let recovering = service.recovering.clone();
         Self {
             service,
             preparation,
@@ -96,6 +99,8 @@ impl WorkerCoordinator {
             synchronized: Default::default(),
             admission: Default::default(),
             inflight: Default::default(),
+            recovering,
+            recovery_serial: Default::default(),
         }
     }
     pub async fn prepare_resources(&self, request: Value) -> Result<()> {
@@ -111,6 +116,9 @@ impl WorkerCoordinator {
         }
         if self.draining.load(Ordering::SeqCst) {
             return Err(ControlError::new("WORKER_DRAINING"));
+        }
+        if self.recovering.load(Ordering::SeqCst) != 0 {
+            return Err(ControlError::new("WORKER_RECOVERING"));
         }
         let id = string(&request, "preparation_id")?.to_owned();
         if id != uenv_common::preparation::key(&request["selection"])? {
@@ -141,6 +149,7 @@ impl WorkerCoordinator {
                 self.results_ready.notify_one();
                 return Ok(());
             }
+            self.service.preparation_pressure_check()?;
             if active.len() >= self.preparation.queue_capacity() {
                 return Err(ControlError::new("PREPARATION_QUEUE_FULL"));
             }
@@ -266,6 +275,7 @@ impl WorkerCoordinator {
         Ok(self.synchronized.load(Ordering::SeqCst)
             && self.preparation.is_ready()
             && !self.draining.load(Ordering::SeqCst)
+            && self.recovering.load(Ordering::SeqCst) == 0
             && !self.service.has_pending_cleanup()?)
     }
 
@@ -387,6 +397,7 @@ impl WorkerCoordinator {
         let mut deliveries = stream::iter(reports)
             .map(|report| async move {
                 let outcome = async {
+                    self.service.reporting(&report);
                     if !self
                         .server
                         .report_result(
@@ -415,7 +426,7 @@ impl WorkerCoordinator {
                         "Result report discarded for {} attempt {}: {}",
                         report["result"]["episode_id"], report["result"]["attempt_id"], error
                     );
-                    if let Err(ack_error) = self.service.acknowledge(&report) {
+                    if let Err(ack_error) = self.service.acknowledge_delivery(&report, false) {
                         first_error.get_or_insert(ack_error);
                     }
                 }
@@ -443,7 +454,12 @@ impl WorkerCoordinator {
             .map_err(|_| ControlError::new("CLEANUP_RETRY_TASK_FAILED"))??;
         self.service.retry_instance_orphans()?;
         let mut heartbeat = self.service.heartbeat()?;
-        if let Some(available) = self
+        if let Some(memory) = heartbeat
+            .pointer("/resource_observation/available_bytes")
+            .cloned()
+        {
+            heartbeat["available_resources"] = json!({"memory_bytes":memory});
+        } else if let Some(available) = self
             .executor
             .available_resources(self.service.registration())
         {
@@ -452,7 +468,9 @@ impl WorkerCoordinator {
         heartbeat["ready_preparations"] = serde_json::json!(self.preparation.advisory_keys());
         heartbeat["preparation_ready"] = Value::Bool(self.preparation.is_ready());
         heartbeat["draining"] = Value::Bool(
-            self.draining.load(Ordering::SeqCst) || self.service.has_pending_cleanup()?,
+            self.draining.load(Ordering::SeqCst)
+                || self.recovering.load(Ordering::SeqCst) != 0
+                || self.service.has_pending_cleanup()?,
         );
         self.server
             .heartbeat(self.service.registration(), &heartbeat)
@@ -614,10 +632,65 @@ impl WorkerCoordinator {
         self.service.request_pause(&dispatch)
     }
 
+    /// Register the entire startup batch before exposing RPC or heartbeats.
+    /// Original leases stay reserved; reporting and cancellation keep running.
+    pub fn recover_interrupted(&self, attempts: Vec<(Value, Value)>) -> Result<()> {
+        if attempts.is_empty() {
+            return Ok(());
+        }
+        let recovery = self.recovery_guard()?;
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        let inflight = Inflight(self.inflight.clone());
+        let this = self.clone();
+        tokio::spawn(async move {
+            let (_recovery, _inflight) = (recovery, inflight);
+            for (dispatch, resume) in attempts {
+                if let Err(error) = this.dispatch_resume(dispatch, resume).await {
+                    eprintln!("Checkpoint resume failed: {} {}", error.code, error);
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn recovery_guard(&self) -> Result<Inflight> {
+        let _gate = self
+            .admission
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_ADMISSION_LOCK_POISONED"))?;
+        self.recovering.fetch_add(1, Ordering::SeqCst);
+        Ok(Inflight(self.recovering.clone()))
+    }
+
     /// Re-execute an interrupted attempt from its committed checkpoint after
     /// a Worker restart. Mirrors `dispatch` admission, but the durable claim
     /// already exists, so the service resumes instead of claiming.
     pub async fn dispatch_resume(&self, dispatch: Value, resume: Value) -> Result<()> {
+        let _recovery = self.recovery_guard()?;
+        let _serial = self.recovery_serial.lock().await;
+        match self.dispatch_resume_inner(dispatch.clone(), resume).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // Preparation/deadline failures must complete the existing
+                // claim through the same cleanup/outbox path as run failures.
+                let this = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    this.service.execute_resumed(
+                        &dispatch,
+                        this.service.schema(),
+                        |_| Err(error),
+                        |plan| this.executor.recover(plan),
+                    )?;
+                    this.results_ready.notify_one();
+                    Ok(())
+                })
+                .await
+                .map_err(|_| ControlError::new("WORKER_RESUME_TASK_FAILED"))?
+            }
+        }
+    }
+
+    async fn dispatch_resume_inner(&self, dispatch: Value, resume: Value) -> Result<()> {
         // Recovery uses the same fixed-selection preparation before resuming an
         // existing ledger claim; it never creates another execution attempt.
         if let Some(selection) = uenv_common::preparation::selection(&dispatch["plan"])? {

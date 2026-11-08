@@ -126,6 +126,20 @@ pub trait EpisodeRepository: Send + crate::domain::run_management::RunManagement
         now: u64,
         lease_ms: u64,
     ) -> Result<()>;
+    fn pressure_tick(
+        &mut self,
+        _files: &dyn uenv_common::ports::FileStore,
+        _schema: &ContractSchema,
+        _now: u64,
+        _epoch: u64,
+        _strategy: crate::domain::placement_policy::PlacementStrategy,
+        _ratio: f64,
+        _shadow: bool,
+    ) -> Result<()> {
+        Err(uenv_contracts::ControlError::new(
+            "PRESSURE_POLICY_UNSUPPORTED",
+        ))
+    }
     fn next_scheduling_wakeup(&self, now: u64) -> Result<Option<u64>>;
     fn confirm_cleanup(&mut self, worker_id: &str, confirmation: &Value, now: u64) -> Result<bool>;
     /// Persist or project an instance state report after exact dispatch/lease

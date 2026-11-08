@@ -92,7 +92,10 @@ pub fn current_capacity(snapshot: &Value, now: u64) -> Result<Option<WorkerCapac
         observed_allocations: reservations
             .iter()
             .filter(|d| {
-                heartbeat["active_leases"]
+                heartbeat
+                    .get("resource_observation")
+                    .and_then(|o| o.get("observed_leases"))
+                    .unwrap_or(&heartbeat["active_leases"])
                     .as_array()
                     .unwrap()
                     .contains(&d["lease"]["lease_id"])

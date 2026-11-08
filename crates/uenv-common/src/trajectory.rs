@@ -135,8 +135,7 @@ pub fn result_references(
         crate::references::collect_references(value, &mut references);
     }
     if let Some(reference) = result.pointer("/checkpoint/state_ref") {
-        let state: Value = serde_json::from_slice(&files.read(reference)?)
-            .map_err(|_| crate::ControlError::new("CHECKPOINT_STATE_INVALID"))?;
+        let state = crate::validation::read_checkpoint_state(files, reference)?;
         // The checkpoint is a portable execution package. Older trajectory
         // segments are not guaranteed to contain every replay dependency.
         crate::references::collect_references(&state, &mut references);

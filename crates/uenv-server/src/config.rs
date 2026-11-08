@@ -49,9 +49,11 @@ pub struct PlacementSettings {
     /// shadow gate no longer blocks placement; it is an alerting projection.
     #[serde(default = "default_true")]
     pub resource_shadow: bool,
+    #[serde(default)]
+    pub pressure_pause: bool,
     /// Fraction of registered `resource_capacity` held back for cold/provisional
     /// admissions while `resource_estimate` is on. Trusted / request_spec
-    /// admissions pack against full capacity. See docs/worker/261106.
+    /// admissions omit this exploration discount; node guards still apply.
     #[serde(default = "default_exploration_reserve_ratio")]
     pub exploration_reserve_ratio: f64,
 }
@@ -71,6 +73,7 @@ impl Default for PlacementSettings {
             schedule_retry_interval_ms: 500,
             resource_estimate: true,
             resource_shadow: true,
+            pressure_pause: false,
             exploration_reserve_ratio: 0.15,
         }
     }
@@ -108,7 +111,10 @@ impl DeploymentSettings {
         }
         if let Some(rest) = &self.rest {
             if rest.listen == self.listen
-                || self.metrics.as_ref().is_some_and(|m| m.listen == rest.listen)
+                || self
+                    .metrics
+                    .as_ref()
+                    .is_some_and(|m| m.listen == rest.listen)
             {
                 return Err("rest.listen must be a separate listener".into());
             }
@@ -155,6 +161,9 @@ impl DeploymentSettings {
         if self.scheduler.schedule_retry_interval_ms == 0 {
             return Err("scheduler.schedule_retry_interval_ms must be positive".into());
         }
+        if self.scheduler.pressure_pause && !self.scheduler.resource_estimate {
+            return Err("scheduler.pressure_pause requires resource_estimate".into());
+        }
         if self.scheduler.resource_estimate && !self.scheduler.resource_shadow {
             return Err("scheduler.resource_estimate requires scheduler.resource_shadow so estimate observations continue".into());
         }
@@ -162,9 +171,7 @@ impl DeploymentSettings {
             && self.scheduler.exploration_reserve_ratio >= 0.0
             && self.scheduler.exploration_reserve_ratio < 1.0)
         {
-            return Err(
-                "scheduler.exploration_reserve_ratio must be in [0, 1)".into(),
-            );
+            return Err("scheduler.exploration_reserve_ratio must be in [0, 1)".into());
         }
         crate::domain::model_service::ModelServiceCatalog::new(self.model_services.clone())
             .map_err(|error| error.code.to_owned())?;

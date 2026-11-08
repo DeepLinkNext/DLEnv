@@ -1276,3 +1276,53 @@ fn paused_ack_releases_source_ledger_but_preserves_a_concurrent_resume() {
         }
     }
 }
+
+#[test]
+fn local_resource_rejection_rolls_back_claim_and_idempotent_replay_skips_readmission() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let plan = fixture("execution_plan");
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
+    let make = |id: &str| {
+        let mut next = plan.clone();
+        next["episode_id"] = json!(id);
+        let next = uenv_common::validation::seal_plan(&next).unwrap();
+        json!({"plan":next,"lease":uenv_server::application::lease::issue("w1",1,now+1000).unwrap(),"remaining_timeout_ms":1000,
+            "consumed_usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0},"admission_mode":"resources",
+            "scheduling_estimate":{"resources":plan["backend"]["resources"],"source":"platform_default","profile_version":0}})
+    };
+    let mut ledger = WorkerLedger::open(&tmp.path().join("worker.db")).unwrap();
+    let first = make("first");
+    let second = make("second");
+    assert!(
+        ledger
+            .claim_checked(&first, &schema, "w1", 1, now, 1, |active| {
+                assert!(active.is_empty());
+                Ok(())
+            })
+            .unwrap()
+    );
+    let error = ledger
+        .claim_checked(&second, &schema, "w1", 1, now, 1, |active| {
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0], first);
+            Err(uenv_contracts::ControlError::new(
+                "WORKER_RESOURCE_REJECTED",
+            ))
+        })
+        .unwrap_err();
+    assert_eq!(error.code, "WORKER_RESOURCE_REJECTED");
+    assert_eq!(ledger.unfinished().unwrap().len(), 1);
+    assert!(
+        !ledger
+            .claim_checked(&first, &schema, "w1", 1, now, 1, |_| panic!(
+                "replay must not be re-admitted"
+            ))
+            .unwrap()
+    );
+    assert!(
+        ledger
+            .claim_checked(&second, &schema, "w1", 1, now, 1, |_| Ok(()))
+            .unwrap()
+    );
+}

@@ -22,7 +22,7 @@ from deploy.installer.topology import load_cluster, effective_configs, check_hos
 from deploy.installer.content import yaml
 from deploy.installer.state import atomic, write_json, deployment_lock
 from deploy.installer.configuration import configuration_changes
-from deploy.installer.node import worker_startup_timeout
+from deploy.installer.node import worker_startup_timeout, control_resources
 from deploy.installer.release import release_directory, validate_release
 from deploy.installer.release_files import file_digest, payload_files
 from deploy.installer.ssh import connection
@@ -301,7 +301,39 @@ def host_inventory(client, node):
     return identity, path, int(cpu), int(float(memory))
 
 
-def check_hosts(cluster, inventories):
+def worker_control_budgets(cluster, source, clients, selected=None, installed_sources=None):
+    """Ask the release owner on Linux; never execute target binaries locally.
+
+    Untouched nodes retain their installed version. Selected nodes query the
+    checksum-verified candidate in their existing, release-scoped stage.
+    """
+    budgets = {}
+    for node in cluster.nodes:
+        if 'worker' not in node.roles:
+            continue
+        config = effective_configs(cluster, node)['worker']
+        settings = {'worker_capacity': config['capacity'], 'resource_capacity': config['resource_capacity']}
+        client = clients[node.name]
+        if node.name in (installed_sources or {}) or (selected is not None and node.name not in selected):
+            installed = (installed_sources or {}).get(node.name, node.install_dir + '/current')
+            budgets[node.name] = control_resources(installed, settings, remote=client)
+            continue
+        stage = stage_path(client, cluster, node, file_digest(source / 'SHA256SUMS')) + '/control-query'
+        binary = stage + '/bin/uenv-worker'
+        client.run(['mkdir', '-p', stage + '/bin'])
+        try:
+            client.upload(source / 'bin/uenv-worker', binary)
+            if client.run(['sha256sum', binary]).split()[0] != file_digest(source / 'bin/uenv-worker'):
+                raise ValueError('Remote Worker budget binary checksum mismatch')
+            client.run(['chmod', '700', binary])
+            budgets[node.name] = control_resources(stage, settings, remote=client)
+        finally:
+            client.run(['rm', '-f', '--', binary])
+            client.run(['rmdir', '--', stage + '/bin', stage])
+    return budgets
+
+
+def check_hosts(cluster, inventories, controls):
     groups, paths = {}, {}
     for node in cluster.nodes:
         identity, path, cpu, memory = inventories[node.name]
@@ -311,9 +343,13 @@ def check_hosts(cluster, inventories):
         check_host_layout(group, paths)
         _, _, cpu, memory = inventories[group[0].name]
         capacities = [n.configs['worker']['resource_capacity'] for n in group if 'worker' in n.roles]
-        if sum(c['cpu_cores'] for c in capacities) > cpu:
+        worker_controls = [controls[n.name] for n in group if 'worker' in n.roles]
+        if sum(c['cpu_cores'] for c in capacities + worker_controls) > cpu:
             raise ValueError('Combined Worker CPU exceeds host capacity: ' + ', '.join(n.name for n in group))
-        if sum(c['memory_bytes'] for c in capacities) + len(group) * 2**30 > memory:
+        # Preserve the existing allowance for nodes without a Worker. Worker
+        # task and daemon domains use the binary's separate, actual budgets.
+        other_allowance = sum(2**30 for n in group if 'worker' not in n.roles)
+        if sum(c['memory_bytes'] for c in capacities + worker_controls) + other_allowance > memory:
             raise ValueError('Combined Worker memory exceeds host capacity: ' + ', '.join(n.name for n in group))
 
 
@@ -378,7 +414,7 @@ def execute(cluster, source, state_dir, *, check=False, interactive=True, nodes=
             installed_configs = {}
             verified_nodes = {}
             inventories = {n.name: host_inventory(clients[n.name], n) for n in cluster.nodes}
-            check_hosts(cluster, inventories)
+            check_hosts(cluster, inventories, worker_control_budgets(cluster, source, clients, scoped_nodes))
             for node in cluster.nodes:
                 installed = observed[node.name]
                 if installed and installed.get("systemd_slice") != node.systemd_slice:
@@ -596,7 +632,7 @@ previous=state.get('previous');tls={}
 for role in state['units']:
  directory=Path(state['active']['generation'])/'tls'/role
  if directory.is_dir():tls[role]={name:file_digest(directory/name) for name in ('ca.crt','certificate.pem')}
-print(json.dumps({'roles':sorted(state['units']),'previous_release':file_digest(Path(previous['release'])/'SHA256SUMS') if previous else None,'tls':tls}))
+print(json.dumps({'roles':sorted(state['units']),'previous_release':file_digest(Path(previous['release'])/'SHA256SUMS') if previous else None,'previous_release_path':previous['release'] if previous else None,'tls':tls}))
 """
     return json.loads(client.run([node.install_dir+'/current/venv/bin/python','-I','-B','-c',script,node.install_dir],root=True))
 
@@ -773,7 +809,6 @@ def maintain_cluster_node(cluster, source, state_dir, *, action, nodes, interact
                     raise ValueError("Service authentication change is outside maintenance target")
             if 'server' in target.roles and observed[target.name].get('service_auth',{}) != target.service_auth and any('worker' in n.roles and n.name!=target.name for n in cluster.nodes):
                 raise ValueError('Server authentication migration requires compatible dependent Workers')
-            check_hosts(cluster, {node.name: host_inventory(clients[node.name],node) for node in cluster.nodes})
             identity=installed_maintenance_identity(clients[target.name],target)
             if identity['roles']!=sorted(target.roles):
                 raise ValueError('Maintenance target roles differ from its installed journal')
@@ -781,6 +816,14 @@ def maintain_cluster_node(cluster, source, state_dir, *, action, nodes, interact
                 raise ValueError('Prepared maintenance release or authentication identity diverged')
             if action=='rollback' and not identity['previous_release']:
                 raise ValueError('No previous release is recorded for maintenance rollback')
+            installed_sources = None
+            if action == 'rollback' and 'worker' in target.roles:
+                previous = identity.get('previous_release_path')
+                if not previous or Path(previous).parent != Path(target.install_dir) / 'releases':
+                    raise ValueError('Rollback Worker release path is outside its installation')
+                installed_sources = {target.name: previous}
+            check_hosts(cluster, {node.name: host_inventory(clients[node.name],node) for node in cluster.nodes},
+                        worker_control_budgets(cluster, source, clients, {target.name}, installed_sources))
             if cluster.tls['mode']=='provided':
                 certificates(cluster,state_dir/'certificates')
             if cluster.tls['mode']!='disabled':

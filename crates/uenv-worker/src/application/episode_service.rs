@@ -2,15 +2,15 @@
 use crate::application::recovery::{recover_claimed_attempt, spool_directory};
 use crate::infrastructure::repository::WorkerLedger;
 use base64::Engine as _;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
+use uenv_common::lease::instance_deadline;
 use uenv_common::ports::Clock;
 use uenv_common::ports::SystemClock;
-use uenv_common::lease::instance_deadline;
 use uenv_common::storage::LocalFileStore;
 use uenv_contracts::ContractSchema;
 use uenv_contracts::ControlError;
@@ -42,6 +42,8 @@ pub struct WorkerEpisodeService {
     checkpoints: Option<Arc<crate::application::checkpoint::CheckpointStore>>,
     instance_supervisors: Mutex<BTreeMap<(String, u64), Arc<InstanceInteractionSupervisor>>>,
     local_docker: Option<LocalDockerConfig>,
+    memory_observer: Option<Arc<super::available_resources::MemoryObserver>>,
+    pub(super) recovering: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl WorkerEpisodeService {
     pub fn new(
@@ -64,7 +66,17 @@ impl WorkerEpisodeService {
             checkpoints: None,
             instance_supervisors: Mutex::new(BTreeMap::new()),
             local_docker: None,
+            memory_observer: None,
+            recovering: Default::default(),
         })
+    }
+
+    pub fn with_memory_observer(
+        mut self,
+        observer: Arc<super::available_resources::MemoryObserver>,
+    ) -> Self {
+        self.memory_observer = Some(observer);
+        self
     }
 
     /// Enable Worker-local Docker instance sessions (default instance path).
@@ -480,13 +492,30 @@ impl WorkerEpisodeService {
             .ledger
             .lock()
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
-        if !ledger.claim(
+        if !ledger.claim_checked(
             dispatch,
             schema,
             string(&self.registration, "worker_id")?,
             self.epoch,
             SystemClock.unix_time_ms(),
             u64_field(&self.registration, "capacity")?,
+            |active| {
+                // Only new claims reach this callback: complete duplicate
+                // identity was checked by the same ledger transaction first.
+                if self.recovering.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                    return Err(ControlError::new("WORKER_RECOVERING"));
+                }
+                if dispatch["admission_mode"] != "resources" {
+                    return Ok(());
+                }
+                if let Some(observer) = &self.memory_observer {
+                    observer.admit(&self.registration, dispatch, active)
+                } else if dispatch.pointer("/scheduling_estimate/decision").is_some() {
+                    Err(ControlError::new("WORKER_OBSERVATION_STALE"))
+                } else {
+                    Ok(())
+                }
+            },
         )? {
             return Ok(None);
         }
@@ -964,7 +993,28 @@ impl WorkerEpisodeService {
     /// Confirm paused and terminal reports only after their RPC succeeded.
     /// Retry checkpoint cleanup before clearing the outbox, preserving any
     /// already admitted successor attempt under the same ledger lock.
+    pub fn reporting(&self, report: &Value) {
+        if let Some(store) = &self.checkpoints {
+            store.reporting(report);
+        }
+    }
+    pub fn preparation_pressure_check(&self) -> Result<()> {
+        if let Some(observer) = &self.memory_observer {
+            let active = self
+                .ledger
+                .lock()
+                .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+                .unfinished()?;
+            if observer.observation(&self.registration, &active)["state"] != "normal" {
+                return Err(ControlError::new("WORKER_PRESSURE_BLOCKED"));
+            }
+        }
+        Ok(())
+    }
     pub fn acknowledge(&self, report: &Value) -> Result<()> {
+        self.acknowledge_delivery(report, true)
+    }
+    pub fn acknowledge_delivery(&self, report: &Value, accepted: bool) -> Result<()> {
         {
             let mut ledger = self
                 .ledger
@@ -990,7 +1040,12 @@ impl WorkerEpisodeService {
             // The Server already accepted the report after all portable
             // files uploaded. Keep the outbox unacked if checkpoint cleanup
             // fails so the existing reporting retry can finish this operation.
-            ledger.acknowledge(report)?;
+            ledger.acknowledge_delivery(report, accepted)?;
+            if let Some(store) = &self.checkpoints {
+                if let Err(error) = store.delivery_observed(report, accepted) {
+                    eprintln!("Recovery cost observation unavailable: {}", error.code);
+                }
+            }
         }
         let _guard = self
             .cleanup_gate
@@ -1162,9 +1217,31 @@ impl WorkerEpisodeService {
             .lock()
             .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
             .unfinished()?;
-        Ok(
-            serde_json::json!({"worker_id":self.registration["worker_id"],"timestamp_ms":SystemClock.unix_time_ms(),"active_leases":unfinished.iter().map(|d|d["lease"]["lease_id"].clone()).collect::<Vec<_>>(),"available_slots":u64_field(&self.registration,"capacity")?.saturating_sub(unfinished.len() as u64),"draining":false,"preparation_ready":true}),
-        )
+        let mut heartbeat = serde_json::json!({"worker_id":self.registration["worker_id"],"timestamp_ms":SystemClock.unix_time_ms(),"active_leases":unfinished.iter().map(|d|d["lease"]["lease_id"].clone()).collect::<Vec<_>>(),"available_slots":u64_field(&self.registration,"capacity")?.saturating_sub(unfinished.len() as u64),"draining":false,"preparation_ready":true});
+        if let Some(observer) = &self.memory_observer {
+            heartbeat["resource_observation"] =
+                observer.observation(&self.registration, &unfinished);
+        }
+        if let Some(store) = &self.checkpoints {
+            // Old/test stores without an identity have no pressure evidence.
+            if let Ok(mut candidates) = store.candidates() {
+                candidates.retain(|c| unfinished.iter().any(|d| d["lease"] == c["lease"]));
+                if let Some(observer) = &self.memory_observer {
+                    for candidate in &mut candidates {
+                        if let Some(dispatch) =
+                            unfinished.iter().find(|d| d["lease"] == candidate["lease"])
+                        {
+                            if let Some(memory) = observer.attempt_memory(&dispatch["plan"]) {
+                                candidate["memory_bytes"] = json!(memory);
+                            }
+                        }
+                    }
+                }
+                heartbeat["checkpoint_candidates"] = json!(candidates);
+            }
+            heartbeat["checkpoint_cost_samples"] = json!(store.cost_samples()?);
+        }
+        Ok(heartbeat)
     }
 }
 

@@ -3,6 +3,9 @@ use uenv_common::storage::{StorageAccess, write_immutable};
 use uenv_contracts::{ControlError, Result};
 
 pub fn bind_server(access: &StorageAccess, identity: &str) -> Result<()> {
+    if access.directory().join(".worker-identity").exists() {
+        return Err(ControlError::new("FILE_STORE_OWNER_MISMATCH"));
+    }
     let path = access.directory().join(".server-identity");
     if access.is_maintenance() {
         let stored = std::fs::read(path).map_err(|_| ControlError::new("STORAGE_IO_FAILED"))?;

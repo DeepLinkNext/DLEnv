@@ -436,6 +436,7 @@ impl<'a> AgentRuntime<'a> {
             // partial checkpoint which silently omits their process state.
             return Ok(());
         }
+        self.checkpoint.as_mut().unwrap().sink.checkpoint_started();
         let snapshot = self
             .checkpoint_backend
             .as_mut()

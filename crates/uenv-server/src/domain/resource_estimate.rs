@@ -19,19 +19,8 @@ pub struct ResourceEstimate {
     pub resources: Value,
     pub source: &'static str,
     pub profile_version: u64,
+    pub memory_decision: Option<super::memory_profile::Decision>,
 }
-
-pub const ONLINE_PROFILE_MIN_TRUSTED_SAMPLES: u64 = 10;
-pub const MEMORY_SLOWDOWN_WINDOW_SAMPLES: u64 = 100;
-pub const MEMORY_SLOWDOWN_LOW_P90_PERCENT: u64 = 70;
-pub const MEMORY_SLOWDOWN_REQUIRED_WINDOWS: u64 = 3;
-pub const MEMORY_CANDIDATE_TARGET_PERCENT: u64 = 90;
-pub const MEMORY_CANDIDATE_SAMPLES: u64 = 10;
-const FAST_UP_NUMERATOR: u64 = 110;
-const FAST_UP_DENOMINATOR: u64 = 100;
-/// Safety margin applied to the largest fully observed memory peak while a
-/// profile is still provisional (below the trusted-sample threshold).
-pub const PROVISIONAL_MEMORY_MARGIN_PERCENT: u64 = 125;
 
 /// The scheduling estimate ceiling for memory: the acknowledged budget for
 /// this Plan. A package prior is floored at the execution resources first, so
@@ -93,60 +82,6 @@ pub fn scheduling_profile_key(plan: &Value) -> Result<String> {
     }
 }
 
-/// Bound a profile prediction by the Plan's acknowledged budget without
-/// erasing contradictory observations, failure lower bounds, or freezes.
-/// Old databases may contain a fixed 1-GiB seed for a smaller hard limit;
-/// this projection corrects admission without rewriting those records.
-/// Estimates within the budget keep the existing slow-down/candidate-observation policy.
-pub fn bounded_profile_memory(
-    memory: u64,
-    ceiling: u64,
-    observed_peak: u64,
-    lower_bound: u64,
-    frozen: bool,
-) -> u64 {
-    if frozen || memory <= ceiling {
-        return memory.max(lower_bound);
-    }
-    ceiling.max(observed_peak).max(lower_bound)
-}
-
-/// Provisional memory estimate from not-yet-trusted evidence.
-///
-/// `observed_peak` is the largest *complete* observed peak (a truncated,
-/// OOM-killed or incomplete attempt never contributes here — it only raises
-/// `lower_bound`). The result carries the safety margin over the observed
-/// peak, is clamped to the acknowledged-budget ceiling, but is never pushed
-/// below the observed lower bound: when the lower bound itself exceeds the
-/// ceiling, the lower bound wins (protection over budget cosmetics) and the
-/// caller must not treat the value as margin-carrying.
-pub fn provisional_memory(observed_peak: u64, lower_bound: u64, ceiling: u64) -> Option<u64> {
-    if observed_peak == 0 && lower_bound == 0 {
-        return None;
-    }
-    let with_margin = observed_peak
-        .saturating_mul(PROVISIONAL_MEMORY_MARGIN_PERCENT)
-        .div_ceil(100);
-    let mut value = with_margin.max(lower_bound);
-    if value > ceiling && lower_bound <= ceiling {
-        value = ceiling;
-    }
-    Some(value)
-}
-
-/// Increase memory estimates quickly after a sufficiently supported high-water sample.
-/// Reductions are handled separately by the repository's conservative candidate
-/// observation window; this upward-only helper never lowers an estimate.
-pub fn apply_memory_fast_up(trusted_count: u64, effective: u64, p95: u64) -> u64 {
-    if trusted_count >= ONLINE_PROFILE_MIN_TRUSTED_SAMPLES
-        && p95.saturating_mul(FAST_UP_DENOMINATOR) > effective.saturating_mul(FAST_UP_NUMERATOR)
-    {
-        p95.max(effective)
-    } else {
-        effective
-    }
-}
-
 /// Memory is the only dynamically measured dimension. Until CPU, disk and process
 /// telemetry have reliable episode attribution, keep their previous reservation values.
 pub fn platform_default(plan: &Value) -> Result<Value> {
@@ -169,6 +104,7 @@ pub fn resolve_estimate(plan: &Value, enabled: bool) -> Result<ResourceEstimate>
             resources: execution.clone(),
             source: "execution_resources",
             profile_version: 0,
+            memory_decision: None,
         });
     }
     if let Some(resources) = plan.get("scheduling_resources") {
@@ -176,6 +112,7 @@ pub fn resolve_estimate(plan: &Value, enabled: bool) -> Result<ResourceEstimate>
             resources: resources.clone(),
             source: "request_spec",
             profile_version: 0,
+            memory_decision: None,
         });
     }
     if let Some(resources) = plan.get("scheduling_prior") {
@@ -183,12 +120,14 @@ pub fn resolve_estimate(plan: &Value, enabled: bool) -> Result<ResourceEstimate>
             resources: floored_prior(execution, resources),
             source: "hub_prior",
             profile_version: 0,
+            memory_decision: None,
         });
     }
     Ok(ResourceEstimate {
         resources: platform_default(plan)?,
         source: "platform_default",
         profile_version: 0,
+        memory_decision: None,
     })
 }
 
@@ -300,15 +239,6 @@ mod tests {
     }
 
     #[test]
-    fn profile_budget_bound_preserves_observations_freezes_and_canaries() {
-        assert_eq!(bounded_profile_memory(1024, 512, 64, 0, false), 512);
-        assert_eq!(bounded_profile_memory(1024, 512, 768, 0, false), 768);
-        assert_eq!(bounded_profile_memory(1024, 512, 64, 1536, false), 1536);
-        assert_eq!(bounded_profile_memory(1024, 512, 64, 0, true), 1024);
-        assert_eq!(bounded_profile_memory(256, 512, 300, 0, false), 256);
-    }
-
-    #[test]
     fn explicit_scheduling_resources_override_online_cold_start_without_changing_execution() {
         let plan = json!({"backend":{"resources":{"cpu_cores":2,"memory_bytes":8,"disk_bytes":4,"process_limit":3}},"scheduling_resources":{"cpu_cores":1,"memory_bytes":16,"disk_bytes":4,"process_limit":3}});
         let estimate = resolve_estimate(&plan, true).unwrap();
@@ -399,23 +329,6 @@ mod tests {
     }
 
     #[test]
-    fn provisional_memory_applies_margin_and_respects_ceiling_and_lower_bound() {
-        // No evidence at all: no provisional estimate.
-        assert_eq!(provisional_memory(0, 0, 1_000), None);
-        // Complete peak carries the 25% margin.
-        assert_eq!(provisional_memory(800, 0, 10_000), Some(1_000));
-        // Margin is clamped to the acknowledged-budget ceiling.
-        assert_eq!(provisional_memory(800, 0, 900), Some(900));
-        // A lower bound above the observed peak wins over the margin.
-        assert_eq!(provisional_memory(100, 500, 10_000), Some(500));
-        // Lower bound above the ceiling: protection wins, never clamped
-        // below the observed lower bound.
-        assert_eq!(provisional_memory(800, 2_000, 900), Some(2_000));
-        // Lower-bound-only evidence (e.g. OOM) dispatches at the bound.
-        assert_eq!(provisional_memory(0, 700, 10_000), Some(700));
-    }
-
-    #[test]
     fn pays_exploration_reserve_by_source() {
         assert!(pays_exploration_reserve("platform_default"));
         assert!(pays_exploration_reserve("online_profile_provisional"));
@@ -438,10 +351,7 @@ mod tests {
         let b = scheduling_profile_key(&plan).unwrap();
         assert_eq!(a, b);
         assert!(a.starts_with("instance-image-v1:"));
-        assert_eq!(
-            scheduling_estimate_ceiling(&plan),
-            Some(1073741824u64)
-        );
+        assert_eq!(scheduling_estimate_ceiling(&plan), Some(1073741824u64));
     }
 
     #[test]
@@ -453,13 +363,5 @@ mod tests {
         // A prior below the execution resources is floored by them.
         let prior_below = json!({"backend":{"resources":{"memory_bytes":100}},"scheduling_prior":{"memory_bytes":40}});
         assert_eq!(scheduling_estimate_ceiling(&prior_below), Some(100));
-    }
-
-    #[test]
-    fn memory_profile_needs_ten_samples_and_only_moves_up() {
-        assert_eq!(apply_memory_fast_up(9, 100, 200), 100);
-        assert_eq!(apply_memory_fast_up(10, 100, 109), 100);
-        assert_eq!(apply_memory_fast_up(10, 100, 111), 111);
-        assert_eq!(apply_memory_fast_up(100, 200, 100), 200);
     }
 }

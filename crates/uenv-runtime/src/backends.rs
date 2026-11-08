@@ -569,6 +569,38 @@ impl LinuxBackend {
         })
     }
 
+    /// Read-only scope membership for the Worker's existing memory observation.
+    /// Missing/pending scopes are never credited as already observed leases.
+    pub fn observes_attempt(engines: &[Engine], parent: &Path, plan: &Value) -> Result<bool> {
+        let parent = parent.canonicalize().map_err(io_error)?;
+        let Some(engine) = Self::configured_owner_engine(engines, &parent, plan, false)? else {
+            return Ok(false);
+        };
+        Ok(Self::host_isolation(&engine)
+            .1
+            .join(Self::attempt_name(plan, &parent)?)
+            .join("memory.current")
+            .is_file())
+    }
+
+    pub fn attempt_memory(engines: &[Engine], parent: &Path, plan: &Value) -> Result<Option<u64>> {
+        let parent = parent.canonicalize().map_err(io_error)?;
+        let Some(engine) = Self::configured_owner_engine(engines, &parent, plan, false)? else {
+            return Ok(None);
+        };
+        let path = Self::host_isolation(&engine)
+            .1
+            .join(Self::attempt_name(plan, &parent)?)
+            .join("memory.current");
+        let value = match fs::read_to_string(path) {
+            Ok(value) => value,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(error)),
+        };
+        Ok(Some(value.trim().parse().map_err(|_| {
+            ControlError::new("RESOURCE_OBSERVATION_INVALID")
+        })?))
+    }
     fn attempt_name(plan: &Value, parent: &Path) -> Result<String> {
         let mut identity = plan.clone();
         if let Some(object) = identity.as_object_mut() {
@@ -620,32 +652,46 @@ impl LinuxBackend {
         parent: &Path,
         plan: &Value,
     ) -> Result<()> {
-        if engines.is_empty() {
-            return Err(ControlError::new("BACKEND_ROLE_DRIVER_UNAVAILABLE"));
-        }
         let parent = parent.canonicalize().map_err(io_error)?;
-        let marker = parent
-            .join(Self::attempt_name(plan, &parent)?)
-            .join("owner.json");
-        if marker.exists() {
-            let actual: Value = serde_json::from_slice(&fs::read(&marker).map_err(io_error)?)
-                .map_err(|_| ControlError::new("RESOURCE_OWNER_INVALID"))?;
-            for engine in engines {
-                let expected = Self::owner(&engine, plan)?;
-                let legacy = matches!(engine, Engine::Process { .. })
-                    && actual.as_object().is_some_and(|o| o.len() == 2)
-                    && actual["plan_digest"] == expected["plan_digest"]
-                    && actual["cgroup_parent"] == expected["cgroup_parent"];
-                if actual == expected || legacy {
-                    return Self::recover_attempt(engine, &parent, plan);
-                }
-            }
-            return Err(ControlError::new("RESOURCE_OWNER_MISMATCH"));
+        if let Some(engine) = Self::configured_owner_engine(&engines, &parent, plan, true)? {
+            return Self::recover_attempt(engine, &parent, plan);
         }
         for engine in engines {
             Self::recover_attempt(engine, &parent, plan)?;
         }
         Ok(())
+    }
+
+    fn configured_owner_engine(
+        engines: &[Engine],
+        parent: &Path,
+        plan: &Value,
+        allow_legacy: bool,
+    ) -> Result<Option<Engine>> {
+        if engines.is_empty() {
+            return Err(ControlError::new("BACKEND_ROLE_DRIVER_UNAVAILABLE"));
+        }
+        let marker = parent
+            .join(Self::attempt_name(plan, parent)?)
+            .join("owner.json");
+        let actual: Value = match fs::read(marker) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|_| ControlError::new("RESOURCE_OWNER_INVALID"))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(error)),
+        };
+        for engine in engines {
+            let expected = Self::owner(engine, plan)?;
+            let legacy = allow_legacy
+                && matches!(engine, Engine::Process { .. })
+                && actual.as_object().is_some_and(|o| o.len() == 2)
+                && actual["plan_digest"] == expected["plan_digest"]
+                && actual["cgroup_parent"] == expected["cgroup_parent"];
+            if actual == expected || legacy {
+                return Ok(Some(engine.clone()));
+            }
+        }
+        Err(ControlError::new("RESOURCE_OWNER_MISMATCH"))
     }
 
     /// Only the exact, owner-verified attempt may be reclaimed at startup.

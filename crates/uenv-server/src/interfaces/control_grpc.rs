@@ -13,6 +13,7 @@ fn status(error: uenv_contracts::ControlError) -> Status {
 }
 fn ack() -> Response<pb::Ack> {
     Response::new(pb::Ack {
+        negotiated_capabilities: Vec::new(),
         accepted: Some(true),
         code: Some("OK".into()),
         message: Some(String::new()),
@@ -48,18 +49,27 @@ impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
         let application = self.0.application.clone();
         tokio::task::spawn_blocking(move || {
             let app = crate::application::run_management::RunManagementApplication::new(
-                application.schema.clone(), application.repository.clone(),
+                application.schema.clone(),
+                application.repository.clone(),
             );
             let value = wire::to_json("ResourceWarmupRequest", request.get_ref(), &app.schema)
                 .map_err(status)?;
-            let result = app.warm_worker_resources(&worker, &value, SystemClock.unix_time_ms())
-                .map_err(|error| if error.code == "WORKER_IDENTITY_MISMATCH" {
-                    Status::permission_denied(error.code)
-                } else { status(error) })?;
+            let result = app
+                .warm_worker_resources(&worker, &value, SystemClock.unix_time_ms())
+                .map_err(|error| {
+                    if error.code == "WORKER_IDENTITY_MISMATCH" {
+                        Status::permission_denied(error.code)
+                    } else {
+                        status(error)
+                    }
+                })?;
             application.changed.notify_one();
             wire::from_json("ResourceWarmupStatus", &result, &app.schema)
-                .map(Response::new).map_err(status)
-        }).await.map_err(|_| Status::internal("MANAGEMENT_TASK_FAILED"))?
+                .map(Response::new)
+                .map_err(status)
+        })
+        .await
+        .map_err(|_| Status::internal("MANAGEMENT_TASK_FAILED"))?
     }
     async fn report_preparation(
         &self,
@@ -113,7 +123,28 @@ impl pb::control_plane_service_server::ControlPlaneService for ControlGrpc {
             return Err(Status::permission_denied("WORKER_IDENTITY_MISMATCH"));
         }
         self.0.registry.register(&registration).map_err(status)?;
-        Ok(ack())
+        let mut reply = ack();
+        if registration["capabilities"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().any(|c| c == "resource_observation.v1"))
+        {
+            reply.get_mut().negotiated_capabilities = [
+                "resource_observation.v1",
+                "resource_admission.v2",
+                "checkpoint_pressure.v1",
+            ]
+            .into_iter()
+            .filter(|cap| {
+                registration["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == *cap)
+            })
+            .map(str::to_owned)
+            .collect();
+        }
+        Ok(reply)
     }
     async fn worker_heartbeat(
         &self,

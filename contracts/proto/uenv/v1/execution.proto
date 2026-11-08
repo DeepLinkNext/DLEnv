@@ -108,6 +108,7 @@ message SchedulingEstimate {
   optional Resources resources = 1 [json_name = "resources", (required) = true, (field_rule) = "{\"description\":\"【功能：调度资源估值】使用契约 Resources 单位的调度装箱输入\"}"];
   optional string source = 2 [json_name = "source", (required) = true, (field_rule) = "{\"enum\":[\"execution_resources\",\"request_spec\",\"hub_prior\",\"online_profile\",\"online_profile_provisional\",\"platform_default\"],\"description\":\"【功能：调度资源估值】动态内存估值来源；未采样的 CPU、磁盘和进程维度保留执行资源申请值\"}"];
   optional int64 profile_version = 3 [json_name = "profile_version", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：调度资源估值】画像版本；非画像来源为 0\"}"];
+  optional MemoryEstimateDecision decision = 4 [json_name = "decision", (field_rule) = "{\"description\":\"【功能：内存画像与本地准入】内存画像决策；资源预留不修改执行硬限制\"}"];
 }
 
 message EpisodeResult {
@@ -189,6 +190,10 @@ message Heartbeat {
   optional bytes ready_preparations = 7 [(json_value) = true, json_name = "ready_preparations", (field_rule) = "{\"description\":\"【功能：Worker 负载与健康状态上报】Worker 填写当前已准备运行资源的不透明标识；Server 只与 preparation_key 比较用于同负载排序；未知或过期不会免除执行前检查\",\"type\":\"array\",\"maxItems\":512,\"uniqueItems\":true,\"items\":{\"type\":\"string\",\"pattern\":\"^sha256:[0-9a-f]{64}$\"}}"];
   optional bool preparation_ready = 8 [(required) = true, (field_rule) = "{\"description\":\"【功能：固定数据发布与预热】preparation_ready\"}"];
   optional AvailableResources available_resources = 9 [json_name = "available_resources", (field_rule) = "{\"description\":\"【功能：Worker 负载与健康状态上报】Worker 按注册资源容量范围上报可核验的资源余量；每个维度独立可选，未知时省略，Server 仅对可信 memory/disk 信号执行 clamp\"}"];
+
+  optional MemoryResourceObservation resource_observation = 10 [json_name = "resource_observation", (field_rule) = "{\"description\":\"【功能：内存画像与本地准入】协商后的同一任务域内存观测；缺失不表示空闲\"}"];
+  repeated CheckpointCandidate checkpoint_candidates = 11 [(field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】checkpoint_candidates\",\"maxItems\":8192}"];
+  repeated CheckpointCostSample checkpoint_cost_samples = 12 [(field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】checkpoint_cost_samples\",\"maxItems\":30}"];
 
 }
 
@@ -378,4 +383,64 @@ message PreparationReport {
   optional int64 generation = 4 [(required) = true, (field_rule) = "{\"minimum\": 1, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011generation\"}"];
   optional string state = 5 [(required) = true, (field_rule) = "{\"enum\": [\"pending\", \"preparing\", \"ready\", \"failed\", \"cancelled\"], \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011state\"}"];
   optional string error_code = 6 [(field_rule) = "{\"maxLength\": 256, \"description\": \"\u3010\u529f\u80fd\uff1a\u8d44\u6e90\u51c6\u5907\u3011error_code\"}"];
+}
+
+message MemoryEstimateDecision {
+  option (message_rule) = "{\"additionalProperties\": false, \"description\": \"【功能：内存画像与本地准入】内部版本化决策与可信资源观测\"}";
+  optional string policy_version = 1 [json_name = "policy_version", (required) = true, (field_rule) = "{\"const\":\"memory-policy-v1\",\"description\":\"【功能：内存画像与本地准入】policy_version\"}"];
+  optional int64 prediction_bytes = 2 [json_name = "prediction_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：内存画像与本地准入】prediction_bytes\"}"];
+  optional int64 margin_bytes = 3 [json_name = "margin_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：内存画像与本地准入】margin_bytes\"}"];
+  optional int64 effective_bytes = 4 [json_name = "effective_bytes", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：内存画像与本地准入】effective_bytes\"}"];
+  optional int64 ceiling_bytes = 5 [json_name = "ceiling_bytes", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：内存画像与本地准入】ceiling_bytes\"}"];
+  optional int64 lower_bound_bytes = 6 [json_name = "lower_bound_bytes", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：内存画像与本地准入】lower_bound_bytes\"}"];
+  optional int64 observed_peak_bytes = 7 [json_name = "observed_peak_bytes", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：内存画像与本地准入】observed_peak_bytes\"}"];
+  optional int64 reserved_bytes = 8 [json_name = "reserved_bytes", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：内存画像与本地准入】reserved_bytes\"}"];
+  optional int64 realized_margin_bytes = 9 [json_name = "realized_margin_bytes", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：内存画像与本地准入】realized_margin_bytes\"}"];
+  optional bool margin_limited = 10 [json_name = "margin_limited", (required) = true, (field_rule) = "{\"description\":\"【功能：内存画像与本地准入】margin_limited\"}"];
+  optional string confidence = 11 [json_name = "confidence", (required) = true, (field_rule) = "{\"enum\":[\"cold\",\"provisional\",\"trusted\",\"stale\",\"frozen\",\"explicit\"],\"description\":\"【功能：内存画像与本地准入】confidence\"}"];
+  optional int64 recent_samples = 12 [json_name = "recent_samples", (required) = true, (field_rule) = "{\"minimum\":0,\"maximum\":100,\"description\":\"【功能：内存画像与本地准入】recent_samples\"}"];
+  optional int64 residual_samples = 13 [json_name = "residual_samples", (required) = true, (field_rule) = "{\"minimum\":0,\"maximum\":100,\"description\":\"【功能：内存画像与本地准入】residual_samples\"}"];
+  optional bool exploration_required = 14 [json_name = "exploration_required", (required) = true, (field_rule) = "{\"description\":\"【功能：内存画像与本地准入】exploration_required\"}"];
+  optional double exploration_reserve_ratio = 15 [json_name = "exploration_reserve_ratio", (required) = true, (field_rule) = "{\"minimum\":0,\"maximum\":0.95,\"description\":\"【功能：内存画像与本地准入】exploration_reserve_ratio\"}"];
+}
+
+message MemoryResourceObservation {
+  option (message_rule) = "{\"additionalProperties\": false, \"description\": \"【功能：内存画像与本地准入】内部版本化决策与可信资源观测\"}";
+  optional string worker_instance = 1 [json_name = "worker_instance", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：内存画像与本地准入】worker_instance\"}"];
+  optional int64 sequence = 2 [json_name = "sequence", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：内存画像与本地准入】sequence\"}"];
+  optional int64 age_ms = 3 [json_name = "age_ms", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：内存画像与本地准入】age_ms\"}"];
+  optional int64 available_bytes = 4 [json_name = "available_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：内存画像与本地准入】available_bytes\"}"];
+  optional string state = 5 [json_name = "state", (required) = true, (field_rule) = "{\"enum\":[\"normal\",\"hold\",\"critical\",\"unknown\"],\"description\":\"【功能：内存画像与本地准入】state\"}"];
+  optional int64 oom_kill_count = 6 [json_name = "oom_kill_count", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：内存画像与本地准入】oom_kill_count\"}"];
+  optional int64 memory_full_stall_us = 7 [json_name = "memory_full_stall_us", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：内存画像与本地准入】memory_full_stall_us\"}"];
+  repeated string observed_leases = 8 [json_name = "observed_leases", (required) = true, (field_rule) = "{\"items\":{\"type\":\"string\",\"minLength\":1},\"uniqueItems\":true,\"maxItems\":8192,\"description\":\"【功能：内存画像与本地准入】observed_leases\"}"];
+  optional int64 growth_bytes_per_second = 9 [(field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】growth_bytes_per_second\",\"minimum\":0}"];
+
+}
+
+message CheckpointCandidate {
+  option (message_rule) = "{\"description\":\"【功能：压力暂停资格与成本】有界单调计时证据；不构成新的恢复状态源\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】episode_id\",\"minLength\":1}"];
+  optional int64 attempt_id = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】attempt_id\",\"minimum\":1}"];
+  optional Lease lease = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】lease\"}"];
+  optional string storage_identity = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】storage_identity\",\"minLength\":1}"];
+  optional string phase = 5 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】phase\",\"enum\":[\"prepare\",\"restore\",\"execute\",\"checkpoint\",\"finalize\",\"score\",\"cleanup\",\"finished\"]}"];
+  optional bool eligible = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】eligible\"}"];
+  optional string reason = 7 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】reason\"}"];
+  optional int64 generation = 8 [(field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】generation\",\"minimum\":1}"];
+  optional int64 checkpoint_age_ms = 9 [(field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】checkpoint_age_ms\",\"minimum\":0}"];
+  optional int64 save_us = 10 [(field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】save_us\",\"minimum\":1}"];
+  optional int64 memory_bytes = 11 [(field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】memory_bytes\",\"minimum\":0}"];
+}
+
+message CheckpointCostSample {
+  option (message_rule) = "{\"description\":\"【功能：压力暂停资格与成本】有界单调计时证据；不构成新的恢复状态源\",\"additionalProperties\":false}";
+  optional string episode_id = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】episode_id\",\"minLength\":1}"];
+  optional int64 attempt_id = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】attempt_id\",\"minimum\":1}"];
+  optional Lease lease = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】lease\"}"];
+  optional string storage_identity = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】storage_identity\",\"minLength\":1}"];
+  optional int64 generation = 5 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】generation\",\"minimum\":1}"];
+  optional string phase = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】phase\",\"enum\":[\"save\",\"upload\",\"cleanup\",\"restore\"]}"];
+  optional int64 duration_us = 7 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】duration_us\",\"minimum\":1}"];
+  optional bool complete = 8 [(required) = true, (field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】complete\"}"];
 }

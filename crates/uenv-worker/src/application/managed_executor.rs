@@ -591,6 +591,11 @@ impl AttemptExecutor for ManagedExecutor {
         let settings = &snapshot.settings;
         let schema = &snapshot.schema;
         let plan = &dispatch["plan"];
+        let observation = self
+            .checkpoints
+            .as_ref()
+            .map(|store| store.observe(dispatch))
+            .transpose()?;
         let engine = super::runtime_resources::engine(settings, plan)?;
         let packages = verified_packages(&settings.platform_rootfs, &settings.component_packages)?;
         let dataset_package = packages
@@ -766,6 +771,11 @@ impl AttemptExecutor for ManagedExecutor {
             self.capabilities.clone(),
         )
         .with_spool(&spool_root);
+        let supervisor = if let Some(observer) = &observation {
+            supervisor.with_observer(observer)
+        } else {
+            supervisor
+        };
         let supervisor = match &self.checkpoints {
             Some(store) => {
                 let episode_id = string(plan, "episode_id")?;
@@ -813,20 +823,7 @@ impl AttemptExecutor for ManagedExecutor {
 
 impl ManagedExecutor {
     pub fn recover(&self, plan: &Value) -> Result<()> {
-        let engines = if plan["backend"]["implementation"]["id"] == "backends/process" {
-            self.settings
-                .process_profiles
-                .iter()
-                .map(|(id, profile)| uenv_runtime::backends::Engine::Process {
-                    profile_id: id.clone(),
-                    rootfs: profile.rootfs.clone(),
-                    bubblewrap: profile.bubblewrap.clone(),
-                    cgroup_parent: profile.cgroup_parent.clone(),
-                })
-                .collect()
-        } else {
-            vec![super::runtime_resources::engine(&self.settings, plan)?]
-        };
+        let engines = super::runtime_resources::configured_engines(&self.settings, plan)?;
         LinuxBackend::recover_configured_attempt(engines, &self.settings.session_directory, plan)
     }
 }

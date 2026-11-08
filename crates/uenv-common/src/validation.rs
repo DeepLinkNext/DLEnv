@@ -9,6 +9,32 @@ use uenv_contracts::object;
 use uenv_contracts::string;
 use uenv_contracts::u64_field;
 
+/// Maximum portable R2 state payload; shared by producers and import readers.
+pub const CHECKPOINT_STATE_MAX_BYTES: usize = 1024 * 1024;
+
+pub fn read_checkpoint_state(
+    files: &dyn crate::ports::FileStore,
+    reference: &Value,
+) -> Result<Value> {
+    use std::io::Read;
+    if reference["size_bytes"]
+        .as_u64()
+        .is_none_or(|n| n > CHECKPOINT_STATE_MAX_BYTES as u64)
+    {
+        return Err(ControlError::new("CHECKPOINT_STATE_TOO_LARGE"));
+    }
+    let mut bytes = Vec::new();
+    files
+        .open_reader(reference)?
+        .take(CHECKPOINT_STATE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ControlError::new("CHECKPOINT_STATE_MISSING"))?;
+    if bytes.len() > CHECKPOINT_STATE_MAX_BYTES {
+        return Err(ControlError::new("CHECKPOINT_STATE_TOO_LARGE"));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| ControlError::new("CHECKPOINT_STATE_INVALID"))
+}
+
 /// Checkpoints resume Agent operations; interactive instance sessions have no
 /// operation checkpoint boundary and cannot accept a pause intent.
 pub fn validate_checkpoint_execution(plan: &Value) -> Result<()> {

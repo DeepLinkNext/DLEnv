@@ -56,6 +56,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{control}");
         return Ok(());
     }
+    let prune = args.get(3).is_some_and(|v| v == "--prune-checkpoints");
+    let apply = prune && args.get(4).is_some_and(|v| v == "--apply");
+    if prune && (args.len() != 4 + usize::from(apply) || args[1] != "--config") {
+        return Err("Usage: uenv-worker --config <file> --prune-checkpoints [--apply]".into());
+    }
+    let args = if prune { &args[..3] } else { &args[..] };
     let cleanup_episode = if args.len() >= 5 && args[args.len() - 2] == "--recover-cleanup" {
         Some(args.last().unwrap().clone())
     } else {
@@ -81,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || (args.len() >= 4 && args[3] != "--delegate-cgroup")
     {
         eprintln!(
-            "Usage: uenv-worker --config <deployment.yaml|-> [--delegate-cgroup] [--probe-runtime | --check-health | --check-config | --recover-cleanup <episode-id>]"
+            "Usage: uenv-worker --config <deployment.yaml|-> [--delegate-cgroup] [--probe-runtime | --check-health | --check-config | --recover-cleanup <episode-id> | --prune-checkpoints [--apply]]"
         );
         std::process::exit(2);
     }
@@ -131,6 +137,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         config.runtime.resolve_paths(&root);
     }
+    if prune {
+        let report = uenv_worker::application::checkpoint::prune_checkpoints(
+            &config.database,
+            &config.files,
+            apply,
+        )?;
+        println!("{report}");
+        return Ok(());
+    }
     if let Some(episode_id) = cleanup_episode {
         // Administrative cleanup does not serve, install packages or take the
         // daemon's database ownership lock. Only terminal, exhausted attempts
@@ -167,8 +182,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let threads = control["cpu_cores"].as_u64().unwrap() as usize;
     // Leave process slots for RPC/control threads and short-lived helpers.
     // Bound the pool by the enforced daemon budget, not legacy episode slots.
-    let blocking_threads = control["process_limit"].as_u64().unwrap()
-        .saturating_sub(64 + threads as u64).clamp(1, 512) as usize;
+    let blocking_threads = control["process_limit"]
+        .as_u64()
+        .unwrap()
+        .saturating_sub(64 + threads as u64)
+        .clamp(1, 512) as usize;
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
         // Blocking execution is admitted by Server resources, independently of
@@ -364,8 +382,11 @@ async fn serve(
     // Server instance plans require `local_instance.v1` (local Docker).
     let mut advertised_capabilities = config.capabilities.clone();
     advertised_capabilities.insert("resource_admission.v1".to_owned());
+    advertised_capabilities.insert("resource_admission.v2".to_owned());
+    advertised_capabilities.insert("resource_observation.v1".to_owned());
     // Portable checkpoint v2 and attempt/lease-fenced PauseEpisode wire format.
     advertised_capabilities.insert("checkpoint.v2".to_owned());
+    advertised_capabilities.insert("checkpoint_pressure.v1".to_owned());
     if uenv_worker::application::episode_service::local_instance_capability_enabled(
         config.runtime.docker.is_some(),
     ) {
@@ -383,6 +404,12 @@ async fn serve(
     );
     let registration = json!({"workspace_memory_accounting":"task_cgroup_v1","instance_id":instance_id,"preparation_slots":config.runtime.preparation.concurrency,"worker_id":config.worker_id,"endpoint":config.endpoint,"capacity":config.capacity,"capabilities":advertised_capabilities,"components":installation.components.iter().map(|c|c.component.clone()).collect::<Vec<_>>(),"resource_capacity":config.resource_capacity,"datasets":datasets.identities()?});
     let mut ledger = WorkerLedger::open(&config.database)?;
+    if let Some(access) = &_storage_access {
+        uenv_worker::infrastructure::storage_binding::bind_worker(
+            access,
+            &ledger.storage_identity()?,
+        )?;
+    }
     let preparation = Arc::new(uenv_worker::application::prewarm::PrewarmManager::new(
         config.runtime.clone(),
         config.hub.clone(),
@@ -408,7 +435,7 @@ async fn serve(
     // explicit non-retryable code instead of blindly re-running side effects;
     // everything else keeps the existing restart recovery.
     let mut resumable: Vec<(Value, Value)> = Vec::new();
-    let mut blocked: Vec<(Value,uenv_contracts::ControlError)> = Vec::new();
+    let mut blocked: Vec<(Value, uenv_contracts::ControlError)> = Vec::new();
     let mut remaining: Vec<Value> = Vec::new();
     for dispatch in ledger.unfinished()? {
         if dispatch["plan"]["execution_kind"] == "instance_interaction" {
@@ -434,8 +461,11 @@ async fn serve(
                     json!({"manifest": candidate.manifest, "state": candidate.state}),
                 ));
             }
-            Ok(Some(_)) => blocked.push((dispatch,uenv_contracts::ControlError::new("CHECKPOINT_OPERATION_UNKNOWN"))),
-            Err(error) => blocked.push((dispatch,error)),
+            Ok(Some(_)) => blocked.push((
+                dispatch,
+                uenv_contracts::ControlError::new("CHECKPOINT_OPERATION_UNKNOWN"),
+            )),
+            Err(error) => blocked.push((dispatch, error)),
             Ok(None) => remaining.push(dispatch),
         }
     }
@@ -450,7 +480,7 @@ async fn serve(
     let mut files = uenv_common::storage::LocalFileStore::open(&config.files)?;
     use uenv_common::ports::Clock;
     let now = uenv_common::ports::SystemClock.unix_time_ms();
-    for (dispatch,failure) in &blocked {
+    for (dispatch, failure) in &blocked {
         let selected_schema = ledger.execution_schema(&dispatch["plan"], &schema)?;
         let result = uenv_worker::application::recovery::recover_claimed_attempt(
             &selected_schema,
@@ -509,10 +539,15 @@ async fn serve(
         ledger,
         config.files.clone(),
     )?
-    .with_checkpoint_store(checkpoints.clone());
+    .with_checkpoint_store(checkpoints.clone())
+    .with_memory_observer(Arc::new(
+        uenv_worker::application::available_resources::MemoryObserver::new(
+            executor.settings.clone(),
+        ),
+    ));
     if let Some(docker) = &executor.settings.docker {
-        episode_service = episode_service.with_local_docker(
-            uenv_runtime::local_instance::LocalDockerConfig {
+        episode_service =
+            episode_service.with_local_docker(uenv_runtime::local_instance::LocalDockerConfig {
                 executable: docker.executable.clone(),
                 socket: docker.socket.clone(),
                 isolation: uenv_runtime::backends::HostIsolation {
@@ -520,8 +555,7 @@ async fn serve(
                     cgroup_parent: docker.cgroup_parent.clone(),
                 },
                 session_directory: executor.settings.session_directory.clone(),
-            },
-        );
+            });
     }
     let service = Arc::new(episode_service);
 
@@ -543,14 +577,7 @@ async fn serve(
     ));
     // Resume checkpointed attempts interrupted by the previous process. The
     // Server still holds their original lease; results are fenced by it.
-    for (dispatch, resume) in resumable {
-        let coordinator = coordinator.clone();
-        tokio::spawn(async move {
-            if let Err(error) = coordinator.dispatch_resume(dispatch, resume).await {
-                eprintln!("Checkpoint resume failed: {} {}", error.code, error);
-            }
-        });
-    }
+    coordinator.recover_interrupted(resumable)?;
     let rpc = WorkerGrpc::new(coordinator.clone(), schema).with_health(health.clone());
     health
         .set_service_status(
@@ -620,7 +647,7 @@ async fn serve(
         }
     });
     let task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 _=stop.changed()=>break,

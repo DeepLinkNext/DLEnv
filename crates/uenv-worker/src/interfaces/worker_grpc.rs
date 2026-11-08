@@ -48,6 +48,7 @@ fn status(error: ControlError) -> Status {
 }
 fn ack() -> Response<pb::Ack> {
     Response::new(pb::Ack {
+        negotiated_capabilities: Vec::new(),
         accepted: Some(true),
         code: Some("OK".into()),
         message: Some(String::new()),
@@ -102,6 +103,7 @@ impl pb::worker_service_server::WorkerService for WorkerGrpc {
             .map_err(status)?;
         self.update_health().await.map_err(status)?;
         Ok(Response::new(pb::Ack {
+            negotiated_capabilities: Vec::new(),
             accepted: Some(ready),
             code: Some(if ready { "DRAINED" } else { "DRAINING" }.into()),
             message: Some(String::new()),

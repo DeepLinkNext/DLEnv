@@ -576,9 +576,13 @@ fn instance_estimate_uses_shared_image_profile() {
         .unwrap()
         .execute(
             "INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,observed_peak_memory_bytes) VALUES(?,3,1073741824,0,2,1,800000000)",
-            [key],
+            [&key],
         )
         .unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for index in 0..3 {
+        db.execute("INSERT INTO resource_samples(profile_key,episode_id,attempt_id,memory_peak_bytes,memory_trusted,duration_ms,created_at_ms,memory_evidence_version) VALUES(?,?,1,800000000,1,100,1000000,1)",rusqlite::params![key,format!("instance-sample-{index}")]).unwrap();
+    }
     let worker = json!({
         "worker_id": "w1", "endpoint": "http://127.0.0.1:19100", "capacity": 1,
         "capabilities": ["exec.v1", "local_instance.v1"], "datasets": [], "components": [],
@@ -733,7 +737,7 @@ fn shadow_degradation_does_not_block_estimate_reservation() {
 }
 
 #[test]
-fn reservation_uses_persisted_online_profile_after_trust_threshold() {
+fn legacy_profile_without_current_evidence_falls_back_to_budget() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("online-profile.db");
     let mut repo = EpisodeRepository::open(&path, 10).unwrap();
@@ -741,7 +745,7 @@ fn reservation_uses_persisted_online_profile_after_trust_threshold() {
     let now = plans[0]["deadline_at_ms"].as_u64().unwrap() - 10000;
     let key = uenv_server::domain::resource_estimate::profile_key(&plans[0]).unwrap();
     rusqlite::Connection::open(&path).unwrap().execute(
-        "INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms) VALUES(?,10,2147483648,2147483648,4,1)",
+        "INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,memory_learned) VALUES(?,10,2147483648,2147483648,4,1,1)",
         [key],
     ).unwrap();
     let mut w = worker(&plans[0], "w1", 1);
@@ -754,10 +758,13 @@ fn reservation_uses_persisted_online_profile_after_trust_threshold() {
     repo.reserve_waiting(Strategy::LeastLoaded, true, true, 0.15, 1, now, 1000)
         .unwrap();
     let dispatch = repo.assigned("w1").unwrap().remove(0).0;
-    assert_eq!(dispatch["scheduling_estimate"]["source"], "online_profile");
+    assert_eq!(
+        dispatch["scheduling_estimate"]["source"],
+        "online_profile_provisional"
+    );
     assert_eq!(
         dispatch["scheduling_estimate"]["resources"]["memory_bytes"],
-        2147483648u64
+        12u64
     );
     assert_eq!(dispatch["scheduling_estimate"]["profile_version"], 4);
     assert_eq!(dispatch["plan"]["backend"]["resources"]["memory_bytes"], 12);
@@ -819,7 +826,7 @@ fn bounded_profile_dispatch_count(lower: u64, peak: u64, frozen: bool, prior: bo
 fn legacy_profile_seed_respects_acknowledged_budget_without_overbooking() {
     assert_eq!(
         bounded_profile_dispatch_count(0, 65_000_000, false, false),
-        32
+        27
     );
 }
 
@@ -827,19 +834,19 @@ fn legacy_profile_seed_respects_acknowledged_budget_without_overbooking() {
 fn profile_budget_projection_preserves_risk_freeze_and_explicit_prior() {
     assert_eq!(
         bounded_profile_dispatch_count(1073741824, 65_000_000, false, false),
-        16
+        13
     );
     assert_eq!(
         bounded_profile_dispatch_count(0, 1073741824, false, false),
-        16
+        13
     );
     assert_eq!(
         bounded_profile_dispatch_count(0, 65_000_000, true, false),
-        16
+        13
     );
     assert_eq!(
         bounded_profile_dispatch_count(0, 65_000_000, false, true),
-        16
+        13
     );
 }
 
@@ -870,8 +877,12 @@ fn provisional_profile_reserves_from_observed_peak_before_trust_threshold() {
     let key = uenv_server::domain::resource_estimate::profile_key(&plan).unwrap();
     rusqlite::Connection::open(&path).unwrap().execute(
         "INSERT INTO online_profiles(profile_key,trusted_count,effective_memory_bytes,p95_memory_bytes,version,updated_at_ms,observed_peak_memory_bytes) VALUES(?,3,1073741824,0,2,1,800000000)",
-        [key],
+        [&key],
     ).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for index in 0..3 {
+        db.execute("INSERT INTO resource_samples(profile_key,episode_id,attempt_id,memory_peak_bytes,memory_trusted,duration_ms,created_at_ms,memory_evidence_version) VALUES(?,?,1,800000000,1,100,?,1)",rusqlite::params![key,format!("sample-{index}"),now]).unwrap();
+    }
     let mut w = worker(&plan, "w1", 1);
     w["resource_capacity"] = resources(4.0, 4_000_000_000);
     repo.register_worker(&w).unwrap();
@@ -890,7 +901,7 @@ fn provisional_profile_reserves_from_observed_peak_before_trust_threshold() {
         dispatch["scheduling_estimate"]["resources"]["memory_bytes"],
         1_000_000_000u64
     );
-    assert_eq!(dispatch["scheduling_estimate"]["profile_version"], 2);
+    assert_eq!(dispatch["scheduling_estimate"]["profile_version"], 3);
     // Execution limits are untouched by the scheduling estimate.
     assert_eq!(
         dispatch["plan"]["backend"]["resources"]["memory_bytes"],
@@ -1738,4 +1749,39 @@ fn upgraded_tmpfs_workers_admit_by_memory_without_rewriting_file_limits() {
             uenv_common::lease::verify("w1", &dispatch, 1, now).unwrap();
         }
     }
+}
+
+#[test]
+fn memory_observation_rejects_replay_foreign_instance_and_unobserved_lease_credit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = EpisodeRepository::open(&tmp.path().join("obs.db"), 10).unwrap();
+    let plans = enqueue(&mut repo, 1);
+    let mut w = worker(&plans[0], "w", 1);
+    w["instance_id"] = json!("i");
+    w["capabilities"].as_array_mut().unwrap().extend([
+        json!("resource_observation.v1"),
+        json!("resource_admission.v2"),
+    ]);
+    repo.register_worker(&w).unwrap();
+    let mut heartbeat = hb("w", 1);
+    heartbeat["resource_observation"] = json!({"worker_instance":"i","sequence":1,"age_ms":0,"state":"normal","available_bytes":1,"observed_leases":[]});
+    repo.heartbeat_worker(&heartbeat, 1000).unwrap();
+    assert_eq!(
+        repo.heartbeat_worker(&heartbeat, 2000).unwrap_err().code,
+        "WORKER_OBSERVATION_STALE"
+    );
+    heartbeat["resource_observation"]["sequence"] = json!(2);
+    heartbeat["resource_observation"]["worker_instance"] = json!("old");
+    assert_eq!(
+        repo.heartbeat_worker(&heartbeat, 2000).unwrap_err().code,
+        "WORKER_OBSERVATION_IDENTITY_MISMATCH"
+    );
+    heartbeat["resource_observation"]["worker_instance"] = json!("i");
+    heartbeat["resource_observation"]["observed_leases"] = json!(["invented"]);
+    assert_eq!(
+        repo.heartbeat_worker(&heartbeat, 2000).unwrap_err().code,
+        "INVALID_OBSERVED_LEASE"
+    );
+    heartbeat["resource_observation"]["observed_leases"] = json!([]);
+    repo.heartbeat_worker(&heartbeat, 2000).unwrap();
 }

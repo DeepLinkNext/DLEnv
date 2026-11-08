@@ -256,6 +256,14 @@
         "message": {
           "type": "string",
           "description": "【功能：接口接纳确认】说明"
+        },
+        "negotiated_capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16,
+          "description": "【功能：内存画像与本地准入】negotiated_capabilities"
         }
       },
       "required": [
@@ -2310,6 +2318,10 @@
           "type": "integer",
           "minimum": 0,
           "description": "【功能：调度资源估值】画像版本；非画像来源为 0"
+        },
+        "decision": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/MemoryEstimateDecision",
+          "description": "【功能：内存画像与本地准入】内存画像决策；资源预留不修改执行硬限制"
         }
       },
       "required": [
@@ -2731,6 +2743,26 @@
         "available_resources": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/AvailableResources",
           "description": "【功能：Worker 负载与健康状态上报】Worker 按注册资源容量范围上报可核验的资源余量；每个维度独立可选，未知时省略，Server 仅对可信 memory/disk 信号执行 clamp"
+        },
+        "resource_observation": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/MemoryResourceObservation",
+          "description": "【功能：内存画像与本地准入】协商后的同一任务域内存观测；缺失不表示空闲"
+        },
+        "checkpoint_candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/CheckpointCandidate"
+          },
+          "description": "【功能：压力暂停资格与成本】checkpoint_candidates",
+          "maxItems": 8192
+        },
+        "checkpoint_cost_samples": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/CheckpointCostSample"
+          },
+          "description": "【功能：压力暂停资格与成本】checkpoint_cost_samples",
+          "maxItems": 30
         }
       },
       "required": [
@@ -3608,6 +3640,317 @@
         "worker_instance",
         "generation",
         "state"
+      ]
+    },
+    "MemoryEstimateDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：内存画像与本地准入】内部版本化决策与可信资源观测",
+      "properties": {
+        "policy_version": {
+          "type": "string",
+          "const": "memory-policy-v1",
+          "description": "【功能：内存画像与本地准入】policy_version"
+        },
+        "prediction_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：内存画像与本地准入】prediction_bytes"
+        },
+        "margin_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：内存画像与本地准入】margin_bytes"
+        },
+        "effective_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：内存画像与本地准入】effective_bytes"
+        },
+        "ceiling_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：内存画像与本地准入】ceiling_bytes"
+        },
+        "lower_bound_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：内存画像与本地准入】lower_bound_bytes"
+        },
+        "observed_peak_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：内存画像与本地准入】observed_peak_bytes"
+        },
+        "reserved_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：内存画像与本地准入】reserved_bytes"
+        },
+        "realized_margin_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：内存画像与本地准入】realized_margin_bytes"
+        },
+        "margin_limited": {
+          "type": "boolean",
+          "description": "【功能：内存画像与本地准入】margin_limited"
+        },
+        "confidence": {
+          "type": "string",
+          "enum": [
+            "cold",
+            "provisional",
+            "trusted",
+            "stale",
+            "frozen",
+            "explicit"
+          ],
+          "description": "【功能：内存画像与本地准入】confidence"
+        },
+        "recent_samples": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "【功能：内存画像与本地准入】recent_samples"
+        },
+        "residual_samples": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "【功能：内存画像与本地准入】residual_samples"
+        },
+        "exploration_required": {
+          "type": "boolean",
+          "description": "【功能：内存画像与本地准入】exploration_required"
+        },
+        "exploration_reserve_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.95,
+          "description": "【功能：内存画像与本地准入】exploration_reserve_ratio"
+        }
+      },
+      "required": [
+        "policy_version",
+        "effective_bytes",
+        "ceiling_bytes",
+        "lower_bound_bytes",
+        "observed_peak_bytes",
+        "reserved_bytes",
+        "realized_margin_bytes",
+        "margin_limited",
+        "confidence",
+        "recent_samples",
+        "residual_samples",
+        "exploration_required",
+        "exploration_reserve_ratio"
+      ]
+    },
+    "MemoryResourceObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "【功能：内存画像与本地准入】内部版本化决策与可信资源观测",
+      "properties": {
+        "worker_instance": {
+          "type": "string",
+          "minLength": 1,
+          "description": "【功能：内存画像与本地准入】worker_instance"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：内存画像与本地准入】sequence"
+        },
+        "age_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：内存画像与本地准入】age_ms"
+        },
+        "available_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：内存画像与本地准入】available_bytes"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "normal",
+            "hold",
+            "critical",
+            "unknown"
+          ],
+          "description": "【功能：内存画像与本地准入】state"
+        },
+        "oom_kill_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：内存画像与本地准入】oom_kill_count"
+        },
+        "memory_full_stall_us": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：内存画像与本地准入】memory_full_stall_us"
+        },
+        "observed_leases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "maxItems": 8192,
+          "description": "【功能：内存画像与本地准入】observed_leases"
+        },
+        "growth_bytes_per_second": {
+          "type": "integer",
+          "description": "【功能：压力暂停资格与成本】growth_bytes_per_second",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "worker_instance",
+        "sequence",
+        "age_ms",
+        "state",
+        "observed_leases"
+      ]
+    },
+    "CheckpointCandidate": {
+      "type": "object",
+      "description": "【功能：压力暂停资格与成本】有界单调计时证据；不构成新的恢复状态源",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "description": "【功能：压力暂停资格与成本】episode_id",
+          "minLength": 1
+        },
+        "attempt_id": {
+          "type": "integer",
+          "description": "【功能：压力暂停资格与成本】attempt_id",
+          "minimum": 1
+        },
+        "lease": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Lease",
+          "description": "【功能：压力暂停资格与成本】lease"
+        },
+        "storage_identity": {
+          "type": "string",
+          "description": "【功能：压力暂停资格与成本】storage_identity",
+          "minLength": 1
+        },
+        "phase": {
+          "type": "string",
+          "description": "【功能：压力暂停资格与成本】phase",
+          "enum": [
+            "prepare",
+            "restore",
+            "execute",
+            "checkpoint",
+            "finalize",
+            "score",
+            "cleanup",
+            "finished"
+          ]
+        },
+        "eligible": {
+          "type": "boolean",
+          "description": "【功能：压力暂停资格与成本】eligible"
+        },
+        "reason": {
+          "type": "string",
+          "description": "【功能：压力暂停资格与成本】reason"
+        },
+        "generation": {
+          "type": "integer",
+          "description": "【功能：压力暂停资格与成本】generation",
+          "minimum": 1
+        },
+        "checkpoint_age_ms": {
+          "type": "integer",
+          "description": "【功能：压力暂停资格与成本】checkpoint_age_ms",
+          "minimum": 0
+        },
+        "save_us": {
+          "type": "integer",
+          "description": "【功能：压力暂停资格与成本】save_us",
+          "minimum": 1
+        },
+        "memory_bytes": {
+          "type": "integer",
+          "description": "【功能：压力暂停资格与成本】memory_bytes",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "episode_id",
+        "attempt_id",
+        "lease",
+        "storage_identity",
+        "phase",
+        "eligible",
+        "reason"
+      ]
+    },
+    "CheckpointCostSample": {
+      "type": "object",
+      "description": "【功能：压力暂停资格与成本】有界单调计时证据；不构成新的恢复状态源",
+      "additionalProperties": false,
+      "properties": {
+        "episode_id": {
+          "type": "string",
+          "description": "【功能：压力暂停资格与成本】episode_id",
+          "minLength": 1
+        },
+        "attempt_id": {
+          "type": "integer",
+          "description": "【功能：压力暂停资格与成本】attempt_id",
+          "minimum": 1
+        },
+        "lease": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/Lease",
+          "description": "【功能：压力暂停资格与成本】lease"
+        },
+        "storage_identity": {
+          "type": "string",
+          "description": "【功能：压力暂停资格与成本】storage_identity",
+          "minLength": 1
+        },
+        "generation": {
+          "type": "integer",
+          "description": "【功能：压力暂停资格与成本】generation",
+          "minimum": 1
+        },
+        "phase": {
+          "type": "string",
+          "description": "【功能：压力暂停资格与成本】phase",
+          "enum": [
+            "save",
+            "upload",
+            "cleanup",
+            "restore"
+          ]
+        },
+        "duration_us": {
+          "type": "integer",
+          "description": "【功能：压力暂停资格与成本】duration_us",
+          "minimum": 1
+        },
+        "complete": {
+          "type": "boolean",
+          "description": "【功能：压力暂停资格与成本】complete"
+        }
+      },
+      "required": [
+        "episode_id",
+        "attempt_id",
+        "lease",
+        "storage_identity",
+        "generation",
+        "phase",
+        "duration_us",
+        "complete"
       ]
     },
     "HubVersionRef": {
