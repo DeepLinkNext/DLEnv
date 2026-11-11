@@ -163,6 +163,43 @@ mod index_upgrade_tests {
             "completed"
         );
     }
+
+    #[test]
+    fn instance_orphan_pending_cleanup_does_not_trip_claim_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("orphan-claim.db");
+        let ledger = WorkerLedger::open(&path).unwrap();
+        let stuck = json!({
+            "plan": {"episode_id":"stuck", "attempt_id":1, "run_id":"run"},
+            "lease": {"lease_id":"lease"}
+        });
+        ledger.db.execute(
+            "INSERT INTO executions(episode_id,attempt_id,dispatch,result,acked) VALUES(?,1,?,?,1)",
+            params![
+                "stuck",
+                stuck.to_string(),
+                json!({"cleanup_status":"pending"}).to_string()
+            ],
+        ).unwrap();
+        let gate: bool = ledger.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM executions e LEFT JOIN resource_cleanup c ON c.episode_id=e.episode_id AND c.attempt_id=e.attempt_id WHERE e.result IS NOT NULL AND json_extract(e.result,'$.cleanup_status')='failed' AND COALESCE(c.completed,0)=0)",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert!(!gate, "pending instance orphan must not set WORKER_CLEANUP_PENDING");
+        let failed_gate: bool = {
+            ledger.db.execute(
+                "UPDATE executions SET result=? WHERE episode_id='stuck'",
+                params![json!({"cleanup_status":"failed"}).to_string()],
+            ).unwrap();
+            ledger.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM executions e LEFT JOIN resource_cleanup c ON c.episode_id=e.episode_id AND c.attempt_id=e.attempt_id WHERE e.result IS NOT NULL AND json_extract(e.result,'$.cleanup_status')='failed' AND COALESCE(c.completed,0)=0)",
+                [],
+                |r| r.get(0),
+            ).unwrap()
+        };
+        assert!(failed_gate, "failed cleanup must still gate claims");
+    }
 }
 fn open(path: &Path) -> Result<Connection> {
     let db = Connection::open(path).map_err(db_error)?;
@@ -558,7 +595,10 @@ impl WorkerLedger {
             }
             return Ok(false);
         }
-        let cleanup_pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM executions e LEFT JOIN resource_cleanup c ON c.episode_id=e.episode_id AND c.attempt_id=e.attempt_id WHERE e.result IS NOT NULL AND json_extract(e.result,'$.cleanup_status')<>'completed' AND COALESCE(c.completed,0)=0)",[],|r|r.get(0)).map_err(db_error)?;
+        // Only failed attempt cleanups gate admission. instance_interaction
+        // WORKER_RESTART orphans keep cleanup_status=pending on a separate
+        // retry ledger and must not block new claims (see 261015 P0).
+        let cleanup_pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM executions e LEFT JOIN resource_cleanup c ON c.episode_id=e.episode_id AND c.attempt_id=e.attempt_id WHERE e.result IS NOT NULL AND json_extract(e.result,'$.cleanup_status')='failed' AND COALESCE(c.completed,0)=0)",[],|r|r.get(0)).map_err(db_error)?;
         if cleanup_pending {
             return Err(ControlError::new("WORKER_CLEANUP_PENDING"));
         }

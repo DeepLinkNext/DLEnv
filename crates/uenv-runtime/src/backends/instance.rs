@@ -2,6 +2,12 @@
 //! cleanup implementation with role containers. Only the launch contract differs.
 use super::*;
 
+/// Docker create tail for interactive instances: tini (`--init`) as PID 1 reaps
+/// orphans from `detach`/`exec`; `sleep infinity` remains the keep-alive child.
+fn instance_image_command(image: &str) -> [&str; 4] {
+    ["--init", image, "sleep", "infinity"]
+}
+
 impl LinuxBackend {
     pub fn instance_name(parent: &Path, plan: &Value) -> Result<String> {
         let parent = parent.canonicalize().map_err(io_error)?;
@@ -84,7 +90,7 @@ impl LinuxBackend {
                 "type=bind,src={},dst=/workspace",
                 self.root.join("workspace").display()
             ))
-            .args([image, "sleep", "infinity"]);
+            .args(instance_image_command(image));
         check()?;
         self.create_container_checked(&name, &mut command, remaining()?, &check)?;
         check()?;
@@ -132,6 +138,14 @@ mod tests {
             &json!({"plan_digest":"sha256:instance","episode_id":"instance","attempt_id":1}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn instance_image_command_puts_init_before_sleep_infinity() {
+        assert_eq!(
+            instance_image_command("ubuntu:22.04"),
+            ["--init", "ubuntu:22.04", "sleep", "infinity"]
+        );
     }
 
     #[test]
