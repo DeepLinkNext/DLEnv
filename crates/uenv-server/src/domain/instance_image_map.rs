@@ -1,14 +1,13 @@
-//! Recognize external eval-registry image refs and resolve them through Hub
+//! Recognize inbound instance image refs and resolve them through Hub
 //! DatasetImage records (`registry_image@sha256`).
 //!
-//! Triggers when the inbound reference starts with a configured
-//! `match_prefixes` entry (for example `registry.h.pjlab.org.cn/ailab-evalservice/`
-//! or another pjlab namespace seen in traffic). SWE Verified dialect tags still
-//! rewrite to the official `swebench/sweb.eval…` Hub key; other
-//! `{benchmark}:{tag}` refs under a matched prefix look up Hub with several
-//! candidate keys. Hub/catalog miss with `on_miss: reject` fails create and
-//! never dispatches Worker pull. Unmatched prefixes (for example
-//! `docker.io/library/ubuntu:22.04`) pass through unchanged.
+//! When enabled, any parseable `name:tag` may enter mapping. SWE Verified
+//! dialect tags rewrite to the official `swebench/sweb.eval…` Hub key (and may
+//! Hub-ensure / follow `on_miss`). Other refs look up Hub with several
+//! candidate keys; a Hub hit rewrites Plan to `registry_image@sha256`, while a
+//! Hub miss leaves the inbound ref unchanged (pass-through). Already-pinned
+//! `@sha256:` refs are never remapped. Config `match_prefixes` is retained for
+//! deployment compatibility and is not used as a recognition gate.
 
 use regex::Regex;
 use serde_json::Value;
@@ -46,6 +45,7 @@ impl OnMiss {
 #[derive(Clone, Debug)]
 pub struct InstanceImageMapConfig {
     pub enabled: bool,
+    /// Retained for YAML compatibility; recognition no longer gates on these.
     pub match_prefixes: Vec<String>,
     pub tag_pattern: String,
     pub official_image_template: String,
@@ -148,11 +148,18 @@ fn hub_lookup_candidates(recognized: &Recognition) -> Vec<String> {
         return keys;
     }
     push(&mut keys, &recognized.original);
-    if let Some(rest) = recognized
-        .original
-        .strip_prefix("registry.h.pjlab.org.cn/")
-    {
+    if let Some(rest) = strip_registry_host(&recognized.original) {
         push(&mut keys, rest);
+        // Also try `{parent}/{repo}:{tag}` when path has multiple segments.
+        if let Some((name, tag)) = split_name_tag(&recognized.original) {
+            let path = strip_registry_host(name).unwrap_or(name);
+            if let Some((parent, repo)) = path.rsplit_once('/')
+                && !parent.is_empty()
+                && !repo.is_empty()
+            {
+                push(&mut keys, &format!("{parent}/{repo}:{tag}"));
+            }
+        }
     }
     keys
 }
@@ -161,8 +168,26 @@ fn last_path_segment(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
 
-fn matches_configured_prefix(image: &str, prefixes: &[String]) -> bool {
-    prefixes.iter().any(|prefix| image.starts_with(prefix.as_str()))
+/// Docker heuristic: last `:` introduces a tag only when no `/` follows it
+/// (so `registry:5000/repo` is untagged; `registry:5000/repo:tag` has a tag).
+fn split_name_tag(image: &str) -> Option<(&str, &str)> {
+    let (name, tag) = image.rsplit_once(':')?;
+    if name.is_empty() || tag.is_empty() || tag.contains('/') {
+        return None;
+    }
+    Some((name, tag))
+}
+
+/// Strip a registry host (`host/`, `host:port/`) when present.
+fn strip_registry_host(image: &str) -> Option<&str> {
+    let (host, rest) = image.split_once('/')?;
+    if rest.is_empty() {
+        return None;
+    }
+    if host.contains('.') || host.contains(':') || host == "localhost" {
+        return Some(rest);
+    }
+    None
 }
 
 /// Official Docker Hub floating tag used by SWE Verified / AgentCompass.
@@ -195,79 +220,48 @@ pub fn recognize(image: &str, config: &InstanceImageMapConfig) -> Result<Option<
     if image.contains("@sha256:") {
         return Ok(None);
     }
-    // Official floating tags bypass dialect prefixes; still resolve via Hub.
+    // Official floating tags; still resolve via Hub.
     if let Some(hit) = recognize_official_swe(image) {
         return Ok(Some(hit));
     }
 
-    let prefix_matched = if config.match_prefixes.is_empty() {
-        false
-    } else {
-        matches_configured_prefix(image, &config.match_prefixes)
-    };
-    // With prefixes configured, only those namespaces enter mapping.
-    // Without prefixes, only SWE dialect tags (below) can trigger.
-    if !config.match_prefixes.is_empty() && !prefix_matched {
-        return Ok(None);
-    }
-
-    let Some((name, tag)) = image.rsplit_once(':') else {
-        // Prefix-matched ref without a tag still enters mapping so create can
-        // reject via Hub miss rather than dispatching an unknown pull.
-        if prefix_matched {
-            let repo = last_path_segment(image);
-            if repo.is_empty() {
-                return Ok(None);
-            }
-            return Ok(Some(recognition_generic_benchmark(image, repo, "latest")));
-        }
+    let Some((name, tag)) = split_name_tag(image) else {
         return Ok(None);
     };
-    if tag.is_empty() {
-        return Ok(None);
-    }
 
     let pattern = Regex::new(&config.tag_pattern)
         .map_err(|_| ControlError::new("INSTANCE_IMAGE_MAP_PATTERN_INVALID"))?;
     if let Some(caps) = pattern.captures(tag) {
-        // Empty match_prefixes: SWE tag shape alone may trigger (tests / local).
-        // Non-empty: already gated by prefix_matched above.
-        if prefix_matched || config.match_prefixes.is_empty() {
-            let left = caps
-                .name("left")
-                .map(|m| m.as_str())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ControlError::new("INSTANCE_IMAGE_MAP_PATTERN_INVALID"))?
-                .to_owned();
-            let right = caps
-                .name("right")
-                .map(|m| m.as_str())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ControlError::new("INSTANCE_IMAGE_MAP_PATTERN_INVALID"))?
-                .to_owned();
-            let mut hit = recognition_from_parts(image, &left, &right);
-            if config.official_image_template
-                != "swebench/sweb.eval.x86_64.{left}_1776_{right}:latest"
-            {
-                hit.official_image = config
-                    .official_image_template
-                    .replace("{left}", &left.to_ascii_lowercase())
-                    .replace("{right}", &right.to_ascii_lowercase());
-            }
-            return Ok(Some(hit));
+        let left = caps
+            .name("left")
+            .map(|m| m.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ControlError::new("INSTANCE_IMAGE_MAP_PATTERN_INVALID"))?
+            .to_owned();
+        let right = caps
+            .name("right")
+            .map(|m| m.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ControlError::new("INSTANCE_IMAGE_MAP_PATTERN_INVALID"))?
+            .to_owned();
+        let mut hit = recognition_from_parts(image, &left, &right);
+        if config.official_image_template
+            != "swebench/sweb.eval.x86_64.{left}_1776_{right}:latest"
+        {
+            hit.official_image = config
+                .official_image_template
+                .replace("{left}", &left.to_ascii_lowercase())
+                .replace("{right}", &right.to_ascii_lowercase());
         }
+        return Ok(Some(hit));
     }
 
-    // Matched eval-registry prefix but not SWE dialect → Hub lookup by
-    // benchmark repo name + tag (and additional candidates at resolve time).
-    if prefix_matched {
-        let repo = last_path_segment(name);
-        if repo.is_empty() {
-            return Ok(None);
-        }
-        return Ok(Some(recognition_generic_benchmark(image, repo, tag)));
+    // Any other name:tag → Hub candidate lookup (soft miss leaves inbound unchanged).
+    let repo = last_path_segment(name);
+    if repo.is_empty() {
+        return Ok(None);
     }
-    Ok(None)
+    Ok(Some(recognition_generic_benchmark(image, repo, tag)))
 }
 
 fn registry_image_has_digest(registry_image: &str) -> bool {
@@ -491,22 +485,24 @@ impl InstanceImageMapper {
         Ok(None)
     }
 
-    fn resolve_plan_image(&self, recognized: &Recognition) -> Result<String> {
+    /// Resolve a Hub/catalog pin. `Ok(None)` means soft miss: leave inbound unchanged.
+    fn resolve_plan_image(&self, recognized: &Recognition) -> Result<Option<String>> {
         let keys = hub_lookup_candidates(recognized);
         if let Some(registry_image) = self.lookup_first_usable(&keys)? {
-            return Ok(registry_image);
+            return Ok(Some(registry_image));
         }
-        // Cold Hub import is reserved for SWE official floating tags. Other
-        // benchmark refs under pjlab prefixes only resolve existing Hub rows.
-        if recognized.allow_hub_ensure
-            && let Some(ensure) = &self.hub_ensure
-        {
+        // Cold Hub import is reserved for SWE official floating tags. Generic
+        // refs only rewrite when an existing Hub/catalog row already matches.
+        if !recognized.allow_hub_ensure {
+            return Ok(None);
+        }
+        if let Some(ensure) = &self.hub_ensure {
             match ensure.ensure(&recognized.official_image, &self.config.hub_platform) {
                 Ok(body) => {
                     if let Some(registry_image) =
                         registry_image_from_body(&body, self.config.require_digest)
                     {
-                        return Ok(registry_image);
+                        return Ok(Some(registry_image));
                     }
                     return Err(ControlError::new("INSTANCE_IMAGE_MAPPING_NOT_FOUND")
                         .with_diagnostic(json!({
@@ -517,13 +513,13 @@ impl InstanceImageMapper {
                 }
                 Err(error) if self.config.on_miss == OnMiss::Official => {
                     let _ = error;
-                    return Ok(recognized.official_image.clone());
+                    return Ok(Some(recognized.official_image.clone()));
                 }
                 Err(error) => return Err(error),
             }
         }
         match self.config.on_miss {
-            OnMiss::Official => Ok(recognized.official_image.clone()),
+            OnMiss::Official => Ok(Some(recognized.official_image.clone())),
             OnMiss::Reject => Err(ControlError::new("INSTANCE_IMAGE_MAPPING_NOT_FOUND")
                 .with_diagnostic(json!({
                     "reason": "image_not_found",
@@ -533,7 +529,7 @@ impl InstanceImageMapper {
         }
     }
 
-    /// Rewrite `run_spec.instance.image` when recognition hits.
+    /// Rewrite `run_spec.instance.image` when recognition hits and Hub/catalog pins.
     pub fn apply_run_spec(&self, run_spec: &mut Value) -> Result<Option<Recognition>> {
         if run_spec.get("execution_kind").and_then(Value::as_str) != Some("instance_interaction") {
             return Ok(None);
@@ -548,7 +544,9 @@ impl InstanceImageMapper {
         let Some(recognized) = recognize(&image, &self.config)? else {
             return Ok(None);
         };
-        let plan_image = self.resolve_plan_image(&recognized)?;
+        let Some(plan_image) = self.resolve_plan_image(&recognized)? else {
+            return Ok(None);
+        };
         let instance = run_spec
             .get_mut("instance")
             .and_then(Value::as_object_mut)
@@ -633,9 +631,8 @@ mod tests {
     }
 
     #[test]
-    fn skips_ubuntu_and_digest_and_wrong_prefix() {
-        let c = cfg(&["registry.h.pjlab.org.cn/ailab-evalservice/"]);
-        assert!(recognize("docker.io/library/ubuntu:22.04", &c).unwrap().is_none());
+    fn skips_digest_and_untagged_registry_port_ref() {
+        let c = cfg(&[]);
         assert!(
             recognize(
                 "registry.example/uenv/img@sha256:abcdef0123456789",
@@ -644,23 +641,53 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        assert!(
-            recognize(
-                "docker.io/swebench:sweb-eval-x86-64-django-1776-django-11400",
-                &c
-            )
+        // registry:port/name without tag must not be parsed as name:tag.
+        assert!(recognize("10.10.20.142:15000/uenv/foo", &c).unwrap().is_none());
+    }
+
+    #[test]
+    fn recognize_any_prefix_as_generic_or_swe_dialect() {
+        let c = cfg(&["registry.h.pjlab.org.cn/ailab-evalservice/"]);
+        // Ubuntu is recognized generically; Hub miss later leaves it unchanged.
+        let ubuntu = recognize("docker.io/library/ubuntu:22.04", &c)
             .unwrap()
-            .is_none()
+            .expect("generic");
+        assert_eq!(ubuntu.official_image, "ubuntu:22.04");
+        assert!(!ubuntu.allow_hub_ensure);
+
+        // SWE dialect no longer needs a configured prefix.
+        let swe = recognize(
+            "docker.io/swebench:sweb-eval-x86-64-django-1776-django-11400",
+            &c,
+        )
+        .unwrap()
+        .expect("swe dialect");
+        assert_eq!(
+            swe.official_image,
+            "swebench/sweb.eval.x86_64.django_1776_django-11400:latest"
         );
-        // Prefix matches but tag is not SWE dialect → generic Hub candidate.
+
+        // Non-SWE tag under any registry path → generic Hub candidate.
         let incomplete = recognize(
-            "registry.h.pjlab.org.cn/ailab-evalservice/swebench:sweb-eval-x86-64-django-11400",
+            "registry.h.pjlab.org.cn/ailab-opencompass/agentcompass-dev:auto-eval-dev-v0.1-f8a6188",
             &c,
         )
         .unwrap()
         .expect("generic hit");
-        assert_eq!(incomplete.official_image, "swebench:sweb-eval-x86-64-django-11400");
+        assert_eq!(
+            incomplete.official_image,
+            "agentcompass-dev:auto-eval-dev-v0.1-f8a6188"
+        );
         assert!(!incomplete.allow_hub_ensure);
+        assert_eq!(
+            hub_lookup_candidates(&incomplete),
+            vec![
+                "agentcompass-dev:auto-eval-dev-v0.1-f8a6188".to_owned(),
+                "registry.h.pjlab.org.cn/ailab-opencompass/agentcompass-dev:auto-eval-dev-v0.1-f8a6188"
+                    .to_owned(),
+                "ailab-opencompass/agentcompass-dev:auto-eval-dev-v0.1-f8a6188".to_owned(),
+            ]
+        );
     }
 
     #[test]
@@ -706,33 +733,36 @@ mod tests {
     }
 
     #[test]
-    fn apply_rejects_unmapped_generic_benchmark() {
+    fn apply_passes_through_unmapped_generic_benchmark() {
         let catalog = MemoryImageCatalog::default();
         let mapper = InstanceImageMapper {
-            config: cfg(&["registry.h.pjlab.org.cn/ailab-evalservice/"]),
+            config: cfg(&[]),
             catalog: Arc::new(catalog),
             hub_ensure: None,
         };
         let mut run = json!({
             "execution_kind": "instance_interaction",
             "instance": {
-                "image": "registry.h.pjlab.org.cn/ailab-evalservice/otherbench:some-tag-1.0",
+                "image": "registry.h.pjlab.org.cn/ailab-opencompass/agentcompass-dev:auto-eval-dev-v0.1-f8a6188",
             }
         });
-        let err = mapper.apply_run_spec(&mut run).unwrap_err();
-        assert_eq!(err.code, "INSTANCE_IMAGE_MAPPING_NOT_FOUND");
-        assert_eq!(run["instance"]["image"], "registry.h.pjlab.org.cn/ailab-evalservice/otherbench:some-tag-1.0");
+        assert!(mapper.apply_run_spec(&mut run).unwrap().is_none());
+        assert_eq!(
+            run["instance"]["image"],
+            "registry.h.pjlab.org.cn/ailab-opencompass/agentcompass-dev:auto-eval-dev-v0.1-f8a6188"
+        );
     }
 
     #[test]
     fn apply_rewrites_generic_when_catalog_has_repo_tag() {
         let catalog = MemoryImageCatalog::from_dataset_images([json!({
-            "image": "otherbench:some-tag-1.0",
+            "image": "agentcompass-dev:auto-eval-dev-v0.1-f8a6188",
             "platform": "linux/amd64",
-            "registry_image": "registry.example/uenv/otherbench@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "registry_image": "registry.example/uenv/agentcompass@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         })])
         .unwrap();
         let mapper = InstanceImageMapper {
+            // Prefix list is ignored for recognition; Hub hit is enough.
             config: cfg(&["registry.h.pjlab.org.cn/ailab-evalservice/"]),
             catalog: Arc::new(catalog),
             hub_ensure: None,
@@ -740,7 +770,7 @@ mod tests {
         let mut run = json!({
             "execution_kind": "instance_interaction",
             "instance": {
-                "image": "registry.h.pjlab.org.cn/ailab-evalservice/otherbench:some-tag-1.0",
+                "image": "registry.h.pjlab.org.cn/ailab-opencompass/agentcompass-dev:auto-eval-dev-v0.1-f8a6188",
             }
         });
         mapper.apply_run_spec(&mut run).unwrap().unwrap();
@@ -752,7 +782,7 @@ mod tests {
         );
         assert_eq!(
             run["instance"]["extra_params"]["official_image"],
-            "otherbench:some-tag-1.0"
+            "agentcompass-dev:auto-eval-dev-v0.1-f8a6188"
         );
     }
 
@@ -851,7 +881,7 @@ mod tests {
     fn apply_leaves_ubuntu_unchanged() {
         let catalog = MemoryImageCatalog::default();
         let mapper = InstanceImageMapper {
-            config: cfg(&["registry.h.pjlab.org.cn/ailab-evalservice/swebench:"]),
+            config: cfg(&[]),
             catalog: Arc::new(catalog),
             hub_ensure: None,
         };
@@ -859,6 +889,7 @@ mod tests {
             "execution_kind": "instance_interaction",
             "instance": {"image": "docker.io/library/ubuntu:22.04"}
         });
+        // Recognized generically, but Hub miss soft-passes through.
         assert!(mapper.apply_run_spec(&mut run).unwrap().is_none());
         assert_eq!(run["instance"]["image"], "docker.io/library/ubuntu:22.04");
     }

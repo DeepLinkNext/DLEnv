@@ -129,11 +129,6 @@ impl DeploymentSettings {
             if let Some(map) = &rest.instance_image_map
                 && map.enabled
             {
-                if map.match_prefixes.is_empty() {
-                    return Err(
-                        "rest.instance_image_map.enabled requires non-empty match_prefixes".into(),
-                    );
-                }
                 let on_miss = map.on_miss.as_deref().unwrap_or("reject");
                 if crate::domain::instance_image_map::OnMiss::parse(on_miss).is_none() {
                     return Err(
@@ -211,19 +206,18 @@ pub struct RestSettings {
     pub instance_image_map: Option<InstanceImageMapSettings>,
 }
 
-/// Recognize external eval-registry image refs (pjlab namespaces etc.) and
-/// resolve them via Hub DatasetImage (`registry_image@sha256`), or rewrite to
-/// the official SWE image name when `on_miss` is `official`. See
+/// Recognize inbound `name:tag` image refs and resolve them via Hub
+/// DatasetImage (`registry_image@sha256`), or rewrite SWE dialect refs to the
+/// official image name when `on_miss` is `official`. See
 /// `domain::instance_image_map`.
 #[derive(Clone, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstanceImageMapSettings {
     #[serde(default)]
     pub enabled: bool,
-    /// Refs starting with any of these prefixes enter mapping. SWE dialect
-    /// tags rewrite to the official Hub key; other `{benchmark}:{tag}` refs
-    /// under a matched prefix try Hub lookup by several candidate keys.
-    /// Empty prefixes mean SWE tag-only matching (no generic benchmark path).
+    /// Retained for deployment YAML compatibility. Recognition no longer
+    /// gates on these prefixes: any parseable `name:tag` may Hub-resolve;
+    /// Hub hit rewrites, Hub miss for non-SWE refs passes through.
     #[serde(default)]
     pub match_prefixes: Vec<String>,
     #[serde(default)]
