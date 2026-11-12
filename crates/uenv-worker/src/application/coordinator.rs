@@ -379,12 +379,18 @@ impl WorkerCoordinator {
     /// Failed reports retain their immutable outbox row without starving later rows.
     pub async fn report_results(&self) -> Result<()> {
         use uenv_common::ports::{Clock, SystemClock};
-        // Instance expiry failures must not stop the whole outbox.
-        if let Err(error) = self.service.expire_instances(SystemClock.unix_time_ms()) {
-            eprintln!(
-                "Worker instance expiry deferred: {} {}",
-                error.code, error
-            );
+        // Instance expiry closes containers and can block for the bounded
+        // docker timeouts; run it on the blocking pool so it never occupies a
+        // runtime thread (small Workers have exactly one). Failures must not
+        // stop the whole outbox.
+        let service = self.service.clone();
+        let now = SystemClock.unix_time_ms();
+        match tokio::task::spawn_blocking(move || service.expire_instances(now)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("Worker instance expiry deferred: {} {}", error.code, error)
+            }
+            Err(error) => eprintln!("Worker instance expiry task failed: {error}"),
         }
         if let Err(error) = self
             .preparation
@@ -395,9 +401,23 @@ impl WorkerCoordinator {
                 error.code, error
             );
         }
-        for report in self.service.preparation_reports()? {
+        // A failing preparation row keeps its outbox entry for the next cycle;
+        // it must not starve the result reports below.
+        let preparations = match self.service.preparation_reports() {
+            Ok(preparations) => preparations,
+            Err(error) => {
+                eprintln!(
+                    "Worker preparation reports deferred: {} {}",
+                    error.code, error
+                );
+                Vec::new()
+            }
+        };
+        for report in preparations {
             if self.server.report_preparation(&report).await.is_ok() {
-                self.service.acknowledge_preparation(&report)?;
+                if let Err(error) = self.service.acknowledge_preparation(&report) {
+                    eprintln!("Worker preparation ack deferred: {} {}", error.code, error);
+                }
             }
         }
 
