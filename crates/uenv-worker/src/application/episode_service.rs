@@ -907,6 +907,21 @@ impl WorkerEpisodeService {
     }
 
     pub fn retry_instance_orphans(&self) -> Result<()> {
+        let now = SystemClock.unix_time_ms();
+        // Orphans without a durable handle cannot be closed; abandon them so
+        // confirm_cleanup(completed) can release Server capacity instead of
+        // holding a reservation forever.
+        let abandoned = self
+            .ledger
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+            .abandon_unclosable_instance_orphans(now)?;
+        for (episode_id, attempt_id) in abandoned {
+            eprintln!(
+                "Worker abandoned unclosable instance orphan episode={episode_id} attempt={attempt_id}"
+            );
+        }
+
         let candidates = self
             .ledger
             .lock()
@@ -915,20 +930,69 @@ impl WorkerEpisodeService {
         if candidates.is_empty() {
             return Ok(());
         }
-        for (dispatch, handle, _attempts) in candidates {
+        for (dispatch, handle, attempts) in candidates {
             let episode_id = string(&dispatch["plan"], "episode_id")?;
             let attempt_id = u64_field(&dispatch["plan"], "attempt_id")?;
-            let remote = InstanceHandle::from_json(&handle)?;
-            let backend = self.instance_backend_for_handle(&remote, &dispatch["plan"])?;
-            if backend.close(&remote, 1).is_ok() {
-                self.ledger
-                    .lock()
-                    .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
-                    .mark_instance_orphan_completed(
-                        &episode_id,
-                        attempt_id,
-                        SystemClock.unix_time_ms(),
-                    )?;
+            let remote = match InstanceHandle::from_json(&handle) {
+                Ok(remote) => remote,
+                Err(error) => {
+                    eprintln!(
+                        "Worker instance orphan handle decode failed episode={episode_id}: {} {}",
+                        error.code, error
+                    );
+                    let _ = self
+                        .ledger
+                        .lock()
+                        .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+                        .mark_instance_orphan_completed(&episode_id, attempt_id, now);
+                    continue;
+                }
+            };
+            let backend = match self.instance_backend_for_handle(&remote, &dispatch["plan"]) {
+                Ok(backend) => backend,
+                Err(error) => {
+                    eprintln!(
+                        "Worker instance orphan backend unavailable episode={episode_id}: {} {}",
+                        error.code, error
+                    );
+                    // Count the failed attempt; after 3 abandons for capacity release.
+                    let _ = self
+                        .ledger
+                        .lock()
+                        .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+                        .bump_instance_orphan_attempt(&episode_id, attempt_id, now);
+                    continue;
+                }
+            };
+            match backend.close(&remote, 1) {
+                Ok(()) => {
+                    self.ledger
+                        .lock()
+                        .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?
+                        .mark_instance_orphan_completed(&episode_id, attempt_id, now)?;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "Worker instance orphan close deferred episode={episode_id} attempt={attempts}: {} {}",
+                        error.code, error
+                    );
+                    let ledger = self
+                        .ledger
+                        .lock()
+                        .map_err(|_| ControlError::new("WORKER_LEDGER_LOCK_POISONED"))?;
+                    ledger.bump_instance_orphan_attempt(&episode_id, attempt_id, now)?;
+                    // attempts in the row is pre-bump; abandon once we reach 3 tries.
+                    if attempts.saturating_add(1) >= 3 {
+                        let _ = ledger.mark_instance_orphan_completed(
+                            &episode_id,
+                            attempt_id,
+                            now,
+                        );
+                        eprintln!(
+                            "Worker abandoned instance orphan after retries episode={episode_id} attempt={attempt_id}"
+                        );
+                    }
+                }
             }
         }
         Ok(())

@@ -455,8 +455,9 @@ impl InstanceImageMapper {
             Some(url) if !url.trim().is_empty() => Some(HubHttpEnsure {
                 ensure_url: url.clone(),
                 bearer_token: config.hub_bearer_token.clone(),
-                // Align with Hub import / SDK publication timeout.
-                client: hub_http_client(std::time::Duration::from_secs(3700), ca)?,
+                // Bound create-path waits: cold import may still fail fast so
+                // the submission semaphore is not held for an hour.
+                client: hub_http_client(std::time::Duration::from_secs(120), ca)?,
             }),
             _ => None,
         };
@@ -471,15 +472,29 @@ impl InstanceImageMapper {
         })
     }
 
-    fn lookup_first_usable(&self, keys: &[String]) -> Result<Option<String>> {
+    fn lookup_first_usable(
+        &self,
+        keys: &[String],
+        soft_unavailable: bool,
+    ) -> Result<Option<String>> {
         for key in keys {
-            let Some(body) = self.catalog.lookup(key, &self.config.hub_platform)? else {
-                continue;
-            };
-            if let Some(registry_image) =
-                registry_image_from_body(&body, self.config.require_digest)
-            {
-                return Ok(Some(registry_image));
+            match self.catalog.lookup(key, &self.config.hub_platform) {
+                Ok(Some(body)) => {
+                    if let Some(registry_image) =
+                        registry_image_from_body(&body, self.config.require_digest)
+                    {
+                        return Ok(Some(registry_image));
+                    }
+                }
+                Ok(None) => {}
+                Err(error)
+                    if soft_unavailable && error.code == "INSTANCE_IMAGE_MAPPING_UNAVAILABLE" =>
+                {
+                    // Generic refs soft-pass when Hub is down so unrelated
+                    // creates (for example ubuntu:22.04) are not blocked.
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(None)
@@ -488,7 +503,9 @@ impl InstanceImageMapper {
     /// Resolve a Hub/catalog pin. `Ok(None)` means soft miss: leave inbound unchanged.
     fn resolve_plan_image(&self, recognized: &Recognition) -> Result<Option<String>> {
         let keys = hub_lookup_candidates(recognized);
-        if let Some(registry_image) = self.lookup_first_usable(&keys)? {
+        if let Some(registry_image) =
+            self.lookup_first_usable(&keys, !recognized.allow_hub_ensure)?
+        {
             return Ok(Some(registry_image));
         }
         // Cold Hub import is reserved for SWE official floating tags. Generic
@@ -751,6 +768,27 @@ mod tests {
             run["instance"]["image"],
             "registry.h.pjlab.org.cn/ailab-opencompass/agentcompass-dev:auto-eval-dev-v0.1-f8a6188"
         );
+    }
+
+    #[test]
+    fn apply_soft_passes_generic_when_hub_unavailable() {
+        struct UnavailableCatalog;
+        impl ImageCatalog for UnavailableCatalog {
+            fn lookup(&self, _official_image: &str, _platform: &str) -> Result<Option<Value>> {
+                Err(ControlError::new("INSTANCE_IMAGE_MAPPING_UNAVAILABLE"))
+            }
+        }
+        let mapper = InstanceImageMapper {
+            config: cfg(&[]),
+            catalog: Arc::new(UnavailableCatalog),
+            hub_ensure: None,
+        };
+        let mut run = json!({
+            "execution_kind": "instance_interaction",
+            "instance": {"image": "docker.io/library/ubuntu:22.04"}
+        });
+        assert!(mapper.apply_run_spec(&mut run).unwrap().is_none());
+        assert_eq!(run["instance"]["image"], "docker.io/library/ubuntu:22.04");
     }
 
     #[test]

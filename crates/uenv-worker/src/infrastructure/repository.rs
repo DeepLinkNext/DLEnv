@@ -165,6 +165,35 @@ mod index_upgrade_tests {
     }
 
     #[test]
+    fn abandon_unclosable_instance_orphans_marks_completed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("abandon-orphan.db");
+        let ledger = WorkerLedger::open(&path).unwrap();
+        let stuck = json!({
+            "plan": {"episode_id":"no-handle", "attempt_id":1, "run_id":"run"},
+            "lease": {"lease_id":"lease"}
+        });
+        ledger.db.execute(
+            "INSERT INTO executions(episode_id,attempt_id,dispatch,result,acked) VALUES(?,1,?,?,1)",
+            params![
+                "no-handle",
+                stuck.to_string(),
+                json!({"cleanup_status":"pending"}).to_string()
+            ],
+        ).unwrap();
+        ledger
+            .record_instance_orphan("no-handle", 1, None, 10)
+            .unwrap();
+        let abandoned = ledger.abandon_unclosable_instance_orphans(20).unwrap();
+        assert_eq!(abandoned, vec![("no-handle".to_owned(), 1)]);
+        assert_eq!(
+            ledger.pending_cleanups().unwrap()[0]["remote_cleanup_state"],
+            "completed"
+        );
+        assert!(ledger.instance_orphan_retries().unwrap().is_empty());
+    }
+
+    #[test]
     fn instance_orphan_pending_cleanup_does_not_trip_claim_gate() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("orphan-claim.db");
@@ -457,6 +486,55 @@ impl WorkerLedger {
                 Ok((decode(dispatch)?, decode(handle)?, attempts))
             })
             .collect()
+    }
+
+    /// Count a failed close/retry without re-recording the orphan row.
+    pub fn bump_instance_orphan_attempt(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.db
+            .execute(
+                "UPDATE instance_orphans SET attempts=attempts+1,updated_at_ms=? WHERE episode_id=? AND attempt_id=? AND remote_cleanup_state='orphan_pending'",
+                params![now, episode_id, attempt_id],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    /// Mark orphans that can never be closed so confirm_cleanup(completed)
+    /// releases Server capacity instead of holding reservations forever.
+    pub fn abandon_unclosable_instance_orphans(
+        &self,
+        now: u64,
+    ) -> Result<Vec<(String, u64)>> {
+        let mut query = self
+            .db
+            .prepare(
+                "SELECT episode_id,attempt_id FROM instance_orphans WHERE remote_cleanup_state='orphan_pending' AND (handle IS NULL OR attempts >= 3)",
+            )
+            .map_err(db_error)?;
+        let rows: Vec<(String, u64)> = query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(db_error)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        let mut abandoned = Vec::new();
+        for (episode_id, attempt_id) in rows {
+            let changed = self
+                .db
+                .execute(
+                    "UPDATE instance_orphans SET remote_cleanup_state='completed',updated_at_ms=? WHERE episode_id=? AND attempt_id=? AND remote_cleanup_state='orphan_pending'",
+                    params![now, episode_id, attempt_id],
+                )
+                .map_err(db_error)?;
+            if changed == 1 {
+                abandoned.push((episode_id, attempt_id));
+            }
+        }
+        Ok(abandoned)
     }
 
     pub fn mark_instance_orphan_completed(

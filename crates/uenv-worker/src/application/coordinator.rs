@@ -379,9 +379,22 @@ impl WorkerCoordinator {
     /// Failed reports retain their immutable outbox row without starving later rows.
     pub async fn report_results(&self) -> Result<()> {
         use uenv_common::ports::{Clock, SystemClock};
-        self.service.expire_instances(SystemClock.unix_time_ms())?;
-        self.preparation
-            .flush_invalidations(|key| self.service.invalidate_preparation(key))?;
+        // Instance expiry failures must not stop the whole outbox.
+        if let Err(error) = self.service.expire_instances(SystemClock.unix_time_ms()) {
+            eprintln!(
+                "Worker instance expiry deferred: {} {}",
+                error.code, error
+            );
+        }
+        if let Err(error) = self
+            .preparation
+            .flush_invalidations(|key| self.service.invalidate_preparation(key))
+        {
+            eprintln!(
+                "Worker preparation invalidation deferred: {} {}",
+                error.code, error
+            );
+        }
         for report in self.service.preparation_reports()? {
             if self.server.report_preparation(&report).await.is_ok() {
                 self.service.acknowledge_preparation(&report)?;
@@ -447,18 +460,14 @@ impl WorkerCoordinator {
         result
     }
     async fn synchronize_once(&self) -> Result<()> {
-        let service = self.service.clone();
-        let executor = self.executor.clone();
-        tokio::task::spawn_blocking(move || service.retry_cleanup(|plan| executor.recover(plan)))
-            .await
-            .map_err(|_| ControlError::new("CLEANUP_RETRY_TASK_FAILED"))??;
-        self.service.retry_instance_orphans()?;
+        // Heartbeat first: cleanup/orphan retries must never silence the Worker
+        // from the control plane (seen_at_ms > 15s skips all dispatch).
         let mut heartbeat = self.service.heartbeat()?;
         if let Some(memory) = heartbeat
             .pointer("/resource_observation/available_bytes")
             .cloned()
         {
-            heartbeat["available_resources"] = json!({"memory_bytes":memory});
+            heartbeat["available_resources"] = json!({"memory_bytes": memory});
         } else if let Some(available) = self
             .executor
             .available_resources(self.service.registration())
@@ -467,17 +476,64 @@ impl WorkerCoordinator {
         }
         heartbeat["ready_preparations"] = serde_json::json!(self.preparation.advisory_keys());
         heartbeat["preparation_ready"] = Value::Bool(self.preparation.is_ready());
+        let pending_cleanup = self.service.has_pending_cleanup().unwrap_or(true);
         heartbeat["draining"] = Value::Bool(
             self.draining.load(Ordering::SeqCst)
                 || self.recovering.load(Ordering::SeqCst) != 0
-                || self.service.has_pending_cleanup()?,
+                || pending_cleanup,
         );
         self.server
             .heartbeat(self.service.registration(), &heartbeat)
             .await?;
-        for confirmation in self.service.pending_cleanups()? {
-            if self.server.confirm_cleanup(&confirmation).await? {
-                self.service.acknowledge_cleanup(&confirmation)?;
+
+        let service = self.service.clone();
+        let executor = self.executor.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            if let Err(error) = service.retry_cleanup(|plan| executor.recover(plan)) {
+                eprintln!(
+                    "Worker cleanup retry deferred: {} {}",
+                    error.code, error
+                );
+            }
+            if let Err(error) = service.retry_instance_orphans() {
+                eprintln!(
+                    "Worker instance orphan retry deferred: {} {}",
+                    error.code, error
+                );
+            }
+        })
+        .await
+        {
+            eprintln!("Worker cleanup retry task failed: {error}");
+        }
+
+        match self.service.pending_cleanups() {
+            Ok(confirmations) => {
+                for confirmation in confirmations {
+                    match self.server.confirm_cleanup(&confirmation).await {
+                        Ok(true) => {
+                            if let Err(error) = self.service.acknowledge_cleanup(&confirmation) {
+                                eprintln!(
+                                    "Worker cleanup ack deferred: {} {}",
+                                    error.code, error
+                                );
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            eprintln!(
+                                "Worker cleanup confirm deferred: {} {}",
+                                error.code, error
+                            );
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "Worker pending cleanup listing deferred: {} {}",
+                    error.code, error
+                );
             }
         }
         Ok(())

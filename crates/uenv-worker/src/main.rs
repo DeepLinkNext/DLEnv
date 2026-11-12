@@ -711,14 +711,38 @@ async fn serve(
                             .set_service_status(name, tonic_health::ServingStatus::NotServing)
                             .await;
                     }
-                    // Keep heartbeats and result delivery alive until every task
-                    // has completed naturally. SIGTERM is a graceful restart.
+                    // Keep heartbeats and result delivery alive while draining.
+                    // Bound the wait: stuck orphans/cleanups must not block exit.
+                    let drain_deadline =
+                        tokio::time::Instant::now() + Duration::from_secs(120);
                     let mut ticks = 0u64;
+                    let mut cancelled = false;
                     loop {
                         match drain.is_drained() {
                             Ok(true) => break,
                             Ok(false) => {}
                             Err(error) => eprintln!("Worker drain check: {error}"),
+                        }
+                        if tokio::time::Instant::now() >= drain_deadline {
+                            eprintln!(
+                                "Worker drain deadline reached; cancelling active work and exiting"
+                            );
+                            if let Err(error) = drain.cancel_active() {
+                                eprintln!("Worker drain cancel deferred: {error}");
+                            }
+                            break;
+                        }
+                        // After 30s still not drained, start cancelling actives
+                        // so cleanup/outbox can finish within the remaining budget.
+                        if !cancelled
+                            && tokio::time::Instant::now()
+                                >= drain_deadline - Duration::from_secs(90)
+                        {
+                            if let Err(error) = drain.cancel_active() {
+                                eprintln!("Worker drain cancel deferred: {error}");
+                            } else {
+                                cancelled = true;
+                            }
                         }
                         if ticks % 300 == 0 {
                             eprintln!(
