@@ -7,7 +7,7 @@ dataset:
 agent:
   implementation:
     id: agents/plain
-    version: 1.0.2
+    version: 1.0.4
   config:
     history_policy: full
     system_prompt: 解答数学题。最后一行必须使用“#### 最终数值”的格式。

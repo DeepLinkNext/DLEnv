@@ -17,14 +17,14 @@ components:
   datasets: []
   agents:
     - id: agents/plain
-      version: 1.0.3
+      version: 1.0.4
       source: current/defaults/plain
   tools:
     - id: tools/arithmetic
-      version: 1.0.2
+      version: 1.0.3
       source: current/defaults/arithmetic
     - id: tools/workspace
-      version: 1.0.4
+      version: 1.0.5
       source: current/defaults/workspace
 runtime:
   python: current/venv/bin/python

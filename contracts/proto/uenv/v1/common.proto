@@ -122,4 +122,5 @@ message Ack {
   optional bool accepted = 1 [json_name = "accepted", (required) = true, (field_rule) = "{\"description\":\"【功能：接口接纳确认】是否接受\"}"];
   optional string code = 2 [json_name = "code", (required) = true, (field_rule) = "{\"description\":\"【功能：接口接纳确认】OK/STALE_ATTEMPT/CONFLICT 等稳定码\"}"];
   optional string message = 3 [json_name = "message", (required) = true, (field_rule) = "{\"description\":\"【功能：接口接纳确认】说明\"}"];
+  repeated string negotiated_capabilities = 4 [json_name = "negotiated_capabilities", (field_rule) = "{\"items\":{\"type\":\"string\"},\"maxItems\":16,\"description\":\"【功能：内存画像与本地准入】negotiated_capabilities\"}"];
 }

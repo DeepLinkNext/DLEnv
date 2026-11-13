@@ -521,7 +521,7 @@ fn unavailable_podman_is_rejected_before_starting_resources() {
                 executable: PathBuf::from("/nonexistent/podman"),
                 isolation: HostIsolation {
                     bubblewrap: "/nonexistent/bwrap".into(),
-                    cgroup_parent: "/nonexistent/cgroup".into(),
+                    cgroup_parent: parent.clone(),
                 },
             },
             &parent,
@@ -603,6 +603,147 @@ fn recovery_removes_private_grading_mount_after_interruption() {
     LinuxBackend::recover_attempt(engine(), &parent, &plan).unwrap();
     assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
     std::fs::remove_dir(parent).unwrap();
+}
+
+fn probe_crash_engine(base: &Path) -> Engine {
+    Engine::Process {
+        profile_id: "probe-crash-test".into(),
+        rootfs: base.join("rootfs"),
+        bubblewrap: base.join("tools/usr/bin/bwrap"),
+        cgroup_parent: std::env::var("UENV_BACKEND_TEST_CGROUP")
+            .expect("dedicated delegated test cgroup")
+            .into(),
+    }
+}
+
+#[test]
+#[ignore = "helper subprocess for durable_probe_recovers_after_actual_sigkill"]
+fn durable_probe_sigkill_child() {
+    let Some(root) = std::env::var_os("UENV_PROBE_SIGKILL_CHILD") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let base = PathBuf::from(std::env::var_os("UENV_BACKEND_TEST_ROOT").unwrap());
+    let mut backend =
+        LinuxBackend::for_probe(probe_crash_engine(&base), &root.join("sessions")).unwrap();
+    backend.open(&json!({"implementation":{"id":"backends/process"},
+        "resources":{"cpu_cores":0.5,"memory_bytes":134217728,"process_limit":24,"disk_bytes":4194304}}),
+        None, false, 5000).unwrap();
+    // Keep a real resource-group descendant alive when the owning Worker-like
+    // process dies. Recovery must kill it, then unmount/remove the session.
+    let mut process = backend
+        .managed_command(&shell("sleep 120"))
+        .unwrap()
+        .spawn()
+        .unwrap();
+    let session = std::fs::read_dir(root.join("sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name();
+    let group = PathBuf::from(std::env::var_os("UENV_BACKEND_TEST_CGROUP").unwrap()).join(session);
+    let joined = std::time::Instant::now();
+    while !std::fs::read_to_string(group.join("roles/cgroup.procs"))
+        .unwrap()
+        .lines()
+        .any(|pid| pid == process.id().to_string())
+    {
+        assert!(
+            joined.elapsed().as_secs() < 5,
+            "descendant did not enter probe cgroup"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    fs_write_ready(
+        &root.join("ready.json"),
+        &json!({"descendant_pid":process.id()}),
+    );
+    let _ = process.wait();
+    std::thread::sleep(std::time::Duration::from_secs(120));
+}
+
+fn fs_write_ready(path: &Path, value: &serde_json::Value) {
+    uenv_common::storage::write_immutable(path, &serde_json::to_vec(value).unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "requires Linux sandbox tools and a dedicated test directory"]
+fn durable_probe_recovers_after_actual_sigkill() {
+    let base = PathBuf::from(std::env::var_os("UENV_BACKEND_TEST_ROOT").expect("explicit fixture"));
+    let root = tempfile::tempdir_in(&base).unwrap();
+    let sessions = root.path().join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "durable_probe_sigkill_child",
+            "--nocapture",
+        ])
+        .env("UENV_PROBE_SIGKILL_CHILD", root.path())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let ready = root.path().join("ready.json");
+    while !ready.exists() && started.elapsed().as_secs() < 15 {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if !ready.exists() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("probe child did not reach the ready boundary");
+    }
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ready).unwrap()).unwrap();
+    let session = std::fs::read_dir(&sessions)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let owner: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(session.join("owner.json")).unwrap()).unwrap();
+    assert_eq!(owner["creator"]["pid"], json!(child.id()));
+    let group = PathBuf::from(std::env::var_os("UENV_BACKEND_TEST_CGROUP").unwrap())
+        .join(session.file_name().unwrap());
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert!(mounts.contains(session.join("workspace").to_str().unwrap()));
+    assert!(group.is_dir());
+    println!(
+        "{}",
+        json!({"phase":"before_sigkill", "owner":owner,
+        "cgroup":group, "descendant_pid":record["descendant_pid"],
+        "cgroup_events":std::fs::read_to_string(group.join("cgroup.events")).unwrap()})
+    );
+    LinuxBackend::recover_probes(vec![probe_crash_engine(&base)], &sessions).unwrap();
+    assert!(session.exists(), "live creator must never be collected");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    LinuxBackend::recover_probes(vec![probe_crash_engine(&base)], &sessions).unwrap();
+    assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
+    assert!(!group.exists());
+    assert!(
+        !std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap()
+            .contains(session.to_str().unwrap())
+    );
+    let descendant = record["descendant_pid"].as_u64().unwrap();
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{descendant}/stat")) {
+        // A zombie can await its host init reaper but cannot retain resources.
+        assert_eq!(
+            stat.rsplit_once(") ").unwrap().1.split_whitespace().next(),
+            Some("Z")
+        );
+    }
+    println!(
+        "{}",
+        json!({"phase":"recovered", "sessions_remaining":0,
+        "cgroup_exists":group.exists(), "session_mounts_remaining":0})
+    );
 }
 
 /// TCP/UDP on ephemeral non-web ports prove this is full connectivity, rather
@@ -803,9 +944,18 @@ fn workspace_restore_and_scoring_pages_share_attempt_memory() {
         vec![42; 4 * 1024 * 1024],
     )
     .unwrap();
-    let archive = uenv_runtime::checkpoint::archive_directory(archive_root.path()).unwrap();
-    backend.restore_workspace(&archive, 10000).unwrap();
-    assert!(shmem() >= baseline + 8 * 1024 * 1024);
+    let mut snapshot_files = uenv_common::test_support::MemoryFileStore::default();
+    let snapshot = uenv_runtime::checkpoint::snapshot_directory(
+        archive_root.path(),
+        &mut snapshot_files,
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+    )
+    .unwrap();
+    backend
+        .restore_workspace(&snapshot, &snapshot_files, 10000)
+        .unwrap();
+    assert!(!root.join("workspace/task.bin").exists());
+    assert!(shmem() >= baseline + 4 * 1024 * 1024);
     backend.freeze(10000).unwrap();
     backend.prepare_scoring(10000).unwrap();
     let chunk = vec![17; 256 * 1024];
@@ -814,7 +964,7 @@ fn workspace_restore_and_scoring_pages_share_attempt_memory() {
             .scoring_write("score.bin", index * chunk.len() as u64, &chunk, 10000)
             .unwrap();
     }
-    assert!(shmem() >= baseline + 12 * 1024 * 1024);
+    assert!(shmem() >= baseline + 8 * 1024 * 1024);
     assert_eq!(
         std::fs::metadata(root.join("scoring/score.bin"))
             .unwrap()

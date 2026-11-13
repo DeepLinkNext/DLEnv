@@ -1,6 +1,7 @@
 """Framework behavior belongs to its Agent package."""
 
 import importlib
+import inspect
 import json
 import sys
 import tempfile
@@ -23,14 +24,19 @@ class AgentPackages(unittest.TestCase):
             importlib.import_module("uenv_plain_agent.agent")
 
     def test_context_condensation_is_optional_typed_and_still_uses_integration(self):
-        from uenv_openhands_agent.agent import OpenHandsAgent
+        from uenv_openhands_agent.agent import OpenHandsAgent, OpenHandsIntegration
         from uenv.sdk.errors import RpcError
+        integration_signature = inspect.signature(OpenHandsIntegration)
         for enabled in (None, False, True):
             config={"system_prompt":"", "final_answer_tool":""}
             if enabled is not None: config["context_condensation"]=enabled
             with patch("uenv_openhands_agent.agent.OpenHandsIntegration") as constructor:
                 OpenHandsAgent(config).prepare(None, [], {}, {}, "/tmp", "model")
-                self.assertIs(constructor.call_args.args[-1], enabled is True)
+                arguments = integration_signature.bind(
+                    *constructor.call_args.args, **constructor.call_args.kwargs
+                ).arguments
+                self.assertIs(arguments["context_condensation"], enabled is True)
+                self.assertEqual(arguments["current_datetime"], "")
         with self.assertRaisesRegex(RpcError,"OPENHANDS_CONFIG_NOT_SUPPORTED"):
             OpenHandsAgent({"system_prompt":"", "final_answer_tool":"", "context_condensation":"true"}).prepare(None, [], {}, {}, "/tmp", "model")
 
@@ -52,17 +58,22 @@ class AgentPackages(unittest.TestCase):
             manifest = build_manifest(package, directory)
             reference = manifest["config_schemas"]["agent"]
             self.assertEqual(
-                reference, "uenv://packages/agents/openhands/1.0.6/OpenHandsAgentConfig"
+                reference,
+                f"uenv://packages/{package['declaration']['id']}/{package['declaration']['version']}/OpenHandsAgentConfig",
             )
             registry = SchemaRegistry.bundled()
             for artifact in manifest["schemas"]:
                 registry.register_artifact(
                     artifact, (directory / artifact["uri"]).read_bytes()
                 )
-            self.assertEqual(registry.apply_defaults(reference, {}), {"system_prompt": "", "final_answer_tool": "", "context_condensation": False})
+            self.assertEqual(registry.apply_defaults(reference, {}), {
+                "system_prompt": "", "final_answer_tool": "",
+                "context_condensation": False, "current_datetime": "",
+            })
             registry.validate(reference, {"system_prompt": "Explain your answer."})
             for invalid in (
                 {"system_prompt": 3},
+                {"current_datetime": 3},
                 {"system_prompt": "", "unknown": True},
             ):
                 with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
@@ -149,7 +160,7 @@ class AgentPackages(unittest.TestCase):
             directory=Path(temporary)
             manifest=build_manifest(package,directory)
             reference=manifest["config_schemas"]["agent"]
-            self.assertEqual(reference,"uenv://packages/agents/plain/1.0.3/PlainAgentConfig")
+            self.assertEqual(reference,"uenv://packages/agents/plain/1.0.4/PlainAgentConfig")
             registry=SchemaRegistry.bundled()
             for artifact in manifest["schemas"]:
                 registry.register_artifact(artifact,(directory/artifact["uri"]).read_bytes())

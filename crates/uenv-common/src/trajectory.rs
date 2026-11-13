@@ -134,6 +134,12 @@ pub fn result_references(
     ] {
         crate::references::collect_references(value, &mut references);
     }
+    if let Some(reference) = result.pointer("/checkpoint/state_ref") {
+        let state = crate::validation::read_checkpoint_state(files, reference)?;
+        // The checkpoint is a portable execution package. Older trajectory
+        // segments are not guaranteed to contain every replay dependency.
+        crate::references::collect_references(&state, &mut references);
+    }
     if let Some(root) = result.get("trajectory_ref") {
         let (manifest, events) = load(root, result, files, schema)?;
         if manifest["trajectory_status"] == "scoring_checkpoint" {

@@ -27,6 +27,41 @@ def install_samples(client, component, samples):
 
 from contextlib import contextmanager
 
+
+def registry_transport_fixture(directory):
+    """Create the existing deterministic Registry transport double.
+
+    Callers put this directory on the isolated Hub's PATH. Hub HTTP, SQLite,
+    manifest digests and publication checks stay real; Registry bytes are a
+    synthetic empty manifest and cannot prove a runnable image was published.
+    """
+    import hashlib
+    from pathlib import Path
+    import sys
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    raw = b'{"schemaVersion":2,"layers":[]}'
+    script = directory / "skopeo"
+    script.write_text(f"#!{sys.executable}\nRAW={raw!r}\n" + r'''import sys,json
+from pathlib import Path
+r=Path(__file__).parent;a=sys.argv[1:]
+with (r/'calls').open('a') as f:f.write(json.dumps(a)+'\n')
+if (r/'fail').exists():sys.exit(1)
+if a[0]=='copy':
+ assert '--all' in a and '--preserve-digests' in a
+ assert a[-2].startswith('docker://example/task@sha256:')
+ (r/'present').touch()
+elif 'inspect' in a:
+ if not (r/'present').exists():sys.exit(1)
+ if '--raw' in a:sys.stdout.buffer.write(b'bad' if (r/'bad-digest').exists() else RAW)
+ else:print(json.dumps({'os':'linux','architecture':'arm64' if (r/'wrong-platform').exists() else 'amd64'}))
+else:sys.exit(2)
+''')
+    script.chmod(0o755)
+    return "example/task@sha256:" + hashlib.sha256(raw).hexdigest()
+
+
 @contextmanager
 def publication_hub(directory, binary):
     """A real empty Hub for service tests publishing their own component versions."""

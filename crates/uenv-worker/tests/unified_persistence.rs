@@ -122,6 +122,62 @@ fn submit_is_atomic_and_worker_claim_is_durable_and_fenced() {
 }
 
 #[test]
+fn negotiated_resource_admission_preserves_lease_checks_and_legacy_slots() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let plan = fixture("execution_plan");
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
+    let dispatch = |id: &str, mode: Option<&str>| {
+        let mut next = plan.clone();
+        next["episode_id"] = json!(id);
+        let next = uenv_common::validation::seal_plan(&next).unwrap();
+        let lease = uenv_server::application::lease::issue("w1", 1, now + 1000).unwrap();
+        let mut d = json!({"plan":next,"lease":lease,"remaining_timeout_ms":1000,
+            "consumed_usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0},
+            "scheduling_estimate":{"resources":plan["backend"]["resources"],"source":"platform_default","profile_version":0}});
+        if let Some(mode) = mode {
+            d["admission_mode"] = json!(mode);
+        }
+        d
+    };
+    let mut ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
+    assert!(
+        ledger
+            .claim(&dispatch("first", None), &schema, "w1", 1, now, 1)
+            .unwrap()
+    );
+    let legacy = dispatch("legacy", None);
+    assert_eq!(
+        ledger
+            .claim(&legacy, &schema, "w1", 1, now, 1)
+            .unwrap_err()
+            .code,
+        "WORKER_CAPACITY_EXCEEDED"
+    );
+    let dynamic = dispatch("dynamic", Some("resources"));
+    assert!(
+        ledger
+            .claim(&dynamic, &schema, "wrong-worker", 1, now, 1)
+            .is_err()
+    );
+    assert!(ledger.claim(&dynamic, &schema, "w1", 2, now, 1).is_err());
+    let mut missing = dynamic.clone();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("scheduling_estimate");
+    assert_eq!(
+        ledger
+            .claim(&missing, &schema, "w1", 1, now, 1)
+            .unwrap_err()
+            .code,
+        "MISSING_SCHEDULING_ESTIMATE"
+    );
+    assert!(ledger.claim(&dynamic, &schema, "w1", 1, now, 1).unwrap());
+    assert!(!ledger.claim(&dynamic, &schema, "w1", 1, now, 1).unwrap());
+}
+
+#[test]
 fn restart_recovers_partial_evidence_then_replays_outbox_without_model_calls() {
     use uenv_worker::application::recovery::recover_interrupted;
     let temp = tempfile::tempdir().unwrap();
@@ -370,7 +426,10 @@ fn instance_open_prepare_failure_finishes_and_releases_server_reservation() {
         .expect("prepare failure must finish");
     assert_eq!(result["execution_status"], "failed");
     assert_eq!(result["cleanup_status"], "completed");
-    assert_eq!(result["error"]["code"], "LOCAL_INSTANCE_DOCKER_NOT_CONFIGURED");
+    assert_eq!(
+        result["error"]["code"],
+        "LOCAL_INSTANCE_DOCKER_NOT_CONFIGURED"
+    );
     assert!(service.pending_reports().unwrap().len() == 1);
 
     let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
@@ -415,9 +474,7 @@ fn instance_open_prepare_failure_finishes_and_releases_server_reservation() {
     };
     assert!(released.is_some(), "prepare failure must release capacity");
     assert!(
-        service
-            .heartbeat()
-            .unwrap()["available_slots"]
+        service.heartbeat().unwrap()["available_slots"]
             .as_u64()
             .unwrap()
             >= 1
@@ -1000,6 +1057,7 @@ fn instance_abort_before_claim_reports_and_releases_without_dataset_identity() {
                 uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
                 false,
                 false,
+                0.15,
                 1,
                 1599000,
                 100,
@@ -1132,4 +1190,139 @@ fn completed_preparation_replays_without_repeating_or_accepting_stale_work() {
     let mut newer = request;
     newer["generation"] = json!(3);
     assert!(!ledger.replay_preparation(&newer).unwrap());
+}
+
+#[test]
+fn paused_ack_releases_source_ledger_but_preserves_a_concurrent_resume() {
+    use uenv_common::ports::{Clock, SystemClock};
+    use uenv_worker::application::{
+        checkpoint::CheckpointStore, episode_service::WorkerEpisodeService,
+    };
+    for resume_first in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let schema = Arc::new(schema());
+        let now = SystemClock.unix_time_ms();
+        let mut plan = fixture("execution_plan");
+        plan["deadline_at_ms"] = json!(now + 120_000);
+        let plan = uenv_common::validation::seal_plan(&plan).unwrap();
+        let id = plan["episode_id"].as_str().unwrap();
+        let epoch = format!("{id}:a1");
+        let files = temp.path().join("files");
+        let ledger = WorkerLedger::open(&temp.path().join("worker.db")).unwrap();
+        let store = CheckpointStore::open(&temp.path().join("worker.db"), &files).unwrap();
+        let registration = json!({"worker_id":"w1","endpoint":"http://127.0.0.1:19100","capacity":1,
+            "capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],
+            "components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],
+            "resource_capacity":plan["backend"]["resources"]});
+        let service = Arc::new(
+            WorkerEpisodeService::new(schema.clone(), registration, 1, ledger, files)
+                .unwrap()
+                .with_checkpoint_store(store.clone()),
+        );
+        let usage = json!({"generation_count":0,"tool_call_count":0,"output_token_count":0});
+        let dispatch = |plan: &Value| json!({"plan":plan,"lease":uenv_server::application::lease::issue("w1",1,now+120_000).unwrap(),"remaining_timeout_ms":120000,"consumed_usage":usage});
+        let manifest=store.sink(id,&epoch,1,"fixture-lease").commit_checkpoint(&json!({"version":uenv_runtime::checkpoint::CHECKPOINT_STATE_VERSION,
+            "episode_id":id,"epoch":epoch,"attempt_id":1,"plan_digest":uenv_runtime::checkpoint::plan_digest(&plan).unwrap(),
+            "next_operation_seq":0,"next_generation_index":0,"usage":usage,"seed":0,"current_observation":{},"pending_operation":null}),None).unwrap();
+        let paused = json!({"run_id":plan["run_id"],"episode_id":id,"attempt_id":1,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],
+            "execution_status":"paused","cleanup_status":"completed","finished_at_ms":now,"usage":usage,"checkpoint":manifest});
+        service
+            .execute(&dispatch(&plan), &schema, |_| Ok(paused), |_| Ok(()))
+            .unwrap();
+        let report = service.pending_reports().unwrap().remove(0);
+        let candidate = store.resume_candidate(id).unwrap().unwrap();
+        // A failed/absent acknowledgement cannot release local recovery state.
+        let mut forged = report.clone();
+        forged["lease"]["worker_id"] = json!("wrong");
+        assert!(service.acknowledge(&forged).is_err());
+        assert!(store.resume_candidate(id).unwrap().is_some());
+        if resume_first {
+            let mut next = plan.clone();
+            next["attempt_id"] = json!(2);
+            next["checkpoint_resume"] =
+                json!({"manifest":candidate.manifest,"state":candidate.state});
+            let next = uenv_common::validation::seal_plan(&next).unwrap();
+            let next_dispatch = dispatch(&next);
+            let (entered, wait_entered) = std::sync::mpsc::channel();
+            let (release, wait_release) = std::sync::mpsc::channel();
+            let worker = service.clone();
+            let cp = store.clone();
+            let schemas = schema.clone();
+            let running = std::thread::spawn(move || {
+                worker.execute(&next_dispatch,&schemas,|_|{
+                cp.import_resume(&next).unwrap();
+                entered.send(()).unwrap();
+                wait_release.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                Ok(json!({"run_id":next["run_id"],"episode_id":next["episode_id"],"attempt_id":2,
+                    "dataset":next["task"]["dataset"],"sample_id":next["task"]["sample_id"],
+                    "execution_status":"cancelled","cleanup_status":"completed","finished_at_ms":now,"usage":next_dispatch["consumed_usage"]}))
+            },|_|Ok(()))
+            });
+            wait_entered
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            service.acknowledge(&report).unwrap();
+            assert!(
+                store.resume_candidate(id).unwrap().is_some(),
+                "ack must not erase an admitted resume"
+            );
+            release.send(()).unwrap();
+            running.join().unwrap().unwrap();
+            assert!(store.resume_candidate(id).unwrap().is_none());
+        } else {
+            service.acknowledge(&report).unwrap();
+            assert!(store.resume_candidate(id).unwrap().is_none());
+            assert!(service.pending_reports().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn local_resource_rejection_rolls_back_claim_and_idempotent_replay_skips_readmission() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let plan = fixture("execution_plan");
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 1000;
+    let make = |id: &str| {
+        let mut next = plan.clone();
+        next["episode_id"] = json!(id);
+        let next = uenv_common::validation::seal_plan(&next).unwrap();
+        json!({"plan":next,"lease":uenv_server::application::lease::issue("w1",1,now+1000).unwrap(),"remaining_timeout_ms":1000,
+            "consumed_usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0},"admission_mode":"resources",
+            "scheduling_estimate":{"resources":plan["backend"]["resources"],"source":"platform_default","profile_version":0}})
+    };
+    let mut ledger = WorkerLedger::open(&tmp.path().join("worker.db")).unwrap();
+    let first = make("first");
+    let second = make("second");
+    assert!(
+        ledger
+            .claim_checked(&first, &schema, "w1", 1, now, 1, |active| {
+                assert!(active.is_empty());
+                Ok(())
+            })
+            .unwrap()
+    );
+    let error = ledger
+        .claim_checked(&second, &schema, "w1", 1, now, 1, |active| {
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0], first);
+            Err(uenv_contracts::ControlError::new(
+                "WORKER_RESOURCE_REJECTED",
+            ))
+        })
+        .unwrap_err();
+    assert_eq!(error.code, "WORKER_RESOURCE_REJECTED");
+    assert_eq!(ledger.unfinished().unwrap().len(), 1);
+    assert!(
+        !ledger
+            .claim_checked(&first, &schema, "w1", 1, now, 1, |_| panic!(
+                "replay must not be re-admitted"
+            ))
+            .unwrap()
+    );
+    assert!(
+        ledger
+            .claim_checked(&second, &schema, "w1", 1, now, 1, |_| Ok(()))
+            .unwrap()
+    );
 }

@@ -90,7 +90,7 @@ dataset:  # 选择已发布的数据；不填写 sample_ids，使用该划分的
 agent:  # 执行本次任务的智能体
   implementation:
     id: agents/plain  # PlainAgent：根据下面的提示词调用模型和已配置工具
-    version: 1.0.2  # 使用已发布的智能体版本
+    version: 1.0.4  # 使用已发布的智能体版本
   config:
     history_policy: full  # 每次生成携带完整交互历史
     system_prompt: ""  # 补丁格式和公开源码摘录由数据集 Environment 提供
@@ -181,7 +181,7 @@ tools:
 - name: submit_patch
   implementation:
     id: tools/workspace/tools/export_git_diff
-    version: 1.0.3
+    version: 1.0.5
   config: {}
 scoring:  # 是否根据回答计算分数或训练奖励
   enabled: true  # true 启用评分；false 只采集轨迹

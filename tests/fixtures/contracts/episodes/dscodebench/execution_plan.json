@@ -1,118 +1,89 @@
 {
-  "run_id": "demo-dscodebench",
-  "episode_id": "episode-dscodebench",
-  "task": {
-    "schema_version": "vnext.3",
-    "dataset": {
-      "id": "dscodebench",
-      "revision": "synthetic-design-fixture-v1",
-      "split": "example",
-      "subset": ""
-    },
-    "sample_id": "demo-dscodebench",
-    "input": {
-      "schema_ref": "uenv://packages/datasets/dscodebench/1.0.1/DscodebenchInput",
+  "agent": {
+    "config": {
       "data": {
-        "instruction": "Return x + 1.",
-        "library": "python",
-        "entry_point": "solve"
-      }
+        "history_policy": "full",
+        "system_prompt": ""
+      },
+      "schema_ref": "uenv://schemas/vnext/PlainAgentConfig"
     },
-    "input_digest": "sha256:b42e90c749c9ba37d787fad8ec36702d6f6c1949ac9ce8fb75f9d866ecc0ea53",
-    "runtime": {
-      "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    "implementation": {
+      "digest": "sha256:d2a3763c366a1567bdb13711c7b81c46f94e18ad78c3e6edca263269c0b15fc2",
+      "id": "agents/plain",
+      "version": "1.0.0"
     }
   },
-  "seed": 0,
+  "attempt_id": 1,
+  "backend": {
+    "implementation": {
+      "digest": "sha256:51126d6e85c3ad8ebd334135da7161c933f5517946e609cd656f38ee77f4490f",
+      "id": "backends/docker",
+      "version": "1.0.0"
+    },
+    "resources": {
+      "cpu_cores": 1,
+      "disk_bytes": 1073741824,
+      "memory_bytes": 1073741824,
+      "process_limit": 64
+    }
+  },
+  "dataset_package": {
+    "digest": "sha256:b11fb5bb90ecd4a9e292064e0aae2e54ed887ebd6004f5c6c0b24df383a1149c",
+    "id": "datasets/dscodebench",
+    "version": "1.0.14"
+  },
+  "deadline_at_ms": 1800000300000,
+  "episode_id": "episode-dscodebench",
+  "internet_access": true,
+  "limits": {
+    "finalize_reserve_ms": 120000,
+    "max_generations": 1,
+    "max_tool_calls": 60,
+    "max_total_output_tokens": 32768,
+    "total_timeout_ms": 300000
+  },
+  "model": {
+    "credential_ref": "",
+    "endpoint": "http://localhost:9000/v1",
+    "generation": {
+      "max_output_tokens": 1024,
+      "stop": [],
+      "temperature": 0,
+      "top_p": 1
+    },
+    "max_transport_retries": 0,
+    "model_id": "example",
+    "source": "simulated"
+  },
+  "plan_digest": "sha256:2c4e30033062bf7f7cdc009efd1f15e743616ba39959a6e184e65767b8a2a0e2",
   "private_data": {
-    "schema_ref": "uenv://packages/datasets/dscodebench/1.0.1/DscodebenchPrivateData",
     "data": {
-      "tests": {
-        "uri": "reference/fixtures/tests.json",
-        "digest": "sha256:708e62980f6134fdfc5feb7754006c2a9639083fc33458d94cc8c6c4b88bdf6c",
-        "size_bytes": 73,
-        "media_type": "application/json"
-      },
-      "reference_solution": null,
-      "num_tests": 2,
-      "test_seed": 7,
       "evaluation_plan": {
+        "cwd": "/workspace",
         "setup_argv": [],
         "test_argv": [
           "fixture-tests"
         ],
-        "cwd": "/workspace",
         "timeout_ms": 120000
+      },
+      "num_tests": 2,
+      "reference_solution": null,
+      "test_seed": 7,
+      "tests": {
+        "digest": "sha256:708e62980f6134fdfc5feb7754006c2a9639083fc33458d94cc8c6c4b88bdf6c",
+        "media_type": "application/json",
+        "size_bytes": 73,
+        "uri": "reference/fixtures/tests.json"
       }
-    }
+    },
+    "schema_ref": "uenv://packages/datasets/dscodebench/1.0.14/DscodebenchPrivateData"
   },
   "purpose": "evaluation",
-  "model": {
-    "endpoint": "http://localhost:9000/v1",
-    "model_id": "example",
-    "source": "simulated",
-    "credential_ref": "",
-    "generation": {
-      "temperature": 0,
-      "top_p": 1,
-      "max_output_tokens": 1024,
-      "stop": []
-    },
-    "max_transport_retries": 0
-  },
-  "limits": {
-    "total_timeout_ms": 300000,
-    "finalize_reserve_ms": 120000,
-    "max_generations": 1,
-    "max_tool_calls": 60,
-    "max_total_output_tokens": 32768
-  },
-  "scoring": {
-    "enabled": true
-  },
-  "dataset_package": {
-    "id": "datasets/dscodebench",
-    "version": "1.0.1",
-    "digest": "sha256:394d9bcb607072295ab3613b5f171d652f459acd159afee8c61073c929f1df11"
-  },
-  "agent": {
-    "implementation": {
-      "id": "agents/plain",
-      "version": "1.0.0",
-      "digest": "sha256:d2a3763c366a1567bdb13711c7b81c46f94e18ad78c3e6edca263269c0b15fc2"
-    },
-    "config": {
-      "schema_ref": "uenv://schemas/vnext/PlainAgentConfig",
-      "data": {
-        "history_policy": "full",
-        "system_prompt": ""
-      }
-    }
-  },
-  "backend": {
-    "implementation": {
-      "id": "backends/docker",
-      "version": "1.0.0",
-      "digest": "sha256:51126d6e85c3ad8ebd334135da7161c933f5517946e609cd656f38ee77f4490f"
-    },
-    "resources": {
-      "cpu_cores": 1,
-      "memory_bytes": 1073741824,
-      "process_limit": 64,
-      "disk_bytes": 1073741824
-    }
-  },
-  "tools": [],
-  "runtime": {
-    "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-  },
-  "attempt_id": 1,
   "required_capabilities": [
     "exec.v1",
-    "filesystem.v1"
+    "filesystem.v1",
+    "internet_access.v1"
   ],
-  "internet_access": false,
-  "deadline_at_ms": 1800000300000,
   "resolved_dataset": {
     "dataset": {
       "id": "dscodebench",
@@ -120,7 +91,37 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:58ee1e5c29607b30c4abd1aa3a35d2a0c108b600a8fec25f14fba1d6a94183ce"
+    "manifest_digest": "sha256:39851b155e8d0dc7895cbc429f377c5a86b7b8a7e96750137889fdf9b1a939ae"
   },
-  "plan_digest": "sha256:1124a6c1b47758201d89be356152eaba60220e71a50e4b0459afce9dd73c5062"
+  "run_id": "demo-dscodebench",
+  "runtime": {
+    "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "scoring": {
+    "enabled": true
+  },
+  "seed": 0,
+  "task": {
+    "dataset": {
+      "id": "dscodebench",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "input": {
+      "data": {
+        "entry_point": "solve",
+        "instruction": "Return x + 1.",
+        "library": "python"
+      },
+      "schema_ref": "uenv://packages/datasets/dscodebench/1.0.14/DscodebenchInput"
+    },
+    "input_digest": "sha256:4fd053a32981919261497f519fa6a4ff58c0af77d2b0e5d10adf4970f7989504",
+    "runtime": {
+      "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "sample_id": "demo-dscodebench",
+    "schema_version": "vnext.3"
+  },
+  "tools": []
 }

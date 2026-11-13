@@ -8,7 +8,7 @@
   },
   "sample_id": "demo-swe_verified",
   "input": {
-    "schema_ref": "uenv://packages/datasets/swe-verified/1.0.1/SweVerifiedInput",
+    "schema_ref": "uenv://packages/datasets/swe-verified/1.0.19/SweVerifiedInput",
     "data": {
       "instruction": "Synthetic repository repair task.",
       "repo": "example/repo",
@@ -24,7 +24,7 @@
       ]
     }
   },
-  "input_digest": "sha256:f7134f95092a637336b48da9398aedd0ca0b898c70a05e9c56fbdabcb6167d9d",
+  "input_digest": "sha256:00d4f0f5dee94655781f6dd353ceb76eab17bc02d16441e87336c0225ec4a4a1",
   "runtime": {
     "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
   }

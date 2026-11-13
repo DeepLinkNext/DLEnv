@@ -273,7 +273,8 @@ impl RpcProcess {
                     if let Some(code) = frame.pointer("/error/data/code").and_then(Value::as_str) {
                         let mut error = ControlError::new(code);
                         if let Some(reference) = frame.pointer("/error/data/diagnostic_ref") {
-                            uenv_contracts::ContractSchema::bundled().validate_shape("ArtifactRef", reference)?;
+                            uenv_contracts::ContractSchema::bundled()
+                                .validate_shape("ArtifactRef", reference)?;
                             error.diagnostic_ref = Some(reference.clone());
                         }
                         return Err(error);
@@ -365,6 +366,13 @@ impl ToolHost for RpcToolHost {
         // Production execution stays local to the Agent process, between
         // step.begin and step.complete. There is no remote execute endpoint.
         Err(ControlError::new("LOCAL_TOOL_EXECUTION_REQUIRED"))
+    }
+    fn checkpoint_replay_safe(&mut self, ms: u64) -> Result<bool> {
+        let value = self.process.call("tools.checkpoint", json!({}), ms)?;
+        value
+            .get("replay_safe")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| ControlError::new("INVALID_CHECKPOINT_CAPABILITY"))
     }
     fn freeze(&mut self, ms: u64) -> Result<()> {
         self.process.call("tools.freeze", json!({}), ms)?;
@@ -549,35 +557,39 @@ impl ScorerHost for RpcScorerHost {
     ) -> Result<Value> {
         let ms = context.remaining_timeout_ms()?;
         let mut readers = uenv_common::storage::ArtifactReaders::default();
-        self.0.call_with(
-            "scorer.score",
-            json!({"dataset_package":dataset_package,
+        self.0
+            .call_with(
+                "scorer.score",
+                json!({"dataset_package":dataset_package,
             "request":request,"remaining_timeout_ms":ms}),
-            ms,
-            &mut |method, params| {
-                context.remaining_timeout_ms()?;
-                match method {
-                    "__poll" => Ok(Value::Null),
-                    "scoring.sandbox" => {
-                        let request = serde_json::from_value(params.clone())
-                            .map_err(|_| ControlError::new("INVALID_SCORING_SANDBOX_REQUEST"))?;
-                        context.scoring_sandbox(&request)
+                ms,
+                &mut |method, params| {
+                    context.remaining_timeout_ms()?;
+                    match method {
+                        "__poll" => Ok(Value::Null),
+                        "scoring.sandbox" => {
+                            let request = serde_json::from_value(params.clone()).map_err(|_| {
+                                ControlError::new("INVALID_SCORING_SANDBOX_REQUEST")
+                            })?;
+                            context.scoring_sandbox(&request)
+                        }
+                        "scoring.read_artifact" => {
+                            readers.read_chunk(params, |reference| context.open_artifact(reference))
+                        }
+                        _ => Err(ControlError::new("RPC_METHOD_NOT_ALLOWED")),
                     }
-                    "scoring.read_artifact" => {
-                        readers.read_chunk(params, |reference| context.open_artifact(reference))
+                },
+            )
+            .map_err(|error| {
+                if let Some(reference) = &error.diagnostic_ref {
+                    if !context.can_publish_artifact(reference).unwrap_or(false)
+                        || context.open_artifact(reference).is_err()
+                    {
+                        return ControlError::new("SCORING_ARTIFACT_ACCESS_DENIED");
                     }
-                    _ => Err(ControlError::new("RPC_METHOD_NOT_ALLOWED")),
                 }
-            },
-        ).map_err(|error| {
-            if let Some(reference) = &error.diagnostic_ref {
-                if !context.can_publish_artifact(reference).unwrap_or(false)
-                    || context.open_artifact(reference).is_err() {
-                    return ControlError::new("SCORING_ARTIFACT_ACCESS_DENIED");
-                }
-            }
-            error
-        })
+                error
+            })
     }
     fn close(&mut self) -> Result<()> {
         self.0.shutdown()
@@ -595,19 +607,22 @@ fn call_with_files(
 ) -> Result<Value> {
     let mut readers = uenv_common::storage::ArtifactReaders::default();
     let mut writes = PublicArtifactWrites::default();
-    process.call_with(method, params, ms, &mut |method, params| {
-        public_file_request(method, params, files, readable, &mut readers, &mut writes)
-    }).map_err(|error| {
-        if let Some(reference) = &error.diagnostic_ref {
-            // A component may only publish task-granted or explicitly exported bytes.
-            let allowed = uenv_contracts::canonical_bytes(reference)
-                .map(|key| readable.borrow().contains(&key)).unwrap_or(false);
-            if !allowed || files.borrow().open_reader(reference).is_err() {
-                return ControlError::new("ENVIRONMENT_ARTIFACT_ACCESS_DENIED");
+    process
+        .call_with(method, params, ms, &mut |method, params| {
+            public_file_request(method, params, files, readable, &mut readers, &mut writes)
+        })
+        .map_err(|error| {
+            if let Some(reference) = &error.diagnostic_ref {
+                // A component may only publish task-granted or explicitly exported bytes.
+                let allowed = uenv_contracts::canonical_bytes(reference)
+                    .map(|key| readable.borrow().contains(&key))
+                    .unwrap_or(false);
+                if !allowed || files.borrow().open_reader(reference).is_err() {
+                    return ControlError::new("ENVIRONMENT_ARTIFACT_ACCESS_DENIED");
+                }
             }
-        }
-        error
-    })
+            error
+        })
 }
 
 fn public_file_request(

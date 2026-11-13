@@ -1,30 +1,30 @@
 {
   "id": "datasets/pubmedqa",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "entrypoints": {
     "dataset_adapter": "pubmedqa.dataset_adapter:PubmedqaAdapter",
     "environment": "pubmedqa.environment:PubmedqaEnvironment",
     "scorer": "pubmedqa.scorer:PubmedqaScorer"
   },
-  "task_schema": "uenv://packages/datasets/pubmedqa/1.0.1/PubmedqaInput",
   "config_schemas": {},
-  "internet_access": false,
   "required_capabilities": [],
   "artifacts": [],
   "provided_tools": [],
   "schemas": [
     {
       "uri": "schemas/PubmedqaInput.schema.json",
-      "digest": "sha256:2d819a0017d98c14faaeb4277e42b036c15d43e853f1737c93a1c228ce6d085c",
+      "digest": "sha256:45ffb1bc158dcea5e9e67674a0c9f5ca4ebaf767988f26e6ea9dbd437c36f7ac",
       "size_bytes": 604,
       "media_type": "application/schema+json"
     },
     {
       "uri": "schemas/PubmedqaPrivateData.schema.json",
-      "digest": "sha256:71d5aae4793817f7b2c830dc12592f380a76d2148a01e77a9e898901aa66e380",
+      "digest": "sha256:12a76804ecb98052f5d5f95c18fbbefdfa63d327827974a63609d9f22475e6d9",
       "size_bytes": 435,
       "media_type": "application/schema+json"
     }
   ],
-  "private_schema": "uenv://packages/datasets/pubmedqa/1.0.1/PubmedqaPrivateData"
+  "task_schema": "uenv://packages/datasets/pubmedqa/1.0.2/PubmedqaInput",
+  "internet_access": true,
+  "private_schema": "uenv://packages/datasets/pubmedqa/1.0.2/PubmedqaPrivateData"
 }

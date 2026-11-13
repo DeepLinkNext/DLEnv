@@ -1,5 +1,5 @@
 id: datasets/gsm8k
-version: 1.0.7
+version: 1.0.8
 entrypoints:
   dataset_adapter: gsm8k.dataset_adapter:Gsm8kAdapter
   environment: gsm8k.environment:Gsm8kEnvironment

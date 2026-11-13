@@ -11,7 +11,7 @@
     },
     "sample_id": "demo-scitab",
     "input": {
-      "schema_ref": "uenv://packages/datasets/scitab/1.0.1/ScitabInput",
+      "schema_ref": "uenv://packages/datasets/scitab/1.0.2/ScitabInput",
       "data": {
         "claim": "A exceeds B.",
         "paper": "Synthetic paper",
@@ -30,13 +30,13 @@
         ]
       }
     },
-    "input_digest": "sha256:86df9177cf646a70a48038ffaf712d134424ee58493d6684d76d5275e64e2ce3"
+    "input_digest": "sha256:7a10573c695422dae2e3dbc982f2d308cfe3732033f6c0a95c93bdc7543f750a"
   },
   "seed": 0,
   "sample_index": 0,
   "batch_id": "batch-scitab",
   "private_data": {
-    "schema_ref": "uenv://packages/datasets/scitab/1.0.1/ScitabPrivateData",
+    "schema_ref": "uenv://packages/datasets/scitab/1.0.2/ScitabPrivateData",
     "data": {
       "answer": "supports"
     }
@@ -48,6 +48,6 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:f41137d3d612ff81a7f456b1398beff125b4d8f3ecb10841acb2c588012ddf7f"
+    "manifest_digest": "sha256:ddf13ae8a9ffda9efd872667126abdbb47adfabf232f41a4d616bddbab57a802"
   }
 }

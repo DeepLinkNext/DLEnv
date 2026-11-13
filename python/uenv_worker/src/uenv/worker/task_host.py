@@ -199,8 +199,9 @@ class TaskHost:
             and all(getattr(definition, "checkpoint_replay_safe", False) is True
                     for definition in self.definitions.values())
         )
-        # Declarations own replay safety; unfinished background work can only
-        # refuse it. Legacy components without a declaration are not replay-safe.
+        # These are additional refusal signals, not proof that no guest process
+        # exists. Backend freezes the complete task cgroup before reading files;
+        # the component declaration owns the promise about hidden live state.
         background = (any(not task.done() for task in tuple(self.host._background_tasks))
                       or any(thread.is_alive() for thread in tuple(self.host._background_threads)))
         return {"replay_safe": bool(declared and not background)}

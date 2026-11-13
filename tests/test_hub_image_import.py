@@ -2,7 +2,7 @@
 import hashlib,json,os,sys,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
-from tests.dataset_fixtures import publication_hub
+from tests.dataset_fixtures import publication_hub, registry_transport_fixture
 from uenv.sdk.data_publication import build_dataset_release,publish_dataset_release
 from uenv.sdk.package_loader import load_yaml
 ROOT=Path(__file__).resolve().parents[1]
@@ -16,23 +16,7 @@ class HubImageImportTests(unittest.TestCase):
         if not cls.binary.is_file() or os.name=="nt":raise unittest.SkipTest("Requires Linux Hub binary")
     def setUp(self):
         temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup);self.root=Path(temporary.name)
-        script=self.root/"skopeo"
-        script.write_text(f"#!{sys.executable}\n"+"""import sys,json
-from pathlib import Path
-r=Path(__file__).parent;a=sys.argv[1:]
-with (r/'calls').open('a') as f:f.write(json.dumps(a)+'\\n')
-if (r/'fail').exists():sys.exit(1)
-if a[0]=='copy':
- assert '--all' in a and '--preserve-digests' in a
- assert a[-2].startswith('docker://example/task@sha256:')
- (r/'present').touch()
-elif 'inspect' in a:
- if not (r/'present').exists():sys.exit(1)
- if '--raw' in a:sys.stdout.write('bad' if (r/'bad-digest').exists() else '{"schemaVersion":2,"layers":[]}')
- else:print(json.dumps({'os':'linux','architecture':'arm64' if (r/'wrong-platform').exists() else 'amd64'}))
-else:sys.exit(2)
-""")
-        script.chmod(0o755)
+        self.assertEqual(registry_transport_fixture(self.root), IMAGE)
         env=patch.dict(os.environ,{"PATH":str(self.root)+os.pathsep+os.environ["PATH"]});env.start();self.addCleanup(env.stop)
     def calls(self):return [json.loads(l) for l in (self.root/'calls').read_text().splitlines()]
 

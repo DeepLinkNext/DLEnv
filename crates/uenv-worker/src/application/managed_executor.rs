@@ -246,6 +246,10 @@ impl ToolHost for RoleProcess {
         RpcToolHost::with_artifact_access(self.get()?, self.readable_artifacts.clone())
             .call_tool(b, c)
     }
+    fn checkpoint_replay_safe(&mut self, ms: u64) -> Result<bool> {
+        RpcToolHost::with_artifact_access(self.get()?, self.readable_artifacts.clone())
+            .checkpoint_replay_safe(ms)
+    }
     fn freeze(&mut self, ms: u64) -> Result<()> {
         RpcToolHost::with_artifact_access(self.get()?, self.readable_artifacts.clone()).freeze(ms)
     }
@@ -255,6 +259,7 @@ impl ToolHost for RoleProcess {
 }
 struct RoleBackend {
     backend: LinuxBackend,
+    files_root: PathBuf,
     settings: RuntimeSettings,
     bootstrap: Value,
     slots: BTreeMap<String, Slot>,
@@ -404,6 +409,20 @@ impl Backend for RoleBackend {
                 self.cancel.clone(),
             )?);
         }
+        // Readiness is acknowledged by the installed role host after its
+        // process/namespace startup, before component prepare/reset runs.
+        for slot in self.slots.values() {
+            if let Some(process) = slot.borrow().as_ref() {
+                process.call(
+                    "host.ready",
+                    json!({}),
+                    ms.checked_sub(started.elapsed().as_millis() as u64)
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| ControlError::new("BACKEND_TIMEOUT"))?,
+                )?;
+            }
+        }
+        self.backend.capture_checkpoint_processes();
         Ok(session)
     }
     fn freeze(&mut self, ms: u64) -> Result<()> {
@@ -499,7 +518,8 @@ impl Backend for RoleBackend {
                 content,
                 ..
             } => {
-                self.backend.scoring_write(path, *offset, content, remaining()?)?;
+                self.backend
+                    .scoring_write(path, *offset, content, remaining()?)?;
                 return Ok(Value::Null);
             }
             _ => {}
@@ -516,8 +536,25 @@ impl Backend for RoleBackend {
     fn workspace_dir(&self) -> Option<std::path::PathBuf> {
         self.backend.workspace_dir()
     }
-    fn restore_workspace(&mut self, archive: &[u8], timeout_ms: u64) -> Result<()> {
-        self.backend.restore_workspace(archive, timeout_ms)
+    fn snapshot_workspace(
+        &mut self,
+        files: &mut dyn FileStore,
+        timeout_ms: u64,
+    ) -> Result<Option<Value>> {
+        let mut guarded = super::checkpoint::SnapshotStorageGuard {
+            files,
+            root: &self.files_root,
+            min_free_bytes: self.settings.preparation.min_free_bytes,
+        };
+        self.backend.snapshot_workspace(&mut guarded, timeout_ms)
+    }
+    fn restore_workspace(
+        &mut self,
+        snapshot: &Value,
+        files: &dyn FileStore,
+        timeout_ms: u64,
+    ) -> Result<()> {
+        self.backend.restore_workspace(snapshot, files, timeout_ms)
     }
     fn close(&mut self) -> Result<()> {
         // The backend owns container/cgroup revocation; reap RPC transports
@@ -554,6 +591,11 @@ impl AttemptExecutor for ManagedExecutor {
         let settings = &snapshot.settings;
         let schema = &snapshot.schema;
         let plan = &dispatch["plan"];
+        let observation = self
+            .checkpoints
+            .as_ref()
+            .map(|store| store.observe(dispatch))
+            .transpose()?;
         let engine = super::runtime_resources::engine(settings, plan)?;
         let packages = verified_packages(&settings.platform_rootfs, &settings.component_packages)?;
         let dataset_package = packages
@@ -646,7 +688,19 @@ impl AttemptExecutor for ManagedExecutor {
         let shared: Rc<RefCell<dyn FileStore>> =
             Rc::new(RefCell::new(LocalFileStore::open(&self.files)?));
         let mut roles: BTreeMap<String, RoleProcess> = BTreeMap::new();
-        let readable_artifacts = Rc::new(RefCell::new(BTreeSet::new()));
+        let mut readable = BTreeSet::new();
+        if plan.get("checkpoint_resume").is_some() {
+            let state = uenv_runtime::checkpoint::validate_resume(plan)?;
+            let store = self
+                .checkpoints
+                .as_ref()
+                .ok_or_else(|| ControlError::new("CHECKPOINT_UNAVAILABLE"))?;
+            store.import_resume(plan)?;
+            for reference in uenv_runtime::checkpoint::replay_artifact_references(&state)? {
+                readable.insert(uenv_contracts::canonical_bytes(&reference)?);
+            }
+        }
+        let readable_artifacts = Rc::new(RefCell::new(readable));
         for name in ["agent", "model"]
             .into_iter()
             .chain((plan["scoring"]["enabled"] == true).then_some("scorer"))
@@ -670,6 +724,7 @@ impl AttemptExecutor for ManagedExecutor {
             .with_prepared_images(settings.prepared_images.clone());
         let mut backend = RoleBackend {
             backend,
+            files_root: self.files.clone(),
             settings: settings.clone(),
             bootstrap,
             slots: roles
@@ -695,7 +750,14 @@ impl AttemptExecutor for ManagedExecutor {
         let mut scorer = roles.get("scorer").cloned();
         let mut tools = agent.clone();
         let spool_root = super::recovery::spool_directory(&self.files)?;
+        let mut effective_dispatch = dispatch.clone();
         if plan.get("checkpoint_resume").is_some() {
+            // Read the latest confirmed/reserved watermark before rotation.
+            // EventSpool also verifies this attempt's archived journals, so a
+            // second crash between rotation and the next write loses no usage.
+            let previous = uenv_runtime::event_spool::EventSpool::open(&spool_root, plan)?;
+            effective_dispatch["consumed_usage"] =
+                previous.recovered_usage(&dispatch["consumed_usage"])?;
             // A fenced resume starts a fresh trajectory; under a
             // same-attempt (Worker-local) resume the crashed attempt's
             // journal occupies the canonical directory and must rotate
@@ -709,14 +771,19 @@ impl AttemptExecutor for ManagedExecutor {
             self.capabilities.clone(),
         )
         .with_spool(&spool_root);
+        let supervisor = if let Some(observer) = &observation {
+            supervisor.with_observer(observer)
+        } else {
+            supervisor
+        };
         let supervisor = match &self.checkpoints {
             Some(store) => {
                 let episode_id = string(plan, "episode_id")?;
                 let epoch = super::checkpoint::ledger_epoch(plan)?;
                 if let Some(resume) = plan.get("checkpoint_resume") {
-                    // Fencing: exactly one attempt may resume this
-                    // generation, and a consumed pause request must not
-                    // immediately pause the resumed attempt again.
+                    // Fencing: exactly one attempt may resume this generation.
+                    // Preserve a pause accepted for this exact attempt/lease;
+                    // the sink ignores stale intent from a preceding attempt.
                     let generation = u64_field(&resume["manifest"], "generation")?;
                     if !store.claim_resume(
                         episode_id,
@@ -727,18 +794,22 @@ impl AttemptExecutor for ManagedExecutor {
                     )? {
                         return Err(ControlError::new("CHECKPOINT_GENERATION_CLAIMED"));
                     }
-                    store.clear_pause(episode_id)?;
                 }
                 supervisor.with_checkpointing(
                     store.ledger(episode_id, &epoch),
-                    store.sink(episode_id, &epoch),
+                    store.sink(
+                        episode_id,
+                        &epoch,
+                        u64_field(plan, "attempt_id")?,
+                        string(&dispatch["lease"], "lease_id")?,
+                    ),
                     epoch,
                 )
             }
             None => supervisor,
         };
         supervisor.execute(
-            dispatch,
+            &effective_dispatch,
             &mut agent,
             &mut environment,
             scorer.as_mut().map(|s| s as &mut dyn ScorerHost),
@@ -752,20 +823,7 @@ impl AttemptExecutor for ManagedExecutor {
 
 impl ManagedExecutor {
     pub fn recover(&self, plan: &Value) -> Result<()> {
-        let engines = if plan["backend"]["implementation"]["id"] == "backends/process" {
-            self.settings
-                .process_profiles
-                .iter()
-                .map(|(id, profile)| uenv_runtime::backends::Engine::Process {
-                    profile_id: id.clone(),
-                    rootfs: profile.rootfs.clone(),
-                    bubblewrap: profile.bubblewrap.clone(),
-                    cgroup_parent: profile.cgroup_parent.clone(),
-                })
-                .collect()
-        } else {
-            vec![super::runtime_resources::engine(&self.settings, plan)?]
-        };
+        let engines = super::runtime_resources::configured_engines(&self.settings, plan)?;
         LinuxBackend::recover_configured_attempt(engines, &self.settings.session_directory, plan)
     }
 }

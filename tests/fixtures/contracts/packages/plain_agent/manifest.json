@@ -1,0 +1,22 @@
+{
+  "id": "agents/plain",
+  "version": "1.0.4",
+  "entrypoints": {
+    "agent": "uenv_plain_agent.agent:PlainAgent"
+  },
+  "config_schemas": {
+    "agent": "uenv://packages/agents/plain/1.0.4/PlainAgentConfig"
+  },
+  "required_capabilities": [],
+  "artifacts": [],
+  "provided_tools": [],
+  "schemas": [
+    {
+      "uri": "schemas/PlainAgentConfig.schema.json",
+      "digest": "sha256:e7cc5a0c1650570fb7c7370a2ce8aa6117c53f53ed39eed7ecfe96c9f7d97422",
+      "size_bytes": 571,
+      "media_type": "application/schema+json"
+    }
+  ],
+  "required_tool_names": []
+}

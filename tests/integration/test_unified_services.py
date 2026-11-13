@@ -475,11 +475,24 @@ class UnifiedServices(unittest.TestCase):
         timeout_ms=None,
         pressure_driver=False,
         server_restart=False,
+        resource_admission_case=None,
+        checkpoint_case=None,
     ):
         openhands_generations = (
             10 if browser_interactions else 4 if native_workspace or browser else 2
         )
         test_root = Path(os.environ["UENV_SERVICE_TEST_ROOT"]).resolve()
+        if resource_admission_case is not None:
+            self.assertIn(resource_admission_case, ("resources", "slots"))
+            pool = Path(os.environ["UENV_SERVICE_TEST_CGROUP"])
+            self.assertGreaterEqual(int((pool / "memory.max").read_text()), 3 * 1024**3,
+                                    "Two complete tasks plus preparation need a dedicated pool >= 3 GiB")
+            quota, period = (pool / "cpu.max").read_text().split()
+            self.assertTrue(quota == "max" or int(quota) / int(period) >= .5,
+                            "Dedicated task pool must permit at least 0.5 CPU")
+            pids = (pool / "pids.max").read_text().strip()
+            self.assertTrue(pids == "max" or int(pids) >= 128,
+                            "Dedicated task pool must permit at least 128 processes")
         from uenv.sdk.package_release import install_release
 
         repository_case = None
@@ -552,6 +565,13 @@ class UnifiedServices(unittest.TestCase):
                         )
                         + "\n    evaluation_plan: EvaluationPlan\n"
                     )
+            if checkpoint_case is not None and workspace_tools:
+                copied = Path(publication) / "checkpoint-dataset"
+                shutil.copytree(source, copied, ignore=shutil.ignore_patterns("__pycache__", "build", "*.egg-info"))
+                source = copied
+                environment_file = source / "src/gsm8k/environment.py"
+                environment_file.write_text(environment_file.read_text().replace(
+                    "        input_data = task.input", "        self.workspace.write_file('deleted-by-tool', b'reset baseline')\n        input_data = task.input"))
             if browser:
                 # Publish an explicit offline test dataset. This proves task-local
                 # browser control and HTTP work without an Internet permission.
@@ -808,6 +828,9 @@ class UnifiedServices(unittest.TestCase):
                     hub_dataset, [path], schemas=schema_paths, artifacts=refs,
                     dataset_package=component, execution_index=execution_index
                 )
+        if resource_admission_case is not None:
+            plan["backend"]["resources"]["cpu_cores"] = .25
+            batch["run_spec"]["backend"]["resources"] = deepcopy(plan["backend"]["resources"])
         if openhands:
             plan["backend"]["resources"]["memory_bytes"] = 2 * 1024**3
             plan["backend"]["resources"]["process_limit"] = 256
@@ -1068,9 +1091,32 @@ class UnifiedServices(unittest.TestCase):
             if workspace_tools
             else {"left": 2, "right": 3}
         )
+        if checkpoint_case is not None:
+            self.assertIn(checkpoint_case, ("pause", "crash", "repeat_crash", "background", "budget_exhausted"))
+            self.assertTrue(packaged)
+            if workspace_tools:
+                create = ("from pathlib import Path; import os; p=Path('.'); "
+                    "m=p/'marker'; m.open('a').write('once\\n'); "
+                    "(p/'deleted-by-tool').unlink(); d=p/('long'*30); d.mkdir(); "
+                    "f=d/'script'; f.write_text('#!/bin/sh\\necho restored\\n'); f.chmod(0o755); "
+                    "(p/'links').mkdir(); (p/'links/run').symlink_to('../'+str(f))")
+                if checkpoint_case == "background":
+                    create += "; import subprocess; subprocess.Popen(['/usr/bin/python3','-c','import time; time.sleep(120)'], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+                tool_arguments = {"argv":["/usr/bin/python3", "-c", create], "cwd":"."}
+                verify = ("from pathlib import Path; import os; p=Path('.'); "
+                    "assert (p/'marker').read_text()=='once\\n'; "
+                    "assert not (p/'deleted-by-tool').exists(); "
+                    "f=p/('long'*30)/'script'; assert f.stat().st_mode & 0o777 == 0o755; "
+                    "assert (p/'links/run').read_text()=='#!/bin/sh\\necho restored\\n'; print('RESUME_VERIFIED')")
+                checkpoint_verify_arguments = {"argv":["/usr/bin/python3", "-c", verify], "cwd":"."}
+        checkpoint_gates = []
+        checkpoint_condition = threading.Condition()
         calls = []
         model_entered = threading.Event()
         release_model = threading.Event()
+        admission_intervals, admission_barrier_errors = [], []
+        admission_lock = threading.Lock()
+        admission_barrier = threading.Barrier(2) if resource_admission_case == "resources" else None
 
         class Model(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -1082,6 +1128,26 @@ class UnifiedServices(unittest.TestCase):
                 )
                 calls.append(request)
                 model_entered.set()
+                tool_messages = [m for m in request.get("messages", []) if m.get("role") == "tool"]
+                if checkpoint_case is not None and len(tool_messages) == 1:
+                    gate = threading.Event()
+                    with checkpoint_condition:
+                        checkpoint_gates.append(gate)
+                        checkpoint_condition.notify_all()
+                    gate.wait(120)
+                if resource_admission_case is not None:
+                    interval = {"entered_monotonic_ns": time.monotonic_ns()}
+                    with admission_lock:
+                        admission_intervals.append(interval)
+                    if admission_barrier is not None:
+                        try:
+                            admission_barrier.wait(timeout=15)
+                        except threading.BrokenBarrierError:
+                            with admission_lock:
+                                admission_barrier_errors.append("second running task never reached model")
+                    else:
+                        time.sleep(1)
+                    interval["returned_monotonic_ns"] = time.monotonic_ns()
                 if (
                     cancel and tool_entered is None or restart or shutdown or expire_episode
                 ):
@@ -1236,7 +1302,7 @@ class UnifiedServices(unittest.TestCase):
                         ],
                     }
                     finish_reason = "tool_calls"
-                if packaged and not openhands and len(calls) == 1:
+                if packaged and not openhands and (len(tool_messages) == 0 if checkpoint_case is not None else len(calls) == 1):
                     message = {
                         "role": "assistant",
                         "content": "",
@@ -1252,6 +1318,14 @@ class UnifiedServices(unittest.TestCase):
                         ],
                     }
                     finish_reason = "tool_calls"
+                if checkpoint_case is not None and workspace_tools and len(tool_messages) == 1:
+                    message = {"role":"assistant", "content":"", "tool_calls":[{"id":"call-verify", "type":"function",
+                        "function":{"name":"calculate", "arguments":json.dumps(checkpoint_verify_arguments)}}]}
+                    finish_reason = "tool_calls"
+                if checkpoint_case is not None and workspace_tools and len(tool_messages) == 2:
+                    # Invalid restored work must never produce a successful answer.
+                    if "RESUME_VERIFIED" not in json.dumps(tool_messages[-1]):
+                        message["content"] = "resume verification failed"
                 message["reasoning_content"] = "retained reasoning"
                 body = json.dumps(
                     {
@@ -1410,6 +1484,9 @@ class UnifiedServices(unittest.TestCase):
                         "hub":{"endpoint":metadata_hub.origin.geturl(), "cache":str(directory / "metadata-cache")}},
                     "epoch": 1,
                     "queue_capacity": 100,
+                    **({"scheduler": {"resource_estimate": resource_admission_case == "resources",
+                                      "resource_shadow": True, "exploration_reserve_ratio": 0.0}}
+                       if resource_admission_case is not None else {}),
                     "tls": None,
                 },
             )
@@ -1443,6 +1520,8 @@ class UnifiedServices(unittest.TestCase):
                     "resource_capacity": {
                         **plan["backend"]["resources"],
                         "memory_bytes": int((Path(os.environ["UENV_SERVICE_TEST_CGROUP"]) / "memory.max").read_text()),
+                        **({"cpu_cores": .5, "process_limit": 128}
+                           if resource_admission_case is not None else {}),
                     },
                     "tls": None,
                     "runtime": {
@@ -1616,6 +1695,12 @@ class UnifiedServices(unittest.TestCase):
                     # Explicit budget for slow integration hosts; deadline tests
                     # retain their intentionally short production constraints.
                     run["limits"]["total_timeout_ms"] = timeout_ms
+                if checkpoint_case is not None:
+                    # Lost requests retain their generation/token reservation.
+                    # Provision the declared crash count before submission.
+                    lost_requests={"crash":1,"repeat_crash":2}.get(checkpoint_case,0)
+                    run["limits"]["max_generations"] = (3 if workspace_tools else 2)+lost_requests
+                    run["limits"]["max_tool_calls"] = 2 if workspace_tools else 1
                 run["retry"]["max_attempts"] = 1
                 run["limits"]["finalize_reserve_ms"] = 15000 if expire_episode else 5000
                 samples = [
@@ -1761,6 +1846,358 @@ class UnifiedServices(unittest.TestCase):
                             if hub is not None
                             else bridge.prepare(run, samples)
                         )
+                        if checkpoint_case is not None:
+                            episode = prepared["episodes"][0]["episode_id"]
+                            source_worker_settings = json.loads(Path(worker_config).read_text())
+                            checkpoint_evidence = {}
+                            def worker_identity(process, action):
+                                identity = {"pid": process.pid, "action": action, "observed_unix_ms": time.time_ns() // 1_000_000}
+                                try:
+                                    fields = Path(f"/proc/{process.pid}/stat").read_text().rsplit(") ", 1)[1].split()
+                                    identity.update(state=fields[0], start_ticks=int(fields[19]))
+                                except (OSError, ValueError, IndexError) as error:
+                                    identity["identity_error"] = repr(error)
+                                return identity
+                            worker_history = [worker_identity(processes[1], "initial")]
+                            checkpoint_evidence["worker_history"] = worker_history
+                            def save_cleanup_diagnostic(reason):
+                                # Evidence lives outside TemporaryDirectory so a
+                                # subsequent rmtree failure cannot erase ownership.
+                                destination = test_root / "cleanup-diagnostics"
+                                destination.mkdir(exist_ok=True)
+                                pool = Path(os.environ["UENV_SERVICE_TEST_CGROUP"])
+                                diagnostic = {"reason": reason, "case": checkpoint_case, "episode_id": episode,
+                                    "worker_history": worker_history, "session_directory": str(sessions),
+                                    "cgroup_parent": str(pool), "groups": {}, "processes": {}, "sessions": {}}
+                                def read(path):
+                                    try: return path.read_text(errors="replace")
+                                    except OSError as error: return {"read_error": repr(error)}
+                                diagnostic["mountinfo"] = [line for line in Path("/proc/self/mountinfo").read_text().splitlines() if str(sessions) in line]
+                                pids = {item["pid"] for item in worker_history}
+                                for path in sorted(pool.rglob("cgroup.procs")):
+                                    group = path.parent
+                                    record = {name: read(group / name) for name in ("cgroup.events", "cgroup.procs", "memory.events", "pids.current")}
+                                    diagnostic["groups"][str(group)] = record
+                                    if isinstance(record["cgroup.procs"], str):
+                                        pids.update(int(pid) for pid in record["cgroup.procs"].split())
+                                for pid in sorted(pids):
+                                    proc = Path(f"/proc/{pid}")
+                                    diagnostic["processes"][str(pid)] = {name: read(proc / name) for name in ("stat", "status", "cgroup", "cmdline")}
+                                    try: diagnostic["processes"][str(pid)]["mount_namespace"] = os.readlink(proc / "ns/mnt")
+                                    except OSError as error: diagnostic["processes"][str(pid)]["mount_namespace"] = repr(error)
+                                    mountinfo = read(proc / "mountinfo")
+                                    diagnostic["processes"][str(pid)]["session_mounts"] = [line for line in mountinfo.splitlines() if str(sessions) in line] if isinstance(mountinfo, str) else mountinfo
+                                for session in sorted(sessions.iterdir()):
+                                    entries = []
+                                    for index, entry in enumerate(session.rglob("*")):
+                                        if index >= 1000:
+                                            entries.append({"truncated_after": 1000})
+                                            break
+                                        try: info = entry.lstat()
+                                        except OSError as error:
+                                            entries.append({"path": str(entry.relative_to(session)), "read_error": repr(error)})
+                                            continue
+                                        entries.append({"path": str(entry.relative_to(session)), "mode": info.st_mode,
+                                            "uid": info.st_uid, "gid": info.st_gid, "size": info.st_size})
+                                    diagnostic["sessions"][str(session)] = {"entries": entries,
+                                        "owner": read(session / "owner.json")}
+                                target = destination / f"{checkpoint_case}-{directory.name}.json"
+                                target.write_text(json.dumps(diagnostic, indent=2) + "\n")
+                                print(json.dumps({"checkpoint_cleanup_diagnostic": str(target), "reason": reason}), flush=True)
+                            def checkpoint_storage(settings):
+                                database = Path(settings["database"])
+                                recovery = database.with_name("checkpoints.db")
+                                state = {"worker_id": settings["worker_id"], "database": str(database),
+                                    "checkpoint_database": str(recovery), "files": settings["files"],
+                                    "database_exists": database.exists(), "checkpoint_database_exists": recovery.exists(),
+                                    "files_exist": Path(settings["files"]).exists()}
+                                if database.exists():
+                                    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
+                                        active = db.execute("SELECT attempt_id,dispatch FROM executions WHERE episode_id=? AND result IS NULL", (episode,)).fetchall()
+                                    state["active_dispatches"] = []
+                                    for attempt_id, raw_dispatch in active:
+                                        dispatch = json.loads(raw_dispatch)
+                                        self.assertEqual(attempt_id, dispatch["plan"]["attempt_id"])
+                                        state["active_dispatches"].append({"attempt_id": attempt_id,
+                                            "lease_id": dispatch["lease"]["lease_id"], "lease_epoch": dispatch["lease"]["epoch"],
+                                            "lease_worker_id": dispatch["lease"]["worker_id"]})
+                                if recovery.exists():
+                                    with sqlite3.connect(f"file:{recovery}?mode=ro", uri=True) as db:
+                                        state["recovery_rows"] = {table: db.execute(f"SELECT count(*) FROM {table} WHERE episode_id=?", (episode,)).fetchone()[0]
+                                            for table in ("checkpoints", "episode_operations", "resume_claims", "pause_requests")}
+                                        state["pause_requests"] = [{"attempt_id": row[0], "lease_id": row[1]}
+                                            for row in db.execute("SELECT attempt_id,lease_id FROM pause_requests WHERE episode_id=?", (episode,))]
+                                return state
+                            def checkpoint_cleanup():
+                                # This fixture owns the entire delegated pool.
+                                # Check before the runner's emergency cleanup,
+                                # which must not hide product process leaks.
+                                pool = Path(os.environ["UENV_SERVICE_TEST_CGROUP"])
+                                deadline = time.monotonic() + 15
+                                while True:
+                                    remaining = sorted(str(path) for path in pool.iterdir() if path.is_dir())
+                                    if not remaining: break
+                                    if time.monotonic() >= deadline:
+                                        try: save_cleanup_diagnostic("task_cgroups_remain")
+                                        except Exception as error: print("Cleanup diagnostic failed:", repr(error), flush=True)
+                                    self.assertLess(time.monotonic(), deadline, f"Task cgroups remain after completion: {remaining}")
+                                    time.sleep(.1)
+                                session_paths = sorted(str(path) for path in sessions.iterdir())
+                                if session_paths:
+                                    try: save_cleanup_diagnostic("session_directories_remain")
+                                    except Exception as error: print("Cleanup diagnostic failed:", repr(error), flush=True)
+                                self.assertEqual(session_paths, [])
+                                with sqlite3.connect(f"file:{directory / 'server.db'}?mode=ro", uri=True) as db:
+                                    unreleased = db.execute("SELECT count(*) FROM dispatches WHERE released_at_ms IS NULL").fetchone()[0]
+                                self.assertEqual(unreleased, 0)
+                                return {"session_directory": str(sessions), "remaining_sessions": session_paths,
+                                    "cgroup_parent": str(pool), "remaining_cgroups": remaining, "unreleased_dispatches": unreleased}
+                            def await_gate(count):
+                                with checkpoint_condition:
+                                    self.assertTrue(checkpoint_condition.wait_for(lambda: len(checkpoint_gates) >= count, timeout=60),
+                                                    "Agent did not reach the post-tool model boundary")
+                                self.assertIsNone(processes[1].poll())
+                            def await_worker_pause():
+                                # Server acceptance is asynchronous. Keep model 2
+                                # blocked until this Worker durably received pause,
+                                # for its exact admitted attempt/lease; a stale
+                                # episode-only row cannot release the model gate.
+                                expected = checkpoint_evidence["source_before_action"]["active_dispatches"]
+                                self.assertEqual(len(expected), 1, checkpoint_evidence)
+                                self.assertEqual(expected[0]["lease_worker_id"], source_worker_settings["worker_id"])
+                                expected_pause = {key: expected[0][key] for key in ("attempt_id", "lease_id")}
+                                deadline = time.monotonic() + 30
+                                while True:
+                                    self.assertIsNone(processes[1].poll())
+                                    self.assertFalse(checkpoint_gates[0].is_set())
+                                    state = checkpoint_storage(source_worker_settings)
+                                    self.assertEqual(state["active_dispatches"], expected, state)
+                                    if state["pause_requests"] == [expected_pause]:
+                                        state["matched_pause_identity"] = expected_pause
+                                        return state
+                                    self.assertLess(time.monotonic(), deadline, f"Worker did not persist pause for the current attempt/lease: {state}")
+                                    time.sleep(.1)
+                            def restart_checkpoint_worker(independent=False):
+                                worker_history.append(worker_identity(processes[1], "SIGTERM" if independent else "SIGKILL"))
+                                if independent:
+                                    processes[1].send_signal(signal.SIGTERM)
+                                else:
+                                    processes[1].kill()
+                                processes[1].wait(timeout=30)
+                                if independent:
+                                    replacement = json.loads(Path(worker_config).read_text())
+                                    replacement["worker_id"] = "checkpoint-worker-b"
+                                    # CheckpointStore derives checkpoints.db beside
+                                    # the configured main DB. A new filename in the
+                                    # old directory would still share recovery state.
+                                    replacement_root = directory / "replacement-worker"
+                                    self.assertFalse(replacement_root.exists())
+                                    replacement_root.mkdir()
+                                    replacement["database"] = str(replacement_root / "worker.db")
+                                    replacement["files"] = str(replacement_root / "files")
+                                    self.assertFalse(Path(replacement["database"]).exists())
+                                    self.assertFalse(Path(replacement["files"]).exists())
+                                    self.assertFalse(Path(replacement["database"]).with_name("checkpoints.db").exists())
+                                    checkpoint_evidence["replacement_before_start"] = checkpoint_storage(replacement)
+                                    Path(worker_config).write_text(json.dumps(replacement))
+                                log = (directory / f"checkpoint-worker-{len(handles)}.log").open("w+")
+                                handles.append(log)
+                                processes[1] = subprocess.Popen([str(BINARIES / "uenv-worker"), "--config", worker_config], stdout=log, stderr=log)
+                                worker_history.append(worker_identity(processes[1], "replacement_started" if independent else "restarted"))
+                                with grpc.insecure_channel(f"127.0.0.1:{worker_port}") as ready_channel:
+                                    grpc.channel_ready_future(ready_channel).result(timeout=60)
+                                self.assertIsNone(processes[1].poll())
+                            bridge.submit_prepared(prepared)
+                            await_gate(1)
+                            checkpoint_evidence["source_before_action"] = checkpoint_storage(source_worker_settings)
+                            if checkpoint_case in ("pause", "background"):
+                                bridge.pause(episode)
+                                checkpoint_evidence["worker_pause_received"] = await_worker_pause()
+                                checkpoint_gates[0].set()
+                            if checkpoint_case == "background":
+                                result=bridge.wait(prepared,timeout=90)[0]
+                                self.assertEqual(result["execution_status"],"failed",result)
+                                self.assertEqual(result["error"]["code"],"WORKSPACE_SNAPSHOT_UNSUPPORTED",result)
+                                self.assertEqual(result["cleanup_status"],"completed",result)
+                                self.assertNotIn("checkpoint",result)
+                                checkpoint_evidence["source_after_completion"] = checkpoint_storage(source_worker_settings)
+                                self.assertEqual(sum(checkpoint_evidence["source_after_completion"]["recovery_rows"].values()), 0, checkpoint_evidence)
+                                cleanup_evidence = checkpoint_cleanup()
+                                print(json.dumps({"checkpoint_case":checkpoint_case,"error":result["error"],"cleanup_status":result["cleanup_status"],
+                                    "checkpoint_storage":checkpoint_evidence,"physical_cleanup":cleanup_evidence}),flush=True)
+                                return
+                            if checkpoint_case == "pause":
+                                pause_deadline = time.monotonic() + 30
+                                while True:
+                                    with sqlite3.connect(directory / "server.db") as db:
+                                        paused = db.execute("SELECT state FROM episodes WHERE episode_id=?", (episode,)).fetchone()[0] == "paused"
+                                    if paused: break
+                                    self.assertLess(time.monotonic(), pause_deadline, "Committed checkpoint never reached paused")
+                                    time.sleep(.1)
+                                with sqlite3.connect(f"file:{directory / 'server.db'}?mode=ro", uri=True) as db:
+                                    paused_result = json.loads(db.execute("SELECT result FROM attempts WHERE episode_id=? AND attempt_id=1", (episode,)).fetchone()[0])
+                                self.assertEqual(paused_result["checkpoint"]["next_operation_seq"], 3,
+                                    "Pause must commit model 1, tool 1 and model 2, before the verification tool")
+                                self.assertEqual(paused_result["usage"]["generation_count"], 2)
+                                self.assertEqual(paused_result["usage"]["tool_call_count"], 1)
+                                _, paused_events = bridge.load_trajectory(paused_result)
+                                if workspace_tools:
+                                    self.assertFalse(any(event["kind"] == "tool_call" and event["payload"]["arguments"] == checkpoint_verify_arguments for event in paused_events),
+                                        "Verification must not run on the source Worker")
+                                checkpoint_evidence["paused_boundary"] = {"next_operation_seq": paused_result["checkpoint"]["next_operation_seq"],
+                                    "usage": paused_result["usage"], "tool_calls": sum(event["kind"] == "tool_call" for event in paused_events)}
+                                checkpoint_evidence["paused_physical_cleanup"] = checkpoint_cleanup()
+                                ack_deadline=time.monotonic()+15
+                                while True:
+                                    source_state = checkpoint_storage(source_worker_settings)
+                                    if sum(source_state["recovery_rows"].values()) == 0: break
+                                    self.assertLess(time.monotonic(),ack_deadline,"Acknowledged source Worker retained its recovery rows")
+                                    time.sleep(.1)
+                                checkpoint_evidence["source_after_ack"] = source_state
+                                restart_checkpoint_worker(independent=True)
+                                # The old identity must be draining or stale before
+                                # resume; this reads scheduler state without altering it.
+                                retire_deadline = time.monotonic()+30
+                                while True:
+                                    with sqlite3.connect(directory / "server.db") as db:
+                                        heartbeat,seen=db.execute("SELECT heartbeat,seen_at_ms FROM workers WHERE worker_id='test-worker'").fetchone()
+                                    if (heartbeat and json.loads(heartbeat).get("draining")) or time.time()*1000-seen>15000:
+                                        break
+                                    self.assertLess(time.monotonic(),retire_deadline)
+                                    time.sleep(.1)
+                                bridge.resume(episode)
+                            elif checkpoint_case == "budget_exhausted":
+                                restart_checkpoint_worker()
+                                result=bridge.wait(prepared,timeout=90)[0]
+                                self.assertEqual(result["execution_status"],"completed",result)
+                                self.assertEqual(result["termination_reason"],"budget_exhausted",result)
+                                self.assertEqual(result["cleanup_status"],"completed",result)
+                                self.assertEqual(result["score"]["status"],"ok",result)
+                                self.assertEqual(result["score"]["reward"],0.0,result)
+                                self.assertEqual(result["usage"]["generation_count"],2)
+                                self.assertEqual(result["usage"]["tool_call_count"],1)
+                                self.assertEqual(result["usage"]["output_token_count"],1+run["model"]["generation"]["max_output_tokens"])
+                                self.assertEqual(len(calls),2,"Exhausted generation budget must reject the unknown request retry")
+                                manifest,events=bridge.load_trajectory(result)
+                                # PlainAgent handles the Runtime budget denial
+                                # and returns its last answer for normal scoring.
+                                # That contract does not append an error event.
+                                self.assertEqual(run["limits"]["max_generations"], 2)
+                                self.assertLess(result["usage"]["output_token_count"], run["limits"]["max_total_output_tokens"])
+                                self.assertEqual(manifest["trajectory_status"], "final_complete")
+                                self.assertEqual(sum(event["kind"] == "generation" for event in events), 1)
+                                self.assertEqual(sum(event["kind"] == "tool_call" for event in events), 1)
+                                self.assertEqual(sum(event["kind"] == "tool_result" for event in events), 1)
+                                self.assertTrue(any(event["kind"] == "state" and event["payload"].get("resumed") is True for event in events))
+                                self.assertEqual(events[-1]["kind"], "terminal")
+                                self.assertEqual(events[-1]["payload"]["usage"], result["usage"])
+                                checkpoint_evidence["budget_boundary"] = {"next_operation": "model generation",
+                                    "max_generations": run["limits"]["max_generations"],
+                                    "max_total_output_tokens": run["limits"]["max_total_output_tokens"],
+                                    "live_http_requests": len(calls), "completed_generation_events": 1,
+                                    "termination_reason": result["termination_reason"],
+                                    "trajectory_status": manifest["trajectory_status"]}
+                                checkpoint_evidence["source_after_completion"] = checkpoint_storage(source_worker_settings)
+                                self.assertEqual(sum(checkpoint_evidence["source_after_completion"]["recovery_rows"].values()), 0)
+                                cleanup_evidence = checkpoint_cleanup()
+                                print(json.dumps({"checkpoint_case":checkpoint_case,"live_model_requests":len(calls),"usage":result["usage"],"termination_reason":result["termination_reason"],"cleanup_status":result["cleanup_status"],
+                                    "score":result["score"],"checkpoint_storage":checkpoint_evidence,"physical_cleanup":cleanup_evidence}),flush=True)
+                                return
+                            else:
+                                restart_checkpoint_worker()
+                                await_gate(2)
+                                if checkpoint_case == "repeat_crash":
+                                    restart_checkpoint_worker()
+                                    await_gate(3)
+                                checkpoint_gates[-1].set()
+                            result = bridge.wait(prepared, timeout=150)[0]
+                            self.assertEqual(result["execution_status"], "completed", result)
+                            self.assertEqual(result["cleanup_status"], "completed", result)
+                            self.assertEqual(result["score"]["status"], "ok", result)
+                            self.assertEqual(result["score"]["reward"], 1.0, result)
+                            self.assertEqual(result["attempt_id"], 2 if checkpoint_case == "pause" else 1)
+                            lost_requests={"pause":0,"crash":1,"repeat_crash":2}[checkpoint_case]
+                            completed_generations=3 if workspace_tools else 2
+                            self.assertEqual(result["usage"]["generation_count"], completed_generations+lost_requests)
+                            self.assertEqual(result["usage"]["tool_call_count"], 2 if workspace_tools else 1)
+                            self.assertEqual(result["usage"]["output_token_count"], completed_generations+lost_requests*run["model"]["generation"]["max_output_tokens"])
+                            expected_requests = completed_generations+lost_requests
+                            self.assertEqual(len(calls), expected_requests, "Completed model operations must replay from the imported ledger")
+                            _, events = bridge.load_trajectory(result)
+                            self.assertTrue(events)
+                            if workspace_tools:
+                                verification_calls = [event for event in events if event["kind"] == "tool_call" and event["payload"]["arguments"] == checkpoint_verify_arguments]
+                                self.assertEqual(len(verification_calls), 1)
+                                verification = verification_calls[0]
+                                self.assertEqual(verification["attempt_id"], result["attempt_id"])
+                                verification_results = [event["payload"] for event in events if event["kind"] == "tool_result" and event["payload"]["tool_call_id"] == verification["payload"]["tool_call_id"]]
+                                self.assertEqual(len(verification_results), 1)
+                                self.assertEqual(verification_results[0]["status"], "ok")
+                                self.assertIn("RESUME_VERIFIED", json.dumps(verification_results[0]["observation"]))
+                                checkpoint_evidence["workspace_verification"] = {"attempt_id": verification["attempt_id"],
+                                    "tool_call_id": verification["payload"]["tool_call_id"], "status": verification_results[0]["status"]}
+                            cleanup_evidence = checkpoint_cleanup()
+                            checkpoint_evidence["source_after_completion"] = checkpoint_storage(source_worker_settings)
+                            checkpoint_evidence["active_worker_after_completion"] = checkpoint_storage(json.loads(Path(worker_config).read_text()))
+                            self.assertEqual(sum(checkpoint_evidence["active_worker_after_completion"]["recovery_rows"].values()), 0)
+                            with sqlite3.connect(directory / "server.db") as db:
+                                self.assertEqual(db.execute("SELECT count(*) FROM dispatches WHERE released_at_ms IS NULL").fetchone()[0], 0)
+                                dispatch_workers=[json.loads(r[0])["lease"]["worker_id"] for r in db.execute("SELECT payload FROM dispatches ORDER BY attempt_id")]
+                                self.assertEqual(dispatch_workers, ["test-worker", "checkpoint-worker-b"] if checkpoint_case == "pause" else ["test-worker"])
+                            print(json.dumps({"checkpoint_case":checkpoint_case, "workspace":workspace_tools, "dispatch_workers":dispatch_workers,
+                                "independent_worker_storage":checkpoint_case == "pause", "source_recovery_rows_released":checkpoint_case == "pause", "attempt_id":result["attempt_id"],
+                                "live_model_requests":len(calls), "usage":result["usage"], "score":result["score"],
+                                "checkpoint_storage":checkpoint_evidence,
+                                "physical_cleanup":cleanup_evidence,
+                                "cleanup_status":result["cleanup_status"]}, sort_keys=True), flush=True)
+                            return
+                        if resource_admission_case is not None:
+                            # Reuse the existing pressure driver's immutable sample
+                            # expansion; this is a two-task admission check, not a
+                            # dataset or performance-quality experiment.
+                            from unittest.mock import patch
+                            with patch.object(sys, "path", [str(ROOT / "scripts/stress"), *sys.path]):
+                                from portable_swe_replay import expand_workload
+                                prepared, _, _ = expand_workload(prepared, 2, 20261108)
+                            receipt = bridge.submit_prepared(prepared)
+                            self.assertEqual(receipt, bridge.submit_prepared(prepared))
+                            results = bridge.wait(prepared, timeout=90)
+                            self.assertEqual(len(results), 2)
+                            self.assertEqual(len(calls), 2)
+                            self.assertEqual(admission_barrier_errors, [])
+                            for item in results:
+                                self.assertEqual(item["execution_status"], "completed", item)
+                                self.assertEqual(item["cleanup_status"], "completed", item)
+                                self.assertEqual(item["score"]["status"], "ok", item)
+                                self.assertEqual(item["score"]["reward"], 1.0, item)
+                                self.assertEqual(item["usage"]["generation_count"], 1)
+                                self.assertGreater(item["resource_sample"]["memory_peak_bytes"], 0)
+                                self.assertEqual(item["resource_sample"]["workspace_memory_accounting"], "task_cgroup_v1")
+                                _, events = bridge.load_trajectory(item)
+                                self.assertTrue(events, "Real execution must retain its trajectory")
+                            self.assertEqual(len(admission_intervals), 2)
+                            model_overlap_ns = min(i["returned_monotonic_ns"] for i in admission_intervals) - max(i["entered_monotonic_ns"] for i in admission_intervals)
+                            execution_overlap_ms = min(i["finished_at_ms"] for i in results) - max(i["started_at_ms"] for i in results)
+                            if resource_admission_case == "resources":
+                                self.assertGreater(model_overlap_ns, 0, admission_intervals)
+                                self.assertGreater(execution_overlap_ms, 0, results)
+                            else:
+                                self.assertLessEqual(model_overlap_ns, 0, admission_intervals)
+                                self.assertLessEqual(execution_overlap_ms, 0, results)
+                            with sqlite3.connect(directory / "server.db") as db:
+                                dispatches = [json.loads(row[0]) for row in db.execute("SELECT payload FROM dispatches")]
+                                self.assertEqual(len(dispatches), 2)
+                                self.assertTrue(all(d.get("admission_mode", "slots") == resource_admission_case for d in dispatches))
+                                self.assertEqual(db.execute("SELECT count(*) FROM dispatches WHERE released_at_ms IS NULL").fetchone()[0], 0)
+                            self.assertEqual(list(sessions.iterdir()), [])
+                            evidence = {"case": resource_admission_case, "worker_capacity": 1,
+                                "completed": 2, "scored": 2, "cleanup_completed": 2,
+                                "execution_overlap_ms": execution_overlap_ms,
+                                "model_overlap_ns": model_overlap_ns,
+                                "model_intervals": admission_intervals,
+                                "episodes": [{k: item[k] for k in ("episode_id", "attempt_id", "started_at_ms", "finished_at_ms")} for item in results]}
+                            print(json.dumps(evidence, sort_keys=True), flush=True)
+                            return
                         if pressure_driver:
                             from unittest.mock import patch
                             with patch.object(sys, 'path', [str(ROOT / 'scripts/stress'), *sys.path]):
@@ -2557,6 +2994,8 @@ class UnifiedServices(unittest.TestCase):
                 raise
             finally:
                 release_model.set()
+                for gate in checkpoint_gates:
+                    gate.set()
                 for process in reversed(processes):
                     if process.poll() is None:
                         process.send_signal(signal.SIGINT)

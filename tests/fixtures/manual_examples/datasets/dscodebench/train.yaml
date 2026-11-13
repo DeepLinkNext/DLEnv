@@ -7,7 +7,7 @@ dataset:
 agent:
   implementation:
     id: agents/plain
-    version: 1.0.2
+    version: 1.0.4
   config:
     history_policy: full
     system_prompt: 只返回完整 Python 代码，定义 solve(values)，不使用 Markdown 围栏。

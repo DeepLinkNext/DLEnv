@@ -5,7 +5,7 @@
     "purpose": "evaluation",
     "dataset_package": {
       "id": "datasets/swe-verified",
-      "version": "1.0.1"
+      "version": "1.0.19"
     },
     "scoring": {
       "enabled": true
@@ -131,7 +131,7 @@
         },
         "sample_id": "demo-swe_verified",
         "input": {
-          "schema_ref": "uenv://packages/datasets/swe-verified/1.0.1/SweVerifiedInput",
+          "schema_ref": "uenv://packages/datasets/swe-verified/1.0.19/SweVerifiedInput",
           "data": {
             "instruction": "Synthetic repository repair task.",
             "repo": "example/repo",
@@ -147,7 +147,7 @@
             ]
           }
         },
-        "input_digest": "sha256:f7134f95092a637336b48da9398aedd0ca0b898c70a05e9c56fbdabcb6167d9d",
+        "input_digest": "sha256:00d4f0f5dee94655781f6dd353ceb76eab17bc02d16441e87336c0225ec4a4a1",
         "runtime": {
           "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
         }
@@ -156,7 +156,7 @@
       "sample_index": 0,
       "batch_id": "batch-swe_verified",
       "private_data": {
-        "schema_ref": "uenv://packages/datasets/swe-verified/1.0.1/SweVerifiedPrivateData",
+        "schema_ref": "uenv://packages/datasets/swe-verified/1.0.19/SweVerifiedPrivateData",
         "data": {
           "test_patch": {
             "uri": "reference/fixtures/tests.json",
@@ -186,7 +186,7 @@
           "split": "example",
           "subset": ""
         },
-        "manifest_digest": "sha256:53c39f82d95f32086ef170deff19494c035eab9073a6303c6427a7af24818bfd"
+        "manifest_digest": "sha256:5e768b2223e2290d1ea833ce2a6eff5266065db05211c42052eacf3820fac99f"
       }
     }
   ]

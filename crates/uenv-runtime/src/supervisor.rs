@@ -31,6 +31,7 @@ use uenv_contracts::array;
 use uenv_contracts::u64_field;
 
 pub struct EpisodeSupervisor<'a> {
+    observer: Option<&'a dyn crate::ports::AttemptObserver>,
     schema: &'a ContractSchema,
     clock: &'a dyn Clock,
     cancellation: &'a dyn Cancellation,
@@ -65,6 +66,7 @@ impl<'a> EpisodeSupervisor<'a> {
             cancellation: &NEVER_CANCELLED,
             host_capabilities,
             spool_directory: None,
+            observer: None,
             checkpoint: std::cell::RefCell::new(None),
             last_checkpoint_manifest: std::cell::RefCell::new(None),
         }
@@ -82,8 +84,19 @@ impl<'a> EpisodeSupervisor<'a> {
             cancellation,
             host_capabilities,
             spool_directory: None,
+            observer: None,
             checkpoint: std::cell::RefCell::new(None),
             last_checkpoint_manifest: std::cell::RefCell::new(None),
+        }
+    }
+
+    pub fn with_observer(mut self, observer: &'a dyn crate::ports::AttemptObserver) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+    fn phase(&self, phase: &'static str) {
+        if let Some(observer) = self.observer {
+            observer.phase(phase);
         }
     }
 
@@ -159,6 +172,7 @@ impl<'a> EpisodeSupervisor<'a> {
             Some(root) => TrajectoryWriter::with_spool(plan, self.schema, root)?,
             None => TrajectoryWriter::from_plan(plan, self.schema)?,
         };
+        self.phase("prepare");
         let attempt = (|| {
             self.check_cancelled()?;
             budget.check_total(self.clock)?;
@@ -276,19 +290,7 @@ impl<'a> EpisodeSupervisor<'a> {
             json!({"phase": "cleaning"}),
             self.clock.unix_time_ms(),
         );
-        // Snapshot the workspace before Backend::close can remove it; the
-        // snapshot reference joins the checkpoint manifest in the result.
-        let workspace_snapshot_ref = if paused_manifest.is_some() {
-            match backend.workspace_dir() {
-                Some(directory) => {
-                    let archive = crate::checkpoint::archive_directory(&directory)?;
-                    Some(artifacts.put_bytes(&archive, "application/x-tar")?)
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
+        self.phase("cleanup");
         let scorer_cleanup = match scorer_host.as_mut() {
             Some(host) => host.close(),
             None => Ok(()),
@@ -299,6 +301,7 @@ impl<'a> EpisodeSupervisor<'a> {
         let backend_cleanup = backend.close();
         // LinuxBackend captures the final peak after stopping processes and
         // before removing its cgroup, including role/container cleanup.
+        self.phase("finished");
         let observed_resource_sample = backend.resource_sample();
         let cleanup_status = if scorer_cleanup.is_ok()
             && agent_cleanup.is_ok()
@@ -358,10 +361,7 @@ impl<'a> EpisodeSupervisor<'a> {
         if let Some(error) = error {
             result.insert("error".to_owned(), error);
         }
-        if let Some(mut manifest) = paused_manifest.clone() {
-            if let Some(reference) = &workspace_snapshot_ref {
-                manifest["workspace_snapshot_ref"] = reference.clone();
-            }
+        if let Some(manifest) = paused_manifest.clone() {
             result.insert("checkpoint".to_owned(), manifest);
         }
         let mut result = Value::Object(result);
@@ -444,11 +444,13 @@ impl<'a> EpisodeSupervisor<'a> {
             {
                 // The snapshot object was delivered with the dispatch and is
                 // digest-verified by the file store on read.
-                let bytes = artifacts
-                    .read(reference)
-                    .map_err(|error| error.in_phase("prepare"))?;
+                let snapshot = json!({"manifest_ref":reference,"chunks":state["workspace_chunks"]});
                 backend
-                    .restore_workspace(&bytes, budget.remaining_interaction_ms(self.clock)?)
+                    .restore_workspace(
+                        &snapshot,
+                        artifacts,
+                        budget.remaining_interaction_ms(self.clock)?,
+                    )
                     .map_err(|error| error.in_phase("prepare"))?;
             }
             trajectory
@@ -593,8 +595,11 @@ impl<'a> EpisodeSupervisor<'a> {
                     wiring.epoch,
                     digest,
                     resume_state,
+                    backend,
+                    artifacts,
                 )?;
             }
+            self.phase("execute");
             let submitted = match agent_host.run_agent(
                 &plan["task"],
                 observation,
@@ -620,6 +625,7 @@ impl<'a> EpisodeSupervisor<'a> {
         tool_host
             .freeze(tool_freeze_timeout_ms)
             .map_err(|error| error.in_phase("tool"))?;
+        self.phase("finalize");
         let final_answer = environment_host
             .finalize(&final_answer, budget.remaining_finalize_ms(self.clock)?)
             .map_err(|error| error.in_phase("environment"))?;
@@ -692,6 +698,7 @@ impl<'a> EpisodeSupervisor<'a> {
                 .unwrap()
                 .insert("private_data".to_owned(), private_data.clone());
         }
+        self.phase("score");
         let score_deadline = budget.finalize_deadline_ms();
         let mut scoring_context = BackendScoringContext::new(
             backend,

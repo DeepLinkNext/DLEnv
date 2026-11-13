@@ -9,9 +9,14 @@ fn preserves_optional_presence_and_64_bit_values() {
     let schema = ContractSchema::bundled();
     let value = json!({"worker_id":"worker","timestamp_ms":9007199254740993i64,"preparation_ready":true,"active_leases":[],"available_slots":0,"draining":false});
     let encoded: protocol::Heartbeat = wire::from_json("Heartbeat", &value, &schema).unwrap();
+    // Repeated protobuf fields have no presence: new optional lists decode
+    // as empty for an older peer. Scalar presence and integer precision remain.
+    let mut expected = value.clone();
+    expected["checkpoint_candidates"] = json!([]);
+    expected["checkpoint_cost_samples"] = json!([]);
     assert_eq!(
         wire::to_json("Heartbeat", &encoded, &schema).unwrap(),
-        value
+        expected
     );
     assert!(wire::to_json("Heartbeat", &protocol::Heartbeat::default(), &schema).is_err());
     let cursor = json!({"run_id":"run","limit":1});

@@ -212,11 +212,17 @@ impl BudgetEnforcer {
         self.usage.clone()
     }
 
-    /// Restore the exact usage recorded at a checkpoint boundary. The
-    /// checkpoint is authoritative for the interrupted attempt because the
-    /// Server-side consumed usage cannot include its unreported operations.
+    /// Merge a checkpoint boundary with prior consumed usage. A lost model
+    /// response may leave a newer durable reservation than the safe boundary;
+    /// neither Worker restart nor cross-Worker resume may erase that charge.
     pub fn restore_usage(&mut self, usage: &Value) -> Result<()> {
-        self.usage = Usage::from_value(usage)?;
+        let restored = Usage::from_value(usage)?;
+        self.usage.generation_count = self.usage.generation_count.max(restored.generation_count);
+        self.usage.tool_call_count = self.usage.tool_call_count.max(restored.tool_call_count);
+        self.usage.output_token_count = self
+            .usage
+            .output_token_count
+            .max(restored.output_token_count);
         self.validate_usage()
     }
 }
@@ -241,6 +247,10 @@ pub struct AgentRuntime<'a> {
     pub budget: &'a mut BudgetEnforcer,
     pub trajectory: &'a mut TrajectoryWriter,
     checkpoint: Option<CheckpointContext>,
+    checkpoint_backend: Option<&'a mut dyn Backend>,
+    checkpoint_files: Option<&'a mut dyn uenv_common::ports::FileStore>,
+    replay_until: u64,
+    checkpoint_unsupported: Option<String>,
     public_inputs: BTreeSet<Vec<u8>>,
     model: Value,
     training: Option<Value>,
@@ -255,7 +265,7 @@ pub struct AgentRuntime<'a> {
     generated_calls: BTreeMap<String, Value>,
     tool_call_ids: BTreeSet<String>,
     next_generation_index: u64,
-    pending_tool: Option<(Value, bool, u64, Option<String>)>,
+    pending_tool: Option<(Value, bool, u64, Option<String>, bool)>,
 }
 
 impl<'a> AgentRuntime<'a> {
@@ -297,6 +307,10 @@ impl<'a> AgentRuntime<'a> {
             seed: u64_field(plan, "seed")?,
             current_observation: initial_observation.clone(),
             checkpoint: None,
+            checkpoint_backend: None,
+            checkpoint_files: None,
+            replay_until: 0,
+            checkpoint_unsupported: None,
             budget_denied: false,
             last_generation_limited: false,
             episode_id: string(plan, "episode_id")?.to_owned(),
@@ -310,9 +324,8 @@ impl<'a> AgentRuntime<'a> {
     }
 
     /// Enable durable checkpointing for this attempt. When `resume_state` is
-    /// present the operation/generation cursors and the exact boundary usage
-    /// are restored; the caller supplies the checkpoint observation instead
-    /// of re-resetting the environment.
+    /// present the committed prefix is re-driven from the original observation.
+    /// Its operations never execute twice; usage starts at the saved boundary.
     pub fn enable_checkpointing(
         &mut self,
         ledger: Box<dyn crate::ports::OperationLedger>,
@@ -320,6 +333,8 @@ impl<'a> AgentRuntime<'a> {
         epoch: String,
         plan_digest: String,
         resume_state: Option<&Value>,
+        backend: &'a mut dyn Backend,
+        files: &'a mut dyn uenv_common::ports::FileStore,
     ) -> Result<()> {
         let next_operation_seq = 0;
         if let Some(state) = resume_state {
@@ -329,18 +344,27 @@ impl<'a> AgentRuntime<'a> {
             // the already-completed prefix instead of re-executing it. The
             // checkpoint's counters describe how much of the script was
             // committed; only usage (budget consumption) carries over.
-            let _ = crate::checkpoint::state_next_operation_seq(state)?;
-            if state.get("next_generation_index").and_then(Value::as_u64).is_none() {
+            self.replay_until = crate::checkpoint::state_next_operation_seq(state)?;
+            for reference in crate::checkpoint::replay_artifact_references(state)? {
+                self.public_inputs.insert(canonical_bytes(&reference)?);
+            }
+            if state
+                .get("next_generation_index")
+                .and_then(Value::as_u64)
+                .is_none()
+            {
                 return Err(ControlError::new(
                     crate::checkpoint::CHECKPOINT_STATE_INVALID,
                 ));
             }
             self.budget.restore_usage(
-                state
-                    .get("usage")
-                    .ok_or_else(|| ControlError::new(crate::checkpoint::CHECKPOINT_STATE_INVALID))?,
+                state.get("usage").ok_or_else(|| {
+                    ControlError::new(crate::checkpoint::CHECKPOINT_STATE_INVALID)
+                })?,
             )?;
         }
+        self.checkpoint_backend = Some(backend);
+        self.checkpoint_files = Some(files);
         self.checkpoint = Some(CheckpointContext {
             ledger,
             sink,
@@ -380,27 +404,74 @@ impl<'a> AgentRuntime<'a> {
             .admit(&operation_id, kind, &digest)
             .map_err(|error| error.in_phase("checkpoint"))?
         {
-            crate::ports::OperationAdmission::Replay(value) => Ok((Some(operation_id), Some(value))),
+            crate::ports::OperationAdmission::Replay(value) => {
+                Ok((Some(operation_id), Some(value)))
+            }
+            crate::ports::OperationAdmission::Execute if seq < self.replay_until => Err(
+                ControlError::new(crate::checkpoint::CHECKPOINT_STATE_INVALID),
+            ),
             crate::ports::OperationAdmission::Execute => Ok((Some(operation_id), None)),
         }
     }
 
-    fn complete_operation(&mut self, operation_id: &str, result: &Value) -> Result<()> {
-        if let Some(ctx) = self.checkpoint.as_mut() {
-            ctx.ledger
-                .complete(operation_id, result)
-                .map_err(|error| error.in_phase("checkpoint"))?;
-        }
-        Ok(())
-    }
-
-    /// Commit a checkpoint at a safe boundary (no operation in flight). A
-    /// pending pause request turns the commit into EPISODE_PAUSED *after*
-    /// the checkpoint is durable.
-    fn commit_checkpoint(&mut self) -> Result<()> {
-        let Some(ctx) = self.checkpoint.as_mut() else {
+    /// Snapshot the environment before atomically committing its operation,
+    /// usage and replay prefix. A failed snapshot leaves an accepted tool
+    /// operation unknown, so recovery cannot replay an inconsistent boundary.
+    fn commit_checkpoint(&mut self, operation_id: &str, result: &Value) -> Result<()> {
+        if self.checkpoint.is_none() {
             return Ok(());
+        }
+        let timeout_ms = self.budget.remaining_finalize_ms(self.clock)?;
+        if self.checkpoint_unsupported.is_none()
+            && !self.tool_host.checkpoint_replay_safe(timeout_ms)?
+        {
+            self.checkpoint_unsupported = Some("CHECKPOINT_COMPONENT_UNSUPPORTED".to_owned());
+        }
+        if let Some(reason) = &self.checkpoint_unsupported {
+            self.checkpoint.as_mut().unwrap().sink.invalidate()?;
+            if self.checkpoint.as_mut().unwrap().sink.pause_requested() {
+                return Err(ControlError::new(reason).in_phase("checkpoint"));
+            }
+            // Unsupported components execute normally. They cannot publish a
+            // partial checkpoint which silently omits their process state.
+            return Ok(());
+        }
+        self.checkpoint.as_mut().unwrap().sink.checkpoint_started();
+        let snapshot = self
+            .checkpoint_backend
+            .as_mut()
+            .ok_or_else(|| ControlError::new(crate::checkpoint::CHECKPOINT_STATE_INVALID))?
+            .snapshot_workspace(
+                *self.checkpoint_files.as_mut().ok_or_else(|| {
+                    ControlError::new(crate::checkpoint::CHECKPOINT_STATE_INVALID)
+                })?,
+                timeout_ms,
+            );
+        let snapshot = match snapshot {
+            Ok(value) => value,
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "WORKSPACE_SNAPSHOT_UNSUPPORTED"
+                        | "WORKSPACE_SNAPSHOT_TIMEOUT"
+                        | "WORKSPACE_SNAPSHOT_STORAGE_FULL"
+                ) =>
+            {
+                self.checkpoint_unsupported = Some(error.code.clone());
+                self.checkpoint.as_mut().unwrap().sink.invalidate()?;
+                if self.checkpoint.as_mut().unwrap().sink.pause_requested() {
+                    return Err(error.in_phase("checkpoint"));
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error.in_phase("checkpoint")),
         };
+        let workspace_snapshot_ref = snapshot.as_ref().map(|s| s["manifest_ref"].clone());
+        let workspace_chunks = snapshot
+            .as_ref()
+            .map(|s| s["chunks"].clone())
+            .unwrap_or_else(|| json!([]));
+        let ctx = self.checkpoint.as_mut().unwrap();
         let state = json!({
             "version": crate::checkpoint::CHECKPOINT_STATE_VERSION,
             "episode_id": self.episode_id,
@@ -412,16 +483,28 @@ impl<'a> AgentRuntime<'a> {
             "usage": self.budget.usage().to_value(),
             "current_observation": self.current_observation,
             "seed": self.seed,
+            "workspace_snapshot_ref": workspace_snapshot_ref,
+            "workspace_chunks": workspace_chunks,
             "pending_operation": Value::Null,
         });
-        let manifest = ctx
+        let manifest = match ctx
             .sink
-            .commit_checkpoint(&state)
-            .map_err(|error| error.in_phase("checkpoint"))?;
+            .commit_checkpoint(&state, Some((operation_id, result)))
+        {
+            Ok(manifest) => manifest,
+            Err(error) if error.code == "CHECKPOINT_STATE_TOO_LARGE" => {
+                self.checkpoint_unsupported = Some(error.code.clone());
+                ctx.sink.invalidate()?;
+                if ctx.sink.pause_requested() {
+                    return Err(error.in_phase("checkpoint"));
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error.in_phase("checkpoint")),
+        };
         ctx.last_manifest = Some(manifest);
         if ctx.sink.pause_requested() {
-            return Err(ControlError::new(crate::checkpoint::EPISODE_PAUSED)
-                .in_phase("checkpoint"));
+            return Err(ControlError::new(crate::checkpoint::EPISODE_PAUSED).in_phase("checkpoint"));
         }
         Ok(())
     }
@@ -661,16 +744,16 @@ impl<'a> AgentRuntime<'a> {
                 .in_phase("model")
                 .with_operation(generation_id));
         }
-        if !replayed && let Some(operation_id) = &operation_id {
-            self.complete_operation(operation_id, &event)?;
-        }
+        // The response has passed validation and settled its reservation.
+        // Persist that settlement before publishing a generation event, so
+        // recovery cannot charge a recorded response as an unknown call.
+        self.trajectory.persist_usage(&self.budget.usage())?;
         self.trajectory
             .record("generation", event.clone(), self.clock.unix_time_ms())
             .map_err(|error| error.in_phase("persist").with_operation(generation_id))?;
-        self.trajectory.persist_usage(&self.budget.usage())?;
         self.trajectory.finish_operation(trace_was_complete);
-        if !replayed && operation_id.is_some() {
-            self.commit_checkpoint()?;
+        if !replayed && let Some(operation_id) = operation_id {
+            self.commit_checkpoint(&operation_id, &event)?;
         }
         for call in optional_array(&event, "tool_calls")?.into_iter().flatten() {
             self.generated_calls
@@ -966,6 +1049,7 @@ impl<'a> AgentRuntime<'a> {
             trace_was_complete,
             deadline,
             operation_id,
+            replayed_result.is_some(),
         ));
         if let Some(result) = replayed_result {
             // The recorded result is delivered without re-executing the tool;
@@ -988,7 +1072,7 @@ impl<'a> AgentRuntime<'a> {
     }
 
     fn finish_step_reply(&mut self, reply: Result<Value>) -> Result<Value> {
-        let (effective_call, trace_was_complete, deadline, operation_id) = self
+        let (effective_call, trace_was_complete, deadline, operation_id, replayed) = self
             .pending_tool
             .take()
             .ok_or_else(|| ControlError::new("TOOL_CALL_NOT_ADMITTED").in_phase("tool"))?;
@@ -1052,9 +1136,8 @@ impl<'a> AgentRuntime<'a> {
             .record("tool_result", result.clone(), self.clock.unix_time_ms())
             .map_err(|error| error.in_phase("persist").with_operation(tool_call_id))?;
         self.trajectory.finish_operation(trace_was_complete);
-        if let Some(operation_id) = &operation_id {
-            self.complete_operation(operation_id, &result)?;
-            self.commit_checkpoint()?;
+        if !replayed && let Some(operation_id) = operation_id {
+            self.commit_checkpoint(&operation_id, &result)?;
         }
         self.check_active()?;
         self.budget.check_interaction(self.clock)?;
@@ -1074,7 +1157,7 @@ impl<'a> AgentRuntime<'a> {
         if self
             .pending_tool
             .as_ref()
-            .is_some_and(|(_, _, deadline, _)| self.clock.monotonic_ms() >= *deadline)
+            .is_some_and(|(_, _, deadline, _, _)| self.clock.monotonic_ms() >= *deadline)
         {
             return Err(ControlError::new("TOOL_TIMEOUT").in_phase("tool"));
         }

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/agents/plain/1.0.3/PlainAgentConfig",
+  "$id": "uenv://packages/agents/plain/1.0.4/PlainAgentConfig",
   "title": "PlainAgentConfig",
   "description": "",
   "type": "object",

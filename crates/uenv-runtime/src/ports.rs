@@ -30,11 +30,27 @@ pub trait Backend {
     fn workspace_dir(&self) -> Option<std::path::PathBuf> {
         None
     }
-    /// Restore workspace contents from an archive produced by
-    /// `checkpoint::archive_directory`. Called on a freshly opened backend
-    /// before the environment is prepared.
-    fn restore_workspace(&mut self, _archive: &[u8], _timeout_ms: u64) -> Result<()> {
+    /// Replace the reset tree with the verified, bounded content-block snapshot.
+    fn restore_workspace(
+        &mut self,
+        _snapshot: &Value,
+        _files: &dyn uenv_common::ports::FileStore,
+        _timeout_ms: u64,
+    ) -> Result<()> {
         Err(crate::ControlError::new("WORKSPACE_RESTORE_UNSUPPORTED"))
+    }
+    /// Capture a consistent workspace while task processes cannot write it.
+    /// Backends with no workspace return None; stateful remote backends must
+    /// reject checkpointing until they implement their own snapshot contract.
+    fn snapshot_workspace(
+        &mut self,
+        _files: &mut dyn uenv_common::ports::FileStore,
+        _timeout_ms: u64,
+    ) -> Result<Option<Value>> {
+        match self.workspace_dir() {
+            Some(_) => Err(crate::ControlError::new("WORKSPACE_SNAPSHOT_UNSUPPORTED")),
+            None => Ok(None),
+        }
     }
     fn close(&mut self) -> Result<()>;
 }
@@ -57,6 +73,11 @@ pub trait ToolHost {
     /// Validate selected tool argument schema before Worker counts or executes it.
     fn validate_call(&self, binding: &Value, call: &Value) -> Result<()>;
     fn call_tool(&mut self, binding: &Value, call: &Value) -> Result<Value>;
+    /// Whether Agent, Environment and selected tools can reconstruct all
+    /// non-workspace state by replaying the committed operation prefix.
+    fn checkpoint_replay_safe(&mut self, _timeout_ms: u64) -> Result<bool> {
+        Ok(false)
+    }
     /// Revokes admission and settles or cancels in-flight calls before backend freeze and scoring.
     /// Stops tool-owned background writers; success means no later writes.
     fn freeze(&mut self, remaining_timeout_ms: u64) -> Result<()>;
@@ -85,14 +106,29 @@ pub trait OperationLedger {
         kind: &str,
         request_digest: &str,
     ) -> Result<OperationAdmission>;
-    fn complete(&mut self, operation_id: &str, result: &Value) -> Result<()>;
 }
 
 /// Sink for durable checkpoint commits at safe boundaries (no operation in
 /// flight). `commit_checkpoint` returns the committed manifest; the caller
 /// treats a checkpoint as resumable only after this returns successfully.
+pub trait AttemptObserver {
+    fn phase(&self, phase: &'static str);
+}
 pub trait CheckpointSink {
-    fn commit_checkpoint(&mut self, state: &Value) -> Result<Value>;
+    /// Starts the whole snapshot + durable commit interval, not just SQL time.
+    fn checkpoint_started(&mut self) {}
+    /// Commit the completed operation and this safe boundary atomically.
+    /// The state object includes the complete verified replay prefix; no
+    /// completed row may become durable without its corresponding usage.
+    fn commit_checkpoint(
+        &mut self,
+        state: &Value,
+        completed: Option<(&str, &Value)>,
+    ) -> Result<Value>;
+    /// Drop recoverable boundaries when component state becomes unsupported.
+    fn invalidate(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Whether a pause was requested for this episode; polled only at safe
     /// boundaries, never interrupts an in-flight operation.
     fn pause_requested(&mut self) -> bool {

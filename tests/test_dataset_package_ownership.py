@@ -75,6 +75,7 @@ class DatasetPackageOwnership(unittest.TestCase):
             return "sha256:" + hashlib.sha256(content).hexdigest()
 
         manifests = {}
+        schema_ids = set()
         for path in (fixtures / "packages").glob("*/manifest.json"):
             manifest = json.loads(path.read_text())
             if manifest["id"] not in versions:
@@ -85,6 +86,7 @@ class DatasetPackageOwnership(unittest.TestCase):
                 content = (path.parent / reference["uri"]).read_bytes()
                 self.assertEqual(reference["size_bytes"], len(content), str(path))
                 self.assertEqual(reference["digest"], "sha256:" + hashlib.sha256(content).hexdigest(), str(path))
+                schema_ids.add(json.loads(content)["$id"])
 
         def check(value):
             if isinstance(value, list):
@@ -102,8 +104,16 @@ class DatasetPackageOwnership(unittest.TestCase):
                 for item in value.values():
                     check(item)
             elif isinstance(value, str) and value.startswith("uenv://packages/datasets/"):
-                dataset, version, _ = value.removeprefix("uenv://packages/").rsplit("/", 2)
+                matches = [dataset for dataset in versions
+                           if value.startswith(f"uenv://packages/{dataset}/")]
+                self.assertEqual(len(matches), 1, value)
+                dataset = matches[0]
+                version, schema_path = value.removeprefix(
+                    f"uenv://packages/{dataset}/"
+                ).split("/", 1)
                 self.assertEqual(version, versions[dataset])
+                self.assertTrue(schema_path, value)
+                self.assertIn(value, schema_ids)
 
         for path in fixtures.rglob("*.json"):
             with self.subTest(fixture=path.relative_to(fixtures)):

@@ -1328,7 +1328,7 @@ class WorkerServiceStub(object):
                 _registered_method=True)
         self.PauseEpisode = channel.unary_unary(
                 '/uenv.v1.WorkerService/PauseEpisode',
-                request_serializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+                request_serializer=uenv_dot_v1_dot_execution__pb2.DispatchRequest.SerializeToString,
                 response_deserializer=uenv_dot_v1_dot_common__pb2.Ack.FromString,
                 _registered_method=True)
         self.GetInstanceState = channel.unary_unary(
@@ -1398,7 +1398,8 @@ class WorkerServiceServicer(object):
         raise NotImplementedError('Method not implemented!')
 
     def PauseEpisode(self, request, context):
-        """Server 要求 Worker 在下一个安全边界为该 episode 提交检查点并暂停；Worker 以 paused 结果上报后才确认。
+        """checkpoint.v2: Server 按原派发的 attempt 和租约要求暂停；迟到请求不得作用于新 attempt。
+        Worker 复用 Dispatch 接管尚未到达的派发，在安全边界提交检查点并以 paused 结果上报。
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -1463,7 +1464,7 @@ def add_WorkerServiceServicer_to_server(servicer, server):
             ),
             'PauseEpisode': grpc.unary_unary_rpc_method_handler(
                     servicer.PauseEpisode,
-                    request_deserializer=uenv_dot_v1_dot_execution__pb2.CancelRequest.FromString,
+                    request_deserializer=uenv_dot_v1_dot_execution__pb2.DispatchRequest.FromString,
                     response_serializer=uenv_dot_v1_dot_common__pb2.Ack.SerializeToString,
             ),
             'GetInstanceState': grpc.unary_unary_rpc_method_handler(
@@ -1675,7 +1676,7 @@ class WorkerService(object):
             request,
             target,
             '/uenv.v1.WorkerService/PauseEpisode',
-            uenv_dot_v1_dot_execution__pb2.CancelRequest.SerializeToString,
+            uenv_dot_v1_dot_execution__pb2.DispatchRequest.SerializeToString,
             uenv_dot_v1_dot_common__pb2.Ack.FromString,
             options,
             channel_credentials,

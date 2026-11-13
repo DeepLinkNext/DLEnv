@@ -14,6 +14,7 @@ pub struct ControlPlane {
     pub application: Arc<EpisodeApplication>,
     pub registry: WorkerRegistry,
     placement: PlacementScheduler,
+    pressure_pause: bool,
 }
 impl ControlPlane {
     pub fn new(
@@ -22,6 +23,7 @@ impl ControlPlane {
         strategy: PlacementStrategy,
         resource_estimate: bool,
         resource_shadow: bool,
+        exploration_reserve_ratio: f64,
     ) -> Result<Self, Status> {
         if epoch == 0 {
             return Err(Status::invalid_argument("INVALID_SERVER_EPOCH"));
@@ -36,13 +38,19 @@ impl ControlPlane {
             strategy,
             resource_estimate,
             resource_shadow,
+            exploration_reserve_ratio,
             epoch,
         );
         Ok(Self {
             application,
             registry,
             placement,
+            pressure_pause: false,
         })
+    }
+    pub fn with_pressure_pause(mut self, enabled: bool) -> Self {
+        self.pressure_pause = enabled;
+        self
     }
     /// Node identity is declared by the caller; it is not an authentication credential.
     pub fn worker_id(&self, metadata: &tonic::metadata::MetadataMap) -> Result<String, Status> {
@@ -75,6 +83,16 @@ impl ControlPlane {
             .map_err(|_| Status::internal("DATABASE_LOCK_POISONED"))?
             .prepare_waiting(now)
             .map_err(status)?;
+        if self.pressure_pause {
+            let files = uenv_common::storage::LocalFileStore::open(&self.application.files)
+                .map_err(status)?;
+            if let Err(error) = self
+                .placement
+                .pressure_tick(&files, &self.application.schema, now)
+            {
+                eprintln!("Pressure policy deferred: {}", error.code);
+            }
+        }
         self.placement.schedule_waiting(now).map_err(status)?;
         let mut deliveries = Vec::new();
         for snapshot in self.registry.snapshots().map_err(status)? {
@@ -93,27 +111,38 @@ impl ControlPlane {
                 .map_err(status)?;
             deliveries.push((
                 w["endpoint"].as_str().unwrap().to_owned(),
+                crate::domain::worker_capacity::checkpoint_supported(w),
                 commands,
                 preparations,
             ));
         }
         stream::iter(deliveries)
-            .map(|(endpoint, commands, preparations)| async move {
-                worker_client::deliver_preparations(
-                    &endpoint,
-                    preparations,
-                    &self.application.schema,
-                )
-                .await?;
-                let app = self.application.clone();
-                let schema_commands = commands.clone();
-                let schema =
-                    tokio::task::spawn_blocking(move || app.dispatch_schema(&schema_commands))
-                        .await
-                        .map_err(|_| Status::internal("METADATA_TASK_FAILED"))?
-                        .map_err(status)?;
-                worker_client::deliver(&endpoint, commands, &schema, now).await
-            })
+            .map(
+                |(endpoint, checkpoint_supported, commands, preparations)| async move {
+                    let preparation_result = worker_client::deliver_preparations(
+                        &endpoint,
+                        preparations,
+                        &self.application.schema,
+                    )
+                    .await;
+                    let app = self.application.clone();
+                    let schema_commands = commands.clone();
+                    let schema =
+                        tokio::task::spawn_blocking(move || app.dispatch_schema(&schema_commands))
+                            .await
+                            .map_err(|_| Status::internal("METADATA_TASK_FAILED"))?
+                            .map_err(status)?;
+                    let command_result = worker_client::deliver(
+                        &endpoint,
+                        checkpoint_supported,
+                        commands,
+                        &schema,
+                        now,
+                    )
+                    .await;
+                    preparation_result.and(command_result)
+                },
+            )
             .buffer_unordered(32)
             .for_each(|result| async {
                 if let Err(error) = result {

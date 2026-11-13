@@ -1,8 +1,27 @@
-//! Trusted current capacity used by task placement.
+//! Trusted current Worker readiness used by task placement.
+//!
+//! `registration.capacity` / heartbeat `available_slots` remain part of the
+//! snapshot for static (`resource_estimate=false`) slot admission and metrics.
+//! When dynamic estimates are enabled, placement ignores slot exhaustion and
+//! packs against `resource_capacity` (see docs/worker/261106).
 use serde_json::Value;
 use uenv_contracts::{Result, u64_field};
 
 pub const HEARTBEAT_MAX_AGE_MS: u64 = 15_000;
+
+/// Portable checkpoint v2 import and DispatchRequest-fenced pause control.
+pub fn checkpoint_supported(registration: &Value) -> bool {
+    registration["capabilities"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|value| value == "checkpoint.v2"))
+}
+
+/// Negotiated by the Worker implementation, never a user-selected bypass.
+pub fn resource_admission_supported(registration: &Value) -> bool {
+    registration["capabilities"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|value| value == "resource_admission.v1"))
+}
 
 pub fn heartbeat_is_current(snapshot: &Value, now: u64) -> Result<bool> {
     Ok(!snapshot["heartbeat"].is_null()
@@ -39,6 +58,9 @@ pub struct WorkerCapacity<'a> {
     pub registration: &'a Value,
     pub effective_load: u64,
     pub allocations: Vec<Value>,
+    /// Only reservations explicitly observed by this exact heartbeat may be
+    /// added back to its free-space reading. Pending dispatches stay charged.
+    pub observed_allocations: Vec<Value>,
 }
 
 /// Unknown leases make resource usage unknowable and exclude the snapshot.
@@ -67,6 +89,26 @@ pub fn current_capacity(snapshot: &Value, now: u64) -> Result<Option<WorkerCapac
     Ok(Some(WorkerCapacity {
         registration,
         effective_load: (reservations.len() as u64).max(reported),
+        observed_allocations: reservations
+            .iter()
+            .filter(|d| {
+                heartbeat
+                    .get("resource_observation")
+                    .and_then(|o| o.get("observed_leases"))
+                    .unwrap_or(&heartbeat["active_leases"])
+                    .as_array()
+                    .unwrap()
+                    .contains(&d["lease"]["lease_id"])
+            })
+            .map(|d| {
+                super::resource_fit::allocation(
+                    registration,
+                    &d["plan"],
+                    d.pointer("/scheduling_estimate/resources")
+                        .unwrap_or(&d["plan"]["backend"]["resources"]),
+                )
+            })
+            .collect(),
         allocations: reservations
             .iter()
             .map(|d| {

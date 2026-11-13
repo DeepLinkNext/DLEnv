@@ -114,6 +114,10 @@ struct ToolHostProbe {
 }
 
 impl ToolHost for ToolHostProbe {
+    fn checkpoint_replay_safe(&mut self, _: u64) -> Result<bool> {
+        Ok(true)
+    }
+
     fn prepare(&mut self, tools: &[Value], _: &Value, timeout_ms: u64) -> Result<Vec<Value>> {
         mark(&self.lifecycle, "tools.prepare");
         self.prepare_timeout_ms = Some(timeout_ms);
@@ -153,7 +157,9 @@ impl ToolHost for ToolHostProbe {
     }
 
     fn close(&mut self) -> Result<()> {
-        if self.closed { return Ok(()); }
+        if self.closed {
+            return Ok(());
+        }
         mark(&self.lifecycle, "tools.close");
         self.closed = true;
         Ok(())
@@ -239,7 +245,9 @@ impl AgentHost for AgentProbe {
     }
 
     fn close(&mut self) -> Result<()> {
-        if self.closed { return Ok(()); }
+        if self.closed {
+            return Ok(());
+        }
         mark(&self.lifecycle, "agent.close");
         self.closed = true;
         Ok(())
@@ -294,7 +302,9 @@ impl EnvironmentHost for EnvironmentProbe {
     }
 
     fn close(&mut self) -> Result<()> {
-        if self.closed { return Ok(()); }
+        if self.closed {
+            return Ok(());
+        }
         mark(&self.lifecycle, "environment.close");
         self.closed = true;
         Ok(())
@@ -1111,6 +1121,27 @@ fn finalize_reserve_and_call_limits_are_enforced_in_rust() {
     let mut budget = BudgetEnforcer::from_dispatch(&retry_dispatch, &clock).unwrap();
     assert_eq!(
         budget.begin_model(&clock, 1).unwrap_err().code,
+        "GENERATION_LIMIT"
+    );
+}
+
+#[test]
+fn checkpoint_usage_never_refunds_prior_reservations_or_cross_attempt_usage() {
+    let mut plan = plan();
+    plan["limits"]["max_generations"] = json!(2);
+    plan["limits"]["max_total_output_tokens"] = json!(2048);
+    let clock = FixedClock(Cell::new(10000));
+    let mut prior = dispatch(&plan);
+    prior["consumed_usage"] =
+        json!({"generation_count":2,"tool_call_count":0,"output_token_count":1027});
+    let mut budget = BudgetEnforcer::from_dispatch(&prior, &clock).unwrap();
+    budget
+        .restore_usage(&json!({"generation_count":1,"tool_call_count":0,"output_token_count":3}))
+        .unwrap();
+    assert_eq!(budget.usage().generation_count, 2);
+    assert_eq!(budget.usage().output_token_count, 1027);
+    assert_eq!(
+        budget.begin_model(&clock, 1024).unwrap_err().code,
         "GENERATION_LIMIT"
     );
 }
@@ -2534,6 +2565,56 @@ fn raw_model_evidence_does_not_grant_file_access() {
 }
 
 #[test]
+fn confirmed_generation_settlement_survives_event_persistence_failure() {
+    let schema = ContractSchema::bundled();
+    let mut p = plan();
+    p["limits"]["max_total_output_tokens"] = json!(10);
+    p["model"]["generation"]["max_output_tokens"] = json!(10);
+    p = seal_plan(&p).unwrap();
+    let clock = FixedClock(Cell::new(1_800_000_000_100));
+    let mut budget = BudgetEnforcer::from_dispatch(&dispatch(&p), &clock).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut trace =
+        uenv_runtime::runtime::TrajectoryWriter::with_spool(&p, &schema, temp.path()).unwrap();
+    let mut spool = uenv_runtime::event_spool::EventSpool::open(temp.path(), &p).unwrap();
+    // Inject a durable conflict at the first generation event's reservation.
+    // The valid model response must still settle its earlier token reserve.
+    spool.reserve(0).unwrap();
+    let mut model = ModelProbe::default();
+    let mut tools = ToolHostProbe::default();
+    let initial = json!({"content":[],"terminated":false,"episode_truncated":false});
+    {
+        let mut runtime = AgentRuntime::new(
+            &p,
+            &schema,
+            &clock,
+            &uenv_common::ports::NEVER_CANCELLED,
+            &mut tools,
+            &mut model,
+            &mut budget,
+            &mut trace,
+            &initial,
+        )
+        .unwrap();
+        let messages = json!([{"role":"user","content":[{"kind":"text","text":"generate"}]}]);
+        assert_eq!(
+            runtime.generate(&messages).unwrap_err().code,
+            "STORAGE_IO_FAILED"
+        );
+    }
+    assert_eq!(model.requests.len(), 1);
+    assert_eq!(budget.usage().generation_count, 1);
+    assert_eq!(budget.usage().output_token_count, 1);
+    assert_eq!(
+        spool
+            .recovered_usage(&dispatch(&p)["consumed_usage"])
+            .unwrap(),
+        budget.usage().to_value()
+    );
+    assert!(spool.recover().unwrap().0.is_empty());
+}
+
+#[test]
 fn failed_generation_keeps_reserved_token_budget() {
     let schema = ContractSchema::bundled();
     let mut p = plan();
@@ -3834,16 +3915,32 @@ peer.start();peer.wait()
 
 #[test]
 fn scorer_failure_keeps_only_authorized_exported_diagnostics() {
-    struct Diagnostics { references: Vec<Value>, allowed: Value }
+    struct Diagnostics {
+        references: Vec<Value>,
+        allowed: Value,
+    }
     impl ScoringContext for Diagnostics {
-        fn exported_artifacts(&self) -> Vec<Value> { self.references.clone() }
-        fn can_publish_artifact(&self, r: &Value) -> Result<bool> { Ok(*r == self.allowed) }
-        fn scoring_sandbox(&mut self, _: &uenv_runtime::ports::ScoringSandboxRequest) -> Result<Value> { unreachable!() }
+        fn exported_artifacts(&self) -> Vec<Value> {
+            self.references.clone()
+        }
+        fn can_publish_artifact(&self, r: &Value) -> Result<bool> {
+            Ok(*r == self.allowed)
+        }
+        fn scoring_sandbox(
+            &mut self,
+            _: &uenv_runtime::ports::ScoringSandboxRequest,
+        ) -> Result<Value> {
+            unreachable!()
+        }
         fn read_artifact(&self, r: &Value) -> Result<Vec<u8>> {
-            if *r != self.allowed { return Err(ControlError::new("SCORING_ARTIFACT_ACCESS_DENIED")); }
+            if *r != self.allowed {
+                return Err(ControlError::new("SCORING_ARTIFACT_ACCESS_DENIED"));
+            }
             Ok(b"diagnostic".to_vec())
         }
-        fn remaining_timeout_ms(&self) -> Result<u64> { Ok(1000) }
+        fn remaining_timeout_ms(&self) -> Result<u64> {
+            Ok(1000)
+        }
     }
     let plan = plan();
     let own = json!({"uri":"memory://report","digest":format!("sha256:{}", "0".repeat(64)),
@@ -3852,9 +3949,17 @@ fn scorer_failure_keeps_only_authorized_exported_diagnostics() {
         "size_bytes":10,"media_type":"application/json"});
     let request = json!({"task":plan["task"],"final_answer":[],
         "trajectory_ref":own,"private_data":plan["private_data"]});
-    let mut context = Diagnostics { references: vec![own.clone(),foreign,json!({})],allowed:own.clone() };
-    let score = run_score(&ContractSchema::bundled(), &mut FailingScorer { closed: false },
-        &plan["dataset_package"], &request, &mut context);
+    let mut context = Diagnostics {
+        references: vec![own.clone(), foreign, json!({})],
+        allowed: own.clone(),
+    };
+    let score = run_score(
+        &ContractSchema::bundled(),
+        &mut FailingScorer { closed: false },
+        &plan["dataset_package"],
+        &request,
+        &mut context,
+    );
     assert_eq!(score["status"], "error");
     assert_eq!(score["reward"], Value::Null);
     assert_eq!(score["error"]["message"], "SCORER_PROCESS_CRASH");
@@ -3893,7 +3998,9 @@ impl uenv_runtime::ports::OperationLedger for MemoryLedger {
             }
             Some((digest, state, result)) => {
                 if digest != request_digest {
-                    return Err(ControlError::new(uenv_runtime::checkpoint::CHECKPOINT_DIVERGED));
+                    return Err(ControlError::new(
+                        uenv_runtime::checkpoint::CHECKPOINT_DIVERGED,
+                    ));
                 }
                 match state.as_str() {
                     "completed" => Ok(uenv_runtime::ports::OperationAdmission::Replay(
@@ -3906,26 +4013,40 @@ impl uenv_runtime::ports::OperationLedger for MemoryLedger {
             }
         }
     }
-
-    fn complete(&mut self, operation_id: &str, result: &Value) -> Result<()> {
-        let mut inner = self.0.borrow_mut();
-        let entry = inner
-            .operations
-            .get_mut(operation_id)
-            .ok_or_else(|| ControlError::new(uenv_runtime::checkpoint::CHECKPOINT_STATE_INVALID))?;
-        entry.1 = "completed".to_owned();
-        entry.2 = Some(result.clone());
-        Ok(())
-    }
 }
 
 struct MemorySink(Rc<RefCell<MemoryCheckpointInner>>);
 
 impl uenv_runtime::ports::CheckpointSink for MemorySink {
-    fn commit_checkpoint(&mut self, state: &Value) -> Result<Value> {
-        let bytes = uenv_contracts::canonical_bytes(state)?;
-        let digest = uenv_runtime::checkpoint::sha256_hex(&bytes);
+    fn commit_checkpoint(
+        &mut self,
+        state: &Value,
+        completed: Option<(&str, &Value)>,
+    ) -> Result<Value> {
         let mut inner = self.0.borrow_mut();
+        if let Some((id, result)) = completed {
+            let entry = inner
+                .operations
+                .get_mut(id)
+                .ok_or_else(|| ControlError::new("CHECKPOINT_STATE_INVALID"))?;
+            entry.1 = "completed".to_owned();
+            entry.2 = Some(result.clone());
+        }
+        let mut state = state.clone();
+        let count = state["next_operation_seq"].as_u64().unwrap();
+        state["operations"] = json!((0..count).map(|seq| {
+            let id = format!("{}:op:{seq}", state["episode_id"].as_str().unwrap());
+            let (digest,_,result) = &inner.operations[&id];
+            let result = result.as_ref().unwrap();
+            json!({"operation_id":id,"request_digest":digest,"kind":if result.get("generation_id").is_some(){"model"}else{"tool"},"result":result})
+        }).collect::<Vec<_>>());
+        state["replay_artifacts"] = json!(uenv_runtime::checkpoint::operation_artifact_references(
+            &state
+        )?);
+        let operations = state.as_object_mut().unwrap().remove("operations").unwrap();
+        state["operation_log_ref"] = json!({"digest":uenv_runtime::checkpoint::sha256_hex(&uenv_contracts::canonical_bytes(&operations)?)});
+        let bytes = uenv_contracts::canonical_bytes(&state)?;
+        let digest = uenv_runtime::checkpoint::sha256_hex(&bytes);
         inner.states.insert(digest.clone(), state.clone());
         inner.generation += 1;
         let manifest = json!({
@@ -3969,7 +4090,9 @@ impl AgentHost for TwoStepAgent {
         runtime: &mut AgentRuntime<'_>,
         _: u64,
     ) -> Result<Value> {
-        let first = runtime.generate(&json!([{"role": "user", "content": [{"kind": "text", "text": "step one"}]}]))?;
+        let first = runtime.generate(
+            &json!([{"role": "user", "content": [{"kind": "text", "text": "step one"}]}]),
+        )?;
         let second = runtime.generate(&json!([
             {"role": "user", "content": [{"kind": "text", "text": "step two"}]},
             {"role": "assistant", "content": first["response"]},
@@ -4021,7 +4144,11 @@ fn paused_episode_resumes_without_repeating_completed_operations() {
         )
         .unwrap();
     assert_eq!(paused["execution_status"], "paused", "{paused}");
-    assert_eq!(model.requests.len(), 1, "only the first generation executed");
+    assert_eq!(
+        model.requests.len(),
+        1,
+        "only the first generation executed"
+    );
     // Every recorded trajectory event, including the paused terminal event,
     // must satisfy the bundled contract.
     let manifest: Value =
@@ -4278,7 +4405,7 @@ fn resume_with_tampered_checkpoint_state_is_rejected() {
             "next_operation_seq": 1,
         },
         "state": {
-            "version": 1,
+            "version": uenv_runtime::checkpoint::CHECKPOINT_STATE_VERSION,
             "episode_id": base_plan["episode_id"],
             "epoch": "e:a1",
             "plan_digest": "sha256:deadbeef",

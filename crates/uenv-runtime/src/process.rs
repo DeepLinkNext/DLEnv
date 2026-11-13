@@ -34,7 +34,19 @@ pub fn run_checked(
     output_limit: usize,
     check: impl Fn() -> Result<()>,
 ) -> Result<CommandOutput> {
-    run_io(command, timeout_ms, output_limit, check, None)
+    run_io(command, timeout_ms, output_limit, check, None, None)
+}
+
+/// Supply bounded input while draining both output streams. Used by instance
+/// uploads so writes execute inside the owning container/cgroup.
+pub fn run_with_input(
+    command: &mut Command,
+    input: &[u8],
+    timeout_ms: u64,
+    output_limit: usize,
+    check: impl Fn() -> Result<()>,
+) -> Result<CommandOutput> {
+    run_io(command, timeout_ms, output_limit, check, Some(input), None)
 }
 
 /// Stream bytes to an already validated destination through a supervised
@@ -50,7 +62,8 @@ pub fn write_to_file(
         timeout_ms,
         4096,
         || Ok(()),
-        Some((destination, input)),
+        Some(input),
+        Some(destination),
     )?;
     if output.exit_code != 0 {
         return Err(ControlError::new("WORKSPACE_WRITE_FAILED"));
@@ -63,24 +76,27 @@ fn run_io(
     timeout_ms: u64,
     output_limit: usize,
     check: impl Fn() -> Result<()>,
-    transfer: Option<(std::fs::File, &[u8])>,
+    input: Option<&[u8]>,
+    destination: Option<std::fs::File>,
 ) -> Result<CommandOutput> {
     check()?;
     if timeout_ms == 0 || output_limit == 0 {
         return Err(ControlError::new("INVALID_PROCESS_LIMIT"));
     }
     let started = Instant::now();
-    let transferring = transfer.is_some();
+    let transferring = input.is_some();
     command.process_group(0).stderr(Stdio::piped());
-    let mut input = if let Some((destination, input)) = transfer {
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::from(destination));
-        input
+    if let Some(destination) = destination {
+        command.stdout(Stdio::from(destination));
     } else {
-        command.stdin(Stdio::null()).stdout(Stdio::piped());
-        &[]
-    };
+        command.stdout(Stdio::piped());
+    }
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    let mut input = input.unwrap_or(&[]);
     let mut child = command.spawn().map_err(|error| {
         // Diagnose launch limits without logging commands, bootstrap, or secrets.
         eprintln!(

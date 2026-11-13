@@ -9,14 +9,14 @@
     },
     "dataset_package": {
       "id": "datasets/dscodebench",
-      "version": "1.0.1",
-      "digest": "sha256:394d9bcb607072295ab3613b5f171d652f459acd159afee8c61073c929f1df11"
+      "version": "1.0.14",
+      "digest": "sha256:b11fb5bb90ecd4a9e292064e0aae2e54ed887ebd6004f5c6c0b24df383a1149c"
     },
     "files": [
       {
         "uri": "fixture.json",
-        "digest": "sha256:c31eaae699f4c8a1a0e1514b6560dca108855ae08b50bf6bdecba952932bcdf4",
-        "size_bytes": 533,
+        "digest": "sha256:66c7b266098b5f411516afc4c7d2fecd11dcde5afbc15d21629b3547e7f8f082",
+        "size_bytes": 991,
         "media_type": "application/json"
       }
     ],
@@ -24,7 +24,7 @@
     "artifacts": [],
     "execution_index": {
       "uri": "fixture.json",
-      "digest": "sha256:b26ae3fe47734cc3f3d37bda13a7dd744e6df199907fbbb4aa8878200141f96d",
+      "digest": "sha256:7cfe73fa4494b95f13dbde2b71caa7725ede830f49fe066b7bfc5bbb282e1e3e",
       "size_bytes": 343,
       "media_type": "application/json"
     }
@@ -33,11 +33,11 @@
     "samples": [
       {
         "sample_id": "demo-dscodebench",
-        "task_digest": "sha256:c31eaae699f4c8a1a0e1514b6560dca108855ae08b50bf6bdecba952932bcdf4",
-        "private_digest": "sha256:25fd339d7b650a06cfc6d91623948368de8ff19f7f286d5f736590342ad9133c",
+        "task_digest": "sha256:c8730f6c8184c534c775c674eb381c6d98d7981f07e2baf186da742619aafff7",
         "runtime": {
           "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-        }
+        },
+        "private_digest": "sha256:ad0ba8a8249e55ff052030a8d56718e83085515bb0175ddff366253324cfe7cd"
       }
     ]
   }

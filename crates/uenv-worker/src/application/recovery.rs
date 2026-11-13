@@ -33,24 +33,30 @@ pub fn recover_interrupted(
         let selected_schema = ledger.execution_schema(&dispatch["plan"], schema)?;
         let schema = &selected_schema;
         if dispatch["plan"]["execution_kind"] == "instance_interaction" {
-            // Preserve any durable handle before overwriting session state.
-            // Orphan retries require a handle; pending cleanup without one can
-            // never complete and permanently occupies Server capacity.
+            // Preserve the identity written before side effects. Historical
+            // pending sessions without that identity are unknown, not evidence
+            // of absence; they require operator/provider reconciliation.
             let plan = &dispatch["plan"];
             let episode_id = plan["episode_id"].as_str().unwrap_or_default();
             let attempt_id = plan["attempt_id"].as_u64().unwrap_or(0);
-            let saved_handle = ledger.instance_state(episode_id, attempt_id)?.and_then(
-                |state| match &state["handle"] {
-                    Value::Null | Value::Bool(_) => None,
-                    handle if handle.get("error").is_some() => None,
-                    handle => Some(handle.clone()),
-                },
-            );
+            let saved_state = ledger.instance_state(episode_id, attempt_id)?;
+            let not_started = saved_state
+                .as_ref()
+                .is_none_or(|state| state["handle"]["creation_state"] == "not_started");
+            let saved_handle = saved_state.and_then(|state| match &state["handle"] {
+                Value::Null | Value::Bool(_) => None,
+                handle if handle.get("error").is_some() => None,
+                handle if handle["creation_state"] == "not_started" => None,
+                handle => Some(handle.clone()),
+            });
             let cleanup_status = if let Some(handle) = saved_handle.as_ref() {
                 ledger.record_instance_orphan(episode_id, attempt_id, Some(handle), now)?;
                 "pending"
-            } else {
+            } else if not_started {
                 "completed"
+            } else {
+                ledger.record_instance_orphan(episode_id, attempt_id, None, now)?;
+                "pending"
             };
             ledger.save_instance_state(
                 episode_id,

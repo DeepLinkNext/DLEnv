@@ -49,9 +49,19 @@ pub struct PlacementSettings {
     /// shadow gate no longer blocks placement; it is an alerting projection.
     #[serde(default = "default_true")]
     pub resource_shadow: bool,
+    #[serde(default)]
+    pub pressure_pause: bool,
+    /// Fraction of registered `resource_capacity` held back for cold/provisional
+    /// admissions while `resource_estimate` is on. Trusted / request_spec
+    /// admissions omit this exploration discount; node guards still apply.
+    #[serde(default = "default_exploration_reserve_ratio")]
+    pub exploration_reserve_ratio: f64,
 }
 fn default_true() -> bool {
     true
+}
+fn default_exploration_reserve_ratio() -> f64 {
+    0.15
 }
 fn default_schedule_retry_interval() -> u64 {
     500
@@ -63,6 +73,8 @@ impl Default for PlacementSettings {
             schedule_retry_interval_ms: 500,
             resource_estimate: true,
             resource_shadow: true,
+            pressure_pause: false,
+            exploration_reserve_ratio: 0.15,
         }
     }
 }
@@ -99,7 +111,10 @@ impl DeploymentSettings {
         }
         if let Some(rest) = &self.rest {
             if rest.listen == self.listen
-                || self.metrics.as_ref().is_some_and(|m| m.listen == rest.listen)
+                || self
+                    .metrics
+                    .as_ref()
+                    .is_some_and(|m| m.listen == rest.listen)
             {
                 return Err("rest.listen must be a separate listener".into());
             }
@@ -114,11 +129,6 @@ impl DeploymentSettings {
             if let Some(map) = &rest.instance_image_map
                 && map.enabled
             {
-                if map.match_prefixes.is_empty() {
-                    return Err(
-                        "rest.instance_image_map.enabled requires non-empty match_prefixes".into(),
-                    );
-                }
                 let on_miss = map.on_miss.as_deref().unwrap_or("reject");
                 if crate::domain::instance_image_map::OnMiss::parse(on_miss).is_none() {
                     return Err(
@@ -146,8 +156,17 @@ impl DeploymentSettings {
         if self.scheduler.schedule_retry_interval_ms == 0 {
             return Err("scheduler.schedule_retry_interval_ms must be positive".into());
         }
+        if self.scheduler.pressure_pause && !self.scheduler.resource_estimate {
+            return Err("scheduler.pressure_pause requires resource_estimate".into());
+        }
         if self.scheduler.resource_estimate && !self.scheduler.resource_shadow {
             return Err("scheduler.resource_estimate requires scheduler.resource_shadow so estimate observations continue".into());
+        }
+        if !(self.scheduler.exploration_reserve_ratio.is_finite()
+            && self.scheduler.exploration_reserve_ratio >= 0.0
+            && self.scheduler.exploration_reserve_ratio < 1.0)
+        {
+            return Err("scheduler.exploration_reserve_ratio must be in [0, 1)".into());
         }
         crate::domain::model_service::ModelServiceCatalog::new(self.model_services.clone())
             .map_err(|error| error.code.to_owned())?;
@@ -187,17 +206,18 @@ pub struct RestSettings {
     pub instance_image_map: Option<InstanceImageMapSettings>,
 }
 
-/// Recognize structured external SWE Verified image names and resolve them
-/// via Hub DatasetImage (`registry_image@sha256`), or rewrite to the official
-/// image name when `on_miss` is `official`. See `domain::instance_image_map`.
+/// Recognize inbound `name:tag` image refs and resolve them via Hub
+/// DatasetImage (`registry_image@sha256`), or rewrite SWE dialect refs to the
+/// official image name when `on_miss` is `official`. See
+/// `domain::instance_image_map`.
 #[derive(Clone, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstanceImageMapSettings {
     #[serde(default)]
     pub enabled: bool,
-    /// Only refs starting with one of these prefixes are candidates; the tag
-    /// must still match `tag_pattern`. Empty prefixes mean tag-only matching
-    /// (still restricted to the SWE dialect tag).
+    /// Retained for deployment YAML compatibility. Recognition no longer
+    /// gates on these prefixes: any parseable `name:tag` may Hub-resolve;
+    /// Hub hit rewrites, Hub miss for non-SWE refs passes through.
     #[serde(default)]
     pub match_prefixes: Vec<String>,
     #[serde(default)]
@@ -327,6 +347,13 @@ mod tests {
         let defaults: DeploymentSettings = serde_yaml::from_str(YAML).unwrap();
         assert!(defaults.scheduler.resource_estimate);
         assert!(defaults.scheduler.resource_shadow);
+        assert_eq!(defaults.scheduler.exploration_reserve_ratio, 0.15);
+        let bad_ratio = serde_yaml::from_str::<DeploymentSettings>(&YAML.replace(
+            "schedule_retry_interval_ms: 250",
+            "schedule_retry_interval_ms: 250\n  exploration_reserve_ratio: 1.0",
+        ))
+        .unwrap();
+        assert!(bad_ratio.validate_unified().is_err());
     }
 
     #[test]

@@ -9,14 +9,14 @@
     },
     "dataset_package": {
       "id": "datasets/swe-verified",
-      "version": "1.0.1",
-      "digest": "sha256:26a0ebb7cb5fc83df2b633287fa9c043a464fd18f2e9c0269faffed1bd55ab6c"
+      "version": "1.0.19",
+      "digest": "sha256:f4311a1c2c7b40932da094f5b152e1633a218c2818b5add59487df9904d98875"
     },
     "files": [
       {
         "uri": "fixture.json",
-        "digest": "sha256:96a5f2c43c72dbee0072409a94cca2cb597016f6b5d4a60daa9e5a83c63d9b40",
-        "size_bytes": 814,
+        "digest": "sha256:1d30a8124baf1aae421c5bc414463ae066839bf2971d91b030e626430793944e",
+        "size_bytes": 1297,
         "media_type": "application/json"
       }
     ],
@@ -24,7 +24,7 @@
     "artifacts": [],
     "execution_index": {
       "uri": "fixture.json",
-      "digest": "sha256:de6c44af54ba864e1a36e0f599f55078834663456eac0a496f913b201c7493f4",
+      "digest": "sha256:fc0a8f52afe3faff69d31af970758b86d9dd090e8d2dd89b4363e0ddbe8754d0",
       "size_bytes": 344,
       "media_type": "application/json"
     }
@@ -33,11 +33,11 @@
     "samples": [
       {
         "sample_id": "demo-swe_verified",
-        "task_digest": "sha256:96a5f2c43c72dbee0072409a94cca2cb597016f6b5d4a60daa9e5a83c63d9b40",
-        "private_digest": "sha256:a79606e549aae9d5cde225f455d1ddf5b22a913619f254d7ab961caf69b6094d",
+        "task_digest": "sha256:19aa056bf40617e9b0283782b1e2b29b251fd526ed9e81362d768947030dd46a",
         "runtime": {
           "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-        }
+        },
+        "private_digest": "sha256:78321d638cbcd4ac425567fc59943813220f7a568754aa335f8de5bd1ff15cdb"
       }
     ]
   }

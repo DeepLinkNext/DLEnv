@@ -3,9 +3,13 @@
 //! Opens, executes, transfers files, and closes containers on the Worker host.
 //! Does not call an external env-gateway control plane.
 
+use crate::backends::{Engine, HostIsolation, LinuxBackend};
+use crate::ports::Backend;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use uenv_contracts::{ControlError, Result};
 
@@ -16,20 +20,57 @@ use crate::env_gateway::{
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LocalDockerConfig {
     pub executable: PathBuf,
     pub socket: PathBuf,
+    pub isolation: HostIsolation,
+    pub session_directory: PathBuf,
 }
 
-#[derive(Clone)]
 pub struct LocalDockerClient {
     config: LocalDockerConfig,
+    plan: Value,
+    backend: Mutex<Option<LinuxBackend>>,
+    cancelled: AtomicBool,
+    started: Instant,
 }
 
 impl LocalDockerClient {
-    pub fn new(config: LocalDockerConfig) -> Self {
-        Self { config }
+    pub fn new(config: LocalDockerConfig, plan: Value) -> Self {
+        Self {
+            config,
+            plan,
+            backend: Mutex::new(None),
+            cancelled: AtomicBool::new(false),
+            started: Instant::now(),
+        }
+    }
+
+    fn engine(&self) -> Engine {
+        Engine::Docker {
+            executable: self.config.executable.clone(),
+            socket: self.config.socket.clone(),
+            isolation: self.config.isolation.clone(),
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.cancelled.load(Ordering::SeqCst) {
+            Err(ControlError::new("EPISODE_CANCELLED"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Save this deterministic identity in the Worker ledger before calling open.
+    pub fn pending_handle(&self) -> Result<InstanceHandle> {
+        let name = LinuxBackend::instance_name(&self.config.session_directory, &self.plan)?;
+        Ok(InstanceHandle {
+            env_id: name.clone(),
+            url: format!("docker://{name}"),
+            container_id: Some(name),
+        })
     }
 
     pub fn open(&self, spec: &Value, wait_timeout: Duration) -> Result<InstanceHandle> {
@@ -37,134 +78,95 @@ impl LocalDockerClient {
             .get("image")
             .or_else(|| spec.get("env"))
             .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
+            .filter(|v| !v.is_empty())
             .ok_or_else(|| ControlError::new("LOCAL_INSTANCE_IMAGE_MISSING"))?;
-        let env_id = unique_env_id();
-        let name = format!("uenv-inst-{env_id}");
+        if image.starts_with('-') || image.bytes().any(|byte| byte.is_ascii_whitespace()) {
+            return Err(ControlError::new("INVALID_IMAGE_REFERENCE"));
+        }
+        let internet_access = match spec.get("network_policy").and_then(Value::as_str) {
+            None | Some("restricted") => false,
+            Some("internet") => true,
+            _ => return Err(ControlError::new("LOCAL_INSTANCE_NETWORK_UNSUPPORTED")),
+        };
+        let handle = self.pending_handle()?;
+        let mut backend = self
+            .backend
+            .lock()
+            .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
+        self.check()?;
+        *backend = Some(LinuxBackend::for_attempt(
+            self.engine(),
+            &self.config.session_directory,
+            &self.plan,
+        )?);
         let started = Instant::now();
-        let remaining = || remaining_ms(started, wait_timeout);
-
+        let remaining = || {
+            self.check()?;
+            remaining_ms(started, wait_timeout)
+        };
         self.ensure_image(image, remaining()?)?;
-
-        let mut create = self.docker_command();
-        create.args([
-            "create",
-            "--name",
-            &name,
-            "--label",
-            "uenv.local_instance=1",
-            "--label",
-            &format!("uenv.env_id={env_id}"),
-        ]);
-        apply_resources(&mut create, spec.get("resources"))?;
-        apply_network(&mut create, spec.get("network_policy").and_then(Value::as_str))?;
-        // Keep the container alive for interactive exec / file ops.
-        create.args([image, "sleep", "infinity"]);
-        let create_out = run_command(&mut create, remaining()?, "LOCAL_INSTANCE_START_FAILED")?;
-        let container_id = String::from_utf8_lossy(&create_out.stdout)
-            .trim()
-            .to_owned();
-        if container_id.is_empty() {
-            return Err(ControlError::new("LOCAL_INSTANCE_START_FAILED"));
-        }
-
-        let start_result = run_command(
-            self.docker_command().args(["start", &container_id]),
+        backend.as_mut().unwrap().open_instance(
+            &spec["resources"],
+            image,
+            internet_access,
             remaining()?,
-            "LOCAL_INSTANCE_START_FAILED",
-        );
-        if let Err(error) = start_result {
-            let _ = self.force_remove(&container_id);
-            return Err(error);
-        }
-
-        match self.wait_ready(&container_id, remaining()?) {
-            Ok(()) => Ok(InstanceHandle {
-                env_id,
-                url: format!("docker://{container_id}"),
-                container_id: Some(container_id),
-            }),
-            Err(error) => {
-                let _ = self.force_remove(&container_id);
-                Err(error)
-            }
-        }
+            || self.check(),
+        )?;
+        self.check()?;
+        Ok(handle)
     }
 
     fn ensure_image(&self, image: &str, timeout_ms: u64) -> Result<()> {
-        // Digest-pinned refs reuse the shared immutable preparation path on
-        // Linux Workers. Floating tags keep the lightweight instance-only pull.
-        #[cfg(target_os = "linux")]
-        if image.contains("@sha256:") {
-            let engine = crate::backends::Engine::Docker {
-                executable: self.config.executable.clone(),
-                socket: self.config.socket.clone(),
-                // Isolation is unused by image pull; placeholders satisfy Engine.
-                isolation: crate::backends::HostIsolation {
-                    bubblewrap: PathBuf::from("/bin/true"),
-                    cgroup_parent: PathBuf::from("/sys/fs/cgroup"),
-                },
-            };
-            let started = Instant::now();
-            let remaining = || -> Result<u64> {
-                let used = started.elapsed().as_millis() as u64;
-                if used >= timeout_ms {
-                    return Err(ControlError::new("LOCAL_INSTANCE_IMAGE_PULL_FAILED"));
-                }
-                Ok((timeout_ms - used).max(1))
-            };
-            crate::images::prepare(&engine, image, None, remaining)
-                .map_err(|_| ControlError::new("LOCAL_INSTANCE_IMAGE_PULL_FAILED"))?;
-            return Ok(());
-        }
-        let inspect = run_command_allow_failure(
-            self.docker_command()
-                .args(["image", "inspect", "--format", "{{.Id}}", image]),
-            timeout_ms.min(30_000),
-        )?;
-        if inspect.exit_code == 0 && !inspect.stdout.is_empty() {
-            return Ok(());
-        }
-        run_command(
-            self.docker_command().args(["pull", image]),
-            timeout_ms,
-            "LOCAL_INSTANCE_IMAGE_PULL_FAILED",
-        )?;
-        Ok(())
-    }
-
-    fn wait_ready(&self, container_id: &str, timeout_ms: u64) -> Result<()> {
         let started = Instant::now();
-        loop {
-            let remaining = timeout_ms
-                .saturating_sub(started.elapsed().as_millis() as u64)
-                .max(1);
-            let probe = run_command_allow_failure(
-                self.docker_command()
-                    .args(["exec", container_id, "/bin/true"]),
-                remaining.min(5_000),
-            )?;
-            if probe.exit_code == 0 {
-                return Ok(());
-            }
-            let running = run_command_allow_failure(
-                self.docker_command().args([
-                    "inspect",
-                    "--format",
-                    "{{.State.Running}}",
-                    container_id,
-                ]),
-                remaining.min(5_000),
-            )?;
-            let is_running = String::from_utf8_lossy(&running.stdout).trim() == "true";
-            if !is_running {
-                return Err(ControlError::new("LOCAL_INSTANCE_START_FAILED"));
-            }
-            if started.elapsed().as_millis() as u64 >= timeout_ms {
-                return Err(ControlError::new("LOCAL_INSTANCE_READY_TIMEOUT"));
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        let remaining = || {
+            self.check()?;
+            remaining_ms(started, Duration::from_millis(timeout_ms))
+        };
+        if image.contains("@sha256:") {
+            crate::images::prepare(&self.engine(), image, None, remaining)?;
+            return Ok(());
         }
+        // The interactive API accepts tags. Resolve them through the configured
+        // engine; neither connection failure nor permission failure means absent.
+        let execute = |cmd: &mut Command| {
+            crate::process::run_checked(cmd, remaining()?, OUTPUT_LIMIT, || self.check())
+        };
+        let inspect = execute(self.docker_command().args([
+            "image",
+            "inspect",
+            "--format",
+            "{{.Os}}/{{.Architecture}}",
+            image,
+        ]))?;
+        if inspect.exit_code == 0 {
+            return crate::backends::validate_image_platform(
+                &inspect.stdout,
+                std::env::consts::ARCH,
+            );
+        }
+        if execute(self.docker_command().arg("info"))?.exit_code != 0 {
+            return Err(ControlError::new("IMAGE_INSPECTION_FAILED"));
+        }
+        if execute(
+            self.docker_command()
+                .args(["image", "pull", "--quiet", image]),
+        )?
+        .exit_code
+            != 0
+        {
+            return Err(ControlError::new("LOCAL_INSTANCE_IMAGE_PULL_FAILED"));
+        }
+        let inspected = execute(self.docker_command().args([
+            "image",
+            "inspect",
+            "--format",
+            "{{.Os}}/{{.Architecture}}",
+            image,
+        ]))?;
+        if inspected.exit_code != 0 {
+            return Err(ControlError::new("LOCAL_INSTANCE_IMAGE_PULL_FAILED"));
+        }
+        crate::backends::validate_image_platform(&inspected.stdout, std::env::consts::ARCH)
     }
 
     fn container_id<'a>(&self, handle: &'a InstanceHandle) -> Result<&'a str> {
@@ -178,30 +180,32 @@ impl LocalDockerClient {
             .ok_or_else(|| ControlError::new("LOCAL_INSTANCE_HANDLE_INVALID"))
     }
 
-    fn force_remove(&self, container_id: &str) -> Result<()> {
-        run_command(
-            self.docker_command()
-                .args(["rm", "-f", container_id]),
-            60_000,
-            "LOCAL_INSTANCE_DELETE_FAILED",
-        )?;
-        Ok(())
+    fn docker_command(&self) -> Command {
+        // Engine owns credentials and endpoint selection for every local entry.
+        self.engine()
+            .command()
+            .expect("LocalDockerClient always uses Docker")
     }
 
-    fn docker_command(&self) -> Command {
-        let mut cmd = Command::new(&self.config.executable);
-        cmd.env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .arg("--host")
-            .arg(format!("unix://{}", self.config.socket.display()));
-        if let Some(value) = std::env::var_os("DOCKER_CONFIG") {
-            cmd.env("DOCKER_CONFIG", value);
-        }
-        cmd
+    fn instance_command(&self) -> Result<Command> {
+        let command = self.docker_command();
+        let backend = self
+            .backend
+            .lock()
+            .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
+        let backend = backend
+            .as_ref()
+            .ok_or_else(|| ControlError::new("LOCAL_INSTANCE_NOT_ATTACHED"))?;
+        let argv = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        backend.managed_command(&argv)
     }
 
     fn docker_exec_base(&self, container_id: &str, operation: &Value) -> Result<Command> {
-        let mut cmd = self.docker_command();
+        self.check()?;
+        let mut cmd = self.instance_command()?;
         cmd.arg("exec");
         if let Some(cwd) = operation.get("cwd").and_then(Value::as_str) {
             cmd.args(["-w", cwd]);
@@ -228,7 +232,8 @@ impl LocalDockerClient {
         let mut cmd = self.docker_exec_base(container_id, operation)?;
         cmd.args(["/bin/sh", "-lc", &launcher]);
         // Launch itself must finish quickly; keep a bounded probe window.
-        let output = run_command_allow_failure(&mut cmd, 30_000)?;
+        let output = run_command_allow_failure(&mut cmd, 30_000, || self.check())
+            .map_err(exec_transport_error)?;
         if output.exit_code != 0 {
             return Err(ControlError::new("LOCAL_INSTANCE_DETACH_FAILED"));
         }
@@ -258,10 +263,12 @@ impl LocalDockerClient {
 
 impl InstanceSessionBackend for LocalDockerClient {
     fn health(&self, handle: &InstanceHandle) -> Result<Value> {
+        self.check()?;
         let id = self.container_id(handle)?;
         let output = run_command_allow_failure(
-            self.docker_command().args(["exec", id, "/bin/true"]),
+            self.instance_command()?.args(["exec", id, "/bin/true"]),
             10_000,
+            || self.check(),
         )?;
         Ok(json!({"ok": output.exit_code == 0}))
     }
@@ -274,7 +281,8 @@ impl InstanceSessionBackend for LocalDockerClient {
         let (argv, timeout_ms) = exec_argv(operation)?;
         let mut cmd = self.docker_exec_base(id, operation)?;
         cmd.args(&argv);
-        let output = run_command_allow_failure(&mut cmd, timeout_ms)?;
+        let output = run_command_allow_failure(&mut cmd, timeout_ms, || self.check())
+            .map_err(exec_transport_error)?;
         let stdout = truncate_lossy(&output.stdout);
         let stderr = truncate_lossy(&output.stderr);
         Ok(normalize_exec_response(json!({
@@ -286,121 +294,110 @@ impl InstanceSessionBackend for LocalDockerClient {
     }
 
     fn upload(&self, handle: &InstanceHandle, target_path: &str, content: &[u8]) -> Result<Value> {
+        self.check()?;
         if content.len() > MAX_BODY {
             return Err(ControlError::new("RESOURCE_EXHAUSTED"));
         }
         validate_absolute_path(target_path)?;
         let id = self.container_id(handle)?;
-        let temp = tempfile_path("uenv-upload")?;
-        std::fs::write(&temp, content)
-            .map_err(|_| ControlError::new("LOCAL_INSTANCE_UPLOAD_FAILED"))?;
-        let result = run_command(
-            self.docker_command().args([
-                "cp",
-                &temp.display().to_string(),
-                &format!("{id}:{target_path}"),
+        let output = crate::process::run_with_input(
+            self.instance_command()?.args([
+                "exec",
+                "-i",
+                id,
+                "/bin/sh",
+                "-c",
+                "cat > \"$1\"",
+                "uenv-upload",
+                target_path,
             ]),
+            content,
             60_000,
-            "LOCAL_INSTANCE_UPLOAD_FAILED",
-        );
-        let _ = std::fs::remove_file(&temp);
-        result?;
-        Ok(json!({"ok": true, "target_path": target_path}))
+            OUTPUT_LIMIT,
+            || self.check(),
+        )
+        .map_err(command_transport_error)
+        .map_err(exec_transport_error)?;
+        if output.exit_code != 0 {
+            return Err(ControlError::new("LOCAL_INSTANCE_UPLOAD_FAILED"));
+        }
+        Ok(json!({"ok":true,"target_path":target_path}))
     }
 
     fn download(&self, handle: &InstanceHandle, source_path: &str) -> Result<Vec<u8>> {
+        self.check()?;
         validate_absolute_path(source_path)?;
         let id = self.container_id(handle)?;
-        let temp = tempfile_path("uenv-download")?;
-        let result = run_command(
-            self.docker_command().args([
-                "cp",
-                &format!("{id}:{source_path}"),
-                &temp.display().to_string(),
-            ]),
+        let output = run_command(
+            self.instance_command()?
+                .args(["exec", id, "cat", "--", source_path]),
             60_000,
             "LOCAL_INSTANCE_DOWNLOAD_FAILED",
-        );
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp);
-            return result.map(|_| Vec::new());
-        }
-        let bytes =
-            std::fs::read(&temp).map_err(|_| ControlError::new("LOCAL_INSTANCE_DOWNLOAD_FAILED"))?;
-        let _ = std::fs::remove_file(&temp);
-        if bytes.len() > MAX_BODY {
-            return Err(ControlError::new("RESOURCE_EXHAUSTED"));
-        }
-        Ok(bytes)
+            || self.check(),
+        )
+        .map_err(exec_transport_error)?;
+        Ok(output.stdout)
     }
 
     fn download_dir(&self, handle: &InstanceHandle, source_path: &str) -> Result<Vec<u8>> {
+        self.check()?;
         validate_absolute_path(source_path)?;
         let id = self.container_id(handle)?;
         // Produce a tar stream of the directory via docker exec.
-        let mut cmd = self.docker_command();
+        let mut cmd = self.instance_command()?;
         cmd.args(["exec", id, "tar", "-C", source_path, "-cf", "-", "."]);
-        let output = run_command(&mut cmd, 120_000, "LOCAL_INSTANCE_DOWNLOAD_DIR_FAILED")?;
+        let output = run_command(
+            &mut cmd,
+            120_000,
+            "LOCAL_INSTANCE_DOWNLOAD_DIR_FAILED",
+            || self.check(),
+        )
+        .map_err(exec_transport_error)?;
         if output.stdout.len() > MAX_BODY {
             return Err(ControlError::new("RESOURCE_EXHAUSTED"));
         }
         Ok(output.stdout)
     }
 
-    fn close(&self, handle: &InstanceHandle, attempts: usize) -> Result<()> {
-        let id = self.container_id(handle)?.to_owned();
-        let mut last_error = None;
-        for _ in 0..attempts.max(1) {
-            match self.force_remove(&id) {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    // Already gone is success for idempotent close.
-                    let inspect = run_command_allow_failure(
-                        self.docker_command()
-                            .args(["inspect", "--format", "{{.Id}}", &id]),
-                        10_000,
-                    );
-                    if inspect
-                        .as_ref()
-                        .is_ok_and(|out| out.exit_code != 0 || out.stdout.is_empty())
-                    {
-                        return Ok(());
-                    }
-                    last_error = Some(error);
-                    std::thread::sleep(Duration::from_millis(100));
-                }
+    fn request_cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    fn close(&self, handle: &InstanceHandle, _attempts: usize) -> Result<()> {
+        // Direct recovery callers also revoke preparation before waiting.
+        self.request_cancel();
+        let expected = self.pending_handle()?;
+        if handle.env_id != expected.env_id || handle.container_id != expected.container_id {
+            // Compatibility cleanup for pre-owner instances. The durable legacy
+            // immutable handle and Docker env_id label must still match. No new
+            // sessions use this path; remove it after those handles are drained.
+            let id = self.container_id(handle)?;
+            if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ControlError::new("LOCAL_INSTANCE_HANDLE_INVALID"));
             }
+            self.engine()
+                .remove_owned_container(id, "uenv.env_id", &handle.env_id, 60_000)?;
+            return Ok(());
         }
-        Err(last_error.unwrap_or_else(|| ControlError::new("LOCAL_INSTANCE_DELETE_FAILED")))
-    }
-}
-
-fn apply_resources(cmd: &mut Command, resources: Option<&Value>) -> Result<()> {
-    let Some(resources) = resources.and_then(Value::as_object) else {
-        return Ok(());
-    };
-    if let Some(memory_bytes) = resources.get("memory_bytes").and_then(Value::as_u64) {
-        cmd.args(["--memory", &memory_bytes.to_string()]);
-    }
-    if let Some(cpu_cores) = resources.get("cpu_cores").and_then(Value::as_f64) {
-        cmd.args(["--cpus", &format!("{cpu_cores}")]);
-    } else if let Some(cpu_cores) = resources.get("cpu_cores").and_then(Value::as_u64) {
-        cmd.args(["--cpus", &cpu_cores.to_string()]);
-    }
-    if let Some(pids) = resources.get("process_limit").and_then(Value::as_u64) {
-        cmd.args(["--pids-limit", &pids.to_string()]);
-    }
-    Ok(())
-}
-
-fn apply_network(cmd: &mut Command, policy: Option<&str>) -> Result<()> {
-    match policy {
-        None | Some("restricted") => {
-            cmd.args(["--network", "none"]);
-            Ok(())
+        let mut backend = self
+            .backend
+            .lock()
+            .map_err(|_| ControlError::new("INSTANCE_LOCK_POISONED"))?;
+        match backend.as_mut() {
+            Some(backend) => backend.close(),
+            None => LinuxBackend::recover_attempt(
+                self.engine(),
+                &self.config.session_directory,
+                &self.plan,
+            ),
         }
-        Some("internet") => Ok(()),
-        Some(_) => Err(ControlError::new("LOCAL_INSTANCE_NETWORK_UNSUPPORTED")),
+    }
+
+    fn resource_sample(&self, _handle: &InstanceHandle) -> Option<Value> {
+        let backend = self.backend.lock().ok()?;
+        let mut sample = backend.as_ref()?.resource_sample()?;
+        sample["duration_ms"] = json!((self.started.elapsed().as_millis() as u64).max(1));
+        Some(sample)
     }
 }
 
@@ -466,15 +463,6 @@ fn validate_absolute_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn unique_env_id() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{nanos:x}")
-}
-
 fn remaining_ms(started: Instant, budget: Duration) -> Result<u64> {
     let elapsed = started.elapsed();
     if elapsed >= budget {
@@ -483,69 +471,49 @@ fn remaining_ms(started: Instant, budget: Duration) -> Result<u64> {
     Ok((budget - elapsed).as_millis() as u64).map(|v| v.max(1))
 }
 
-fn tempfile_path(prefix: &str) -> Result<PathBuf> {
-    let dir = std::env::temp_dir();
-    let name = format!("{prefix}-{}", unique_env_id());
-    Ok(dir.join(name))
+type Output = crate::process::CommandOutput;
+
+fn exec_transport_error(error: ControlError) -> ControlError {
+    match error.code.as_str() {
+        // Docker's CLI cannot revoke the remote exec. Worker must finish and
+        // clean this instance before releasing its reservation.
+        "LOCAL_INSTANCE_COMMAND_TIMEOUT" => ControlError::new("LOCAL_INSTANCE_EXEC_TIMEOUT"),
+        "RESOURCE_EXHAUSTED" => ControlError::new("LOCAL_INSTANCE_EXEC_OUTPUT_LIMIT"),
+        "PROCESS_PIPE_FAILED" | "PROCESS_WAIT_FAILED" => {
+            ControlError::new("LOCAL_INSTANCE_EXEC_UNKNOWN")
+        }
+        _ => error,
+    }
 }
 
-struct Output {
-    exit_code: i32,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-fn run_command(cmd: &mut Command, timeout_ms: u64, fail_code: &str) -> Result<Output> {
-    let output = run_command_allow_failure(cmd, timeout_ms)?;
+fn run_command(
+    cmd: &mut Command,
+    timeout_ms: u64,
+    fail_code: &str,
+    check: impl Fn() -> Result<()>,
+) -> Result<Output> {
+    let output = run_command_allow_failure(cmd, timeout_ms, check)?;
     if output.exit_code != 0 {
         return Err(ControlError::new(fail_code));
     }
     Ok(output)
 }
 
-fn run_command_allow_failure(cmd: &mut Command, timeout_ms: u64) -> Result<Output> {
-    if timeout_ms == 0 {
-        return Err(ControlError::new("INVALID_PROCESS_LIMIT"));
+fn command_transport_error(error: ControlError) -> ControlError {
+    match error.code.as_str() {
+        "PROCESS_TIMEOUT" => ControlError::new("LOCAL_INSTANCE_COMMAND_TIMEOUT"),
+        "PROCESS_OUTPUT_LIMIT" => ControlError::new("RESOURCE_EXHAUSTED"),
+        _ => error,
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| ControlError::new("LOCAL_INSTANCE_DOCKER_SPAWN_FAILED"))?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut stdout = Vec::new();
-                let mut stderr = Vec::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = std::io::Read::read_to_end(&mut out, &mut stdout);
-                }
-                if let Some(mut err) = child.stderr.take() {
-                    let _ = std::io::Read::read_to_end(&mut err, &mut stderr);
-                }
-                if stdout.len() > OUTPUT_LIMIT {
-                    stdout.truncate(OUTPUT_LIMIT);
-                }
-                if stderr.len() > OUTPUT_LIMIT {
-                    stderr.truncate(OUTPUT_LIMIT);
-                }
-                return Ok(Output {
-                    exit_code: status.code().unwrap_or(1),
-                    stdout,
-                    stderr,
-                });
-            }
-            Ok(None) if started.elapsed().as_millis() as u64 >= timeout_ms => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ControlError::new("LOCAL_INSTANCE_COMMAND_TIMEOUT"));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => return Err(ControlError::new("LOCAL_INSTANCE_DOCKER_WAIT_FAILED")),
-        }
-    }
+}
+
+fn run_command_allow_failure(
+    cmd: &mut Command,
+    timeout_ms: u64,
+    check: impl Fn() -> Result<()>,
+) -> Result<Output> {
+    crate::process::run_checked(cmd, timeout_ms, OUTPUT_LIMIT, check)
+        .map_err(command_transport_error)
 }
 
 fn truncate_lossy(bytes: &[u8]) -> String {
@@ -560,6 +528,162 @@ fn truncate_lossy(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn large_stdout_and_stderr_are_drained_while_command_runs() {
+        let output = run_command_allow_failure(
+            Command::new("/bin/sh").args([
+                "-c",
+                "head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2",
+            ]),
+            3000,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout.len(), 262144);
+        assert_eq!(output.stderr.len(), 262144);
+    }
+
+    #[test]
+    fn output_limit_is_an_error_instead_of_a_truncated_archive() {
+        let error = run_command_allow_failure(
+            Command::new("/bin/sh").args(["-c", "head -c 3000000 /dev/zero"]),
+            3000,
+            || Ok(()),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "RESOURCE_EXHAUSTED");
+    }
+
+    #[test]
+    fn upload_input_and_output_are_serviced_together() {
+        let bytes = vec![b'x'; 262144];
+        let output = crate::process::run_with_input(
+            &mut Command::new("/bin/cat"),
+            &bytes,
+            3000,
+            OUTPUT_LIMIT,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(output.stdout, bytes);
+    }
+
+    #[test]
+    fn cancellation_interrupts_both_command_wait_and_blocked_upload() {
+        for upload in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let client = fake_client(root.path(), "exit 0");
+            let started = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let running = scope.spawn(|| {
+                    let mut command = Command::new("/bin/sh");
+                    command.args(["-c", "sleep 30"]);
+                    let check = || {
+                        started.store(true, Ordering::SeqCst);
+                        client.check()
+                    };
+                    if upload {
+                        crate::process::run_with_input(
+                            &mut command,
+                            &vec![b'x'; MAX_BODY],
+                            60_000,
+                            OUTPUT_LIMIT,
+                            check,
+                        )
+                    } else {
+                        run_command_allow_failure(&mut command, 60_000, check)
+                    }
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !started.load(Ordering::SeqCst) {
+                    assert!(Instant::now() < deadline, "command never started");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // Let the child enter its wait / fill the stdin pipe.
+                std::thread::sleep(Duration::from_millis(50));
+                let cancelled = Instant::now();
+                client.request_cancel();
+                assert_eq!(
+                    running.join().unwrap().unwrap_err().code,
+                    "EPISODE_CANCELLED"
+                );
+                assert!(cancelled.elapsed() < Duration::from_secs(2));
+            });
+        }
+    }
+
+    fn fake_client(root: &std::path::Path, script: &str) -> LocalDockerClient {
+        let executable = root.join("docker");
+        std::fs::write(&executable, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        LocalDockerClient::new(
+            LocalDockerConfig {
+                executable,
+                socket: root.join("docker.sock"),
+                isolation: HostIsolation {
+                    bubblewrap: root.join("bwrap"),
+                    cgroup_parent: root.to_owned(),
+                },
+                session_directory: root.to_owned(),
+            },
+            json!({"plan_digest":"sha256:test","episode_id":"episode","attempt_id":1}),
+        )
+    }
+
+    #[test]
+    fn engine_unavailable_does_not_confirm_legacy_instance_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let client = fake_client(root.path(), "echo daemon-unavailable >&2; exit 1");
+        let handle = InstanceHandle {
+            env_id: "legacy".into(),
+            url: String::new(),
+            container_id: Some("a".repeat(64)),
+        };
+        assert!(client.close(&handle, 1).is_err());
+    }
+
+    #[test]
+    fn positive_empty_engine_listing_confirms_absence() {
+        let root = tempfile::tempdir().unwrap();
+        let client = fake_client(root.path(), "exit 0");
+        let handle = InstanceHandle {
+            env_id: "legacy".into(),
+            url: String::new(),
+            container_id: Some("a".repeat(64)),
+        };
+        client.close(&handle, 1).unwrap();
+    }
+
+    #[test]
+    fn foreign_legacy_label_is_never_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let id = "a".repeat(64);
+        let client = fake_client(
+            root.path(),
+            &format!(
+                r#"
+case "$*" in
+  *"container ls"*) echo {id} ;;
+  *"container inspect"*) printf '%s\n' '{{"uenv.env_id":"foreign"}}' ;;
+  *) exit 90 ;;
+esac
+"#
+            ),
+        );
+        let handle = InstanceHandle {
+            env_id: "legacy".into(),
+            url: String::new(),
+            container_id: Some(id),
+        };
+        assert_eq!(
+            client.close(&handle, 1).unwrap_err().code,
+            "CONTAINER_OWNER_MISMATCH"
+        );
+    }
 
     #[test]
     fn exec_argv_accepts_command_and_argv() {
@@ -581,17 +705,6 @@ mod tests {
             exec_command_string(&json!({"argv": ["/bin/sleep", "60"]})).unwrap(),
             "/bin/sleep 60"
         );
-    }
-
-    #[test]
-    fn network_policy_defaults_to_none() {
-        let mut cmd = Command::new("echo");
-        apply_network(&mut cmd, Some("restricted")).unwrap();
-        let args: Vec<_> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(args.windows(2).any(|w| w == ["--network", "none"]));
     }
 
     #[test]

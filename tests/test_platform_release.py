@@ -20,6 +20,87 @@ from deploy.installer.release_files import verify_checksums, write_checksums
 from deploy.installer.release import release_directory, platform_wheels, main as install
 
 
+class OptionalRolePublicationTests(unittest.TestCase):
+    """Real offline pip/venv isolation; publication itself is a small test double."""
+
+    def setUp(self):
+        from tests.test_prepare_runtime_dependencies import write_test_wheel
+        self.wheel = write_test_wheel
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = self.root / "source"
+        self.package = self.source / "packages/agents/openhands"
+        self.package.mkdir(parents=True)
+        self.stage = self.root / "stage"
+        self.platform = self.stage / "wheels"
+        self.role = self.stage / "role-wheels"
+        self.platform.mkdir(parents=True)
+        self.role.mkdir()
+        self.output = self.stage / "defaults/optional/openhands"
+        self.wheel(self.platform, "setuptools", {"setuptools/__init__.py": "VERSION='82.0.1'\n"}, version="82.0.1")
+        self.wheel(self.platform, "grpcio", {"grpc.py": "VERSION='platform'\n"}, version="1.83.0")
+        self.role_grpc = self.wheel(self.role, "grpcio", {"grpc.py": "VERSION='role'\n"}, version="1.67.1")
+        self.wheel(self.role, "uenv-worker-python", {"uenv/worker/__init__.py": "VERSION='worker'\n"},
+                   ["uenv-sdk==0.1.6"], version="0.1.1")
+        self.wheel(self.role, "uenv-agent-openhands", {"uenv_openhands_agent/__init__.py": "VERSION='agent'\n"},
+                   ["grpcio==1.67.1", "uenv-sdk==0.1.6"], version="1.0.11")
+        self.wheel(self.role, "uenv-sdk", {
+            "uenv/__init__.py": "", "uenv/sdk/__init__.py": "",
+            "uenv/sdk/package_release.py": '''import json,sys
+from pathlib import Path
+def build_release(source, output):
+ import grpc,setuptools,uenv.worker,uenv_openhands_agent
+ if (Path(source)/'fail').exists():raise RuntimeError('component inspection failed')
+ output=Path(output);output.mkdir(parents=True)
+ (output/'receipt.json').write_text(json.dumps({'grpc':grpc.VERSION,'setuptools':setuptools.VERSION,
+  'worker':uenv.worker.VERSION,'agent':uenv_openhands_agent.VERSION,'prefix':sys.prefix,'source':source}))
+''',
+        }, ['setuptools>=82,<83; extra == "build"'], version="0.1.6", extras=("build",))
+
+    def build(self):
+        from build_deployment import build_openhands_default
+        # Force inherited import/config contamination to fail visibly if the
+        # builder uses the host environment rather than its role wheelhouse.
+        poison = self.root / "poison"
+        poison.mkdir(exist_ok=True)
+        (poison / "grpc.py").write_text("raise RuntimeError('host PYTHONPATH leaked')\n")
+        temporary_directory = tempfile.TemporaryDirectory
+        created = []
+        def isolated_temporary(*args, **kwargs):
+            directory = temporary_directory(*args, **kwargs, dir=self.root)
+            created.append(Path(directory.name))
+            return directory
+        with patch.dict(os.environ, {"PYTHONPATH":str(poison), "PIP_FIND_LINKS":str(self.platform)}), \
+             patch("build_deployment.tempfile.TemporaryDirectory", side_effect=isolated_temporary):
+            try:
+                build_openhands_default(self.source, self.stage)
+            finally:
+                self.assertTrue(created)
+                self.assertTrue(all(not path.exists() for path in created))
+
+    def test_optional_default_uses_role_dependencies_and_only_platform_build_tool(self):
+        self.build()
+        receipt = json.loads((self.output / "receipt.json").read_text())
+        self.assertEqual({key: receipt[key] for key in ("grpc", "setuptools", "worker", "agent")},
+                         {"grpc":"role", "setuptools":"82.0.1", "worker":"worker", "agent":"agent"})
+        self.assertEqual(receipt["source"], str(self.package))
+        self.assertFalse(Path(receipt["prefix"]).exists())
+        self.assertFalse(list(self.role.glob("setuptools*.whl")))
+
+    def test_missing_role_dependency_cannot_fall_back_to_platform_wheelhouse(self):
+        shutil.move(self.role_grpc, self.platform / self.role_grpc.name)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.build()
+        self.assertFalse(self.output.exists())
+
+    def test_component_inspection_failure_cleans_role_build_environment(self):
+        (self.package / "fail").touch()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.build()
+        self.assertFalse(self.output.exists())
+
+
 class ReleaseVerification(unittest.TestCase):
     def test_default_worker_components_install_from_bundled_publications(self):
         import yaml

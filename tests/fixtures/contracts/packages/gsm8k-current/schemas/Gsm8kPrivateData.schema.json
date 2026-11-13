@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/gsm8k/1.0.7/Gsm8kPrivateData",
+  "$id": "uenv://packages/datasets/gsm8k/1.0.8/Gsm8kPrivateData",
   "title": "Gsm8kPrivateData",
   "description": "Scorer-only GSM8K reference data.",
   "type": "object",

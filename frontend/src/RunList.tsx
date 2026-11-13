@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Copy } from "lucide-react";
 import * as api from "./api";
-import { runDisplay } from "./domain";
+import { runDisplay, stateNames } from "./domain";
 import { Badge, Button, Empty, Notice, Panel, Progress, SearchBox } from "./ui";
 
 // Server owns grouping, filtering, execution facts and persisted training observations.
@@ -42,7 +42,7 @@ export function catalogItem(item: api.CatalogItem): RunListItem {
     : results.trajectories ? `轨迹 ${results.trajectories} 条` : "尚无结果";
   return { key: r.target.kind + ":" + r.target.id, id: r.target.id, kind:r.target.kind,
     name: metadata.name, purpose:item.purpose, config:{purpose:item.purpose, dataset:metadata.datasets[0] ? {...metadata.datasets[0]} : {}, dataset_package:{...metadata.dataset_package}},
-    status:item.state, statusLabel:statusLabels[item.state] || item.state,
+    status:item.state, statusLabel:statusLabels[item.state] || stateNames[item.state] || item.state,
     mode:training ? training.mode === "sync" ? "同步" : "异步" : undefined,
     progress:training ? metrics ? {value:metrics.step,total:training.total_steps,unit:"步"} : undefined
       : {value:item.ended,total:"run" in r ? r.run.planned_episodes : undefined,unit:"条任务"},
@@ -307,6 +307,9 @@ export function RunList({
             <option value="">全部状态</option>
             <option value="preparing">准备中</option><option value="queued">排队</option>
             <option value="dispatched">已派发</option><option value="running">训练中</option>
+            <option value="pause_requested">暂停中</option>
+            <option value="paused">已暂停</option>
+            <option value="resuming">恢复中</option>
             <option value="completed">已完成</option>
             <option value="failed">失败</option>
             <option value="timeout">超时</option>

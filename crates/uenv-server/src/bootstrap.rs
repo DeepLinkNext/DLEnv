@@ -143,7 +143,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err("instance_interaction_queue_capacity must be positive".into());
         }
         if instance_capacity >= config.queue_capacity {
-            return Err("instance_interaction_queue_capacity must be less than queue_capacity".into());
+            return Err(
+                "instance_interaction_queue_capacity must be less than queue_capacity".into(),
+            );
         }
     }
     let installed = InstalledCatalog::default();
@@ -162,11 +164,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut map = crate::domain::instance_image_map::InstanceImageMapConfig {
                 enabled: true,
                 match_prefixes: settings.match_prefixes,
-                tag_pattern: settings
-                    .tag_pattern
-                    .unwrap_or_else(|| {
-                        crate::domain::instance_image_map::DEFAULT_TAG_PATTERN.to_owned()
-                    }),
+                tag_pattern: settings.tag_pattern.unwrap_or_else(|| {
+                    crate::domain::instance_image_map::DEFAULT_TAG_PATTERN.to_owned()
+                }),
                 official_image_template: settings.official_image_template.unwrap_or_else(|| {
                     "swebench/sweb.eval.x86_64.{left}_1776_{right}:latest".to_owned()
                 }),
@@ -194,17 +194,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(token_file) = hub.token_file {
                     map.hub_bearer_token = Some(
                         std::fs::read_to_string(&token_file)
-                            .map_err(|error| {
-                                format!("instance_image_map hub.token_file: {error}")
-                            })?
+                            .map_err(|error| format!("instance_image_map hub.token_file: {error}"))?
                             .trim()
                             .to_owned(),
                     );
                 }
                 if let Some(ca_file) = hub.ca_file {
-                    map.hub_ca_pem = Some(std::fs::read(&ca_file).map_err(|error| {
-                        format!("instance_image_map hub.ca_file: {error}")
-                    })?);
+                    map.hub_ca_pem = Some(
+                        std::fs::read(&ca_file)
+                            .map_err(|error| format!("instance_image_map hub.ca_file: {error}"))?,
+                    );
                 }
             }
             Some(crate::domain::instance_image_map::InstanceImageMapper::from_config(map)?)
@@ -224,13 +223,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_model_services(config.model_services.clone())?
         .with_instance_image_map(instance_image_map),
     );
-    let control = Arc::new(ControlPlane::new(
-        app.clone(),
-        config.epoch,
-        config.scheduler.strategy,
-        config.scheduler.resource_estimate,
-        config.scheduler.resource_shadow,
-    )?);
+    let control = Arc::new(
+        ControlPlane::new(
+            app.clone(),
+            config.epoch,
+            config.scheduler.strategy,
+            config.scheduler.resource_estimate,
+            config.scheduler.resource_shadow,
+            config.scheduler.exploration_reserve_ratio,
+        )?
+        .with_pressure_pause(config.scheduler.pressure_pause),
+    );
     let management = Arc::new(
         crate::application::run_management::RunManagementApplication::new(
             app.schema.clone(),
@@ -314,7 +317,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     uenv_common::service_auth::validate()?;
-    if std::env::var_os("UENV_SERVICE_AUTH_FILE").is_some() && config.tls.is_none() && !config.listen.ip().is_loopback() { return Err("SERVICE_AUTH_REQUIRES_TLS".into()); }
+    if std::env::var_os("UENV_SERVICE_AUTH_FILE").is_some()
+        && config.tls.is_none()
+        && !config.listen.ip().is_loopback()
+    {
+        return Err("SERVICE_AUTH_REQUIRES_TLS".into());
+    }
     let mut server = Server::builder();
     if let Some(tls) = config.tls {
         server = server.tls_config(ServerTlsConfig::new().identity(Identity::from_pem(

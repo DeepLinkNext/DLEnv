@@ -8,7 +8,7 @@ pub struct PlacementScheduler {
     strategy: PlacementStrategy,
     resource_estimate: bool,
     resource_shadow: bool,
-
+    exploration_reserve_ratio: f64,
     epoch: u64,
 }
 impl PlacementScheduler {
@@ -17,7 +17,7 @@ impl PlacementScheduler {
         strategy: PlacementStrategy,
         resource_estimate: bool,
         resource_shadow: bool,
-
+        exploration_reserve_ratio: f64,
         epoch: u64,
     ) -> Self {
         Self {
@@ -25,14 +25,41 @@ impl PlacementScheduler {
             strategy,
             resource_estimate,
             resource_shadow,
-
+            exploration_reserve_ratio,
             epoch,
         }
+    }
+    pub fn pressure_tick(
+        &self,
+        files: &dyn uenv_common::ports::FileStore,
+        schema: &uenv_contracts::ContractSchema,
+        now: u64,
+    ) -> Result<()> {
+        self.repository
+            .lock()
+            .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
+            .pressure_tick(
+                files,
+                schema,
+                now,
+                self.epoch,
+                self.strategy,
+                self.exploration_reserve_ratio,
+                self.resource_shadow,
+            )
     }
     pub fn schedule_waiting(&self, now: u64) -> Result<()> {
         self.repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
-            .reserve_waiting(self.strategy, self.resource_estimate, self.resource_shadow, self.epoch, now, u64::MAX)
+            .reserve_waiting(
+                self.strategy,
+                self.resource_estimate,
+                self.resource_shadow,
+                self.exploration_reserve_ratio,
+                self.epoch,
+                now,
+                u64::MAX,
+            )
     }
 }

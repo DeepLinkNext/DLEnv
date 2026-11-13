@@ -1,64 +1,66 @@
 {
-  "request_id": "request-swe_pro",
-  "episode_id": "episode-swe_pro",
-  "task": {
-    "schema_version": "vnext.3",
-    "dataset": {
-      "id": "swe-pro",
-      "revision": "synthetic-design-fixture-v1",
-      "split": "example",
-      "subset": ""
-    },
-    "sample_id": "demo-swe_pro",
-    "input": {
-      "schema_ref": "uenv://packages/datasets/swe-pro/1.0.1/SweProInput",
-      "data": {
-        "instruction": "Synthetic repository repair task.",
-        "repo": "example/repo",
-        "base_commit": "1111111111111111111111111111111111111111",
-        "workspace_path": "/workspace",
-        "runtime_assets": [
-          {
-            "uri": "reference/fixtures/tests.json",
-            "digest": "sha256:708e62980f6134fdfc5feb7754006c2a9639083fc33458d94cc8c6c4b88bdf6c",
-            "size_bytes": 73,
-            "media_type": "application/json"
-          }
-        ]
-      }
-    },
-    "input_digest": "sha256:8f8ccb0eb4b6f328ad5414db0344dc8b6937814054a370c0805ee1e43d936a04",
-    "runtime": {
-      "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-    }
-  },
-  "seed": 0,
-  "sample_index": 0,
   "batch_id": "batch-swe_pro",
+  "episode_id": "episode-swe_pro",
   "private_data": {
-    "schema_ref": "uenv://packages/datasets/swe-pro/1.0.1/SweProPrivateData",
     "data": {
-      "test_patch": {
-        "uri": "reference/fixtures/tests.json",
-        "digest": "sha256:708e62980f6134fdfc5feb7754006c2a9639083fc33458d94cc8c6c4b88bdf6c",
-        "size_bytes": 73,
-        "media_type": "application/json"
-      },
-      "reference_patch": null,
-      "fail_to_pass": [
-        "test_example"
-      ],
-      "pass_to_pass": [],
+      "dataset_revision": "2d52cb3df914a3fcf80c7f66738b3a88ae37fc50",
       "evaluation_plan": {
+        "cwd": "/workspace/repo",
+        "pre_test_argv": [],
         "setup_argv": [],
         "test_argv": [
-          "fixture-tests"
+          "bash",
+          "/tests/test.sh"
         ],
-        "cwd": "/workspace",
-        "timeout_ms": 120000
+        "timeout_ms": 3000000
+      },
+      "fail_to_pass": [
+        "test_fix"
+      ],
+      "pass_to_pass": [],
+      "reference_patch": null,
+      "source_commit": "66f92766bba642462d4bbe5479e83f91f9211862",
+      "test_parser": {
+        "digest": "sha256:b7bde8157c17e9ffe33b94c8565dda52ce8567ee7f0a4fedd1b02ccb8163b661",
+        "media_type": "text/plain",
+        "size_bytes": 18,
+        "uri": "reference/b7bde8157c17e9ffe33b94c8565dda52ce8567ee7f0a4fedd1b02ccb8163b661"
+      },
+      "test_patch": {
+        "digest": "sha256:6d7802ac4df6c5089e02284daf57392a7f0cfee5bf1565e4a5772e07832ad529",
+        "media_type": "text/plain",
+        "size_bytes": 25,
+        "uri": "reference/6d7802ac4df6c5089e02284daf57392a7f0cfee5bf1565e4a5772e07832ad529"
+      },
+      "test_script": {
+        "digest": "sha256:ea9cabfd908a2282685b4850c38751368aa38db6807f55427b0c40e4435b7502",
+        "media_type": "text/plain",
+        "size_bytes": 22,
+        "uri": "reference/ea9cabfd908a2282685b4850c38751368aa38db6807f55427b0c40e4435b7502"
+      },
+      "verifier_config": {
+        "digest": "sha256:0af3d2f04689ab6b26ad03028183a41c1f70c73751fb3db07bc283eacfb21c70",
+        "media_type": "text/plain",
+        "size_bytes": 97,
+        "uri": "reference/0af3d2f04689ab6b26ad03028183a41c1f70c73751fb3db07bc283eacfb21c70"
+      },
+      "verifier_hashes": {
+        "config.json": "0af3d2f04689ab6b26ad03028183a41c1f70c73751fb3db07bc283eacfb21c70",
+        "parser.py": "b7bde8157c17e9ffe33b94c8565dda52ce8567ee7f0a4fedd1b02ccb8163b661",
+        "run_script.sh": "ea9cabfd908a2282685b4850c38751368aa38db6807f55427b0c40e4435b7502",
+        "test.sh": "adf82edf33c11a8af8024f4752a4a85b946061b5ab3e411f1539d5060300d8de",
+        "test_patch.patch": "6d7802ac4df6c5089e02284daf57392a7f0cfee5bf1565e4a5772e07832ad529"
+      },
+      "verifier_script": {
+        "digest": "sha256:adf82edf33c11a8af8024f4752a4a85b946061b5ab3e411f1539d5060300d8de",
+        "media_type": "text/plain",
+        "size_bytes": 16,
+        "uri": "reference/adf82edf33c11a8af8024f4752a4a85b946061b5ab3e411f1539d5060300d8de"
       }
-    }
+    },
+    "schema_ref": "uenv://packages/datasets/swe-pro/1.0.8/SweProPrivateData"
   },
+  "request_id": "request-swe_pro",
   "resolved_dataset": {
     "dataset": {
       "id": "swe-pro",
@@ -66,6 +68,34 @@
       "split": "example",
       "subset": ""
     },
-    "manifest_digest": "sha256:d17826aec515f00e97361de4f517d92aee28311694579da8a9df62403abdb9c4"
+    "manifest_digest": "sha256:4bbf1c51f866098d2be6505174a4532de25e76f17bf81cd5327b3f85d20bd3e2"
+  },
+  "sample_index": 0,
+  "seed": 0,
+  "task": {
+    "dataset": {
+      "id": "swe-pro",
+      "revision": "synthetic-design-fixture-v1",
+      "split": "example",
+      "subset": ""
+    },
+    "input": {
+      "data": {
+        "base_commit": "1111111111111111111111111111111111111111",
+        "instruction": "Synthetic repository repair task.",
+        "repo": "example/repo",
+        "repo_source_path": "/testbed",
+        "runtime_assets": [],
+        "setup_argv": [],
+        "workspace_path": "/workspace/repo"
+      },
+      "schema_ref": "uenv://packages/datasets/swe-pro/1.0.8/SweProInput"
+    },
+    "input_digest": "sha256:626c67414e822581fb566a2dd6afaf134f1c4ea6bba500fe22adc3199d5bc175",
+    "runtime": {
+      "image": "example.invalid/runtime@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "sample_id": "demo-swe_pro",
+    "schema_version": "vnext.3"
   }
 }

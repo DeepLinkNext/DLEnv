@@ -10,6 +10,9 @@ use uenv_server::application::episode_service::EpisodeApplication;
 use uenv_server::config::{RestDefaults, RestSettings};
 use uenv_server::infrastructure::sqlite_repository::SqliteEpisodeRepository;
 
+#[path = "support/instance_forwarding.rs"]
+mod instance_forwarding;
+
 const OWNER_TOKEN: &str = "owner-token-0123456789-abcdefghijklmnop";
 const OTHER_TOKEN: &str = "other-token-0123456789-abcdefghijklmnop";
 
@@ -286,6 +289,7 @@ async fn rest_facade_enforces_auth_ownership_and_pending_semantics() {
     assert_eq!(response.status(), 200);
     assert_eq!(body(response).await["deleted"], true);
     dispatched_state_uses_reports_on_both_transports(&harness).await;
+    instance_forwarding::verify(&harness).await;
 }
 
 #[test]
@@ -416,7 +420,7 @@ async fn dispatched_state_uses_reports_on_both_transports(harness: &Harness) {
     let mut repository = SqliteEpisodeRepository::open_with_instance_capacity(&harness._temp.path().join("server.db"), 16, 4).unwrap();
     repository.register_worker(&worker).unwrap();
     repository.heartbeat_worker(&json!({"worker_id":"state-worker","available_slots":2,"active_leases":[],"draining":false,"preparation_ready":true,"timestamp_ms":now}), now).unwrap();
-    repository.reserve_waiting(PlacementStrategy::LeastLoaded, false, true, 1, now, 600000).unwrap();
+    repository.reserve_waiting(PlacementStrategy::LeastLoaded, false, true, 0.15, 1, now, 600000).unwrap();
     let dispatch = repository.assigned("state-worker").unwrap().into_iter()
         .map(|entry| entry.0).find(|entry| entry["plan"]["episode_id"] == episode).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

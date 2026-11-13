@@ -5,7 +5,7 @@
     "purpose": "trajectory_collection",
     "dataset_package": {
       "id": "datasets/gsm8k",
-      "version": "1.0.4"
+      "version": "1.0.8"
     },
     "scoring": {
       "enabled": false
@@ -78,12 +78,12 @@
         },
         "sample_id": "demo-gsm8k",
         "input": {
-          "schema_ref": "uenv://packages/datasets/gsm8k/1.0.4/Gsm8kInput",
+          "schema_ref": "uenv://packages/datasets/gsm8k/1.0.8/Gsm8kInput",
           "data": {
             "instruction": "There are 2 apples and 3 more arrive. How many apples?"
           }
         },
-        "input_digest": "sha256:ee7c227e74420fabe71394e7400284df44c7e9b7f937ec653e3d4c1c6917dfed"
+        "input_digest": "sha256:1269972c761b64703006aafec1c4fcfb7fb0df291490caa55c0317a19a7f3477"
       },
       "seed": 0,
       "sample_index": 0,
@@ -95,7 +95,7 @@
           "split": "example",
           "subset": ""
         },
-        "manifest_digest": "sha256:337b17cd0c9d285f191e41508bdd509a270bc88c02424becc1c8b7c2841f9c24"
+        "manifest_digest": "sha256:64f7d1ed4f4ed65f39aa7d527c3ac3d0514446c79b2e46008100dc39a9f42f64"
       }
     }
   ]

@@ -1,14 +1,12 @@
 {
   "id": "datasets/dscodebench",
-  "version": "1.0.1",
+  "version": "1.0.14",
   "entrypoints": {
     "dataset_adapter": "dscodebench.dataset_adapter:DscodebenchAdapter",
     "environment": "dscodebench.environment:DscodebenchEnvironment",
     "scorer": "dscodebench.scorer:DscodebenchScorer"
   },
-  "task_schema": "uenv://packages/datasets/dscodebench/1.0.1/DscodebenchInput",
   "config_schemas": {},
-  "internet_access": false,
   "required_capabilities": [
     "exec.v1",
     "filesystem.v1"
@@ -18,16 +16,18 @@
   "schemas": [
     {
       "uri": "schemas/DscodebenchInput.schema.json",
-      "digest": "sha256:5d7cee1b9ea509033a82478d8ad846b49edba9c638ca59a97a8f6418b424c581",
-      "size_bytes": 680,
+      "digest": "sha256:c43e1d44e6b701f0c147e485386ce850b7acbd7afb08570a377bac70620f0060",
+      "size_bytes": 725,
       "media_type": "application/schema+json"
     },
     {
       "uri": "schemas/DscodebenchPrivateData.schema.json",
-      "digest": "sha256:eb9ceb0a86e338a0bdd87d0f2714745c9c82226769b484ae6537a1dee0029a26",
-      "size_bytes": 1175,
+      "digest": "sha256:2e4cd23628b724a5ab821ef3514badcb82647d86c115fe7c39098cf0fefcdf82",
+      "size_bytes": 1428,
       "media_type": "application/schema+json"
     }
   ],
-  "private_schema": "uenv://packages/datasets/dscodebench/1.0.1/DscodebenchPrivateData"
+  "task_schema": "uenv://packages/datasets/dscodebench/1.0.14/DscodebenchInput",
+  "internet_access": true,
+  "private_schema": "uenv://packages/datasets/dscodebench/1.0.14/DscodebenchPrivateData"
 }

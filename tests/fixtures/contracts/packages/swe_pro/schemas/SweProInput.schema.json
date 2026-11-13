@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/swe-pro/1.0.1/SweProInput",
+  "$id": "uenv://packages/datasets/swe-pro/1.0.8/SweProInput",
   "title": "SweProInput",
   "description": "Model-visible SWE-bench Pro task.",
   "type": "object",
@@ -25,6 +25,22 @@
       "description": "Sandbox workspace path",
       "minLength": 1
     },
+    "repo_source_path": {
+      "type": "string",
+      "description": "Verified immutable image repository path",
+      "minLength": 1
+    },
+    "setup_argv": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "description": "Source repository setup before Agent execution",
+      "default": []
+    },
     "runtime_assets": {
       "type": "array",
       "items": {
@@ -38,6 +54,7 @@
     "repo",
     "base_commit",
     "workspace_path",
+    "repo_source_path",
     "runtime_assets"
   ],
   "additionalProperties": false

@@ -820,6 +820,45 @@ fn run_spec_reads_original_configuration_and_survives_reopen() {
 }
 
 #[test]
+fn pause_requires_worker_checkpoint_v2_and_preserves_legacy_dispatch() {
+    for capability in [None, Some("checkpoint.v1"), Some("checkpoint.v2")] {
+        let temp = tempfile::tempdir().unwrap();
+        let schema = schema();
+        let batch = fixture("batch_request");
+        let plan = fixture("execution_plan");
+        let id = plan["episode_id"].as_str().unwrap();
+        let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
+        server
+            .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+            .unwrap();
+        let mut worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],
+            "components":[plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+        if let Some(capability) = capability {
+            worker["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(capability));
+        }
+        server.register_worker(&worker).unwrap();
+        let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
+        server.dispatch(id, &worker, 1, now, 5000).unwrap();
+        let outcome = server.pause_episode(&json!({"request_id":"pause","episode_id":id}), now);
+        if capability == Some("checkpoint.v2") {
+            outcome.unwrap();
+            assert!(server.assigned("w1").unwrap()[0].2);
+        } else {
+            assert_eq!(outcome.unwrap_err().code, "WORKER_CHECKPOINT_UNSUPPORTED");
+            let commands = server.assigned("w1").unwrap();
+            assert!(!commands[0].1 && !commands[0].2);
+            assert_eq!(
+                server.statuses(plan["run_id"].as_str().unwrap()).unwrap()[0].1,
+                "dispatched"
+            );
+        }
+    }
+}
+
+#[test]
 fn paused_result_parks_episode_and_resume_requeues_with_checkpoint() {
     let temp = tempfile::tempdir().unwrap();
     let schema = schema();
@@ -831,7 +870,7 @@ fn paused_result_parks_episode_and_resume_requeues_with_checkpoint() {
     server
         .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
         .unwrap();
-    let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let mut worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
     let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
 
     // Pause is only meaningful for a running episode.
@@ -843,6 +882,11 @@ fn paused_result_parks_episode_and_resume_requeues_with_checkpoint() {
         "EPISODE_NOT_RUNNING"
     );
 
+    worker["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("checkpoint.v2"));
+    server.register_worker(&worker).unwrap();
     let first = server.dispatch(id, &worker, 1, now, 5000).unwrap();
     server
         .pause_episode(&json!({"request_id":"p1","episode_id":id}), now)
@@ -854,7 +898,7 @@ fn paused_result_parks_episode_and_resume_requeues_with_checkpoint() {
 
     let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
     let trace = files.put_json(&json!({"fixture":"paused"})).unwrap();
-    let state = json!({"version":1,"episode_id":id,"epoch":"e:a1","plan_digest":format!("sha256:{}", "a".repeat(64)),"next_operation_seq":1});
+    let state = json!({"version":2,"episode_id":id,"epoch":"e:a1","plan_digest":format!("sha256:{}", "a".repeat(64)),"next_operation_seq":1});
     let state_ref = files.put_json(&state).unwrap();
     let manifest = json!({
         "checkpoint_id": "c1", "episode_id": id, "epoch": "e:a1", "generation": 1,
@@ -872,6 +916,12 @@ fn paused_result_parks_episode_and_resume_requeues_with_checkpoint() {
     );
     assert!(server.results(run).unwrap().is_empty());
     assert_eq!(server.paused_checkpoint(id).unwrap(), manifest);
+    server
+        .pause_episode(
+            &json!({"request_id":"already-paused","episode_id":id}),
+            now + 2,
+        )
+        .unwrap();
 
     // Resume requeues with the checkpoint embedded in the next plan; it is
     // not charged as a failure retry and keeps the original deadline.
@@ -880,12 +930,18 @@ fn paused_result_parks_episode_and_resume_requeues_with_checkpoint() {
         server.statuses(run).unwrap(),
         vec![(id.to_string(), "resuming".to_string())]
     );
-    assert!(server.queued(now + 3, 10).unwrap().contains(&id.to_string()));
+    assert!(
+        server
+            .queued(now + 3, 10)
+            .unwrap()
+            .contains(&id.to_string())
+    );
     let second = server.dispatch(id, &worker, 1, now + 4, 5000).unwrap();
     assert_eq!(second["plan"]["attempt_id"], 2);
     assert_eq!(second["plan"]["deadline_at_ms"], plan["deadline_at_ms"]);
     assert_eq!(second["plan"]["checkpoint_resume"]["manifest"], manifest);
     assert_eq!(second["plan"]["checkpoint_resume"]["state"], state);
+    assert_eq!(second["consumed_usage"], result["usage"]);
 }
 
 #[test]
@@ -915,7 +971,11 @@ fn cancelling_a_paused_episode_is_terminal_and_drops_the_checkpoint() {
     });
     let result = json!({"run_id":run,"episode_id":id,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"attempt_id":1,"execution_status":"paused","cleanup_status":"completed","trajectory_ref":trace,"started_at_ms":now,"finished_at_ms":now+1,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":1},"checkpoint":manifest});
     server
-        .accept_result(&json!({"lease":first["lease"],"result":result}), &schema, now + 2)
+        .accept_result(
+            &json!({"lease":first["lease"],"result":result}),
+            &schema,
+            now + 2,
+        )
         .unwrap();
     server
         .cancel_episode(&json!({"request_id":"c1","episode_id":id}), now + 3)
@@ -925,14 +985,203 @@ fn cancelling_a_paused_episode_is_terminal_and_drops_the_checkpoint() {
         vec![(id.to_string(), "cancelled".to_string())]
     );
     assert_eq!(server.results(run).unwrap().len(), 1);
+    assert_eq!(server.results(run).unwrap()[0]["usage"], result["usage"]);
     // The checkpoint is gone: resume is no longer possible.
-    assert_eq!(server.paused_checkpoint(id).unwrap_err().code, "EPISODE_NOT_PAUSED");
+    assert_eq!(
+        server.paused_checkpoint(id).unwrap_err().code,
+        "EPISODE_NOT_PAUSED"
+    );
+}
+
+fn checkpoint_fixture(root: &Path) -> (EpisodeRepository, Value, Value, Value, u64) {
+    let schema = schema();
+    let mut batch = fixture("batch_request");
+    batch["run_spec"]["retry"]["max_attempts"] = json!(2);
+    batch["run_spec"]["retry"]["initial_backoff_ms"] = json!(100);
+    let plan = fixture("execution_plan");
+    let id = plan["episode_id"].as_str().unwrap();
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 10000;
+    let mut server = EpisodeRepository::open(&root.join("server.db"), 10).unwrap();
+    server
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let mut worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],
+        "datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    worker["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("checkpoint.v2"));
+    server.register_worker(&worker).unwrap();
+    let dispatch = server.dispatch(id, &worker, 1, now, 5000).unwrap();
+    server
+        .pause_episode(&json!({"request_id":"pause","episode_id":id}), now)
+        .unwrap();
+    let mut files = LocalFileStore::open(&root.join("files")).unwrap();
+    let state = json!({"version":2,"episode_id":id,"epoch":"e:a1","plan_digest":plan["plan_digest"],"next_operation_seq":1});
+    let state_ref = files.put_json(&state).unwrap();
+    let manifest = json!({"checkpoint_id":"c1","episode_id":id,"epoch":"e:a1","generation":1,
+        "attempt_id":1,"state_ref":state_ref,"plan_digest":plan["plan_digest"],"next_operation_seq":1,"created_at_ms":now});
+    let trace = files.put_json(&json!({"fixture":"checkpoint"})).unwrap();
+    let result = json!({"run_id":plan["run_id"],"episode_id":id,"dataset":plan["task"]["dataset"],
+        "sample_id":plan["task"]["sample_id"],"attempt_id":1,"execution_status":"paused","cleanup_status":"completed",
+        "trajectory_ref":trace,"started_at_ms":now,"finished_at_ms":now+1,
+        "usage":{"generation_count":1,"tool_call_count":1,"output_token_count":1},"checkpoint":manifest});
+    server
+        .accept_result(
+            &json!({"lease":dispatch["lease"],"result":result}),
+            &schema,
+            now + 2,
+        )
+        .unwrap();
+    (server, plan, worker, state, now)
+}
+
+#[test]
+fn resume_does_not_consume_failure_retries_or_backoff_steps() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut server, plan, worker, state, now) = checkpoint_fixture(temp.path());
+    let schema = schema();
+    let id = plan["episode_id"].as_str().unwrap();
+    let run = plan["run_id"].as_str().unwrap();
+    server.resume_episode(id, &state, &schema, now + 3).unwrap();
+    let resumed = server.dispatch(id, &worker, 1, now + 4, 5000).unwrap();
+    let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
+    let trace = files
+        .put_json(&json!({"fixture":"failed-after-resume"}))
+        .unwrap();
+    let mut result = json!({"run_id":run,"episode_id":id,"dataset":plan["task"]["dataset"],
+        "sample_id":plan["task"]["sample_id"],"attempt_id":2,"execution_status":"failed","cleanup_status":"completed",
+        "trajectory_ref":trace,"started_at_ms":now+4,"finished_at_ms":now+5,
+        "usage":{"generation_count":2,"tool_call_count":1,"output_token_count":2},
+        "error":{"code":"MODEL_DISCONNECTED","phase":"model","message":"disconnected","retryable":true}});
+    server
+        .accept_result(
+            &json!({"lease":resumed["lease"],"result":result}),
+            &schema,
+            now + 6,
+        )
+        .unwrap();
+    assert_eq!(server.statuses(run).unwrap()[0].1, "queued");
+    assert_eq!(
+        server
+            .dispatch(id, &worker, 1, now + 105, 5000)
+            .unwrap_err()
+            .code,
+        "RETRY_BACKOFF_ACTIVE"
+    );
+    let retry = server.dispatch(id, &worker, 1, now + 106, 5000).unwrap();
+    assert_eq!(retry["plan"]["attempt_id"], 3);
+    result["attempt_id"] = json!(3);
+    result["started_at_ms"] = json!(now + 106);
+    result["finished_at_ms"] = json!(now + 107);
+    result["usage"]["generation_count"] = json!(3);
+    result["usage"]["output_token_count"] = json!(3);
+    server
+        .accept_result(
+            &json!({"lease":retry["lease"],"result":result}),
+            &schema,
+            now + 108,
+        )
+        .unwrap();
+    assert_eq!(server.statuses(run).unwrap()[0].1, "failed");
+}
+
+#[test]
+fn cancel_and_deadline_cover_parked_and_pending_resume_without_dispatch() {
+    for resume in [false, true] {
+        for cancel in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (mut server, plan, _, state, now) = checkpoint_fixture(temp.path());
+            let id = plan["episode_id"].as_str().unwrap();
+            let run = plan["run_id"].as_str().unwrap();
+            if resume {
+                server
+                    .resume_episode(id, &state, &schema(), now + 3)
+                    .unwrap();
+            }
+            // Parked and pending-resume usage comes from durable accepted
+            // attempts, including after the Server restarts.
+            drop(server);
+            let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
+            if cancel {
+                server.cancel_run(run, now + 4).unwrap();
+                server.cancel_run(run, now + 5).unwrap();
+            } else {
+                let deadline = plan["deadline_at_ms"].as_u64().unwrap();
+                assert_eq!(server.expire_deadlines(deadline).unwrap(), 1);
+                assert_eq!(server.expire_deadlines(deadline + 1).unwrap(), 0);
+            }
+            let expected = if cancel { "cancelled" } else { "timeout" };
+            assert_eq!(server.statuses(run).unwrap()[0].1, expected);
+            let result = &server.results(run).unwrap()[0];
+            assert_eq!(result["cleanup_status"], "completed");
+            assert_eq!(
+                result["usage"],
+                json!({
+                    "generation_count":1,"tool_call_count":1,"output_token_count":1,
+                })
+            );
+            let events = server
+                .result_events(&json!({"run_id":run,"limit":10}))
+                .unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["result"]["usage"], result["usage"]);
+            assert!(server.paused_checkpoint(id).is_err());
+        }
+    }
+}
+
+#[test]
+fn managed_catalog_preserves_pause_and_resume_states_and_run_cancel_reaches_pausing() {
+    use uenv_server::domain::run_management::RunManagementRepository;
+    let temp = tempfile::tempdir().unwrap();
+    let (mut server, plan, worker, state, now) = checkpoint_fixture(temp.path());
+    let id = plan["episode_id"].as_str().unwrap();
+    let run = plan["run_id"].as_str().unwrap();
+    let batch = fixture("batch_request");
+    server.register_managed("run", &json!({"run_id":run,"name":"paused-run","purpose":"evaluation",
+        "dataset_package":batch["run_spec"]["dataset_package"],"datasets":[plan["task"]["dataset"]],"planned_episodes":1}), now).unwrap();
+    for expected in ["paused", "resuming", "pause_requested"] {
+        if expected == "resuming" {
+            server
+                .resume_episode(id, &state, &schema(), now + 3)
+                .unwrap();
+        }
+        if expected == "pause_requested" {
+            server.dispatch(id, &worker, 1, now + 4, 5000).unwrap();
+            server
+                .pause_episode(
+                    &json!({"request_id":"pause-again","episode_id":id}),
+                    now + 5,
+                )
+                .unwrap();
+        }
+        for filtered in [false, true] {
+            let mut query = json!({"offset":0,"limit":20,"sort":"newest"});
+            if filtered {
+                query["state"] = json!(expected);
+            }
+            let page = server.run_catalog(&query, now + 6).unwrap();
+            schema().validate("RunCatalogPage", &page).unwrap();
+            assert_eq!(page["total"], 1);
+            assert_eq!(page["items"][0]["state"], expected);
+            assert_eq!(page["items"][0]["ended"], 0);
+        }
+    }
+    server.cancel_run(run, now + 7).unwrap();
+    assert_eq!(server.statuses(run).unwrap()[0].1, "cancel_requested");
 }
 
 #[test]
 fn late_stop_preserves_complete_terminal_outcomes_but_not_partial_windows() {
     use uenv_server::domain::run_management::RunManagementRepository;
-    for (status, planned) in [("completed",1),("failed",1),("timeout",1),("cancelled",1),("completed",2)] {
+    for (status, planned) in [
+        ("completed", 1),
+        ("failed", 1),
+        ("timeout", 1),
+        ("cancelled", 1),
+        ("completed", 2),
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let schema = schema();
         let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
@@ -943,7 +1192,9 @@ fn late_stop_preserves_complete_terminal_outcomes_but_not_partial_windows() {
         server.register_managed("run", &json!({"run_id":run,"name":"terminal outcome",
             "purpose":"evaluation","planned_episodes":planned,
             "dataset_package":batch["run_spec"]["dataset_package"],"datasets":[plan["task"]["dataset"]]}), 1).unwrap();
-        server.submit(&batch, &schema, &|_, _| Ok(plan.clone())).unwrap();
+        server
+            .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+            .unwrap();
         let worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],
             "datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],
             "resource_capacity":plan["backend"]["resources"]});
@@ -956,7 +1207,9 @@ fn late_stop_preserves_complete_terminal_outcomes_but_not_partial_windows() {
             "usage":{"generation_count":0,"tool_call_count":0,"output_token_count":0}});
         if status == "completed" {
             let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
-            result["trajectory_ref"] = files.put_json(&json!({"fixture":"completed catalog outcome"})).unwrap();
+            result["trajectory_ref"] = files
+                .put_json(&json!({"fixture":"completed catalog outcome"}))
+                .unwrap();
             result["started_at_ms"] = json!(now);
             result["termination_reason"] = json!("final_answer");
             result["score"] = json!({"status":"ok","success":true,"reward":1,
@@ -965,12 +1218,179 @@ fn late_stop_preserves_complete_terminal_outcomes_but_not_partial_windows() {
         if status == "failed" {
             result["error"] = json!({"code":"FIXTURE_FAILURE","phase":"agent","message":"fixture","retryable":false});
         }
-        server.accept_result(&json!({"lease":dispatch["lease"],"result":result}), &schema, now+1).unwrap();
-        let stopped = server.stop_managed(&json!({"kind":"run","id":run}), now+2).unwrap();
-        assert_eq!(stopped["stop_requested"], true, "preserve the original stop audit");
-        let page = server.run_catalog(&json!({"offset":0,"limit":20,"sort":"newest"}), now+3).unwrap();
+        server
+            .accept_result(
+                &json!({"lease":dispatch["lease"],"result":result}),
+                &schema,
+                now + 1,
+            )
+            .unwrap();
+        let stopped = server
+            .stop_managed(&json!({"kind":"run","id":run}), now + 2)
+            .unwrap();
+        assert_eq!(
+            stopped["stop_requested"], true,
+            "preserve the original stop audit"
+        );
+        let page = server
+            .run_catalog(&json!({"offset":0,"limit":20,"sort":"newest"}), now + 3)
+            .unwrap();
         let expected = if planned == 1 { status } else { "cancelled" };
-        assert_eq!(page["items"][0]["state"], expected, "status={status}, planned={planned}");
+        assert_eq!(
+            page["items"][0]["state"], expected,
+            "status={status}, planned={planned}"
+        );
         assert_eq!(page["items"][0]["ended"], 1);
     }
+}
+
+#[test]
+fn automatic_resume_rolls_back_without_capacity_and_fences_manual_pause_generations() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = schema();
+    let batch = fixture("batch_request");
+    let plan = fixture("execution_plan");
+    let id = plan["episode_id"].as_str().unwrap();
+    let run = plan["run_id"].as_str().unwrap();
+    let mut server = EpisodeRepository::open(&temp.path().join("server.db"), 10).unwrap();
+    server
+        .submit(&batch, &schema, &|_, _| Ok(plan.clone()))
+        .unwrap();
+    let mut worker = json!({"worker_id":"w1","capacity":1,"capabilities":plan["required_capabilities"],"datasets":[plan["resolved_dataset"]],"components":[plan["dataset_package"],plan["agent"]["implementation"],plan["backend"]["implementation"]],"resource_capacity":plan["backend"]["resources"]});
+    let now = plan["deadline_at_ms"].as_u64().unwrap() - 100_000;
+
+    // Pause is only meaningful for a running episode.
+    assert_eq!(
+        server
+            .pause_episode(&json!({"request_id":"p0","episode_id":id}), now)
+            .unwrap_err()
+            .code,
+        "EPISODE_NOT_RUNNING"
+    );
+
+    worker["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("checkpoint.v2"));
+    worker["instance_id"] = json!("boot");
+    worker["preparation_slots"] = json!(1);
+    worker["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("resource_admission.v1"));
+    let budget = worker["resource_capacity"]["memory_bytes"]
+        .as_u64()
+        .unwrap();
+    worker["resource_capacity"]["memory_bytes"] = json!(budget * 4);
+    server.register_worker(&worker).unwrap();
+    server.heartbeat_worker(&json!({"worker_id":"w1","timestamp_ms":now,"available_slots":1,"preparation_ready":true,"active_leases":[],"draining":false}),now).unwrap();
+    server.prepare_waiting(now).unwrap();
+    for (mut report, cancel) in server.preparation_commands("w1").unwrap() {
+        assert!(!cancel);
+        report.as_object_mut().unwrap().remove("selection");
+        report.as_object_mut().unwrap().remove("deadline_at_ms");
+        report["state"] = json!("ready");
+        server.report_preparation("w1", &report, now).unwrap();
+    }
+    let first = server.dispatch(id, &worker, 1, now, 5000).unwrap();
+    server
+        .pause_episode(&json!({"request_id":"p1","episode_id":id}), now)
+        .unwrap();
+    // Repeating the request is a no-op.
+    server
+        .pause_episode(&json!({"request_id":"p2","episode_id":id}), now)
+        .unwrap();
+
+    let mut files = LocalFileStore::open(&temp.path().join("files")).unwrap();
+    let trace = files.put_json(&json!({"fixture":"paused"})).unwrap();
+    let state = json!({"version":2,"episode_id":id,"epoch":"e:a1","plan_digest":format!("sha256:{}", "a".repeat(64)),"next_operation_seq":1});
+    let state_ref = files.put_json(&state).unwrap();
+    let manifest = json!({
+        "checkpoint_id": "c1", "episode_id": id, "epoch": "e:a1", "generation": 1,
+        "attempt_id": 1, "state_ref": state_ref, "plan_digest": format!("sha256:{}", "a".repeat(64)),
+        "next_operation_seq": 1, "created_at_ms": now,
+    });
+    let result = json!({"run_id":run,"episode_id":id,"dataset":plan["task"]["dataset"],"sample_id":plan["task"]["sample_id"],"attempt_id":1,"execution_status":"paused","cleanup_status":"completed","trajectory_ref":trace,"started_at_ms":now,"finished_at_ms":now+1,"usage":{"generation_count":1,"tool_call_count":0,"output_token_count":1},"checkpoint":manifest});
+    let report = json!({"lease":first["lease"],"result":result});
+    server.accept_result(&report, &schema, now + 2).unwrap();
+
+    // Isolated repository fixture: construct the already-persisted policy
+    // intent/healthy window, then exercise the real resume + reserve transaction.
+    // This is not an end-to-end pressure sampling experiment.
+    let db = rusqlite::Connection::open(temp.path().join("server.db")).unwrap();
+    db.execute("INSERT INTO episode_pressure_actions(episode_id,attempt_id,worker_id,lease,requested_at_ms,pause_timeout_at_ms) VALUES(?,1,'w1',?,?,?)",rusqlite::params![id, first["lease"].to_string(),now,now+5000]).unwrap();
+    let healthy = now + 31_000;
+    db.execute(
+        "INSERT INTO worker_pressure_windows VALUES('w1','boot',?,?)",
+        rusqlite::params![healthy, now],
+    )
+    .unwrap();
+    let mut hb = json!({"worker_id":"w1","timestamp_ms":healthy,"available_slots":1,"active_leases":[],"preparation_ready":true,"draining":false,"available_resources":{"memory_bytes":0},"resource_observation":{"state":"normal","age_ms":0}});
+    db.execute(
+        "UPDATE workers SET heartbeat=?,seen_at_ms=?",
+        rusqlite::params![hb.to_string(), healthy],
+    )
+    .unwrap();
+    server
+        .pressure_tick(
+            &files,
+            &schema,
+            healthy,
+            1,
+            uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
+            0.15,
+            true,
+        )
+        .unwrap();
+    assert_eq!(server.statuses(run).unwrap()[0].1, "paused");
+    assert_eq!(server.paused_checkpoint(id).unwrap(), manifest);
+    assert!(server.assigned("w1").unwrap().is_empty());
+    hb["available_resources"]["memory_bytes"] = json!(budget * 4);
+    db.execute("UPDATE workers SET heartbeat=?", [hb.to_string()])
+        .unwrap();
+    // A later manually paused attempt must not match the older auto-pause.
+    db.execute("UPDATE episode_pressure_actions SET attempt_id=99", [])
+        .unwrap();
+    server
+        .pressure_tick(
+            &files,
+            &schema,
+            healthy,
+            1,
+            uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
+            0.15,
+            true,
+        )
+        .unwrap();
+    assert_eq!(server.statuses(run).unwrap()[0].1, "paused");
+    db.execute("UPDATE episode_pressure_actions SET attempt_id=1", [])
+        .unwrap();
+    server
+        .pressure_tick(
+            &files,
+            &schema,
+            healthy,
+            1,
+            uenv_server::domain::placement_policy::PlacementStrategy::LeastLoaded,
+            0.15,
+            true,
+        )
+        .unwrap();
+    let assigned = server.assigned("w1").unwrap();
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(assigned[0].0["plan"]["attempt_id"], 2);
+    assert_eq!(assigned[0].0["consumed_usage"], result["usage"]);
+    assert_eq!(
+        assigned[0].0["plan"]["deadline_at_ms"],
+        plan["deadline_at_ms"]
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT resumed_attempt_id FROM episode_pressure_actions",
+            [],
+            |r| r.get::<_, u64>(0)
+        )
+        .unwrap(),
+        2
+    );
 }

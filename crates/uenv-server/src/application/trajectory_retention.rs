@@ -47,6 +47,18 @@ fn prune_inner(
     let files = access.file_store();
     let schema = ContractSchema::bundled();
     let mut protected = snapshot.protected_digests;
+    for checkpoint in snapshot.checkpoints {
+        for reference in
+            trajectory::result_references(&json!({"checkpoint":checkpoint}), &files, &schema)?
+        {
+            use uenv_common::ports::FileStore;
+            files.open_reader(&reference)?;
+            protected.insert(string(&reference, "digest")?.to_owned());
+            if protected.len() > 1_000_000 {
+                return Err(ControlError::new("MAINTENANCE_REFERENCE_LIMIT"));
+            }
+        }
+    }
     let mut candidates = BTreeMap::new();
     for reference in snapshot.files {
         candidates.insert(string(&reference, "digest")?.to_owned(), reference);

@@ -158,7 +158,12 @@ fn control_error(error: ControlError) -> RestError {
     } else {
         StatusCode::UNPROCESSABLE_ENTITY
     };
-    RestError::new(status, code)
+    let message = if code == "INSTANCE_IMAGE_MAPPING_NOT_FOUND" {
+        "INSTANCE_IMAGE_MAPPING_NOT_FOUND: image does not exist".to_owned()
+    } else {
+        code
+    };
+    RestError::new(status, message)
 }
 
 fn status_error(status: tonic::Status) -> RestError {
@@ -738,6 +743,7 @@ async fn interact(
     let response = crate::infrastructure::worker_client::proxy_instance(
         &endpoint,
         &forwarded,
+        &dispatch["plan"],
         &state.application.schema,
     )
     .await

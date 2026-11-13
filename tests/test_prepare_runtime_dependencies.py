@@ -14,6 +14,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy.runtime import prepare_runtime
 
 
+def write_test_wheel(directory, name, files, dependencies=(), *, version="1.0", extras=()):
+    """Small installable dependency fixtures shared by offline builder tests."""
+    normalized = name.replace("-", "_")
+    dist = f"{normalized}-{version}.dist-info"
+    target = directory / f"{normalized}-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(target, "w") as wheel:
+        for path, content in files.items():
+            wheel.writestr(path, content)
+        wheel.writestr(f"{dist}/METADATA", "Metadata-Version: 2.1\n"
+                       f"Name: {name}\nVersion: {version}\n"
+                       + "".join(f"Provides-Extra: {item}\n" for item in extras)
+                       + "".join(f"Requires-Dist: {item}\n" for item in dependencies))
+        wheel.writestr(f"{dist}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        wheel.writestr(f"{dist}/RECORD", "")
+    return target
+
+
 class LockedRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -36,17 +53,7 @@ class LockedRuntimeTests(unittest.TestCase):
         })
 
     def wheel(self, name, files, dependencies=()):
-        normalized = name.replace("-", "_")
-        dist = f"{normalized}-1.0.dist-info"
-        target = self.wheels / f"{normalized}-1.0-py3-none-any.whl"
-        with zipfile.ZipFile(target, "w") as wheel:
-            for path, content in files.items():
-                wheel.writestr(path, content)
-            wheel.writestr(f"{dist}/METADATA", "Metadata-Version: 2.1\n"
-                           f"Name: {name}\nVersion: 1.0\n"
-                           + "".join(f"Requires-Dist: {item}\n" for item in dependencies))
-            wheel.writestr(f"{dist}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
-            wheel.writestr(f"{dist}/RECORD", "")
+        target = write_test_wheel(self.wheels, name, files, dependencies)
         self.lines.append(f"{name}==1.0 --hash=sha256:{hashlib.sha256(target.read_bytes()).hexdigest()}")
         return target
 

@@ -100,6 +100,9 @@ export const stateNames: Record<string, string> = {
   completed: "已完成",
   failed: "执行失败",
   cancel_requested: "取消中",
+  pause_requested: "暂停中",
+  paused: "已暂停",
+  resuming: "恢复中",
   cancelled: "已取消",
   timeout: "执行超时",
   empty: "尚无任务",
@@ -107,7 +110,6 @@ export const stateNames: Record<string, string> = {
   draining: "排空中",
   stale: "状态更新超时",
   running: "训练中",
-  paused: "已停止",
   success: "已完成",
   pending: "待执行",
 };
@@ -120,6 +122,9 @@ export const stateColor: Record<string, string> = {
   running: "blue",
   queued: "orange",
   cancel_requested: "orange",
+  pause_requested: "orange",
+  paused: "orange",
+  resuming: "blue",
   draining: "orange",
   stale: "red",
 };

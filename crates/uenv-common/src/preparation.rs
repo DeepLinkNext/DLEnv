@@ -3,6 +3,17 @@
 use serde_json::{Value, json};
 use uenv_contracts::{ContractSchema, Result};
 
+/// Resolve the effective runtime with the same precedence for preparation,
+/// execution and scheduling identity. The package digest locks the fallback
+/// manifest when a caller only has the resolved plan.
+pub fn runtime<'a>(plan: &'a Value, manifest: Option<&'a Value>) -> Option<&'a Value> {
+    plan.get("runtime").or_else(|| {
+        (plan["backend"]["implementation"]["id"] != "backends/process")
+            .then(|| plan["task"].get("runtime").or_else(|| manifest.and_then(|m| m.get("runtime"))))
+            .flatten()
+    })
+}
+
 pub fn selection(plan: &Value) -> Result<Option<Value>> {
     if plan["execution_kind"] == "instance_interaction" {
         return Ok(None);
@@ -22,11 +33,7 @@ pub fn selection(plan: &Value) -> Result<Option<Value>> {
         "tools": tools,
         "backend": plan["backend"]["implementation"],
     });
-    if let Some(runtime) = plan.get("runtime").or_else(|| {
-        (plan["backend"]["implementation"]["id"] != "backends/process")
-            .then(|| plan["task"].get("runtime"))
-            .flatten()
-    }) {
+    if let Some(runtime) = runtime(plan, None) {
         selected["runtime"] = runtime.clone();
     }
     ContractSchema::bundled().validate("ResourceSelection", &selected)?;

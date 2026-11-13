@@ -1,14 +1,12 @@
 {
   "id": "datasets/swe-verified",
-  "version": "1.0.1",
+  "version": "1.0.19",
   "entrypoints": {
     "dataset_adapter": "swe_verified.dataset_adapter:SweVerifiedAdapter",
     "environment": "swe_verified.environment:SweVerifiedEnvironment",
     "scorer": "swe_verified.scorer:SweVerifiedScorer"
   },
-  "task_schema": "uenv://packages/datasets/swe-verified/1.0.1/SweVerifiedInput",
   "config_schemas": {},
-  "internet_access": false,
   "required_capabilities": [
     "exec.v1",
     "filesystem.v1"
@@ -18,16 +16,18 @@
   "schemas": [
     {
       "uri": "schemas/SweVerifiedInput.schema.json",
-      "digest": "sha256:32e22170f51351f282bca2bd054a3c3253f7b36c11bae2565764bae772b54a73",
-      "size_bytes": 1099,
+      "digest": "sha256:d67b898a98ad947760ef53483a1f773bbea28c0cfda131f3bc96a2a6b3cab1c5",
+      "size_bytes": 1348,
       "media_type": "application/schema+json"
     },
     {
       "uri": "schemas/SweVerifiedPrivateData.schema.json",
-      "digest": "sha256:fad749660f94126b05d77311e7dd54aabd4ba262bc5a85d006846208e24c3861",
-      "size_bytes": 1274,
+      "digest": "sha256:0197c81924f1b774567a0cfef2f49036c3e7034ea7e2d7d8d5635e019bc0a086",
+      "size_bytes": 1275,
       "media_type": "application/schema+json"
     }
   ],
-  "private_schema": "uenv://packages/datasets/swe-verified/1.0.1/SweVerifiedPrivateData"
+  "task_schema": "uenv://packages/datasets/swe-verified/1.0.19/SweVerifiedInput",
+  "internet_access": true,
+  "private_schema": "uenv://packages/datasets/swe-verified/1.0.19/SweVerifiedPrivateData"
 }

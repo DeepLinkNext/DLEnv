@@ -205,21 +205,107 @@ fn purpose_accepts_only_its_matching_training_configuration() {
 
 #[test]
 fn nine_plans_are_rebuilt_by_one_rust_resolver() {
-    let schema = ContractSchema::bundled();
+    check_contract_plan_fixtures(false);
+}
+
+#[test]
+#[ignore = "explicit fixture authoring: cargo test -p uenv-server --test plan regenerate_contract_plan_fixtures -- --ignored --exact"]
+fn regenerate_contract_plan_fixtures() {
+    check_contract_plan_fixtures(true);
+}
+
+fn write_fixture(path: impl AsRef<Path>, value: &Value) {
+    let path = path.as_ref();
+    if read(path) != *value {
+        fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(value).unwrap()),
+        )
+        .unwrap();
+    }
+}
+
+fn check_contract_plan_fixtures(regenerate: bool) {
+    let mut schema = ContractSchema::bundled();
     let generated = design_root().join("tests/fixtures/contracts");
     let mut packages: Vec<PathBuf> = fs::read_dir(generated.join("packages"))
         .unwrap()
         .filter_map(|entry| {
             let path = entry.unwrap().path();
-            path.join("manifest.json").exists().then_some(path)
+            (path.join("manifest.json").exists()
+                && generated
+                    .join("episodes")
+                    .join(path.file_name().unwrap())
+                    .is_dir())
+            .then_some(path)
         })
         .collect();
     packages.sort();
     assert_eq!(packages.len(), 9);
+    for package in &packages {
+        for entry in fs::read_dir(package.join("schemas")).unwrap() {
+            schema
+                .register_extension(read(entry.unwrap().path()))
+                .unwrap();
+        }
+    }
+    let mut episodes: Vec<PathBuf> = fs::read_dir(generated.join("episodes"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.join("batch_request.json").exists())
+        .collect();
+    episodes.sort();
+    assert_eq!(episodes.len(), 11);
 
-    for folder in packages {
-        let name = folder.file_name().unwrap();
-        let episode_folder = generated.join("episodes").join(name);
+    for episode_folder in episodes {
+        let name = episode_folder.file_name().unwrap();
+        let mut release = read(episode_folder.join("dataset_release.json"));
+        let folder = packages
+            .iter()
+            .find(|folder| {
+                read(folder.join("manifest.json"))["id"]
+                    == release["manifest"]["dataset_package"]["id"]
+            })
+            .unwrap();
+        let package = read(folder.join("manifest.json"));
+        let component = json!({"id":package["id"],"version":package["version"],"digest":uenv_contracts::digest(&package).unwrap()});
+        let mut expected = read(episode_folder.join("execution_plan.json"));
+        if regenerate {
+            // Rebind synthetic source data with the same canonical digest and
+            // sample-index implementation used by normal dataset publications.
+            let mut task = read(episode_folder.join("task.json"));
+            task["input_digest"] = json!(uenv_contracts::digest(&task["input"]).unwrap());
+            let mut episode = read(episode_folder.join("episode_request.json"));
+            episode["task"] = task.clone();
+            let mut sample = json!({"task":task});
+            if let Some(private) = episode.get("private_data") {
+                sample["private_data"] = private.clone();
+            }
+            release["manifest"]["dataset_package"] = component.clone();
+            release["execution_index"] =
+                json!({"samples":[uenv_common::dataset_catalog::sample_entry(&sample).unwrap()]});
+            let samples = json!([sample]);
+            release["manifest"]["files"][0]["digest"] =
+                json!(uenv_contracts::digest(&samples).unwrap());
+            release["manifest"]["files"][0]["size_bytes"] =
+                json!(uenv_contracts::canonical_bytes(&samples).unwrap().len());
+            release["manifest"]["execution_index"]["digest"] =
+                json!(uenv_contracts::digest(&release["execution_index"]).unwrap());
+            release["manifest"]["execution_index"]["size_bytes"] = json!(
+                uenv_contracts::canonical_bytes(&release["execution_index"])
+                    .unwrap()
+                    .len()
+            );
+            episode["resolved_dataset"] = json!({"dataset":release["manifest"]["dataset"],"manifest_digest":uenv_contracts::digest(&release["manifest"]).unwrap()});
+            let mut batch = read(episode_folder.join("batch_request.json"));
+            batch["run_spec"] = read(episode_folder.join("run_spec.json"));
+            batch["episodes"][0] = episode.clone();
+            expected["dataset_package"] = component.clone();
+            write_fixture(episode_folder.join("task.json"), &task);
+            write_fixture(episode_folder.join("episode_request.json"), &episode);
+            write_fixture(episode_folder.join("dataset_release.json"), &release);
+            write_fixture(episode_folder.join("batch_request.json"), &batch);
+        }
         let batch = read(episode_folder.join("batch_request.json"));
         validate_batch_submission(&batch, None, &schema).unwrap();
         validate_batch_submission(&batch, Some(&batch["run_spec"]), &schema).unwrap();
@@ -227,8 +313,14 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
         let episode = &batch["episodes"][0];
         assert_eq!(*run, read(episode_folder.join("run_spec.json")));
         assert_eq!(*episode, read(episode_folder.join("episode_request.json")));
-        let package = read(folder.join("manifest.json"));
-        let expected = read(episode_folder.join("execution_plan.json"));
+        assert_eq!(episode["task"], read(episode_folder.join("task.json")));
+        assert_eq!(expected["dataset_package"], component);
+        schema
+            .validate("TypedConfig", &episode["task"]["input"])
+            .unwrap();
+        if let Some(private) = episode.get("private_data") {
+            schema.validate("TypedConfig", private).unwrap();
+        }
         let task_schema = package["task_schema"].as_str().unwrap();
         let mut catalog = ComponentCatalog::default();
 
@@ -257,7 +349,9 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
 
                 requires_internet_access: package["internet_access"].as_bool().unwrap(),
 
-                requires_scoring_internet_access: false,
+                requires_scoring_internet_access: package["scoring_internet_access"]
+                    .as_bool()
+                    .unwrap_or(false),
 
                 supports_internet_access: false,
                 resource_prior: package.get("resource_prior").cloned(),
@@ -319,6 +413,10 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
         let rebuilt = resolver
             .resolve(episode, run, 1_800_000_000_000)
             .unwrap_or_else(|error| panic!("{}: {}", folder.display(), error.code));
+        if regenerate {
+            write_fixture(episode_folder.join("execution_plan.json"), &rebuilt);
+            expected = rebuilt.clone();
+        }
         assert_eq!(rebuilt, expected, "{}", folder.display());
         validate_execution_plan(&rebuilt, &schema).unwrap();
         // Unscored collection must not load private scoring material, even
@@ -374,7 +472,11 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
             ];
             let mut prior_catalog = ComponentCatalog::default();
             for identity in identities.iter().chain(
-                expected["tools"].as_array().unwrap().iter().map(|tool| &tool["implementation"]),
+                expected["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|tool| &tool["implementation"]),
             ) {
                 let mut metadata = catalog.get(identity).unwrap().clone();
                 if identity == &expected["dataset_package"] {
@@ -394,7 +496,10 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
             let prior_plan = prior_resolver
                 .resolve(episode, run, 1_800_000_000_000)
                 .unwrap();
-            assert_eq!(prior_plan["scheduling_prior"]["memory_bytes"], 4294967296u64);
+            assert_eq!(
+                prior_plan["scheduling_prior"]["memory_bytes"],
+                4294967296u64
+            );
             validate_execution_plan(&prior_plan, &schema).unwrap();
 
             for task_network in [false, true] {
@@ -428,7 +533,7 @@ fn nine_plans_are_rebuilt_by_one_rust_resolver() {
                         task_network || scoring_network
                     );
                     validate_execution_plan(&locked, &schema).unwrap();
-                    let retried = retry_execution_plan(&locked, &schema, 2).unwrap();
+                    let retried = retry_execution_plan(&locked, &schema, 1, 2).unwrap();
                     assert_eq!(
                         retried.get("scoring_internet_access"),
                         locked.get("scoring_internet_access")
@@ -575,7 +680,7 @@ fn retry_changes_only_attempt_and_digest() {
     let schema = ContractSchema::bundled();
     let path = design_root().join("tests/fixtures/contracts/episodes/gsm8k/execution_plan.json");
     let first = read(path);
-    let second = retry_execution_plan(&first, &schema, 2).unwrap();
+    let second = retry_execution_plan(&first, &schema, 1, 2).unwrap();
     assert_eq!(second["attempt_id"], 2);
     let mut first_without = first.as_object().unwrap().clone();
     let mut second_without = second.as_object().unwrap().clone();

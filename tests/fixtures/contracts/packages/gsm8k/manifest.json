@@ -1,30 +1,127 @@
 {
   "id": "datasets/gsm8k",
-  "version": "1.0.4",
+  "version": "1.0.8",
   "entrypoints": {
     "dataset_adapter": "gsm8k.dataset_adapter:Gsm8kAdapter",
     "environment": "gsm8k.environment:Gsm8kEnvironment",
     "scorer": "gsm8k.scorer:Gsm8kScorer"
   },
-  "task_schema": "uenv://packages/datasets/gsm8k/1.0.4/Gsm8kInput",
   "config_schemas": {},
-  "internet_access": false,
   "required_capabilities": [],
   "artifacts": [],
-  "provided_tools": [],
+  "provided_tools": [
+    {
+      "implementation": {
+        "id": "datasets/gsm8k/tools/add",
+        "version": "1.0.8"
+      },
+      "entrypoint": "gsm8k.tools:add",
+      "config_schema": "uenv://schemas/vnext/EmptyConfig",
+      "description": "计算两个整数的和。",
+      "input_schema": {
+        "uri": "schemas/add.input.schema.json",
+        "digest": "sha256:bb71e7839266fbff635741bc513a92ee4b1b2936c09757a763fba7b80542472f",
+        "size_bytes": 388,
+        "media_type": "application/schema+json"
+      },
+      "execution_scope": "sandbox",
+      "required_capabilities": [],
+      "side_effect": "read_only"
+    },
+    {
+      "implementation": {
+        "id": "datasets/gsm8k/tools/subtract",
+        "version": "1.0.8"
+      },
+      "entrypoint": "gsm8k.tools:subtract",
+      "config_schema": "uenv://schemas/vnext/EmptyConfig",
+      "description": "计算 left 减去 right。",
+      "input_schema": {
+        "uri": "schemas/subtract.input.schema.json",
+        "digest": "sha256:168860c03f70c5dc9e5bae0f4c79b96f790966fa61dae6ef58f0deaeab0db9e1",
+        "size_bytes": 398,
+        "media_type": "application/schema+json"
+      },
+      "execution_scope": "sandbox",
+      "required_capabilities": [],
+      "side_effect": "read_only"
+    },
+    {
+      "implementation": {
+        "id": "datasets/gsm8k/tools/multiply",
+        "version": "1.0.8"
+      },
+      "entrypoint": "gsm8k.tools:multiply",
+      "config_schema": "uenv://schemas/vnext/EmptyConfig",
+      "description": "计算两个整数的积。",
+      "input_schema": {
+        "uri": "schemas/multiply.input.schema.json",
+        "digest": "sha256:68b85534dbc09047c2cc90610faa9f2f5dd4fcd5435f827b8d286ff494ffe6fe",
+        "size_bytes": 398,
+        "media_type": "application/schema+json"
+      },
+      "execution_scope": "sandbox",
+      "required_capabilities": [],
+      "side_effect": "read_only"
+    },
+    {
+      "implementation": {
+        "id": "datasets/gsm8k/tools/divide",
+        "version": "1.0.8"
+      },
+      "entrypoint": "gsm8k.tools:divide",
+      "config_schema": "uenv://schemas/vnext/EmptyConfig",
+      "description": "计算整数相除的精确结果；不能整除时返回约分后的分数。",
+      "input_schema": {
+        "uri": "schemas/divide.input.schema.json",
+        "digest": "sha256:7938627f0a68c11d23f4cdf8148cc697a81506e088056fe621c72d9e86e9d86c",
+        "size_bytes": 394,
+        "media_type": "application/schema+json"
+      },
+      "execution_scope": "sandbox",
+      "required_capabilities": [],
+      "side_effect": "read_only"
+    }
+  ],
   "schemas": [
     {
       "uri": "schemas/Gsm8kInput.schema.json",
-      "digest": "sha256:71d967d36ef08480cd86e7a2708bdc4e57f606ddad87acc14c9e76d2969ea63e",
+      "digest": "sha256:95e8a3e1766a9114baada908f99676371b90022cee86c4099e1ddb6da940ac53",
       "size_bytes": 425,
       "media_type": "application/schema+json"
     },
     {
       "uri": "schemas/Gsm8kPrivateData.schema.json",
-      "digest": "sha256:38d1c42d523802eedd40a8bd8950896828fd69538e77178186ff1da3c26e77e7",
+      "digest": "sha256:b8d74375136061371c48b9486be9bec9cf6e170ee27bc1c18a6e8c432cd572f0",
       "size_bytes": 433,
+      "media_type": "application/schema+json"
+    },
+    {
+      "uri": "schemas/add.input.schema.json",
+      "digest": "sha256:bb71e7839266fbff635741bc513a92ee4b1b2936c09757a763fba7b80542472f",
+      "size_bytes": 388,
+      "media_type": "application/schema+json"
+    },
+    {
+      "uri": "schemas/subtract.input.schema.json",
+      "digest": "sha256:168860c03f70c5dc9e5bae0f4c79b96f790966fa61dae6ef58f0deaeab0db9e1",
+      "size_bytes": 398,
+      "media_type": "application/schema+json"
+    },
+    {
+      "uri": "schemas/multiply.input.schema.json",
+      "digest": "sha256:68b85534dbc09047c2cc90610faa9f2f5dd4fcd5435f827b8d286ff494ffe6fe",
+      "size_bytes": 398,
+      "media_type": "application/schema+json"
+    },
+    {
+      "uri": "schemas/divide.input.schema.json",
+      "digest": "sha256:7938627f0a68c11d23f4cdf8148cc697a81506e088056fe621c72d9e86e9d86c",
+      "size_bytes": 394,
       "media_type": "application/schema+json"
     }
   ],
-  "private_schema": "uenv://packages/datasets/gsm8k/1.0.4/Gsm8kPrivateData"
+  "task_schema": "uenv://packages/datasets/gsm8k/1.0.8/Gsm8kInput",
+  "internet_access": true,
+  "private_schema": "uenv://packages/datasets/gsm8k/1.0.8/Gsm8kPrivateData"
 }

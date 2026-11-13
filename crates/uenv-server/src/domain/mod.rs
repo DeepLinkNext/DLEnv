@@ -11,3 +11,5 @@ pub mod monitoring;
 pub mod retention;
 
 pub mod worker_capacity;
+
+pub mod memory_profile;

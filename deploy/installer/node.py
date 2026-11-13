@@ -242,7 +242,7 @@ def configuration_settings(release, home, settings):
         worker = values["worker"]
         check_component_sources(worker["components"], home, settings)
         capacity = worker["resource_capacity"]
-        for key in ("cpu_cores", "memory_bytes", "disk_bytes", "process_limit"):
+        for key in ("cpu_cores", "memory_bytes", "process_limit"):
             value = capacity[key]
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0 or (key != "cpu_cores" and type(value) is not int):
                 raise ValueError(f"Invalid worker.yaml resource_capacity.{key}")
@@ -503,12 +503,25 @@ def probe_configuration(home, release, generation, settings):
     return json.dumps(config)
 
 
-def control_resources(release, settings):
+def control_resources_command(release, settings):
+    return [str(Path(release) / "bin/uenv-worker"), "--control-resources",
+            str(settings["worker_capacity"]), str(settings["resource_capacity"]["disk_bytes"])]
+
+
+def control_resources(release, settings, *, remote=None):
     # The Worker owns this rule; preflight asks the exact binary being installed.
-    result = run([release / "bin/uenv-worker", "--control-resources", str(settings["worker_capacity"]),
-                  str(settings["resource_capacity"]["disk_bytes"])],
-                 text=True, capture_output=True, timeout=10)
-    return json.loads(result.stdout)
+    argv = control_resources_command(release, settings)
+    output = remote.run(argv, timeout=10) if remote else run(
+        argv, text=True, capture_output=True, timeout=10).stdout
+    value = json.loads(output)
+    import math
+    for field in ("cpu_cores", "memory_bytes", "process_limit"):
+        number = value.get(field)
+        if isinstance(number, bool) or not isinstance(number, (int, float)) or not math.isfinite(number) or number <= 0:
+            raise ValueError("Invalid Worker control resource budget: " + field)
+        if field != "cpu_cores" and not isinstance(number, int):
+            raise ValueError("Non-integer Worker control resource budget: " + field)
+    return value
 
 
 def registry_environment(settings):
@@ -931,14 +944,27 @@ def relocate_uninstaller(home, config_dir=None):
     argv = ["--action", "uninstall", "--prefix", str(home), "--yes"]
     if config_dir is not None:
         argv += ["--config-dir", str(config_dir.resolve(strict=True))]
-    temporary = Path(tempfile.mkdtemp(prefix="uenv-uninstall-"))
+    # TMPDIR may point into the owned release, even the interpreter being
+    # copied. Use Linux /tmp only after checking its real external location.
+    temporary_root = Path("/tmp").resolve(strict=True)
+    if (temporary_root.is_relative_to(home.resolve())
+            or temporary_root.is_relative_to(Path(sys.base_prefix).resolve())):
+        raise ValueError("No safe external temporary directory for uninstall")
+    temporary = Path(tempfile.mkdtemp(prefix="uenv-uninstall-", dir=temporary_root))
     try:
         shutil.copytree(Path(sys.base_prefix), temporary / "python", symlinks=False)
         deployment = temporary / "deploy"
         deployment.mkdir()
         shutil.copy2(ROOT / "deploy/__init__.py", deployment / "__init__.py")
-        shutil.copytree(ROOT / "deploy/installer", deployment / "installer",
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        # The installer reuses runtime preparation helpers while importing its
+        # release module. Preserve that dependency after leaving the release.
+        for module in ("installer", "runtime"):
+            shutil.copytree(ROOT / "deploy" / module, deployment / module,
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        from deploy.installer.content import pyyaml_wheel
+        wheels = temporary / "wheels"
+        wheels.mkdir()
+        shutil.copy2(pyyaml_wheel(ROOT), wheels)
         # Replace this process so it no longer maps the owned interpreter. The
         # shell cleans the temporary interpreter only after its child exits.
         os.chdir(temporary.parent)

@@ -129,7 +129,7 @@ message RunCatalogQuery {
   optional int64 limit = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】页大小\",\"minimum\":1,\"maximum\":100}"];
   optional string search = 3 [(field_rule) = "{\"description\":\"【功能：运行管理】名称/身份/数据集搜索\",\"maxLength\":200}"];
   optional string purpose = 4 [(field_rule) = "{\"description\":\"【功能：运行管理】用途过滤\",\"enum\":[\"training\",\"evaluation\",\"trajectory_collection\"]}"];
-  optional string state = 5 [(field_rule) = "{\"description\":\"【功能：运行管理】统一执行状态过滤\",\"enum\":[\"preparing\",\"queued\",\"dispatched\",\"running\",\"cancel_requested\",\"completed\",\"failed\",\"cancelled\",\"timeout\",\"unknown\"]}"];
+  optional string state = 5 [(field_rule) = "{\"description\":\"【功能：运行管理】统一执行状态过滤\",\"enum\":[\"preparing\",\"queued\",\"dispatched\",\"running\",\"pause_requested\",\"paused\",\"resuming\",\"cancel_requested\",\"completed\",\"failed\",\"cancelled\",\"timeout\",\"unknown\"]}"];
   optional string sort = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】稳定排序\",\"enum\":[\"newest\",\"oldest\",\"name\"]}"];
   optional string training_id = 7 [(field_rule) = "{\"description\":\"【功能：运行管理】仅某训练的采样记录\",\"minLength\":1,\"maxLength\":256}"];
   optional string workspace_id = 8 [(field_rule) = "{\"description\":\"【功能：平台权限】由可信管理网关注入的工作空间身份；内部历史记录省略\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
@@ -149,13 +149,13 @@ message RunCatalogItem {
   option (message_rule) = "{\"description\":\"【功能：运行管理】普通 Run 和训练的共同摘要；类型专用数据保留在登记中\",\"additionalProperties\":false}";
   optional ManagedRecord record = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】登记与最后观测\"}"];
   optional string purpose = 2 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】用途\",\"enum\":[\"training\",\"evaluation\",\"trajectory_collection\"]}"];
-  optional string state = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】统一执行状态\",\"enum\":[\"preparing\",\"queued\",\"dispatched\",\"running\",\"cancel_requested\",\"completed\",\"failed\",\"cancelled\",\"timeout\",\"unknown\"]}"];
+  optional string state = 3 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】统一执行状态\",\"enum\":[\"preparing\",\"queued\",\"dispatched\",\"running\",\"pause_requested\",\"paused\",\"resuming\",\"cancel_requested\",\"completed\",\"failed\",\"cancelled\",\"timeout\",\"unknown\"]}"];
   optional int64 accepted = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】已接纳 Episode 数\",\"minimum\":0}"];
   optional int64 ended = 5 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】已结束 Episode 数\",\"minimum\":0}"];
   optional RunResultSummary results = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】业务结果\"}"];
   optional int64 sampling_runs = 7 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】训练关联 Run 数\",\"minimum\":0}"];
   optional bool stale = 8 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】观测是否过期；不能替换真实状态\"}"];
-  optional string phase = 9 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】执行阶段与结束原因分开\",\"enum\":[\"preparing\",\"queued\",\"dispatched\",\"running\",\"ended\",\"unknown\"]}"];
+  optional string phase = 9 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行管理】执行阶段与结束原因分开\",\"enum\":[\"preparing\",\"queued\",\"dispatched\",\"running\",\"pause_requested\",\"paused\",\"resuming\",\"ended\",\"unknown\"]}"];
   optional string termination_reason = 10 [(field_rule) = "{\"description\":\"【功能：运行管理】仅结束后给出原因\",\"enum\":[\"completed\",\"failed\",\"cancelled\",\"timeout\"]}"];
 }
 

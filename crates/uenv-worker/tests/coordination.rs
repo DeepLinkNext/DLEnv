@@ -103,7 +103,14 @@ fn setup(
             WorkerLedger::open(&path.join("worker.db")).unwrap(),
             path.join("files"),
         )
-        .unwrap(),
+        .unwrap()
+        .with_checkpoint_store(
+            uenv_worker::application::checkpoint::CheckpointStore::open(
+                &path.join("checkpoints.db"),
+                &path.join("files"),
+            )
+            .unwrap(),
+        ),
     );
     let server = Arc::new(Server::default());
     let coordinator = WorkerCoordinator::new(
@@ -113,6 +120,150 @@ fn setup(
         support::preparation(),
     );
     (service, coordinator, server, dispatch)
+}
+
+#[tokio::test]
+async fn startup_recovery_serializes_existing_claims_and_keeps_cancel_and_reporting_live() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, coordinator, server, first) = setup(tmp.path());
+    let mut second = first.clone();
+    second["plan"]["episode_id"] = json!("second-recovery");
+    second["plan"] = seal_plan(&second["plan"]).unwrap();
+    second["lease"] = uenv_server::application::lease::issue(
+        "w1",
+        1,
+        second["plan"]["deadline_at_ms"].as_u64().unwrap(),
+    )
+    .unwrap();
+    {
+        let mut ledger = WorkerLedger::open(&tmp.path().join("worker.db")).unwrap();
+        for dispatch in [&first, &second] {
+            assert!(
+                ledger
+                    .claim(
+                        dispatch,
+                        service.schema(),
+                        "w1",
+                        1,
+                        SystemClock.unix_time_ms(),
+                        2
+                    )
+                    .unwrap()
+            );
+        }
+    }
+    coordinator
+        .recover_interrupted(vec![
+            (first.clone(), json!({})),
+            (second.clone(), json!({})),
+        ])
+        .unwrap();
+    coordinator.dispatch(first.clone()).await.unwrap();
+    coordinator.pause_episode(first.clone()).await.unwrap();
+    assert!(
+        service
+            .checkpoint_store()
+            .unwrap()
+            .pause_requested(
+                first["plan"]["episode_id"].as_str().unwrap(),
+                1,
+                first["lease"]["lease_id"].as_str().unwrap()
+            )
+            .unwrap()
+    );
+    let mut unclaimed = first.clone();
+    unclaimed["plan"]["episode_id"] = json!("new-during-recovery");
+    unclaimed["plan"] = seal_plan(&unclaimed["plan"]).unwrap();
+    unclaimed["admission_mode"] = json!("resources");
+    unclaimed["scheduling_estimate"] = json!({"resources":first["plan"]["backend"]["resources"],"source":"request_spec","profile_version":0});
+    assert_eq!(
+        coordinator.dispatch(unclaimed).await.unwrap_err().code,
+        "WORKER_RECOVERING"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.downloads.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    coordinator.synchronize().await.unwrap();
+    assert_eq!(server.heartbeat.lock().unwrap()["draining"], true);
+    assert_eq!(server.downloads.load(Ordering::SeqCst), 1);
+    coordinator.abort_dispatch(&first).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.downloads.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(service.pending_reports().unwrap().len(), 1);
+    coordinator.abort_dispatch(&second).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !coordinator.is_serving().unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    server.accept.store(true, Ordering::SeqCst);
+    coordinator.report_results().await.unwrap();
+    assert!(service.pending_reports().unwrap().is_empty());
+    assert!(service.ready_to_stop().unwrap());
+}
+
+#[tokio::test]
+async fn pause_rpc_before_dispatch_uses_one_admission_and_fenced_intent() {
+    use uenv_contracts::protocol::worker_service_server::WorkerService;
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, coordinator, server, dispatch) = setup(tmp.path());
+    let rpc = uenv_worker::interfaces::worker_grpc::WorkerGrpc::new(
+        Arc::new(coordinator.clone()),
+        Arc::new(contract_schema()),
+    );
+    let request =
+        uenv_contracts::wire::from_json("DispatchRequest", &dispatch, &contract_schema()).unwrap();
+    rpc.pause_episode(tonic::Request::new(request))
+        .await
+        .unwrap();
+    let id = dispatch["plan"]["episode_id"].as_str().unwrap().to_owned();
+    assert!(
+        service
+            .checkpoint_store()
+            .unwrap()
+            .pause_requested(&id, 1, dispatch["lease"]["lease_id"].as_str().unwrap())
+            .unwrap()
+    );
+    coordinator.dispatch(dispatch.clone()).await.unwrap();
+    coordinator.pause_episode(dispatch.clone()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while server.downloads.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.downloads.load(Ordering::SeqCst), 1);
+    coordinator.cancel_episode(&id).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), coordinator.wait_for_results())
+        .await
+        .unwrap();
+    assert!(
+        !service
+            .checkpoint_store()
+            .unwrap()
+            .pause_requested(&id, 1, dispatch["lease"]["lease_id"].as_str().unwrap())
+            .unwrap()
+    );
+    coordinator.pause_episode(dispatch.clone()).await.unwrap();
+    assert!(
+        !service
+            .checkpoint_store()
+            .unwrap()
+            .pause_requested(&id, 1, dispatch["lease"]["lease_id"].as_str().unwrap())
+            .unwrap()
+    );
 }
 #[tokio::test]
 async fn readiness_tracks_server_registration_failure_and_recovery() {
@@ -217,23 +368,110 @@ async fn rejected_claim_never_acknowledges_or_downloads_inputs() {
 }
 
 #[tokio::test]
-async fn result_notification_wakes_a_waiting_reporter_only_after_persistence() {
+async fn abort_dispatch_cancels_a_claimed_agent_and_notifies_after_persistence() {
     let tmp = tempfile::tempdir().unwrap();
     let (service, coordinator, server, dispatch) = setup(tmp.path());
     let reporter = coordinator.clone();
     let waiting = tokio::spawn(async move { reporter.wait_for_results().await });
     coordinator.dispatch(dispatch.clone()).await.unwrap();
-    coordinator
-        .cancel_episode(dispatch["plan"]["episode_id"].as_str().unwrap())
-        .unwrap();
+    coordinator.abort_dispatch(&dispatch).unwrap();
+    coordinator.abort_dispatch(&dispatch).unwrap();
     tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(service.pending_reports().unwrap().len(), 1);
+    assert!(
+        !service
+            .is_cancelled(dispatch["plan"]["episode_id"].as_str().unwrap())
+            .unwrap()
+    );
     server.accept.store(true, Ordering::SeqCst);
     coordinator.report_results().await.unwrap();
     assert!(service.pending_reports().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn abort_dispatch_rpc_settles_unclaimed_and_claimed_instances_and_notifies() {
+    use pb::worker_service_server::WorkerService;
+    use uenv_contracts::{protocol as pb, wire};
+    use uenv_worker::interfaces::worker_grpc::WorkerGrpc;
+    for claimed in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (service, coordinator, server, mut dispatch) = setup(tmp.path());
+        let resources = dispatch["plan"]["backend"]["resources"].clone();
+        dispatch["plan"] = seal_plan(&json!({
+            "episode_id":"instance-abort","run_id":"instance-run","attempt_id":1,
+            "purpose":"trajectory_collection","execution_kind":"instance_interaction",
+            "seed":0,"required_capabilities":["local_instance.v1"],"internet_access":false,
+            "tools":[],"deadline_at_ms":SystemClock.unix_time_ms()+60000,
+            "scheduling_resources":resources,
+            "limits":{"total_timeout_ms":60000,"finalize_reserve_ms":30000},
+            "instance":{"image":"img:1","cluster_name":"dbox","ttl_seconds":60,
+                "user":"alice","project":"p","credential_ref":"placeholder",
+                "network_policy":"restricted","session_timeout_ms":60000,"resources":resources}
+        }))
+        .unwrap();
+        let schema = Arc::new(contract_schema());
+        if claimed {
+            let mut ledger = WorkerLedger::open(&tmp.path().join("worker.db")).unwrap();
+            assert!(
+                ledger
+                    .claim(&dispatch, &schema, "w1", 1, SystemClock.unix_time_ms(), 1)
+                    .unwrap()
+            );
+            ledger
+                .save_instance_state(
+                    "instance-abort",
+                    1,
+                    "pending",
+                    Some(&json!({"creation_state":"not_started"})),
+                    SystemClock.unix_time_ms(),
+                )
+                .unwrap();
+        }
+        let rpc = WorkerGrpc::new(Arc::new(coordinator.clone()), schema.clone());
+        for _ in 0..2 {
+            let request = tonic::Request::new(
+                wire::from_json("DispatchRequest", &dispatch, &schema).unwrap(),
+            );
+            assert_eq!(
+                rpc.abort_dispatch(request)
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .accepted,
+                Some(true)
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(1), coordinator.wait_for_results())
+            .await
+            .unwrap();
+        let reports = service.pending_reports().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0]["result"]["execution_status"], "cancelled");
+        assert_eq!(reports[0]["result"]["cleanup_status"], "completed");
+        assert!(!service.is_cancelled("instance-abort").unwrap());
+        if claimed {
+            assert_eq!(
+                service
+                    .instance_state("instance-abort", 1)
+                    .unwrap()
+                    .unwrap()["state"],
+                "error"
+            );
+        } else {
+            assert!(
+                service
+                    .instance_state("instance-abort", 1)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        coordinator.dispatch(dispatch).await.unwrap();
+        assert_eq!(service.pending_reports().unwrap(), reports);
+        assert_eq!(server.downloads.load(Ordering::SeqCst), 0);
+    }
 }
 
 fn contract_schema() -> ContractSchema {
@@ -423,32 +661,203 @@ async fn slow_outbox_delivery_is_bounded_without_duplicate_or_lost_acknowledgmen
 
 #[tokio::test]
 async fn instance_state_rpc_projects_private_sessions_and_validates_the_contract() {
-    use uenv_contracts::{protocol as pb, wire};
     use pb::worker_service_server::WorkerService;
+    use uenv_contracts::{protocol as pb, wire};
     use uenv_worker::interfaces::worker_grpc::WorkerGrpc;
     let tmp = tempfile::tempdir().unwrap();
     let (_, coordinator, _, _) = setup(tmp.path());
     let schema = Arc::new(contract_schema());
     let rpc = WorkerGrpc::new(Arc::new(coordinator), schema.clone());
     let ledger = WorkerLedger::open(&tmp.path().join("worker.db")).unwrap();
-    let query = |attempt| tonic::Request::new(pb::InstanceRequest {
-        episode_id: Some("instance-a".into()), attempt_id: Some(attempt),
-    });
-    assert_eq!(rpc.get_instance_state(query(1)).await.unwrap_err().code(), tonic::Code::NotFound);
+    let query = |attempt| {
+        tonic::Request::new(pb::InstanceRequest {
+            episode_id: Some("instance-a".into()),
+            attempt_id: Some(attempt),
+        })
+    };
+    assert_eq!(
+        rpc.get_instance_state(query(1)).await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
     for state in ["pending", "ready", "closing", "closed", "error"] {
-        let handle = if state == "error" { json!({"error":"OPEN_FAILED"}) }
-            else { json!({"backend_session":"private-session", "private_data":"not-public"}) };
-        ledger.save_instance_state("instance-a", 1, state, Some(&handle), 123).unwrap();
-        let value = wire::to_json("InstanceState", &rpc.get_instance_state(query(1)).await.unwrap().into_inner(), &schema).unwrap();
+        let handle = if state == "error" {
+            json!({"error":"OPEN_FAILED"})
+        } else {
+            json!({"backend_session":"private-session", "private_data":"not-public"})
+        };
+        ledger
+            .save_instance_state("instance-a", 1, state, Some(&handle), 123)
+            .unwrap();
+        let value = wire::to_json(
+            "InstanceState",
+            &rpc.get_instance_state(query(1)).await.unwrap().into_inner(),
+            &schema,
+        )
+        .unwrap();
         assert_eq!(value["episode_id"], "instance-a");
         assert_eq!(value["state"], state);
         assert_eq!(value["updated_at_ms"], 123);
         assert!(value.get("handle").is_none());
         assert!(!value.to_string().contains("private-session"));
-        if state == "error" { assert_eq!(value["error"], "OPEN_FAILED"); }
-        else { assert!(value.get("error").is_none()); }
-        assert_eq!(rpc.get_instance_state(query(2)).await.unwrap_err().code(), tonic::Code::NotFound);
+        if state == "error" {
+            assert_eq!(value["error"], "OPEN_FAILED");
+        } else {
+            assert!(value.get("error").is_none());
+        }
+        assert_eq!(
+            rpc.get_instance_state(query(2)).await.unwrap_err().code(),
+            tonic::Code::NotFound
+        );
     }
-    ledger.save_instance_state("instance-a", 1, "invalid-state", None, 124).unwrap();
-    assert_eq!(rpc.get_instance_state(query(1)).await.unwrap_err().message(), "INVALID_CONTRACT:InstanceState");
+    ledger
+        .save_instance_state("instance-a", 1, "invalid-state", None, 124)
+        .unwrap();
+    assert_eq!(
+        rpc.get_instance_state(query(1))
+            .await
+            .unwrap_err()
+            .message(),
+        "INVALID_CONTRACT:InstanceState"
+    );
+}
+
+#[tokio::test]
+async fn instance_operation_rpc_projects_all_states_without_private_digest() {
+    use pb::worker_service_server::WorkerService;
+    use uenv_contracts::{protocol as pb, wire};
+    use uenv_worker::interfaces::worker_grpc::WorkerGrpc;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, coordinator, _, _) = setup(tmp.path());
+    let schema = Arc::new(contract_schema());
+    let rpc = WorkerGrpc::new(Arc::new(coordinator), schema.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let rpc_server = rpc.clone();
+    let serving = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(pb::worker_service_server::WorkerServiceServer::new(
+                rpc_server,
+            ))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let ledger = WorkerLedger::open(&tmp.path().join("worker.db")).unwrap();
+    let query = |episode: &str, attempt, operation: &str| {
+        tonic::Request::new(pb::InstanceOperationRequest {
+            episode_id: Some(episode.into()),
+            attempt_id: Some(attempt),
+            operation_id: Some(operation.into()),
+        })
+    };
+    assert_eq!(
+        rpc.get_instance_operation(query("instance-a", 1, "operation-a"))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+    for (state, response) in [
+        ("in_progress", None),
+        ("completed", Some(json!({"stdout":"hello","exit_code":0}))),
+        ("known_error", Some(json!({"error":"EPISODE_CANCELLED"}))),
+        ("unknown", None),
+    ] {
+        ledger
+            .record_instance_operation(
+                "instance-a",
+                1,
+                "operation-a",
+                "private-payload-digest",
+                state,
+                response.as_ref(),
+                123,
+            )
+            .unwrap();
+        let value = wire::to_json(
+            "InstanceOperation",
+            &rpc.get_instance_operation(query("instance-a", 1, "operation-a"))
+                .await
+                .unwrap()
+                .into_inner(),
+            &schema,
+        )
+        .unwrap();
+        assert_eq!(
+            value,
+            json!({"operation_id":"operation-a","state":state,
+                                "response":response,"updated_at_ms":123})
+        );
+        // The public Server fallback uses this client for both gRPC and REST.
+        let forwarded = uenv_server::infrastructure::worker_client::instance_operation(
+            &endpoint,
+            &json!({"episode_id":"instance-a","attempt_id":1,"operation_id":"operation-a"}),
+            &schema,
+        )
+        .await
+        .unwrap();
+        assert_eq!(forwarded, value);
+        assert!(!value.to_string().contains("private-payload-digest"));
+        for (episode, attempt, operation) in [
+            ("other-instance", 1, "operation-a"),
+            ("instance-a", 2, "operation-a"),
+            ("instance-a", 1, "other-operation"),
+        ] {
+            assert_eq!(
+                rpc.get_instance_operation(query(episode, attempt, operation))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::NotFound
+            );
+        }
+    }
+    ledger
+        .record_instance_operation(
+            "instance-a",
+            1,
+            "operation-a",
+            "private-payload-digest",
+            "invalid-state",
+            None,
+            124,
+        )
+        .unwrap();
+    assert_eq!(
+        rpc.get_instance_operation(query("instance-a", 1, "operation-a"))
+            .await
+            .unwrap_err()
+            .message(),
+        "INVALID_CONTRACT:InstanceOperation"
+    );
+    serving.abort();
+}
+
+#[tokio::test]
+async fn instance_pause_is_rejected_before_dispatch_admission() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (service, coordinator, server, mut dispatch) = setup(tmp.path());
+    dispatch["plan"]["execution_kind"] = json!("instance_interaction");
+    assert_eq!(
+        coordinator
+            .pause_episode(dispatch.clone())
+            .await
+            .unwrap_err()
+            .code,
+        "CHECKPOINT_EXECUTION_UNSUPPORTED"
+    );
+    assert_eq!(service.heartbeat().unwrap()["active_leases"], json!([]));
+    assert!(service.pending_reports().unwrap().is_empty());
+    assert_eq!(server.downloads.load(Ordering::SeqCst), 0);
+    assert!(
+        !service
+            .checkpoint_store()
+            .unwrap()
+            .pause_requested(
+                dispatch["plan"]["episode_id"].as_str().unwrap(),
+                1,
+                dispatch["lease"]["lease_id"].as_str().unwrap()
+            )
+            .unwrap()
+    );
 }

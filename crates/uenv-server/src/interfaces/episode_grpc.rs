@@ -159,6 +159,7 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
                 .cancel_run(&request, SystemClock.unix_time_ms())
                 .map_err(status)?;
             Ok(Response::new(pb::Ack {
+                negotiated_capabilities: Vec::new(),
                 accepted: Some(true),
                 code: Some("OK".into()),
                 message: Some("Run cancellation recorded".into()),
@@ -369,6 +370,7 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
                 .cancel(&request, SystemClock.unix_time_ms())
                 .map_err(status)?;
             Ok(Response::new(pb::Ack {
+                negotiated_capabilities: Vec::new(),
                 accepted: Some(true),
                 code: Some("OK".into()),
                 message: Some("Cancellation recorded".into()),
@@ -395,6 +397,7 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
                 .pause(&request, SystemClock.unix_time_ms())
                 .map_err(status)?;
             Ok(Response::new(pb::Ack {
+                negotiated_capabilities: Vec::new(),
                 accepted: Some(true),
                 code: Some("OK".into()),
                 message: Some("Pause recorded; the episode stops at the next safe boundary".into()),
@@ -421,6 +424,7 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
                 .resume(&request, SystemClock.unix_time_ms())
                 .map_err(status)?;
             Ok(Response::new(pb::Ack {
+                negotiated_capabilities: Vec::new(),
                 accepted: Some(true),
                 code: Some("OK".into()),
                 message: Some("Resume queued from the committed checkpoint".into()),
@@ -443,7 +447,10 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
             .instance_dispatch(&episode_id, &caller)
             .map_err(status)?;
         let state = app
-            .instance_state_projection(&episode_id, dispatch["plan"]["attempt_id"].as_u64().unwrap())
+            .instance_state_projection(
+                &episode_id,
+                dispatch["plan"]["attempt_id"].as_u64().unwrap(),
+            )
             .map_err(status)?;
         wire::from_json("InstanceState", &state, &app.schema)
             .map(Response::new)
@@ -515,9 +522,13 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         let mut forwarded = query;
         forwarded["attempt_id"] = dispatch["plan"]["attempt_id"].clone();
         forwarded["lease"] = dispatch["lease"].clone();
-        let response =
-            crate::infrastructure::worker_client::proxy_instance(endpoint, &forwarded, &app.schema)
-                .await?;
+        let response = crate::infrastructure::worker_client::proxy_instance(
+            endpoint,
+            &forwarded,
+            &dispatch["plan"],
+            &app.schema,
+        )
+        .await?;
         wire::from_json("InstanceInteractionResponse", &response, &app.schema)
             .map(Response::new)
             .map_err(status)
@@ -544,6 +555,7 @@ impl pb::episode_service_server::EpisodeService for EpisodeGrpc {
         crate::infrastructure::worker_client::close_instance(endpoint, &forwarded, &app.schema)
             .await?;
         Ok(Response::new(pb::Ack {
+            negotiated_capabilities: Vec::new(),
             accepted: Some(true),
             code: Some("ACCEPTED".into()),
             message: Some("Instance close accepted".into()),

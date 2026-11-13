@@ -1,5 +1,5 @@
 id: tools/arithmetic
-version: 1.0.2
+version: 1.0.3
 entrypoints:
   tools: uenv_arithmetic.tools
 models: {}

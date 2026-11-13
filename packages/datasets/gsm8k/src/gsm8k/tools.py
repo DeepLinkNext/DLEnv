@@ -4,25 +4,25 @@ from uenv.sdk import Observation
 from uenv.sdk.tools import tool
 
 
-@tool(execution_scope="sandbox", side_effect="read_only")
+@tool(execution_scope="sandbox", side_effect="read_only", checkpoint_replay_safe=True)
 def add(left: int, right: int) -> Observation:
     """计算两个整数的和。"""
     return Observation(content=str(left + right))
 
 
-@tool(execution_scope="sandbox", side_effect="read_only")
+@tool(execution_scope="sandbox", side_effect="read_only", checkpoint_replay_safe=True)
 def subtract(left: int, right: int) -> Observation:
     """计算 left 减去 right。"""
     return Observation(content=str(left - right))
 
 
-@tool(execution_scope="sandbox", side_effect="read_only")
+@tool(execution_scope="sandbox", side_effect="read_only", checkpoint_replay_safe=True)
 def multiply(left: int, right: int) -> Observation:
     """计算两个整数的积。"""
     return Observation(content=str(left * right))
 
 
-@tool(execution_scope="sandbox", side_effect="read_only")
+@tool(execution_scope="sandbox", side_effect="read_only", checkpoint_replay_safe=True)
 def divide(left: int, right: int) -> Observation:
     """计算整数相除的精确结果；不能整除时返回约分后的分数。"""
     if right == 0:

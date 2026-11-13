@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/swe-smith/1.0.2/SweSmithInput",
+  "$id": "uenv://packages/datasets/swe-smith/1.0.30/SweSmithInput",
   "title": "SweSmithInput",
   "description": "Model-visible SWE-smith task.",
   "type": "object",
@@ -24,6 +24,17 @@
       "type": "string",
       "description": "Sandbox workspace path",
       "minLength": 1
+    },
+    "setup_argv": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "description": "Source repository setup before Agent execution",
+      "default": []
     },
     "runtime_assets": {
       "type": "array",

@@ -480,14 +480,7 @@ impl EpisodeApplication {
             .cloned()
             .unwrap_or(serde_json::Value::Null);
         let files = LocalFileStore::open(&self.files)?;
-        let mut reader = files
-            .open_reader(&state_ref)
-            .map_err(|_| ControlError::new("CHECKPOINT_STATE_MISSING"))?;
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut reader, &mut bytes)
-            .map_err(|_| ControlError::new("CHECKPOINT_STATE_MISSING"))?;
-        let state: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| ControlError::new("CHECKPOINT_STATE_INVALID"))?;
+        let state = uenv_common::validation::read_checkpoint_state(&files, &state_ref)?;
         repository.resume_episode(episode_id, &state, &self.schema, now)?;
         drop(repository);
         self.changed.notify_one();
@@ -644,7 +637,12 @@ impl EpisodeApplication {
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
             .report_instance_state(worker_id, value, now)
     }
-    pub fn report_instance_operation(&self, worker_id: &str, value: &Value, now: u64) -> Result<()> {
+    pub fn report_instance_operation(
+        &self,
+        worker_id: &str,
+        value: &Value,
+        now: u64,
+    ) -> Result<()> {
         self.schema.validate("InstanceOperationReport", value)?;
         self.repository
             .lock()
@@ -657,17 +655,25 @@ impl EpisodeApplication {
     /// Worker's private session record while it is being opened.
     pub fn instance_state_projection(&self, episode_id: &str, attempt_id: u64) -> Result<Value> {
         use uenv_common::ports::{Clock, SystemClock};
-        let state = self.repository
+        let state = self
+            .repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?
             .instance_state_projection(episode_id, attempt_id)?;
-        Ok(state.unwrap_or_else(|| serde_json::json!({
-            "episode_id": episode_id,
-            "state": "pending",
-            "updated_at_ms": SystemClock.unix_time_ms(),
-        })))
+        Ok(state.unwrap_or_else(|| {
+            serde_json::json!({
+                "episode_id": episode_id,
+                "state": "pending",
+                "updated_at_ms": SystemClock.unix_time_ms(),
+            })
+        }))
     }
-    pub fn instance_operation_projection(&self, episode_id: &str, attempt_id: u64, operation_id: &str) -> Result<Option<Value>> {
+    pub fn instance_operation_projection(
+        &self,
+        episode_id: &str,
+        attempt_id: u64,
+        operation_id: &str,
+    ) -> Result<Option<Value>> {
         self.repository
             .lock()
             .map_err(|_| ControlError::new("DATABASE_LOCK_POISONED"))?

@@ -25,6 +25,30 @@ class AgentContractTests(unittest.TestCase):
     def prepare(self, host, tools=()):
         return host.prepare_agent({"tools":list(tools), "agent":{"implementation":IDENTITY,"config":CONFIG},"model_id":"test"})
 
+    def test_checkpoint_requires_every_component_and_no_live_tool_work(self):
+        class SafeAgent(MinimalAgent):
+            checkpoint_replay_safe = True
+        host = self.host(SafeAgent)
+        self.prepare(host)
+        self.assertEqual(host.checkpoint_capability({}), {"replay_safe":False})
+        host.environment_host = SimpleNamespace(environment=SimpleNamespace(checkpoint_replay_safe=True), close=lambda:None)
+        self.assertEqual(host.checkpoint_capability({}), {"replay_safe":True})
+        definition = ToolDefinition("Unsafe", {}, None)
+        host.definitions = {"tool":definition}
+        self.assertEqual(host.checkpoint_capability({}), {"replay_safe":False})
+        from dataclasses import replace
+        host.definitions["tool"] = replace(definition,checkpoint_replay_safe=True)
+        self.assertEqual(host.checkpoint_capability({}), {"replay_safe":True})
+        pending = SimpleNamespace(done=lambda:False)
+        host.host._background_tasks = [pending]
+        self.assertEqual(host.checkpoint_capability({}), {"replay_safe":False})
+        host.host._background_tasks = []
+        host.host._background_threads = [SimpleNamespace(is_alive=lambda:True)]
+        self.assertEqual(host.checkpoint_capability({}), {"replay_safe":False})
+        host.host._background_threads = []
+        host.agent.checkpoint_replay_safe = False
+        self.assertEqual(host.checkpoint_capability({}), {"replay_safe":False})
+
     def test_run_only_agent_inherits_optional_lifecycle(self):
         host=self.host(MinimalAgent)
         self.assertEqual(self.prepare(host), [])

@@ -25,10 +25,7 @@ pub fn select_runtime(
         }
         return Ok(None);
     }
-    let runtime = plan
-        .get("runtime")
-        .or_else(|| plan["task"].get("runtime"))
-        .or_else(|| manifest.get("runtime"))
+    let runtime = uenv_common::preparation::runtime(plan, Some(manifest))
         .ok_or_else(|| ControlError::new("MISSING_IMAGE"))?;
     ContractSchema::bundled().validate("RuntimeSpec", runtime)?;
     Ok(Some(runtime.clone()))
@@ -44,7 +41,9 @@ mod tests {
 
     #[test]
     fn new_process_publication_uses_default_without_mutating_node_settings() {
-        use super::super::{managed_executor::RuntimeSettings, package_installation::InstalledPackage};
+        use super::super::{
+            managed_executor::RuntimeSettings, package_installation::InstalledPackage,
+        };
         let mut node: RuntimeSettings = serde_json::from_value(json!({
             "python":"/python", "role_python":"/python", "platform_rootfs":"/platform",
             "session_directory":"/sessions", "default_process_profile":"tutorial",
@@ -52,36 +51,60 @@ mod tests {
         })).unwrap();
         let component = json!({"id":"new-dataset", "version":"1.0.0", "digest":"fixed"});
         node.component_packages.push(InstalledPackage {
-            component: component.clone(), directory: "/packages/fixed".into(),
+            component: component.clone(),
+            directory: "/packages/fixed".into(),
             native_profiles: Default::default(),
         });
         let dataset = json!({"id":"new-data", "revision":"one", "split":"test", "subset":""});
         let mut task = node.clone();
-        task.prepare_dataset_process(&dataset, &component, &json!({})).unwrap();
-        task.prepare_dataset_process(&dataset, &component, &json!({})).unwrap();
+        task.prepare_dataset_process(&dataset, &component, &json!({}))
+            .unwrap();
+        task.prepare_dataset_process(&dataset, &component, &json!({}))
+            .unwrap();
         assert_eq!(task.dataset_process(&dataset).unwrap().0, "tutorial");
         assert_eq!(task.dataset_selections.len(), 1);
-        assert!(task.component_packages[0].native_profiles.contains("tutorial"));
+        assert!(
+            task.component_packages[0]
+                .native_profiles
+                .contains("tutorial")
+        );
         assert!(node.dataset_selections.is_empty());
         assert!(node.component_packages[0].native_profiles.is_empty());
 
         let mut requires_image = node.clone();
-        assert_eq!(requires_image.prepare_dataset_process(&dataset, &component, &json!({"runtime":image('a')}))
-            .unwrap_err().code, "NATIVE_PROFILE_NOT_VERIFIED");
+        assert_eq!(
+            requires_image
+                .prepare_dataset_process(&dataset, &component, &json!({"runtime":image('a')}))
+                .unwrap_err()
+                .code,
+            "NATIVE_PROFILE_NOT_VERIFIED"
+        );
         assert!(requires_image.dataset_selections.is_empty());
         let mut missing_default = node.clone();
         missing_default.default_process_profile = None;
-        assert_eq!(missing_default.prepare_dataset_process(&dataset, &component, &json!({}))
-            .unwrap_err().code, "DEFAULT_PROCESS_PROFILE_REQUIRED");
+        assert_eq!(
+            missing_default
+                .prepare_dataset_process(&dataset, &component, &json!({}))
+                .unwrap_err()
+                .code,
+            "DEFAULT_PROCESS_PROFILE_REQUIRED"
+        );
 
         // An explicit compatibility decision, including no native profile, is
         // not overwritten by automatic preparation.
         let mut explicit = node.clone();
         let mut selected = dataset.clone();
         selected["process_profiles"] = json!([]);
-        explicit.dataset_selections.push(serde_json::from_value(selected).unwrap());
-        explicit.prepare_dataset_process(&dataset, &component, &json!({})).unwrap();
-        assert_eq!(explicit.dataset_process(&dataset).err().unwrap().code, "NATIVE_PROFILE_NOT_VERIFIED");
+        explicit
+            .dataset_selections
+            .push(serde_json::from_value(selected).unwrap());
+        explicit
+            .prepare_dataset_process(&dataset, &component, &json!({}))
+            .unwrap();
+        assert_eq!(
+            explicit.dataset_process(&dataset).err().unwrap().code,
+            "NATIVE_PROFILE_NOT_VERIFIED"
+        );
         assert!(explicit.component_packages[0].native_profiles.is_empty());
     }
 
@@ -103,26 +126,45 @@ mod tests {
         for (dataset, profile) in [(&data, "scientific"), (&other, "tensorflow")] {
             let mut selection = dataset.clone();
             selection["process_profiles"] = json!([profile]);
-            settings.dataset_selections.push(serde_json::from_value(selection).unwrap());
+            settings
+                .dataset_selections
+                .push(serde_json::from_value(selection).unwrap());
         }
         for (dataset, expected) in [(&data, "scientific"), (&other, "tensorflow")] {
             let plan = json!({"backend":{"implementation":{"id":"backends/process"}}, "task":{"dataset":dataset}});
             match engine(&settings, &plan).unwrap() {
-                Engine::Process { profile_id, rootfs, .. } => {
+                Engine::Process {
+                    profile_id, rootfs, ..
+                } => {
                     assert_eq!(profile_id, expected);
                     assert_eq!(rootfs, std::path::PathBuf::from(format!("/{expected}")));
                 }
                 _ => panic!("expected process"),
             }
         }
-        settings.dataset_selections[0].process_profiles.insert("tensorflow".into());
-        assert_eq!(settings.dataset_process(&data).err().unwrap().code, "AMBIGUOUS_PROCESS_PROFILE");
-        settings.dataset_selections[0].process_profiles.insert("tutorial".into());
+        settings.dataset_selections[0]
+            .process_profiles
+            .insert("tensorflow".into());
+        assert_eq!(
+            settings.dataset_process(&data).err().unwrap().code,
+            "AMBIGUOUS_PROCESS_PROFILE"
+        );
+        settings.dataset_selections[0]
+            .process_profiles
+            .insert("tutorial".into());
         assert_eq!(settings.dataset_process(&data).unwrap().0, "tutorial");
         settings.dataset_selections[0].process_profiles.clear();
-        assert_eq!(settings.dataset_process(&data).err().unwrap().code, "NATIVE_PROFILE_NOT_VERIFIED");
-        settings.dataset_selections[0].process_profiles.insert("not-installed".into());
-        assert_eq!(settings.dataset_process(&data).err().unwrap().code, "PROCESS_PROFILE_NOT_INSTALLED");
+        assert_eq!(
+            settings.dataset_process(&data).err().unwrap().code,
+            "NATIVE_PROFILE_NOT_VERIFIED"
+        );
+        settings.dataset_selections[0]
+            .process_profiles
+            .insert("not-installed".into());
+        assert_eq!(
+            settings.dataset_process(&data).err().unwrap().code,
+            "PROCESS_PROFILE_NOT_INSTALLED"
+        );
     }
 
     #[test]
@@ -224,6 +266,28 @@ mod tests {
 }
 
 use uenv_runtime::backends::{Engine, HostIsolation};
+/// Enumerate only configured drivers for durable ownership checks. The actual
+/// attempt owner, not a mutable dataset compatibility binding, selects one.
+pub fn configured_engines(
+    settings: &super::managed_executor::RuntimeSettings,
+    plan: &Value,
+) -> Result<Vec<Engine>> {
+    if plan["backend"]["implementation"]["id"] == "backends/process" {
+        Ok(settings
+            .process_profiles
+            .iter()
+            .map(|(id, p)| Engine::Process {
+                profile_id: id.clone(),
+                rootfs: p.rootfs.clone(),
+                bubblewrap: p.bubblewrap.clone(),
+                cgroup_parent: p.cgroup_parent.clone(),
+            })
+            .collect())
+    } else {
+        Ok(vec![engine(settings, plan)?])
+    }
+}
+
 pub fn engine(settings: &super::managed_executor::RuntimeSettings, plan: &Value) -> Result<Engine> {
     match string(&plan["backend"]["implementation"], "id")? {
         "backends/process" => {

@@ -333,6 +333,21 @@ test("run lists and details validate real identities and paginate without guessi
   reply({run_spec:{run_id:runStatus.run_id},can_cancel:"true"});
   await assert.rejects(api.getRunConfiguration(runStatus.run_id),error=>error.status===502);
 });
+test("pause and resume states remain unfinished and readable through the run API", async () => {
+  for (const state of ["pause_requested", "paused", "resuming"]) {
+    const status = {...runStatus, counts:[{state, episode_count:2}, {state:"completed",episode_count:1}]};
+    reply(status);
+    const progress = api.runProgress(await api.getRun(runStatus.run_id));
+    assert.deepEqual(plain(progress), {total:3,active:2,ended:1,state});
+    assert.equal(api.runProgress({...status,cancellation_requested:true}).state,"cancel_requested");
+  }
+  const priority = ["cancel_requested", "pause_requested", "dispatched", "resuming", "queued", "paused"];
+  for (let index=0;index<priority.length;index++) {
+    const status = {...runStatus, counts:priority.slice(index).map(state=>({state,episode_count:1}))};
+    assert.equal(api.runProgress(api.readRunStatus(status)).state,priority[index]);
+    assert.equal(api.runProgress(status).ended,0);
+  }
+});
 test("submission sends the same idempotency key and full original public configuration once", async () => {
   const run = { purpose: "evaluation", dataset };
   reply(accepted, 202);
@@ -412,6 +427,8 @@ test("result cursors are strictly increasing and preserve unscored results", asy
       { sequence: 5, result: episode },
     ],
     [{ sequence: 5, result: { ...episode, run_id: "wrong" } }],
+    ...["pause_requested", "paused", "resuming"].map(execution_status =>
+      [{sequence:5,result:{...episode,execution_status}}]),
   ]) {
     reply(values);
     await assert.rejects(
@@ -728,6 +745,17 @@ test("catalog reads one complete page and rejects duplicate identities or mixed 
   await assert.rejects(()=>api.listCatalog({offset:0,limit:1,sort:"newest"}));
   reply({items:[{...item,termination_reason:undefined}],total:1});
   await assert.rejects(()=>api.listCatalog({offset:0,limit:1,sort:"newest"}));
+  for (const state of ["pause_requested", "paused", "resuming"]) {
+    const paused = {...item,state,phase:state,ended:3,termination_reason:undefined};
+    reply({items:[paused],total:1});
+    const page = await api.listCatalog({offset:0,limit:1,state});
+    assert.equal(page.items[0].state,state);
+    assert.equal(page.items[0].phase,state);
+    assert.equal(page.items[0].ended,3);
+    assert.equal(new URL(calls[0].url,"https://console.invalid").searchParams.get("state"),state);
+    reply({items:[{...paused,termination_reason:"completed"}],total:1});
+    await assert.rejects(()=>api.listCatalog({offset:0,limit:1,state}));
+  }
 });
 
 

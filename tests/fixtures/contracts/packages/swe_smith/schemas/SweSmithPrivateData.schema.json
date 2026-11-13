@@ -1,13 +1,21 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "uenv://packages/datasets/swe-smith/1.0.2/SweSmithPrivateData",
+  "$id": "uenv://packages/datasets/swe-smith/1.0.30/SweSmithPrivateData",
   "title": "SweSmithPrivateData",
   "description": "Scorer-only SWE-smith tests.",
   "type": "object",
   "properties": {
     "test_patch": {
-      "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef",
-      "description": "Hidden test patch"
+      "anyOf": [
+        {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/ArtifactRef"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Explicit hidden test patch, if supplied",
+      "default": null
     },
     "reference_patch": {
       "anyOf": [
@@ -41,7 +49,6 @@
     }
   },
   "required": [
-    "test_patch",
     "fail_to_pass",
     "pass_to_pass",
     "evaluation_plan"

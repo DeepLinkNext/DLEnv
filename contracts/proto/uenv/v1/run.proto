@@ -130,11 +130,11 @@ message InstanceSpec {
   optional string image = 1 [json_name = "image", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：环境实例交互】gateway 镜像\"}"];
   optional string cluster_name = 2 [json_name = "cluster_name", (required) = true, (field_rule) = "{\"enum\":[\"dbox\",\"pbox\",\"hbox\"],\"description\":\"【功能：环境实例交互】gateway 集群\"}"];
   optional int64 ttl_seconds = 3 [json_name = "ttl_seconds", (required) = true, (field_rule) = "{\"minimum\":60,\"maximum\":86400,\"description\":\"【功能：环境实例交互】远端实例 TTL\"}"];
-  optional string user = 4 [json_name = "user", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：环境实例交互】经 ACL 约束的 gateway 用户\"}"];
-  optional string project = 5 [json_name = "project", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：环境实例交互】经 ACL 约束的 gateway 项目\"}"];
-  optional string credential_ref = 6 [json_name = "credential_ref", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：环境实例交互】Worker secret 引用\"}"];
+  optional string user = 4 [json_name = "user", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：环境实例交互】透传给远端 gateway 的用户；本机 Docker 不读取，UEnv 访问由认证主体与 Run 归属校验\"}"];
+  optional string project = 5 [json_name = "project", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：环境实例交互】透传给远端 provider 的项目；本机 Docker 不读取\"}"];
+  optional string credential_ref = 6 [json_name = "credential_ref", (required) = true, (field_rule) = "{\"minLength\":1,\"description\":\"【功能：环境实例交互】当前契约必填的保留字段，尚未实现凭据映射；远端 gateway 令牌由 Worker 部署配置提供，勿填真实密钥\"}"];
   optional string network_policy = 7 [json_name = "network_policy", (required) = true, (field_rule) = "{\"enum\":[\"restricted\",\"internet\"],\"description\":\"【功能：环境实例交互】远端网络策略\"}"];
   optional int64 session_timeout_ms = 8 [json_name = "session_timeout_ms", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：环境实例交互】会话时长\"}"];
-  optional Resources resources = 9 [json_name = "resources", (required) = true, (field_rule) = "{\"description\":\"【功能：环境实例交互】远端实例资源，由 gateway provider 校验\"}"];
+  optional Resources resources = 9 [json_name = "resources", (required) = true, (field_rule) = "{\"description\":\"【功能：环境实例交互】实例资源上限；本机 Docker 由 Worker 执行，远端由 gateway provider 校验\"}"];
   optional bytes extra_params = 10 [json_name = "extra_params", (json_value) = true, (field_rule) = "{\"type\":\"object\",\"description\":\"【功能：环境实例交互】provider 扩展参数\"}"];
 }

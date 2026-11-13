@@ -7,7 +7,7 @@ dataset:
 agent:
   implementation:
     id: agents/plain
-    version: 1.0.2
+    version: 1.0.4
   config:
     history_policy: full
     system_prompt: '使用 add 或 multiply 工具辅助计算，再回答题目。'
@@ -15,12 +15,12 @@ tools:
 - name: add
   implementation:
     id: tools/arithmetic/tools/add
-    version: 1.0.2
+    version: 1.0.3
   config: {}
 - name: multiply
   implementation:
     id: tools/arithmetic/tools/multiply
-    version: 1.0.2
+    version: 1.0.3
   config:
     scale: 1
 scoring:

@@ -8,7 +8,7 @@
   },
   "sample_id": "demo-pubmedqa",
   "input": {
-    "schema_ref": "uenv://packages/datasets/pubmedqa/1.0.1/PubmedqaInput",
+    "schema_ref": "uenv://packages/datasets/pubmedqa/1.0.2/PubmedqaInput",
     "data": {
       "instruction": "Does the provided abstract support the statement?",
       "contexts": [
@@ -16,5 +16,5 @@
       ]
     }
   },
-  "input_digest": "sha256:5cba1ddfd34abddbbd4316028e076c51324f5f0627080dc7b01ec0b174779008"
+  "input_digest": "sha256:8059ab924d5f4f35c54d16bf20ae294ff8f0d748ebcdc548c1918243dcca97fe"
 }

@@ -8,6 +8,8 @@ from .models import PlainAgentConfig
 
 
 class PlainAgent(AgentRunner):
+    checkpoint_replay_safe = True
+
     def __init__(self, config):
         schema = model_json_schema(PlainAgentConfig)
         # Submission fills defaults. Direct construction must also receive a complete config.

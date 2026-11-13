@@ -64,7 +64,9 @@ pub(super) fn assign(db: &mut Connection, now: u64) -> Result<()> {
             if !crate::domain::resource_fit::fits(
                 &worker["resource_capacity"],
                 &[crate::domain::resource_fit::allocation(
-                    worker, &plan, &plan["backend"]["resources"],
+                    worker,
+                    &plan,
+                    &plan["backend"]["resources"],
                 )],
             )? {
                 continue;

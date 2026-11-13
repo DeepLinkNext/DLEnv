@@ -20,6 +20,34 @@ struct Active {
     attempt: u64,
     cancel: RpcCancellation,
 }
+
+/// Both initial execution and same-attempt resume publish their cancellation
+/// token under the same lock used by AbortDispatch. The durable cancellation
+/// check must happen inside that lock, before publication, so neither side can
+/// miss the other's update. Callers enter after releasing the Worker ledger.
+fn activate_attempt(
+    active: &Mutex<BTreeMap<String, Active>>,
+    id: &str,
+    attempt: u64,
+    cancelled: impl FnOnce() -> Result<bool>,
+) -> Result<RpcCancellation> {
+    let mut active = active
+        .lock()
+        .map_err(|_| ControlError::new("WORKER_ACTIVE_LOCK_POISONED"))?;
+    let cancel = RpcCancellation::default();
+    if cancelled()? {
+        cancel.cancel();
+    }
+    active.insert(
+        id.to_owned(),
+        Active {
+            attempt,
+            cancel: cancel.clone(),
+        },
+    );
+    Ok(cancel)
+}
+
 struct PreparationJob {
     generation: u64,
     stop: Arc<AtomicBool>,
@@ -47,6 +75,8 @@ pub struct WorkerCoordinator {
     synchronized: Arc<AtomicBool>,
     admission: Arc<Mutex<()>>,
     inflight: Arc<AtomicUsize>,
+    recovering: Arc<AtomicUsize>,
+    recovery_serial: Arc<tokio::sync::Mutex<()>>,
 }
 impl WorkerCoordinator {
     pub fn new(
@@ -55,6 +85,7 @@ impl WorkerCoordinator {
         server: Arc<dyn WorkerServer>,
         preparation: Arc<super::prewarm::PrewarmManager>,
     ) -> Self {
+        let recovering = service.recovering.clone();
         Self {
             service,
             preparation,
@@ -68,6 +99,8 @@ impl WorkerCoordinator {
             synchronized: Default::default(),
             admission: Default::default(),
             inflight: Default::default(),
+            recovering,
+            recovery_serial: Default::default(),
         }
     }
     pub async fn prepare_resources(&self, request: Value) -> Result<()> {
@@ -83,6 +116,9 @@ impl WorkerCoordinator {
         }
         if self.draining.load(Ordering::SeqCst) {
             return Err(ControlError::new("WORKER_DRAINING"));
+        }
+        if self.recovering.load(Ordering::SeqCst) != 0 {
+            return Err(ControlError::new("WORKER_RECOVERING"));
         }
         let id = string(&request, "preparation_id")?.to_owned();
         if id != uenv_common::preparation::key(&request["selection"])? {
@@ -113,6 +149,7 @@ impl WorkerCoordinator {
                 self.results_ready.notify_one();
                 return Ok(());
             }
+            self.service.preparation_pressure_check()?;
             if active.len() >= self.preparation.queue_capacity() {
                 return Err(ControlError::new("PREPARATION_QUEUE_FULL"));
             }
@@ -238,23 +275,27 @@ impl WorkerCoordinator {
         Ok(self.synchronized.load(Ordering::SeqCst)
             && self.preparation.is_ready()
             && !self.draining.load(Ordering::SeqCst)
+            && self.recovering.load(Ordering::SeqCst) == 0
             && !self.service.has_pending_cleanup()?)
     }
 
     /// Public projection; the service's session handle is private backend
     /// state required by exec/close and must never cross the RPC boundary.
     pub fn instance_state(&self, episode_id: &str, attempt_id: u64) -> Result<Option<Value>> {
-        Ok(self.service.instance_state(episode_id, attempt_id)?.map(|session| {
-            let mut state = json!({
-                "episode_id": episode_id,
-                "state": session["state"],
-                "updated_at_ms": session["updated_at_ms"],
-            });
-            if let Some(error) = session.get("error") {
-                state["error"] = error.clone();
-            }
-            state
-        }))
+        Ok(self
+            .service
+            .instance_state(episode_id, attempt_id)?
+            .map(|session| {
+                let mut state = json!({
+                    "episode_id": episode_id,
+                    "state": session["state"],
+                    "updated_at_ms": session["updated_at_ms"],
+                });
+                if let Some(error) = session.get("error") {
+                    state["error"] = error.clone();
+                }
+                state
+            }))
     }
 
     pub fn instance_operation(
@@ -263,14 +304,29 @@ impl WorkerCoordinator {
         attempt_id: u64,
         operation_id: &str,
     ) -> Result<Option<Value>> {
-        self.service
-            .instance_operation(episode_id, attempt_id, operation_id)
+        Ok(self
+            .service
+            .instance_operation(episode_id, attempt_id, operation_id)?
+            .map(|operation| {
+                // The ledger's payload digest is private idempotency state;
+                // both Server transports consume the same public RPC shape.
+                json!({
+                    "operation_id": operation_id,
+                    "state": operation["state"],
+                    "response": operation["response"],
+                    "updated_at_ms": operation["updated_at_ms"],
+                })
+            }))
     }
     pub fn proxy_instance(&self, request: &Value) -> Result<Value> {
-        self.service.proxy_instance(request)
+        let result = self.service.proxy_instance(request);
+        self.results_ready.notify_one();
+        result
     }
     pub fn close_instance(&self, request: &Value) -> Result<Value> {
-        self.service.close_instance(request)
+        let result = self.service.close_instance(request);
+        self.results_ready.notify_one();
+        result
     }
     pub fn drain(&self, worker_id: &Value) -> Result<bool> {
         if worker_id != &self.service.registration()["worker_id"] {
@@ -301,6 +357,10 @@ impl WorkerCoordinator {
         }
     }
     pub fn cancel_active(&self) -> Result<()> {
+        self.service.cancel_instances()?;
+        if !self.service.pending_reports()?.is_empty() {
+            self.results_ready.notify_one();
+        }
         let active = self
             .active
             .lock()
@@ -318,11 +378,46 @@ impl WorkerCoordinator {
     }
     /// Failed reports retain their immutable outbox row without starving later rows.
     pub async fn report_results(&self) -> Result<()> {
-        self.preparation
-            .flush_invalidations(|key| self.service.invalidate_preparation(key))?;
-        for report in self.service.preparation_reports()? {
+        use uenv_common::ports::{Clock, SystemClock};
+        // Instance expiry closes containers and can block for the bounded
+        // docker timeouts; run it on the blocking pool so it never occupies a
+        // runtime thread (small Workers have exactly one). Failures must not
+        // stop the whole outbox.
+        let service = self.service.clone();
+        let now = SystemClock.unix_time_ms();
+        match tokio::task::spawn_blocking(move || service.expire_instances(now)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("Worker instance expiry deferred: {} {}", error.code, error)
+            }
+            Err(error) => eprintln!("Worker instance expiry task failed: {error}"),
+        }
+        if let Err(error) = self
+            .preparation
+            .flush_invalidations(|key| self.service.invalidate_preparation(key))
+        {
+            eprintln!(
+                "Worker preparation invalidation deferred: {} {}",
+                error.code, error
+            );
+        }
+        // A failing preparation row keeps its outbox entry for the next cycle;
+        // it must not starve the result reports below.
+        let preparations = match self.service.preparation_reports() {
+            Ok(preparations) => preparations,
+            Err(error) => {
+                eprintln!(
+                    "Worker preparation reports deferred: {} {}",
+                    error.code, error
+                );
+                Vec::new()
+            }
+        };
+        for report in preparations {
             if self.server.report_preparation(&report).await.is_ok() {
-                self.service.acknowledge_preparation(&report)?;
+                if let Err(error) = self.service.acknowledge_preparation(&report) {
+                    eprintln!("Worker preparation ack deferred: {} {}", error.code, error);
+                }
             }
         }
 
@@ -335,6 +430,7 @@ impl WorkerCoordinator {
         let mut deliveries = stream::iter(reports)
             .map(|report| async move {
                 let outcome = async {
+                    self.service.reporting(&report);
                     if !self
                         .server
                         .report_result(
@@ -363,7 +459,7 @@ impl WorkerCoordinator {
                         "Result report discarded for {} attempt {}: {}",
                         report["result"]["episode_id"], report["result"]["attempt_id"], error
                     );
-                    if let Err(ack_error) = self.service.acknowledge(&report) {
+                    if let Err(ack_error) = self.service.acknowledge_delivery(&report, false) {
                         first_error.get_or_insert(ack_error);
                     }
                 }
@@ -384,14 +480,15 @@ impl WorkerCoordinator {
         result
     }
     async fn synchronize_once(&self) -> Result<()> {
-        let service = self.service.clone();
-        let executor = self.executor.clone();
-        tokio::task::spawn_blocking(move || service.retry_cleanup(|plan| executor.recover(plan)))
-            .await
-            .map_err(|_| ControlError::new("CLEANUP_RETRY_TASK_FAILED"))??;
-        self.service.retry_instance_orphans()?;
+        // Heartbeat first: cleanup/orphan retries must never silence the Worker
+        // from the control plane (seen_at_ms > 15s skips all dispatch).
         let mut heartbeat = self.service.heartbeat()?;
-        if let Some(available) = self
+        if let Some(memory) = heartbeat
+            .pointer("/resource_observation/available_bytes")
+            .cloned()
+        {
+            heartbeat["available_resources"] = json!({"memory_bytes": memory});
+        } else if let Some(available) = self
             .executor
             .available_resources(self.service.registration())
         {
@@ -399,21 +496,74 @@ impl WorkerCoordinator {
         }
         heartbeat["ready_preparations"] = serde_json::json!(self.preparation.advisory_keys());
         heartbeat["preparation_ready"] = Value::Bool(self.preparation.is_ready());
+        let pending_cleanup = self.service.has_pending_cleanup().unwrap_or(true);
         heartbeat["draining"] = Value::Bool(
-            self.draining.load(Ordering::SeqCst) || self.service.has_pending_cleanup()?,
+            self.draining.load(Ordering::SeqCst)
+                || self.recovering.load(Ordering::SeqCst) != 0
+                || pending_cleanup,
         );
         self.server
             .heartbeat(self.service.registration(), &heartbeat)
             .await?;
-        for confirmation in self.service.pending_cleanups()? {
-            if self.server.confirm_cleanup(&confirmation).await? {
-                self.service.acknowledge_cleanup(&confirmation)?;
+
+        let service = self.service.clone();
+        let executor = self.executor.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            if let Err(error) = service.retry_cleanup(|plan| executor.recover(plan)) {
+                eprintln!(
+                    "Worker cleanup retry deferred: {} {}",
+                    error.code, error
+                );
+            }
+            if let Err(error) = service.retry_instance_orphans() {
+                eprintln!(
+                    "Worker instance orphan retry deferred: {} {}",
+                    error.code, error
+                );
+            }
+        })
+        .await
+        {
+            eprintln!("Worker cleanup retry task failed: {error}");
+        }
+
+        match self.service.pending_cleanups() {
+            Ok(confirmations) => {
+                for confirmation in confirmations {
+                    match self.server.confirm_cleanup(&confirmation).await {
+                        Ok(true) => {
+                            if let Err(error) = self.service.acknowledge_cleanup(&confirmation) {
+                                eprintln!(
+                                    "Worker cleanup ack deferred: {} {}",
+                                    error.code, error
+                                );
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            eprintln!(
+                                "Worker cleanup confirm deferred: {} {}",
+                                error.code, error
+                            );
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "Worker pending cleanup listing deferred: {} {}",
+                    error.code, error
+                );
             }
         }
         Ok(())
     }
     pub fn abort_dispatch(&self, dispatch: &Value) -> Result<()> {
-        if !self.service.abort_unclaimed(&dispatch)? {
+        if self.service.abort_dispatch(dispatch)? {
+            // An unclaimed dispatch or an interactive session has already
+            // persisted its terminal result; no Agent runner will notify us.
+            self.results_ready.notify_one();
+        } else {
             let id = dispatch["plan"]["episode_id"].as_str().unwrap();
             if let Some(active) = self
                 .active
@@ -470,22 +620,10 @@ impl WorkerCoordinator {
                 &dispatch,
                 snapshot.as_ref().map(|s| s.schema.as_ref()).unwrap_or(this.service.schema()),
                 |files| {
-                    let cancel = RpcCancellation::default();
-                    if this.draining.load(Ordering::SeqCst)
-                        || this.service.is_attempt_cancelled(&id, attempt)?
-                    {
-                        cancel.cancel();
-                    }
-                    this.active
-                        .lock()
-                        .map_err(|_| ControlError::new("WORKER_ACTIVE_LOCK_POISONED"))?
-                        .insert(
-                            id.clone(),
-                            Active {
-                                attempt,
-                                cancel: cancel.clone(),
-                            },
-                        );
+                    let cancel = activate_attempt(&this.active, &id, attempt, || {
+                        Ok(this.draining.load(Ordering::SeqCst)
+                            || this.service.is_attempt_cancelled(&id, attempt)?)
+                    })?;
                     if let Some(tx) = tx.take() {
                         let _ = tx.send(Ok(()));
                     }
@@ -562,14 +700,73 @@ impl WorkerCoordinator {
     }
     /// Record a pause request; the running attempt finishes its current
     /// operation, commits a checkpoint, and reports a `paused` result.
-    pub fn pause_episode(&self, id: &str) -> Result<()> {
-        self.service.request_pause(id)
+    pub async fn pause_episode(&self, dispatch: Value) -> Result<()> {
+        uenv_common::validation::validate_checkpoint_execution(&dispatch["plan"])?;
+        // Pause can overtake the first Dispatch delivery. Reuse its admission,
+        // duplicate detection and activation before recording the pause intent.
+        self.dispatch(dispatch.clone()).await?;
+        self.service.request_pause(&dispatch)
+    }
+
+    /// Register the entire startup batch before exposing RPC or heartbeats.
+    /// Original leases stay reserved; reporting and cancellation keep running.
+    pub fn recover_interrupted(&self, attempts: Vec<(Value, Value)>) -> Result<()> {
+        if attempts.is_empty() {
+            return Ok(());
+        }
+        let recovery = self.recovery_guard()?;
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        let inflight = Inflight(self.inflight.clone());
+        let this = self.clone();
+        tokio::spawn(async move {
+            let (_recovery, _inflight) = (recovery, inflight);
+            for (dispatch, resume) in attempts {
+                if let Err(error) = this.dispatch_resume(dispatch, resume).await {
+                    eprintln!("Checkpoint resume failed: {} {}", error.code, error);
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn recovery_guard(&self) -> Result<Inflight> {
+        let _gate = self
+            .admission
+            .lock()
+            .map_err(|_| ControlError::new("WORKER_ADMISSION_LOCK_POISONED"))?;
+        self.recovering.fetch_add(1, Ordering::SeqCst);
+        Ok(Inflight(self.recovering.clone()))
     }
 
     /// Re-execute an interrupted attempt from its committed checkpoint after
     /// a Worker restart. Mirrors `dispatch` admission, but the durable claim
     /// already exists, so the service resumes instead of claiming.
     pub async fn dispatch_resume(&self, dispatch: Value, resume: Value) -> Result<()> {
+        let _recovery = self.recovery_guard()?;
+        let _serial = self.recovery_serial.lock().await;
+        match self.dispatch_resume_inner(dispatch.clone(), resume).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // Preparation/deadline failures must complete the existing
+                // claim through the same cleanup/outbox path as run failures.
+                let this = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    this.service.execute_resumed(
+                        &dispatch,
+                        this.service.schema(),
+                        |_| Err(error),
+                        |plan| this.executor.recover(plan),
+                    )?;
+                    this.results_ready.notify_one();
+                    Ok(())
+                })
+                .await
+                .map_err(|_| ControlError::new("WORKER_RESUME_TASK_FAILED"))?
+            }
+        }
+    }
+
+    async fn dispatch_resume_inner(&self, dispatch: Value, resume: Value) -> Result<()> {
         // Recovery uses the same fixed-selection preparation before resuming an
         // existing ledger claim; it never creates another execution attempt.
         if let Some(selection) = uenv_common::preparation::selection(&dispatch["plan"])? {
@@ -622,22 +819,10 @@ impl WorkerCoordinator {
                 &dispatch,
                 snapshot.as_ref().map(|s| s.schema.as_ref()).unwrap_or(this.service.schema()),
                 |files| {
-                    let cancel = RpcCancellation::default();
-                    if this.draining.load(Ordering::SeqCst)
-                        || this.service.is_attempt_cancelled(&id, attempt)?
-                    {
-                        cancel.cancel();
-                    }
-                    this.active
-                        .lock()
-                        .map_err(|_| ControlError::new("WORKER_ACTIVE_LOCK_POISONED"))?
-                        .insert(
-                            id.clone(),
-                            Active {
-                                attempt,
-                                cancel: cancel.clone(),
-                            },
-                        );
+                    let cancel = activate_attempt(&this.active, &id, attempt, || {
+                        Ok(this.draining.load(Ordering::SeqCst)
+                            || this.service.is_attempt_cancelled(&id, attempt)?)
+                    })?;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         use uenv_common::ports::{Cancellation, Clock, SystemClock};
                         let started = std::time::Instant::now();
@@ -684,6 +869,16 @@ impl WorkerCoordinator {
 
     pub fn cancel_episode(&self, id: &str) -> Result<()> {
         self.service.request_cancel(id)?;
+        // Interactive cancellation finishes synchronously. Agent cancellation
+        // only signals its runner, which notifies after persisting the result.
+        if self
+            .service
+            .pending_reports()?
+            .iter()
+            .any(|report| report["result"]["episode_id"] == id)
+        {
+            self.results_ready.notify_one();
+        }
         if let Some(active) = self
             .active
             .lock()
@@ -693,5 +888,59 @@ impl WorkerCoordinator {
             active.cancel.cancel();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use uenv_common::ports::Cancellation;
+
+    #[test]
+    fn cancellation_cannot_fall_between_durable_check_and_active_publication() {
+        let active = Mutex::new(BTreeMap::new());
+        let requested = AtomicBool::new(false);
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (aborting_tx, aborting_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let active_ref = &active;
+            let requested_ref = &requested;
+            let registering = scope.spawn(move || {
+                activate_attempt(active_ref, "episode", 1, || {
+                    let cancelled = requested_ref.load(Ordering::SeqCst);
+                    checked_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Ok(cancelled)
+                })
+            });
+            checked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let aborting = scope.spawn(|| {
+                // AbortDispatch first persists its cancellation, releases the
+                // ledger, then looks up the matching published runner token.
+                requested.store(true, Ordering::SeqCst);
+                let runners = match active.try_lock() {
+                    Ok(runners) => {
+                        aborting_tx.send(()).unwrap();
+                        runners
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        aborting_tx.send(()).unwrap();
+                        active.lock().unwrap()
+                    }
+                    Err(error) => panic!("active lock poisoned: {error}"),
+                };
+                if let Some(runner) = runners.get("episode")
+                    && runner.attempt == 1
+                {
+                    runner.cancel.cancel();
+                }
+            });
+            aborting_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            release_tx.send(()).unwrap();
+            let cancel = registering.join().unwrap().unwrap();
+            aborting.join().unwrap();
+            assert!(cancel.is_cancelled());
+        });
     }
 }

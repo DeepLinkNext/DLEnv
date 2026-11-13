@@ -19,3 +19,5 @@ pub mod validation;
 pub mod dataset_catalog;
 
 pub mod preparation;
+
+pub mod resource_admission;
