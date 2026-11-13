@@ -12,6 +12,7 @@ import subprocess
 import sys
 from uuid import uuid4
 import json
+import logging
 import re
 import tempfile
 import zipfile
@@ -560,8 +561,18 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                     raise ValueError("Duplicate Worker identity")
                 identifiers.add(identifier)
             return snapshot
-        except (ClientError, OSError, ValueError, TypeError, KeyError, ValidationError):
-            raise web.HTTPBadGateway(text="WORKER_STATUS_UNAVAILABLE") from None
+        except (ClientError, OSError, ValueError, TypeError, KeyError, ValidationError,
+                web.HTTPBadGateway) as error:
+            code = ("WORKER_STATUS_TOO_LARGE" if isinstance(error, web.HTTPBadGateway)
+                    and error.text == "WORKER_STATUS_TOO_LARGE" else "WORKER_STATUS_UNAVAILABLE")
+            # Log contract location only: exception text/instances can contain
+            # private Worker fields or upstream response bodies.
+            logging.getLogger(__name__).warning(
+                "Worker status unavailable: cause=%s validator=%s schema_path=%s",
+                type(error).__name__, getattr(error, "validator", None),
+                list(getattr(error, "absolute_schema_path", ())))
+            raise web.HTTPBadGateway(
+                text=json.dumps({"error": code}), content_type="application/json") from None
 
     async def workers(request):
         query_fields(request, set())

@@ -75,8 +75,12 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.sources = {'role': 'agent', 'files': {'pyproject.toml': '[project]\nname="a"\nversion="1"', 'agent.py': 'source-before'}}
         self.targets = {'server': 'http://server', 'hub': 'http://hub', 'workers': [{'name': 'node-1', 'worker_id': 'worker-1', 'process_profiles': []}]}
         self.workers = [worker_status()]
+        self.metrics_failure = None
         metrics_app = web.Application()
         async def workers(request):
+            if self.metrics_failure is not None:
+                status, body = self.metrics_failure
+                return web.Response(status=status, text=body)
             return web.json_response(self.workers)
         metrics_app.router.add_get('/workers', workers)
         self.worker_page_queries=[]
@@ -182,6 +186,39 @@ class ManagementHTTPTests(unittest.IsolatedAsyncioTestCase):
         for query in ('limit=101','offset=-1','state=imaginary','limit=1&limit=2','host=outside'):
             self.assertEqual((await self.http.get('/api/workers/page?'+query)).status,400)
         self.assertEqual(len(self.worker_page_queries),1)
+
+    async def test_worker_schema_mismatch_is_json_and_blocks_submission_before_effects(self):
+        await self.post('/api/credentials', {'secret': 'fixture-relay'})
+        operation = await self.finished()
+        reference = operation['result']['credential_ref']
+        private = 'PRIVATE_WORKER_PAYLOAD'
+        self.workers[0]['registration']['future_field'] = {'secret': private}
+        with self.assertLogs('uenv.bridge.web', level='WARNING') as logs:
+            for path in ('/api/workers', '/api/workers/page?limit=1'):
+                response = await self.http.get(path)
+                self.assertEqual(response.status, 502)
+                self.assertEqual(await response.json(), {'error': 'WORKER_STATUS_UNAVAILABLE'})
+                self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            response = await self.post('/api/runs', {
+                'run': {'model': {'credential_ref': reference}},
+                'samples': [{'task': {}}]}, key='schema-blocked-run')
+            self.assertEqual(response.status, 502)
+            self.assertEqual(await response.json(), {'error': 'WORKER_STATUS_UNAVAILABLE'})
+        self.client.prepare.assert_not_called()
+        self.client.submit.assert_not_called()
+        self.assertIn('ValidationError', '\n'.join(logs.output))
+        self.assertIn('additionalProperties', '\n'.join(logs.output))
+        self.assertNotIn(private, '\n'.join(logs.output))
+
+    async def test_worker_upstream_failure_is_json_without_private_response(self):
+        for status in (503, 200):
+            with self.subTest(upstream_status=status):
+                self.metrics_failure = (status, 'PRIVATE_UPSTREAM_RESPONSE')
+                with self.assertLogs('uenv.bridge.web', level='WARNING') as logs:
+                    response = await self.http.get('/api/workers')
+                self.assertEqual(response.status, 502)
+                self.assertEqual(await response.json(), {'error': 'WORKER_STATUS_UNAVAILABLE'})
+                self.assertNotIn('PRIVATE_UPSTREAM_RESPONSE', '\n'.join(logs.output))
 
     async def test_management_requires_auth_before_effects_and_keeps_read_queries(self):
         for path, body in [('/api/packages/publish', self.sources), ('/api/resources/enable', {}), ('/api/trainings', {}), ('/api/credentials', {'secret': 'secret'}), ('/api/runs', {'run': {}, 'samples': []})]:
