@@ -75,6 +75,7 @@ class TaskHost:
             "agent.run": self.run_agent,
             "tools.validate": self.validate_tool,
             "tools.freeze": self.freeze_tools,
+            "tools.checkpoint": self.checkpoint_capability,
             "host.close": self.close,
         }
 
@@ -189,6 +190,20 @@ class TaskHost:
             return await self.host.execute(call, execute)
         finally:
             self._tool_deadline = 0.0
+
+    def checkpoint_capability(self, params):
+        environment = getattr(self.environment_host, "environment", None)
+        declared = (
+            getattr(self.agent, "checkpoint_replay_safe", False) is True
+            and getattr(environment, "checkpoint_replay_safe", False) is True
+            and all(getattr(definition, "checkpoint_replay_safe", False) is True
+                    for definition in self.definitions.values())
+        )
+        # Declarations own replay safety; unfinished background work can only
+        # refuse it. Legacy components without a declaration are not replay-safe.
+        background = (any(not task.done() for task in tuple(self.host._background_tasks))
+                      or any(thread.is_alive() for thread in tuple(self.host._background_threads)))
+        return {"replay_safe": bool(declared and not background)}
 
     def freeze_tools(self, params):
         with self._mcp_lock:

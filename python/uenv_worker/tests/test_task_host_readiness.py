@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 
 
 class TaskHostReadinessTests(unittest.TestCase):
@@ -50,6 +51,39 @@ class TaskHostReadinessTests(unittest.TestCase):
                 error = child.stderr.read()
                 child.stdout.close();child.stderr.close()
             self.assertEqual(child.returncode, 0, error)
+
+
+class CheckpointCapabilityTests(unittest.TestCase):
+    def host(self):
+        from uenv.worker.task_host import TaskHost
+        host = TaskHost.__new__(TaskHost)
+        host.agent = SimpleNamespace(checkpoint_replay_safe=True)
+        host.environment_host = SimpleNamespace(environment=SimpleNamespace(checkpoint_replay_safe=True))
+        host.definitions = {'tool': SimpleNamespace(checkpoint_replay_safe=True)}
+        host.host = SimpleNamespace(_background_tasks=[], _background_threads=[])
+        return host
+
+    def test_declared_components_without_background_work_allow_replay(self):
+        self.assertEqual(self.host().checkpoint_capability({}), {'replay_safe': True})
+
+    def test_legacy_or_undeclared_components_refuse_replay(self):
+        for component in ['agent', 'environment', 'tool']:
+            with self.subTest(component=component):
+                host = self.host()
+                if component == 'agent': host.agent = SimpleNamespace()
+                elif component == 'environment': host.environment_host.environment = SimpleNamespace()
+                else: host.definitions['tool'] = SimpleNamespace()
+                self.assertEqual(host.checkpoint_capability({}), {'replay_safe': False})
+
+    def test_active_background_work_refuses_replay(self):
+        host = self.host()
+        host.host._background_tasks = [SimpleNamespace(done=lambda: False)]
+        self.assertEqual(host.checkpoint_capability({}), {'replay_safe': False})
+        host.host._background_tasks = [SimpleNamespace(done=lambda: True)]
+        host.host._background_threads = [SimpleNamespace(is_alive=lambda: True)]
+        self.assertEqual(host.checkpoint_capability({}), {'replay_safe': False})
+        host.host._background_threads = [SimpleNamespace(is_alive=lambda: False)]
+        self.assertEqual(host.checkpoint_capability({}), {'replay_safe': True})
 
 
 if __name__ == '__main__':
