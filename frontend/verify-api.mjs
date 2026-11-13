@@ -852,6 +852,33 @@ test("storage quota requires measured usage and preserves failures", async () =>
   await assert.rejects(api.getStorageQuota());
 });
 
+test("local training detail preserves registration independently of execution state", async () => {
+  const operation = {id:"local-training",kind:"local_training",state:"succeeded",stage:"received",
+    created_at_ms:1,updated_at_ms:2,result:{training_id:"local-training",training_attempt_id:"first-attempt"}};
+  const detail = {operation,name:"local",mode:"sync",local_execution:true,run:{},trainer:{},
+    current_attempt_id:"resumed-attempt",attempts:[]};
+  for (const state of [undefined,"PENDING","RUNNING","SUCCEEDED","FAILED","STOPPED"]) {
+    reply({...detail,...(state ? {job:{submission_id:operation.id,state,start_time_ms:null,end_time_ms:null}} : {})});
+    const parsed = await api.getTraining(operation.id);
+    assert.equal(parsed.operation.kind,"local_training");
+    assert.equal(parsed.operation.state,"succeeded");
+    assert.equal(parsed.operation.result.training_attempt_id,"first-attempt");
+    assert.equal(parsed.current_attempt_id,"resumed-attempt");
+    assert.equal(parsed.job?.state,state);
+  }
+  for (const result of [undefined,{training_id:"other",training_attempt_id:"first"},
+    {training_id:operation.id}, {training_id:operation.id,training_attempt_id:""}]) {
+    reply({...detail,operation:{...operation,result}});
+    await assert.rejects(api.getTraining(operation.id));
+  }
+  for (const bad of [{...detail,local_execution:false},{...detail,operation:{...operation,kind:"training"}},
+    {...detail,operation:{...operation,id:"other"}}]) {
+    reply(bad); await assert.rejects(api.getTraining(operation.id));
+  }
+  reply({...detail,local_execution:false,operation:{...operation,kind:"training",result:undefined}});
+  await assert.rejects(api.getTraining(operation.id));
+});
+
 for (const { name, action } of tests) {
   await action();
   console.log("PASS: " + name);

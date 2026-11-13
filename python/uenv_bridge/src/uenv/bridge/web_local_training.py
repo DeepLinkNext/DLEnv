@@ -258,10 +258,8 @@ class LocalTraining:
         identifier = request.match_info['training_id']
         body = self.saved(principal,identifier)
         operation = self.journal().get_operation(identifier)
-        # Preserve the existing UI's training operation view; the internal local
-        # registration receipt is not a Ray JobSubmission receipt.
-        operation = {k:v for k,v in operation.items() if k!='result'}
-        operation['kind']='training'
+        # Keep the registration's own kind and receipt. Execution state comes
+        # from the Server snapshot, independently of successful registration.
         from .training_management import training_snapshot
         record = await self.invoke(request,lambda c:c.management.get('training',identifier))
         return web.json_response({'operation':operation,'local_execution':True,'framework':body.get('framework','verl'),

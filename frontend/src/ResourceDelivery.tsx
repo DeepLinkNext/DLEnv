@@ -98,6 +98,9 @@ export function OperationStatus({
         {operation.kind === "training" && operation.state === "succeeded" && (
           <Notice>训练已提交，可在训练详情查看进度。</Notice>
         )}
+        {operation.kind === "local_training" && operation.state === "succeeded" && (
+          <Notice>本机训练已登记，运行状态由训练进程上报。</Notice>
+        )}
         {deliveries && (
           <div className="table-wrap">
             <table>
@@ -121,7 +124,7 @@ export function OperationStatus({
           </div>
         )}
         {error && <Notice tone="red">{error}</Notice>}
-        {(["failed", "partial_failed", "unknown"].includes(operation.state) ||
+        {operation.kind !== "local_training" && (["failed", "partial_failed", "unknown"].includes(operation.state) ||
           (operation.kind === "credential_register" &&
             operation.state === "succeeded")) && (
           <Button

@@ -264,6 +264,31 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status, 403, await response.text())
                 self.assertEqual((await response.json())['error'], reason)
 
+    async def test_local_detail_retains_registration_receipt_across_execution_states(self):
+        trainer = load_template('sync')
+        trainer['actor_rollout_ref']['model']['path'] = self.run['model']['model_id']
+        validation = deepcopy(self.run)
+        validation['dataset']['split'] = 'test'
+        trainer['uenv']['validation_run'] = validation
+        response = await self.http.post('/api/local-trainings', headers={
+            **self.headers, 'Idempotency-Key': 'detail-registration'}, json={
+                'run': self.run, 'trainer': trainer, 'mode': 'sync', 'launch_id': 'detail-attempt'})
+        self.assertEqual(response.status, 201, await response.text())
+        receipt = await response.json()
+        identifier = receipt['training_id']
+        for state in ('running', 'completed', 'failed', 'cancelled'):
+            with self.subTest(state=state):
+                self.records[identifier]['observation'] = {'state': state}
+                response = await self.http.get('/api/trainings/' + identifier, headers=self.headers)
+                self.assertEqual(response.status, 200, await response.text())
+                detail = await response.json()
+                self.assertTrue(detail['local_execution'])
+                self.assertEqual(detail['operation']['kind'], 'local_training')
+                self.assertEqual(detail['operation']['state'], 'succeeded')
+                self.assertEqual(detail['operation']['result'], receipt)
+                self.assertEqual(detail['job']['state'], {
+                    'running': 'RUNNING', 'completed': 'SUCCEEDED', 'failed': 'FAILED', 'cancelled': 'STOPPED'}[state])
+
     async def test_local_inputs_page_more_than_ten_thousand_selected_samples(self):
         trainer=load_template('sync'); trainer['actor_rollout_ref']['model']['path']=self.run['model']['model_id']
         self.run['dataset']['sample_ids']=[str(i) for i in range(10001)]

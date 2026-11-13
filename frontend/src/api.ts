@@ -1363,6 +1363,7 @@ export type Operation = OperationFields &
     | { kind: "resource_enable"; result?: WorkerDelivery }
     | { kind: "credential_register"; result?: RegisteredCredential }
     | { kind: "training"; result?: TrainingJob }
+    | { kind: "local_training"; result?: { training_id: string; training_attempt_id: string } }
   );
 export interface OperationPage {
   operations: Operation[];
@@ -1370,7 +1371,7 @@ export interface OperationPage {
 }
 export interface TrainingSummary {
   framework?: "verl" | "slime";
-  operation: Operation & { kind: "training" };
+  operation: Operation & { kind: "training" | "local_training" };
   name: string;
   mode: "sync" | "async";
 }
@@ -1408,6 +1409,7 @@ export const operationLabels: Record<Operation["kind"], string> = {
   resource_enable: "节点资源准备",
   credential_register: "模型凭据交付",
   training: "训练提交",
+  local_training: "本机训练登记",
 };
 export const operationStates: Record<Operation["state"], string> = {
   running: "处理中",
@@ -1533,6 +1535,15 @@ export function readOperation(value: unknown): Operation {
               credential_ref: text(object(v.result).credential_ref),
             },
           };
+    }
+    case "local_training": {
+      let result;
+      if (v.result !== undefined) {
+        const receipt = object(v.result);
+        if (text(receipt.training_id) !== id) return invalid();
+        result = { training_id: id, training_attempt_id: text(receipt.training_attempt_id) };
+      }
+      return { ...base, kind: v.kind, result };
     }
     case "training":
       return {
@@ -1845,9 +1856,10 @@ export async function getTraining(
       await request("/trainings/" + encodeURIComponent(id), signal),
     ),
     operation = readOperation(v.operation),
+    localExecution = v.local_execution === undefined ? false : boolean(v.local_execution),
     mode = text(v.mode);
   if (
-    operation.kind !== "training" ||
+    operation.kind !== (localExecution ? "local_training" : "training") ||
     operation.id !== id ||
     !["sync", "async"].includes(mode)
   )
@@ -1859,7 +1871,7 @@ export async function getTraining(
     mode: mode as "sync" | "async",
     run: jsonObject(v.run),
     trainer: jsonObject(v.trainer),
-    local_execution: v.local_execution === undefined ? false : boolean(v.local_execution),
+    local_execution: localExecution,
     current_attempt_id: v.current_attempt_id == null ? undefined : text(v.current_attempt_id),
     attempts: v.attempts === undefined ? [] : array(v.attempts, item => {
       const a = object(item), req = object(a.request), obs = a.observation == null ? undefined : object(a.observation);
