@@ -26,6 +26,92 @@ fn encode(v: &Value) -> Result<String> {
 }
 
 #[cfg(test)]
+mod preparation_ack_tests {
+    use super::*;
+
+    fn identity() -> Value {
+        json!({"preparation_id":"prep", "worker_instance":"worker-1", "generation":1})
+    }
+
+    fn report(state: &str) -> Value {
+        let mut value = identity();
+        value["worker_id"] = json!("worker");
+        value["state"] = json!(state);
+        value
+    }
+
+    #[test]
+    fn acknowledges_equivalent_json_with_different_field_order_and_whitespace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = WorkerLedger::open(&tmp.path().join("ledger.db")).unwrap();
+        let ready = report("ready");
+        ledger.save_preparation(&identity(), &ready).unwrap();
+        let stored = r#"{ "worker_id": "worker", "state": "ready", "generation": 1, "worker_instance": "worker-1", "preparation_id": "prep" }"#;
+        assert_eq!(decode(stored.to_owned()).unwrap(), ready);
+        ledger
+            .db
+            .execute("UPDATE preparations SET report=?", [stored])
+            .unwrap();
+
+        ledger.acknowledge_preparation(&ready).unwrap();
+
+        assert!(ledger.preparation_reports().unwrap().is_empty());
+        let raw: String = ledger
+            .db
+            .query_row("SELECT report FROM preparations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw, stored, "acknowledging must preserve the stored report");
+    }
+
+    #[test]
+    fn acknowledges_invalidated_report_but_preserves_newer_state_and_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = WorkerLedger::open(&tmp.path().join("ledger.db")).unwrap();
+        let ready = report("ready");
+        ledger.save_preparation(&identity(), &ready).unwrap();
+        ledger.invalidate_preparation("prep", "worker-1").unwrap();
+        let failed = ledger.preparation_reports().unwrap().pop().unwrap();
+        assert_eq!(failed["error_code"], "RESOURCE_CACHE_INVALIDATED");
+        let raw: String = ledger
+            .db
+            .query_row("SELECT report FROM preparations", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(
+            raw,
+            encode(&failed).unwrap(),
+            "SQLite json_set reproduces the historical encoding"
+        );
+
+        for stale in [
+            ready,
+            {
+                let mut v = failed.clone();
+                v["generation"] = json!(0);
+                v
+            },
+            {
+                let mut v = failed.clone();
+                v["worker_instance"] = json!("old-worker");
+                v
+            },
+            {
+                let mut v = failed.clone();
+                v["error_code"] = json!("OTHER_ERROR");
+                v
+            },
+        ] {
+            ledger.acknowledge_preparation(&stale).unwrap();
+            assert_eq!(ledger.preparation_reports().unwrap(), vec![failed.clone()]);
+        }
+
+        ledger.acknowledge_preparation(&failed).unwrap();
+        assert!(ledger.preparation_reports().unwrap().is_empty());
+        ledger.acknowledge_preparation(&failed).unwrap();
+        assert!(ledger.preparation_reports().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
 mod index_upgrade_tests {
     use super::*;
 
@@ -337,8 +423,26 @@ impl WorkerLedger {
             .collect()
     }
     pub fn acknowledge_preparation(&self, report: &Value) -> Result<()> {
-        self.db.execute("UPDATE preparations SET acked=1 WHERE preparation_id=? AND worker_instance=? AND generation=? AND report=?",
-            params![string(report,"preparation_id")?,string(report,"worker_instance")?,u64_field(report,"generation")?,encode(report)?]).map_err(db_error)?;
+        let preparation_id = string(report, "preparation_id")?;
+        let worker_instance = string(report, "worker_instance")?;
+        let generation = u64_field(report, "generation")?;
+        let stored: Option<String> = self.db.query_row(
+            "SELECT report FROM preparations WHERE preparation_id=? AND worker_instance=? AND generation=? AND acked=0",
+            params![preparation_id, worker_instance, generation], |r| r.get(0),
+        ).optional().map_err(db_error)?;
+        let Some(stored) = stored else {
+            return Ok(());
+        };
+        // SQLite json_set and older writers may use a different field order.
+        // Compare the report value, then fence the acknowledgement with the exact
+        // stored bytes so a newer state cannot be acknowledged by a stale reply.
+        if decode(stored.clone())? != *report {
+            return Ok(());
+        }
+        self.db.execute(
+            "UPDATE preparations SET acked=1 WHERE preparation_id=? AND worker_instance=? AND generation=? AND report=?",
+            params![preparation_id, worker_instance, generation, stored],
+        ).map_err(db_error)?;
         Ok(())
     }
 
