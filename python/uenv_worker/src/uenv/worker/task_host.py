@@ -285,6 +285,7 @@ def main():
         factory = getattr(importlib.import_module(module_name), function)
         component = factory()
         handlers.update(component.bind(peer))
+        handlers["host.ready"] = lambda _: {}
         peer.start()
         peer.wait()
     finally:
