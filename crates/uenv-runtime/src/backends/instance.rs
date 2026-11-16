@@ -8,6 +8,20 @@ fn instance_image_command(image: &str) -> [&str; 4] {
     ["--init", image, "sleep", "infinity"]
 }
 
+/// Network attached to interactive instances. Isolated sessions use `none`;
+/// outbound sessions use the configured user network, defaulting to `bridge`.
+fn instance_docker_network<'a>(internet_access: bool, internet_network: &'a str) -> &'a str {
+    if !internet_access {
+        return "none";
+    }
+    let network = internet_network.trim();
+    if network.is_empty() {
+        "bridge"
+    } else {
+        network
+    }
+}
+
 impl LinuxBackend {
     pub fn instance_name(parent: &Path, plan: &Value) -> Result<String> {
         let parent = parent.canonicalize().map_err(io_error)?;
@@ -19,6 +33,8 @@ impl LinuxBackend {
         resources: &Value,
         image: &str,
         internet_access: bool,
+        // Docker network when outbound; empty falls back to "bridge".
+        internet_network: &str,
         timeout_ms: u64,
         check: impl Fn() -> Result<()>,
     ) -> Result<()> {
@@ -52,6 +68,7 @@ impl LinuxBackend {
         )?;
         self.resources = Some(resources.clone());
         self.internet_access = internet_access;
+        let network = instance_docker_network(internet_access, internet_network);
         let name = format!("{}-instance", self.session_id);
         let parent = self
             .cgroup
@@ -69,7 +86,7 @@ impl LinuxBackend {
                 "--pull",
                 "never",
                 "--network",
-                if internet_access { "bridge" } else { "none" },
+                network,
                 "--cgroupns",
                 "private",
                 "--log-driver",
@@ -145,6 +162,18 @@ mod tests {
         assert_eq!(
             instance_image_command("ubuntu:22.04"),
             ["--init", "ubuntu:22.04", "sleep", "infinity"]
+        );
+    }
+
+    #[test]
+    fn instance_docker_network_uses_configured_name_only_when_outbound() {
+        assert_eq!(instance_docker_network(false, "uenv-internet"), "none");
+        assert_eq!(instance_docker_network(false, ""), "none");
+        assert_eq!(instance_docker_network(true, ""), "bridge");
+        assert_eq!(instance_docker_network(true, "  "), "bridge");
+        assert_eq!(
+            instance_docker_network(true, "uenv-internet"),
+            "uenv-internet"
         );
     }
 

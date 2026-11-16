@@ -555,6 +555,10 @@ async fn serve(
                     cgroup_parent: docker.cgroup_parent.clone(),
                 },
                 session_directory: executor.settings.session_directory.clone(),
+                internet_network: docker
+                    .internet_network
+                    .clone()
+                    .unwrap_or_default(),
             });
     }
     let service = Arc::new(episode_service);

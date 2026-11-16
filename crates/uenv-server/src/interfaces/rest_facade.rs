@@ -465,7 +465,7 @@ async fn create_env(
             "create body must be a JSON object",
         ));
     }
-    let run_spec = if let Some(run) = body.get("run_spec") {
+    let mut run_spec = if let Some(run) = body.get("run_spec") {
         let run = run.clone();
         if run["execution_kind"] != "instance_interaction" {
             return Err(RestError::new(
@@ -481,6 +481,9 @@ async fn create_env(
             RestError::new(StatusCode::UNPROCESSABLE_ENTITY, message)
         })?
     };
+    apply_instance_network_policy(&mut run_spec).map_err(|message| {
+        RestError::new(StatusCode::UNPROCESSABLE_ENTITY, message)
+    })?;
     let episode_id = body
         .get("episode_id")
         .and_then(Value::as_str)
@@ -1017,6 +1020,34 @@ pub async fn serve(
     }
 }
 
+/// Canonical REST / instance_interaction network policies accepted by
+/// `local_instance` (`restricted` | `internet`). External gateway vocabulary
+/// (`public` / `open`) is normalized here so sealed plans never carry aliases.
+fn normalize_instance_network_policy(raw: &str) -> Result<&'static str, String> {
+    match raw.trim() {
+        "restricted" => Ok("restricted"),
+        "internet" | "public" | "open" => Ok("internet"),
+        other => Err(format!(
+            "network_policy must be restricted or internet (aliases: public, open); got {other}"
+        )),
+    }
+}
+
+fn apply_instance_network_policy(run_spec: &mut Value) -> Result<(), String> {
+    let Some(policy) = run_spec
+        .pointer("/instance/network_policy")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    let canonical = normalize_instance_network_policy(&policy)?;
+    if let Some(instance) = run_spec.get_mut("instance") {
+        instance["network_policy"] = json!(canonical);
+    }
+    Ok(())
+}
+
 /// Port of the shell's gateway-shape create mapping. Defaults come from the
 /// Server deployment (`rest.defaults`), never from per-process shell state.
 fn gateway_create_to_run(body: &Value, defaults: &RestDefaults) -> Result<Value, String> {
@@ -1069,7 +1100,7 @@ fn gateway_create_to_run(body: &Value, defaults: &RestDefaults) -> Result<Value,
             "credential_ref is required (body.credential_ref or rest.defaults.credential_ref)"
                 .to_owned()
         })?;
-    let network_policy = object
+    let network_policy_raw = object
         .get("network_policy")
         .and_then(Value::as_str)
         .map(str::to_owned)
@@ -1079,6 +1110,7 @@ fn gateway_create_to_run(body: &Value, defaults: &RestDefaults) -> Result<Value,
             "network_policy is required (body.network_policy or rest.defaults.network_policy)"
                 .to_owned()
         })?;
+    let network_policy = normalize_instance_network_policy(&network_policy_raw)?.to_owned();
     let mut resources = defaults.resources.to_json();
     if let Some(value) = extra.remove("resources") {
         merge_gateway_resources(&mut resources, &value)?;
@@ -1193,7 +1225,7 @@ mod tests {
         RestDefaults {
             project: Some("proj".to_owned()),
             credential_ref: Some("cred".to_owned()),
-            network_policy: Some("none".to_owned()),
+            network_policy: Some("restricted".to_owned()),
             resources: Default::default(),
             finalize_reserve_ms: None,
             purpose: None,
@@ -1214,6 +1246,7 @@ mod tests {
         assert_eq!(run["execution_kind"], "instance_interaction");
         assert_eq!(run["instance"]["image"], "img:1");
         assert_eq!(run["instance"]["project"], "proj");
+        assert_eq!(run["instance"]["network_policy"], "restricted");
         assert_eq!(run["instance"]["session_timeout_ms"], 600_000);
         assert_eq!(run["instance"]["resources"]["cpu_cores"], 2);
         assert_eq!(
@@ -1222,6 +1255,58 @@ mod tests {
         );
         assert_eq!(run["instance"]["extra_params"], json!({"team": "x"}));
         assert_eq!(run["limits"]["finalize_reserve_ms"], 30000);
+    }
+
+    #[test]
+    fn gateway_create_normalizes_public_and_open_to_internet() {
+        let mut base = defaults();
+        base.resources = crate::config::RestInstanceResources {
+            cpu_cores: Some(1),
+            memory_bytes: Some(1024),
+            process_limit: Some(64),
+            disk_bytes: Some(1024),
+        };
+        for alias in ["public", "open", "internet"] {
+            let run = gateway_create_to_run(
+                &json!({
+                    "env": "img:1", "user": "alice", "cluster_name": "dbox",
+                    "ttl_seconds": 600, "network_policy": alias,
+                }),
+                &base,
+            )
+            .unwrap();
+            assert_eq!(run["instance"]["network_policy"], "internet", "alias={alias}");
+        }
+    }
+
+    #[test]
+    fn gateway_create_rejects_unknown_network_policy() {
+        let mut base = defaults();
+        base.resources = crate::config::RestInstanceResources {
+            cpu_cores: Some(1),
+            memory_bytes: Some(1024),
+            process_limit: Some(64),
+            disk_bytes: Some(1024),
+        };
+        let err = gateway_create_to_run(
+            &json!({
+                "env": "img:1", "user": "alice", "cluster_name": "dbox",
+                "ttl_seconds": 600, "network_policy": "none",
+            }),
+            &base,
+        )
+        .unwrap_err();
+        assert!(err.contains("network_policy must be restricted or internet"));
+    }
+
+    #[test]
+    fn apply_instance_network_policy_rewrites_run_spec_aliases() {
+        let mut run = json!({
+            "execution_kind": "instance_interaction",
+            "instance": {"network_policy": "public"},
+        });
+        apply_instance_network_policy(&mut run).unwrap();
+        assert_eq!(run["instance"]["network_policy"], "internet");
     }
 
     #[test]

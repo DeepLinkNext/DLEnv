@@ -26,6 +26,10 @@ pub struct LocalDockerConfig {
     pub socket: PathBuf,
     pub isolation: HostIsolation,
     pub session_directory: PathBuf,
+    /// Docker network for `network_policy=internet` instances. Empty uses
+    /// engine default name `bridge` (may be unavailable when daemon sets
+    /// `bridge: none`).
+    pub internet_network: String,
 }
 
 pub struct LocalDockerClient {
@@ -109,6 +113,7 @@ impl LocalDockerClient {
             &spec["resources"],
             image,
             internet_access,
+            &self.config.internet_network,
             remaining()?,
             || self.check(),
         )?;
@@ -629,6 +634,7 @@ mod tests {
                     cgroup_parent: root.to_owned(),
                 },
                 session_directory: root.to_owned(),
+                internet_network: String::new(),
             },
             json!({"plan_digest":"sha256:test","episode_id":"episode","attempt_id":1}),
         )

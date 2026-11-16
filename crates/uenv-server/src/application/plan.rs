@@ -84,6 +84,26 @@ impl PlanResolver<'_> {
             let limits = run
                 .get("limits")
                 .ok_or_else(|| ControlError::new("MISSING_LIMITS"))?;
+            // REST aliases (`public`/`open`) may still arrive via gRPC native
+            // RunSpec; seal only canonical values Worker local_instance accepts.
+            let network_policy = match instance
+                .get("network_policy")
+                .and_then(Value::as_str)
+                .map(str::trim)
+            {
+                Some("restricted") => "restricted",
+                Some("internet") | Some("public") | Some("open") => "internet",
+                Some(other) => {
+                    return Err(ControlError::new(format!(
+                        "UNSUPPORTED_INSTANCE_NETWORK_POLICY:{other}"
+                    )));
+                }
+                None => {
+                    return Err(ControlError::new("MISSING_INSTANCE_NETWORK_POLICY"));
+                }
+            };
+            let mut instance = instance.clone();
+            instance["network_policy"] = json!(network_policy);
             let plan = json!({
                 "episode_id": episode_id,
                 "run_id": run["run_id"],
@@ -96,7 +116,7 @@ impl PlanResolver<'_> {
                 // Workers advertise `local_instance.v1` when local Docker
                 // instance sessions are enabled (see uenv-worker main).
                 "required_capabilities": ["local_instance.v1"],
-                "internet_access": instance["network_policy"] == "internet",
+                "internet_access": network_policy == "internet",
                 "attempt_id": 1,
                 "deadline_at_ms": accepted_at_ms + limits["total_timeout_ms"].as_u64().ok_or_else(|| ControlError::new("INVALID_TOTAL_TIMEOUT"))?,
                 "scheduling_resources": instance["resources"]

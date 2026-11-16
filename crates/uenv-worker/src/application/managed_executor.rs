@@ -39,6 +39,10 @@ pub struct DockerSettings {
     pub socket: PathBuf,
     pub bubblewrap: PathBuf,
     pub cgroup_parent: PathBuf,
+    /// Docker network for local_instance sessions with `network_policy=internet`.
+    /// Required on engines that disable the default bridge (`bridge: none`).
+    #[serde(default)]
+    pub internet_network: Option<String>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
