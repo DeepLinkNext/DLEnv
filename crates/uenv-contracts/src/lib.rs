@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::Map;
 use serde_json::Value;
@@ -15,24 +15,34 @@ include!(concat!(env!("OUT_DIR"), "/schemas.rs"));
 /// this executable reference adds the control-path semantic checks.
 #[derive(Clone, Debug)]
 pub struct ContractSchema {
-    root: Value,
-    extensions: BTreeMap<String, Value>,
+    root: Arc<Value>,
+    extensions: Arc<BTreeMap<String, Value>>,
     validators: Arc<RwLock<BTreeMap<String, Arc<jsonschema::Validator>>>>,
 }
 
 impl ContractSchema {
     pub fn bundled() -> Self {
-        let mut schema = Self {
-            root: serde_json::from_str(CORE_SCHEMA).expect("bundled contract must be valid JSON"),
-            extensions: BTreeMap::new(),
-            validators: Arc::default(),
-        };
-        for value in BUILTIN_SCHEMAS {
-            schema
-                .register_extension(serde_json::from_str(value).expect("generated schema JSON"))
-                .expect("unique generated schema");
-        }
-        schema
+        static BUNDLED: OnceLock<ContractSchema> = OnceLock::new();
+        BUNDLED
+            .get_or_init(|| {
+                let mut schema = Self {
+                    root: Arc::new(
+                        serde_json::from_str(CORE_SCHEMA)
+                            .expect("bundled contract must be valid JSON"),
+                    ),
+                    extensions: Arc::default(),
+                    validators: Arc::default(),
+                };
+                for value in BUILTIN_SCHEMAS {
+                    schema
+                        .register_extension(
+                            serde_json::from_str(value).expect("generated schema JSON"),
+                        )
+                        .expect("unique generated schema");
+                }
+                schema
+            })
+            .clone()
     }
 
     /// Persist the verified, attempt-local schema set with the original claim.
@@ -55,7 +65,7 @@ impl ContractSchema {
                 Err(ControlError::new("SCHEMA_VERSION_CONFLICT"))
             };
         }
-        self.extensions.insert(id, schema);
+        Arc::make_mut(&mut self.extensions).insert(id, schema);
         // Clones may share validators only while their registries are identical.
         self.validators = Arc::default();
         Ok(())
@@ -93,7 +103,7 @@ impl ContractSchema {
     }
 
     fn compile_validator(&self, name: &str) -> Result<jsonschema::Validator> {
-        let mut document = self.root.clone();
+        let mut document = self.root.as_ref().clone();
         let mut locations =
             BTreeMap::from([(string(&self.root, "$id")?.to_owned(), "#".to_owned())]);
         for (i, id) in self.extensions.keys().enumerate() {
