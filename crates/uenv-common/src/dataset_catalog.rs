@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uenv_contracts::{ContractSchema, canonical_bytes, digest, string};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatasetRelease {
     pub manifest: Value,
@@ -29,6 +29,11 @@ impl DatasetRelease {
     pub fn identity(&self) -> Result<Value> {
         Ok(json!({"dataset":self.manifest["dataset"],"manifest_digest":digest(&self.manifest)?}))
     }
+
+    pub(crate) fn validate_schema(&self, schema: &ContractSchema) -> Result<()> {
+        schema.validate("HubDataManifest", &self.manifest)?;
+        schema.validate("DatasetExecutionIndex", &self.execution_index)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -39,8 +44,7 @@ pub struct DatasetCatalog {
 }
 impl DatasetCatalog {
     pub fn insert(&mut self, release: DatasetRelease, schema: &ContractSchema) -> Result<()> {
-        schema.validate("HubDataManifest", &release.manifest)?;
-        schema.validate("DatasetExecutionIndex", &release.execution_index)?;
+        release.validate_schema(schema)?;
         let reference = &release.manifest["execution_index"];
         if reference["digest"] != digest(&release.execution_index)?
             || reference["size_bytes"] != canonical_bytes(&release.execution_index)?.len() as u64

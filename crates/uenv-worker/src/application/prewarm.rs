@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use uenv_common::catalog_loader::{HubSource, InstalledCatalog};
+use uenv_common::catalog_loader::{DatasetCatalogCache, HubSource, InstalledCatalog};
 use uenv_contracts::{ControlError, Result};
 
 #[derive(Clone, Deserialize)]
@@ -46,6 +46,7 @@ pub struct PrewarmManager {
     hub: Option<HubSource>,
     backend: InstalledCatalog,
     snapshots: Mutex<BTreeMap<String, Arc<PreparedSnapshot>>>,
+    dataset_catalogs: DatasetCatalogCache,
     native_bindings: Mutex<BTreeMap<String, Value>>,
     cache: Arc<super::preparation_cache::PreparationCache>,
     last_used: Mutex<BTreeMap<String, u64>>,
@@ -81,6 +82,7 @@ impl PrewarmManager {
             hub,
             backend,
             snapshots: Mutex::new(BTreeMap::new()),
+            dataset_catalogs: DatasetCatalogCache::default(),
             native_bindings: Mutex::new(BTreeMap::new()),
             ready: AtomicBool::new(false),
         })
@@ -100,7 +102,7 @@ impl PrewarmManager {
             Arc::new(PreparedSnapshot {
                 selection,
                 schema,
-                datasets,
+                datasets: Arc::new(datasets),
                 settings: self.settings.clone(),
                 targets: vec![],
                 _cache_leases: vec![],
@@ -327,6 +329,7 @@ impl PrewarmManager {
             &self.backend,
             selection,
             &self.cache,
+            &self.dataset_catalogs,
             remaining,
         )?);
         if selection.get("native_binding").is_some() {

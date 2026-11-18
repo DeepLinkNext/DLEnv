@@ -1,4 +1,6 @@
 use serde_json::{Value, json};
+use std::sync::{Arc, Barrier};
+use uenv_common::catalog_loader::{DatasetCatalogCache, InstalledCatalog};
 use uenv_common::dataset_catalog::{DatasetCatalog, DatasetRelease};
 use uenv_contracts::{ContractSchema, digest};
 
@@ -8,6 +10,105 @@ fn fixture() -> DatasetRelease {
     ))
     .unwrap()
 }
+
+fn installation(release: DatasetRelease, role: &str) -> InstalledCatalog {
+    let component = serde_json::from_value(json!({
+        "component": release.manifest["dataset_package"],
+        "roles": [role],
+        "role_config_schemas": {},
+        "required_capabilities": [],
+        "task_schemas": [],
+        "private_schemas": [],
+        "tool": null,
+        "requires_internet_access": false,
+        "supports_internet_access": false
+    }))
+    .unwrap();
+    InstalledCatalog {
+        components: vec![component],
+        datasets: vec![release],
+        ..InstalledCatalog::default()
+    }
+}
+
+#[test]
+fn concurrent_preparations_share_the_release_only_while_it_is_held() {
+    let cache = DatasetCatalogCache::default();
+    let barrier = Barrier::new(4);
+    let catalogs = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    let installed = installation(fixture(), "environment");
+                    let (schema, components) = installed.resolve().unwrap();
+                    barrier.wait();
+                    cache.get_or_build(&installed, &schema, &components).unwrap()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        catalogs
+            .iter()
+            .all(|catalog| Arc::ptr_eq(catalog, &catalogs[0]))
+    );
+    assert_eq!(
+        catalogs[0].identities().unwrap(),
+        [fixture().identity().unwrap()]
+    );
+
+    let previous = Arc::downgrade(&catalogs[0]);
+    drop(catalogs);
+    assert!(previous.upgrade().is_none());
+    let installed = installation(fixture(), "environment");
+    let (schema, components) = installed.resolve().unwrap();
+    let rebuilt = cache.get_or_build(&installed, &schema, &components).unwrap();
+    assert_eq!(rebuilt.identities().unwrap(), [fixture().identity().unwrap()]);
+}
+
+#[test]
+fn reuse_requires_the_exact_index_and_an_environment_package() {
+    let cache = DatasetCatalogCache::default();
+    let release = fixture();
+    let installed = installation(release.clone(), "environment");
+    let (schema, components) = installed.resolve().unwrap();
+    let cached = cache.get_or_build(&installed, &schema, &components).unwrap();
+
+    let mut corrupt = release.clone();
+    corrupt.execution_index["samples"][0]["task_digest"] =
+        json!(format!("sha256:{}", "0".repeat(64)));
+    let tampered = installation(corrupt, "environment");
+    assert_eq!(
+        cache
+            .get_or_build(&tampered, &schema, &components)
+            .unwrap_err()
+            .code,
+        "DATASET_INDEX_DIGEST_MISMATCH"
+    );
+
+    let invalid = installation(release.clone(), "scorer");
+    let (_, wrong_role) = invalid.resolve().unwrap();
+    assert_eq!(
+        cache
+            .get_or_build(&invalid, &schema, &wrong_role)
+            .unwrap_err()
+            .code,
+        "DATASET_PACKAGE_ROLE_MISMATCH"
+    );
+
+    let mut next = release;
+    next.manifest["dataset"]["revision"] = json!("next-revision");
+    let expected = next.identity().unwrap();
+    let next = installation(next, "environment");
+    let next = cache.get_or_build(&next, &schema, &components).unwrap();
+    assert!(!Arc::ptr_eq(&next, &cached));
+    assert_eq!(next.identities().unwrap(), [expected]);
+}
+
 #[test]
 fn splits_share_immutable_code_and_sample_bytes_remain_fixed() {
     let schema = ContractSchema::bundled();

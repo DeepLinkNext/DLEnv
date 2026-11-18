@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use uenv_common::{
-    catalog_loader::{HubSource, InstalledCatalog},
+    catalog_loader::{DatasetCatalogCache, HubSource, InstalledCatalog},
     dataset_catalog::DatasetCatalog,
 };
 use uenv_contracts::{ContractSchema, ControlError, Result};
@@ -16,7 +16,7 @@ pub struct PreparedSnapshot {
     pub selection: Value,
     pub schema: Arc<ContractSchema>,
     pub settings: RuntimeSettings,
-    pub(crate) datasets: DatasetCatalog,
+    pub(crate) datasets: Arc<DatasetCatalog>,
     pub(crate) targets: Vec<PreparedImage>,
     pub(crate) _cache_leases: Vec<super::preparation_cache::CacheLease>,
 }
@@ -28,6 +28,7 @@ impl PreparedSnapshot {
         backend: &InstalledCatalog,
         selection: &Value,
         cache: &Arc<super::preparation_cache::PreparationCache>,
+        dataset_catalogs: &DatasetCatalogCache,
         remaining: impl Fn() -> Result<u64>,
     ) -> Result<Self> {
         remaining()?;
@@ -66,7 +67,7 @@ impl PreparedSnapshot {
         {
             catalog.get(component)?;
         }
-        let datasets = installation.dataset_catalog(&schema, &catalog)?;
+        let datasets = dataset_catalogs.get_or_build(&installation, &schema, &catalog)?;
         if selection.get("dataset").is_some()
             && !datasets.identities()?.contains(&selection["dataset"])
         {

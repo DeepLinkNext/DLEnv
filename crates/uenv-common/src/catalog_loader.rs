@@ -5,9 +5,12 @@ use crate::catalog::AgentToolProfile;
 use crate::catalog::ComponentCatalog;
 use crate::catalog::ComponentMetadata;
 use crate::contracts::ContractSchema;
+use crate::dataset_catalog::{DatasetCatalog, DatasetRelease};
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Clone, Default, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,7 +19,7 @@ pub struct InstalledCatalog {
     pub agent_profiles: Vec<AgentToolProfile>,
     pub schemas: Vec<Value>,
     #[serde(default)]
-    pub datasets: Vec<crate::dataset_catalog::DatasetRelease>,
+    pub datasets: Vec<DatasetRelease>,
 }
 impl InstalledCatalog {
     /// Versioned platform contracts, shared with the SDK's bundled resources.
@@ -52,13 +55,10 @@ impl InstalledCatalog {
         &self,
         schema: &ContractSchema,
         components: &ComponentCatalog,
-    ) -> Result<crate::dataset_catalog::DatasetCatalog> {
-        let mut catalog = crate::dataset_catalog::DatasetCatalog::default();
+    ) -> Result<DatasetCatalog> {
+        let mut catalog = DatasetCatalog::default();
         for release in &self.datasets {
-            let component = components.get(&release.manifest["dataset_package"])?;
-            if !component.roles.contains("environment") {
-                return Err(ControlError::new("DATASET_PACKAGE_ROLE_MISMATCH"));
-            }
+            validate_dataset_package(release, components)?;
             catalog.insert(release.clone(), schema)?;
         }
         Ok(catalog)
@@ -74,6 +74,55 @@ impl InstalledCatalog {
             catalog.insert(metadata.clone())?;
         }
         Ok((schema, catalog))
+    }
+}
+
+fn validate_dataset_package(release: &DatasetRelease, components: &ComponentCatalog) -> Result<()> {
+    let component = components.get(&release.manifest["dataset_package"])?;
+    if !component.roles.contains("environment") {
+        return Err(ControlError::new("DATASET_PACKAGE_ROLE_MISMATCH"));
+    }
+    Ok(())
+}
+
+/// Prepared snapshots for different runtimes can pin the same immutable index.
+/// The cache only holds weak references, so it cannot keep an evicted index alive.
+#[derive(Default)]
+pub struct DatasetCatalogCache {
+    catalogs: Mutex<BTreeMap<String, Weak<DatasetCatalog>>>,
+}
+
+impl DatasetCatalogCache {
+    pub fn get_or_build(
+        &self,
+        installed: &InstalledCatalog,
+        schema: &ContractSchema,
+        components: &ComponentCatalog,
+    ) -> Result<Arc<DatasetCatalog>> {
+        let [release] = installed.datasets.as_slice() else {
+            return Ok(Arc::new(installed.dataset_catalog(schema, components)?));
+        };
+        let key = uenv_contracts::digest(&release.manifest)?;
+        let mut catalogs = self
+            .catalogs
+            .lock()
+            .map_err(|_| ControlError::new("DATASET_CATALOG_CACHE_LOCK_POISONED"))?;
+        if let Some(catalog) = catalogs.get(&key).and_then(Weak::upgrade) {
+            drop(catalogs);
+            validate_dataset_package(release, components)?;
+            release.validate_schema(schema)?;
+            // The manifest digest alone does not authenticate the supplied
+            // index bytes. Reuse only the exact contents already verified.
+            if catalog.releases().next() != Some(release) {
+                return Err(ControlError::new("DATASET_INDEX_DIGEST_MISMATCH"));
+            }
+            return Ok(catalog);
+        }
+        // Serialize misses so concurrent preparation cannot build two copies.
+        let catalog = Arc::new(installed.dataset_catalog(schema, components)?);
+        catalogs.retain(|_, entry| entry.strong_count() > 0);
+        catalogs.insert(key, Arc::downgrade(&catalog));
+        Ok(catalog)
     }
 }
 
