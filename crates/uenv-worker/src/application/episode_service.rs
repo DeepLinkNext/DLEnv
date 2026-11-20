@@ -228,7 +228,29 @@ impl WorkerEpisodeService {
             };
             match kind {
                 "health" => supervisor.health(),
-                "exec" => supervisor.exec(&request["payload"]),
+                "exec" => {
+                    let payload = &request["payload"];
+                    let command = exec_command_summary(payload);
+                    let dd_like = command.split_whitespace().any(|token| token == "dd")
+                        || command.contains("|dd")
+                        || command.contains("dd ");
+                    eprintln!(
+                        "worker exec start episode_id={episode_id} operation_id={operation_id} dd_like={dd_like} command={command}"
+                    );
+                    let started = std::time::Instant::now();
+                    let result = supervisor.exec(payload);
+                    let elapsed_ms = started.elapsed().as_millis();
+                    match &result {
+                        Ok(_) => eprintln!(
+                            "worker exec done episode_id={episode_id} operation_id={operation_id} state=completed elapsed_ms={elapsed_ms} dd_like={dd_like}"
+                        ),
+                        Err(error) => eprintln!(
+                            "worker exec done episode_id={episode_id} operation_id={operation_id} state=error elapsed_ms={elapsed_ms} dd_like={dd_like} error={}",
+                            error.code
+                        ),
+                    }
+                    result
+                }
                 "upload" => {
                     let path = request["payload"]["target_path"]
                         .as_str()
@@ -254,7 +276,21 @@ impl WorkerEpisodeService {
                         content.len(),
                         content.is_empty()
                     );
-                    supervisor.upload(path, &content)
+                    let started = std::time::Instant::now();
+                    let result = supervisor.upload(path, &content);
+                    let elapsed_ms = started.elapsed().as_millis();
+                    match &result {
+                        Ok(_) => eprintln!(
+                            "worker upload done episode_id={episode_id} target_path={path} decoded_bytes={} elapsed_ms={elapsed_ms} state=completed",
+                            content.len()
+                        ),
+                        Err(error) => eprintln!(
+                            "worker upload done episode_id={episode_id} target_path={path} decoded_bytes={} elapsed_ms={elapsed_ms} state=error error={}",
+                            content.len(),
+                            error.code
+                        ),
+                    }
+                    result
                 }
                 "download" => {
                     let path = request["payload"]["source_path"]
@@ -1320,6 +1356,28 @@ impl WorkerEpisodeService {
             heartbeat["checkpoint_cost_samples"] = json!(store.cost_samples()?);
         }
         Ok(heartbeat)
+    }
+}
+
+fn exec_command_summary(payload: &Value) -> String {
+    let raw = payload
+        .get("command")
+        .and_then(Value::as_str)
+        .map(|value| value.to_owned())
+        .or_else(|| {
+            payload.get("argv").and_then(Value::as_array).map(|argv| {
+                argv.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        })
+        .unwrap_or_default()
+        .replace('\n', "\\n");
+    if raw.chars().count() <= 240 {
+        raw
+    } else {
+        format!("{}…", raw.chars().take(240).collect::<String>())
     }
 }
 

@@ -747,14 +747,29 @@ async fn interact(
     });
     forwarded["attempt_id"] = dispatch["plan"]["attempt_id"].clone();
     forwarded["lease"] = dispatch["lease"].clone();
+    // Capsule inject alternates upload + exec(dd); time the full Server→Worker
+    // round trip so inter-chunk stalls can be attributed without client logs.
+    let summary = instance_op_summary(kind, &payload);
+    let started = std::time::Instant::now();
     let response = crate::infrastructure::worker_client::proxy_instance(
         &endpoint,
         &forwarded,
         &dispatch["plan"],
         &state.application.schema,
     )
-    .await
-    .map_err(status_error)?;
+    .await;
+    let elapsed_ms = started.elapsed().as_millis();
+    match &response {
+        Ok(value) => eprintln!(
+            "REST instance op env_id={env_id} kind={kind} operation_id={op} state={} elapsed_ms={elapsed_ms} {summary}",
+            value["state"].as_str().unwrap_or("unknown"),
+        ),
+        Err(error) => eprintln!(
+            "REST instance op env_id={env_id} kind={kind} operation_id={op} state=error elapsed_ms={elapsed_ms} error={} {summary}",
+            error.message()
+        ),
+    }
+    let response = response.map_err(status_error)?;
     let operation = response["operation_id"]
         .as_str()
         .unwrap_or(&op)
@@ -778,6 +793,57 @@ async fn interact(
                 response["error"].as_str().unwrap_or_default()
             ),
         )),
+    }
+}
+
+fn truncate_log(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let cut: String = text.chars().take(max).collect();
+        format!("{cut}…")
+    }
+}
+
+fn instance_op_summary(kind: &str, payload: &Value) -> String {
+    match kind {
+        "exec" => {
+            let command = payload
+                .get("command")
+                .and_then(Value::as_str)
+                .map(|value| value.to_owned())
+                .or_else(|| {
+                    payload.get("argv").and_then(Value::as_array).map(|argv| {
+                        argv.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                })
+                .unwrap_or_default();
+            let dd = command.split_whitespace().any(|token| token == "dd")
+                || command.contains("|dd")
+                || command.contains("dd ");
+            format!(
+                "dd_like={} command={}",
+                dd,
+                truncate_log(&command.replace('\n', "\\n"), 240)
+            )
+        }
+        "upload" => {
+            let path = payload
+                .get("target_path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let chars = payload
+                .get("content_b64")
+                .or_else(|| payload.get("content"))
+                .and_then(Value::as_str)
+                .map(str::len)
+                .unwrap_or(0);
+            format!("target_path={path} content_chars={chars}")
+        }
+        _ => String::new(),
     }
 }
 
