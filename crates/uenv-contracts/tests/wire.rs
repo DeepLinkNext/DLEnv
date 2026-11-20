@@ -176,3 +176,22 @@ fn preparation_selection_preserves_absent_native_binding_across_rpc() {
         );
     }
 }
+
+#[test]
+fn optional_phase_memory_preserves_legacy_absence_and_stage_values() {
+    let schema = ContractSchema::bundled();
+    let old = json!({"memory_peak_bytes": 512, "oom_killed": false});
+    let mut current = old.clone();
+    current["phase_memory"] = json!({"mode":"resume","stages":[{
+        "phase":"restore","duration_us":1200,"observed_peak_bytes":500,
+        "samples":2,"max_gap_us":1200,"complete":true,"memory_limit_hit":false,"intervals":1
+    }]});
+    for value in [old, current] {
+        let encoded: protocol::ResourceSample =
+            wire::from_json("ResourceSample", &value, &schema).unwrap();
+        assert_eq!(
+            wire::to_json("ResourceSample", &encoded, &schema).unwrap(),
+            value
+        );
+    }
+}

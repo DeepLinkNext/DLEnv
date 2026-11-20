@@ -584,6 +584,15 @@ impl LinuxBackend {
     }
 
     pub fn attempt_memory(engines: &[Engine], parent: &Path, plan: &Value) -> Result<Option<u64>> {
+        Ok(Self::attempt_memory_reading(engines, parent, plan, false)?.map(|(bytes, _)| bytes))
+    }
+
+    pub fn attempt_memory_reading(
+        engines: &[Engine],
+        parent: &Path,
+        plan: &Value,
+        events: bool,
+    ) -> Result<Option<(u64, Option<u64>)>> {
         let parent = parent.canonicalize().map_err(io_error)?;
         let Some(engine) = Self::configured_owner_engine(engines, &parent, plan, false)? else {
             return Ok(None);
@@ -592,14 +601,20 @@ impl LinuxBackend {
             .1
             .join(Self::attempt_name(plan, &parent)?)
             .join("memory.current");
-        let value = match fs::read_to_string(path) {
+        let value = match fs::read_to_string(&path) {
             Ok(value) => value,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(io_error(error)),
         };
-        Ok(Some(value.trim().parse().map_err(|_| {
-            ControlError::new("RESOURCE_OBSERVATION_INVALID")
-        })?))
+        let bytes = value
+            .trim()
+            .parse()
+            .map_err(|_| ControlError::new("RESOURCE_OBSERVATION_INVALID"))?;
+        let max_events = events
+            .then(|| fs::read_to_string(path.with_file_name("memory.events")).ok())
+            .flatten()
+            .and_then(|s| cgroup_counter(&s, "max"));
+        Ok(Some((bytes, max_events)))
     }
     fn attempt_name(plan: &Value, parent: &Path) -> Result<String> {
         let mut identity = plan.clone();

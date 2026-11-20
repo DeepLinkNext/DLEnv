@@ -1,5 +1,6 @@
 //! Evidence only: attempt state remains in the existing ledger/checkpoint DB.
 use super::*;
+use crate::application::phase_memory::PhaseMemory;
 use std::collections::BTreeMap;
 use std::time::Instant;
 use uenv_runtime::ports::AttemptObserver;
@@ -14,6 +15,8 @@ pub(super) struct Observation {
     cleanup_start: Option<Instant>,
     upload_start: Option<Instant>,
     costs: BTreeMap<&'static str, u64>,
+    memory: Option<PhaseMemory>,
+    scope_ready: bool,
 }
 pub struct Handle {
     store: Arc<CheckpointStore>,
@@ -23,6 +26,28 @@ fn micros(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_micros())
         .unwrap_or(u64::MAX)
         .max(1)
+}
+impl Observation {
+    fn change_phase(&mut self, phase: &'static str, complete: bool) {
+        if self.scope_ready
+            && let Some(memory) = &mut self.memory
+        {
+            memory.change(phase, complete);
+        }
+        self.phase = phase;
+    }
+}
+impl Handle {
+    pub(crate) fn measure_memory(
+        &self,
+        read: impl Fn() -> Option<(u64, Option<u64>)> + Send + Sync + 'static,
+    ) {
+        if let Ok(mut rows) = self.store.observations.lock()
+            && let Some(row) = rows.get_mut(&self.key)
+        {
+            row.memory = Some(PhaseMemory::new(read));
+        }
+    }
 }
 impl AttemptObserver for Handle {
     fn phase(&self, phase: &'static str) {
@@ -51,7 +76,30 @@ impl AttemptObserver for Handle {
                 row.costs.insert("cleanup", micros(start));
             }
         }
-        row.phase = phase;
+        row.change_phase(phase, true);
+    }
+
+    fn task_scope_ready(&self) {
+        if let Ok(mut rows) = self.store.observations.lock()
+            && let Some(row) = rows.get_mut(&self.key)
+        {
+            row.scope_ready = true;
+            row.change_phase(row.phase, true);
+        }
+    }
+
+    fn phase_memory(&self) -> Vec<Value> {
+        self.store
+            .observations
+            .lock()
+            .ok()
+            .and_then(|rows| {
+                rows.get(&self.key)?
+                    .memory
+                    .as_ref()
+                    .map(PhaseMemory::summaries)
+            })
+            .unwrap_or_default()
     }
 }
 impl Drop for Handle {
@@ -81,6 +129,8 @@ impl CheckpointStore {
                     cleanup_start: None,
                     upload_start: None,
                     costs: BTreeMap::new(),
+                    memory: None,
+                    scope_ready: false,
                 },
             );
         Ok(Handle {
@@ -88,14 +138,16 @@ impl CheckpointStore {
             key,
         })
     }
-    pub(super) fn new_operation(&self, episode: &str) {
+    pub(super) fn new_operation(&self, episode: &str, attempt_id: Option<u64>) {
         if let Ok(mut rows) = self.observations.lock() {
-            for ((id, _), row) in rows.iter_mut().filter(|((id, _), _)| id == episode) {
-                let _ = id;
+            for ((id, attempt), row) in rows.iter_mut() {
+                if id != episode || attempt_id.is_some_and(|expected| *attempt != expected) {
+                    continue;
+                }
                 if row.restoring {
                     row.costs.insert("restore", micros(row.started));
                     row.restoring = false;
-                    row.phase = "execute";
+                    row.change_phase("execute", true);
                 }
             }
         }
@@ -103,7 +155,7 @@ impl CheckpointStore {
     pub(super) fn saving(&self, episode: &str, attempt: u64) {
         if let Ok(mut rows) = self.observations.lock() {
             if let Some(row) = rows.get_mut(&(episode.to_owned(), attempt)) {
-                row.phase = "checkpoint";
+                row.change_phase("checkpoint", true);
                 row.save_start = Some(Instant::now());
             }
         }
@@ -113,7 +165,7 @@ impl CheckpointStore {
             if let Some(row) = rows.get_mut(&(episode.to_owned(), attempt)) {
                 row.checkpoint = None;
                 row.save_start = None;
-                row.phase = "execute";
+                row.change_phase("execute", false);
             }
         }
     }
@@ -126,7 +178,7 @@ impl CheckpointStore {
                     *prior = (*prior).max(duration);
                 }
                 row.checkpoint = Some((manifest.clone(), Instant::now()));
-                row.phase = "execute";
+                row.change_phase("execute", true);
             }
         }
     }
@@ -177,6 +229,35 @@ impl CheckpointStore {
         db.execute("DELETE FROM checkpoint_costs WHERE rowid NOT IN (SELECT rowid FROM checkpoint_costs ORDER BY created_at_ms DESC,rowid DESC LIMIT 1000)",[]).map_err(db_error)?;
         Ok(())
     }
+    pub(crate) fn sample_phase_memory(&self) {
+        if let Ok(mut rows) = self.observations.lock() {
+            // Do not allow large Worker concurrency to monopolize heartbeat.
+            // Rotate the bounded reads; missed windows are marked incomplete.
+            let count = rows
+                .values()
+                .filter(|row| row.memory.is_some() && row.phase != "finished")
+                .count();
+            if count == 0 {
+                return;
+            }
+            let start = self
+                .phase_sample_cursor
+                .fetch_add(64, std::sync::atomic::Ordering::Relaxed)
+                % count;
+            let end = (start + 64).min(count);
+            let wrap = (start + 64 - end).min(start);
+            for (i, row) in rows
+                .values_mut()
+                .filter(|row| row.memory.is_some() && row.phase != "finished")
+                .enumerate()
+            {
+                if (start..end).contains(&i) || i < wrap {
+                    row.memory.as_mut().unwrap().sample();
+                }
+            }
+        }
+    }
+
     pub fn candidates(&self) -> Result<Vec<Value>> {
         let identity = std::fs::read_to_string(self.files_root.join(".worker-identity"))
             .map_err(|_| ControlError::new("FILE_STORE_WORKER_BINDING_MISSING"))?;

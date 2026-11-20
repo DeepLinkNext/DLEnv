@@ -113,6 +113,10 @@ pub trait OperationLedger {
 /// treats a checkpoint as resumable only after this returns successfully.
 pub trait AttemptObserver {
     fn phase(&self, phase: &'static str);
+    fn task_scope_ready(&self) {}
+    fn phase_memory(&self) -> Vec<Value> {
+        Vec::new()
+    }
 }
 pub trait CheckpointSink {
     /// Starts the whole snapshot + durable commit interval, not just SQL time.

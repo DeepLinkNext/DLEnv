@@ -2594,9 +2594,101 @@
             "task_cgroup_v1"
           ],
           "description": "【功能：统一内存记账】内置后端的任务与评分 tmpfs 写入计入任务 cgroup；缺失表示旧版记账，不用于统一内存调度"
+        },
+        "phase_memory": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/PhaseMemoryObservation",
+          "description": "【功能：运行期内存画像】任务 cgroup 的分阶段摘要；独立于整次峰值，不含 Worker 守护进程内存"
         }
       },
       "required": []
+    },
+    "PhaseMemoryObservation": {
+      "type": "object",
+      "description": "【功能：运行期内存画像】普通任务按阶段汇总的当前口径",
+      "additionalProperties": false,
+      "properties": {
+        "stages": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/PhaseMemorySample"
+          },
+          "description": "【功能：运行期内存画像】阶段摘要，每个阶段至多一条",
+          "minItems": 1,
+          "maxItems": 6
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "fresh",
+            "resume"
+          ],
+          "description": "【功能：运行期内存画像】该段资源观测来自首次执行或断点恢复；同 attempt 本地恢复也标为 resume"
+        }
+      },
+      "required": [
+        "stages",
+        "mode"
+      ]
+    },
+    "PhaseMemorySample": {
+      "type": "object",
+      "description": "【功能：运行期内存画像】同一 attempt、同一阶段的有界采样摘要；不是内核精确峰值",
+      "additionalProperties": false,
+      "properties": {
+        "phase": {
+          "type": "string",
+          "description": "【功能：运行期内存画像】阶段名",
+          "enum": [
+            "prepare",
+            "execute",
+            "checkpoint",
+            "restore",
+            "score",
+            "cleanup"
+          ]
+        },
+        "duration_us": {
+          "type": "integer",
+          "description": "【功能：运行期内存画像】该阶段累计微秒数",
+          "minimum": 0
+        },
+        "observed_peak_bytes": {
+          "type": "integer",
+          "description": "【功能：运行期内存画像】采样读到的最高字节数",
+          "minimum": 0
+        },
+        "samples": {
+          "type": "integer",
+          "description": "【功能：运行期内存画像】有效读数数量",
+          "minimum": 0
+        },
+        "max_gap_us": {
+          "type": "integer",
+          "description": "【功能：运行期内存画像】最长采样间隔（微秒）",
+          "minimum": 0
+        },
+        "complete": {
+          "type": "boolean",
+          "description": "【功能：运行期内存画像】所有区间均有边界采样且间隔合格"
+        },
+        "memory_limit_hit": {
+          "type": "boolean",
+          "description": "【功能：运行期内存画像】观测到任务资源组触及内存上限"
+        },
+        "intervals": {
+          "type": "integer",
+          "description": "【功能：运行期内存画像】该阶段出现次数",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "phase",
+        "duration_us",
+        "samples",
+        "max_gap_us",
+        "complete",
+        "intervals"
+      ]
     },
     "WorkerRegistration": {
       "type": "object",
@@ -3806,6 +3898,11 @@
           "type": "integer",
           "description": "【功能：压力暂停资格与成本】growth_bytes_per_second",
           "minimum": 0
+        },
+        "worker_daemon_memory_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期内存画像】Worker daemon cgroup 的当前内存；独立节点诊断，不计入任务预留或样本"
         }
       },
       "required": [

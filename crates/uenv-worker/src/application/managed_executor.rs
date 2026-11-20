@@ -601,6 +601,21 @@ impl AttemptExecutor for ManagedExecutor {
             .map(|store| store.observe(dispatch))
             .transpose()?;
         let engine = super::runtime_resources::engine(settings, plan)?;
+        if let Some(observer) = &observation {
+            let measure_engine = engine.clone();
+            let measure_plan = plan.clone();
+            let measure_root = settings.session_directory.clone();
+            observer.measure_memory(move || {
+                LinuxBackend::attempt_memory_reading(
+                    std::slice::from_ref(&measure_engine),
+                    &measure_root,
+                    &measure_plan,
+                    true,
+                )
+                .ok()
+                .flatten()
+            });
+        }
         let packages = verified_packages(&settings.platform_rootfs, &settings.component_packages)?;
         let dataset_package = packages
             .iter()
@@ -800,7 +815,11 @@ impl AttemptExecutor for ManagedExecutor {
                     }
                 }
                 supervisor.with_checkpointing(
-                    store.ledger(episode_id, &epoch),
+                    store.ledger_for_attempt(
+                        episode_id,
+                        &epoch,
+                        Some(u64_field(plan, "attempt_id")?),
+                    ),
                     store.sink(
                         episode_id,
                         &epoch,

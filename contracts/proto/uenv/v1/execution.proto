@@ -154,6 +154,25 @@ message ResourceSample {
   optional string process_status = 15 [json_name = "process_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】进程维度采样状态；与内存维度独立\"}"];
   optional string disk_status = 16 [json_name = "disk_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】磁盘维度采样状态；与内存维度独立\"}"];
   optional string workspace_memory_accounting = 17 [json_name = "workspace_memory_accounting", (field_rule) = "{\"enum\":[\"task_cgroup_v1\"],\"description\":\"【功能：统一内存记账】内置后端的任务与评分 tmpfs 写入计入任务 cgroup；缺失表示旧版记账，不用于统一内存调度\"}"];
+  optional PhaseMemoryObservation phase_memory = 18 [json_name = "phase_memory", (field_rule) = "{\"description\":\"【功能：运行期内存画像】任务 cgroup 的分阶段摘要；独立于整次峰值，不含 Worker 守护进程内存\"}"];
+}
+
+message PhaseMemoryObservation {
+  option (message_rule) = "{\"description\":\"【功能：运行期内存画像】普通任务按阶段汇总的当前口径\",\"additionalProperties\":false}";
+  repeated PhaseMemorySample stages = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行期内存画像】阶段摘要，每个阶段至多一条\",\"minItems\":1,\"maxItems\":6}"];
+  optional string mode = 2 [(required) = true, (field_rule) = "{\"enum\":[\"fresh\",\"resume\"],\"description\":\"【功能：运行期内存画像】该段资源观测来自首次执行或断点恢复；同 attempt 本地恢复也标为 resume\"}"];
+}
+
+message PhaseMemorySample {
+  option (message_rule) = "{\"description\":\"【功能：运行期内存画像】同一 attempt、同一阶段的有界采样摘要；不是内核精确峰值\",\"additionalProperties\":false}";
+  optional string phase = 1 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行期内存画像】阶段名\",\"enum\":[\"prepare\",\"execute\",\"checkpoint\",\"restore\",\"score\",\"cleanup\"]}"];
+  optional int64 duration_us = 2 [json_name = "duration_us", (required) = true, (field_rule) = "{\"description\":\"【功能：运行期内存画像】该阶段累计微秒数\",\"minimum\":0}"];
+  optional int64 observed_peak_bytes = 3 [json_name = "observed_peak_bytes", (field_rule) = "{\"description\":\"【功能：运行期内存画像】采样读到的最高字节数\",\"minimum\":0}"];
+  optional int64 samples = 4 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行期内存画像】有效读数数量\",\"minimum\":0}"];
+  optional int64 max_gap_us = 5 [json_name = "max_gap_us", (required) = true, (field_rule) = "{\"description\":\"【功能：运行期内存画像】最长采样间隔（微秒）\",\"minimum\":0}"];
+  optional bool complete = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行期内存画像】所有区间均有边界采样且间隔合格\"}"];
+  optional bool memory_limit_hit = 7 [json_name = "memory_limit_hit", (field_rule) = "{\"description\":\"【功能：运行期内存画像】观测到任务资源组触及内存上限\"}"];
+  optional int64 intervals = 8 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行期内存画像】该阶段出现次数\",\"minimum\":1}"];
 }
 
 message WorkerRegistration {
@@ -415,6 +434,7 @@ message MemoryResourceObservation {
   optional int64 memory_full_stall_us = 7 [json_name = "memory_full_stall_us", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：内存画像与本地准入】memory_full_stall_us\"}"];
   repeated string observed_leases = 8 [json_name = "observed_leases", (required) = true, (field_rule) = "{\"items\":{\"type\":\"string\",\"minLength\":1},\"uniqueItems\":true,\"maxItems\":8192,\"description\":\"【功能：内存画像与本地准入】observed_leases\"}"];
   optional int64 growth_bytes_per_second = 9 [(field_rule) = "{\"description\":\"【功能：压力暂停资格与成本】growth_bytes_per_second\",\"minimum\":0}"];
+  optional int64 worker_daemon_memory_bytes = 10 [json_name = "worker_daemon_memory_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期内存画像】Worker daemon cgroup 的当前内存；独立节点诊断，不计入任务预留或样本\"}"];
 
 }
 

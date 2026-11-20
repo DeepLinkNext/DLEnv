@@ -300,6 +300,16 @@ impl MemoryObserver {
             state.unknown();
             return out;
         };
+        // The installer delegates sibling daemon/tasks groups. Never
+        // substitute the whole host or attribute this shared value to a task.
+        if let Some(parent) = root.parent()
+            && let Ok(daemon) = crate::bootstrap::current()
+            && root.file_name().is_some_and(|name| name == "tasks")
+            && daemon == parent.join("daemon")
+            && let Some(bytes) = read_counter(&daemon.join("memory.current"))
+        {
+            out["worker_daemon_memory_bytes"] = json!(bytes);
+        }
         // Credit only scopes that existed before the aggregate read. Pending
         // claims and just-removed scopes remain charged without add-back.
         let mut observed = Vec::new();

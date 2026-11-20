@@ -96,6 +96,7 @@ impl FileStore for SnapshotStorageGuard<'_> {
 pub struct CheckpointStore {
     db: Mutex<Connection>,
     files_root: PathBuf,
+    phase_sample_cursor: std::sync::atomic::AtomicUsize,
     observations: Mutex<std::collections::BTreeMap<(String, u64), telemetry::Observation>>,
     live_claims: Mutex<std::collections::BTreeSet<(String, String, u64)>>,
 }
@@ -165,6 +166,7 @@ impl CheckpointStore {
             files_root: files_root.to_path_buf(),
             live_claims: Mutex::new(Default::default()),
             observations: Default::default(),
+            phase_sample_cursor: Default::default(),
         }))
     }
 
@@ -175,10 +177,20 @@ impl CheckpointStore {
     }
 
     pub fn ledger(self: &Arc<Self>, episode_id: &str, epoch: &str) -> Box<dyn OperationLedger> {
+        self.ledger_for_attempt(episode_id, epoch, None)
+    }
+
+    pub(crate) fn ledger_for_attempt(
+        self: &Arc<Self>,
+        episode_id: &str,
+        epoch: &str,
+        attempt_id: Option<u64>,
+    ) -> Box<dyn OperationLedger> {
         Box::new(LedgerHandle {
             store: self.clone(),
             episode_id: episode_id.to_owned(),
             epoch: epoch.to_owned(),
+            attempt_id,
         })
     }
 
@@ -463,6 +475,7 @@ struct LedgerHandle {
     store: Arc<CheckpointStore>,
     episode_id: String,
     epoch: String,
+    attempt_id: Option<u64>,
 }
 
 impl OperationLedger for LedgerHandle {
@@ -484,7 +497,7 @@ impl OperationLedger for LedgerHandle {
             .map_err(db_error)?;
         match existing {
             None => {
-                self.store.new_operation(&self.episode_id);
+                self.store.new_operation(&self.episode_id, self.attempt_id);
                 db.execute(
                     "INSERT INTO episode_operations(episode_id,epoch,operation_id,kind,request_digest,state,result,updated_at_ms) \
                      VALUES(?,?,?,?,?,'accepted',NULL,?)",
@@ -518,7 +531,7 @@ impl OperationLedger for LedgerHandle {
                     // completes it. A tool call may already have mutated
                     // the environment: never blindly re-execute it.
                     _ if stored_kind == "model" => {
-                        self.store.new_operation(&self.episode_id);
+                        self.store.new_operation(&self.episode_id, self.attempt_id);
                         Ok(OperationAdmission::Execute)
                     }
                     _ => Err(ControlError::new(CHECKPOINT_OPERATION_UNKNOWN)),

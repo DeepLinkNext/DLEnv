@@ -384,6 +384,7 @@ async fn serve(
     advertised_capabilities.insert("resource_admission.v1".to_owned());
     advertised_capabilities.insert("resource_admission.v2".to_owned());
     advertised_capabilities.insert("resource_observation.v1".to_owned());
+    advertised_capabilities.insert("phase_memory.v1".to_owned());
     // Portable checkpoint v2 and attempt/lease-fenced PauseEpisode wire format.
     advertised_capabilities.insert("checkpoint.v2".to_owned());
     advertised_capabilities.insert("checkpoint_pressure.v1".to_owned());

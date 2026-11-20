@@ -183,6 +183,9 @@ impl<'a> EpisodeSupervisor<'a> {
                 .map_err(|error| error.in_phase("prepare"))?;
             let session = ensure_plan_backend_started(plan, backend, open_timeout_ms)
                 .map_err(|error| error.in_phase("prepare"))?;
+            if let Some(observer) = self.observer {
+                observer.task_scope_ready();
+            }
             // On resume the workspace snapshot is restored inside
             // run_components, after the environment reset has re-initialized
             // component state, so the reset cannot clobber restored files.
@@ -339,6 +342,14 @@ impl<'a> EpisodeSupervisor<'a> {
                 Value::String(cleanup_status.to_owned()),
             ),
         ]);
+        let mut observed_resource_sample = observed_resource_sample;
+        if let Some(observer) = self.observer {
+            let phases = observer.phase_memory();
+            if !phases.is_empty() {
+                observed_resource_sample.get_or_insert_with(|| json!({}))["phase_memory"] =
+                    json!({"stages": phases, "mode": if plan.get("checkpoint_resume").is_some() { "resume" } else { "fresh" }});
+            }
+        }
         if let Some(mut sample) = observed_resource_sample
             && let Some(object) = sample.as_object_mut()
         {

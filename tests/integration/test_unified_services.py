@@ -477,6 +477,7 @@ class UnifiedServices(unittest.TestCase):
         server_restart=False,
         resource_admission_case=None,
         checkpoint_case=None,
+        phase_memory_case=False,
     ):
         openhands_generations = (
             10 if browser_interactions else 4 if native_workspace or browser else 2
@@ -1371,6 +1372,39 @@ class UnifiedServices(unittest.TestCase):
                 path.chmod(0o600)
                 return str(path)
 
+            def verify_phase_memory(result, expected):
+                episode = result["episode_id"]
+                details = {}
+                for settings, attempt, mode, required in expected:
+                    # Read the Worker outbox, not the Server response. A baseline
+                    # Server can acknowledge a result without decoding the new
+                    # optional telemetry field.
+                    db = Path(settings["database"]).resolve()
+                    deadline = time.monotonic() + 5
+                    while True:
+                        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as con:
+                            row = con.execute(
+                                "SELECT result,acked FROM executions WHERE episode_id=? AND attempt_id=?",
+                                (episode, attempt),
+                            ).fetchone()
+                        if row and row[0] is not None and row[1] == 1:
+                            break
+                        self.assertLess(time.monotonic(), deadline, (db, attempt, row))
+                        time.sleep(0.05)
+                    phase_memory = json.loads(row[0])["resource_sample"]["phase_memory"]
+                    self.assertEqual(phase_memory["mode"], mode)
+                    stages = {stage["phase"]: stage for stage in phase_memory["stages"]}
+                    self.assertTrue(required <= stages.keys(), stages)
+                    for phase in required:
+                        self.assertGreater(stages[phase]["observed_peak_bytes"], 0, stages[phase])
+                        self.assertGreater(stages[phase]["samples"], 0, stages[phase])
+                    details[str(attempt)] = {"mode": mode, "stages": stages, "acknowledged": True}
+                with sqlite3.connect(directory / "server.db") as db:
+                    self.assertEqual(db.execute(
+                        "SELECT COUNT(*) FROM dispatches WHERE released_at_ms IS NULL"
+                    ).fetchone()[0], 0)
+                print(json.dumps({"phase_memory_acceptance": details}, sort_keys=True), flush=True)
+
             server_socket, worker_socket, metrics_socket = reserve_ports(
                 port_reservations, 3
             )
@@ -2144,6 +2178,12 @@ class UnifiedServices(unittest.TestCase):
                                 self.assertEqual(db.execute("SELECT count(*) FROM dispatches WHERE released_at_ms IS NULL").fetchone()[0], 0)
                                 dispatch_workers=[json.loads(r[0])["lease"]["worker_id"] for r in db.execute("SELECT payload FROM dispatches ORDER BY attempt_id")]
                                 self.assertEqual(dispatch_workers, ["test-worker", "checkpoint-worker-b"] if checkpoint_case == "pause" else ["test-worker"])
+                            if phase_memory_case:
+                                verify_phase_memory(result, [
+                                    (source_worker_settings, 1, "fresh", {"execute", "checkpoint"}),
+                                    (json.loads(Path(worker_config).read_text()), 2, "resume",
+                                     {"restore", "execute", "score"}),
+                                ])
                             print(json.dumps({"checkpoint_case":checkpoint_case, "workspace":workspace_tools, "dispatch_workers":dispatch_workers,
                                 "independent_worker_storage":checkpoint_case == "pause", "source_recovery_rows_released":checkpoint_case == "pause", "attempt_id":result["attempt_id"],
                                 "live_model_requests":len(calls), "usage":result["usage"], "score":result["score"],
@@ -2446,6 +2486,10 @@ class UnifiedServices(unittest.TestCase):
                 if not (cancel or restart or expire_episode):
                     self.assertEqual(result["resource_sample"]["workspace_memory_accounting"], "task_cgroup_v1")
                     self.assertGreater(result["resource_sample"]["memory_peak_bytes"], 0)
+                if phase_memory_case:
+                    verify_phase_memory(result, [
+                        (json.loads(Path(worker_config).read_text()), 1, "fresh", {"execute", "score"}),
+                    ])
                 if cancel or restart or expire_episode:
                     self.assertNotIn("score", result)
                 else:
