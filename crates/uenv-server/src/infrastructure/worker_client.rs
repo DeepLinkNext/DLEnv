@@ -206,7 +206,12 @@ async fn connect(
         pb::worker_service_client::WorkerServiceClient::with_interceptor(
             channel,
             uenv_common::service_auth::Outgoing(endpoint.to_owned()),
-        ),
+        )
+        // Match Worker listen limits so Capsule uploads are not clipped on the
+        // Server→Worker hop after REST inspection. tonic requires a finite
+        // usize; 4 GiB is treated as the operational "open" ceiling.
+        .max_decoding_message_size(4 * 1024 * 1024 * 1024)
+        .max_encoding_message_size(4 * 1024 * 1024 * 1024),
     )
 }
 

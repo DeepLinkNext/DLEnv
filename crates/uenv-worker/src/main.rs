@@ -703,8 +703,11 @@ async fn serve(
                 .add_service(health_service)
                 .add_service(tonic::service::interceptor::InterceptedService::new(
                     pb::worker_service_server::WorkerServiceServer::new(rpc)
-                        .max_decoding_message_size(2 * 1024 * 1024)
-                        .max_encoding_message_size(2 * 1024 * 1024),
+                        // Capsule toolchain uploads exceed the historical 2 MiB
+                        // cap. tonic needs a finite usize; 4 GiB is the open
+                        // operational ceiling shared with Server/local_instance.
+                        .max_decoding_message_size(4 * 1024 * 1024 * 1024)
+                        .max_encoding_message_size(4 * 1024 * 1024 * 1024),
                     uenv_common::service_auth::Incoming("worker.dispatch"),
                 ))
                 .serve_with_shutdown(config.listen, async {

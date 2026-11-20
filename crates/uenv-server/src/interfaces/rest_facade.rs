@@ -20,12 +20,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use uenv_common::ports::{Clock, SystemClock};
 use uenv_contracts::ControlError;
-
-const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct RestState {
@@ -105,7 +106,10 @@ pub fn router(
             get(get_operation),
         )
         .fallback(not_found)
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        // Capsule toolchain uploads are large base64 JSON bodies; do not apply
+        // the historical 2 MiB default. Practical bounds remain on gRPC and
+        // local_instance write size ([`INSTANCE_TRANSFER_MAX_BYTES`]).
+        .layer(DefaultBodyLimit::disable())
         .with_state(state)
 }
 
@@ -833,6 +837,24 @@ async fn instance_upload(
     Path(env_id): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> RestResult<Response> {
+    // Inspect the inbound upload before any Worker / local_instance work so
+    // Capsule empty-body failures are visible at the REST edge.
+    let inspection = inspect_upload_request(&env_id, &body);
+    eprintln!(
+        "REST upload inspect env_id={} target_path={:?} content_field={} content_chars={} decoded_bytes={} decoded_sha256={} empty={} dump={}",
+        env_id,
+        inspection.target_path,
+        inspection.content_field,
+        inspection.content_chars,
+        inspection
+            .decoded_bytes
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "n/a".to_owned()),
+        inspection.decoded_sha256.as_deref().unwrap_or("n/a"),
+        inspection.empty_payload,
+        inspection.dump_path.display()
+    );
+
     let object = json_body(&body)?;
     let path = object
         .get("target_path")
@@ -857,6 +879,84 @@ async fn instance_upload(
         "content_b64": content,
     });
     interact(state, headers, env_id, "upload", payload).await
+}
+
+#[derive(Debug)]
+struct UploadInspection {
+    target_path: Option<String>,
+    content_field: &'static str,
+    content_chars: usize,
+    decoded_bytes: Option<usize>,
+    decoded_sha256: Option<String>,
+    empty_payload: bool,
+    dump_path: PathBuf,
+}
+
+fn upload_inspect_dir() -> PathBuf {
+    std::env::var_os("UENV_UPLOAD_INSPECT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/uenv-upload-inspect"))
+}
+
+/// Persist the full upload JSON (and decoded bytes when possible) before the
+/// request is forwarded into the instance-interaction framework.
+fn inspect_upload_request(env_id: &str, body: &Value) -> UploadInspection {
+    let object = body.as_object();
+    let target_path = object
+        .and_then(|map| map.get("target_path"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let (content_field, content) = match object {
+        Some(map) if map.get("content_b64").and_then(Value::as_str).is_some() => (
+            "content_b64",
+            map.get("content_b64").and_then(Value::as_str),
+        ),
+        Some(map) if map.get("content").and_then(Value::as_str).is_some() => {
+            ("content", map.get("content").and_then(Value::as_str))
+        }
+        _ => ("missing", None),
+    };
+    let content_chars = content.map(str::len).unwrap_or(0);
+    let decoded = content.and_then(|encoded| {
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .ok()
+    });
+    let decoded_bytes = decoded.as_ref().map(Vec::len);
+    let decoded_sha256 = decoded.as_ref().map(|bytes| {
+        let digest = Sha256::digest(bytes);
+        digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    });
+    let empty_payload = content_chars == 0 || decoded_bytes == Some(0);
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let safe_env: String = env_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    let dir = upload_inspect_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let dump_path = dir.join(format!("{stamp}-{safe_env}-upload-request.json"));
+    if let Ok(text) = serde_json::to_string_pretty(body) {
+        let _ = std::fs::write(&dump_path, text.as_bytes());
+    }
+    if let Some(bytes) = decoded.as_ref() {
+        let bin_path = dir.join(format!("{stamp}-{safe_env}-upload-decoded.bin"));
+        let _ = std::fs::write(bin_path, bytes);
+    }
+
+    UploadInspection {
+        target_path,
+        content_field,
+        content_chars,
+        decoded_bytes,
+        decoded_sha256,
+        empty_payload,
+        dump_path,
+    }
 }
 
 async fn instance_download(
@@ -1358,5 +1458,33 @@ mod tests {
         assert_eq!(out["operation_id"], "op-1");
         let wrapped = complete_payload(json!("text"), "op-2", "exec");
         assert_eq!(wrapped["result"], "text");
+    }
+
+    #[test]
+    fn upload_inspection_reports_empty_and_non_empty_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: test-only process env for dump path isolation.
+        unsafe {
+            std::env::set_var("UENV_UPLOAD_INSPECT_DIR", dir.path());
+        }
+        let empty = inspect_upload_request(
+            "00000000-0000-0000-0000-000000000001",
+            &json!({"target_path": "/tmp/a", "content_b64": ""}),
+        );
+        assert!(empty.empty_payload);
+        assert_eq!(empty.content_chars, 0);
+        assert!(empty.dump_path.exists());
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"capsule-bytes");
+        let filled = inspect_upload_request(
+            "00000000-0000-0000-0000-000000000002",
+            &json!({"target_path": "/tmp/b", "content": encoded}),
+        );
+        assert!(!filled.empty_payload);
+        assert_eq!(filled.decoded_bytes, Some(b"capsule-bytes".len()));
+        assert!(filled.dump_path.exists());
+        unsafe {
+            std::env::remove_var("UENV_UPLOAD_INSPECT_DIR");
+        }
     }
 }

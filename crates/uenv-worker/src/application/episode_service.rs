@@ -237,9 +237,23 @@ impl WorkerEpisodeService {
                         .as_str()
                         .or_else(|| request["payload"]["content_b64"].as_str())
                         .ok_or_else(|| ControlError::new("INSTANCE_UPLOAD_CONTENT_MISSING"))?;
+                    eprintln!(
+                        "worker upload before decode episode_id={} target_path={} content_chars={} empty_field={}",
+                        episode_id,
+                        path,
+                        encoded.len(),
+                        encoded.is_empty()
+                    );
                     let content = base64::engine::general_purpose::STANDARD
                         .decode(encoded)
                         .map_err(|_| ControlError::new("INSTANCE_UPLOAD_CONTENT_INVALID"))?;
+                    eprintln!(
+                        "worker upload after decode episode_id={} target_path={} decoded_bytes={} empty={}",
+                        episode_id,
+                        path,
+                        content.len(),
+                        content.is_empty()
+                    );
                     supervisor.upload(path, &content)
                 }
                 "download" => {

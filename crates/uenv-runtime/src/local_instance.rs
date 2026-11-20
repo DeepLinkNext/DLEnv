@@ -17,7 +17,10 @@ use crate::env_gateway::{
     InstanceHandle, InstanceSessionBackend, command_from_argv, normalize_exec_response,
 };
 
-const MAX_BODY: usize = 2 * 1024 * 1024;
+/// Upload body ceiling at the Docker write boundary. REST disables Axum's body
+/// limit; gRPC uses the same 4 GiB operational ceiling. True "unlimited" is
+/// unsafe (unbounded memory for base64 JSON + container stdin).
+const MAX_BODY: usize = 4 * 1024 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -300,7 +303,16 @@ impl InstanceSessionBackend for LocalDockerClient {
 
     fn upload(&self, handle: &InstanceHandle, target_path: &str, content: &[u8]) -> Result<Value> {
         self.check()?;
+        eprintln!(
+            "local_instance upload target_path={target_path} bytes={} empty={}",
+            content.len(),
+            content.is_empty()
+        );
         if content.len() > MAX_BODY {
+            eprintln!(
+                "local_instance upload rejected RESOURCE_EXHAUSTED target_path={target_path} bytes={} max={MAX_BODY}",
+                content.len()
+            );
             return Err(ControlError::new("RESOURCE_EXHAUSTED"));
         }
         validate_absolute_path(target_path)?;
@@ -594,7 +606,7 @@ mod tests {
                     if upload {
                         crate::process::run_with_input(
                             &mut command,
-                            &vec![b'x'; MAX_BODY],
+                            &vec![b'x'; 262_144],
                             60_000,
                             OUTPUT_LIMIT,
                             check,
