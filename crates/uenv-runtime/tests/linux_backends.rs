@@ -124,6 +124,7 @@ fn startup_probe_checks_actual_workspace_and_cleans_failed_attempts() {
             runtime.as_ref(),
             false,
             10000,
+            None,
             |backend, _, ms| {
                 let argv = match outcome {
                     "ready" => shell("cat /workspace/.uenv-mount-owner"),

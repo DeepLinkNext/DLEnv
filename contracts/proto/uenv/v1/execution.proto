@@ -155,6 +155,7 @@ message ResourceSample {
   optional string disk_status = 16 [json_name = "disk_status", (field_rule) = "{\"enum\":[\"observed\",\"missing\",\"read_error\",\"unsupported\"],\"description\":\"【功能：Worker 资源遥测】磁盘维度采样状态；与内存维度独立\"}"];
   optional string workspace_memory_accounting = 17 [json_name = "workspace_memory_accounting", (field_rule) = "{\"enum\":[\"task_cgroup_v1\"],\"description\":\"【功能：统一内存记账】内置后端的任务与评分 tmpfs 写入计入任务 cgroup；缺失表示旧版记账，不用于统一内存调度\"}"];
   optional PhaseMemoryObservation phase_memory = 18 [json_name = "phase_memory", (field_rule) = "{\"description\":\"【功能：运行期内存画像】任务 cgroup 的分阶段摘要；独立于整次峰值，不含 Worker 守护进程内存\"}"];
+  optional PhaseActivityObservation phase_activity = 19 [json_name = "phase_activity", (field_rule) = "{\"description\":\"【功能：运行期 CPU 和 I/O 画像】普通任务 cgroup 在各阶段的有界 CPU、块设备 I/O 和 I/O 等待摘要\"}"];
 }
 
 message PhaseMemoryObservation {
@@ -173,6 +174,72 @@ message PhaseMemorySample {
   optional bool complete = 6 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行期内存画像】所有区间均有边界采样且间隔合格\"}"];
   optional bool memory_limit_hit = 7 [json_name = "memory_limit_hit", (field_rule) = "{\"description\":\"【功能：运行期内存画像】观测到任务资源组触及内存上限\"}"];
   optional int64 intervals = 8 [(required) = true, (field_rule) = "{\"description\":\"【功能：运行期内存画像】该阶段出现次数\",\"minimum\":1}"];
+}
+
+message PhaseActivityObservation {
+  option (message_rule) = "{\"description\":\"【功能：运行期 CPU 和 I/O 画像】从任务 cgroup 创建到撤销前的分阶段观测\",\"additionalProperties\":false}";
+  repeated PhaseActivitySample stages = 1 [json_name = "stages", (required) = true, (field_rule) = "{\"minItems\":1,\"maxItems\":7,\"description\":\"【功能：运行期 CPU 和 I/O 画像】每个阶段至多一条\"}"];
+  optional string mode = 2 [json_name = "mode", (required) = true, (field_rule) = "{\"enum\":[\"fresh\",\"resume\"],\"description\":\"【功能：运行期 CPU 和 I/O 画像】首次执行或断点恢复\"}"];
+}
+
+message PhaseActivitySample {
+  option (message_rule) = "{\"description\":\"【功能：运行期 CPU 和 I/O 画像】同一阶段的互斥时间区间汇总\",\"additionalProperties\":false}";
+  optional string phase = 1 [json_name = "phase", (required) = true, (field_rule) = "{\"enum\":[\"prepare\",\"execute\",\"checkpoint\",\"restore\",\"finalize\",\"score\",\"cleanup\"],\"description\":\"【功能：运行期 CPU 和 I/O 画像】阶段名\"}"];
+  optional int64 duration_us = 2 [json_name = "duration_us", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】阶段累计时长，微秒\"}"];
+  optional int64 intervals = 3 [json_name = "intervals", (required) = true, (field_rule) = "{\"minimum\":1,\"description\":\"【功能：运行期 CPU 和 I/O 画像】阶段进入次数\"}"];
+  optional int64 max_gap_us = 4 [json_name = "max_gap_us", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】阶段内最长采样间隔，微秒\"}"];
+  optional PhaseCpuActivity cpu = 5 [json_name = "cpu", (required) = true, (field_rule) = "{\"description\":\"【功能：运行期 CPU 和 I/O 画像】任务 CPU 使用及任务池节流信号\"}"];
+  optional PhaseIoActivity io = 6 [json_name = "io", (required) = true, (field_rule) = "{\"description\":\"【功能：运行期 CPU 和 I/O 画像】任务块设备 I/O\"}"];
+  optional PhaseIoPressure io_pressure = 7 [json_name = "io_pressure", (required) = true, (field_rule) = "{\"description\":\"【功能：运行期 CPU 和 I/O 画像】任务 I/O 等待时间\"}"];
+  optional int64 checkpoint_payload_bytes = 8 [json_name = "checkpoint_payload_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】已提交检查点引用的数据量，每次提交按对象摘要去重，字节\"}"];
+  optional int64 restored_workspace_payload_bytes = 9 [json_name = "restored_workspace_payload_bytes", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】成功恢复的工作区快照引用的数据量，按对象摘要去重，字节\"}"];
+}
+
+message PhaseCounterCoverage {
+  option (message_rule) = "{\"description\":\"【功能：运行期 CPU 和 I/O 画像】单一维度的计数器覆盖信息\",\"additionalProperties\":false}";
+  optional int64 windows = 1 [json_name = "windows", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】两个有效读数构成的窗口数\"}"];
+  optional int64 measured_us = 2 [json_name = "measured_us", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】有效窗口累计时长，微秒，含可计算总量的长窗口\"}"];
+  optional bool complete = 3 [json_name = "complete", (required) = true, (field_rule) = "{\"description\":\"【功能：运行期 CPU 和 I/O 画像】各连续区间边界齐全、计数有效且无超过 2 秒的间隔\"}"];
+}
+
+message PhaseCpuActivity {
+  option (message_rule) = "{\"description\":\"【功能：运行期 CPU 画像】计数总量与合格短窗口的使用率\",\"additionalProperties\":false}";
+  optional PhaseCounterCoverage coverage = 1 [json_name = "coverage", (required) = true, (field_rule) = "{\"description\":\"【功能：运行期 CPU 和 I/O 画像】任务 CPU 使用计数覆盖情况\"}"];
+  optional int64 rate_window_us = 2 [json_name = "rate_window_us", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】进入 CPU 使用率统计的窗口累计时长，微秒\"}"];
+  optional int64 usage_us = 3 [json_name = "usage_us", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】观测到的 CPU 总时间，微秒\"}"];
+  optional int64 p95_millicores = 4 [json_name = "p95_millicores", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】按时长加权的近似第 95 百分位，千分之一核\"}"];
+  optional int64 max_millicores = 5 [json_name = "max_millicores", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】合格窗口内观测的最大平均核数，千分之一核\"}"];
+  optional int64 throttled_periods = 6 [json_name = "throttled_periods", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】观测到的任务 CPU 节流周期增量\"}"];
+  optional int64 throttled_us = 7 [json_name = "throttled_us", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】观测到的任务 CPU 节流累计时长增量，微秒\"}"];
+  optional bool throttled = 8 [json_name = "throttled", (field_rule) = "{\"description\":\"【功能：运行期 CPU 和 I/O 画像】任务 cgroup 发生 CPU 节流。信息不完整且未观察到节流时省略\"}"];
+  optional bool pool_throttled = 9 [json_name = "pool_throttled", (field_rule) = "{\"description\":\"【功能：运行期 CPU 和 I/O 画像】同一时段内任务池 cgroup 发生 CPU 节流，是共享信号\"}"];
+}
+
+message PhaseIoActivity {
+  option (message_rule) = "{\"description\":\"【功能：运行期 I/O 画像】按块设备记录 I/O，不含 tmpfs 逻辑写入\",\"additionalProperties\":false}";
+  optional PhaseCounterCoverage coverage = 1 [json_name = "coverage", (required) = true, (field_rule) = "{\"description\":\"【功能：运行期 CPU 和 I/O 画像】I/O 计数覆盖情况\"}"];
+  optional int64 rate_windows = 2 [json_name = "rate_windows", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】进入 I/O 速率统计的窗口数\"}"];
+  repeated PhaseDeviceIo devices = 3 [json_name = "devices", (field_rule) = "{\"maxItems\":32,\"description\":\"【功能：运行期 CPU 和 I/O 画像】块设备增量，仅覆盖内核在 io.stat 中列出的设备\"}"];
+}
+
+message PhaseDeviceIo {
+  option (message_rule) = "{\"description\":\"【功能：运行期 I/O 画像】一个块设备在该阶段的已观测增量与窗口最高速率\",\"additionalProperties\":false}";
+  optional string device = 1 [json_name = "device", (required) = true, (field_rule) = "{\"pattern\":\"^[0-9]+:[0-9]+$\",\"description\":\"【功能：运行期 CPU 和 I/O 画像】块设备主设备号:次设备号\"}"];
+  optional int64 read_bytes = 2 [json_name = "read_bytes", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】累计读字节\"}"];
+  optional int64 write_bytes = 3 [json_name = "write_bytes", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】累计写字节\"}"];
+  optional int64 read_ops = 4 [json_name = "read_ops", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】累计读操作\"}"];
+  optional int64 write_ops = 5 [json_name = "write_ops", (required) = true, (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】累计写操作\"}"];
+  optional int64 max_read_bytes_per_second = 6 [json_name = "max_read_bytes_per_second", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】最高窗口读速率，字节每秒\"}"];
+  optional int64 max_write_bytes_per_second = 7 [json_name = "max_write_bytes_per_second", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】最高窗口写速率，字节每秒\"}"];
+  optional int64 max_read_ops_per_second = 8 [json_name = "max_read_ops_per_second", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】最高窗口读速率，操作数每秒\"}"];
+  optional int64 max_write_ops_per_second = 9 [json_name = "max_write_ops_per_second", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】最高窗口写速率，操作数每秒\"}"];
+}
+
+message PhaseIoPressure {
+  option (message_rule) = "{\"description\":\"【功能：运行期 I/O 画像】任务 cgroup 的 PSI I/O 等待时间\",\"additionalProperties\":false}";
+  optional PhaseCounterCoverage coverage = 1 [json_name = "coverage", (required) = true, (field_rule) = "{\"description\":\"【功能：运行期 CPU 和 I/O 画像】I/O 等待计数覆盖情况\"}"];
+  optional int64 some_stall_us = 2 [json_name = "some_stall_us", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】至少一个非空闲任务等待 I/O 的时长，微秒\"}"];
+  optional int64 full_stall_us = 3 [json_name = "full_stall_us", (field_rule) = "{\"minimum\":0,\"description\":\"【功能：运行期 CPU 和 I/O 画像】所有非空闲任务同时等待 I/O 的时长，微秒\"}"];
 }
 
 message WorkerRegistration {

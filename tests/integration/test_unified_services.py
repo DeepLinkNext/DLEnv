@@ -478,6 +478,7 @@ class UnifiedServices(unittest.TestCase):
         resource_admission_case=None,
         checkpoint_case=None,
         phase_memory_case=False,
+        phase_activity_case=None,
     ):
         openhands_generations = (
             10 if browser_interactions else 4 if native_workspace or browser else 2
@@ -832,6 +833,12 @@ class UnifiedServices(unittest.TestCase):
         if resource_admission_case is not None:
             plan["backend"]["resources"]["cpu_cores"] = .25
             batch["run_spec"]["backend"]["resources"] = deepcopy(plan["backend"]["resources"])
+        if phase_activity_case is not None:
+            self.assertIn(phase_activity_case, ("tmpfs", "block", "resume"))
+            self.assertTrue(packaged and workspace_tools)
+            if phase_activity_case != "resume":
+                plan["backend"]["resources"]["cpu_cores"] = .25
+                batch["run_spec"]["backend"]["resources"] = deepcopy(plan["backend"]["resources"])
         if openhands:
             plan["backend"]["resources"]["memory_bytes"] = 2 * 1024**3
             plan["backend"]["resources"]["process_limit"] = 256
@@ -1092,6 +1099,33 @@ class UnifiedServices(unittest.TestCase):
             if workspace_tools
             else {"left": 2, "right": 3}
         )
+        if phase_activity_case in ("tmpfs", "block"):
+            workload = """
+import mmap
+import os
+import time
+
+end = time.process_time() + .35
+while time.process_time() < end:
+    pass
+time.sleep(1.1)
+with open("io-tmpfs.bin", "wb") as output:
+    block = bytes(1024 ** 2)
+    for _ in range(2):
+        output.write(block)
+    output.flush()
+    os.fsync(output.fileno())
+"""
+            if phase_activity_case == "block":
+                workload += """
+fd = os.open("/var/tmp/uenv-phase-io.bin", os.O_RDONLY | os.O_DIRECT)
+with mmap.mmap(-1, 1024 ** 2) as buffer:
+    for _ in range(8):
+        assert os.readv(fd, [buffer]) == len(buffer)
+os.close(fd)
+"""
+            workload += '\nprint(5, end="")'
+            tool_arguments = {"argv": ["/bin/sh", "-ec", "python3 -c " + shlex.quote(workload)], "cwd": "."}
         if checkpoint_case is not None:
             self.assertIn(checkpoint_case, ("pause", "crash", "repeat_crash", "background", "budget_exhausted"))
             self.assertTrue(packaged)
@@ -1391,7 +1425,8 @@ class UnifiedServices(unittest.TestCase):
                             break
                         self.assertLess(time.monotonic(), deadline, (db, attempt, row))
                         time.sleep(0.05)
-                    phase_memory = json.loads(row[0])["resource_sample"]["phase_memory"]
+                    resources = json.loads(row[0])["resource_sample"]
+                    phase_memory = resources["phase_memory"]
                     self.assertEqual(phase_memory["mode"], mode)
                     stages = {stage["phase"]: stage for stage in phase_memory["stages"]}
                     self.assertTrue(required <= stages.keys(), stages)
@@ -1399,6 +1434,35 @@ class UnifiedServices(unittest.TestCase):
                         self.assertGreater(stages[phase]["observed_peak_bytes"], 0, stages[phase])
                         self.assertGreater(stages[phase]["samples"], 0, stages[phase])
                     details[str(attempt)] = {"mode": mode, "stages": stages, "acknowledged": True}
+                    if phase_activity_case is not None:
+                        activity = resources["phase_activity"]
+                        self.assertEqual(activity["mode"], mode)
+                        measured = {stage["phase"]: stage for stage in activity["stages"]}
+                        initial = "restore" if mode == "resume" else "prepare"
+                        self.assertTrue(required | {initial, "cleanup"} <= measured.keys(), measured)
+                        self.assertTrue(measured["cleanup"]["cpu"]["coverage"]["complete"], measured)
+                        observed_cpu = sum(stage["cpu"].get("usage_us", 0) for stage in measured.values())
+                        self.assertLessEqual(observed_cpu, resources["cpu_usage_usec"])
+                        self.assertGreater(observed_cpu, 0)
+                        if phase_activity_case == "resume":
+                            if mode == "resume":
+                                self.assertGreater(measured["restore"]["restored_workspace_payload_bytes"], 0)
+                            else:
+                                self.assertGreater(measured["checkpoint"]["checkpoint_payload_bytes"], 0)
+                        else:
+                            execute = measured["execute"]
+                            self.assertGreaterEqual(execute["cpu"]["usage_us"], 350_000, execute)
+                            self.assertGreater(execute["cpu"]["p95_millicores"], 0, execute)
+                            self.assertTrue(execute["cpu"]["throttled"], execute)
+                            self.assertGreater(execute["io"]["coverage"]["windows"], 0, execute)
+                            devices = execute["io"]["devices"]
+                            writes = sum(device["write_bytes"] for device in devices)
+                            self.assertGreaterEqual(resources["disk_used_bytes"], 2 * 1024**2)
+                            self.assertLess(writes, 2 * 1024**2, execute)
+                            if phase_activity_case == "block":
+                                self.assertGreaterEqual(sum(device["read_bytes"] for device in devices),
+                                                        8 * 1024**2, execute)
+                        details[str(attempt)]["activity"] = measured
                 with sqlite3.connect(directory / "server.db") as db:
                     self.assertEqual(db.execute(
                         "SELECT COUNT(*) FROM dispatches WHERE released_at_ms IS NULL"
@@ -2178,7 +2242,7 @@ class UnifiedServices(unittest.TestCase):
                                 self.assertEqual(db.execute("SELECT count(*) FROM dispatches WHERE released_at_ms IS NULL").fetchone()[0], 0)
                                 dispatch_workers=[json.loads(r[0])["lease"]["worker_id"] for r in db.execute("SELECT payload FROM dispatches ORDER BY attempt_id")]
                                 self.assertEqual(dispatch_workers, ["test-worker", "checkpoint-worker-b"] if checkpoint_case == "pause" else ["test-worker"])
-                            if phase_memory_case:
+                            if phase_memory_case or phase_activity_case:
                                 verify_phase_memory(result, [
                                     (source_worker_settings, 1, "fresh", {"execute", "checkpoint"}),
                                     (json.loads(Path(worker_config).read_text()), 2, "resume",
@@ -2486,7 +2550,7 @@ class UnifiedServices(unittest.TestCase):
                 if not (cancel or restart or expire_episode):
                     self.assertEqual(result["resource_sample"]["workspace_memory_accounting"], "task_cgroup_v1")
                     self.assertGreater(result["resource_sample"]["memory_peak_bytes"], 0)
-                if phase_memory_case:
+                if phase_memory_case or phase_activity_case:
                     verify_phase_memory(result, [
                         (json.loads(Path(worker_config).read_text()), 1, "fresh", {"execute", "score"}),
                     ])
@@ -2494,7 +2558,7 @@ class UnifiedServices(unittest.TestCase):
                     self.assertNotIn("score", result)
                 else:
                     self.assertEqual(
-                        result["score"]["reward"], 0.0 if forged_grade else 1.0
+                        result["score"]["reward"], 0.0 if forged_grade else 1.0, result
                     )
                 self.assertEqual(
                     result["usage"]["generation_count"],

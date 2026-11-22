@@ -10,6 +10,16 @@ pub trait Backend {
         internet_access: bool,
         remaining_timeout_ms: u64,
     ) -> Result<Value>;
+    fn open_observed(
+        &mut self,
+        backend: &Value,
+        runtime: Option<&Value>,
+        internet_access: bool,
+        timeout_ms: u64,
+        _observer: Option<&dyn AttemptObserver>,
+    ) -> Result<Value> {
+        self.open(backend, runtime, internet_access, timeout_ms)
+    }
     /// Makes the attempt filesystem/session immutable for final scoring.
     fn freeze(&mut self, remaining_timeout_ms: u64) -> Result<()>;
     fn scoring_sandbox(
@@ -53,6 +63,10 @@ pub trait Backend {
         }
     }
     fn close(&mut self) -> Result<()>;
+    /// Call the observer after stopping task processes, before releasing the counters.
+    fn close_with_resource_boundary(&mut self, _ending: &mut dyn FnMut()) -> Result<()> {
+        self.close()
+    }
 }
 
 /// Attempt-scoped tool router. Its implementation dispatches agent_state,
@@ -113,7 +127,12 @@ pub trait OperationLedger {
 /// treats a checkpoint as resumable only after this returns successfully.
 pub trait AttemptObserver {
     fn phase(&self, phase: &'static str);
-    fn task_scope_ready(&self) {}
+    fn task_scope_ready(&self, _group: &std::path::Path) {}
+    fn restored_workspace_payload(&self, _bytes: u64) {}
+    fn task_scope_ending(&self) {}
+    fn phase_activity(&self) -> Vec<Value> {
+        Vec::new()
+    }
     fn phase_memory(&self) -> Vec<Value> {
         Vec::new()
     }

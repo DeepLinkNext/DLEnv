@@ -297,6 +297,11 @@ pub fn initialize(root: &Path, control: &Value, capacity: &Value) -> Result<Path
     set_quota(&daemon, control)?;
     set_quota(&tasks, capacity)?;
     fs::write(tasks.join("cgroup.subtree_control"), "+cpu +memory +pids").map_err(|_| error())?;
+    if controllers.split_whitespace().any(|name| name == "io")
+        && fs::write(root.join("cgroup.subtree_control"), "+io").is_ok()
+    {
+        let _ = fs::write(tasks.join("cgroup.subtree_control"), "+io");
+    }
     Ok(tasks)
 }
 

@@ -1,6 +1,7 @@
 pub mod available_resources;
 pub mod checkpoint;
 pub mod episode_service;
+mod phase_activity;
 mod phase_memory;
 
 pub mod managed_executor;

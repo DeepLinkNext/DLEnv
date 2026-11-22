@@ -69,7 +69,7 @@ class InstalledDeploymentTests(unittest.TestCase):
             self.assertTrue(installed.resolve().is_relative_to(rootfs / "packages"))
             try:
                 result = subprocess.run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect",
-                    "--property=Delegate=cpu memory pids", "--setenv=UENV_INSTALL_ROOT=" + str(home),
+                    "--property=Delegate=cpu memory pids io", "--setenv=UENV_INSTALL_ROOT=" + str(home),
                     str(release / "bin/uenv-worker"), "--config", "-", "--delegate-cgroup",
                     json.dumps(control_resources(release, {"worker_capacity": config["capacity"],
                                                          "resource_capacity": config["resource_capacity"]})), "--probe-runtime"], input=json.dumps(config),

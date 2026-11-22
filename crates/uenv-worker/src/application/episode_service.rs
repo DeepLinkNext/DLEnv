@@ -1337,7 +1337,7 @@ impl WorkerEpisodeService {
                 observer.observation(&self.registration, &unfinished);
         }
         if let Some(store) = &self.checkpoints {
-            store.sample_phase_memory();
+            store.sample_phase_resources();
             // Old/test stores without an identity have no pressure evidence.
             if let Ok(mut candidates) = store.candidates() {
                 candidates.retain(|c| unfinished.iter().any(|d| d["lease"] == c["lease"]));

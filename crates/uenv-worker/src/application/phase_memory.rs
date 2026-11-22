@@ -18,7 +18,6 @@ struct Summary {
 }
 
 pub(super) struct PhaseMemory {
-    read: Box<dyn Fn() -> Option<Reading> + Send + Sync>,
     phase: Option<&'static str>,
     started: Instant,
     last: Instant,
@@ -33,10 +32,8 @@ fn micros(start: Instant, end: Instant) -> u64 {
 }
 
 impl PhaseMemory {
-    pub(super) fn new(read: impl Fn() -> Option<Reading> + Send + Sync + 'static) -> Self {
-        let now = Instant::now();
+    pub(super) fn new(now: Instant) -> Self {
         Self {
-            read: Box::new(read),
             phase: None,
             started: now,
             last: now,
@@ -45,21 +42,16 @@ impl PhaseMemory {
         }
     }
 
-    pub(super) fn change(&mut self, phase: &str, complete: bool) {
-        let phase = match phase {
-            "prepare" => Some("prepare"),
-            "execute" => Some("execute"),
-            "checkpoint" => Some("checkpoint"),
-            "restore" => Some("restore"),
-            "score" => Some("score"),
-            "cleanup" => Some("cleanup"),
-            _ => None,
-        };
+    pub(super) fn change(
+        &mut self,
+        phase: Option<&'static str>,
+        complete: bool,
+        now: Instant,
+        reading: Option<Reading>,
+    ) {
         if phase == self.phase {
             return;
         }
-        let now = Instant::now();
-        let reading = (self.read)();
         if let Some(old) = self.phase {
             self.record(now, reading);
             let summary = self.summaries.get_mut(old).unwrap();
@@ -80,14 +72,7 @@ impl PhaseMemory {
         }
     }
 
-    pub(super) fn sample(&mut self) {
-        if self.phase.is_some() {
-            let reading = (self.read)();
-            self.record(Instant::now(), reading);
-        }
-    }
-
-    fn record(&mut self, now: Instant, reading: Option<Reading>) {
+    pub(super) fn record(&mut self, now: Instant, reading: Option<Reading>) {
         let Some(phase) = self.phase else {
             return;
         };
@@ -133,27 +118,15 @@ impl PhaseMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
-    };
-
     #[test]
     fn separates_checkpoint_peak_and_marks_missing_boundary() {
-        let bytes = Arc::new(AtomicU64::new(10));
-        let shared = bytes.clone();
-        let mut sample = PhaseMemory::new(move || {
-            let bytes = shared.load(Relaxed);
-            (bytes > 0).then_some((bytes, Some(0)))
-        });
-        sample.change("execute", true);
-        sample.change("checkpoint", true);
-        bytes.store(50, Relaxed);
-        sample.sample();
-        bytes.store(12, Relaxed);
-        sample.change("execute", true);
-        bytes.store(0, Relaxed);
-        sample.change("finished", true);
+        let now = Instant::now();
+        let mut sample = PhaseMemory::new(now);
+        sample.change(Some("execute"), true, now, Some((10, Some(0))));
+        sample.change(Some("checkpoint"), true, now, Some((10, Some(0))));
+        sample.record(now, Some((50, Some(0))));
+        sample.change(Some("execute"), true, now, Some((12, Some(0))));
+        sample.change(None, true, now, None);
         let rows = sample.summaries();
         assert_eq!(rows[0]["phase"], "checkpoint");
         assert_eq!(rows[0]["observed_peak_bytes"], 50);

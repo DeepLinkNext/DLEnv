@@ -301,6 +301,17 @@ impl RoleBackend {
 
 impl Backend for RoleBackend {
     fn open(&mut self, b: &Value, _r: Option<&Value>, internet: bool, ms: u64) -> Result<Value> {
+        self.open_observed(b, _r, internet, ms, None)
+    }
+
+    fn open_observed(
+        &mut self,
+        b: &Value,
+        _r: Option<&Value>,
+        internet: bool,
+        ms: u64,
+        observer: Option<&dyn uenv_runtime::ports::AttemptObserver>,
+    ) -> Result<Value> {
         let started = std::time::Instant::now();
         let mut task_bootstrap = self.bootstrap.clone();
         let agent_slot = self
@@ -317,6 +328,7 @@ impl Backend for RoleBackend {
             self.runtime.as_ref(),
             internet,
             ms,
+            observer,
             |backend, session_id, remaining| {
                 if cancel.is_cancelled() {
                     return Err(ControlError::new("EPISODE_CANCELLED"));
@@ -561,9 +573,13 @@ impl Backend for RoleBackend {
         self.backend.restore_workspace(snapshot, files, timeout_ms)
     }
     fn close(&mut self) -> Result<()> {
+        self.close_with_resource_boundary(&mut || {})
+    }
+
+    fn close_with_resource_boundary(&mut self, ending: &mut dyn FnMut()) -> Result<()> {
         // The backend owns container/cgroup revocation; reap RPC transports
         // afterwards, including when resource cleanup reports an error.
-        let cleanup = self.backend.close();
+        let cleanup = self.backend.close_with_resource_boundary(ending);
         if let Some(process) = self.scoring_process.take() {
             process.close();
         }
@@ -601,21 +617,6 @@ impl AttemptExecutor for ManagedExecutor {
             .map(|store| store.observe(dispatch))
             .transpose()?;
         let engine = super::runtime_resources::engine(settings, plan)?;
-        if let Some(observer) = &observation {
-            let measure_engine = engine.clone();
-            let measure_plan = plan.clone();
-            let measure_root = settings.session_directory.clone();
-            observer.measure_memory(move || {
-                LinuxBackend::attempt_memory_reading(
-                    std::slice::from_ref(&measure_engine),
-                    &measure_root,
-                    &measure_plan,
-                    true,
-                )
-                .ok()
-                .flatten()
-            });
-        }
         let packages = verified_packages(&settings.platform_rootfs, &settings.component_packages)?;
         let dataset_package = packages
             .iter()

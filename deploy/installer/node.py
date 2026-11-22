@@ -553,7 +553,7 @@ def render_units(home, release, generation, settings, identities):
             # Workers; current Workers derive their live quota from worker.yaml.
             text = text.replace("--config " + str(home / "config/worker.yaml"),
                 "--config " + str(home / "config/worker.yaml") + " --delegate-cgroup '" + json.dumps(control_resources(release, settings), separators=(',', ':')) + "'")
-            text = text.replace("[Service]", "[Service]\nDelegate=cpu memory pids")
+            text = text.replace("[Service]", "[Service]\nDelegate=cpu memory pids io")
             for key, value in registry_environment(settings).items():
                 text = text.replace("[Service]", "[Service]\n" + systemd_environment(key, value))
         if settings.get("systemd_slice") is not None:
@@ -762,7 +762,7 @@ def prepare_worker(home, release, generation, settings):
     try:
         probe = run(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--unit", probe_unit,
             *slice_arguments, *auth_arguments,
-            "--property=Delegate=cpu memory pids", "--setenv=UENV_INSTALL_ROOT=" + str(home), release / "bin/uenv-worker", "--config", "-",
+            "--property=Delegate=cpu memory pids io", "--setenv=UENV_INSTALL_ROOT=" + str(home), release / "bin/uenv-worker", "--config", "-",
             "--delegate-cgroup", json.dumps(control_resources(release, settings)), "--probe-runtime"], input=probe_configuration(home, release, generation, settings), text=True, capture_output=True, timeout=worker_startup_timeout(settings))
     except BaseException as error:
         # Killing systemd-run does not stop the service and its descendants.

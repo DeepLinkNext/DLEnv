@@ -1297,13 +1297,15 @@ pub fn ensure_plan_backend_started(
     plan: &Value,
     backend: &mut dyn Backend,
     remaining_timeout_ms: u64,
+    observer: Option<&dyn crate::ports::AttemptObserver>,
 ) -> Result<Value> {
-    backend.open(
+    backend.open_observed(
         plan.get("backend")
             .ok_or_else(|| ControlError::new("MISSING_BACKEND"))?,
         plan.get("runtime"),
         bool_field(plan, "internet_access")?,
         remaining_timeout_ms,
+        observer,
     )
 }
 

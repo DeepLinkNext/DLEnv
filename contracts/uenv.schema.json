@@ -2598,6 +2598,10 @@
         "phase_memory": {
           "$ref": "urn:uenv:vnext:contracts#/$defs/PhaseMemoryObservation",
           "description": "【功能：运行期内存画像】任务 cgroup 的分阶段摘要；独立于整次峰值，不含 Worker 守护进程内存"
+        },
+        "phase_activity": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/PhaseActivityObservation",
+          "description": "【功能：运行期 CPU 和 I/O 画像】普通任务 cgroup 在各阶段的有界 CPU、块设备 I/O 和 I/O 等待摘要"
         }
       },
       "required": []
@@ -2688,6 +2692,290 @@
         "max_gap_us",
         "complete",
         "intervals"
+      ]
+    },
+    "PhaseActivityObservation": {
+      "type": "object",
+      "description": "【功能：运行期 CPU 和 I/O 画像】从任务 cgroup 创建到撤销前的分阶段观测",
+      "additionalProperties": false,
+      "properties": {
+        "stages": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/PhaseActivitySample"
+          },
+          "minItems": 1,
+          "maxItems": 7,
+          "description": "【功能：运行期 CPU 和 I/O 画像】每个阶段至多一条"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "fresh",
+            "resume"
+          ],
+          "description": "【功能：运行期 CPU 和 I/O 画像】首次执行或断点恢复"
+        }
+      },
+      "required": [
+        "stages",
+        "mode"
+      ]
+    },
+    "PhaseActivitySample": {
+      "type": "object",
+      "description": "【功能：运行期 CPU 和 I/O 画像】同一阶段的互斥时间区间汇总",
+      "additionalProperties": false,
+      "properties": {
+        "phase": {
+          "type": "string",
+          "enum": [
+            "prepare",
+            "execute",
+            "checkpoint",
+            "restore",
+            "finalize",
+            "score",
+            "cleanup"
+          ],
+          "description": "【功能：运行期 CPU 和 I/O 画像】阶段名"
+        },
+        "duration_us": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】阶段累计时长，微秒"
+        },
+        "intervals": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：运行期 CPU 和 I/O 画像】阶段进入次数"
+        },
+        "max_gap_us": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】阶段内最长采样间隔，微秒"
+        },
+        "cpu": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/PhaseCpuActivity",
+          "description": "【功能：运行期 CPU 和 I/O 画像】任务 CPU 使用及任务池节流信号"
+        },
+        "io": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/PhaseIoActivity",
+          "description": "【功能：运行期 CPU 和 I/O 画像】任务块设备 I/O"
+        },
+        "io_pressure": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/PhaseIoPressure",
+          "description": "【功能：运行期 CPU 和 I/O 画像】任务 I/O 等待时间"
+        },
+        "checkpoint_payload_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】已提交检查点引用的数据量，每次提交按对象摘要去重，字节"
+        },
+        "restored_workspace_payload_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】成功恢复的工作区快照引用的数据量，按对象摘要去重，字节"
+        }
+      },
+      "required": [
+        "phase",
+        "duration_us",
+        "intervals",
+        "max_gap_us",
+        "cpu",
+        "io",
+        "io_pressure"
+      ]
+    },
+    "PhaseCounterCoverage": {
+      "type": "object",
+      "description": "【功能：运行期 CPU 和 I/O 画像】单一维度的计数器覆盖信息",
+      "additionalProperties": false,
+      "properties": {
+        "windows": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】两个有效读数构成的窗口数"
+        },
+        "measured_us": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】有效窗口累计时长，微秒，含可计算总量的长窗口"
+        },
+        "complete": {
+          "type": "boolean",
+          "description": "【功能：运行期 CPU 和 I/O 画像】各连续区间边界齐全、计数有效且无超过 2 秒的间隔"
+        }
+      },
+      "required": [
+        "windows",
+        "measured_us",
+        "complete"
+      ]
+    },
+    "PhaseCpuActivity": {
+      "type": "object",
+      "description": "【功能：运行期 CPU 画像】计数总量与合格短窗口的使用率",
+      "additionalProperties": false,
+      "properties": {
+        "coverage": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/PhaseCounterCoverage",
+          "description": "【功能：运行期 CPU 和 I/O 画像】任务 CPU 使用计数覆盖情况"
+        },
+        "rate_window_us": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】进入 CPU 使用率统计的窗口累计时长，微秒"
+        },
+        "usage_us": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】观测到的 CPU 总时间，微秒"
+        },
+        "p95_millicores": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】按时长加权的近似第 95 百分位，千分之一核"
+        },
+        "max_millicores": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】合格窗口内观测的最大平均核数，千分之一核"
+        },
+        "throttled_periods": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】观测到的任务 CPU 节流周期增量"
+        },
+        "throttled_us": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】观测到的任务 CPU 节流累计时长增量，微秒"
+        },
+        "throttled": {
+          "type": "boolean",
+          "description": "【功能：运行期 CPU 和 I/O 画像】任务 cgroup 发生 CPU 节流。信息不完整且未观察到节流时省略"
+        },
+        "pool_throttled": {
+          "type": "boolean",
+          "description": "【功能：运行期 CPU 和 I/O 画像】同一时段内任务池 cgroup 发生 CPU 节流，是共享信号"
+        }
+      },
+      "required": [
+        "coverage",
+        "rate_window_us"
+      ]
+    },
+    "PhaseIoActivity": {
+      "type": "object",
+      "description": "【功能：运行期 I/O 画像】按块设备记录 I/O，不含 tmpfs 逻辑写入",
+      "additionalProperties": false,
+      "properties": {
+        "coverage": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/PhaseCounterCoverage",
+          "description": "【功能：运行期 CPU 和 I/O 画像】I/O 计数覆盖情况"
+        },
+        "rate_windows": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】进入 I/O 速率统计的窗口数"
+        },
+        "devices": {
+          "type": "array",
+          "items": {
+            "$ref": "urn:uenv:vnext:contracts#/$defs/PhaseDeviceIo"
+          },
+          "maxItems": 32,
+          "description": "【功能：运行期 CPU 和 I/O 画像】块设备增量，仅覆盖内核在 io.stat 中列出的设备"
+        }
+      },
+      "required": [
+        "coverage",
+        "rate_windows"
+      ]
+    },
+    "PhaseDeviceIo": {
+      "type": "object",
+      "description": "【功能：运行期 I/O 画像】一个块设备在该阶段的已观测增量与窗口最高速率",
+      "additionalProperties": false,
+      "properties": {
+        "device": {
+          "type": "string",
+          "pattern": "^[0-9]+:[0-9]+$",
+          "description": "【功能：运行期 CPU 和 I/O 画像】块设备主设备号:次设备号"
+        },
+        "read_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】累计读字节"
+        },
+        "write_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】累计写字节"
+        },
+        "read_ops": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】累计读操作"
+        },
+        "write_ops": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】累计写操作"
+        },
+        "max_read_bytes_per_second": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】最高窗口读速率，字节每秒"
+        },
+        "max_write_bytes_per_second": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】最高窗口写速率，字节每秒"
+        },
+        "max_read_ops_per_second": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】最高窗口读速率，操作数每秒"
+        },
+        "max_write_ops_per_second": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】最高窗口写速率，操作数每秒"
+        }
+      },
+      "required": [
+        "device",
+        "read_bytes",
+        "write_bytes",
+        "read_ops",
+        "write_ops"
+      ]
+    },
+    "PhaseIoPressure": {
+      "type": "object",
+      "description": "【功能：运行期 I/O 画像】任务 cgroup 的 PSI I/O 等待时间",
+      "additionalProperties": false,
+      "properties": {
+        "coverage": {
+          "$ref": "urn:uenv:vnext:contracts#/$defs/PhaseCounterCoverage",
+          "description": "【功能：运行期 CPU 和 I/O 画像】I/O 等待计数覆盖情况"
+        },
+        "some_stall_us": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】至少一个非空闲任务等待 I/O 的时长，微秒"
+        },
+        "full_stall_us": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期 CPU 和 I/O 画像】所有非空闲任务同时等待 I/O 的时长，微秒"
+        }
+      },
+      "required": [
+        "coverage"
       ]
     },
     "WorkerRegistration": {

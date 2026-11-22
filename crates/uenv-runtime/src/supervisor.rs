@@ -181,11 +181,9 @@ impl<'a> EpisodeSupervisor<'a> {
             let open_timeout_ms = budget
                 .remaining_interaction_ms(self.clock)
                 .map_err(|error| error.in_phase("prepare"))?;
-            let session = ensure_plan_backend_started(plan, backend, open_timeout_ms)
-                .map_err(|error| error.in_phase("prepare"))?;
-            if let Some(observer) = self.observer {
-                observer.task_scope_ready();
-            }
+            let session =
+                ensure_plan_backend_started(plan, backend, open_timeout_ms, self.observer)
+                    .map_err(|error| error.in_phase("prepare"))?;
             // On resume the workspace snapshot is restored inside
             // run_components, after the environment reset has re-initialized
             // component state, so the reset cannot clobber restored files.
@@ -301,7 +299,11 @@ impl<'a> EpisodeSupervisor<'a> {
         let agent_cleanup = agent_host.close();
         let tool_cleanup = tool_host.close();
         let environment_cleanup = environment_host.close();
-        let backend_cleanup = backend.close();
+        let backend_cleanup = backend.close_with_resource_boundary(&mut || {
+            if let Some(observer) = self.observer {
+                observer.task_scope_ending();
+            }
+        });
         // LinuxBackend captures the final peak after stopping processes and
         // before removing its cgroup, including role/container cleanup.
         self.phase("finished");
@@ -344,10 +346,19 @@ impl<'a> EpisodeSupervisor<'a> {
         ]);
         let mut observed_resource_sample = observed_resource_sample;
         if let Some(observer) = self.observer {
-            let phases = observer.phase_memory();
-            if !phases.is_empty() {
-                observed_resource_sample.get_or_insert_with(|| json!({}))["phase_memory"] =
-                    json!({"stages": phases, "mode": if plan.get("checkpoint_resume").is_some() { "resume" } else { "fresh" }});
+            let mode = if plan.get("checkpoint_resume").is_some() {
+                "resume"
+            } else {
+                "fresh"
+            };
+            for (key, stages) in [
+                ("phase_memory", observer.phase_memory()),
+                ("phase_activity", observer.phase_activity()),
+            ] {
+                if !stages.is_empty() {
+                    observed_resource_sample.get_or_insert_with(|| json!({}))[key] =
+                        json!({"stages": stages, "mode": mode});
+                }
             }
         }
         if let Some(mut sample) = observed_resource_sample
@@ -463,6 +474,19 @@ impl<'a> EpisodeSupervisor<'a> {
                         budget.remaining_interaction_ms(self.clock)?,
                     )
                     .map_err(|error| error.in_phase("prepare"))?;
+                if let Some(observer) = self.observer {
+                    let mut seen = std::collections::BTreeSet::new();
+                    let bytes = std::iter::once(reference)
+                        .chain(state["workspace_chunks"].as_array().into_iter().flatten())
+                        .filter_map(|reference| {
+                            let digest = reference["digest"].as_str()?;
+                            seen.insert(digest)
+                                .then(|| reference["size_bytes"].as_u64())
+                                .flatten()
+                        })
+                        .fold(0_u64, u64::saturating_add);
+                    observer.restored_workspace_payload(bytes);
+                }
             }
             trajectory
                 .record(

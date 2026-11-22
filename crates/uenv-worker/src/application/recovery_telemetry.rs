@@ -1,8 +1,10 @@
 //! Evidence only: attempt state remains in the existing ledger/checkpoint DB.
 use super::*;
-use crate::application::phase_memory::PhaseMemory;
+use crate::application::{phase_activity::PhaseActivity, phase_memory::PhaseMemory};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+use uenv_runtime::backends::LinuxBackend;
 use uenv_runtime::ports::AttemptObserver;
 
 pub(super) struct Observation {
@@ -15,8 +17,7 @@ pub(super) struct Observation {
     cleanup_start: Option<Instant>,
     upload_start: Option<Instant>,
     costs: BTreeMap<&'static str, u64>,
-    memory: Option<PhaseMemory>,
-    scope_ready: bool,
+    resources: Option<PhaseResources>,
 }
 pub struct Handle {
     store: Arc<CheckpointStore>,
@@ -27,26 +28,59 @@ fn micros(start: Instant) -> u64 {
         .unwrap_or(u64::MAX)
         .max(1)
 }
-impl Observation {
-    fn change_phase(&mut self, phase: &'static str, complete: bool) {
-        if self.scope_ready
-            && let Some(memory) = &mut self.memory
-        {
-            memory.change(phase, complete);
+struct PhaseResources {
+    group: PathBuf,
+    memory: PhaseMemory,
+    activity: PhaseActivity,
+    ended: bool,
+}
+
+impl PhaseResources {
+    fn change(&mut self, phase: &'static str, complete: bool) {
+        let phase = match phase {
+            "prepare" | "execute" | "checkpoint" | "restore" | "finalize" | "score" | "cleanup" => {
+                Some(phase)
+            }
+            _ => None,
+        };
+        if !self.ended && self.activity.phase() != phase {
+            let now = Instant::now();
+            self.memory.change(
+                phase.filter(|phase| *phase != "finalize"),
+                complete,
+                now,
+                LinuxBackend::read_attempt_memory(&self.group, true)
+                    .ok()
+                    .flatten(),
+            );
+            self.activity.change(
+                phase,
+                complete,
+                now,
+                LinuxBackend::read_attempt_activity(&self.group),
+            );
         }
-        self.phase = phase;
+    }
+
+    fn sample(&mut self) {
+        let now = Instant::now();
+        self.memory.record(
+            now,
+            LinuxBackend::read_attempt_memory(&self.group, true)
+                .ok()
+                .flatten(),
+        );
+        self.activity
+            .sample(now, LinuxBackend::read_attempt_activity(&self.group));
     }
 }
-impl Handle {
-    pub(crate) fn measure_memory(
-        &self,
-        read: impl Fn() -> Option<(u64, Option<u64>)> + Send + Sync + 'static,
-    ) {
-        if let Ok(mut rows) = self.store.observations.lock()
-            && let Some(row) = rows.get_mut(&self.key)
-        {
-            row.memory = Some(PhaseMemory::new(read));
+
+impl Observation {
+    fn change_phase(&mut self, phase: &'static str, complete: bool) {
+        if let Some(resources) = &mut self.resources {
+            resources.change(phase, complete);
         }
+        self.phase = phase;
     }
 }
 impl AttemptObserver for Handle {
@@ -76,15 +110,42 @@ impl AttemptObserver for Handle {
                 row.costs.insert("cleanup", micros(start));
             }
         }
-        row.change_phase(phase, true);
+        row.change_phase(phase, phase != "finished");
     }
 
-    fn task_scope_ready(&self) {
+    fn task_scope_ready(&self, group: &Path) {
         if let Ok(mut rows) = self.store.observations.lock()
             && let Some(row) = rows.get_mut(&self.key)
         {
-            row.scope_ready = true;
-            row.change_phase(row.phase, true);
+            let mut resources = PhaseResources {
+                group: group.to_owned(),
+                memory: PhaseMemory::new(Instant::now()),
+                activity: PhaseActivity::default(),
+                ended: false,
+            };
+            resources.change(row.phase, true);
+            row.resources = Some(resources);
+        }
+    }
+
+    fn task_scope_ending(&self) {
+        if let Ok(mut rows) = self.store.observations.lock()
+            && let Some(resources) = rows
+                .get_mut(&self.key)
+                .and_then(|row| row.resources.as_mut())
+        {
+            resources.change("finished", true);
+            resources.ended = true;
+        }
+    }
+
+    fn restored_workspace_payload(&self, bytes: u64) {
+        if let Ok(mut rows) = self.store.observations.lock()
+            && let Some(resources) = rows
+                .get_mut(&self.key)
+                .and_then(|row| row.resources.as_mut())
+        {
+            resources.activity.payload(bytes, true);
         }
     }
 
@@ -93,11 +154,23 @@ impl AttemptObserver for Handle {
             .observations
             .lock()
             .ok()
+            .and_then(|rows| Some(rows.get(&self.key)?.resources.as_ref()?.memory.summaries()))
+            .unwrap_or_default()
+    }
+
+    fn phase_activity(&self) -> Vec<Value> {
+        self.store
+            .observations
+            .lock()
+            .ok()
             .and_then(|rows| {
-                rows.get(&self.key)?
-                    .memory
-                    .as_ref()
-                    .map(PhaseMemory::summaries)
+                Some(
+                    rows.get(&self.key)?
+                        .resources
+                        .as_ref()?
+                        .activity
+                        .summaries(),
+                )
             })
             .unwrap_or_default()
     }
@@ -129,8 +202,7 @@ impl CheckpointStore {
                     cleanup_start: None,
                     upload_start: None,
                     costs: BTreeMap::new(),
-                    memory: None,
-                    scope_ready: false,
+                    resources: None,
                 },
             );
         Ok(Handle {
@@ -169,7 +241,7 @@ impl CheckpointStore {
             }
         }
     }
-    pub(super) fn saved(&self, episode: &str, attempt: u64, manifest: &Value) {
+    pub(super) fn saved(&self, episode: &str, attempt: u64, manifest: &Value, payload_bytes: u64) {
         if let Ok(mut rows) = self.observations.lock() {
             if let Some(row) = rows.get_mut(&(episode.to_owned(), attempt)) {
                 if let Some(start) = row.save_start.take() {
@@ -178,6 +250,9 @@ impl CheckpointStore {
                     *prior = (*prior).max(duration);
                 }
                 row.checkpoint = Some((manifest.clone(), Instant::now()));
+                if let Some(resources) = &mut row.resources {
+                    resources.activity.payload(payload_bytes, false);
+                }
                 row.change_phase("execute", true);
             }
         }
@@ -229,13 +304,14 @@ impl CheckpointStore {
         db.execute("DELETE FROM checkpoint_costs WHERE rowid NOT IN (SELECT rowid FROM checkpoint_costs ORDER BY created_at_ms DESC,rowid DESC LIMIT 1000)",[]).map_err(db_error)?;
         Ok(())
     }
-    pub(crate) fn sample_phase_memory(&self) {
+    pub(crate) fn sample_phase_resources(&self) {
         if let Ok(mut rows) = self.observations.lock() {
             // Do not allow large Worker concurrency to monopolize heartbeat.
             // Rotate the bounded reads; missed windows are marked incomplete.
             let count = rows
                 .values()
-                .filter(|row| row.memory.is_some() && row.phase != "finished")
+                .filter_map(|row| row.resources.as_ref())
+                .filter(|resources| resources.activity.phase().is_some())
                 .count();
             if count == 0 {
                 return;
@@ -246,13 +322,14 @@ impl CheckpointStore {
                 % count;
             let end = (start + 64).min(count);
             let wrap = (start + 64 - end).min(start);
-            for (i, row) in rows
+            for (i, resources) in rows
                 .values_mut()
-                .filter(|row| row.memory.is_some() && row.phase != "finished")
+                .filter_map(|row| row.resources.as_mut())
+                .filter(|resources| resources.activity.phase().is_some())
                 .enumerate()
             {
                 if (start..end).contains(&i) || i < wrap {
-                    row.memory.as_mut().unwrap().sample();
+                    resources.sample();
                 }
             }
         }

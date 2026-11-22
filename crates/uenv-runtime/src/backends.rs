@@ -21,6 +21,8 @@ use std::time::Duration;
 use std::time::Instant;
 use uenv_contracts::u64_field;
 
+mod activity;
+pub use activity::{ActivityCounters, CpuCounters, Device, IoCounters, MAX_IO_DEVICES};
 mod instance;
 mod probe;
 
@@ -156,11 +158,11 @@ fn read_cgroup_resource_sample(group: &Path) -> Option<Value> {
     }
     match fs::read_to_string(group.join("cpu.stat")) {
         Ok(cpu_stat) => {
-            if let Some(usage) = cgroup_counter(&cpu_stat, "usage_usec") {
-                sample["cpu_usage_usec"] = json!(usage);
+            if let Some(cpu) = activity::cpu_counters(&cpu_stat) {
+                sample["cpu_usage_usec"] = json!(cpu.usage_us);
                 sample["cpu_status"] = json!("observed");
-                let nr_throttled = cgroup_counter(&cpu_stat, "nr_throttled");
-                let throttled_usec = cgroup_counter(&cpu_stat, "throttled_usec");
+                let nr_throttled = cpu.throttled_periods;
+                let throttled_usec = cpu.throttled_us;
                 if let Some(value) = nr_throttled {
                     sample["cpu_nr_throttled"] = json!(value);
                 }
@@ -500,6 +502,8 @@ impl LinuxBackend {
         .map_err(io_error)?;
         // Empty aggregate node applies one quota to roles and container descendants.
         fs::write(group.join("cgroup.subtree_control"), "+cpu +memory +pids").map_err(io_error)?;
+        // Observability is optional on hosts without an I/O controller.
+        let _ = fs::write(group.join("cgroup.subtree_control"), "+io");
         fs::create_dir(group.join("roles")).map_err(io_error)?;
         Ok(())
     }
@@ -593,14 +597,30 @@ impl LinuxBackend {
         plan: &Value,
         events: bool,
     ) -> Result<Option<(u64, Option<u64>)>> {
+        let Some(group) = Self::attempt_cgroup(engines, parent, plan)? else {
+            return Ok(None);
+        };
+        Self::read_attempt_memory(&group, events)
+    }
+
+    fn attempt_cgroup(engines: &[Engine], parent: &Path, plan: &Value) -> Result<Option<PathBuf>> {
         let parent = parent.canonicalize().map_err(io_error)?;
         let Some(engine) = Self::configured_owner_engine(engines, &parent, plan, false)? else {
             return Ok(None);
         };
-        let path = Self::host_isolation(&engine)
-            .1
-            .join(Self::attempt_name(plan, &parent)?)
-            .join("memory.current");
+        Ok(Some(
+            Self::host_isolation(&engine)
+                .1
+                .join(Self::attempt_name(plan, &parent)?),
+        ))
+    }
+
+    pub fn read_attempt_activity(group: &Path) -> ActivityCounters {
+        activity::read_activity(group)
+    }
+
+    pub fn read_attempt_memory(group: &Path, events: bool) -> Result<Option<(u64, Option<u64>)>> {
+        let path = group.join("memory.current");
         let value = match fs::read_to_string(&path) {
             Ok(value) => value,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1812,6 +1832,7 @@ impl LinuxBackend {
         runtime: Option<&Value>,
         internet_access: bool,
         timeout_ms: u64,
+        observer: Option<&dyn crate::ports::AttemptObserver>,
         probe: F,
     ) -> Result<Value>
     where
@@ -1883,6 +1904,9 @@ impl LinuxBackend {
             }
         }
         self.create_resource_group(resources, cpu)?;
+        if let (Some(observer), Some(group)) = (observer, &self.cgroup) {
+            observer.task_scope_ready(group);
+        }
         self.mount_workspace(
             "workspace",
             u64_field(resources, "disk_bytes")?,
@@ -1917,6 +1941,7 @@ impl Backend for LinuxBackend {
             runtime,
             internet_access,
             timeout_ms,
+            None,
             |backend, _, ms| {
                 let probe = backend.execute(
                     &["/bin/cat".into(), "/workspace/.uenv-mount-owner".into()],
@@ -2114,6 +2139,10 @@ impl Backend for LinuxBackend {
     }
 
     fn close(&mut self) -> Result<()> {
+        self.close_with_resource_boundary(&mut || {})
+    }
+
+    fn close_with_resource_boundary(&mut self, ending: &mut dyn FnMut()) -> Result<()> {
         self.cleanup_containers()?;
         if let Some(group) = &self.cgroup {
             if group.join("cgroup.kill").exists() {
@@ -2131,6 +2160,7 @@ impl Backend for LinuxBackend {
                 std::thread::sleep(Duration::from_millis(5));
             }
             self.final_resource_sample = self.resource_sample();
+            ending();
             remove_cgroup(group)?;
             self.cgroup = None;
         }

@@ -195,3 +195,37 @@ fn optional_phase_memory_preserves_legacy_absence_and_stage_values() {
         );
     }
 }
+
+#[test]
+fn phase_activity_roundtrips_and_old_protobuf_skips_new_field() {
+    use prost::Message as _;
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyResourceSample {
+        #[prost(int64, optional, tag = "2")]
+        memory_peak_bytes: Option<i64>,
+        #[prost(int64, optional, tag = "4")]
+        cpu_usage_usec: Option<i64>,
+    }
+
+    let schema = ContractSchema::bundled();
+    let full = json!({"windows":2,"measured_us":1200000,"complete":true});
+    let missing = json!({"windows":0,"measured_us":0,"complete":false});
+    let value = json!({"memory_peak_bytes":512,"cpu_usage_usec":900,"phase_activity":{
+        "mode":"fresh","stages":[{"phase":"execute","duration_us":1200000,"intervals":1,"max_gap_us":1000000,
+            "cpu":{"coverage":full,"usage_us":900,"rate_window_us":1200000,"throttled":false},
+            "io":{"coverage":full,"rate_windows":2,"devices":[{"device":"259:1","read_bytes":4096,
+                "write_bytes":0,"read_ops":1,"write_ops":0,"max_read_bytes_per_second":4096}]},
+            "io_pressure":{"coverage":missing}
+        }]
+    }});
+    let current: protocol::ResourceSample =
+        wire::from_json("ResourceSample", &value, &schema).unwrap();
+    assert_eq!(
+        wire::to_json("ResourceSample", &current, &schema).unwrap(),
+        value
+    );
+    let legacy = LegacyResourceSample::decode(current.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(legacy.memory_peak_bytes, Some(512));
+    assert_eq!(legacy.cpu_usage_usec, Some(900));
+}

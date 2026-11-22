@@ -664,9 +664,14 @@ impl CheckpointSink for SinkHandle {
         for chunk in state["workspace_chunks"].as_array().into_iter().flatten() {
             owned.push((chunk.clone(), "chunk"));
         }
-        for (object, kind) in owned {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut payload_bytes = 0_u64;
+        for (object, kind) in &owned {
             let digest = string(&object, "digest")?;
-            files.open_reader(&object)?;
+            if seen.insert(digest) {
+                payload_bytes = payload_bytes.saturating_add(u64_field(object, "size_bytes")?);
+            }
+            files.open_reader(object)?;
             tx.execute("INSERT INTO checkpoint_objects(digest,reference,kind,first_seen_at_ms) VALUES(?,?,?,?) ON CONFLICT(digest) DO UPDATE SET reclaimed_at_ms=NULL",params![digest,encode(&object)?,kind,now]).map_err(db_error)?;
             tx.execute("INSERT OR IGNORE INTO checkpoint_object_uses(digest,episode_id,attempt_id) VALUES(?,?,?)",params![digest,self.episode_id,self.attempt_id]).map_err(db_error)?;
         }
@@ -675,7 +680,7 @@ impl CheckpointSink for SinkHandle {
         tx.commit().map_err(db_error)?;
         drop(db);
         self.store
-            .saved(&self.episode_id, self.attempt_id, &manifest);
+            .saved(&self.episode_id, self.attempt_id, &manifest, payload_bytes);
         Ok(manifest)
     }
 
