@@ -2627,6 +2627,17 @@
             "resume"
           ],
           "description": "【功能：运行期内存画像】该段资源观测来自首次执行或断点恢复；同 attempt 本地恢复也标为 resume"
+        },
+        "peak_gap_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "【功能：运行期内存画像】整次内核峰值减去阶段采样最高值，单位为字节；任一读数缺失或读数矛盾时省略"
+        },
+        "peak_gap_basis_points": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "description": "【功能：运行期内存画像】峰值差距占整次内核峰值的万分比，向下取整；100 表示 1%"
         }
       },
       "required": [
@@ -2683,6 +2694,11 @@
           "type": "integer",
           "description": "【功能：运行期内存画像】该阶段出现次数",
           "minimum": 1
+        },
+        "record_peak_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "【功能：运行期内存画像】在该阶段创下的整次内核峰值纪录，单位为字节；需要两次有效边界读数且纪录上涨，同一阶段多次出现时取最高纪录"
         }
       },
       "required": [

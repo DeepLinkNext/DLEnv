@@ -64,7 +64,10 @@ pub trait Backend {
     }
     fn close(&mut self) -> Result<()>;
     /// Call the observer after stopping task processes, before releasing the counters.
-    fn close_with_resource_boundary(&mut self, _ending: &mut dyn FnMut()) -> Result<()> {
+    fn close_with_resource_boundary(
+        &mut self,
+        _ending: &mut dyn FnMut(Option<&Value>),
+    ) -> Result<()> {
         self.close()
     }
 }
@@ -129,7 +132,7 @@ pub trait AttemptObserver {
     fn phase(&self, phase: &'static str);
     fn task_scope_ready(&self, _group: &std::path::Path) {}
     fn restored_workspace_payload(&self, _bytes: u64) {}
-    fn task_scope_ending(&self) {}
+    fn task_scope_ending(&self, _memory_peak_bytes: Option<u64>) {}
     fn phase_activity(&self) -> Vec<Value> {
         Vec::new()
     }

@@ -573,10 +573,13 @@ impl Backend for RoleBackend {
         self.backend.restore_workspace(snapshot, files, timeout_ms)
     }
     fn close(&mut self) -> Result<()> {
-        self.close_with_resource_boundary(&mut || {})
+        self.close_with_resource_boundary(&mut |_| {})
     }
 
-    fn close_with_resource_boundary(&mut self, ending: &mut dyn FnMut()) -> Result<()> {
+    fn close_with_resource_boundary(
+        &mut self,
+        ending: &mut dyn FnMut(Option<&Value>),
+    ) -> Result<()> {
         // The backend owns container/cgroup revocation; reap RPC transports
         // afterwards, including when resource cleanup reports an error.
         let cleanup = self.backend.close_with_resource_boundary(ending);

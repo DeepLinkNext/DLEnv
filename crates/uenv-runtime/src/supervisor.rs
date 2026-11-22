@@ -299,9 +299,11 @@ impl<'a> EpisodeSupervisor<'a> {
         let agent_cleanup = agent_host.close();
         let tool_cleanup = tool_host.close();
         let environment_cleanup = environment_host.close();
-        let backend_cleanup = backend.close_with_resource_boundary(&mut || {
+        let mut final_memory_peak = None;
+        let backend_cleanup = backend.close_with_resource_boundary(&mut |sample| {
+            final_memory_peak = sample.and_then(|sample| sample["memory_peak_bytes"].as_u64());
             if let Some(observer) = self.observer {
-                observer.task_scope_ending();
+                observer.task_scope_ending(final_memory_peak);
             }
         });
         // LinuxBackend captures the final peak after stopping processes and
@@ -351,13 +353,16 @@ impl<'a> EpisodeSupervisor<'a> {
             } else {
                 "fresh"
             };
-            for (key, stages) in [
-                ("phase_memory", observer.phase_memory()),
-                ("phase_activity", observer.phase_activity()),
-            ] {
-                if !stages.is_empty() {
-                    observed_resource_sample.get_or_insert_with(|| json!({}))[key] =
-                        json!({"stages": stages, "mode": mode});
+            let memory = observer.phase_memory();
+            let activity = observer.phase_activity();
+            if !memory.is_empty() || !activity.is_empty() {
+                let sample = observed_resource_sample.get_or_insert_with(|| json!({}));
+                if !memory.is_empty() {
+                    sample["phase_memory"] =
+                        phase_memory_observation(mode, memory, final_memory_peak);
+                }
+                if !activity.is_empty() {
+                    sample["phase_activity"] = json!({"stages": activity, "mode": mode});
                 }
             }
         }
@@ -818,6 +823,59 @@ fn validate_public_artifact_references(
         files.open_reader(&reference)?;
     }
     Ok(())
+}
+
+fn phase_memory_observation(mode: &str, stages: Vec<Value>, lifetime_peak: Option<u64>) -> Value {
+    let highest_sample = stages
+        .iter()
+        .filter_map(|stage| stage["observed_peak_bytes"].as_u64())
+        .max();
+    let mut observation = json!({"stages": stages, "mode": mode});
+    if let Some((whole, sampled)) = lifetime_peak.zip(highest_sample)
+        && whole > 0
+        && let Some(gap) = whole.checked_sub(sampled)
+    {
+        observation["peak_gap_bytes"] = json!(gap);
+        observation["peak_gap_basis_points"] =
+            json!((u128::from(gap) * 10_000 / u128::from(whole)) as u64);
+    }
+    observation
+}
+
+#[cfg(test)]
+mod phase_memory_tests {
+    use super::*;
+
+    #[test]
+    fn peak_gap_uses_only_point_samples() {
+        let observation = phase_memory_observation(
+            "fresh",
+            vec![
+                json!({"observed_peak_bytes":90,"record_peak_bytes":157}),
+                json!({"observed_peak_bytes":88}),
+            ],
+            Some(157),
+        );
+        assert_eq!(observation["peak_gap_bytes"], 67);
+        assert_eq!(observation["peak_gap_basis_points"], 4267);
+    }
+
+    #[test]
+    fn peak_gap_distinguishes_zero_from_missing_or_inconsistent_evidence() {
+        let peak = json!({"observed_peak_bytes":1024});
+        let equal = phase_memory_observation("fresh", vec![peak.clone()], Some(1024));
+        assert_eq!(equal["peak_gap_bytes"], 0);
+        assert_eq!(equal["peak_gap_basis_points"], 0);
+        for (stages, whole) in [
+            (vec![peak.clone()], None),
+            (vec![peak], Some(512)),
+            (vec![json!({"record_peak_bytes": 1024})], Some(1024)),
+        ] {
+            let observation = phase_memory_observation("resume", stages, whole);
+            assert!(observation.get("peak_gap_bytes").is_none());
+            assert!(observation.get("peak_gap_basis_points").is_none());
+        }
+    }
 }
 
 #[cfg(test)]

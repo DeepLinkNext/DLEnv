@@ -186,7 +186,11 @@ fn optional_phase_memory_preserves_legacy_absence_and_stage_values() {
         "phase":"restore","duration_us":1200,"observed_peak_bytes":500,
         "samples":2,"max_gap_us":1200,"complete":true,"memory_limit_hit":false,"intervals":1
     }]});
-    for value in [old, current] {
+    let mut with_peak_gap = current.clone();
+    with_peak_gap["phase_memory"]["peak_gap_bytes"] = json!(12);
+    with_peak_gap["phase_memory"]["peak_gap_basis_points"] = json!(234);
+    with_peak_gap["phase_memory"]["stages"][0]["record_peak_bytes"] = json!(512);
+    for value in [old, current, with_peak_gap] {
         let encoded: protocol::ResourceSample =
             wire::from_json("ResourceSample", &value, &schema).unwrap();
         assert_eq!(

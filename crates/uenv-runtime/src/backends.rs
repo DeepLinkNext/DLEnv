@@ -134,23 +134,27 @@ fn checkpoint_process_tree(group: &Path) -> Result<std::collections::BTreeMap<u3
     Ok(result)
 }
 
+fn read_cgroup_memory_peak(group: &Path) -> std::io::Result<u64> {
+    fs::read_to_string(group.join("memory.peak"))?
+        .trim()
+        .parse()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 fn read_cgroup_resource_sample(group: &Path) -> Option<Value> {
     // Dimensions are read independently: one unreadable file only marks its
     // own dimension missing/read_error and never discards the others.
     let mut sample = json!({});
-    match fs::read_to_string(group.join("memory.peak")) {
-        Ok(text) => match text.trim().parse::<u64>() {
-            Ok(peak) => {
-                sample["memory_peak_bytes"] = json!(peak);
-                sample["memory_status"] = json!("observed");
-                if let Ok(events) = fs::read_to_string(group.join("memory.events"))
-                    && let Some(oom_kill) = cgroup_counter(&events, "oom_kill")
-                {
-                    sample["oom_killed"] = json!(oom_kill > 0);
-                }
+    match read_cgroup_memory_peak(group) {
+        Ok(peak) => {
+            sample["memory_peak_bytes"] = json!(peak);
+            sample["memory_status"] = json!("observed");
+            if let Ok(events) = fs::read_to_string(group.join("memory.events"))
+                && let Some(oom_kill) = cgroup_counter(&events, "oom_kill")
+            {
+                sample["oom_killed"] = json!(oom_kill > 0);
             }
-            Err(_) => sample["memory_status"] = json!("read_error"),
-        },
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             sample["memory_status"] = json!("missing")
         }
@@ -617,6 +621,10 @@ impl LinuxBackend {
 
     pub fn read_attempt_activity(group: &Path) -> ActivityCounters {
         activity::read_activity(group)
+    }
+
+    pub fn read_attempt_memory_peak(group: &Path) -> Option<u64> {
+        read_cgroup_memory_peak(group).ok()
     }
 
     pub fn read_attempt_memory(group: &Path, events: bool) -> Result<Option<(u64, Option<u64>)>> {
@@ -2139,10 +2147,13 @@ impl Backend for LinuxBackend {
     }
 
     fn close(&mut self) -> Result<()> {
-        self.close_with_resource_boundary(&mut || {})
+        self.close_with_resource_boundary(&mut |_| {})
     }
 
-    fn close_with_resource_boundary(&mut self, ending: &mut dyn FnMut()) -> Result<()> {
+    fn close_with_resource_boundary(
+        &mut self,
+        ending: &mut dyn FnMut(Option<&Value>),
+    ) -> Result<()> {
         self.cleanup_containers()?;
         if let Some(group) = &self.cgroup {
             if group.join("cgroup.kill").exists() {
@@ -2160,7 +2171,7 @@ impl Backend for LinuxBackend {
                 std::thread::sleep(Duration::from_millis(5));
             }
             self.final_resource_sample = self.resource_sample();
-            ending();
+            ending(self.final_resource_sample.as_ref());
             remove_cgroup(group)?;
             self.cgroup = None;
         }

@@ -1433,7 +1433,18 @@ os.close(fd)
                     for phase in required:
                         self.assertGreater(stages[phase]["observed_peak_bytes"], 0, stages[phase])
                         self.assertGreater(stages[phase]["samples"], 0, stages[phase])
-                    details[str(attempt)] = {"mode": mode, "stages": stages, "acknowledged": True}
+                    whole_peak = resources["memory_peak_bytes"]
+                    sampled_peak = max(stage.get("observed_peak_bytes", 0) for stage in stages.values())
+                    gap = whole_peak - sampled_peak
+                    self.assertGreaterEqual(gap, 0)
+                    self.assertEqual(phase_memory["peak_gap_bytes"], gap)
+                    self.assertEqual(phase_memory["peak_gap_basis_points"], gap * 10_000 // whole_peak)
+                    records = [stage["record_peak_bytes"] for stage in stages.values() if "record_peak_bytes" in stage]
+                    self.assertTrue(records, stages)
+                    self.assertLessEqual(max(records), whole_peak)
+                    details[str(attempt)] = {"mode": mode, "stages": stages, "acknowledged": True,
+                                             "memory_peak_bytes": whole_peak, "peak_gap_bytes": gap,
+                                             "peak_gap_basis_points": phase_memory["peak_gap_basis_points"]}
                     if phase_activity_case is not None:
                         activity = resources["phase_activity"]
                         self.assertEqual(activity["mode"], mode)

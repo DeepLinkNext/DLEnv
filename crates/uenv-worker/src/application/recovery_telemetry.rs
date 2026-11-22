@@ -36,7 +36,7 @@ struct PhaseResources {
 }
 
 impl PhaseResources {
-    fn change(&mut self, phase: &'static str, complete: bool) {
+    fn change(&mut self, phase: &'static str, complete: bool, ending_peak: Option<u64>) {
         let phase = match phase {
             "prepare" | "execute" | "checkpoint" | "restore" | "finalize" | "score" | "cleanup" => {
                 Some(phase)
@@ -45,13 +45,21 @@ impl PhaseResources {
         };
         if !self.ended && self.activity.phase() != phase {
             let now = Instant::now();
+            let current = LinuxBackend::read_attempt_memory(&self.group, true)
+                .ok()
+                .flatten();
+            // Cleanup uses exactly the peak captured in the backend's final sample.
+            let lifetime_peak = if phase.is_some() {
+                LinuxBackend::read_attempt_memory_peak(&self.group)
+            } else {
+                ending_peak
+            };
             self.memory.change(
                 phase.filter(|phase| *phase != "finalize"),
                 complete,
                 now,
-                LinuxBackend::read_attempt_memory(&self.group, true)
-                    .ok()
-                    .flatten(),
+                current,
+                lifetime_peak,
             );
             self.activity.change(
                 phase,
@@ -78,7 +86,7 @@ impl PhaseResources {
 impl Observation {
     fn change_phase(&mut self, phase: &'static str, complete: bool) {
         if let Some(resources) = &mut self.resources {
-            resources.change(phase, complete);
+            resources.change(phase, complete, None);
         }
         self.phase = phase;
     }
@@ -123,18 +131,18 @@ impl AttemptObserver for Handle {
                 activity: PhaseActivity::default(),
                 ended: false,
             };
-            resources.change(row.phase, true);
+            resources.change(row.phase, true, None);
             row.resources = Some(resources);
         }
     }
 
-    fn task_scope_ending(&self) {
+    fn task_scope_ending(&self, memory_peak_bytes: Option<u64>) {
         if let Ok(mut rows) = self.store.observations.lock()
             && let Some(resources) = rows
                 .get_mut(&self.key)
                 .and_then(|row| row.resources.as_mut())
         {
-            resources.change("finished", true);
+            resources.change("finished", true, memory_peak_bytes);
             resources.ended = true;
         }
     }

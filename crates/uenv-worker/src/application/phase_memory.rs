@@ -9,6 +9,7 @@ type Reading = (u64, Option<u64>); // current bytes, cumulative memory.max event
 struct Summary {
     duration: u64,
     peak: Option<u64>,
+    record_peak: Option<u64>,
     samples: u64,
     max_gap: u64,
     intervals: u64,
@@ -22,6 +23,7 @@ pub(super) struct PhaseMemory {
     started: Instant,
     last: Instant,
     last_events: Option<u64>,
+    entry_lifetime_peak: Option<u64>,
     summaries: BTreeMap<&'static str, Summary>,
 }
 
@@ -38,6 +40,7 @@ impl PhaseMemory {
             started: now,
             last: now,
             last_events: None,
+            entry_lifetime_peak: None,
             summaries: BTreeMap::new(),
         }
     }
@@ -48,6 +51,7 @@ impl PhaseMemory {
         complete: bool,
         now: Instant,
         reading: Option<Reading>,
+        lifetime_peak: Option<u64>,
     ) {
         if phase == self.phase {
             return;
@@ -57,8 +61,18 @@ impl PhaseMemory {
             let summary = self.summaries.get_mut(old).unwrap();
             summary.duration = summary.duration.saturating_add(micros(self.started, now));
             summary.incomplete |= !complete || reading.is_none();
+            // A higher lifetime record must have occurred inside this interval.
+            // Point-sample coverage is independent of the two kernel boundary reads.
+            if complete
+                && let Some((before, after)) = self.entry_lifetime_peak.zip(lifetime_peak)
+                && after > before
+            {
+                summary.record_peak =
+                    Some(summary.record_peak.map_or(after, |prior| prior.max(after)));
+            }
         }
         self.phase = phase;
+        self.entry_lifetime_peak = lifetime_peak;
         self.started = now;
         self.last = now;
         self.last_events = None;
@@ -106,6 +120,9 @@ impl PhaseMemory {
                 if let Some(peak) = s.peak {
                     row["observed_peak_bytes"] = json!(peak);
                 }
+                if let Some(peak) = s.record_peak {
+                    row["record_peak_bytes"] = json!(peak);
+                }
                 if s.limit_hit || s.event_coverage {
                     row["memory_limit_hit"] = json!(s.limit_hit);
                 }
@@ -122,11 +139,11 @@ mod tests {
     fn separates_checkpoint_peak_and_marks_missing_boundary() {
         let now = Instant::now();
         let mut sample = PhaseMemory::new(now);
-        sample.change(Some("execute"), true, now, Some((10, Some(0))));
-        sample.change(Some("checkpoint"), true, now, Some((10, Some(0))));
+        sample.change(Some("execute"), true, now, Some((10, Some(0))), None);
+        sample.change(Some("checkpoint"), true, now, Some((10, Some(0))), None);
         sample.record(now, Some((50, Some(0))));
-        sample.change(Some("execute"), true, now, Some((12, Some(0))));
-        sample.change(None, true, now, None);
+        sample.change(Some("execute"), true, now, Some((12, Some(0))), None);
+        sample.change(None, true, now, None, None);
         let rows = sample.summaries();
         assert_eq!(rows[0]["phase"], "checkpoint");
         assert_eq!(rows[0]["observed_peak_bytes"], 50);
@@ -134,5 +151,49 @@ mod tests {
         assert_eq!(rows[1]["observed_peak_bytes"], 12);
         assert_eq!(rows[1]["intervals"], 2);
         assert_eq!(rows[1]["complete"], false);
+    }
+
+    #[test]
+    fn lifetime_record_captures_a_spike_that_point_samples_miss() {
+        let now = Instant::now();
+        let mut sample = PhaseMemory::new(now);
+        let current = Some((90, Some(0)));
+        sample.change(Some("execute"), true, now, current, Some(90));
+        sample.change(Some("score"), true, now, current, Some(157));
+        sample.change(Some("cleanup"), true, now, current, Some(157));
+        sample.change(None, true, now, current, Some(157));
+
+        let rows: BTreeMap<_, _> = sample
+            .summaries()
+            .into_iter()
+            .map(|row| (row["phase"].as_str().unwrap().to_owned(), row))
+            .collect();
+        assert_eq!(rows["execute"]["observed_peak_bytes"], 90);
+        assert_eq!(rows["execute"]["record_peak_bytes"], 157);
+        assert!(rows["score"].get("record_peak_bytes").is_none());
+        assert!(rows["cleanup"].get("record_peak_bytes").is_none());
+    }
+
+    #[test]
+    fn does_not_carry_a_peak_across_an_unobserved_or_invalid_boundary() {
+        let now = Instant::now();
+        let mut sample = PhaseMemory::new(now);
+        let current = Some((10, Some(0)));
+        sample.change(Some("execute"), true, now, current, Some(10));
+        sample.change(None, true, now, current, Some(10)); // Unprofiled finalize starts.
+        sample.change(Some("score"), true, now, current, Some(100));
+        sample.change(Some("checkpoint"), true, now, current, None);
+        sample.change(Some("execute"), false, now, current, Some(120));
+        sample.change(Some("cleanup"), false, now, current, Some(130));
+        sample.change(None, true, now, current, Some(160));
+
+        let rows = sample.summaries();
+        assert_eq!(rows[1]["phase"], "cleanup");
+        assert_eq!(rows[1]["record_peak_bytes"], 160);
+        assert!(
+            rows.iter()
+                .filter(|row| row["phase"] != "cleanup")
+                .all(|row| row.get("record_peak_bytes").is_none())
+        );
     }
 }
