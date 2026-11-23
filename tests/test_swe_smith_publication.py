@@ -36,6 +36,23 @@ class SweSmithPublicationTests(unittest.TestCase):
         self.assertNotIn('cd /testbed', setup[0][2])
         self.assertEqual(prepared['FAIL_TO_PASS'], row['FAIL_TO_PASS'])
 
+    def test_pandas_checkout_bounds_native_build_in_environment_and_scoring(self):
+        row = {
+            "instance_id": "pandas-dev__pandas.95280573.example",
+            "repo": "swesmith/pandas-dev__pandas.95280573",
+            "base_commit": "1baca4cb778ce229e139894eec7de854a037a3bd",
+            "problem_statement": "fix",
+            "FAIL_TO_PASS": ["test_a.py::test_a"],
+            "PASS_TO_PASS": [],
+        }
+        prepared = prepare_row(row, SweSmithAdapter())
+        setup = prepared["setup_argv"]
+        self.assertEqual(prepared["evaluation_plan"]["setup_argv"], setup)
+        self.assertIn(
+            "python -m pip install -ve . --no-build-isolation -Ceditable-verbose=true -Ccompile-args=-j1",
+            setup[0][2].splitlines(),
+        )
+
     def test_non_python_profiles_without_install_extension_prepare(self):
         for repo in ('swesmith/ariga__atlas.1afaaba2',
                      'swesmith/markedjs__marked.dbf29d91'):

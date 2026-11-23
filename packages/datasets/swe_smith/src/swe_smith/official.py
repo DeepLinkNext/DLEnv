@@ -26,9 +26,11 @@ def installation_argv(repo):
         # Verify it locally instead of fetching mutable upstream branches/tags
         # again in every copied agent and scoring checkout. Still rebuild the
         # current candidate, using the image's installed build dependencies.
-        if commands[:2] != [
+        pandas_build = "python -m pip install -ve . --no-build-isolation -Ceditable-verbose=true"
+        if commands[:3] != [
             "git remote add upstream https://github.com/pandas-dev/pandas.git",
             "git fetch upstream --tags",
+            pandas_build,
         ]:
             raise ValueError("SWE_SMITH_UNEXPECTED_PANDAS_INSTALL_COMMANDS")
         commands = [
@@ -38,7 +40,9 @@ def installation_argv(repo):
                 "v3.0.0.dev0-1992-g95280573e1",
             ),
             "export PIP_NO_INDEX=1",
-            *commands[2:],
+            # Limit native build memory within the task container's budget.
+            f"{pandas_build} -Ccompile-args=-j1",
+            *commands[3:],
         ]
     if repo == "swesmith/pydantic__pydantic.acb0f10f":
         # OS dependencies belong to the pinned image. Its uv installation is
