@@ -10,10 +10,11 @@ from .models import SweSmithInput, SweSmithPrivateData
 from .repository import WHEELHOUSE_MEDIA_TYPE, WHEELHOUSE_FILENAME
 
 
-_PUBLIC_DEPENDENCY_REPOSITORIES = frozenset({
-    'swesmith/stanfordnlp__dspy.651a4c71',
-    'swesmith/Project-MONAI__MONAI.a09c1f08',
-})
+_PUBLIC_DEPENDENCY_ARCHIVES = {
+    'swesmith/stanfordnlp__dspy.651a4c71': WHEELHOUSE_FILENAME,
+    'swesmith/Project-MONAI__MONAI.a09c1f08': WHEELHOUSE_FILENAME,
+    'swesmith/amueller__word_cloud.ec24191c': 'uenv-word-cloud-build-wheels-cp310-linux-x86_64.tar',
+}
 
 
 class SweSmithAdapter(DatasetAdapter):
@@ -33,10 +34,11 @@ class SweSmithAdapter(DatasetAdapter):
                 repo = lock["repositories"][row["repo"]]
                 row["base_commit"] = repo["commits"][row["instance_id"]]
                 row["image_name"] = repo["images"][row["image_name"]]
-            if row.get('repo') in _PUBLIC_DEPENDENCY_REPOSITORIES and not any(
+            archive = _PUBLIC_DEPENDENCY_ARCHIVES.get(row.get('repo'))
+            if archive and not any(
                     isinstance(ref, dict) and ref.get('media_type') == WHEELHOUSE_MEDIA_TYPE
                     for ref in row.get('runtime_assets', [])):
-                wheelhouse = Path(path).parent / WHEELHOUSE_FILENAME
+                wheelhouse = Path(path).parent / archive
                 if not wheelhouse.is_file():
                     raise ValueError('SWE_SMITH_PUBLIC_DEPENDENCY_ASSET_REQUIRED')
                 row['_dependency_archive_path'] = str(wheelhouse)
@@ -44,7 +46,7 @@ class SweSmithAdapter(DatasetAdapter):
 
     def normalize(self, row: dict) -> PreparedSample:
         row = prepare_row(row, self)
-        if row['repo'] in _PUBLIC_DEPENDENCY_REPOSITORIES and not any(
+        if row['repo'] in _PUBLIC_DEPENDENCY_ARCHIVES and not any(
                 isinstance(ref, dict) and ref.get('media_type') == WHEELHOUSE_MEDIA_TYPE
                 for ref in row['runtime_assets']):
             path = row.get('_dependency_archive_path')

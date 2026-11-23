@@ -26,14 +26,18 @@ def wheel_archive(path, name='public.whl', *, symlink=False):
             archive.addfile(member,io.BytesIO(content))
 
 
-@pytest.mark.parametrize('repo', ['swesmith/stanfordnlp__dspy.651a4c71', 'swesmith/Project-MONAI__MONAI.a09c1f08'])
-def test_normalization_uses_official_file_capability_and_preserves_source_materials(tmp_path, repo):
+@pytest.mark.parametrize('repo, archive_name', [
+    ('swesmith/stanfordnlp__dspy.651a4c71', WHEELHOUSE_FILENAME),
+    ('swesmith/Project-MONAI__MONAI.a09c1f08', WHEELHOUSE_FILENAME),
+    ('swesmith/amueller__word_cloud.ec24191c', 'uenv-word-cloud-build-wheels-cp310-linux-x86_64.tar'),
+])
+def test_normalization_uses_official_file_capability_and_preserves_source_materials(tmp_path, repo, archive_name):
     original={'uri':'test:original','digest':'sha256:'+'a'*64,'size_bytes':1,'media_type':'application/x-tar'}
     row={'instance_id':repo.removeprefix('swesmith/')+'.case','repo':repo,
          'problem_statement':'Repair the original task.','base_commit':'1'*40,'runtime_assets':[original],
          'FAIL_TO_PASS':['tests/test_one.py::test_original'],'PASS_TO_PASS':[]}
     source=tmp_path/'samples.jsonl';source.write_text(json.dumps(row)+'\n');before=source.read_bytes()
-    bundle=tmp_path/WHEELHOUSE_FILENAME;wheel_archive(bundle);uploads=[]
+    bundle=tmp_path/archive_name;wheel_archive(bundle);uploads=[]
     def upload(path,*,media_type):
         data=Path(path).read_bytes();uploads.append((Path(path),media_type))
         return {'uri':'test:dependency','digest':'sha256:'+hashlib.sha256(data).hexdigest(),

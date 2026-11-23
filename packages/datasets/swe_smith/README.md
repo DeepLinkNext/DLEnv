@@ -27,6 +27,8 @@ DSPy 和 MONAI 的固定镜像缺少部分测试依赖。发布前在数据文�
 
 Environment 和评分器均通过既有文件接口读取材料，解压到各自 HOME 下的 `.uenv-dspy-wheels`；仓库基线与测试材料保持独立。DSPy 安装使用这些本地 wheel，不再查询 PyPI；LiteLLM 代理与测试所需的 MCP 版本分别安装，保留固定镜像中的核心依赖版本。此设置只影响 Python 依赖安装，不改变任务或评分的联网权限。 镜像版本约束通过禁用 user-site 的 Python 进程读取；环境准备与评分再次安装时，任务 HOME 中已经安装的测试依赖不会被误当作镜像固定版本。任务依赖的安装和使用仍保留原行为。
 
+从 1.0.32 起，`word_cloud` 的数据文件同目录需提供 `uenv-word-cloud-build-wheels-cp310-linux-x86_64.tar`。通过同一公开依赖资产通道提供 Cython 3.0.11、setuptools-scm 8.1.0、setuptools 75.1.0、packaging 24.2、tomli 2.0.2 和 wheel 0.44.0。环境和评分均使用这些 wheel 完成隔离构建。
+
 先用 `uenv package publish` 发布本包并保存引用；数据目录的 `dataset.yaml` 列出 11 个 Parquet，再执行 `uenv data publish 数据目录 --package 代码引用.json`。Hub 保存标准 JSONL；Worker 不再读取锁文件或原始 Parquet。
 
 ## 任务与评分

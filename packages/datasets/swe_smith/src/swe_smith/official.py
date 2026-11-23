@@ -68,6 +68,14 @@ def installation_argv(repo):
         # This immutable checkout declares the legacy Flit metadata table;
         # Flit 4 removed it. Install the compatible backend in the task home.
         commands = ["python -m pip install 'flit_core>=3.4,<4'", "python -m pip install --no-build-isolation -e ."]
+    if repo == "swesmith/amueller__word_cloud.ec24191c":
+        from .repository import WHEELHOUSE_DIRECTORY
+        # The pinned image omits Cython and setuptools-scm. Use the dataset's
+        # locked wheels for pip's isolated build of each working checkout.
+        commands = [
+            f'export PIP_NO_INDEX=1 PIP_FIND_LINKS="$HOME/{WHEELHOUSE_DIRECTORY}" PIP_DISABLE_PIP_VERSION_CHECK=1',
+            *commands,
+        ]
     if repo == "swesmith/stanfordnlp__dspy.651a4c71":
         from .repository import WHEELHOUSE_DIRECTORY
         # The image contains the core runtime, but not the test dependencies
