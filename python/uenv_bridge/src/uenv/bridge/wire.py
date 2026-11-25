@@ -40,7 +40,14 @@ def decode(message, registry):
             if field.name not in data:
                 continue
             current = data[field.name]
-            if field.GetOptions().Extensions[annotations.json_value]:
+            options = field.GetOptions()
+            if field.is_repeated and current == [] and not options.Extensions[annotations.required]:
+                rules = json.loads(options.Extensions[annotations.field_rule] or "{}")
+                if rules.get("minItems", 0) > 0:
+                    # Repeated protobuf fields cannot distinguish absence from an empty list.
+                    del data[field.name]
+                    continue
+            if options.Extensions[annotations.json_value]:
                 data[field.name] = json.loads(base64.b64decode(current, validate=True))
             elif field.type in _INTEGER64:
                 data[field.name] = [int(x) for x in current] if field.is_repeated else int(current)

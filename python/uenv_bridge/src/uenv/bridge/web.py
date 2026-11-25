@@ -631,7 +631,9 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             return "CONFIG_OR_SAMPLE_INVALID"
         return "SUBMISSION_UNAVAILABLE"
 
-    def perform_submission(identifier, run=None, samples=None, prepared=None, batch_size=100, seed=0, principal=None, model_session_id=None, training_id=None, training_attempt_id=None):
+    def perform_submission(identifier, run=None, samples=None, prepared=None, batch_size=100, seed=0,
+                           principal=None, model_session_id=None, training_id=None, training_attempt_id=None,
+                           model_credential_worker_ids=None):
         try:
             with client_factory(endpoint, index=index, **({"hub": hub} if hub is not None else {})) as client:
                 selected_hub = hub
@@ -652,7 +654,10 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                     if restored != prepared["run_spec"]:
                         raise ValueError("Saved configuration changed")
                 from .run_management import RunController
-                RunController(journal).accept(client, identifier, prepared, name=journal.get(identifier)["name"], batch_size=batch_size)
+                RunController(journal).accept(
+                    client, identifier, prepared, name=journal.get(identifier)["name"], batch_size=batch_size,
+                    model_credential_worker_ids=model_credential_worker_ids,
+                )
         except Exception as error:
             journal.failed(identifier, safe_error(error))
 
@@ -690,6 +695,17 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         registry.validate("RunListRequest", {"limit": limit, "offset": offset})
         return web.json_response(await invoke(request, lambda client: client.list_runs(limit=limit, offset=offset)))
 
+    def public_management_record(record):
+        run = record.get("run")
+        if run is None or "model_credential_worker_ids" not in run:
+            return record
+        return {**record, "run": {key: value for key, value in run.items() if key != "model_credential_worker_ids"}}
+
+    def public_management_catalog(page):
+        return {**page, "items": [
+            {**item, "record": public_management_record(item["record"])} for item in page["items"]
+        ]}
+
     async def run_catalog(request):
         query_fields(request, {"limit", "offset", "sort", "search", "purpose", "state", "training_id"})
         query = {"limit": page_number(request, "limit", 20, 100), "offset": page_number(request, "offset", 0),
@@ -708,7 +724,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                     # An older Server ignores unknown protobuf fields. Never return
                     # its unscoped totals/page during a partial rolling upgrade.
                     raise IdentityError("WORKSPACE_QUERY_NOT_SUPPORTED", 502)
-            return page
+            return public_management_catalog(page)
         return web.json_response(await invoke(request, read))
 
     async def managed_run(request):
@@ -744,7 +760,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             return state.get(identifier)
         return web.json_response(await invoke(request, accept), status=202)
 
-    async def credential_ready(run):
+    async def credential_ready(run, *, scoped=False):
         reference = run.get("model", {}).get("credential_ref", "")
         if not isinstance(reference, str) or not reference.startswith("console_"):
             return  # Existing operator-managed credential refs keep their contract.
@@ -752,13 +768,19 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             record = require_journal().get_operation(reference[len("console_"):])
         except (KeyError, ValueError):
             raise web.HTTPConflict(text="CREDENTIAL_DELIVERY_NOT_CONFIRMED") from None
-        if record["kind"] != "credential_register" or record["state"] != "succeeded" or record.get("result", {}).get("credential_ref") != reference:
+        confirmed_states = {"succeeded", "partial_failed"} if scoped else {"succeeded"}
+        if record["kind"] != "credential_register" or record["state"] not in confirmed_states or record.get("result", {}).get("credential_ref") != reference:
             raise web.HTTPConflict(text="CREDENTIAL_DELIVERY_NOT_CONFIRMED")
         # Installer brings future nodes up with its credential store. A newly
         # observed candidate outside the confirmed set requires an explicit sync.
         covered = {worker["worker_id"] for worker in record["result"]["workers"] if worker["state"] == "succeeded"}
         snapshot = await load_workers()
-        if not {w["registration"]["worker_id"] for w in snapshot if w["state"] != "offline"} <= covered:
+        online = {w["registration"]["worker_id"] for w in snapshot if w["state"] != "offline"}
+        if scoped:
+            if not covered & online:
+                raise web.HTTPConflict(text="MODEL_CREDENTIAL_WORKER_UNAVAILABLE")
+            return sorted(covered)
+        if not online <= covered:
             raise web.HTTPConflict(text="CREDENTIAL_DELIVERY_REFRESH_REQUIRED")
 
     async def validate_run(request):
@@ -818,7 +840,9 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
             from .authorized_hub import AuthorizedHub
             selected_hub = AuthorizedHub(hub,identities.resources,principal)
             resolved,_ = await offload(lambda: resolve_hub_run(run, selected_hub, SchemaRegistry.bundled()))
-            await credential_ready({"model":{"credential_ref":model_sessions.settings["credential_ref"]}})
+            credential_worker_ids = await credential_ready(
+                {"model": {"credential_ref": model_sessions.settings["credential_ref"]}}, scoped=True,
+            )
         else:
             if "model_session_id" in body or "training_id" in body:
                 raise IdentityError("WORKSPACE_IDENTITY_REQUIRED",403)
@@ -866,6 +890,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
                 intent["seed"] = seed
             if principal is not None:
                 intent["model_session_id"] = body["model_session_id"]
+                intent["model_credential_worker_ids"] = credential_worker_ids
                 if 'training_id' in body:
                     intent['training_id'] = body['training_id']
                     intent['training_attempt_id'] = body['training_attempt_id']
@@ -1067,7 +1092,7 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
         kind, identifier = request.match_info["kind"], request.match_info["identifier"]
         def read(client):
             owned_run(client, request.get(PRINCIPAL), identifier)
-            return client.management.get(kind, identifier)
+            return public_management_record(client.management.get(kind, identifier))
         return web.json_response(await invoke(request, read))
 
     async def result_file(request):
@@ -1534,8 +1559,8 @@ def create_app(endpoint, *, index=None, hub=None, client_factory=UEnvClient,
     async def training_list(request):
         require_management(request, "training")
         query_fields(request, {"offset", "limit"})
-        return web.json_response(await invoke(request, lambda client: client.management.catalog(
-            purpose="training", limit=page_number(request, "limit", 20, 100), offset=page_number(request, "offset", 0))))
+        return web.json_response(await invoke(request, lambda client: public_management_catalog(client.management.catalog(
+            purpose="training", limit=page_number(request, "limit", 20, 100), offset=page_number(request, "offset", 0)))))
 
     async def training_detail(request):
         if PRINCIPAL in request:

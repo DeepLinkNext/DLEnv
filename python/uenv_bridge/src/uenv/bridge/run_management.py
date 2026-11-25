@@ -9,20 +9,32 @@ class RunController:
         self.journal = journal
         self.owner = "bridge-window-" + str(uuid4())
 
-    def accept(self, client, identifier, prepared, *, name="", batch_size=100):
+    def accept(self, client, identifier, prepared, *, name="", batch_size=100, model_credential_worker_ids=None):
         if type(batch_size) is not int or not 1 <= batch_size <= 1000:
             raise ValueError("INVALID_SUBMISSION_WINDOW")
         client.registry.validate("BatchRequest", prepared)
         # Exact prepared identities must be durable before any remote side effect.
-        self.journal.save_window(identifier, prepared, batch_size)
-        client.management.register_run({**run_registration(prepared, name=name), **self.journal.ownership(identifier), **self.journal.training_link(identifier)})
+        self.journal.save_window(identifier, prepared, batch_size,
+                                 model_credential_worker_ids=model_credential_worker_ids)
+        self._register(client, identifier, prepared, name, model_credential_worker_ids)
+
+    def _register(self, client, identifier, prepared, name, model_credential_worker_ids):
+        registration = {**run_registration(prepared, name=name), **self.journal.ownership(identifier),
+                        **self.journal.training_link(identifier)}
+        if model_credential_worker_ids is not None:
+            registration["model_credential_worker_ids"] = model_credential_worker_ids
+        record = client.management.register_run(registration)
+        if (model_credential_worker_ids is not None
+                and record.get("run", {}).get("model_credential_worker_ids") != model_credential_worker_ids):
+            raise RuntimeError("SERVER_MODEL_CREDENTIAL_PLACEMENT_UNSUPPORTED")
+        return record
 
     def advance(self, client, identifier):
         work = self.journal.read_window(identifier)
         prepared = work["prepared"]
         run_id = prepared["run_spec"]["run_id"]
-        registration = {**run_registration(prepared, name=self.journal.get(identifier)["name"]), **self.journal.ownership(identifier), **self.journal.training_link(identifier)}
-        record = client.management.register_run(registration)
+        record = self._register(client, identifier, prepared, self.journal.get(identifier)["name"],
+                                work["model_credential_worker_ids"])
         lease = client.management.claim("run", run_id, self.owner)
         observation = {"lease": lease, "sequence": record.get("observation", {}).get("sequence", 0) + 1, "source": "bridge"}
         try:

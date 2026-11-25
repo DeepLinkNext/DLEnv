@@ -4,6 +4,7 @@ use std::path::Path;
 use uenv_contracts::ContractSchema;
 
 use uenv_server::domain::ports::EpisodeRepository as _;
+use uenv_server::domain::run_management::RunManagementRepository as _;
 use uenv_server::infrastructure::sqlite_repository::SqliteEpisodeRepository as EpisodeRepository;
 
 fn schema() -> ContractSchema {
@@ -106,6 +107,59 @@ fn register(repo: &mut EpisodeRepository, plan: &Value, id: &str, capacity: u64,
 fn reserve(repo: &mut EpisodeRepository, id: &str, now: u64) -> Option<Value> {
     repo.reserve(id, Strategy::LeastLoaded, 1, now, 1000)
         .unwrap()
+}
+
+#[test]
+fn model_credentials_limit_worker_preparation_and_dispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo =
+        EpisodeRepository::open(&tmp.path().join("credential-placement.db"), 10).unwrap();
+    let batch = fixture("batch_request");
+    let registration = json!({
+        "run_id": batch["run_spec"]["run_id"],
+        "name": "Scoped model",
+        "purpose": batch["run_spec"]["purpose"],
+        "dataset_package": batch["run_spec"]["dataset_package"],
+        "datasets": [batch["episodes"][0]["task"]["dataset"]],
+        "planned_episodes": 1,
+        "model_credential_worker_ids": ["zz-with-credential"],
+    });
+    schema()
+        .validate("ManagedRunRegistration", &registration)
+        .unwrap();
+    let now = 100;
+    repo.register_managed("run", &registration, now).unwrap();
+    let plans = enqueue(&mut repo, 1);
+    let without = worker(&plans[0], "aa-without-credential", 100);
+    let with = worker(&plans[0], "zz-with-credential", 2);
+    repo.register_worker(&without).unwrap();
+    repo.register_worker(&with).unwrap();
+    repo.heartbeat_worker(&hb("aa-without-credential", 100), now)
+        .unwrap();
+    repo.heartbeat_worker(&hb("zz-with-credential", 2), now)
+        .unwrap();
+
+    repo.prepare_waiting(now).unwrap();
+    assert!(
+        repo.preparation_commands("aa-without-credential")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        repo.preparation_commands("zz-with-credential")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        repo.dispatch("e-0", &without, 1, now, 1000)
+            .unwrap_err()
+            .code,
+        "WORKER_MODEL_CREDENTIAL_UNAVAILABLE"
+    );
+    complete_preparations(&mut repo, now);
+    let dispatch = reserve(&mut repo, "e-0", now).unwrap();
+    assert_eq!(dispatch["lease"]["worker_id"], "zz-with-credential");
 }
 
 fn pass_shadow_gate(path: &Path) {

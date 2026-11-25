@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use prost::Message;
 use prost_reflect::DescriptorPool;
 use prost_reflect::DynamicMessage;
+use prost_reflect::FieldDescriptor;
 use prost_reflect::Kind;
 use prost_reflect::MessageDescriptor;
 use prost_reflect::SerializeOptions;
@@ -21,6 +22,30 @@ fn pool() -> &'static DescriptorPool {
             .expect("validated descriptor")
     })
 }
+
+fn omit_empty_optional_list(field: &FieldDescriptor) -> bool {
+    let required = pool()
+        .get_extension_by_name("uenv.v1.required")
+        .expect("canonical required annotation");
+    let rule = pool()
+        .get_extension_by_name("uenv.v1.field_rule")
+        .expect("canonical field_rule annotation");
+    let options = field.options();
+    if matches!(
+        options.get_extension(&required).as_ref(),
+        prost_reflect::Value::Bool(true)
+    ) {
+        return false;
+    }
+    match options.get_extension(&rule).as_ref() {
+        prost_reflect::Value::String(rule) => serde_json::from_str::<Value>(rule)
+            .ok()
+            .and_then(|rule| rule.get("minItems").and_then(Value::as_u64))
+            .is_some_and(|minimum| minimum > 0),
+        _ => false,
+    }
+}
+
 fn transform(descriptor: &MessageDescriptor, value: &mut Value, encode: bool) -> Result<()> {
     let annotation = pool()
         .get_extension_by_name("uenv.v1.json_value")
@@ -29,6 +54,19 @@ fn transform(descriptor: &MessageDescriptor, value: &mut Value, encode: bool) ->
         let Some(data) = value.get_mut(field.name()) else {
             continue;
         };
+        if !encode
+            && field.is_list()
+            && data.as_array().is_some_and(Vec::is_empty)
+            && omit_empty_optional_list(&field)
+        {
+            // Repeated fields have no wire presence. An empty optional constrained
+            // list represents an omitted value, while JSON input still must validate.
+            value
+                .as_object_mut()
+                .expect("protobuf message object")
+                .remove(field.name());
+            continue;
+        }
         let options = field.options();
         let json = matches!(
             options.get_extension(&annotation).as_ref(),

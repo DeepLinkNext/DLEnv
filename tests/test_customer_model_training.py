@@ -17,6 +17,7 @@ from uenv.bridge.platform_identity import IdentityStore
 from uenv.bridge.integrations.verl.configuration import load_template
 from uenv.bridge.integrations.verl.local import prepare as prepare_local
 from tests import test_training_consumer as training_fixtures
+from tests.test_web_catalog import worker_status
 
 
 class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
@@ -65,10 +66,19 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
         state=self.root/'state'
         with_journal=SubmissionJournal(state,'http://server')
         with_journal.begin_operation('session-credential','credential_register','a'*64,{})
-        with_journal.update_operation('session-credential',state='succeeded',result={'credential_ref':'console_session-credential','workers':[]})
+        with_journal.update_operation('session-credential', state='succeeded', result={
+            'credential_ref': 'console_session-credential',
+            'workers': [{'worker_id': 'worker-1', 'state': 'succeeded'}],
+        })
         with_journal.close()
         self.model_settings={'origin':'http://127.0.0.1','token_file':str(self.root/'worker'),'credential_ref':'console_session-credential'}
-        metrics=web.Application(); metrics.router.add_get('/workers',lambda r:web.json_response([]))
+        covered = worker_status()
+        covered.update(state='ready', ready=True)
+        uncovered = deepcopy(covered)
+        uncovered['registration']['worker_id'] = 'worker-2'
+        self.worker_statuses = [covered, uncovered]
+        metrics=web.Application()
+        metrics.router.add_get('/workers', lambda r: web.json_response(self.worker_statuses))
         self.metrics=TestServer(metrics); await self.metrics.start_server(); self.addAsyncCleanup(self.metrics.close)
         self.hub=Mock(origin=urlsplit('http://hub'))
         self.hub.dataset_release.return_value={'execution_index':{'samples':[{}]}}
@@ -137,10 +147,44 @@ class CustomerModelTrainingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(projection.status,200,await projection.text())
         self.assertTrue(all(set(row)=={'task'} for row in (await projection.json())['samples']))
 
+    async def test_model_session_requires_an_online_credential_worker(self):
+        self.worker_statuses[0].update(state='offline', ready=False)
+        run = deepcopy(self.run)
+        run['purpose'] = 'evaluation'
+        run.pop('training', None)
+        async with OutboundModelSession(self.manager, str(self.model.make_url('/v1'))) as session:
+            response = await self.http.post('/api/runs', headers={**self.headers, 'Idempotency-Key': 'customer-no-worker'},
+                json={'run': run, 'model_session_id': session.descriptor['session_id']})
+            self.assertEqual(response.status, 409)
+            self.assertIn('MODEL_CREDENTIAL_WORKER_UNAVAILABLE', await response.text())
+            self.client.management.register_run.assert_not_called()
+
+    async def test_model_session_uses_confirmed_workers_after_partial_delivery(self):
+        receipt = {
+            'kind': 'credential_register',
+            'state': 'partial_failed',
+            'result': {
+                'credential_ref': 'console_session-credential',
+                'workers': [
+                    {'worker_id': 'worker-1', 'state': 'succeeded'},
+                    {'worker_id': 'worker-2', 'state': 'failed'},
+                ],
+            },
+        }
+        async with OutboundModelSession(self.manager, str(self.model.make_url('/v1'))) as session:
+            with patch.object(SubmissionJournal, 'get_operation', return_value=receipt) as lookup:
+                operation = await self.submit(session)
+            lookup.assert_called_once_with('session-credential')
+            registered = self.records[operation['run_id']]['run']
+            self.assertEqual(registered['model_credential_worker_ids'], ['worker-1'])
+
     async def test_self_submission_outbound_chunked_result_and_no_replay(self):
         async with OutboundModelSession(self.manager,str(self.model.make_url('/v1'))) as session:
             operation=await self.submit(session)
             self.assertEqual(self.records[operation['run_id']]['run']['workspace_id'],self.alice['workspace_id'])
+            self.assertEqual(self.records[operation['run_id']]['run']['model_credential_worker_ids'], ['worker-1'])
+            public_record = await asyncio.to_thread(self.manager.management.get, 'run', operation['run_id'])
+            self.assertNotIn('model_credential_worker_ids', public_record['run'])
             payload={'model':self.run['model']['model_id'],'messages':[],
                 'temperature':self.run['model']['generation']['temperature'],
                 'top_p':self.run['model']['generation']['top_p'],'max_tokens':1}

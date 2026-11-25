@@ -9,9 +9,12 @@ from unittest.mock import Mock, patch
 from contextlib import redirect_stdout
 
 from uenv.sdk import SchemaRegistry
+from uenv.v1.management_pb2 import ManagedRunRegistration
+from uenv.bridge.management_client import run_registration
 from uenv.bridge.run_management import RunController
 from uenv.bridge.web_state import SubmissionJournal
 from uenv.bridge.training_management import TrainingCollector
+from uenv.bridge.wire import decode, encode
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -77,6 +80,27 @@ class RunManagementTests(unittest.TestCase):
         self.manager.advance(self.client,self.identifier)
         self.client.submit_prepared.assert_not_called()
         self.assertEqual(self.journal.window_page(),[])
+
+    def test_model_credential_scope_persists_and_requires_server_confirmation(self):
+        scope = ["credential-worker"]
+        with self.assertRaisesRegex(RuntimeError, "SERVER_MODEL_CREDENTIAL_PLACEMENT_UNSUPPORTED"):
+            self.manager.accept(self.client, self.identifier, self.prepared, model_credential_worker_ids=scope)
+        self.journal.close()
+        self.journal = SubmissionJournal(self.temp.name, "http://server")
+        self.manager = RunController(self.journal)
+        with self.assertRaisesRegex(RuntimeError, "SERVER_MODEL_CREDENTIAL_PLACEMENT_UNSUPPORTED"):
+            self.manager.advance(self.client, self.identifier)
+        self.client.submit_prepared.assert_not_called()
+        self.assertEqual(self.client.management.register_run.call_args.args[0]["model_credential_worker_ids"], scope)
+
+    def test_unscoped_run_registration_round_trips_without_empty_worker_scope(self):
+        registry = self.client.registry
+        registration = run_registration(self.prepared, name="Unscoped")
+        for scope in ({}, {"model_credential_worker_ids": ["credential-worker"]}):
+            with self.subTest(scope=scope):
+                value = registration | scope
+                wire = encode(value, ManagedRunRegistration, registry)
+                self.assertEqual(decode(wire, registry), value)
 
     def test_reusing_identity_with_different_window_or_payload_conflicts(self):
         self.manager.accept(self.client,self.identifier,self.prepared,batch_size=2)

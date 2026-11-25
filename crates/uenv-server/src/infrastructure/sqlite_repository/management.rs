@@ -2,6 +2,35 @@
 use super::*;
 use crate::domain::run_management::RunManagementRepository;
 
+pub(super) fn model_credential_workers(
+    db: &Connection,
+    run_id: &str,
+) -> Result<Option<Vec<String>>> {
+    let workers: Option<Option<String>> = db
+        .query_row(
+            "SELECT json_extract(registration,'$.model_credential_worker_ids') FROM managed_records WHERE kind='run' AND id=?",
+            [run_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    workers
+        .flatten()
+        .map(|workers| {
+            serde_json::from_str(&workers)
+                .map_err(|_| ControlError::new("INVALID_MODEL_CREDENTIAL_WORKERS"))
+        })
+        .transpose()
+}
+
+pub(super) fn model_credential_worker_allowed(workers: Option<&[String]>, worker: &Value) -> bool {
+    workers.is_none_or(|workers| {
+        worker["worker_id"]
+            .as_str()
+            .is_some_and(|id| workers.iter().any(|worker| worker == id))
+    })
+}
+
 const LEASE_MS: u64 = 300_000;
 
 pub(super) fn initialize(db: &Connection) -> Result<()> {

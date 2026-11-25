@@ -14,7 +14,8 @@
 use crate::application::episode_service::EpisodeApplication;
 use crate::config::RestDefaults;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uenv_common::ports::{Clock, SystemClock};
 use uenv_contracts::ControlError;
 
@@ -264,13 +265,11 @@ async fn compat_root_exec(
     instance_exec(State(state), headers, Path(env_id), axum::Json(body)).await
 }
 
-async fn compat_root_upload(
-    State(state): State<RestState>,
-    headers: HeaderMap,
-    axum::Json(body): axum::Json<Value>,
-) -> RestResult<Response> {
-    let env_id = require_compat_env_id(&headers)?;
-    instance_upload(State(state), headers, Path(env_id), axum::Json(body)).await
+async fn compat_root_upload(State(state): State<RestState>, request: Request) -> Response {
+    match require_compat_env_id(request.headers()) {
+        Ok(env_id) => instance_upload(State(state), Path(env_id), request).await,
+        Err(error) => error.into_response(),
+    }
 }
 
 async fn compat_root_download(
@@ -899,9 +898,86 @@ async fn instance_exec(
 
 async fn instance_upload(
     State(state): State<RestState>,
-    headers: HeaderMap,
     Path(env_id): Path<String>,
-    axum::Json(body): axum::Json<Value>,
+    request: Request,
+) -> Response {
+    let headers = request.headers().clone();
+    match read_upload_body(request, &env_id).await {
+        Ok(body) => handle_upload(state, headers, env_id, body)
+            .await
+            .into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn read_upload_body(request: Request, env_id: &str) -> Result<Value, Response> {
+    let (parts, stream) = request.into_parts();
+    let log_header = |name| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| value.len() <= 256)
+            .unwrap_or("-")
+    };
+    let request_id = parts
+        .headers
+        .get("x-uenv-request-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty() && value.len() <= 256)
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let operation_id = log_header("x-operation-id").to_owned();
+    let content_length = log_header("content-length").to_owned();
+    let started = Instant::now();
+    eprintln!(
+        "REST upload_body_start request_id={request_id} env_id={env_id} operation_id={operation_id} content_length={content_length}"
+    );
+
+    let bytes = match Bytes::from_request(Request::from_parts(parts.clone(), stream), &()).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let body_read_ms = started.elapsed().as_millis();
+            eprintln!(
+                "REST upload_body_end request_id={request_id} env_id={env_id} operation_id={operation_id} state=error phase=body_read elapsed_ms={body_read_ms} body_read_ms={body_read_ms} json_parse_ms=0 bytes_read=0 content_length={content_length} error={}",
+                error.status()
+            );
+            return Err(error.into_response());
+        }
+    };
+    let body_read_ms = started.elapsed().as_millis();
+    let bytes_read = bytes.len();
+    let parse_started = Instant::now();
+    // Keep the standard JSON content type checks and rejection responses.
+    let body =
+        axum::Json::<Value>::from_request(Request::from_parts(parts, Body::from(bytes)), &()).await;
+    let json_parse_ms = parse_started.elapsed().as_millis();
+    let elapsed_ms = started.elapsed().as_millis();
+    let details = format!(
+        "elapsed_ms={elapsed_ms} body_read_ms={body_read_ms} json_parse_ms={json_parse_ms} bytes_read={bytes_read} content_length={content_length}"
+    );
+    match body {
+        Ok(axum::Json(body)) => {
+            eprintln!(
+                "REST upload_body_end request_id={request_id} env_id={env_id} operation_id={operation_id} state=completed {details}"
+            );
+            Ok(body)
+        }
+        Err(error) => {
+            eprintln!(
+                "REST upload_body_end request_id={request_id} env_id={env_id} operation_id={operation_id} state=error phase=json_parse {details} error={}",
+                error.status()
+            );
+            Err(error.into_response())
+        }
+    }
+}
+
+async fn handle_upload(
+    state: RestState,
+    headers: HeaderMap,
+    env_id: String,
+    body: Value,
 ) -> RestResult<Response> {
     // Inspect the inbound upload before any Worker / local_instance work so
     // Capsule empty-body failures are visible at the REST edge.

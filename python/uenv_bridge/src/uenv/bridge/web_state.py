@@ -102,6 +102,9 @@ class SubmissionJournal:
                     after_sequence INTEGER NOT NULL DEFAULT 0, pending TEXT NOT NULL DEFAULT '[]',
                     complete INTEGER NOT NULL DEFAULT 0, checked_at INTEGER NOT NULL DEFAULT 0
                 )""")
+                window_columns = {row[1] for row in self._db.execute("PRAGMA table_info(run_windows)")}
+                if "model_credential_worker_ids" not in window_columns:
+                    self._db.execute("ALTER TABLE run_windows ADD COLUMN model_credential_worker_ids TEXT")
                 # Preparation has no submission side effect. Once saved, a request
                 # can have reached Server even when its acknowledgement was lost.
                 if recover_interrupted:
@@ -148,17 +151,22 @@ class SubmissionJournal:
                 cancel_sampling=max(coalesce(training_collection.cancel_sampling,0),excluded.cancel_sampling)""",
                 (identifier, int(cancel_sampling)))
 
-    def save_window(self, identifier, prepared, batch_size):
+    def save_window(self, identifier, prepared, batch_size, *, model_credential_worker_ids=None):
         content = json.dumps(prepared, sort_keys=True, allow_nan=False)
         if len(content.encode()) > 64 * 1024 * 1024:
             raise ValueError("PREPARED_REQUEST_TOO_LARGE")
+        workers = json.dumps(model_credential_worker_ids) if model_credential_worker_ids is not None else None
         with self._lock, self._db:
             self._check_reserved_run(identifier, prepared)
-            row = self._db.execute("SELECT prepared,batch_size FROM run_windows WHERE id=?", (identifier,)).fetchone()
-            if row and (row["prepared"] != content or row["batch_size"] != batch_size):
+            row = self._db.execute(
+                "SELECT prepared,batch_size,model_credential_worker_ids FROM run_windows WHERE id=?", (identifier,)
+            ).fetchone()
+            if row and tuple(row) != (content, batch_size, workers):
                 raise ValueError("MANAGED_WINDOW_CONFLICT")
-            self._db.execute("INSERT OR IGNORE INTO run_windows(id,prepared,batch_size) VALUES (?,?,?)",
-                             (identifier, content, batch_size))
+            self._db.execute(
+                "INSERT OR IGNORE INTO run_windows(id,prepared,batch_size,model_credential_worker_ids) VALUES (?,?,?,?)",
+                (identifier, content, batch_size, workers),
+            )
             self._db.execute("UPDATE submissions SET state='accepted',run_id=?,error=NULL,prepared=NULL,intent=NULL WHERE id=?",
                              (prepared["run_spec"]["run_id"], identifier))
 
@@ -167,8 +175,10 @@ class SubmissionJournal:
             row = self._db.execute("SELECT * FROM run_windows WHERE id=?", (identifier,)).fetchone()
             if row is None:
                 raise KeyError(identifier)
+            workers = row["model_credential_worker_ids"]
             return {"prepared": json.loads(row["prepared"]), "batch_size": row["batch_size"],
-                    "next_index": row["next_index"], "after": row["after_sequence"], "pending": json.loads(row["pending"])}
+                    "next_index": row["next_index"], "after": row["after_sequence"], "pending": json.loads(row["pending"]),
+                    "model_credential_worker_ids": json.loads(workers) if workers is not None else None}
 
     def window_page(self, limit=8):
         with self._lock:
@@ -244,7 +254,9 @@ class SubmissionJournal:
                 # The original authored request is private journal state, never
                 # a browser projection. Fix the run identity before preparation.
                 intent = json.loads(json.dumps(intent, allow_nan=False))
-                if set(intent) - {"run", "samples", "batch_size", "seed", "model_session_id", "training_id", "training_attempt_id"} or not isinstance(intent.get("run"), dict):
+                fields = {"run", "samples", "batch_size", "seed", "model_session_id", "model_credential_worker_ids",
+                          "training_id", "training_attempt_id"}
+                if set(intent) - fields or not isinstance(intent.get("run"), dict):
                     raise ValueError("INVALID_SUBMISSION_INTENT")
                 run_id = intent["run"].get("run_id") or str(uuid4())
                 if not isinstance(run_id, str) or not 1 <= len(run_id) <= 256:

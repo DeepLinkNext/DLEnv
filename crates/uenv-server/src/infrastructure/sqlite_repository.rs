@@ -2329,6 +2329,10 @@ fn dispatch_in(
         return Err(ControlError::new("RETRY_BACKOFF_ACTIVE"));
     }
     let plan = decode(plan)?;
+    let model_workers = management::model_credential_workers(tx, string(&plan, "run_id")?)?;
+    if !management::model_credential_worker_allowed(model_workers.as_deref(), worker) {
+        return Err(ControlError::new("WORKER_MODEL_CREDENTIAL_UNAVAILABLE"));
+    }
     // Business content is admitted by the preparation state in reserve_in and
     // by the Worker's immutable snapshot. Registration describes platform ability.
     if !crate::domain::resource_fit::compatible(worker, &plan) {
@@ -2557,6 +2561,7 @@ fn reserve_in(
     if !quota::available(tx, &run_id)? {
         return Ok(None);
     }
+    let model_workers = management::model_credential_workers(tx, &run_id)?;
     // Estimate use is progressive per profile (cold start on the acknowledged
     // budget, provisional on observed peaks, trusted after enough samples).
     // When enabled, capacity slot gates are off; admission is residual
@@ -2619,6 +2624,9 @@ fn reserve_in(
         };
         let worker = current.registration;
         let hb = &snapshot["heartbeat"];
+        if !management::model_credential_worker_allowed(model_workers.as_deref(), worker) {
+            continue;
+        }
         if plan.get("checkpoint_resume").is_some() && pressure::restore_in_progress(snapshot) {
             continue;
         }

@@ -35,6 +35,36 @@ fn rejects_unknown_fields_before_serialization() {
 }
 
 #[test]
+fn unscoped_run_registration_omits_empty_optional_worker_scope() {
+    let schema = ContractSchema::bundled();
+    let batch: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/contracts/episodes/gsm8k/batch_request.json"
+    ))
+    .unwrap();
+    let mut value = json!({
+        "run_id": batch["run_spec"]["run_id"],
+        "name": "Unscoped",
+        "purpose": batch["run_spec"]["purpose"],
+        "dataset_package": batch["run_spec"]["dataset_package"],
+        "datasets": [batch["episodes"][0]["task"]["dataset"]],
+        "planned_episodes": 1
+    });
+    let encoded: protocol::ManagedRunRegistration =
+        wire::from_json("ManagedRunRegistration", &value, &schema).unwrap();
+    assert_eq!(
+        wire::to_json("ManagedRunRegistration", &encoded, &schema).unwrap(),
+        value
+    );
+    value["model_credential_worker_ids"] = json!(["credential-worker"]);
+    let encoded: protocol::ManagedRunRegistration =
+        wire::from_json("ManagedRunRegistration", &value, &schema).unwrap();
+    assert_eq!(
+        wire::to_json("ManagedRunRegistration", &encoded, &schema).unwrap(),
+        value
+    );
+}
+
+#[test]
 fn persisted_training_metrics_preserve_small_floating_point_values() {
     let schema = ContractSchema::bundled();
     // Repository JSON is parsed with arbitrary_precision. Deserializing that

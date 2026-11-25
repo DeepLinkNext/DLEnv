@@ -5294,6 +5294,17 @@
           "description": "【功能：平台运行控制】training_attempt_id",
           "minLength": 1,
           "maxLength": 256
+        },
+        "model_credential_worker_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "description": "【功能：模型通道调度】可信 Console 按凭据交付记录限定的 Worker 身份；仅用于 Server 调度",
+          "minItems": 1,
+          "uniqueItems": true
         }
       },
       "required": [

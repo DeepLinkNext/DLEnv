@@ -51,6 +51,7 @@ pub(super) fn assign(db: &mut Connection, now: u64) -> Result<()> {
             continue;
         };
         let key = uenv_common::preparation::key(&selection)?;
+        let model_workers = management::model_credential_workers(&tx, string(&plan, "run_id")?)?;
         let mut candidates = Vec::new();
         for snapshot in &workers {
             let Some(capacity) = crate::domain::worker_capacity::current_capacity(snapshot, now)?
@@ -58,6 +59,9 @@ pub(super) fn assign(db: &mut Connection, now: u64) -> Result<()> {
                 continue;
             };
             let worker = capacity.registration;
+            if !management::model_credential_worker_allowed(model_workers.as_deref(), worker) {
+                continue;
+            }
             if !crate::domain::resource_fit::compatible(worker, &plan) {
                 continue;
             }

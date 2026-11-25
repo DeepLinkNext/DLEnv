@@ -31,6 +31,7 @@ message ManagedRunRegistration {
   optional string workspace_id = 8 [(field_rule) = "{\"description\":\"【功能：平台权限】由可信管理网关注入的工作空间身份；内部历史记录省略\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
   optional string submitted_by = 9 [(field_rule) = "{\"description\":\"【功能：平台权限】由可信管理网关注入的提交人身份；内部历史记录省略\",\"pattern\":\"^[A-Za-z0-9_-]{1,128}$\"}"];
   optional string training_attempt_id = 12 [(field_rule) = "{\"description\":\"【功能：平台运行控制】training_attempt_id\",\"minLength\":1,\"maxLength\":256}"];
+  repeated string model_credential_worker_ids = 13 [(field_rule) = "{\"description\":\"【功能：模型通道调度】可信 Console 按凭据交付记录限定的 Worker 身份；仅用于 Server 调度\",\"minItems\":1,\"uniqueItems\":true,\"items\":{\"minLength\":1,\"maxLength\":256}}"];
 }
 
 message RunEpisodeIdentity {
