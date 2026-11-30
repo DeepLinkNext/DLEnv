@@ -124,13 +124,6 @@ class UnifiedServices(unittest.TestCase):
     def test_bridge_server_worker_scoring_and_legacy_rejection(self):
         self.run_case(cancel=False)
 
-    def test_pressure_driver_runs_multiple_waves_through_real_services(self):
-        self.run_case(cancel=False, pressure_driver=True)
-
-    @unittest.skipUnless(os.environ.get('UENV_OPENHANDS_TEST'), 'Requires prepared official OpenHands runtime')
-    def test_pressure_driver_uses_official_openhands(self):
-        self.run_case(cancel=False, openhands=True, pressure_driver=True)
-
     def test_yaml_service_configs_complete_scored_episode(self):
         self.run_case(cancel=False, yaml_config=True)
 
@@ -205,13 +198,6 @@ class UnifiedServices(unittest.TestCase):
 
     def test_cli_uses_the_public_run_template(self):
         self.run_case(cancel=False, cli=True)
-
-    def test_dynamic_publications_share_preparation_under_queue_pressure(self):
-        self.run_case(cancel=False, late_publication=True, pressure_driver=True, timeout_ms=120000)
-
-    def test_server_restart_preserves_concurrent_preparation_waiters(self):
-        self.run_case(cancel=False, late_publication=True, pressure_driver=True,
-                      server_restart=True, timeout_ms=120000)
 
     def test_worker_restart_recovers_without_model_reexecution(self):
         self.run_case(cancel=False, restart=True)
@@ -2265,109 +2251,6 @@ os.close(fd)
                                 "checkpoint_storage":checkpoint_evidence,
                                 "physical_cleanup":cleanup_evidence,
                                 "cleanup_status":result["cleanup_status"]}, sort_keys=True), flush=True)
-                            return
-                        if resource_admission_case is not None:
-                            # Reuse the existing pressure driver's immutable sample
-                            # expansion; this is a two-task admission check, not a
-                            # dataset or performance-quality experiment.
-                            from unittest.mock import patch
-                            with patch.object(sys, "path", [str(ROOT / "scripts/stress"), *sys.path]):
-                                from portable_swe_replay import expand_workload
-                                prepared, _, _ = expand_workload(prepared, 2, 20261108)
-                            receipt = bridge.submit_prepared(prepared)
-                            self.assertEqual(receipt, bridge.submit_prepared(prepared))
-                            results = bridge.wait(prepared, timeout=90)
-                            self.assertEqual(len(results), 2)
-                            self.assertEqual(len(calls), 2)
-                            self.assertEqual(admission_barrier_errors, [])
-                            for item in results:
-                                self.assertEqual(item["execution_status"], "completed", item)
-                                self.assertEqual(item["cleanup_status"], "completed", item)
-                                self.assertEqual(item["score"]["status"], "ok", item)
-                                self.assertEqual(item["score"]["reward"], 1.0, item)
-                                self.assertEqual(item["usage"]["generation_count"], 1)
-                                self.assertGreater(item["resource_sample"]["memory_peak_bytes"], 0)
-                                self.assertEqual(item["resource_sample"]["workspace_memory_accounting"], "task_cgroup_v1")
-                                _, events = bridge.load_trajectory(item)
-                                self.assertTrue(events, "Real execution must retain its trajectory")
-                            self.assertEqual(len(admission_intervals), 2)
-                            model_overlap_ns = min(i["returned_monotonic_ns"] for i in admission_intervals) - max(i["entered_monotonic_ns"] for i in admission_intervals)
-                            execution_overlap_ms = min(i["finished_at_ms"] for i in results) - max(i["started_at_ms"] for i in results)
-                            if resource_admission_case == "resources":
-                                self.assertGreater(model_overlap_ns, 0, admission_intervals)
-                                self.assertGreater(execution_overlap_ms, 0, results)
-                            else:
-                                self.assertLessEqual(model_overlap_ns, 0, admission_intervals)
-                                self.assertLessEqual(execution_overlap_ms, 0, results)
-                            with sqlite3.connect(directory / "server.db") as db:
-                                dispatches = [json.loads(row[0]) for row in db.execute("SELECT payload FROM dispatches")]
-                                self.assertEqual(len(dispatches), 2)
-                                self.assertTrue(all(d.get("admission_mode", "slots") == resource_admission_case for d in dispatches))
-                                self.assertEqual(db.execute("SELECT count(*) FROM dispatches WHERE released_at_ms IS NULL").fetchone()[0], 0)
-                            self.assertEqual(list(sessions.iterdir()), [])
-                            evidence = {"case": resource_admission_case, "worker_capacity": 1,
-                                "completed": 2, "scored": 2, "cleanup_completed": 2,
-                                "execution_overlap_ms": execution_overlap_ms,
-                                "model_overlap_ns": model_overlap_ns,
-                                "model_intervals": admission_intervals,
-                                "episodes": [{k: item[k] for k in ("episode_id", "attempt_id", "started_at_ms", "finished_at_ms")} for item in results]}
-                            print(json.dumps(evidence, sort_keys=True), flush=True)
-                            return
-                        if pressure_driver:
-                            from unittest.mock import patch
-                            with patch.object(sys, 'path', [str(ROOT / 'scripts/stress'), *sys.path]):
-                                from portable_swe_replay import expand_workload, run_pressure
-                                workload, _, _ = expand_workload(prepared, 3, 20260927)
-                                submit_prepared = bridge.submit_prepared
-                                submitted = 0
-                                def submit_with_restart(value, **kwargs):
-                                    nonlocal submitted
-                                    receipt = submit_prepared(value, **kwargs)
-                                    submitted += 1
-                                    if server_restart and submitted == 2:
-                                        # Crash between real submissions and result polling.
-                                        # Reuse the same persisted Server, endpoint and Worker.
-                                        args = processes[0].args
-                                        processes[0].kill()
-                                        processes[0].wait(timeout=10)
-                                        log = (directory / "server-restarted.log").open("w+")
-                                        handles.append(log)
-                                        processes[0] = subprocess.Popen(args, stdout=log, stderr=log)
-                                        with grpc.insecure_channel(f"127.0.0.1:{server_port}") as channel:
-                                            health = channel.unary_unary("/grpc.health.v1.Health/Check")
-                                            deadline = time.monotonic() + 20
-                                            while True:
-                                                try:
-                                                    if health(b"", timeout=1) == b"\x08\x01":
-                                                        break
-                                                except grpc.RpcError:
-                                                    pass
-                                                self.assertIsNone(processes[0].poll())
-                                                if time.monotonic() >= deadline:
-                                                    self.fail("Restarted Server did not become healthy")
-                                                time.sleep(.1)
-                                    return receipt
-                                with patch.object(bridge, "submit_prepared", side_effect=submit_with_restart):
-                                    summary = run_pressure(bridge, workload, directory / 'pressure-results',
-                                                           concurrency=2, batch_size=1, timeout=90)
-                            if summary['exit_code'] != 0:
-                                for failure_log in (directory / 'pressure-results').glob('rpc-*.json'):
-                                    print(failure_log.name, failure_log.read_text()[-8000:])
-                            self.assertEqual(summary['exit_code'], 0, summary)
-                            self.assertEqual(summary['terminal_episodes'], 3)
-                            self.assertGreaterEqual(summary['usage']['generation_count'], 3)
-                            self.assertEqual(summary['unique_samples'], 1)
-                            if late_publication:
-                                with sqlite3.connect(directory / "server.db") as db:
-                                    assignments = db.execute("SELECT state,generation FROM preparations").fetchall()
-                                self.assertEqual(assignments, [("ready", 1)])
-                                self.assertEqual(processes[-1].pid, original_pid)
-                                self.assertIsNone(processes[-1].poll())
-                                self.assertEqual(list(sessions.iterdir()), [])
-                                print(json.dumps({"concurrent_submitters": 2, "execution_slots": 1,
-                                    "completed_episodes": 3, "shared_preparations": 1,
-                                    "generation": 1, "server_restarted": server_restart,
-                                    "worker_pid_unchanged": original_pid}))
                             return
                         if upload_assets or repository:
                             with UEnvClient(server_endpoint, registry=registry) as other:

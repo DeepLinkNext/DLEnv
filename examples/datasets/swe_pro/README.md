@@ -77,11 +77,11 @@ uenv package publish packages/datasets/swe_pro --output swe_pro-package.json
 uenv data publish ./swe-pro-data --package swe_pro-package.json
 ```
 
-发布后通过 `uenv data info full-swe-pro` 查看实际 revision。通用字段和发布规则见[发布代码和数据](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#发布代码和数据)。
+发布后通过 `uenv data info full-swe-pro` 查看实际 revision。
 
-发布所需的 Hub Registry 和网络条件见[随数据集发布镜像](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#随数据集发布镜像)。
 
-按[Worker 配置说明](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#在-worker-上启用并验证)在 Worker 上启用已发布数据。运行步骤见[运行评测](../../../docs/user/03-配置与运行任务/3.2-运行评测.md)。
+
+在 Worker 上启用已发布数据。运行步骤见[运行评测](../../../docs/user/03-配置与运行任务/3.2-运行评测.md)。
 
 ## 示例运行配置
 

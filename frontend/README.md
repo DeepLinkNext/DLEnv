@@ -121,7 +121,7 @@ ZIP 导出复用已有导出器，可选包含授权附件；部分轨迹或附�
 
 在运行页选择“创建运行 → 训练”，按手册编写 UEnv 任务 YAML 与对应框架配方（verl 同步／全异步，slime 同步），再复制命令到终端执行。`trainer.yaml` 的 `uenv.validation_run` 携带完整验证任务，由共享 `training_configuration.launch_request()` 提取给原准备流程；实际准备仍核对样本不重叠。现有 `POST /api/trainings/validate` 等后端接口保留。
 
-命令引导根据既有能力显示个人本机训练或内部受管 Ray 命令，复用 `api.createRequestId()` 为当前训练生成固定 ID。内部受管训练要求模型与输出路径从 Ray 节点可达；个人本机训练在用户 GPU 上执行。账号角色与服务端能力继续决定权限，切换凭据清空旧页面数据。接入说明见 [平台身份与客户端接入](../docs/development/platform_access.md)。
+命令引导根据既有能力显示个人本机训练或内部受管 Ray 命令，复用 `api.createRequestId()` 为当前训练生成固定 ID。内部受管训练要求模型与输出路径从 Ray 节点可达；个人本机训练在用户 GPU 上执行。账号角色与服务端能力继续决定权限，切换凭据清空旧页面数据。
 
 终端运行训练命令后，后端用 `prepare_training()` 分别准备训练和验证输入，使用固定提交 ID 调用 Ray Jobs，并启动所选框架的原生入口。提交操作完成只表示 Ray 接纳，不表示训练完成；回执丢失时查询原 ID，已经记录提交意图而 Ray 记录缺失时保持待核对，不自动再启动 GPU 作业。浏览器打开或刷新命令引导不会提交或重启训练。
 
@@ -188,10 +188,10 @@ training_gateways:
 
 本地提交记录优先；本地没有记录时，通过各管理端现有的操作查询接口确认训练归属，再转发详情、输出、导出以及停止/重试请求。创建训练仍由当前管理端处理，列表仍查询 Server；不复制提交数据库，不转交训练进程。多个管理端同时声明同一训练返回 409；管理端不可用返回 502，未找到返回 404。停止和重试请求不会自动重发。更换代理配置不会改变已有任务的执行配置绑定。启用后删除按任务 ID 编写的反向代理规则，让 /api/ 统一进入 Console 管理端。
 
-平台 Hub 目录提供“公共 Hub / 我的环境”两个标签，默认展示公共 Hub，沿用既有目录和固定版本接口，并由 Web 身份生成权限范围。个人用户通过 CLI 自助发布；网页运维上传按钮仅按原 publication 能力展示。详细权限、CLI 查询和内部服务边界见 `docs/development/platform_access.md`。
+平台 Hub 目录提供“公共 Hub / 我的环境”两个标签，默认展示公共 Hub，沿用既有目录和固定版本接口，并由 Web 身份生成权限范围。个人用户通过 CLI 自助发布；网页运维上传按钮仅按原 publication 能力展示。
 
 
-个人平台能力由 Web capabilities 驱动：submissions 展示评测／采集命令，local_training 展示本机训练命令，environment_publication 展示原 CLI 发布指引。页面只展示执行命令，不远程启动客户 GPU。个人训练复用 TrainingDetail，展示最新观测与关联采样；完整日志、检查点保留本机，隐藏相应远端读取与整训练导出按钮。依赖、模型会话和发布配置见 docs/development/platform_access.md。
+个人平台能力由 Web capabilities 驱动：submissions 展示评测／采集命令，local_training 展示本机训练命令，environment_publication 展示原 CLI 发布指引。页面只展示执行命令，不远程启动客户 GPU。个人训练复用 TrainingDetail，展示最新观测与关联采样；完整日志、检查点保留本机，隐藏相应远端读取与整训练导出按钮。
 
 页面文案面向用户的操作与结果，不展示“真实后端”或内部状态读取链路。普通平台账户不显示集群、管理操作中心；集群直达路由也按现有 management 能力限制。节点部署入口及目标查询沿用 deployment 能力，发布完成不会自动读取无权访问的节点。内部控制台保留原集群查看方式；服务端授权仍是权限边界。
 

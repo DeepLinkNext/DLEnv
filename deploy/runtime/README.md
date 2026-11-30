@@ -4,7 +4,7 @@
 
 发行构建的 `scripts/build_deployment.py` 复用 `prepare()` 和 `checked_archive()`；管理员手工准备环境时使用同一脚本入口。`requirements-openhands.txt` 固定可选 OpenHands 角色环境的依赖，由发行构建收集到独立 wheelhouse。
 
-完整参数和准备步骤见[自定义部署与源码构建](../../docs/user/维护者说明/自定义部署与源码构建.md)。
+
 
 # Runtime compatibility
 

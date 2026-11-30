@@ -191,9 +191,6 @@ class ReleaseVerification(unittest.TestCase):
                                 ignore=shutil.ignore_patterns("build", "dist", "*.egg-info", "__pycache__"))
             for name in ("python/uenv_sdk", "python/uenv_worker", "python/uenv_bridge", "packages/agents/openhands"):
                 (root / name).mkdir(parents=True)
-            (root / "docs/development").mkdir(parents=True)
-            (root / "docs/development/unified_migration.md").write_text("Release documentation")
-            shutil.copy2(ROOT / "docs/development/operational_entrypoints.md", root / "docs/development/operational_entrypoints.md")
             shutil.copytree(ROOT / "docs/user", root / "docs/user")
             shutil.copy2(ROOT / "install.sh", root / "install.sh")
             package = root / "packages/datasets/gsm8k"
@@ -231,8 +228,7 @@ class ReleaseVerification(unittest.TestCase):
                 for source in (ROOT / "docs/user").rglob("*"):
                     if source.is_file():
                         self.assertEqual(files[source.relative_to(ROOT).as_posix()].read_bytes(), source.read_bytes())
-                for name in ("docs/development/operational_entrypoints.md",
-                             "deploy/systemd/uenv-web.service", "deploy/systemd/uenv-registry.service"):
+                for name in ("deploy/systemd/uenv-web.service", "deploy/systemd/uenv-registry.service"):
                     self.assertEqual(files[name].read_bytes(), (ROOT / name).read_bytes())
                 for mode in ("sync", "async"):
                     name = f"training-config/verl_{mode}.yaml"

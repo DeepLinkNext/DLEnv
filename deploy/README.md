@@ -1,6 +1,6 @@
 # 部署入口
 
-单机和多机使用相同的集群安装入口，必须通过 `--cluster` 指定配置文件：单机使用 `deploy/config/cluster-local.yaml`，多机使用 `deploy/config/cluster-multihost.yaml`。安装脚本按配置安装 Server、Worker、Hub，以及 YAML 声明的组件和 Process 运行环境。安装和维护命令见[单机部署](../docs/user/02-安装部署与环境准备/2.2-单机部署.md)，构建与验收细节见[自动部署实现与验收](../docs/user/维护者说明/自动部署实现与验收.md)。默认不安装数据集或创建任务工作目录；任务准备使用仓库 [examples/](../examples/README.md)。服务模板位于 `systemd/`。
+单机和多机使用相同的集群安装入口，必须通过 `--cluster` 指定配置文件：单机使用 `deploy/config/cluster-local.yaml`，多机使用 `deploy/config/cluster-multihost.yaml`。安装脚本按配置安装 Server、Worker、Hub，以及 YAML 声明的组件和 Process 运行环境。安装和维护命令见[单机部署](../docs/user/02-安装部署与环境准备/2.2-单机部署.md)。默认不安装数据集或创建任务工作目录；任务准备使用仓库 [examples/](../examples/README.md)。服务模板位于 `systemd/`。
 
 三个服务的集中 YAML 位于 [config/](config/README.md)。集群安装沿用其中的端口和资源设置，根据拓扑生成各节点配置；相对主机路径按安装目录解析。配置格式与维护范围见配置目录中的说明。
 
@@ -76,5 +76,3 @@ Worker 从已安装的数据发布和工具声明中收集全部必需镜像，�
 控制台复用发行包的 `current/bin/uenv-web`，提供 [systemd 模板](systemd/uenv-web.service)；服务账号、客户端连接、管理配置和持久状态目录由管理员配置；配置只允许服务账号读取，凭据不入库，旧控制台不得同时访问同一状态目录。不在日期命名的目录中另装 Bridge，或用临时 Python 进程作为长期服务所有者。
 
 Registry 是外部 CNCF Distribution 服务，并非新的 UEnv 调度角色。提供 [Registry 服务模板](systemd/uenv-registry.service) 和 [配置模板](config/registry.yaml)。管理员安装并校验第三方程序，配置证书、认证、数据目录及服务账号；现有 UEnv 安装器不自动接管共享 Registry。不得从生产服务覆盖配置反向生成另一套安装器状态。
-
-现有服务的归并顺序、运行中脚本的退出条件见 [运维入口归并](../docs/development/operational_entrypoints.md)。

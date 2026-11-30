@@ -13,7 +13,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Unified UEnv execution platform"
+description = "DLEnv execution platform (UEnv-based)"
 
 [workspace.dependencies]
 # Shared internal crates

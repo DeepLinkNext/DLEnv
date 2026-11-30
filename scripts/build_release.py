@@ -227,9 +227,6 @@ def main(argv=None):
                 json.dumps(normalize_role_wheels(stage / "role-wheels", machine), indent=2),
                 encoding="utf-8",
             )
-        (stage / "scripts").mkdir()
-        shutil.copytree(ROOT / "scripts/stress", stage / "scripts/stress",
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         shutil.copy2(ROOT / "install.sh", stage / "install.sh")
         (stage / "docs").mkdir()
         shutil.copytree(manual, stage / "docs/user",
@@ -250,15 +247,6 @@ def main(argv=None):
                     ".pytest_cache", ".venv",
                 ),
             )
-        shutil.copy2(
-            ROOT / "docs/development/unified_migration.md",
-            stage / "docs/unified_migration.md",
-        )
-        (stage / "docs/development").mkdir()
-        shutil.copy2(
-            ROOT / "docs/development/operational_entrypoints.md",
-            stage / "docs/development/operational_entrypoints.md",
-        )
         if args.deployment:
             from build_deployment import build_defaults
             build_defaults(ROOT, stage, args.python_archive, args.python_sha256,

@@ -61,9 +61,9 @@ uenv package publish packages/datasets/gsm8k --output gsm8k-package.json
 uenv data publish ./gsm8k-data --package gsm8k-package.json
 ```
 
-发布后通过 `uenv data info full-gsm8k` 查看实际 revision。通用字段和发布规则见[发布代码和数据](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#发布代码和数据)。
+发布后通过 `uenv data info full-gsm8k` 查看实际 revision。
 
-按[Worker 配置说明](../../../docs/user/04-扩展UEnv/4.1-接入新的数据集.md#在-worker-上启用并验证)在 Worker 上启用已发布数据。运行步骤见[运行评测](../../../docs/user/03-配置与运行任务/3.2-运行评测.md)和[强化学习训练](../../../docs/user/03-配置与运行任务/3.4-使用VeRL训练.md)。
+在 Worker 上启用已发布数据。运行步骤见[运行评测](../../../docs/user/03-配置与运行任务/3.2-运行评测.md)和[强化学习训练](../../../docs/user/03-配置与运行任务/3.4-使用VeRL训练.md)。
 
 ## 示例运行配置
 

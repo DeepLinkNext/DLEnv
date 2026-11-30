@@ -8,5 +8,5 @@
 - interfaces：uenv.v1 gRPC、指标和 HTTP 运维接口。
 - bootstrap/config：服务组装和管理员部署配置。
 
-构建、运行与验证见仓库根 README 和 docs/development/unified_migration.md。
+构建、运行与验证见仓库根 README。
 数据集业务、工具和评分不进入 Server。

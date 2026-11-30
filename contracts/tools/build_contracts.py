@@ -61,8 +61,6 @@ def main():
             if 'default' in v: detail+='；提交默认值：'+json.dumps(v['default'],ensure_ascii=False)
             lines.append(f"| `{k}` | {typ} | {'是' if required else '否'} | {detail.replace('|','/')} |")
         lines.append('')
-    (ROOT/'docs/generated').mkdir(parents=True, exist_ok=True)
-    (ROOT/'docs/generated/field_dictionary.md').write_text('\n'.join(lines).rstrip('\n')+'\n',encoding='utf-8')
     print(f'Generated {len(core)} core types and {len(CONFIGS)} separately registered extension schemas')
 
 if __name__=='__main__': main()
